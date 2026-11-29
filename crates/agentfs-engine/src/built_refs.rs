@@ -148,9 +148,15 @@ mod tests {
 
     use super::*;
 
+    /// `git` in `dir`'s repository (`GIT_DIR`) with a fixed identity, so a
+    /// commit it writes does not depend on the runner's git config.
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .env("GIT_DIR", dir)
+            .env("GIT_AUTHOR_NAME", "outside")
+            .env("GIT_AUTHOR_EMAIL", "outside@example.invalid")
+            .env("GIT_COMMITTER_NAME", "outside")
+            .env("GIT_COMMITTER_EMAIL", "outside@example.invalid")
             .args(args)
             .output()
             .unwrap();
