@@ -27,3 +27,10 @@ tempfile = "3.27.0"
 # The mirrors' tests' smart HTTP git server (tests/support/git_http.rs), as
 # `agentfs serve-git` runs `git http-backend`.
 tiny_http = "0.12.0"
+
+[features]
+# Mirror to https:// remotes: agentfs-transport's `https` (OpenSSL).
+https = ["agentfs-transport/https"]
+# Mirror to ssh:// and scp-like remotes: agentfs-transport's `ssh` (russh
+# with ring; no OpenSSL).
+ssh = ["agentfs-transport/ssh"]

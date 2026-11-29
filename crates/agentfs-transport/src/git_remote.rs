@@ -1,8 +1,11 @@
 //! One remote reached through libgit2 for a tree volume's mirror: pushes of
 //! explicit `<commit>:<ref>` refspecs from the volume's store, each push's
 //! claim judged in the push negotiation, and the owner of a foreign commit
-//! read from its trailer (docs/remotes.md). [`check`] is the transport's one
-//! verdict on whether a configured remote can be bound.
+//! read from its trailer (docs/remotes.md). Each connection authenticates as
+//! the recording engine's do ([`RemoteAuth`]): `agentfsCredentials` for the
+//! push URL's host only, the SSH key or agent after the host key is checked,
+//! and the remote's proxy. [`check`] is the transport's one verdict on
+//! whether a configured remote can be bound.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -14,19 +17,22 @@ use agentfs_contracts::replication::{
     RemoteSpec, Rule, TipOwner,
 };
 use agentfs_contracts::volume::{VOLUME_ID_TRAILER, VolumeId};
-use git2::{Error as GitError, FetchOptions, Oid, PushOptions, RemoteCallbacks, Repository};
+use git2::{Error as GitError, FetchOptions, Oid, PushOptions, Repository};
 
 use crate::claim::{Claim, claim};
+use crate::connection::{self, ConnectionError};
 use crate::failure::{classify, scrub_userinfo};
+use crate::proxy;
+use crate::remote_auth::{AuthState, RemoteAuth};
+use crate::remote_url::{self, Transport};
 use crate::stop::PushStop;
 
 /// Why a remote cannot be bound.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BindError {
-    /// S1 only, removed by S2: the spec names credentials, an SSH or HTTPS
-    /// URL or a proxy, which S2 moves here from the recording engine.
-    #[error("remote {remote}: {what} is not built yet")]
-    NotBuilt { remote: String, what: &'static str },
+    /// The URL, credential files and keys do not fit the transport.
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
     /// The URL carries a password, or any user on `http(s)` (a token): a
     /// secret belongs in `agentfsCredentials`, never in the configuration.
     #[error(
@@ -36,92 +42,39 @@ pub enum BindError {
     Userinfo { remote: String },
 }
 
-/// How a URL is reached: what [`check`] admits and what a push waits for at
-/// a stop (a local update is waited for, a network one never).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    /// A path or a `file://` URL: libgit2's local transport, in this process.
-    Local,
-    Http,
-    Https,
-    /// `ssh://`, `ssh+git://`, `git+ssh://` or scp-like `[user@]host:path`.
-    Ssh,
-    /// `git://` and any other scheme.
-    Other,
-}
-
-/// The transport `url` selects, as the recording engine's
-/// `remote_url::transport` judges it.
-fn reach(url: &str) -> Reach {
-    if let Some((scheme, _)) = url.split_once("://")
-        && is_scheme(scheme)
-    {
-        return match scheme.to_ascii_lowercase().as_str() {
-            "file" => Reach::Local,
-            "http" => Reach::Http,
-            "https" => Reach::Https,
-            "ssh" | "ssh+git" | "git+ssh" => Reach::Ssh,
-            _ => Reach::Other,
-        };
-    }
-    // scp-like: a `:` with no `/` before it and something before it.
-    match url.find(':') {
-        Some(colon) if colon > 0 && !url[..colon].contains('/') => Reach::Ssh,
-        _ => Reach::Local,
-    }
-}
-
-/// Letters, digits, `+`, `-` and `.`, starting with a letter.
-fn is_scheme(s: &str) -> bool {
-    s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
-/// The userinfo of a `scheme://userinfo@host/...` URL.
-fn userinfo(url: &str) -> Option<&str> {
-    let (_, rest) = url.split_once("://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let at = rest[..end].rfind('@')?;
-    Some(&rest[..at])
-}
-
-/// Whether `spec` can be bound: the transport's rules for one remote, their
-/// one home. The operator settings' read of the remotes calls it, so every
-/// spec a launcher is handed binds.
+/// Whether `spec` can be bound: no secret in its URL, then the
+/// transport's rules ([`connection::check`]). The operator settings' read
+/// of the remotes calls it, so every spec a launcher is handed binds.
 ///
 /// # Errors
 ///
 /// [`BindError::Userinfo`] for a password in any URL, or any user in an
-/// `http(s)` URL; [`BindError::NotBuilt`] for credential files, a proxy, or
-/// a URL that is not a local path, `file://` or plain `http://`.
+/// `http(s)` URL; [`BindError::Connection`] for a remote whose files and
+/// keys do not fit its transport.
 pub fn check(spec: &RemoteSpec) -> Result<(), BindError> {
-    let remote = spec.name.as_str().to_owned();
+    check_keyed(spec, &format!("remote.{}.url", spec.name.as_str()))
+}
+
+/// [`check`], naming the push URL's key `url_key` (`remote.<name>.pushurl`
+/// or `remote.<name>.url`) in the transport's messages
+/// ([`connection::check_keyed`]).
+///
+/// # Errors
+///
+/// As [`check`].
+pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), BindError> {
     let url = spec.push_url.as_str();
-    let how = reach(url);
-    if let Some(info) = userinfo(url)
-        && (info.contains(':') || matches!(how, Reach::Http | Reach::Https))
-    {
-        return Err(BindError::Userinfo { remote });
+    let http = matches!(
+        remote_url::transport(url),
+        Transport::Http | Transport::Https
+    );
+    if remote_url::has_password(url) || (http && remote_url::url_username(url).is_some()) {
+        return Err(BindError::Userinfo {
+            remote: spec.name.as_str().to_owned(),
+        });
     }
-    let not_built = |what| {
-        Err(BindError::NotBuilt {
-            remote: remote.clone(),
-            what,
-        })
-    };
-    if !spec.files.paths().is_empty() {
-        return not_built("a remote's credentials");
-    }
-    if spec.proxy.is_some() {
-        return not_built("a proxy");
-    }
-    match how {
-        Reach::Local | Reach::Http => Ok(()),
-        Reach::Https => not_built("an HTTPS remote"),
-        Reach::Ssh => not_built("an SSH remote"),
-        Reach::Other => not_built("this URL's transport"),
-    }
+    connection::check_keyed(spec, url_key)?;
+    Ok(())
 }
 
 /// One remote over libgit2, pushing from one volume's store.
@@ -132,6 +85,9 @@ pub struct GitRemote {
     /// `<scratch>/<remote>.git`, created and removed by each call.
     scratch: PathBuf,
     spec: RemoteSpec,
+    /// The credentials, SSH key and known hosts of `spec`, bound to its
+    /// push URL's host.
+    auth: RemoteAuth,
     /// Shared with the stop that may cancel this remote's calls.
     stop: Arc<PushStop>,
 }
@@ -149,6 +105,7 @@ impl GitRemote {
             store: store.to_path_buf(),
             scratch: scratch.join(format!("{}.git", spec.name)),
             spec: spec.clone(),
+            auth: RemoteAuth::new(spec),
             stop: Arc::new(PushStop::default()),
         })
     }
@@ -165,15 +122,36 @@ impl GitRemote {
     }
 
     fn local(&self) -> bool {
-        reach(&self.spec.push_url) == Reach::Local
+        remote_url::transport(&self.spec.push_url) == Transport::Local
     }
 
-    /// `message` as a failure of `kind`, scrubbed of the URL's userinfo.
+    /// `message` as a failure of `kind`, scrubbed of the URL's userinfo. An
+    /// SSH URL's userinfo is only a user name ([`check`] refuses a
+    /// password), kept: scrubbing `git` from `ssh://git@host/r.git` would
+    /// also take it out of every `.git` in the message.
     fn failed(&self, kind: PushFailureKind, message: &str) -> RemoteError {
-        RemoteError::Failed {
-            kind,
-            message: scrub_userinfo(message, &self.spec.push_url),
+        let url = &self.spec.push_url;
+        let message = if remote_url::transport(url) == Transport::Ssh {
+            message.to_owned()
+        } else {
+            scrub_userinfo(message, url)
+        };
+        RemoteError::Failed { kind, message }
+    }
+
+    /// A connection's failure: the SSH transport's host key refusal first
+    /// (libgit2 replaces its message), then a refused or unreadable
+    /// credential, else as [`classify`] reads `e`.
+    fn connection_failed(&self, e: &GitError, negotiated: bool, auth: &AuthState) -> RemoteError {
+        if let Some(why) = auth.host_key_failure() {
+            return self.failed(PushFailureKind::UntrustedHost, &why);
         }
+        let kind = if auth.auth_failed() {
+            PushFailureKind::Auth
+        } else {
+            classify(e, negotiated)
+        };
+        self.failed(kind, e.message())
     }
 
     /// The volume's store, opened for reads.
@@ -243,13 +221,15 @@ impl Remote for GitRemote {
         let olds: RefCell<BTreeMap<String, Option<Oid>>> = RefCell::new(BTreeMap::new());
         let stopped: RefCell<Vec<(RemoteRef, CommitId)>> = RefCell::new(Vec::new());
         let rejected: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+        let auth = AuthState::new();
+        let scope = self.auth.ssh_scope(&auth);
         let result = (|| {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "a tree volume's mirror opens a remote, after agentfs_transport::init"
             )]
             let mut remote = repo.remote_anonymous(&self.spec.push_url)?;
-            let mut callbacks = RemoteCallbacks::new();
+            let mut callbacks = self.auth.callbacks(&auth);
             callbacks.push_negotiation(|updates| {
                 negotiated.set(true);
                 for update in updates {
@@ -285,8 +265,13 @@ impl Remote for GitRemote {
             });
             let mut options = PushOptions::new();
             options.remote_callbacks(callbacks);
+            options.proxy_options(proxy::git_options(
+                self.spec.proxy.as_ref(),
+                &self.spec.push_url,
+            ));
             remote.push(&refspecs, Some(&mut options))
         })();
+        drop(scope);
         self.stop.leave();
         let stopped = stopped.into_inner();
         if !stopped.is_empty() {
@@ -296,7 +281,7 @@ impl Remote for GitRemote {
             if cancelled.get() {
                 return Err(RemoteError::Cancelled);
             }
-            return Err(self.failed(classify(&e, negotiated.get()), e.message()));
+            return Err(self.connection_failed(&e, negotiated.get(), &auth));
         }
         let olds = olds.into_inner();
         let mut rejected = rejected.into_inner();
@@ -362,31 +347,40 @@ impl GitRemote {
         let scratch = Repository::init_bare(&self.scratch)
             .map_err(|e| self.failed(PushFailureKind::Local, e.message()))?;
         let cancelled = Cell::new(false);
+        let auth = AuthState::new();
+        let scope = self.auth.ssh_scope(&auth);
         let fetched = (|| {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "a tree volume's mirror opens a remote, after agentfs_transport::init"
             )]
             let mut remote = scratch.remote_anonymous(&self.spec.push_url)?;
-            let mut callbacks = RemoteCallbacks::new();
+            let mut callbacks = self.auth.callbacks(&auth);
             callbacks.transfer_progress(|_| {
                 let go_on = !self.stop.cancelled();
                 cancelled.set(!go_on);
                 go_on
             });
             let mut options = FetchOptions::new();
-            options.remote_callbacks(callbacks).depth(1);
+            options
+                .remote_callbacks(callbacks)
+                .proxy_options(proxy::git_options(
+                    self.spec.proxy.as_ref(),
+                    &self.spec.push_url,
+                ))
+                .depth(1);
             remote.fetch(
                 &[format!("{}:refs/owner", at.as_str())],
                 Some(&mut options),
                 None,
             )
         })();
+        drop(scope);
         if let Err(e) = fetched {
             if cancelled.get() || self.stop.cancelled() {
                 return Err(RemoteError::Cancelled);
             }
-            return Err(self.failed(classify(&e, false), e.message()));
+            return Err(self.connection_failed(&e, false, &auth));
         }
         let commit = scratch.find_commit(tip).map_err(|_| {
             self.failed(

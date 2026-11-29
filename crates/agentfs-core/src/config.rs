@@ -30,8 +30,9 @@ use crate::fork::identity::{self as fork_identity, ForkIdentity, ForkLink, PushT
 use crate::identity::Templates;
 use crate::patch::accept::AcceptMode;
 use crate::patch::integrate::IntegrateMode;
-use crate::proxy::ProxySetting;
-use crate::remote_url::{self, Transport};
+use agentfs_contracts::name::RemoteName;
+use agentfs_contracts::replication::{CredentialFiles, ProxySpec, RemoteSpec};
+use agentfs_transport::remote_url::{self, Transport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -65,32 +66,9 @@ pub enum ConfigError {
     },
     #[error("{key}: {value:?} must be an absolute path")]
     RelativePath { key: String, value: String },
-    #[error("{key} applies only to ssh remotes, and this remote pushes to a non-ssh URL")]
-    SshOnly { key: String },
-    #[error("{key} must be set for an ssh remote: an absolute path")]
-    SshNeeds { key: String },
-    #[error(
-        "{remote}.agentfsSshKey or {remote}.agentfsSshAgent must be set for an ssh remote: an \
-         absolute path"
-    )]
-    SshNoIdentity { remote: String },
-    #[error(
-        "{remote}.agentfsSshKey and {remote}.agentfsSshAgent are both set; an ssh remote uses \
-         one of them"
-    )]
-    SshKeyAndAgent { remote: String },
-    #[error("{key} needs {remote}.agentfsSshKey: it is the passphrase of that key")]
-    SshPassphraseWithoutKey { key: String, remote: String },
-    #[error("{key}: ssh remotes authenticate with agentfsSshKey, not agentfsCredentials")]
-    SshCredentials { key: String },
-    #[error(
-        "{key}: an ssh URL must not carry a password; ssh remotes authenticate with agentfsSshKey"
-    )]
-    SshPassword { key: String },
-    #[error("{key}: {value:?} is not a valid ssh URL (it needs a host, and a numeric port if any)")]
-    SshUrl { key: String, value: String },
-    #[error("{key}: ssh remotes need agentfs built with the `ssh` cargo feature")]
-    SshUnsupported { key: String },
+    /// The transport's rules for one remote (`agentfs_transport::connection`).
+    #[error(transparent)]
+    Connection(#[from] agentfs_transport::connection::ConnectionError),
     #[error("include.path: {value:?} must be an absolute path")]
     IncludeNotAbsolute { value: String },
     #[error(
@@ -327,15 +305,15 @@ pub struct RemoteSettings {
     /// this remote's LFS server accepts, in bytes.
     pub max_lfs_object_size: Option<u64>,
     /// `remote.<name>.agentfsCredentials`: an absolute path to the
-    /// credential file ([`crate::credentials`]). Not for ssh remotes.
+    /// credential file ([`agentfs_transport::credentials`]). Not for ssh remotes.
     pub credentials: Option<PathBuf>,
     /// `remote.<name>.agentfsSshKey`: an absolute path to the private key
-    /// of an ssh remote ([`crate::credentials::SshKeyFile`]). An ssh remote
+    /// of an ssh remote ([`agentfs_transport::credentials::SshKeyFile`]). An ssh remote
     /// needs this or `agentfsSshAgent`; refused for any other remote.
     pub ssh_key: Option<PathBuf>,
     /// `remote.<name>.agentfsKnownHosts`: an absolute path to the
     /// known_hosts file an ssh remote's host key is checked against
-    /// ([`crate::known_hosts`]). Required for ssh remotes, refused for any
+    /// ([`agentfs_transport::known_hosts`]). Required for ssh remotes, refused for any
     /// other.
     pub known_hosts: Option<PathBuf>,
     /// `remote.<name>.agentfsSshAgent`: an absolute path to the socket of
@@ -344,7 +322,7 @@ pub struct RemoteSettings {
     pub ssh_agent: Option<PathBuf>,
     /// `remote.<name>.agentfsSshKeyPassphrase`: an absolute path to the
     /// file holding the passphrase of `agentfsSshKey`
-    /// ([`crate::credentials::PassphraseFile`]).
+    /// ([`agentfs_transport::credentials::PassphraseFile`]).
     pub ssh_key_passphrase: Option<PathBuf>,
     /// `remote.<name>.lfsurl`: the LFS endpoint for this remote, unless
     /// `lfs.url` is set.
@@ -354,12 +332,12 @@ pub struct RemoteSettings {
     pub lfs_push_url: Option<String>,
     /// `remote.<name>.agentfsLfsCredentials`: an absolute path to the
     /// credential file for an LFS endpoint on another host than the push
-    /// URL's ([`crate::credentials`] format).
+    /// URL's ([`agentfs_transport::credentials`] format).
     pub lfs_credentials: Option<PathBuf>,
     /// The proxy this remote's `http(s)` traffic goes through
-    /// ([`crate::proxy`]): `remote.<name>.proxy`, else `http.proxy`; an
+    /// ([`agentfs_transport::proxy`]): `remote.<name>.proxy`, else `http.proxy`; an
     /// empty `remote.<name>.proxy` means none.
-    pub proxy: Option<ProxySetting>,
+    pub proxy: Option<ProxySpec>,
     /// `remote.<name>.agentfsForkRemote` (bool, default false): this
     /// section is only for forks of the volume. It is never
     /// one of the volume's own push remotes.
@@ -416,6 +394,57 @@ impl RemoteSettings {
     /// The transport of the push URL.
     pub fn transport(&self) -> Transport {
         remote_url::transport(self.push_url())
+    }
+
+    /// What the transport needs of this remote: its name, push URL,
+    /// credential files and proxy (`agentfs_transport`'s `RemoteAuth`, its
+    /// checks and its pushes take it). Never a published name: the
+    /// recording engine pushes its own branch.
+    ///
+    /// # Panics
+    ///
+    /// If `name` is not a [`RemoteName`]: the settings' reader refuses
+    /// such a section ([`ConfigError::BadName`]).
+    pub fn spec(&self) -> RemoteSpec {
+        RemoteSpec {
+            name: RemoteName::parse(&self.name).expect("a remote's name is checked when read"),
+            push_url: self.push_url().to_owned(),
+            published: None,
+            files: CredentialFiles {
+                credentials: self.credentials.clone(),
+                ssh_key: self.ssh_key.clone(),
+                ssh_key_passphrase: self.ssh_key_passphrase.clone(),
+                ssh_agent: self.ssh_agent.clone(),
+                known_hosts: self.known_hosts.clone(),
+            },
+            proxy: self.proxy.clone(),
+        }
+    }
+
+    /// Tests only: the push remote `spec` describes, with every other key
+    /// unset; [`RemoteSettings::spec`]'s inverse. The tests over SSH use it.
+    #[cfg(all(test, feature = "ssh"))]
+    pub(crate) fn of_spec(spec: &RemoteSpec) -> Self {
+        let files = spec.files.clone();
+        Self {
+            name: spec.name.as_str().to_owned(),
+            url: spec.push_url.clone(),
+            push_url: None,
+            max_blob_size: None,
+            max_push_size: None,
+            max_lfs_object_size: None,
+            credentials: files.credentials,
+            ssh_key: files.ssh_key,
+            known_hosts: files.known_hosts,
+            ssh_agent: files.ssh_agent,
+            ssh_key_passphrase: files.ssh_key_passphrase,
+            lfs_url: None,
+            lfs_push_url: None,
+            lfs_credentials: None,
+            proxy: spec.proxy.clone(),
+            fork_remote: false,
+            push_source: PushSource::Branch,
+        }
     }
 
     /// The files this remote names, as `(key, path)`.
@@ -512,7 +541,7 @@ pub struct Settings {
     pub identity: Templates,
     /// Git LFS.
     pub lfs: LfsSettings,
-    /// `http.proxy`, normalised ([`crate::proxy`]): the proxy of every
+    /// `http.proxy`, normalised ([`agentfs_transport::proxy`]): the proxy of every
     /// remote without its own `remote.<name>.proxy`. A bad value
     /// misconfigures every remote; `None` then.
     pub http_proxy: Option<String>,
@@ -1168,10 +1197,10 @@ impl Settings {
         };
         let http_proxy = match string(config, "http.proxy")? {
             None => Ok(None),
-            Some(value) => crate::proxy::parse(&value).map_err(|why| {
+            Some(value) => agentfs_transport::proxy::parse(&value).map_err(|why| {
                 ConfigError::BadProxy {
                     key: "http.proxy".into(),
-                    value: crate::proxy::redact(&value),
+                    value: agentfs_transport::proxy::redact(&value),
                     why,
                 }
                 .to_string()
@@ -1417,6 +1446,11 @@ fn remote(
     http_proxy: &Result<Option<String>, String>,
 ) -> Result<RemoteSettings, ConfigError> {
     validate_name(&format!("remote.{name}"), name)?;
+    // The transport's name rule too (at most 253 bytes), so `spec` holds.
+    RemoteName::parse(name).map_err(|_| ConfigError::BadName {
+        key: format!("remote.{name}"),
+        value: name.to_owned(),
+    })?;
     let key = |k: &str| format!("remote.{name}.{k}");
     let Some(url) = string(config, &key("url"))? else {
         return Err(git2::Error::from_str("remote url vanished while reading").into());
@@ -1473,90 +1507,42 @@ fn remote_proxy(
     config: &git2::Config,
     name: &str,
     http_proxy: &Result<Option<String>, String>,
-) -> Result<Option<ProxySetting>, ConfigError> {
+) -> Result<Option<ProxySpec>, ConfigError> {
     let global = match http_proxy {
         Ok(global) => global,
         Err(error) => return Err(ConfigError::Global(error.clone())),
     };
     let key = format!("remote.{name}.proxy");
     match string(config, &key)? {
-        Some(value) => match crate::proxy::parse(&value) {
-            Ok(url) => Ok(url.map(|url| ProxySetting { url, key })),
+        Some(value) => match agentfs_transport::proxy::parse(&value) {
+            Ok(url) => Ok(url.map(|url| ProxySpec { url, key })),
             Err(why) => Err(ConfigError::BadProxy {
                 key,
                 // Never echo a password the value may carry.
-                value: crate::proxy::redact(&value),
+                value: agentfs_transport::proxy::redact(&value),
                 why,
             }),
         },
-        None => Ok(global.clone().map(|url| ProxySetting {
+        None => Ok(global.clone().map(|url| ProxySpec {
             url,
             key: "http.proxy".into(),
         })),
     }
 }
 
-/// Checks the agentfs keys against the push URL's transport: ssh remotes need a known_hosts file and either a key (with an
-/// optional passphrase file) or an ssh-agent socket, and take no password
-/// or token; other remotes take none of the ssh keys.
+/// Checks the agentfs keys against the push URL's transport
+/// (`agentfs_transport::connection`), naming `pushurl` when it is set.
 fn validate_transport(remote: &RemoteSettings) -> Result<(), ConfigError> {
-    let key = |k: &str| format!("remote.{}.{k}", remote.name);
-    let url_key = key(if remote.push_url.is_some() {
-        "pushurl"
-    } else {
-        "url"
-    });
-    if remote.transport() != Transport::Ssh {
-        for (k, set) in [
-            ("agentfsSshKey", remote.ssh_key.is_some()),
-            ("agentfsKnownHosts", remote.known_hosts.is_some()),
-            ("agentfsSshAgent", remote.ssh_agent.is_some()),
-            (
-                "agentfsSshKeyPassphrase",
-                remote.ssh_key_passphrase.is_some(),
-            ),
-        ] {
-            if set {
-                return Err(ConfigError::SshOnly { key: key(k) });
-            }
+    let url_key = format!(
+        "remote.{}.{}",
+        remote.name,
+        if remote.push_url.is_some() {
+            "pushurl"
+        } else {
+            "url"
         }
-        return Ok(());
-    }
-    if remote_url::has_password(remote.push_url()) {
-        return Err(ConfigError::SshPassword { key: url_key });
-    }
-    if remote_url::ssh_endpoint(remote.push_url()).is_none() {
-        return Err(ConfigError::SshUrl {
-            key: url_key,
-            // No password: has_password was checked first.
-            value: remote.push_url().to_owned(),
-        });
-    }
-    if remote.credentials.is_some() {
-        return Err(ConfigError::SshCredentials {
-            key: key("agentfsCredentials"),
-        });
-    }
-    let section = format!("remote.{}", remote.name);
-    match (remote.ssh_key.is_some(), remote.ssh_agent.is_some()) {
-        (false, false) => return Err(ConfigError::SshNoIdentity { remote: section }),
-        (true, true) => return Err(ConfigError::SshKeyAndAgent { remote: section }),
-        _ => {}
-    }
-    if remote.ssh_key_passphrase.is_some() && remote.ssh_key.is_none() {
-        return Err(ConfigError::SshPassphraseWithoutKey {
-            key: key("agentfsSshKeyPassphrase"),
-            remote: section,
-        });
-    }
-    if remote.known_hosts.is_none() {
-        return Err(ConfigError::SshNeeds {
-            key: key("agentfsKnownHosts"),
-        });
-    }
-    if !cfg!(feature = "ssh") {
-        return Err(ConfigError::SshUnsupported { key: url_key });
-    }
+    );
+    agentfs_transport::connection::check_keyed(&remote.spec(), &url_key)?;
     Ok(())
 }
 
@@ -2658,14 +2644,14 @@ mod tests {
         };
         assert_eq!(
             proxy("a"),
-            Some(ProxySetting {
+            Some(ProxySpec {
                 url: "http://proxy.example:3128".into(),
                 key: "http.proxy".into()
             })
         );
         assert_eq!(
             proxy("b"),
-            Some(ProxySetting {
+            Some(ProxySpec {
                 url: "http://other:8080".into(),
                 key: "remote.b.proxy".into()
             })

@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use agentfs_contracts::name::{PublishedName, RemoteName};
 use agentfs_contracts::replication::{CredentialFiles, ProxySpec, RemoteSpec};
 use agentfs_os::fsutil::sync_dir;
+use agentfs_transport::connection::ConnectionError;
 use agentfs_transport::git_remote::{self, BindError};
+use agentfs_transport::remote_url::Transport;
 
 /// The operator settings file's name in the state area.
 pub const FILE: &str = "config";
@@ -351,33 +353,82 @@ fn remote_spec(
         },
         proxy,
     };
-    git_remote::check(&spec).map_err(|e| {
-        let (key, value) = match &e {
-            BindError::NotBuilt { .. } if !spec.files.paths().is_empty() => {
-                let (key, path) = spec.files.paths()[0];
-                (format!("remote.{name}.{key}"), path.display().to_string())
-            }
-            BindError::NotBuilt { .. } if spec.proxy.is_some() => {
-                let proxy = spec.proxy.as_ref().expect("checked above");
-                (proxy.key.clone(), proxy.url.clone())
-            }
-            _ => {
-                let variable = if last("pushurl").is_some() {
-                    "pushurl"
-                } else {
-                    "url"
-                };
-                (format!("remote.{name}.{variable}"), spec.push_url.clone())
-            }
+    let url_key = format!(
+        "remote.{name}.{}",
+        if last("pushurl").is_some() {
+            "pushurl"
+        } else {
+            "url"
+        }
+    );
+    let refused = |key: String, why: String| {
+        let value = if key == url_key {
+            spec.push_url.clone()
+        } else if let Some(proxy) = spec.proxy.as_ref().filter(|p| p.key == key) {
+            proxy.url.clone()
+        } else {
+            spec.files
+                .paths()
+                .into_iter()
+                .find(|(file_key, _)| key == format!("remote.{name}.{file_key}"))
+                .map(|(_, path)| path.display().to_string())
+                .unwrap_or_default()
         };
         LeftOut {
             remote: name.to_owned(),
             key,
             value: agentfs_transport::failure::redact_url(&value),
-            why: e.to_string(),
+            why,
         }
-    })?;
+    };
+    git_remote::check_keyed(&spec, &url_key)
+        .map_err(|e| refused(refused_key(&e, &url_key), e.to_string()))?;
+    if let Some((key, what)) = waits_for_the_launchers(&spec, &url_key) {
+        return Err(refused(
+            key,
+            format!("remote {name}: {what} is not pushed to from tree volumes yet"),
+        ));
+    }
     Ok(spec)
+}
+
+/// The key a refused check names: a credential file's, the section's for
+/// an SSH identity, else the push URL's.
+fn refused_key(e: &BindError, url_key: &str) -> String {
+    match e {
+        BindError::Connection(
+            ConnectionError::SshOnly { key }
+            | ConnectionError::SshNeeds { key }
+            | ConnectionError::SshCredentials { key }
+            | ConnectionError::SshPassphraseWithoutKey { key, .. },
+        ) => key.clone(),
+        BindError::Connection(
+            ConnectionError::SshNoIdentity { remote } | ConnectionError::SshKeyAndAgent { remote },
+        ) => remote.clone(),
+        _ => url_key.to_owned(),
+    }
+}
+
+/// Until the launchers report their pushes (M4 S3, which deletes this
+/// gate): a remote the transport binds but that needs a credential file, a
+/// proxy, or a URL other than a local path, `file://` or plain `http://`,
+/// is left out, as before the transport could bind it, so no launcher
+/// pushes yet to the authenticated remotes CI, the deploy manifests and the
+/// examples configure. The key and what it needs, or `None`.
+fn waits_for_the_launchers(spec: &RemoteSpec, url_key: &str) -> Option<(String, &'static str)> {
+    let name = spec.name.as_str();
+    if let Some((key, _)) = spec.files.paths().first() {
+        return Some((format!("remote.{name}.{key}"), "a remote's credentials"));
+    }
+    if let Some(proxy) = &spec.proxy {
+        return Some((proxy.key.clone(), "a proxy"));
+    }
+    match agentfs_transport::remote_url::transport(&spec.push_url) {
+        Transport::Local | Transport::Http => None,
+        Transport::Https => Some((url_key.to_owned(), "an HTTPS remote")),
+        Transport::Ssh => Some((url_key.to_owned(), "an SSH remote")),
+        Transport::Other => Some((url_key.to_owned(), "this URL's transport")),
+    }
 }
 
 /// The `include.path` entries of `file` and, depth first, of each file it
@@ -621,7 +672,8 @@ mod tests {
              [remote \"relative\"]\n\turl = /srv/r.git\n\tagentfsCredentials = secrets/r\n\
              [remote \"token\"]\n\turl = http://bot:hunter2@git.example/t.git\n\
              [remote \"creds\"]\n\turl = http://git.example/c.git\n\tagentfsCredentials = /run/c\n\
-             [remote \"tls\"]\n\turl = https://git.example/t.git\n",
+             [remote \"tls\"]\n\turl = https://git.example/t.git\n\
+             [remote \"ssh\"]\n\turl = ssh://git@git.example/s.git\n\tagentfsSshKey = /run/k\n",
         )
         .remotes();
         let mirrored: Vec<(&str, &str, Option<&str>)> = remotes
@@ -655,6 +707,7 @@ mod tests {
                 ("creds", "remote.creds.agentfsCredentials"),
                 ("fork", "remote.fork.agentfsForkRemote"),
                 ("relative", "remote.relative.agentfsCredentials"),
+                ("ssh", "remote.ssh.agentfsKnownHosts"),
                 ("tls", "remote.tls.url"),
                 ("token", "remote.token.url"),
             ]

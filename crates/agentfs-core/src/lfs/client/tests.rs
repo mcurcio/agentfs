@@ -932,7 +932,7 @@ fn lfs_requests_go_through_the_remotes_proxy() {
     let server = FakeLfs::start();
     let proxy = ConnectProxy::start();
     let mut r = remote("/unused");
-    r.proxy = Some(crate::proxy::ProxySetting {
+    r.proxy = Some(agentfs_contracts::replication::ProxySpec {
         url: format!("http://127.0.0.1:{}", proxy.port),
         key: "remote.origin.proxy".into(),
     });
@@ -956,7 +956,7 @@ fn lfs_requests_go_through_the_remotes_proxy() {
     assert_eq!(proxy.targets().len(), before);
     // A proxy that is not there: unreachable.
     let closed = ClosedPort::new();
-    r.proxy = Some(crate::proxy::ProxySetting {
+    r.proxy = Some(agentfs_contracts::replication::ProxySpec {
         url: format!("http://127.0.0.1:{}", closed.port()),
         key: "http.proxy".into(),
     });

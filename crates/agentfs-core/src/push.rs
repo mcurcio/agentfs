@@ -70,8 +70,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentfs_os::file_lock::{FileLock, Mode};
-#[cfg(test)]
-use git2::CredentialType;
 use git2::{Error as GitError, Repository};
 use git2::{ErrorCode, Oid, PushOptions};
 use opentelemetry::KeyValue;
@@ -83,10 +81,10 @@ use crate::history::init_git;
 use crate::lfs::upload::objects_to_upload;
 use crate::lfs::{Direction, LfsError, ObjectCache, Transfer, UploadReport, transfer_for};
 use crate::push_size::Step;
-use crate::remote_auth::{AuthState, RemoteAuth};
-use crate::remote_url::{self, Transport};
 use crate::telemetry::{Telemetry, spans};
 use crate::volume::StateDir;
+use agentfs_transport::remote_auth::{AuthState, RemoteAuth};
+use agentfs_transport::remote_url::{self, Transport};
 
 mod lease;
 
@@ -505,7 +503,7 @@ impl RemotePusher {
             branch_ref: settings.branch_ref.clone(),
             source_ref: settings.push_source_ref(remote),
             push_interval: settings.push_interval,
-            auth: RemoteAuth::new(remote),
+            auth: RemoteAuth::new(&remote.spec()),
             remote: remote.clone(),
             settings: settings.clone(),
             lfs: ObjectCache::at(state.lfs())?,
@@ -1653,8 +1651,10 @@ impl RemotePusher {
             )]
             let mut remote = self.repo.remote_anonymous(self.remote.push_url())?;
             let callbacks = self.auth.callbacks(&auth);
-            let proxy =
-                crate::proxy::git_options(self.remote.proxy.as_ref(), self.remote.push_url());
+            let proxy = agentfs_transport::proxy::git_options(
+                self.remote.proxy.as_ref(),
+                self.remote.push_url(),
+            );
             let connection =
                 remote.connect_auth(git2::Direction::Push, Some(callbacks), Some(proxy))?;
             Ok(connection
@@ -1813,7 +1813,7 @@ impl RemotePusher {
             });
             let mut options = PushOptions::new();
             options.remote_callbacks(callbacks);
-            options.proxy_options(crate::proxy::git_options(
+            options.proxy_options(agentfs_transport::proxy::git_options(
                 self.remote.proxy.as_ref(),
                 self.remote.push_url(),
             ));
@@ -1833,27 +1833,6 @@ impl RemotePusher {
             rejected: rejected.into_inner(),
             claim: judged_claim.get(),
         }
-    }
-
-    #[cfg(test)]
-    fn answer(
-        &self,
-        url: &str,
-        username: Option<&str>,
-        allowed: CredentialType,
-        calls: &Cell<u32>,
-    ) -> Result<crate::credentials::Credential, String> {
-        self.auth.answer(url, username, allowed, calls)
-    }
-
-    #[cfg(test)]
-    fn check_host_key(
-        &self,
-        hostname: &str,
-        raw: Option<&[u8]>,
-        sha256: Option<&[u8; 32]>,
-    ) -> Result<(), String> {
-        self.auth.check_host_key(hostname, raw, sha256)
     }
 
     /// True if the remote branch at `remote` is not an ancestor of `head`.
@@ -2373,11 +2352,7 @@ fn now_ms() -> u64 {
 mod tests {
     use std::sync::Arc;
 
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD_NO_PAD;
-
     use super::*;
-    use crate::credentials::Credential;
     use crate::events::{MemorySink, NullSink};
     use crate::identity::Context;
     use crate::record::{Caller, Trigger};
@@ -4663,248 +4638,6 @@ mod tests {
         assert!(!all[0].url.contains("secret"), "{}", all[0].url);
         assert_eq!(all[1].unpushed, Some(1));
         assert_eq!(all[1].state.consecutive_failures, 0);
-    }
-
-    #[test]
-    fn credentials_callback_without_a_file_is_an_auth_error() {
-        let remote_dir = tempfile::tempdir().unwrap();
-        bare(remote_dir.path());
-        let v = Vol::new(
-            "vol",
-            &[("origin", &remote_dir.path().display().to_string())],
-        );
-        let pusher = v.pusher("origin", Arc::new(NullSink));
-        let calls = Cell::new(0);
-        let err = pusher
-            .answer(
-                "https://h/r",
-                None,
-                CredentialType::USER_PASS_PLAINTEXT,
-                &calls,
-            )
-            .unwrap_err();
-        assert!(err.contains("agentfsCredentials is not set"), "{err}");
-    }
-
-    #[test]
-    fn credentials_callback_gives_one_credential_per_connection() {
-        let remote_dir = tempfile::tempdir().unwrap();
-        bare(remote_dir.path());
-        let cred = remote_dir.path().join("token");
-        fs::write(&cred, "tok\n").unwrap();
-        let mut v = Vol::new("vol", &[("origin", "https://git.example/o/r.git")]);
-        v.settings.remotes.pushed_mut()[0].credentials = Some(cred);
-        let pusher = v.pusher("origin", Arc::new(NullSink));
-        let calls = Cell::new(0);
-        let url = "https://git.example/o/r.git";
-        assert_eq!(
-            pusher.answer(url, None, CredentialType::USER_PASS_PLAINTEXT, &calls),
-            Ok(Credential {
-                username: crate::credentials::DEFAULT_USERNAME.into(),
-                password: "tok".into()
-            })
-        );
-        let again = pusher
-            .answer(url, None, CredentialType::USER_PASS_PLAINTEXT, &calls)
-            .unwrap_err();
-        assert!(again.contains("rejected the credentials"), "{again}");
-        // Never for another host, never an SSH key, and a user name alone
-        // is not answered for a non-ssh remote.
-        let calls = Cell::new(0);
-        assert!(
-            pusher
-                .answer(
-                    "https://evil.example/o/r.git",
-                    None,
-                    CredentialType::USER_PASS_PLAINTEXT,
-                    &calls
-                )
-                .is_err()
-        );
-        for allowed in [
-            CredentialType::SSH_KEY,
-            CredentialType::SSH_MEMORY | CredentialType::SSH_KEY,
-            CredentialType::USERNAME,
-        ] {
-            let calls = Cell::new(0);
-            assert!(
-                pusher.answer(url, None, allowed, &calls).is_err(),
-                "{allowed:?}"
-            );
-        }
-    }
-
-    /// An unencrypted OpenSSH private key file; only its header and cipher
-    /// name are parsed by these tests (the transport decodes the rest).
-    fn openssh_key() -> String {
-        let mut body = b"openssh-key-v1\0".to_vec();
-        for field in [&b"none"[..], b"none", b""] {
-            body.extend_from_slice(&(field.len() as u32).to_be_bytes());
-            body.extend_from_slice(field);
-        }
-        body.extend_from_slice(&[0u8; 64]);
-        format!(
-            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
-            base64::engine::general_purpose::STANDARD.encode(&body)
-        )
-    }
-
-    const SSH_URL: &str = "ssh://git@git.example:2222/o/r.git";
-
-    /// A volume whose remote `origin` is an ssh remote with a key and a
-    /// known_hosts file listing `known` for `[git.example]:2222`. The
-    /// settings are edited directly, so this runs without the `ssh`
-    /// feature.
-    fn ssh_vol(known: &[u8]) -> (Vol, PathBuf, PathBuf) {
-        let mut v = Vol::new("vol", &[("origin", "/unused")]);
-        let key = v.dir.path().join("id");
-        fs::write(&key, openssh_key()).unwrap();
-        let kh = v.dir.path().join("known_hosts");
-        fs::write(
-            &kh,
-            crate::known_hosts::tests::line("[git.example]:2222", known),
-        )
-        .unwrap();
-        let r = &mut v.settings.remotes.pushed_mut()[0];
-        r.url = SSH_URL.into();
-        r.ssh_key = Some(key.clone());
-        r.known_hosts = Some(kh.clone());
-        (v, key, kh)
-    }
-
-    #[test]
-    fn ssh_remotes_get_only_their_own_key() {
-        let (v, _key, _kh) = ssh_vol(&crate::known_hosts::tests::ed25519(1));
-        let pusher = v.pusher("origin", Arc::new(NullSink));
-        // libgit2's credentials callback never serves an ssh remote: its
-        // transport is agentfs's own.
-        for allowed in [
-            CredentialType::USERNAME,
-            CredentialType::SSH_KEY | CredentialType::SSH_MEMORY,
-            CredentialType::USER_PASS_PLAINTEXT,
-        ] {
-            let err = pusher
-                .answer(SSH_URL, None, allowed, &Cell::new(0))
-                .unwrap_err();
-            assert!(err.contains("agentfs's SSH transport"), "{err}");
-        }
-        let remote = pusher.auth.ssh_remote().unwrap();
-        assert_eq!(remote.key(SSH_URL).unwrap().text, openssh_key());
-        // Never for another host or port.
-        for url in [
-            "ssh://git@evil.example:2222/o/r.git",
-            "ssh://git@git.example/o/r.git",
-        ] {
-            let err = remote.key(url).unwrap_err();
-            assert!(err.contains("bound to host"), "{err}");
-        }
-    }
-
-    #[test]
-    fn ssh_key_problems_are_auth_errors() {
-        let (mut v, key, _kh) = ssh_vol(&crate::known_hosts::tests::ed25519(1));
-        fs::write(&key, "ssh-ed25519 AAAA me@host\n").unwrap();
-        let pusher = v.pusher("origin", Arc::new(NullSink));
-        let remote = pusher.auth.ssh_remote().unwrap();
-        let err = remote.key(SSH_URL).unwrap_err();
-        assert!(err.contains("no private key"), "{err}");
-        assert!(err.contains(&key.display().to_string()), "{err}");
-        fs::remove_file(&key).unwrap();
-        assert!(
-            remote
-                .key(SSH_URL)
-                .unwrap_err()
-                .contains("reading credentials")
-        );
-        v.settings.remotes.pushed_mut()[0].ssh_key = None;
-        let pusher = v.pusher("origin", Arc::new(NullSink));
-        let err = pusher.auth.ssh_remote().unwrap().key(SSH_URL).unwrap_err();
-        assert!(err.contains("agentfsSshKey is not set"), "{err}");
-    }
-
-    #[test]
-    fn host_key_verdicts() {
-        use crate::known_hosts::tests::{ecdsa, ed25519};
-        let trusted = ed25519(1);
-        let (v, _key, kh) = ssh_vol(&trusted);
-        let pusher = v.pusher("origin", Arc::new(NullSink));
-        let hash = [7u8; 32];
-        let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
-        pusher
-            .check_host_key("git.example", Some(&trusted), Some(&hash))
-            .unwrap();
-        pusher
-            .check_host_key("GIT.example", Some(&trusted), None)
-            .unwrap();
-        let refused = |hostname: &str, raw: Option<&[u8]>| {
-            pusher
-                .check_host_key(hostname, raw, Some(&hash))
-                .unwrap_err()
-        };
-        let common = |err: &str, key_type: &str| {
-            for part in [
-                &kh.display().to_string(),
-                "[git.example]:2222",
-                key_type,
-                &fingerprint,
-                "ssh-keyscan -p 2222 git.example",
-            ] {
-                assert!(err.contains(part), "{part:?} missing from {err}");
-            }
-        };
-        // A changed key of the same type.
-        let err = refused("git.example", Some(&ed25519(2)));
-        common(&err, "ssh-ed25519");
-        assert!(err.contains("does not match"), "{err}");
-        // A key type known_hosts does not list.
-        let err = refused("git.example", Some(&ecdsa(1)));
-        common(&err, "ecdsa-sha2-nistp256");
-        assert!(err.contains("lists only ssh-ed25519"), "{err}");
-        // Revoked.
-        let mut text = fs::read_to_string(&kh).unwrap();
-        text.push_str(&format!(
-            "\n@revoked {}\n",
-            crate::known_hosts::tests::line("*", &trusted)
-        ));
-        fs::write(&kh, text).unwrap();
-        let err = refused("git.example", Some(&trusted));
-        common(&err, "ssh-ed25519");
-        assert!(err.contains("@revoked"), "{err}");
-        // Unknown: the file names another host.
-        fs::write(
-            &kh,
-            crate::known_hosts::tests::line("[otherhost]:2222", &trusted),
-        )
-        .unwrap();
-        let err = refused("git.example", Some(&trusted));
-        common(&err, "ssh-ed25519");
-        assert!(err.contains("unknown"), "{err}");
-        // Unreadable.
-        fs::remove_file(&kh).unwrap();
-        let err = refused("git.example", Some(&trusted));
-        assert!(err.contains("reading known_hosts"), "{err}");
-        assert!(err.contains(&kh.display().to_string()), "{err}");
-        // Another host than the push URL's, and no raw key.
-        let err = refused("evil.example", Some(&trusted));
-        assert!(err.contains("not \"git.example\""), "{err}");
-        let err = refused("git.example", None);
-        assert!(err.contains("no host key"), "{err}");
-    }
-
-    #[test]
-    fn host_key_check_needs_an_ssh_remote() {
-        let remote_dir = tempfile::tempdir().unwrap();
-        let v = Vol::new(
-            "vol",
-            &[("origin", &remote_dir.path().display().to_string())],
-        );
-        let pusher = v.pusher("origin", Arc::new(NullSink));
-        assert!(pusher.auth.ssh().is_none());
-        assert!(
-            pusher
-                .check_host_key("h", Some(&crate::known_hosts::tests::ed25519(1)), None)
-                .is_err()
-        );
     }
 
     mod lfs {

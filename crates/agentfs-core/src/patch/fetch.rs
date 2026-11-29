@@ -14,7 +14,7 @@
 //! at its next progress callback and the caller goes on with the inbox refs
 //! it already has; libgit2's connect and I/O timeouts
 //! (`history::init_git`) bound how long the abandoned thread can
-//! linger. Authentication is the push's ([`crate::remote_auth`]): the
+//! linger. Authentication is the push's ([`agentfs_transport::remote_auth`]): the
 //! remote's credentials, SSH key and known hosts, for its push URL.
 
 use std::collections::BTreeSet;
@@ -29,9 +29,9 @@ use git2::{AutotagOption, ErrorCode, FetchOptions, FetchPrune, Repository};
 use super::{approved_prefix, inbox_prefix};
 use crate::config::RemoteSettings;
 use crate::history::init_git;
-use crate::remote_auth::{AuthState, RemoteAuth};
 use agentfs_contracts::replication::PushFailureKind;
 use agentfs_transport::failure::{classify, redact_url};
+use agentfs_transport::remote_auth::{AuthState, RemoteAuth};
 
 /// How one fetch went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +124,7 @@ fn fetch_now(
         format!("+{prefix}*:{prefix}*"),
         format!("+{approved}*:{approved}*"),
     ];
-    let auth = RemoteAuth::new(remote);
+    let auth = RemoteAuth::new(&remote.spec());
     let state = AuthState::new();
     let _scope = auth.ssh_scope(&state);
     #[expect(
@@ -143,7 +143,10 @@ fn fetch_now(
         let mut options = FetchOptions::new();
         options
             .remote_callbacks(callbacks)
-            .proxy_options(crate::proxy::git_options(remote.proxy.as_ref(), url))
+            .proxy_options(agentfs_transport::proxy::git_options(
+                remote.proxy.as_ref(),
+                url,
+            ))
             .prune(FetchPrune::Off)
             .update_fetchhead(false)
             .download_tags(AutotagOption::None);
@@ -213,4 +216,49 @@ fn fetch_now(
 /// `message` without the URL's userinfo.
 fn scrub(message: &str, url: &str) -> String {
     agentfs_transport::failure::scrub_userinfo(message, url)
+}
+
+/// The fetch over agentfs's SSH transport, against the in-process SSH
+/// server that runs the real git.
+#[cfg(all(test, feature = "ssh"))]
+mod over_ssh {
+    use std::time::Duration;
+
+    use agentfs_contracts::replication::PushFailureKind;
+    use agentfs_transport::ssh_transport::test_server::{Fixture, Mode, TestServer, ed25519};
+    use git2::Repository;
+
+    use super::fetch_inbox;
+    use crate::config::RemoteSettings;
+
+    #[test]
+    fn the_patch_queue_fetches_its_inbox_over_ssh() {
+        let f = Fixture::new();
+        let client = ed25519(1);
+        let server = TestServer::start(ed25519(9), vec![client.public_key().clone()], Mode::Git);
+        let spec = f.remote(&server.url(&f.served), &client, &server.known_hosts_line());
+        f.push(&spec).0.unwrap();
+        let settings = RemoteSettings::of_spec(&spec);
+        let served = Repository::open_bare(&f.served).unwrap();
+        served
+            .reference(&crate::patch::inbox_ref("vol", 1), f.head, false, "a patch")
+            .unwrap();
+        let outcome = fetch_inbox(f.repo.path(), &settings, "vol", Duration::from_secs(60));
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.remote_inbox, 1);
+        assert_eq!(
+            f.repo
+                .refname_to_id(&crate::patch::inbox_ref("vol", 1))
+                .unwrap(),
+            f.head
+        );
+        // An untrusted host fails it the same way as a push.
+        let settings = RemoteSettings::of_spec(&f.remote(&server.url(&f.served), &client, ""));
+        let outcome = fetch_inbox(f.repo.path(), &settings, "vol", Duration::from_secs(60));
+        assert_eq!(
+            outcome.kind,
+            Some(PushFailureKind::UntrustedHost),
+            "{outcome:?}"
+        );
+    }
 }

@@ -1,5 +1,6 @@
 //! `GitRemote` against bare repositories on local paths: what a push sends,
-//! what a failed claim keeps, and [`check`]'s verdicts.
+//! what a failed claim keeps, and [`check`]'s verdicts; with the `ssh`
+//! feature, pushes over agentfs's SSH transport to an in-process server.
 
 use std::path::Path;
 
@@ -256,11 +257,13 @@ fn an_unreachable_remote_is_a_failure() {
 }
 
 #[test]
-fn check_admits_only_what_s1_builds() {
+fn check_refuses_secrets_in_urls_and_binds_every_transport() {
     for url in [
         "/srv/r.git",
         "file:///srv/r.git",
         "http://git.example/r.git",
+        "https://git.example/r.git",
+        "git://host/r.git",
     ] {
         assert_eq!(check(&spec(url)), Ok(()), "{url}");
     }
@@ -275,27 +278,235 @@ fn check_admits_only_what_s1_builds() {
             "{url}"
         );
     }
-    for url in [
-        "https://git.example/r.git",
-        "ssh://git@host/r.git",
-        "git@host:r.git",
-        "git://host/r.git",
-    ] {
-        assert!(
-            matches!(check(&spec(url)), Err(BindError::NotBuilt { .. })),
-            "{url}"
-        );
-    }
-    let mut with_files = spec("/srv/r.git");
+    let mut with_files = spec("https://git.example/r.git");
     with_files.files.credentials = Some("/run/secrets/origin".into());
-    assert!(matches!(
-        check(&with_files),
-        Err(BindError::NotBuilt { .. })
-    ));
-    let mut proxied = spec("http://git.example/r.git");
+    assert_eq!(check(&with_files), Ok(()));
+    let mut proxied = spec("https://git.example/r.git");
     proxied.proxy = Some(ProxySpec {
         url: "http://proxy:3128".into(),
         key: "http.proxy".into(),
     });
-    assert!(matches!(check(&proxied), Err(BindError::NotBuilt { .. })));
+    assert_eq!(check(&proxied), Ok(()));
+}
+
+/// The ssh remote `origin` at `url` with `files` set as `(key, path)`.
+fn ssh_spec(url: &str, files: &[(&str, &str)]) -> RemoteSpec {
+    let mut remote = spec(url);
+    for (key, path) in files {
+        let path = Some(std::path::PathBuf::from(path));
+        match *key {
+            "agentfsCredentials" => remote.files.credentials = path,
+            "agentfsSshKey" => remote.files.ssh_key = path,
+            "agentfsSshKeyPassphrase" => remote.files.ssh_key_passphrase = path,
+            "agentfsSshAgent" => remote.files.ssh_agent = path,
+            "agentfsKnownHosts" => remote.files.known_hosts = path,
+            other => panic!("{other}"),
+        }
+    }
+    remote
+}
+
+/// Each of the transport's rules, through `check`: the error, and the key
+/// its message names.
+#[test]
+fn check_refuses_each_connection_rule() {
+    let key = ("agentfsSshKey", "/k");
+    let hosts = ("agentfsKnownHosts", "/kh");
+    let connection = |remote: RemoteSpec| match check(&remote) {
+        Err(BindError::Connection(e)) => e,
+        other => panic!("{:?}: {other:?}", remote.push_url),
+    };
+    let ssh = "ssh://git@host/r.git";
+    let cases = [
+        (
+            ssh_spec("https://h/r.git", &[key]),
+            ConnectionError::SshOnly {
+                key: "remote.origin.agentfsSshKey".into(),
+            },
+        ),
+        (
+            ssh_spec("/srv/r.git", &[hosts]),
+            ConnectionError::SshOnly {
+                key: "remote.origin.agentfsKnownHosts".into(),
+            },
+        ),
+        (
+            ssh_spec("ssh://git@host:port/r.git", &[key, hosts]),
+            ConnectionError::SshUrl {
+                key: "remote.origin.url".into(),
+                value: "ssh://git@host:port/r.git".into(),
+            },
+        ),
+        (
+            ssh_spec(ssh, &[key, hosts, ("agentfsCredentials", "/c")]),
+            ConnectionError::SshCredentials {
+                key: "remote.origin.agentfsCredentials".into(),
+            },
+        ),
+        (
+            ssh_spec(ssh, &[hosts]),
+            ConnectionError::SshNoIdentity {
+                remote: "remote.origin".into(),
+            },
+        ),
+        (
+            ssh_spec(ssh, &[key, hosts, ("agentfsSshAgent", "/a")]),
+            ConnectionError::SshKeyAndAgent {
+                remote: "remote.origin".into(),
+            },
+        ),
+        (
+            ssh_spec(
+                ssh,
+                &[
+                    ("agentfsSshAgent", "/a"),
+                    hosts,
+                    ("agentfsSshKeyPassphrase", "/p"),
+                ],
+            ),
+            ConnectionError::SshPassphraseWithoutKey {
+                key: "remote.origin.agentfsSshKeyPassphrase".into(),
+                remote: "remote.origin".into(),
+            },
+        ),
+        (
+            ssh_spec(ssh, &[key]),
+            ConnectionError::SshNeeds {
+                key: "remote.origin.agentfsKnownHosts".into(),
+            },
+        ),
+    ];
+    for (remote, want) in cases {
+        assert_eq!(connection(remote), want);
+    }
+    // A password in an ssh URL is the URL's secret, refused first.
+    assert!(matches!(
+        check(&ssh_spec("ssh://git:pw@host/r.git", &[key, hosts])),
+        Err(BindError::Userinfo { .. })
+    ));
+    assert_eq!(
+        connection::check_keyed(
+            &ssh_spec("ssh://git:pw@host/r.git", &[key, hosts]),
+            "remote.origin.pushurl"
+        ),
+        Err(ConnectionError::SshPassword {
+            key: "remote.origin.pushurl".into()
+        })
+    );
+    let complete = ssh_spec(ssh, &[key, hosts]);
+    if cfg!(feature = "ssh") {
+        assert_eq!(check(&complete), Ok(()));
+    } else {
+        assert_eq!(
+            connection(complete),
+            ConnectionError::SshUnsupported {
+                key: "remote.origin.url".into()
+            }
+        );
+    }
+}
+
+/// `GitRemote` over agentfs's SSH transport, against the in-process SSH
+/// server that runs the real git.
+#[cfg(feature = "ssh")]
+mod ssh {
+    use super::*;
+    use crate::ssh_transport::test_server::{Fixture, Mode, TestServer, ed25519};
+
+    /// `f`'s store bound to `remote`, with a scratch area beside it.
+    fn bind(f: &Fixture, remote: &RemoteSpec) -> GitRemote {
+        GitRemote::bind(f.repo.path(), &f.dir.path().join("scratch"), remote).unwrap()
+    }
+
+    fn served_ref(f: &Fixture, name: &RemoteRef) -> Option<Oid> {
+        remote_ref(&f.served, name.as_str())
+    }
+
+    #[test]
+    fn carried_refs_are_pushed_with_the_remotes_key() {
+        let f = Fixture::new();
+        let client = ed25519(1);
+        let server = TestServer::start(ed25519(9), vec![client.public_key().clone()], Mode::Git);
+        let remote = f.remote(&server.url(&f.served), &client, &server.known_hosts_line());
+        let mut git = bind(&f, &remote);
+        let published = RemoteRef::published(&PublishedName::parse("main").unwrap());
+        let report = git
+            .push(&[ff(root_ref(), f.head), ff(published.clone(), f.head)])
+            .unwrap();
+        assert_eq!(
+            report,
+            PushReport::Sent(vec![
+                (root_ref(), Applied::Created),
+                (published.clone(), Applied::Created)
+            ])
+        );
+        assert_eq!(served_ref(&f, &root_ref()), Some(f.head));
+        assert_eq!(served_ref(&f, &published), Some(f.head));
+        assert_eq!(
+            server.offered(),
+            [crate::ssh_transport::test_server::fingerprint(
+                client.public_key()
+            )]
+        );
+        // The owner of a commit only the remote holds: fetched over SSH.
+        let served = Repository::open_bare(&f.served).unwrap();
+        let other = uuid::Uuid::from_u128(7);
+        let theirs = commit(
+            &served,
+            Some(f.head),
+            &format!("x\n\n{VOLUME_ID_TRAILER}: {other}\n"),
+        );
+        served
+            .reference(root_ref().as_str(), theirs, true, "another writer")
+            .unwrap();
+        assert_eq!(
+            git.owner_of(&root_ref(), id(theirs)).unwrap(),
+            TipOwner::Volume(VolumeId(other))
+        );
+    }
+
+    #[test]
+    fn an_unknown_host_key_is_refused_before_any_key_is_offered() {
+        let f = Fixture::new();
+        let client = ed25519(1);
+        let server = TestServer::start(ed25519(9), vec![client.public_key().clone()], Mode::Git);
+        let wrong = format!(
+            "[127.0.0.1]:{} {}",
+            server.port,
+            ed25519(8).public_key().to_openssh().unwrap()
+        );
+        let remote = f.remote(&server.url(&f.served), &client, &wrong);
+        let mut git = bind(&f, &remote);
+        match git.push(&[ff(root_ref(), f.head)]) {
+            Err(RemoteError::Failed { kind, message }) => {
+                assert_eq!(kind, PushFailureKind::UntrustedHost, "{message}");
+                assert!(message.contains("does not match"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(server.offered().is_empty(), "{:?}", server.offered());
+        assert!(server.log.lock().unwrap().commands.is_empty());
+        assert_eq!(served_ref(&f, &root_ref()), None);
+    }
+
+    #[test]
+    fn a_refused_key_is_an_auth_failure() {
+        let f = Fixture::new();
+        let server =
+            TestServer::start(ed25519(9), vec![ed25519(1).public_key().clone()], Mode::Git);
+        let remote = f.remote(
+            &server.url(&f.served),
+            &ed25519(2),
+            &server.known_hosts_line(),
+        );
+        let mut git = bind(&f, &remote);
+        match git.push(&[ff(root_ref(), f.head)]) {
+            Err(RemoteError::Failed { kind, message }) => {
+                assert_eq!(kind, PushFailureKind::Auth, "{message}");
+                assert!(!message.contains("***"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(served_ref(&f, &root_ref()), None);
+    }
 }

@@ -42,8 +42,8 @@ use std::path::{Path, PathBuf};
 
 use super::LfsError;
 use crate::config::{RemoteSettings, Settings};
-use crate::remote_url::{self, Transport};
 use agentfs_transport::failure::redact_url;
+use agentfs_transport::remote_url::{self, Transport};
 
 /// Which way objects move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +281,7 @@ fn auth_for(remote: &RemoteSettings, url: &str) -> EndpointAuth {
     if let Some(password) = remote_url::url_password(url) {
         return EndpointAuth::Url {
             username: remote_url::url_username(url)
-                .unwrap_or(crate::credentials::DEFAULT_USERNAME)
+                .unwrap_or(agentfs_transport::credentials::DEFAULT_USERNAME)
                 .to_owned(),
             password,
         };

@@ -11,7 +11,7 @@
 //! ```
 //!
 //! agentfs runs it over its own SSH transport
-//! ([`crate::ssh_transport::run_command`], `ssh` feature), bound to the
+//! ([`agentfs_transport::ssh_transport::run_command`], `ssh` feature), bound to the
 //! push URL's host and port with the remote's known_hosts, key or agent
 //! and user, the host checked before any key is offered. The path is the
 //! SSH URL's, without a leading `/`, sent unquoted as git-lfs sends it; a
@@ -27,8 +27,8 @@ use serde::Deserialize;
 
 use super::LfsError;
 use super::endpoint::Direction;
-use crate::remote_url::{self, Transport};
 use agentfs_contracts::replication::PushFailureKind;
+use agentfs_transport::remote_url::{self, Transport};
 
 /// The most output read from `git-lfs-authenticate`.
 pub const MAX_RESPONSE: usize = 64 << 10;
@@ -205,9 +205,9 @@ pub(crate) fn authenticate(
     path: &str,
     direction: Direction,
 ) -> Result<Authentication, LfsError> {
-    use crate::remote_auth::{AuthState, RemoteAuth};
+    use agentfs_transport::remote_auth::{AuthState, RemoteAuth};
     let command = command_for(path, direction)?;
-    let auth = RemoteAuth::new(remote);
+    let auth = RemoteAuth::new(&remote.spec());
     let Some(ssh) = auth.ssh_remote() else {
         return Err(LfsError::local(format!(
             "remote {} is not an SSH remote",
@@ -217,23 +217,24 @@ pub(crate) fn authenticate(
     let state = AuthState::new();
     let name = &remote.name;
     let shown = agentfs_transport::failure::redact_url(ssh_url);
-    let output = crate::ssh_transport::run_command(ssh, &state, ssh_url, &command, MAX_RESPONSE)
-        .map_err(|e| {
-            let kind = if state.host_key_failure().is_some() {
-                PushFailureKind::UntrustedHost
-            } else if state.auth_failed() {
-                PushFailureKind::Auth
-            } else {
-                PushFailureKind::Unreachable
-            };
-            let why = state
-                .host_key_failure()
-                .unwrap_or_else(|| e.message().to_owned());
-            LfsError::new(
-                kind,
-                format!("running git-lfs-authenticate over {shown} (remote {name}): {why}"),
-            )
-        })?;
+    let output =
+        agentfs_transport::ssh_transport::run_command(ssh, &state, ssh_url, &command, MAX_RESPONSE)
+            .map_err(|e| {
+                let kind = if state.host_key_failure().is_some() {
+                    PushFailureKind::UntrustedHost
+                } else if state.auth_failed() {
+                    PushFailureKind::Auth
+                } else {
+                    PushFailureKind::Unreachable
+                };
+                let why = state
+                    .host_key_failure()
+                    .unwrap_or_else(|| e.message().to_owned());
+                LfsError::new(
+                    kind,
+                    format!("running git-lfs-authenticate over {shown} (remote {name}): {why}"),
+                )
+            })?;
     match output.status {
         Some(0) => {}
         status => {
@@ -374,5 +375,225 @@ mod tests {
             Some("home/git/r.git")
         );
         assert_eq!(lfs_path("git@h:acme/r.git").as_deref(), Some("acme/r.git"));
+    }
+}
+
+/// `git-lfs-authenticate` over agentfs's SSH transport, against the
+/// in-process SSH server that runs the real git (moved from the transport's
+/// tests with it: they drive this engine's LFS client).
+#[cfg(all(test, feature = "ssh"))]
+mod over_ssh {
+    use std::fs;
+
+    use agentfs_contracts::replication::PushFailureKind;
+    use agentfs_transport::ssh_transport::test_server::{
+        Fixture, LfsAnswer, Mode, PrivateKey, TestServer, ed25519, openssh,
+    };
+
+    use crate::config::RemoteSettings;
+    use crate::lfs::fake::FakeLfs;
+    use crate::lfs::{Direction, ObjectCache, Pointer, transfer_for};
+
+    const REF: &str = "refs/heads/agentfs/vol";
+
+    fn settings() -> crate::config::Settings {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config"), "[agentfs]\n\tvolume = v\n").unwrap();
+        crate::config::Settings::load(dir.path()).unwrap()
+    }
+
+    fn answer(href: &str, expires_in: Option<u64>) -> LfsAnswer {
+        let mut json = serde_json::json!({
+            "href": href,
+            "header": {"Authorization": "RemoteAuth tok"},
+        });
+        if let Some(n) = expires_in {
+            json["expires_in"] = n.into();
+        }
+        LfsAnswer {
+            status: 0,
+            stdout: json.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    struct Lfs {
+        f: Fixture,
+        client: PrivateKey,
+        server: TestServer,
+        fake: FakeLfs,
+        cache: ObjectCache,
+    }
+
+    impl Lfs {
+        fn new() -> Self {
+            let f = Fixture::new();
+            let client = ed25519(1);
+            let server =
+                TestServer::start(ed25519(9), vec![client.public_key().clone()], Mode::Git);
+            let fake = FakeLfs::start();
+            fake.with(|st| st.require_auth = Some("RemoteAuth tok".into()));
+            let cache = ObjectCache::open(f.dir.path().join("lfs")).unwrap();
+            Self {
+                f,
+                client,
+                server,
+                fake,
+                cache,
+            }
+        }
+
+        fn remote(&self) -> RemoteSettings {
+            let url = self.server.url(&self.f.served);
+            RemoteSettings::of_spec(&self.f.remote(
+                &url,
+                &self.client,
+                &self.server.known_hosts_line(),
+            ))
+        }
+
+        fn object(&self, content: &[u8]) -> Pointer {
+            let src = self.f.dir.path().join("src");
+            fs::write(&src, content).unwrap();
+            self.cache.insert_file(&src).unwrap()
+        }
+
+        fn path(&self) -> String {
+            self.f
+                .served
+                .display()
+                .to_string()
+                .trim_start_matches('/')
+                .to_owned()
+        }
+    }
+
+    #[test]
+    fn uploads_and_downloads_use_the_endpoint_it_names() {
+        let t = Lfs::new();
+        t.server.answer_lfs(answer(&t.fake.url(), Some(3600)));
+        let remote = t.remote();
+        let p = t.object(b"through git-lfs-authenticate");
+        let up = transfer_for(&settings(), &remote, Direction::Upload).unwrap();
+        assert!(
+            up.endpoint()
+                .describe()
+                .starts_with("git-lfs-authenticate over ssh://git@127.0.0.1:"),
+            "{}",
+            up.endpoint().describe()
+        );
+        assert_eq!(up.upload(&[p], &t.cache, REF).unwrap().uploaded, 1);
+        let batch = t
+            .fake
+            .seen()
+            .into_iter()
+            .find(|s| s.path.ends_with("/batch"))
+            .unwrap();
+        assert_eq!(batch.header("authorization"), Some("RemoteAuth tok"));
+        // The action on the endpoint's origin carries it too.
+        let put = t
+            .fake
+            .seen()
+            .into_iter()
+            .find(|s| s.method == "PUT")
+            .unwrap();
+        assert_eq!(put.header("authorization"), Some("RemoteAuth tok"));
+        let other = ObjectCache::open(t.f.dir.path().join("other")).unwrap();
+        let down = transfer_for(&settings(), &remote, Direction::Download).unwrap();
+        down.download(&p, &other, REF).unwrap();
+        assert!(other.contains(&p));
+        assert_eq!(
+            t.server.lfs_commands(),
+            [
+                format!("git-lfs-authenticate {} upload", t.path()),
+                format!("git-lfs-authenticate {} download", t.path()),
+            ]
+        );
+    }
+
+    #[test]
+    fn answers_are_reused_until_they_expire() {
+        let t = Lfs::new();
+        let remote = t.remote();
+        let objects: Vec<Pointer> = (0..101)
+            .map(|i| t.object(format!("object {i}").as_bytes()))
+            .collect();
+        // Expired at once: run again for each batch (two here).
+        t.server.answer_lfs(answer(&t.fake.url(), Some(0)));
+        let up = transfer_for(&settings(), &remote, Direction::Upload).unwrap();
+        up.upload(&objects, &t.cache, REF).unwrap();
+        assert_eq!(t.server.lfs_commands().len(), 2);
+        // A long expiry: once, for every later call.
+        t.server.answer_lfs(answer(&t.fake.url(), Some(3600)));
+        let up = transfer_for(&settings(), &remote, Direction::Upload).unwrap();
+        up.upload(&objects, &t.cache, REF).unwrap();
+        up.upload(&objects, &t.cache, REF).unwrap();
+        assert_eq!(t.server.lfs_commands().len(), 3);
+        // No expiry: once per upload (a push attempt).
+        t.server.answer_lfs(answer(&t.fake.url(), None));
+        let up = transfer_for(&settings(), &remote, Direction::Upload).unwrap();
+        up.upload(&objects, &t.cache, REF).unwrap();
+        up.upload(&objects, &t.cache, REF).unwrap();
+        assert_eq!(t.server.lfs_commands().len(), 5);
+    }
+
+    #[test]
+    fn failures_are_classified() {
+        let t = Lfs::new();
+        let p = t.object(b"x");
+        // No git-lfs-authenticate on the server (git-shell's answer).
+        let up = transfer_for(&settings(), &t.remote(), Direction::Upload).unwrap();
+        let err = up.upload(&[p], &t.cache, REF).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Refused, "{err}");
+        assert!(err.message.contains("unrecognized command"), "{err}");
+        assert!(err.message.contains("set remote.origin.lfsurl"), "{err}");
+        // Not JSON.
+        t.server.answer_lfs(LfsAnswer {
+            status: 0,
+            stdout: "Welcome!".into(),
+            stderr: String::new(),
+        });
+        let err = up.upload(&[p], &t.cache, REF).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Refused, "{err}");
+        // A wrong header: the LFS server's 401.
+        t.server.answer_lfs(LfsAnswer {
+            stdout: answer(&t.fake.url(), Some(3600))
+                .stdout
+                .replace("tok", "bad"),
+            ..answer(&t.fake.url(), Some(3600))
+        });
+        let err = up.upload(&[p], &t.cache, REF).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Auth, "{err}");
+        // A key the server refuses: auth, before any command.
+        let before = t.server.lfs_commands().len();
+        let mut remote = t.remote();
+        let other = ed25519(2);
+        let key = t.f.dir.path().join("other-id");
+        fs::write(&key, openssh(&other)).unwrap();
+        remote.ssh_key = Some(key);
+        let up = transfer_for(&settings(), &remote, Direction::Upload).unwrap();
+        let err = up.upload(&[p], &t.cache, REF).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Auth, "{err}");
+        assert_eq!(t.server.lfs_commands().len(), before);
+    }
+
+    #[test]
+    fn an_untrusted_host_never_sees_the_key() {
+        let t = Lfs::new();
+        t.server.answer_lfs(answer(&t.fake.url(), Some(3600)));
+        let p = t.object(b"x");
+        let url = t.server.url(&t.f.served);
+        let wrong = format!(
+            "[127.0.0.1]:{} {}",
+            t.server.port,
+            ed25519(7).public_key().to_openssh().unwrap()
+        );
+        let remote = RemoteSettings::of_spec(&t.f.remote(&url, &t.client, &wrong));
+        let up = transfer_for(&settings(), &remote, Direction::Upload).unwrap();
+        let err = up.upload(&[p], &t.cache, REF).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::UntrustedHost, "{err}");
+        assert!(t.server.offered().is_empty());
+        assert!(t.server.lfs_commands().is_empty());
+        assert!(t.fake.seen().is_empty());
     }
 }

@@ -120,17 +120,17 @@ impl Drop for Scope {
 }
 
 /// Registers the transport with libgit2. Called once, from
-/// [`crate::history::init_git`], before any remote is used.
+/// [`crate::init`], before any remote is used.
 pub(crate) fn register() {
     for scheme in SCHEMES {
         // SAFETY: git2 requires that `transport::register` not run while
         // this process creates a transport. It runs once, inside
-        // `init_git`'s `Once`, which every recording-engine path that opens
-        // a remote calls first, so no call returns before the registration
-        // has finished. Nothing else opens a remote: clippy refuses every
-        // git2 call that creates a transport (a remote, a clone, a
-        // submodule's clone or update; `clippy.toml`) but where an
-        // `#[expect]` marks a recording-engine site after `init_git`.
+        // `crate::init`'s `Once`, which every path that opens a remote
+        // calls first (the recording engine's through its `init_git`), so
+        // no call returns before the registration has finished. Nothing
+        // else opens a remote: clippy refuses every git2 call that creates
+        // a transport (a remote, a clone, a submodule's clone or update;
+        // `clippy.toml`) but where an `#[expect]` marks a site after it.
         #[expect(
             clippy::disallowed_methods,
             reason = "the one registration of a transport"
@@ -509,7 +509,7 @@ impl Stream {
 
 /// What a command run with [`run_command`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CommandOutput {
+pub struct CommandOutput {
     /// The exit status, if the server sent one.
     pub status: Option<u32>,
     pub stdout: Vec<u8>,
@@ -523,7 +523,7 @@ pub(crate) struct CommandOutput {
 /// offered, then the remote's key or agent, as the URL's user, within the
 /// transport's timeouts. More than `max_stdout` bytes of output is an
 /// error. Refusals are recorded in `state`, as for git commands.
-pub(crate) fn run_command(
+pub fn run_command(
     remote: &Arc<SshRemote>,
     state: &Arc<AuthState>,
     url: &str,
@@ -927,5 +927,7 @@ impl Drop for Stream {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_server;
 #[cfg(test)]
 mod tests;

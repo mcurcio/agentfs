@@ -526,12 +526,12 @@ fn real_main() -> Result<ExitCode> {
                         Err(e) => println!("           lfs: none ({e})"),
                     }
                     if let Some(proxy) = &r.proxy {
-                        let scope = if agentfs_core::proxy::git_uses_proxy(r.push_url()) {
+                        let scope = if agentfs_transport::proxy::git_uses_proxy(r.push_url()) {
                             "git and LFS"
                         } else {
                             "LFS only"
                         };
-                        println!("           proxy: {proxy}, {scope}");
+                        println!("           proxy: {} ({}), {scope}", proxy.url, proxy.key);
                     }
                 }
             }

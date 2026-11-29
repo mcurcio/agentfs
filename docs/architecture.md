@@ -201,8 +201,17 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 
 | Module | Role |
 |---|---|
-| `lib.rs` | Crate root: the module list and the process's libgit2 setup for remotes (`init`) |
-| `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer; `check`, the one verdict on whether a configured remote can be bound |
+| `lib.rs` | Crate root: the module list and the process's git setup for remotes (`init`: libgit2's, then the SSH transport's registration, once) |
+| `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer, each connection authenticated by `remote_auth.rs` through the remote's proxy; `check`, the one verdict on whether a configured remote can be bound (no secret in its URL, then `connection.rs`) |
+| `connection.rs` | The transport's rules for one remote, their one home: an SSH remote's known_hosts, key or agent and no password or token, and no SSH key on any other remote (`ConnectionError`), checked for both engines |
+| `remote_auth.rs` | Credentials and host-key checks for one remote, shared by the recording engine's push and patch fetch and by `GitRemote`, and the scope that hands an SSH remote to the transport |
+| `ssh_transport.rs` | `ssh` feature: agentfs's libgit2 subtransport for SSH URLs over russh: host key or certificate check before authentication, the key (decrypted) or ssh-agent identities, timeouts; `run_command` for `git-lfs-authenticate` |
+| `ssh_transport/test_server.rs` | Tests only (`test-util`, with `ssh`): an in-process russh server that runs the real git and answers `git-lfs-authenticate`, and a client fixture, shared by this crate's tests and the recording engine's |
+| `remote_url.rs` | Pure URL helpers: transport, host, port, userinfo, SSH path, as libgit2 sees them |
+| `proxy.rs` | `http.proxy` and `remote.<name>.proxy`: parsing, and libgit2's proxy options |
+| `credentials.rs` | Credential, SSH key and passphrase files for remotes |
+| `known_hosts.rs` | OpenSSH known_hosts parsing and matching, and `@cert-authority` host certificate checks |
+| `watched.rs` | Files re-read when their stat stamp changes: credentials, keys, known_hosts |
 | `claim.rs` | The branch rule's pure decider: `claim` (create or fast-forward, from the remote's value in the connection), shared by the recording engine's pushes and `GitRemote` |
 | `stop.rs` | A push's phase (idle, attempting, updating a local remote, finishing) under one lock, and cancelling it at shutdown: nothing is sent after the cancel, and a local push already updating the remote's pack and refs is waited for until it reports, at most `LOCAL_UPDATE_CAP`, never cut off |
 | `failure.rs` | A failed push's kind (`classify`) and a remote URL's userinfo taken out of what is shown (`redact_url`, `scrub_userinfo`) |
@@ -292,13 +301,6 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `push/lease.rs` | The recording engine's pure deciders beside the branch rule's claim (`agentfs_transport::claim`): `start_branch_moved` (the start-branch alarm) and `lease_claim` (what the operator's lease push may drop) |
 | `release.rs` | The one deletion decider: delete, keep or wait for a worktree, from its remotes mode, what each remote advertises, the journal's backlog, `onDelete` and a fork's status |
 | `push_size.rs` | Measuring a push's git pack against `agentfsMaxPushSize` before connecting, and the first-parent step that fits |
-| `remote_auth.rs` | Credentials and host-key checks for one remote, shared by push and patch fetch, and the scope that hands an SSH remote to the transport |
-| `ssh_transport.rs` | `ssh` feature: agentfs's libgit2 subtransport for SSH URLs over russh: host key or certificate check before authentication, the key (decrypted) or ssh-agent identities, timeouts |
-| `remote_url.rs` | Pure URL helpers: transport, host, port, userinfo, SSH path, as libgit2 sees them |
-| `proxy.rs` | `http.proxy` and `remote.<name>.proxy`: parsing, and libgit2's proxy options |
-| `credentials.rs` | Credential, SSH key and passphrase files for remotes |
-| `known_hosts.rs` | OpenSSH known_hosts parsing and matching, and `@cert-authority` host certificate checks |
-| `watched.rs` | Files re-read when their stat stamp changes: credentials, keys, known_hosts |
 | `repack.rs` | Periodic `git repack --geometric=2` of the history |
 | `checkpoint.rs` | Checkpoints: one change-line commit per intent (`refs/agentfs/<volume>/change-line`), with the head's tree and the patches landed since as parents, merged back into the branch by a two-parent marker |
 | `command.rs` | Running an operator's program without a shell: `PATH` only, its own process group killed at the deadline, input on stdin; the one runner of fork delivery's command method and the `patch-accept` hook |
@@ -536,7 +538,7 @@ journal.rs + pending/ ──▶ service.rs commit loop (every commitWindow)
                               volume.rs Committer ─▶ history.rs: blobs (lfs/ for large files),
                                                     trees, commit with Agentfs-Seq ─▶ branch
                           service.rs push loop per remote (every pushInterval)
-                              push.rs (+ lfs/upload.rs, remote_auth.rs) ─▶ remote
+                              push.rs (+ lfs/upload.rs, agentfs-transport) ─▶ remote
                           repack.rs (every repackInterval)
 ```
 
@@ -581,7 +583,7 @@ order:
    the remote ahead of its objects, up to `lfs.concurrenttransfers`
    at once (`lfs/pool.rs`), with objects over the remote's
    `agentfsMaxLfsObjectSize` refused first. A failure ends the attempt at
-   stage `lfs` with no ref pushed. The remote's proxy (`proxy.rs`), if
+   stage `lfs` with no ref pushed. The remote's proxy (agentfs-transport's `proxy.rs`), if
    set, carries these requests and libgit2's `http(s)` connections below;
 3. **refs**: the branch and the volume's `diverged/*` and `accepted/*`
    refs, never forced. In libgit2's push negotiation, from the branch's

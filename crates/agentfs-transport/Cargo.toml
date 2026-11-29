@@ -13,15 +13,51 @@ rank = "transport"
 [dependencies]
 # Replication's values and its Remote port, which this crate implements.
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
-# The process's one libgit2 setup, which `init` runs.
+# The process's one libgit2 setup, which `init` runs, and the server
+# timeouts the SSH transport applies.
 agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
+# known_hosts key blobs and hashed host names, credential files, and
+# OpenSSH private key headers.
+base64 = "0.23.1"
 # Pushes and owner reads. No default features: local, file:// and plain
-# http:// remotes need none; TLS and SSH are agentfs-core's `https` and `ssh`
-# features.
+# http:// remotes need none; TLS is the `https` feature, SSH this crate's
+# own transport (`ssh`).
 git2 = { version = "0.21.0", default-features = false }
+# SHA-1 for the HMAC-SHA1 of hashed known_hosts entries; pure Rust, no
+# dependencies.
+sha1_smol = "1"
+# SHA-256 fingerprints of host keys; pure Rust.
+sha2 = "0.11"
 thiserror = "2.0.21"
 # The volume id in a remote commit's trailer (`owner_of`).
 uuid = { version = "1", default-features = false, features = ["std"] }
+# The SSH transport (`ssh` feature): russh with ring, and the runtime that
+# drives one connection.
+russh = { version = "0.64", default-features = false, features = ["ring", "rsa"], optional = true }
+tokio = { version = "1.53", default-features = false, features = ["rt", "net", "time", "io-util"], optional = true }
+# The in-process SSH server of `test-util` (`ssh_transport::test_server`):
+# a temporary client repository.
+tempfile = { version = "3.27.0", optional = true }
 
 [dev-dependencies]
+# The in-process ssh-agent of the transport tests: a listening Unix socket.
+agentfs-os = { version = "0.1.0", path = "../agentfs-os" }
+# The in-process ssh-agent of the transport tests: its connection stream.
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
+# The in-process SSH server of the transport tests, which runs git.
+tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "net", "process", "io-util", "time", "macros"] }
+
+[features]
+# Push to https:// remotes: libgit2 with TLS (OpenSSL and the system trust
+# store).
+https = ["git2/https"]
+# Push to ssh:// and scp-like remotes through agentfs's own libgit2
+# subtransport on russh (ring for crypto; no OpenSSL or libssh2). Without
+# it an ssh remote is refused by `connection::check`.
+ssh = ["dep:russh", "dep:tokio"]
+# Test builds only: the in-process SSH server that runs the real git
+# (`ssh_transport::test_server`, with `ssh`), for other crates' tests over
+# SSH. It never turns `ssh` on: a test build without it keeps refusing ssh
+# remotes, as the binary does.
+test-util = ["dep:tempfile", "tokio?/rt-multi-thread", "tokio?/process"]

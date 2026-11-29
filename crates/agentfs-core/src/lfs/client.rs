@@ -21,7 +21,7 @@
 //! and the server gave the action no `Authorization` of its own. The
 //! headers a server gives an action are sent as given. Redirects are never
 //! followed; the remote's proxy (`remote.<name>.proxy`, else `http.proxy`,
-//! [`crate::proxy`]) carries every request, with `CONNECT`, and proxy
+//! [`agentfs_transport::proxy`]) carries every request, with `CONNECT`, and proxy
 //! environment variables are ignored.
 //!
 //! **Timeouts:** 30 s to connect; 5 minutes for a batch or verify request;
@@ -54,8 +54,8 @@ use super::pool;
 use super::ssh_auth::authenticate;
 use super::{LfsError, Pointer};
 use crate::config::{RemoteSettings, Settings};
-use crate::credentials::{Credential, CredentialFile};
 use agentfs_contracts::replication::PushFailureKind;
+use agentfs_transport::credentials::{Credential, CredentialFile};
 
 /// Without the `ssh` feature an SSH remote is misconfigured, so this is
 /// never reached; it fails closed all the same.
@@ -72,7 +72,7 @@ fn authenticate(
         remote.name
     )))
 }
-use crate::remote_url::{self, Transport};
+use agentfs_transport::remote_url::{self, Transport};
 
 /// The git-lfs media type of batch requests and responses.
 pub const MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
@@ -379,8 +379,12 @@ impl HttpTransfer {
             .proxy
             .as_ref()
             .map(|p| {
-                ureq::Proxy::new(&p.url)
-                    .map_err(|e| LfsError::local(format!("the proxy {p} cannot be used: {e}")))
+                ureq::Proxy::new(&p.url).map_err(|e| {
+                    LfsError::local(format!(
+                        "the proxy {} ({}) cannot be used: {e}",
+                        p.url, p.key
+                    ))
+                })
             })
             .transpose()?;
         Ok(Self {
@@ -1106,7 +1110,7 @@ pub(crate) fn agent(concurrency: usize, proxy: Option<ureq::Proxy>) -> ureq::Age
 /// retries, and std's `connect_timeout` too.
 ///
 /// The chain is ureq's `DefaultConnector` without the SOCKS warning
-/// (agentfs refuses SOCKS proxies, [`crate::proxy`]) and with the retry
+/// (agentfs refuses SOCKS proxies, [`agentfs_transport::proxy`]) and with the retry
 /// between TCP and TLS, so TLS reads through it as well. The connector
 /// API is ureq's `unversioned` module, outside its semver promise: an
 /// upgrade of ureq rechecks this chain against its `DefaultConnector`.

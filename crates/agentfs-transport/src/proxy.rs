@@ -16,25 +16,10 @@
 //! a user or password (proxy authentication is not supported), and
 //! `https://` or SOCKS proxies. A path or query is refused too.
 
-use std::fmt;
+use agentfs_contracts::replication::ProxySpec;
 
 /// The port a proxy URL without one uses, as in git.
 pub const DEFAULT_PORT: u16 = 1080;
-
-/// A remote's effective proxy, and the key it comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxySetting {
-    /// `http://host:port`.
-    pub url: String,
-    /// `http.proxy` or `remote.<name>.proxy`.
-    pub key: String,
-}
-
-impl fmt::Display for ProxySetting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({})", self.url, self.key)
-    }
-}
 
 /// Parses a proxy setting: `None` for an empty value (no proxy), else the
 /// normalised `http://host:port`, or why it is refused.
@@ -122,10 +107,7 @@ pub fn git_uses_proxy(url: &str) -> bool {
 /// proxy for an `https` URL, none for any other (plain `http`, SSH's own
 /// transport, local paths). Without a proxy, libgit2 uses none and reads
 /// no environment.
-pub(crate) fn git_options<'a>(
-    proxy: Option<&'a ProxySetting>,
-    url: &str,
-) -> git2::ProxyOptions<'a> {
+pub fn git_options<'a>(proxy: Option<&'a ProxySpec>, url: &str) -> git2::ProxyOptions<'a> {
     let mut options = git2::ProxyOptions::new();
     if let Some(proxy) = proxy
         && git_uses_proxy(url)
