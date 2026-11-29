@@ -2,11 +2,14 @@
 # (compose.remote.yaml, docs/docker.md), included from the volume's
 # operator settings file. Every key is in docs/configuration.md.
 #
-# Push is not built on tree volumes yet: the mount serves anyway and logs
-# each of these keys at every boot, one line per key:
+# The mount pushes the volume's history there, under
+# refs/agentfs/<volume>/v<major>/, and the root as the branch
+# agentfsRootBranch names. Push failures are logged on stderr (tree
+# PushFailed, ...); at every boot it logs
 #
-#   not built: remote.origin.url (push): this volume pushes to no remote yet; its history stays in the state area
+#   not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
 [remote "origin"]
 	url = http://git-server:8080/git/history.git
 	# The Compose secret `origin` (secrets/origin), at /run/secrets/origin.
 	agentfsCredentials = /run/secrets/origin
+	agentfsRootBranch = main

@@ -20,8 +20,11 @@
 #     root) with their writers' uids as owners;
 #   - `agentfs status` in the agentfs container refuses the tree volume,
 #     naming what is not built;
-#   - for compose-remote, the remote of config/remote is logged as not
-#     built (push), and nothing reaches the example git server;
+#   - for compose-remote, the remote of config/remote (HTTP with
+#     credentials) is mirrored, logged `(alarms)`: the example git server
+#     gets the volume's prefix root and the branch `main`
+#     (agentfsRootBranch), and after the stop's final push the prefix's
+#     root is the volume's last root commit;
 #   - stopping drains the volume (exit 0) and leaves nothing mounted on the
 #     host.
 # `compose` also kills the daemon with SIGKILL from the host: Docker
@@ -162,8 +165,20 @@ if out=$(in_agentfs agentfs status 2>&1); then
 fi
 assert_contains "$out" "not built" "agentfs status refuses the tree volume, naming what is not built"
 if [ "$EXAMPLE" = compose-remote ]; then
-  assert_contains "$(agentfs_logs)" "not built: remote.origin.url (push)" "the remote is logged as not built"
-  assert_eq "" "$(rgit for-each-ref)" "nothing reached the git server"
+  PREFIX_ROOT=refs/agentfs/$VOLUME/v0/root
+  assert_contains "$(agentfs_logs)" "not built: remote.origin.url (alarms)" "the remote is logged as mirrored, its failures only logged"
+  # Pushes run behind the saves: wait for the first to arrive.
+  deadline=$((SECONDS + 120))
+  until rgit rev-parse --verify --quiet "$PREFIX_ROOT" >/dev/null && rgit rev-parse --verify --quiet refs/heads/main >/dev/null; do
+    [ $SECONDS -lt $deadline ] || fail "the git server never got $PREFIX_ROOT and refs/heads/main: $(rgit for-each-ref); $(agentfs_logs | grep 'tree Push' || true)"
+    sleep 1
+  done
+  pass "the git server holds $PREFIX_ROOT and refs/heads/main"
+  assert_eq "$(rgit rev-parse "$PREFIX_ROOT")" "$(rgit rev-parse refs/heads/main)" "main is the volume's root"
+  if rgit for-each-ref --format='%(refname)' | grep -v -e "^refs/agentfs/$VOLUME/v0/" -e '^refs/notes/agentfs/'"$VOLUME"'/v0/' -e '^refs/heads/main$'; then
+    fail "the git server holds a ref outside the volume's prefix and its branch"
+  fi
+  pass "every ref on the git server is the volume's"
 fi
 
 if [ "$EXAMPLE" = compose ]; then
@@ -207,6 +222,11 @@ run)
 esac
 # A clean stop leaves history built through its last record.
 wait_content stopped_history final.txt final 5
+if [ "$EXAMPLE" = compose-remote ]; then
+  assert_contains "$(agentfs_logs)" "final push: origin: " "the stop made its final push"
+  assert_eq "$(stopped_history rev-parse root)" "$(rgit rev-parse "$PREFIX_ROOT")" \
+    "the git server's prefix root is the volume's last root commit"
+fi
 if grep -E " $(realpath -m "${MOUNT_DIR:-$EX/mnt}")/workspace " /proc/self/mountinfo; then
   fail "the mount is still on the host after stopping"
 fi

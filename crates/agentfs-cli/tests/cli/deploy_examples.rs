@@ -30,8 +30,9 @@ fn set(paths: &[&str]) -> BTreeSet<String> {
 
 /// The CSI example profile as the driver sets a volume up: `agentfs init
 /// --include <profile>.config`, then the profile's `.exclude` and
-/// `.attributes` installed into the tree state area. Its settings that tree
-/// volumes do not build are logged as not built, and its rules place paths.
+/// `.attributes` installed into the tree state area. Its remote is
+/// mirrored, the settings tree volumes do not build are logged as not
+/// built, and its rules place paths.
 #[test]
 fn the_csi_example_profile_loads() {
     let profiles = repo_root().join("deploy/csi/profiles");
@@ -68,16 +69,7 @@ fn the_csi_example_profile_loads() {
         .into_iter()
         .map(|gap| (gap.key, gap.capability.as_str().to_owned()))
         .collect();
-    for key in [
-        "agentfs.pushinterval",
-        "remote.origin.url",
-        "remote.origin.agentfscredentials",
-    ] {
-        assert!(
-            gaps.contains(&(key.to_owned(), "push".to_owned())),
-            "{key}: {gaps:?}"
-        );
-    }
+    assert_mirrored(&gaps);
 
     let rules = rule_set(&agentfs_engine::tree_actor::rules_dir(&state));
     let kept = ["notes.md", "src/main.rs"];
@@ -252,19 +244,29 @@ fn the_sidecar_rules_place_paths_on_the_tree_engine() {
     assert_eq!(recorded(&placed, false), set(&dropped));
 }
 
+/// A profile or config whose remote `origin` is mirrored: its url logged
+/// `alarms` (pushes run, failures only logged), its credentials built and
+/// not listed, and `agentfs.pushInterval` not built (`push`).
+fn assert_mirrored(gaps: &BTreeSet<(String, String)>) {
+    assert!(
+        gaps.contains(&("remote.origin.url".to_owned(), "alarms".to_owned())),
+        "{gaps:?}"
+    );
+    assert!(
+        gaps.contains(&("agentfs.pushinterval".to_owned(), "push".to_owned())),
+        "{gaps:?}"
+    );
+    assert!(
+        !gaps
+            .iter()
+            .any(|(key, _)| key == "remote.origin.agentfscredentials"),
+        "{gaps:?}"
+    );
+}
+
 #[test]
-fn the_sidecar_settings_are_logged_as_not_built() {
-    let gaps = not_built("deploy/sidecar/config/config");
-    for key in [
-        "remote.origin.url",
-        "remote.origin.agentfscredentials",
-        "agentfs.pushinterval",
-    ] {
-        assert!(
-            gaps.contains(&(key.to_owned(), "push".to_owned())),
-            "{key}: {gaps:?}"
-        );
-    }
+fn the_sidecar_settings_mirror_origin() {
+    assert_mirrored(&not_built("deploy/sidecar/config/config"));
 }
 
 #[test]
@@ -316,12 +318,9 @@ fn the_hermes_rules_record_only_definitions() {
 }
 
 #[test]
-fn the_hermes_settings_log_the_remote_and_the_patch_source() {
+fn the_hermes_settings_mirror_the_remote_and_log_the_patch_source() {
     let gaps = not_built("deploy/examples/hermes/config");
-    assert!(
-        gaps.contains(&("remote.origin.url".to_owned(), "push".to_owned())),
-        "{gaps:?}"
-    );
+    assert_mirrored(&gaps);
     assert!(
         gaps.contains(&("agentfs.patchremote".to_owned(), "patches".to_owned())),
         "{gaps:?}"

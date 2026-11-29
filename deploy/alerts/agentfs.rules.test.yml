@@ -221,7 +221,7 @@ tests:
           - exp_labels: {severity: warning, job: agentfs, instance: pod-0, agentfs_volume: v, capability: push}
             exp_annotations:
               summary: "configured but not built yet: push (pod-0)"
-              description: "The volume's operator settings name 1 setting(s) of capability push, which tree volumes do not build yet: they do nothing. The volume keeps working. The mount's log has one \"not built:\" line per key; see docs/trees.md, \"Operator settings\"."
+              description: "The volume's operator settings name 1 setting(s) of capability push, which tree volumes do not build in full yet: alarms counts remotes whose pushes run but whose failures are only logged (tree Push... lines); any other does nothing. The volume keeps working. The mount's log has one \"not built:\" line per key; see docs/trees.md, \"Operator settings\"."
               runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/trees.md#operator-settings
     promql_expr_test:
       - expr: ALERTS{alertname="AgentfsNotBuilt"}

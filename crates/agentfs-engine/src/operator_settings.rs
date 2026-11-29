@@ -17,7 +17,6 @@ use agentfs_contracts::replication::{CredentialFiles, ProxySpec, RemoteSpec};
 use agentfs_os::fsutil::sync_dir;
 use agentfs_transport::connection::ConnectionError;
 use agentfs_transport::git_remote::{self, BindError};
-use agentfs_transport::remote_url::Transport;
 
 /// The operator settings file's name in the state area.
 pub const FILE: &str = "config";
@@ -29,6 +28,24 @@ pub const OVERLAY_LIMIT_KEY: &str = "agentfs.overlaylimit";
 /// `agentfs.overlayLimit` when unset: 32 MiB, about 40,000 unbuilt creates
 /// (a design choice; docs/trees.md, "History trails the files").
 pub const DEFAULT_OVERLAY_LIMIT: u64 = 32 << 20;
+
+/// The keys a mirrored remote's section is built for, lower-cased
+/// (`remote.<n>.` stripped), and `http.proxy`: [`OperatorSettings::remotes`]
+/// reads each, and [`classify`] answers `None` for it. A remote's `url` is
+/// not among them: [`OperatorSettings::not_built`] logs it as
+/// [`Capability::Alarms`] (docs/configuration.md, "Tree volumes: the
+/// operator settings file").
+pub const BUILT_KEYS: &[&str] = &[
+    "pushurl",
+    "agentfscredentials",
+    "agentfssshkey",
+    "agentfssshkeypassphrase",
+    "agentfssshagent",
+    "agentfsknownhosts",
+    "proxy",
+    "agentfsrootbranch",
+    "http.proxy",
+];
 
 /// The remotes the operator settings name ([`OperatorSettings::remotes`]):
 /// those a volume mirrors, and those left out with why.
@@ -66,16 +83,21 @@ pub enum Capability {
     Push,
     Patches,
     Lfs,
+    /// A mirrored remote: its pushes run, and their failures are logged,
+    /// never alarmed.
+    Alarms,
     Other,
 }
 
 impl Capability {
-    /// "push", "patches", "lfs", "other": the gauge's attribute value.
+    /// "push", "patches", "lfs", "alarms", "other": the gauge's attribute
+    /// value.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Push => "push",
             Self::Patches => "patches",
             Self::Lfs => "lfs",
+            Self::Alarms => "alarms",
             Self::Other => "other",
         }
     }
@@ -83,11 +105,13 @@ impl Capability {
     /// One plain sentence for the boot log.
     pub fn meaning(self) -> &'static str {
         match self {
-            Self::Push => {
-                "this volume pushes to no remote yet; its history stays in the state area"
-            }
+            Self::Push => "tree volumes do not build this push setting: nothing is pushed by it",
             Self::Patches => "queued patches are not applied",
             Self::Lfs => "large files are recorded as ordinary git blobs",
+            Self::Alarms => {
+                "pushes run; a failed, diverged or refused push is logged on stderr (tree \
+                 Push... lines), never alarmed"
+            }
             Self::Other => "tree volumes do not read this setting",
         }
     }
@@ -187,12 +211,31 @@ impl OperatorSettings {
             .collect()
     }
 
-    /// Every configured key [`classify`] does not call built, sorted by key,
-    /// one per key.
+    /// Every configured key tree volumes do not build in full, sorted by
+    /// key, one per key. Each `remote.<n>.url` is judged by
+    /// [`Self::remotes`]: a mirrored remote's is [`Capability::Alarms`] (its
+    /// pushes run, its failures are only logged), a left-out remote's
+    /// [`Capability::Push`]. Every other key by [`classify`].
     pub fn not_built(&self) -> Vec<NotBuilt> {
+        let mirrored: std::collections::BTreeSet<String> = self
+            .remotes()
+            .mirrored
+            .into_iter()
+            .map(|spec| spec.name.as_str().to_owned())
+            .collect();
         let mut found = std::collections::BTreeMap::new();
         for (key, value) in &self.entries {
-            if let Some(capability) = classify(key, value) {
+            let url_of = key
+                .strip_prefix("remote.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .filter(|(_, variable)| variable.eq_ignore_ascii_case("url"))
+                .map(|(name, _)| name);
+            let capability = match url_of {
+                Some(name) if mirrored.contains(name) => Some(Capability::Alarms),
+                Some(_) => Some(Capability::Push),
+                None => classify(key, value),
+            };
+            if let Some(capability) = capability {
                 found.entry(key.clone()).or_insert(capability);
             }
         }
@@ -207,7 +250,9 @@ impl OperatorSettings {
     /// `proxy` (else `http.proxy`; empty: none), then
     /// `agentfs_transport::git_remote::check`. `agentfsForkRemote = true`, a
     /// bad name, relative path, root branch or a refused check: left out.
-    /// Each value is the last set (git's rule).
+    /// Each value is the last set (git's rule). The one decision of which
+    /// remotes a volume mirrors: `Domains::stage` mirrors `mirrored`, and
+    /// [`Self::not_built`] reads the same answer.
     pub fn remotes(&self) -> Remotes {
         let mut sections: std::collections::BTreeMap<String, Vec<(String, String)>> =
             std::collections::BTreeMap::new();
@@ -383,12 +428,6 @@ fn remote_spec(
     };
     git_remote::check_keyed(&spec, &url_key)
         .map_err(|e| refused(refused_key(&e, &url_key), e.to_string()))?;
-    if let Some((key, what)) = waits_for_the_launchers(&spec, &url_key) {
-        return Err(refused(
-            key,
-            format!("remote {name}: {what} is not pushed to from tree volumes yet"),
-        ));
-    }
     Ok(spec)
 }
 
@@ -406,28 +445,6 @@ fn refused_key(e: &BindError, url_key: &str) -> String {
             ConnectionError::SshNoIdentity { remote } | ConnectionError::SshKeyAndAgent { remote },
         ) => remote.clone(),
         _ => url_key.to_owned(),
-    }
-}
-
-/// Until the launchers report their pushes (M4 S3, which deletes this
-/// gate): a remote the transport binds but that needs a credential file, a
-/// proxy, or a URL other than a local path, `file://` or plain `http://`,
-/// is left out, as before the transport could bind it, so no launcher
-/// pushes yet to the authenticated remotes CI, the deploy manifests and the
-/// examples configure. The key and what it needs, or `None`.
-fn waits_for_the_launchers(spec: &RemoteSpec, url_key: &str) -> Option<(String, &'static str)> {
-    let name = spec.name.as_str();
-    if let Some((key, _)) = spec.files.paths().first() {
-        return Some((format!("remote.{name}.{key}"), "a remote's credentials"));
-    }
-    if let Some(proxy) = &spec.proxy {
-        return Some((proxy.key.clone(), "a proxy"));
-    }
-    match agentfs_transport::remote_url::transport(&spec.push_url) {
-        Transport::Local | Transport::Http => None,
-        Transport::Https => Some((url_key.to_owned(), "an HTTPS remote")),
-        Transport::Ssh => Some((url_key.to_owned(), "an SSH remote")),
-        Transport::Other => Some((url_key.to_owned(), "this URL's transport")),
     }
 }
 
@@ -590,22 +607,25 @@ fn quoted(value: &str) -> String {
 
 /// Pure. `None` for `include.path` (structure) and for what tree volumes
 /// build (`agentfs.nested` = `exclude`, case-insensitive; `agentfs.overlaylimit`,
-/// whose value [`OperatorSettings::overlay_limit`] checks).
-/// The key is compared lower-cased (libgit2 lower-cases section and variable
-/// names). First match wins: `agentfs.lfsthreshold`, `lfs.*`,
-/// `remote.<n>.lfsurl`, `remote.<n>.lfspushurl`,
+/// whose value [`OperatorSettings::overlay_limit`] checks; every
+/// [`BUILT_KEYS`] key). The key is compared lower-cased (libgit2 lower-cases
+/// section and variable names). First match wins: `agentfs.lfsthreshold`,
+/// `lfs.*`, `remote.<n>.lfsurl`, `remote.<n>.lfspushurl`,
 /// `remote.<n>.agentfslfscredentials`, `remote.<n>.agentfsmaxlfsobjectsize`
-/// → Lfs; `agentfs.patch*`, `agentfspusher.*` → Patches; `remote.*`,
-/// `agentfs.pushinterval`, `agentfs.forkrefs`, `http.proxy` → Push;
-/// everything else → Other, `includeif.<c>.path` included (its target is
-/// never read).
-pub fn classify(key: &str, value: &str) -> Option<Capability> {
+/// → Lfs; `agentfs.patch*`, `agentfspusher.*` → Patches; `remote.<n>.url`,
+/// `remote.<n>.agentfsmaxblobsize`, `remote.<n>.agentfsmaxpushsize`,
+/// `remote.<n>.agentfspush`, `remote.<n>.agentfsforkremote`,
+/// `agentfs.pushinterval`, `agentfs.forkrefs` → Push (a mirrored remote's
+/// `url` is [`OperatorSettings::not_built`]'s to judge); every other
+/// `remote.<n>.<key>` (`fetch`, `push`, `mirror`, ...) and everything else →
+/// Other, `includeif.<c>.path` included (its target is never read).
+fn classify(key: &str, value: &str) -> Option<Capability> {
     let key = key.to_ascii_lowercase();
-    let remote_variable = |variable: &str| {
-        key.strip_prefix("remote.")
-            .and_then(|rest| rest.rsplit_once('.'))
-            .is_some_and(|(_, name)| name == variable)
-    };
+    let remote_variable = key
+        .strip_prefix("remote.")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .map(|(_, variable)| variable);
+    let remote_variable_is = |variable: &str| remote_variable == Some(variable);
     if key == "include.path" {
         return None;
     }
@@ -629,17 +649,29 @@ pub fn classify(key: &str, value: &str) -> Option<Capability> {
             "agentfsmaxlfsobjectsize",
         ]
         .into_iter()
-        .any(remote_variable)
+        .any(remote_variable_is)
     {
         return Some(Capability::Lfs);
     }
     if key.starts_with("agentfs.patch") || key.starts_with("agentfspusher.") {
         return Some(Capability::Patches);
     }
-    if key.starts_with("remote.")
+    if BUILT_KEYS.contains(&key.as_str())
+        || remote_variable.is_some_and(|variable| BUILT_KEYS.contains(&variable))
+    {
+        return None;
+    }
+    if [
+        "url",
+        "agentfsmaxblobsize",
+        "agentfsmaxpushsize",
+        "agentfspush",
+        "agentfsforkremote",
+    ]
+    .into_iter()
+    .any(remote_variable_is)
         || key == "agentfs.pushinterval"
         || key == "agentfs.forkrefs"
-        || key == "http.proxy"
     {
         return Some(Capability::Push);
     }
@@ -691,6 +723,8 @@ mod tests {
             mirrored,
             [
                 ("alpha", "/srv/a.git", None),
+                ("creds", "http://git.example/c.git", None),
+                ("tls", "https://git.example/t.git", None),
                 ("zed", "/srv/z.git", Some("main"))
             ]
         );
@@ -704,11 +738,9 @@ mod tests {
             [
                 ("bad branch", "remote.bad branch"),
                 ("branch", "remote.branch.agentfsRootBranch"),
-                ("creds", "remote.creds.agentfsCredentials"),
                 ("fork", "remote.fork.agentfsForkRemote"),
                 ("relative", "remote.relative.agentfsCredentials"),
                 ("ssh", "remote.ssh.agentfsKnownHosts"),
-                ("tls", "remote.tls.url"),
                 ("token", "remote.token.url"),
             ]
         );
@@ -734,12 +766,11 @@ mod tests {
             remotes
                 .mirrored
                 .iter()
-                .map(|r| r.name.as_str())
+                .map(|r| (r.name.as_str(), r.proxy.as_ref().map(|p| p.key.as_str())))
                 .collect::<Vec<_>>(),
-            ["b"]
+            [("a", Some("http.proxy")), ("b", None)]
         );
-        assert_eq!(remotes.mirrored[0].proxy, None);
-        assert_eq!(remotes.left_out[0].key, "http.proxy");
+        assert!(remotes.left_out.is_empty(), "{:?}", remotes.left_out);
     }
 
     /// A volume's git directory, as `init` leaves it, and two rule files.
@@ -820,13 +851,44 @@ mod tests {
     #[test]
     fn each_family_has_its_capability() {
         let cases = [
+            // A remote's url is `not_built`'s to judge: `Push` here, for a
+            // remote left out.
+            ("remote.origin.url", "x", Some(Capability::Push)),
             (
-                "remote.origin.url",
-                "https://example.com/r.git",
+                "remote.origin.agentfsmaxblobsize",
+                "1m",
                 Some(Capability::Push),
             ),
-            ("remote.Origin.pushurl", "x", Some(Capability::Push)),
-            // The LFS rules come before `remote.*`.
+            (
+                "remote.origin.agentfsMaxPushSize",
+                "1m",
+                Some(Capability::Push),
+            ),
+            ("remote.origin.agentfspush", "false", Some(Capability::Push)),
+            (
+                "remote.origin.agentfsforkremote",
+                "true",
+                Some(Capability::Push),
+            ),
+            // The keys a mirrored remote is built for.
+            ("remote.Origin.pushurl", "x", None),
+            ("remote.origin.agentfscredentials", "/c", None),
+            ("remote.origin.agentfsSshKey", "/k", None),
+            ("remote.origin.agentfssshkeypassphrase", "/p", None),
+            ("remote.origin.agentfssshagent", "/a", None),
+            ("remote.origin.agentfsknownhosts", "/h", None),
+            ("remote.origin.proxy", "http://p", None),
+            ("remote.origin.agentfsRootBranch", "main", None),
+            ("http.proxy", "http://p", None),
+            // Git's own remote keys tree volumes do not read.
+            (
+                "remote.origin.fetch",
+                "+refs/*:refs/*",
+                Some(Capability::Other),
+            ),
+            ("remote.origin.push", "refs/*", Some(Capability::Other)),
+            ("remote.origin.mirror", "true", Some(Capability::Other)),
+            // The LFS rules come before the remote's.
             ("remote.origin.lfsurl", "x", Some(Capability::Lfs)),
             ("remote.origin.lfspushurl", "x", Some(Capability::Lfs)),
             (
@@ -846,7 +908,6 @@ mod tests {
             ("agentfspusher.x.right", "x", Some(Capability::Patches)),
             ("agentfs.pushinterval", "5m", Some(Capability::Push)),
             ("agentfs.forkrefs", "x", Some(Capability::Push)),
-            ("http.proxy", "http://p", Some(Capability::Push)),
             ("agentfs.nested", "exclude", None),
             ("agentfs.nested", "Exclude", None),
             ("agentfs.nested", "working-tree", Some(Capability::Other)),
@@ -856,6 +917,82 @@ mod tests {
         ];
         for (key, value, expected) in cases {
             assert_eq!(classify(key, value), expected, "{key}={value}");
+        }
+    }
+
+    /// A mirrored remote's url is logged `alarms`, a left-out remote's
+    /// `push`; the keys a remote is built for are not logged, whether it is
+    /// mirrored or not.
+    #[test]
+    fn a_remotes_url_is_alarms_when_mirrored_else_push() {
+        let settings = settings_of(
+            "[remote \"origin\"]\n\turl = /srv/o.git\n\tagentfsRootBranch = main\n\
+             \tpushurl = /srv/o.git\n\tfetch = +refs/*:refs/*\n\
+             [remote \"bad\"]\n\turl = /srv/b.git\n\tagentfsRootBranch = -x\n",
+        );
+        let not_built = |key: &str, capability| NotBuilt {
+            key: key.to_owned(),
+            capability,
+        };
+        assert_eq!(
+            settings.not_built(),
+            [
+                not_built("remote.bad.url", Capability::Push),
+                not_built("remote.origin.fetch", Capability::Other),
+                not_built("remote.origin.url", Capability::Alarms),
+            ]
+        );
+    }
+
+    /// Every [`BUILT_KEYS`] key has a row in docs/configuration.md's table
+    /// of the keys tree volumes build, and every row there is a
+    /// [`BUILT_KEYS`] key, `remote.<name>.url` (whose row says pushes run
+    /// and failures are logged, `alarms`) or [`OVERLAY_LIMIT_KEY`].
+    #[test]
+    fn every_built_key_has_a_row_in_the_configuration_reference() {
+        let doc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/configuration.md"),
+        )
+        .unwrap();
+        let section = doc
+            .split("\n### Tree volumes: the operator settings file\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n#").next())
+            .expect("docs/configuration.md has the section \"Tree volumes: the operator settings file\"");
+        let rows: Vec<(String, &str)> = section
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .filter_map(|line| {
+                let key = line.split('`').nth(1)?;
+                Some((key.to_ascii_lowercase(), line))
+            })
+            .collect();
+        let documented = |key: &str| rows.iter().any(|(k, _)| k == key);
+        for key in BUILT_KEYS {
+            let row = if key.contains('.') {
+                (*key).to_owned()
+            } else {
+                format!("remote.<name>.{key}")
+            };
+            assert!(
+                documented(&row),
+                "docs/configuration.md lacks a row for {row}"
+            );
+        }
+        let url = rows
+            .iter()
+            .find(|(k, _)| k == "remote.<name>.url")
+            .map(|(_, line)| *line)
+            .expect("docs/configuration.md lacks a row for remote.<name>.url");
+        assert!(url.contains("(alarms)"), "{url}");
+        for (key, line) in &rows {
+            let built = BUILT_KEYS
+                .iter()
+                .any(|built| key == built || key.strip_prefix("remote.<name>.") == Some(*built));
+            assert!(
+                built || key == "remote.<name>.url" || key == OVERLAY_LIMIT_KEY,
+                "a row for a key tree volumes do not build: {line}"
+            );
         }
     }
 
@@ -937,7 +1074,7 @@ mod tests {
             [
                 not_built("agentfs.patchremote", Capability::Patches),
                 not_built("remote.origin.lfsurl", Capability::Lfs),
-                not_built("remote.origin.url", Capability::Push),
+                not_built("remote.origin.url", Capability::Alarms),
             ]
         );
     }

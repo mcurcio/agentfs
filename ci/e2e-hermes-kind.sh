@@ -14,8 +14,9 @@
 #             of §10 as written there (the import records Hermes' files
 #             with their owners; .env, the databases, the logs and a
 #             nested repository are in the volume, not in history), then
-#             1, 2, 5 and 3; the remote and the patch source logged as not
-#             built (4); then a clean exit of only the sidecar under
+#             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
+#             source (not built) logged (4); then a clean exit of only the
+#             sidecar under
 #             running Hermes: it drains and waits for the kubelet's subPath
 #             binds, the pod turns NotReady, it is killed as the kubelet
 #             kills it at its grace, the restarted sidecar logs the not
@@ -28,8 +29,9 @@
 #   csi       Hermes and dind in one pod on an agentfs claim of the CSI
 #             driver (ci/hermes/k8s/csi-driver, ci/hermes/k8s/csi), on the
 #             tree engine: the volume's `agentfs host` in the node plugin;
-#             1, 2, 5 and 3; the remote and the patch source logged as not
-#             built (4); then a pod restart: the plugin starts a new host,
+#             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
+#             source (not built) logged (4); then a pod restart: the plugin
+#             starts a new host,
 #             which logs the not built lines again, Hermes reads the
 #             SOUL.md it had, and a new skill is recorded.
 #
@@ -38,7 +40,8 @@
 #
 # Needs docker, kind and kubectl (ci/install-kind.sh), a kind cluster
 # $KIND_CLUSTER (default agentfs-hermes) with the image agentfs:ci loaded.
-# No configuration reaches a remote: push is not built on tree volumes.
+# The Hermes settings' remote (deploy/examples/hermes/config) is mirrored,
+# and its pushes fail, logged on stderr: no git server answers it here.
 # The FUSE module must be loaded.
 
 . "$(dirname "$0")/lib.sh"
@@ -297,7 +300,7 @@ EOF
   grep -vE '^tree ' "$LOGS/migration.log" || true
   assert_contains "$migration" "hermes " "init created the volume"
   assert_contains "$migration" "mounted volume hermes at /mnt/hermes" "the Job mounted the volume and copied through it"
-  assert_contains "$migration" "not built: remote.origin.url (push): " "the Job's mount logged the remote as not built"
+  assert_contains "$migration" "not built: remote.origin.url (alarms): " "the Job's mount logged the remote it mirrors"
 
   step "the Hermes pod of docs/deployment.md"
   k scale deployment/agentfs-example --replicas=1
@@ -334,7 +337,7 @@ hermes_check_skill create-skill
 hermes_check_tool_edit
 hermes_check_exclusions
 
-step "4. the remote and the patch source are logged as not built"
+step "4. the remote and the patch source are logged at boot"
 hermes_check_not_built 1
 
 if [ "$MODE" = sidecar ]; then

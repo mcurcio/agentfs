@@ -25,4 +25,5 @@ mod cli_start;
 mod cli_telemetry;
 mod cli_verify;
 mod deploy_examples;
+mod launcher_mirror;
 mod serve_git_edges;

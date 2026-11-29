@@ -19,8 +19,10 @@
 #   (e) the writer's files, created through its fsGroup, are in the
 #       volume's history (`<base>/<pv>/state/history.git`, ref root), with
 #       Agentfs-Pod and Agentfs-Namespace trailers naming the pod;
-#   (f) the profile's remote is logged as not built at the host's boot, and
-#       the runner's git server never gets a ref;
+#   (f) the profile's remote (HTTP with credentials) is mirrored: logged
+#       `(alarms)` at the host's boot, and the runner's git server gets the
+#       volume's prefix root (refs/agentfs/<volume>/v0/root) at the
+#       volume's root commit, and no ref outside the prefix;
 #   (g) a second pod on the claim gets a FailedMount event: several pods on
 #       one volume are not built;
 #   (h) kill -9 of the volume's host: the plugin starts a new one, the
@@ -33,7 +35,8 @@
 #       Pending, each with a ProvisioningFailed event naming the refusal;
 #   (k) deleting the writer leaves no view of the volume on the node and no
 #       host; deleting the claim deletes the PV and keeps the volume's
-#       directory (csi.retained.json) and its history.
+#       directory (csi.retained.json) and its history; the git server's
+#       prefix root is the kept history's last root commit.
 #
 # Needs docker, kind and kubectl (ci/install-kind.sh), a kind cluster
 # $KIND_CLUSTER (default agentfs-csi) with the image agentfs:ci loaded,
@@ -226,10 +229,10 @@ wait_host() { # [old-pid] [seconds]
   pass "one host of $PV runs (pid $HOST_PID)"
 }
 
-# How many times the plugin's log has the host's not-built line for the
-# profile's remote: once per boot of the host under this plugin.
+# How many times the plugin's log has the host's line for the profile's
+# mirrored remote: once per boot of the host under this plugin.
 not_built_lines() {
-  plugin_log | grep -cF "[host $PV] not built: remote.origin.url (push): " || true
+  plugin_log | grep -cF "[host $PV] not built: remote.origin.url (alarms): " || true
 }
 
 # The node's mounts whose source is the volume's view (agentfs:<volume>).
@@ -427,13 +430,23 @@ if plugin_log | grep "process id is 0" >/dev/null; then
 fi
 pass "the host saw its callers' groups"
 
-step "(f) the profile's remote is logged as not built, and never reached"
+step "(f) the profile's remote is mirrored"
 BOOTS=$(not_built_lines)
-[ "$BOOTS" -ge 1 ] || fail "the host never logged: not built: remote.origin.url (push)"
-pass "the host's boot logged: not built: remote.origin.url (push)"
-refs=$(git ls-remote "$REMOTE")
-[ -z "$refs" ] || fail "the runner's git server got refs: $refs"
-pass "the runner's git server has no ref"
+[ "$BOOTS" -ge 1 ] || fail "the host never logged: not built: remote.origin.url (alarms)"
+pass "the host's boot logged: not built: remote.origin.url (alarms)"
+PREFIX_ROOT=refs/agentfs/$VOLUME/v0/root
+# Pushes run behind the saves: wait until the server's prefix root is the
+# volume's root commit.
+deadline=$((SECONDS + 120))
+until want=$(hgit rev-parse root) && [ "$(git --git-dir "$REMOTE" rev-parse --verify --quiet "$PREFIX_ROOT" 2>/dev/null)" = "$want" ]; do
+  [ $SECONDS -lt $deadline ] || fail "the runner's git server never held $PREFIX_ROOT at $(hgit rev-parse root): $(git ls-remote "$REMOTE"); $(plugin_log | grep -F "[host $PV] tree Push" || true)"
+  sleep 1
+done
+pass "the runner's git server holds $PREFIX_ROOT at the volume's root"
+if git ls-remote --refs "$REMOTE" | cut -f2 | grep -v -e "^refs/agentfs/$VOLUME/v0/" -e "^refs/notes/agentfs/$VOLUME/v0/"; then
+  fail "the runner's git server holds a ref outside the volume's prefix"
+fi
+pass "every ref on the runner's git server is under the volume's prefix"
 
 step "(g) a second pod on the claim is refused"
 kubectl apply -f ci/k8s-csi/apps/second.yaml
@@ -528,8 +541,7 @@ fi
 pass "the volume's directory is kept ($BASE/$PV/csi.retained.json)"
 assert_eq final "$(hgit show "$(file_rev final.txt)")" "the kept history has the final write"
 assert_contains "$(plugin_log)" "kept volume $PV at " "the plugin logged the kept volume"
-refs=$(git ls-remote "$REMOTE")
-[ -z "$refs" ] || fail "the runner's git server got refs: $refs"
-pass "the runner's git server still has no ref"
+assert_eq "$(hgit rev-parse root)" "$(git --git-dir "$REMOTE" rev-parse "$PREFIX_ROOT")" \
+  "the runner's git server's prefix root is the kept history's last root commit"
 
 step "e2e-csi passed"

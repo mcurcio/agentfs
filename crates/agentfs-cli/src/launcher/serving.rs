@@ -1,9 +1,11 @@
 //! What `mount` and `host` share once their flags are read (docs/trees.md,
 //! "Volume lifecycle"): the volume staged and its domains restored as one
 //! launcher through the service (`agentfs_service::Domains`), the view host
-//! started, each view's client detached as its view ends, and the drain at
-//! a stop (every client of the launcher ended, every view closed) until
-//! Volume releases. One channel
+//! started, each view's client detached as its view ends (a view at a
+//! mounted point holding a mirrored remote's credential refused before it
+//! mounts), the drain at a stop (every client of the launcher ended, every
+//! view closed) until Volume releases, and the mirrors' last push within
+//! the push grace. One channel
 //! carries every trigger of the loop; a [`Driver`] adds the command's own.
 //! It wires domains to adapters and decides nothing.
 
@@ -11,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use agentfs_contracts::clients::{Binding, ClientId};
 use agentfs_contracts::views::{MountOptions, MountPoint, ViewError, ViewId, Views};
@@ -18,7 +21,7 @@ use agentfs_contracts::volume::VolumeError;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_fuse::tree_view::{HostEvent, ViewHost};
-use agentfs_service::{Domains, Launcher, ServiceError, Unstaged};
+use agentfs_service::{CredentialUnderView, Domains, Launcher, ServiceError, Unstaged};
 use anyhow::{Context as _, Result, bail};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -103,6 +106,23 @@ pub(super) trait Driver<T> {
     fn own(&mut self, serving: &mut Serving<T>, trigger: T);
 }
 
+/// Why [`Serving::open`] mounted no view.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum OpenError {
+    /// A mirrored remote's credential file is at or under the mount point,
+    /// where the workload could read it.
+    #[error(
+        "remote {}'s {} {} is under the mount point, where the workload could read it: \
+         keep a remote's credentials outside every view",
+        .0.remote,
+        .0.key,
+        .0.path.display()
+    )]
+    Credential(CredentialUnderView),
+    #[error(transparent)]
+    View(#[from] ViewError),
+}
+
 /// A staged volume served: its domains, its view host, and each open view's
 /// client.
 pub(super) struct Serving<T> {
@@ -157,17 +177,24 @@ impl<T: Send + 'static> Serving<T> {
 impl<T> Serving<T> {
     /// Mounts `binding`'s view at `at`; its client is detached when it ends.
     /// Answers whether it was stacked over a stale mount (allowed by
-    /// `options.over_stale`), which it logs.
+    /// `options.over_stale`), which it logs. The one path both launchers
+    /// open a view through: a mount point a mirrored remote's credential
+    /// file is at or under ([`Domains::credentials_under`]) is refused
+    /// before anything is mounted.
     ///
     /// # Errors
     ///
-    /// The view host's refusal; the client stays attached.
+    /// [`OpenError::Credential`], or the view host's refusal; the client
+    /// stays attached.
     pub(super) fn open(
         &mut self,
         at: &Path,
         binding: Binding,
         options: MountOptions,
-    ) -> std::result::Result<(ViewId, bool), ViewError> {
+    ) -> std::result::Result<(ViewId, bool), OpenError> {
+        if let Some(credential) = self.domains.credentials_under(at) {
+            return Err(OpenError::Credential(credential));
+        }
         let client = binding.client.clone();
         let stacked = options.over_stale && matches!(mount_state(at), Ok(MountState::Stale { .. }));
         let view = self
@@ -286,12 +313,21 @@ impl<T> Serving<T> {
         }
     }
 
-    /// Once the loop has ended: the view host's workers stopped and joined.
+    /// Once the loop has ended: the view host's workers stopped and joined,
+    /// then the mirrors' stop before the domains drop
+    /// ([`Domains::stop_mirrors`]): every record appended built, one last
+    /// push within `push_grace` to each mirrored remote that does not hold
+    /// it, a `final push:` line per remote.
     ///
     /// # Errors
     ///
     /// A worker's failure, or the actor's stop.
-    pub(super) fn finish(self) -> Result<()> {
-        self.host.wait().context("serving tree views")
+    pub(super) fn finish(self, push_grace: Duration) -> Result<()> {
+        let Serving {
+            mut domains, host, ..
+        } = self;
+        let waited = host.wait().context("serving tree views");
+        domains.stop_mirrors(push_grace);
+        waited
     }
 }

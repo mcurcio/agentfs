@@ -8,7 +8,8 @@
 #   those listed in NOT_CAUSED (below, each with its reason);
 # - a promoted resource attribute (agentfs.volume) becomes a label;
 # - AgentfsNotBuilt goes pending or firing for a volume whose operator
-#   settings name a remote.
+#   settings name a remote (capability alarms: its pushes run, its
+#   failures are only logged).
 #
 # Needs PROMETHEUS (the prometheus binary, ci/install-prometheus.sh), curl,
 # jq, /dev/fuse and fusermount3. Runs as any user: the mount is
@@ -65,7 +66,9 @@ alert_active() { # alertname: pending or firing
 
 WORK=$(mktemp -d)
 STATE=$WORK/state
-printf '[remote "origin"]\n\turl = https://git.example.com/acme/history.git\n' >"$WORK/settings"
+# A local path that does not exist: mirrored on every build, each push
+# fails and is logged.
+printf '[remote "origin"]\n\turl = %s/absent.git\n' "$WORK" >"$WORK/settings"
 "$AGENTFS_BIN" --state "$STATE" init --volume alerts --include "$WORK/settings" >/dev/null
 mkdir "$WORK/mnt"
 
@@ -75,7 +78,7 @@ MOUNT_LOG=$WORK/mount.log
 MOUNT=$!
 on_exit 'kill "$MOUNT" "$PROM_PID" 2>/dev/null || true'
 wait_for 30 grep '^mounted volume alerts' "$MOUNT_LOG" || { cat "$MOUNT_LOG"; fail "the mount never served"; }
-assert_contains "$(cat "$MOUNT_LOG")" "not built: remote.origin.url (push): " "the mount logs the remote as not built"
+assert_contains "$(cat "$MOUNT_LOG")" "not built: remote.origin.url (alarms): " "the mount logs the remote as mirrored, its failures only logged"
 
 step "every metric the rules name is in Prometheus"
 # agentfs_volume is a label (the promoted agentfs.volume), checked below.
@@ -94,7 +97,7 @@ for name in $NAMES; do
 done
 
 step "a promoted resource attribute is a label"
-wait_for 30 has_series 'agentfs_not_built{agentfs_volume="alerts",capability="push",job="agentfs"}' ||
+wait_for 30 has_series 'agentfs_not_built{agentfs_volume="alerts",capability="alarms",job="agentfs"}' ||
   fail "no series labelled agentfs_volume and job: $(query agentfs_not_built)"
 pass "agentfs.volume became agentfs_volume; service.name became job"
 

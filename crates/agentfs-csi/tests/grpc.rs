@@ -345,7 +345,7 @@ async fn create_volume_refuses_what_it_does_not_support() {
         create_req("v", &[("profile", "p"), ("onDelete", "delete")]),
         Some(
             "onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, \
-             because its history is pushed nowhere yet",
+             because no remote is sure to hold all of its history",
         ),
     ));
     cases.push((

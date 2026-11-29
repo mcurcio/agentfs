@@ -37,7 +37,7 @@ use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
 use agentfs_engine::telemetry;
 use anyhow::{Context as _, Result};
 
-use super::serving::{self, Driver, Serving, Trigger};
+use super::serving::{self, Driver, OpenError, Serving, Trigger};
 use super::{context, found, guard, settings};
 use crate::otel::Identity;
 use crate::pod_args::PodArgs;
@@ -62,6 +62,11 @@ pub struct HostArgs {
     /// another name.
     #[arg(long, env = "AGENTFS_VOLUME")]
     pub volume: String,
+    /// How long a drained stop may spend on a last push of what is built
+    /// to each mirrored remote that lacks it; 0s skips it. A stop with
+    /// views open (exit 3) makes no last push.
+    #[arg(long, default_value = "5s", value_parser = agentfs_contracts::units::duration_arg)]
+    pub push_grace: std::time::Duration,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -155,7 +160,7 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
             EXIT_LEFT_OPEN
         }));
     }
-    let finished = serving.finish();
+    let finished = serving.finish(args.push_grace);
     drop(otel);
     finished?;
     Ok(if driver.malformed {
@@ -437,10 +442,9 @@ impl HostDriver {
             Err(e) => {
                 serving.domains.detach_all(&[client]);
                 let kind = match e {
-                    ViewError::Stale { .. } => RefusalKind::Stale,
-                    ViewError::MountFailed(_) | ViewError::UnknownSession => {
-                        RefusalKind::MountFailed
-                    }
+                    OpenError::View(ViewError::Stale { .. }) => RefusalKind::Stale,
+                    OpenError::View(ViewError::MountFailed(_) | ViewError::UnknownSession)
+                    | OpenError::Credential(_) => RefusalKind::MountFailed,
                 };
                 refused(kind, format!("mounting {}: {e}", request.at.display()))
             }

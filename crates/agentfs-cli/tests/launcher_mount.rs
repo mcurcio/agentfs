@@ -197,8 +197,9 @@ fn a_command_runs_in_the_mount() {
     assert_eq!(out.status.code(), Some(127), "{}", text(&out.stderr));
 }
 
-/// (b) A remote and a patch source in the operator settings: each logged
-/// as not built, and the view records anyway.
+/// (b) A remote and a patch source in the operator settings: the remote
+/// logged as mirrored with its failures only logged (`alarms`), the patch
+/// source as not built, and the view records anyway.
 #[test]
 #[ignore = "needs root and /dev/fuse: ci/fuse-tests.sh"]
 fn not_built_settings_are_logged_and_the_view_records() {
@@ -221,7 +222,7 @@ fn not_built_settings_are_logged_and_the_view_records() {
     let out = v.mount(&["--", "sh", "-c", &format!("echo c > {root}/c")]);
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
-    assert!(err.contains("not built: remote.o.url (push)"), "{err}");
+    assert!(err.contains("not built: remote.o.url (alarms)"), "{err}");
     assert!(
         err.contains("not built: agentfs.patchremote (patches)"),
         "{err}"
@@ -330,7 +331,7 @@ fn refuse_and_hold_leave_a_stale_mount_alone() {
     ]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let mut held = v.spawn(&["--on-stale-mount", "hold"]);
-    held.wait_for("not built: remote.o.url (push)");
+    held.wait_for("not built: remote.o.url (alarms)");
     held.wait_for("Holding until SIGTERM");
     assert_eq!(v.probe(&["--allow-stale"]), Some(0), "nothing was mounted");
     rustix::process::kill_process(

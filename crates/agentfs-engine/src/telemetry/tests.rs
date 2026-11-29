@@ -24,12 +24,14 @@ fn not_built_settings_are_counted_by_capability() {
     observe_process(
         &metrics.meter(scope()),
         &[
-            setting("remote.origin.url", Capability::Push),
-            setting("remote.origin.push", Capability::Push),
+            setting("remote.origin.url", Capability::Alarms),
+            setting("remote.backup.url", Capability::Push),
+            setting("agentfs.pushinterval", Capability::Push),
             setting("agentfs.patchremote", Capability::Patches),
         ],
     );
     let gauge = |capability| metrics.gauge_u64(names::NOT_BUILT, &[("capability", capability)]);
+    assert_eq!(gauge("alarms"), Some(1));
     assert_eq!(gauge("push"), Some(2));
     assert_eq!(gauge("patches"), Some(1));
     assert_eq!(gauge("lfs"), None);

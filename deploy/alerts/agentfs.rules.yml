@@ -178,9 +178,11 @@ groups:
           description: >-
             The volume's operator settings name {{ $value }} setting(s) of
             capability {{ $labels.capability }}, which tree volumes do not
-            build yet: they do nothing. The volume keeps working. The mount's
-            log has one "not built:" line per key; see docs/trees.md,
-            "Operator settings".
+            build in full yet: alarms counts remotes whose pushes run but
+            whose failures are only logged (tree Push... lines); any other
+            does nothing. The volume keeps working. The mount's log has one
+            "not built:" line per key; see docs/trees.md, "Operator
+            settings".
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/trees.md#operator-settings
       - alert: AgentfsHistoryUnverified
         expr: agentfs_history_unverified > 0

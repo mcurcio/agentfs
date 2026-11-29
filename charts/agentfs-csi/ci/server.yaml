@@ -2,8 +2,8 @@
 # f8 workflow): the images the job built, the chart's git server on the
 # cluster's default StorageClass with the chart's own random password, and
 # a profile naming it as a remote with the credentials the chart wires.
-# Push is not built on tree volumes yet: each volume's host logs the
-# remote as not built, and the job checks the server gets no ref of it.
+# Each volume's host pushes its prefix there (refs/agentfs/<volume>/v0/),
+# which the job checks.
 #
 # Not named *-values.yaml: chart-testing would take it for `ct install` in
 # the helm workflow too, where the server image is not loaded.

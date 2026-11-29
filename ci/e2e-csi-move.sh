@@ -4,7 +4,8 @@
 # volumes: a start class (`startFrom`) is refused, by design, until its
 # slice lands (docs/runbooks/moving.md says how an operator moves one by
 # hand). The driver comes from charts/agentfs-csi in this tree, with the
-# `ci` profile of ci/k8s-csi/driver, whose remote is logged as not built.
+# `ci` profile of ci/k8s-csi/driver, whose remote this job serves no git
+# server for: its pushes fail, logged (`tree PushFailed`) and retried.
 # Each line is one assertion:
 #
 #   a. a pod on worker A writes f: it is recorded in A's

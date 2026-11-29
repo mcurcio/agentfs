@@ -107,20 +107,54 @@ libgit2, which follows the includes, and:
 - warns `warning: operator settings: include <path> is missing` for an
   include that does not exist (git skips it);
 - logs, at every boot, one line per key whose capability tree volumes do
-  not build yet: `not built: <key> (<capability>): <meaning>`, with
-  `capability` one of `push` (`remote.*`, `agentfs.pushInterval`,
-  `agentfs.forkRefs`, `http.proxy`), `patches` (`agentfs.patch*`,
-  `agentfsPusher.*`), `lfs` (`agentfs.lfsThreshold`, `lfs.*`, a remote's
-  LFS keys) and `other` (every other key, but `agentfs.nested = exclude`
-  and the keys below, which tree volumes build). The
-  `agentfs.not_built{capability}` gauge counts them ([telemetry](telemetry.md)).
-  The mount serves anyway.
+  not build in full: `not built: <key> (<capability>): <meaning>`, with
+  `capability` one of `alarms` (a mirrored remote's `remote.<name>.url`:
+  its pushes run, and a failed, diverged or refused push is logged on
+  stderr, never alarmed), `push` (a left-out remote's `url`,
+  `agentfsMaxBlobSize`, `agentfsMaxPushSize`, `agentfsPush`,
+  `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`),
+  `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs`
+  (`agentfs.lfsThreshold`, `lfs.*`, a remote's LFS keys) and `other` (every
+  other key, a remote's `fetch`, `push` and `mirror` among them, but
+  `agentfs.nested = exclude` and the keys below, which tree volumes build).
+  The `agentfs.not_built{capability}` gauge counts them ([telemetry](telemetry.md)).
+  The mount serves anyway;
+- warns `warning: remote <name> is left out: <key> = "<value>": <why>` for
+  each remote with a `url` it does not push to: a bad name, a relative
+  credential path, a bad `agentfsRootBranch`, `agentfsForkRemote = true`
+  (forks' remotes are not built on tree volumes), or a URL, credential or
+  proxy the transport refuses (the URL shown without its password). The
+  volume serves anyway, and that remote's `url` is logged `push`;
+- refuses a view at a mount point that is, or holds, a mirrored remote's
+  credential file (`agentfsCredentials`, `agentfsSshKey`,
+  `agentfsSshKeyPassphrase`, `agentfsSshAgent`, `agentfsKnownHosts`): the
+  workload could read the secret. `mount` exits 1 before serving, naming
+  the remote, key and path; `host` refuses the open (`mount_failed`).
+
+The remotes are read at boot: a change takes effect at the next `mount` or
+host start. Each mirrored remote is pushed to in the background, never
+delaying a save, and gets one last push within `--push-grace` at a stop.
 
 `agentfs host` reads the file the same way. The keys tree volumes build:
 
 | Key | Type | Default | Meaning and validation |
 |---|---|---|---|
 | `agentfs.overlayLimit` | positive size | `32m` | Bounds each tree's overlay: the memory the actor holds for changes history has not built yet, estimated per changed entry ([trees](trees.md#history-trails-the-files)). Over it, a call that starts new work in that tree waits for the builder, as over the lag limit. Read at every mount and host; the last value set wins. A value that is not a positive size (`0`, `-1`, `x`) refuses the mount (exit 1) |
+| `remote.<name>.url` | URL or path | none: a section without one is no remote | A remote the volume mirrors: a path, `file://`, `http://`, `https://` or SSH URL (the last two need the binary's `https` and `ssh` features, [Transports](#transports)). Its pushes run; a failed, diverged or refused push is logged on stderr (`tree PushFailed`, `tree PushDiverged`, `tree PushRefused`, `tree PushHeldBy`, then `tree PushSettled` once it clears), never alarmed: logged `not built: remote.<name>.url (alarms)`. A URL with a password, or an `http(s)` URL with a user, leaves the remote out |
+| `remote.<name>.pushurl` | URL or path | `url` | Where pushes go; wins over `url`, as in git |
+| `remote.<name>.agentfsRootBranch` | branch name | unset: the volume's refs only | Also push the volume's root to `refs/heads/<value>` on this remote, created or fast-forwarded, never forced. A short branch name by git's rules; `HEAD`, a leading `-`, `refs/...`, `agentfs` and `agentfs/...` leave the remote out. A new value never deletes or moves the branch under the old one |
+| `remote.<name>.agentfsCredentials` | absolute path | none | HTTP and HTTPS only: a token or `username=`/`password=` lines, as for the recording engine ([HTTPS](#https-and-http-remotes)) |
+| `remote.<name>.agentfsSshKey` | absolute path | none | SSH only: the private key ([SSH](#ssh-remotes)); exactly one of this and `agentfsSshAgent` |
+| `remote.<name>.agentfsSshKeyPassphrase` | absolute path | none | SSH only, with `agentfsSshKey`: the key's passphrase |
+| `remote.<name>.agentfsSshAgent` | absolute path | none | SSH only: an ssh-agent's Unix socket |
+| `remote.<name>.agentfsKnownHosts` | absolute path | none | SSH only, and required there: the known_hosts file the host key is checked against |
+| `remote.<name>.proxy` | as `http.proxy`, or empty | `http.proxy` | This remote's HTTP proxy; empty: none ([Proxies](#proxies)) |
+| `http.proxy` | `http://host[:port]` or `host[:port]` | unset: no proxy | The proxy of every remote without its own `proxy` |
+
+A mirrored remote holds the volume's refs under
+`refs/agentfs/<volume>/v<major>/` (`root`, collision refs, rows) and its
+notes under `refs/notes/agentfs/<volume>/v<major>/`, beside the plain
+branch `agentfsRootBranch` names.
 
 ## `[agentfs]`
 
@@ -1021,7 +1055,7 @@ COMMAND once every view is up, with the mount's stdio and environment
 | `--threads N` | `AGENTFS_THREADS` | CPUs, 2 to 16 | `front` |
 | `--unmount-grace DURATION` | | `10s` | `front`: how long shutdown waits for the session to end |
 | `--workload-mount PATH[=DIR]` (repeatable) | `AGENTFS_WORKLOAD_MOUNTS` (comma-separated) | the mount point, and its bind mounts | `front`: where a workload sees the mount when not at the mount point (a container's `mountPath`; `=DIR` when it sees the tree's directory `DIR`, a `subPath`), so absolute `gitdir:` targets that `git worktree add` writes map exactly to nested repositories (see [recording](recording.md)); a front sends them to its history service |
-| `--push-grace DURATION` | | `5s` | `run`, `serve-history`: how long shutdown may spend on a last push of the final commit (one attempt per remote that lacks commits); `0s` skips it. A push to a path or `file://` remote already updating it is waited for up to 10 s more, so shutdown spends at most this + 10 s on pushes; keep this + 10 s + the final commit under the pod's `terminationGracePeriodSeconds`, or a kill can leave a ref lock in a local remote ([stuck-pushes.md](runbooks/stuck-pushes.md#at-shutdown)) |
+| `--push-grace DURATION` | | `5s` | `run`, `serve-history`, `mount`, `host`: how long shutdown may spend on a last push of the final commit (one attempt per remote that lacks commits; a tree volume's `mount` and `host`: of every record built, to each mirrored remote that does not hold it, printing `final push: <remote>: <outcome>`); `0s` skips it. A push to a path or `file://` remote already updating it is waited for up to 10 s more, so shutdown spends at most this + 10 s on pushes; keep this + 10 s + the final commit under the pod's `terminationGracePeriodSeconds`, or a kill can leave a ref lock in a local remote ([stuck-pushes.md](runbooks/stuck-pushes.md#at-shutdown)) |
 | `--listen ADDR` | `AGENTFS_HISTORY_LISTEN` | `<state>/meta/history/history.sock` | `serve-history`: `unix:<path>` or an absolute socket path |
 | `--shutdown-grace DURATION` | | `10s` | `serve-history`: how long shutdown waits for fronts' requests |
 | `--workload-attached` | | off | `serve-history`: a workload may be attached, so the patch queue is judged at start and not applied (see [patches](patches.md)) |
@@ -1201,9 +1235,11 @@ scheduling, listed in the [chart's README](../charts/agentfs-csi/README.md)),
 `agentfs-server` there is its credentials file, for a profile's
 `agentfsCredentials` ([helm.md](helm.md#the-git-server)). Each claim's
 tree volume (`<base>/<pv>/state`, its history in `state/history.git`)
-lives on the disk of the node that created it, for good. Push is not
-built on tree volumes: a profile's remotes and push settings are logged
-as not built.
+lives on the disk of the node that created it, for good. Each volume's
+host pushes to the remotes its profile mirrors ([tree volumes'
+settings](#tree-volumes-the-operator-settings-file)); `pushInterval` and
+the other push settings tree volumes do not build are logged as not
+built.
 
 **StorageClass parameters** (or a static PV's `volumeAttributes`, where unknown keys are refused too):
 
@@ -1211,7 +1247,7 @@ as not built.
 |---|---|---|
 | `profile` | required | the profile, a DNS label: CreateVolume runs `agentfs init --include <profile>.config` and installs `<profile>.exclude` and `<profile>.attributes`; a host installs them again each time it starts. A missing `<profile>.config` is `INVALID_ARGUMENT` |
 | `volumeName` | `{pvcNamespace}.{pvcName}.{pvName}`, else the PV name | the agentfs volume name; a template over `{pvcNamespace}`, `{pvcName}`, `{pvName}` that must contain `{pvName}` (`INVALID_ARGUMENT` otherwise): each claim is a volume of its own, and a claim deleted and created again is a new one. There is no `branch` parameter. In a static PV's attributes, a literal name (`volume` is the same key), default the volume handle; it must be the name the kept volume holds (`ALREADY_EXISTS` otherwise) |
-| `onDelete` | `retain` | `retain` only: DeleteVolume drains the volume and keeps its directory (`csi.json` becomes `csi.retained.json`). `delete` is refused, not built: a deleted claim's volume is kept, because its history is pushed nowhere yet |
+| `onDelete` | `retain` | `retain` only: DeleteVolume drains the volume and keeps its directory (`csi.json` becomes `csi.retained.json`). `delete` is refused, not built: a deleted claim's volume is kept, because no remote is sure to hold all of its history |
 | `startFrom` | none | refused, not built: a volume starts empty; moving a volume between nodes is not built ([runbooks/moving.md](runbooks/moving.md)) |
 | `workloadMounts` | none | refused, not built: tree volumes keep nested repositories untracked |
 | `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source: `profile`, `volumeName`, `onDelete`, `startFrom`, `branch` and `workloadMounts` are refused in it. Not a static PV attribute |

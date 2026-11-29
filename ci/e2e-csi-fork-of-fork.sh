@@ -13,7 +13,10 @@
 #      stays Pending, with a ProvisioningFailed event naming the refusal
 #      (`forks of forks are not built`), while the child keeps working: its
 #      save lands in the source;
-#   3. the runner's git server never gets a ref: nothing pushes.
+#   3. the source's host pushes: the runner's git server holds the source
+#      volume's prefix root (refs/agentfs/<volume>/v0/root) at the source's
+#      root commit, with the child's landed save, and no ref outside a
+#      volume's prefix.
 #
 # Needs kind, kubectl, the image agentfs:ci loaded into the cluster
 # $KIND_CLUSTER (default agentfs-fork-of-fork), and the git server from
@@ -234,9 +237,19 @@ until_ok 120 "the child's save lands in the source: the writer reads child.txt" 
   pod_reads writer child.txt "from the child"
 until_ok 120 "the source's history has child.txt" history_file_is child.txt "from the child"
 
-step "(3) nothing pushes"
-refs=$(git ls-remote "$REMOTE")
-[ -z "$refs" ] || fail "the runner's git server got refs: $refs"
-pass "the runner's git server has no ref"
+step "(3) the source's history reaches the remote"
+# Pushes run behind the saves: the source's root commit as a volume's
+# prefix root.
+remote_holds_source_root() {
+  local want refs
+  want=$(hgit rev-parse root) || return 1
+  refs=$(git ls-remote --refs "$REMOTE") || return 1
+  grep -qE "^$want	refs/agentfs/[^/]+/v0/root\$" <<<"$refs"
+}
+until_ok 120 "the runner's git server holds the source's root, with the child's save" remote_holds_source_root
+if git ls-remote --refs "$REMOTE" | cut -f2 | grep -v -E '^refs/(notes/)?agentfs/[^/]+/v0/'; then
+  fail "the runner's git server holds a ref outside a volume's prefix"
+fi
+pass "every ref on the runner's git server is under a volume's prefix"
 
 step "e2e-csi-fork-of-fork passed"
