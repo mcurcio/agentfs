@@ -6,8 +6,9 @@ and which test backs each claim. A claim with no test named says so.
 
 agentfs has two engines. Every launcher runs tree views: the sidecar, the
 Docker examples, the CLI's `agentfs init` and `agentfs mount`, and the CSI
-driver. Their promises are under [tree views](#tree-views) below; they do not
-push or apply patches yet. Most of this page is about the recording engine,
+driver. Their promises are under [tree views](#tree-views) below; they push
+to their remotes, never forcing or deleting a ref ([remotes](remotes.md#tree-volumes)),
+and apply no patches yet. Most of this page is about the recording engine,
 which serves recording state areas and which no launcher runs any more.
 
 Other pages hold the detail: [recording.md](recording.md) (what is recorded and

@@ -115,22 +115,34 @@ the directory of the file naming it, as git does) is checked:
 - an `includeIf.<condition>.path` line is logged as not built (`other`): libgit2
   evaluates no condition for a file outside a repository, so its target is never
   read;
-- each key whose capability tree volumes do not build yet is logged at every boot,
-  one line per key, and the mount serves anyway:
+- each key whose capability tree volumes do not build in full is logged at
+  every boot, one line per key, and the mount serves anyway:
 
   ```text
-  not built: remote.origin.url (push): this volume pushes to no remote yet; its history stays in the state area
+  not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
   not built: agentfs.patchremote (patches): queued patches are not applied
   ```
 
-  The capabilities are `push` (remotes, `agentfs.pushInterval`, `agentfs.forkRefs`,
-  `http.proxy`), `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs` and
-  `other`. The `agentfs.not_built` gauge counts them by `capability`
-  ([telemetry](telemetry.md)), the standing alarm for a setting that does
-  nothing yet. `agentfs.nested = exclude` is built and not listed, and so is
-  `agentfs.overlayLimit` (the lag gate's overlay limit, below): a value that is
-  not a positive size exits 1 before the volume is staged. Every key is in
-  [configuration](configuration.md#tree-volumes-the-operator-settings-file).
+  The capabilities are `alarms` (a mirrored remote's `url`), `push` (a
+  left-out remote's `url`, the push size and blob limits, `agentfsPush`,
+  `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`),
+  `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs` and `other` (a
+  remote's `fetch`, `push` and `mirror` among them). The `agentfs.not_built`
+  gauge counts them by `capability` ([telemetry](telemetry.md)), the
+  standing alarm for a setting that does nothing yet. `agentfs.nested =
+  exclude` is built and not listed, and so are `agentfs.overlayLimit` (the
+  lag gate's overlay limit, below: a value that is not a positive size exits
+  1 before the volume is staged) and the remote keys tree volumes push with;
+- each `[remote "<name>"]` with a `url` is mirrored: the volume's history is
+  pushed there in the background, never delaying a save
+  ([remotes](remotes.md#tree-volumes)). A remote that cannot be pushed to is
+  warned of (`warning: remote <name> is left out: <key> = "<value>": <why>`)
+  and the volume serves anyway, and a view at a mount point that is, or
+  holds, a mirrored remote's credential file is refused. Remotes are read at
+  boot: a change takes effect at the next start.
+
+Every key is in
+[configuration](configuration.md#tree-volumes-the-operator-settings-file).
 
 ### Running a command in the mount
 
@@ -225,7 +237,10 @@ claim drains its volume and keeps the directory.
 `init --volume NAME` gives a new volume a random id (RFC 9562 version 4) and
 writes it with the name to the state area's `volume` file, before the repository and
 `format`. Every start reads `format` and `volume` before it writes anything. The id
-never changes; the name is a label and a guard.
+never changes; the name is a label and a guard. On a remote the name is the
+address, `refs/agentfs/<name>/v0/`, and the id in the commits there says whose
+refs they are: a volume that meets another's id under its name pushes nothing
+there ([remotes](remotes.md#held-by-another-volume)).
 
 Every commit names its volume, its writer and where the writer ran, in this order:
 
@@ -342,8 +357,9 @@ life; `git show refs/agentfs/trees/fork/3:row.json` is its row now.
   they answer while the builder lags or fails, and a row step never waits at the lag
   gate. A restart reads each built chain's `row.json`, then replays the later
   records.
-- **Local for now.** The row chains are kept in the volume's repository; pushing
-  them to remotes comes with replication.
+- **Pushed with the root.** Each remote gets the row chains under the volume's
+  prefix, `refs/agentfs/<volume>/v0/rows/...`, with the next push of the root
+  ([remotes](remotes.md#the-layout-on-a-remote)).
 
 ## Forks: keys, end and the drop
 
@@ -411,7 +427,9 @@ row and counts as released.
   while any tree's queue holds an entry; with none, `VolumeReleased Keep` (by
   `agentfs`) is recorded, the mount leaves its loop, waits for every view to end,
   and exits 0. A view whose file a process holds open ends when that file closes.
-  No remote is asked yet: with none, the volume is settled.
+  No remote is asked: the stop gives each remote one last push within
+  `--push-grace` ([remotes](remotes.md#at-a-tree-volumes-stop)), and the release
+  does not wait for it.
 - **A failed builder holds the release.** Queues are read from the journal, but an
   entry is taken only once history is built behind it. While the builder fails,
   the drain waits: the volume stays `Draining`, recording goes on, the process stays
@@ -1390,12 +1408,14 @@ What the tree views do not support:
   extended attributes on untracked files are not built. A lookup that misses
   and each create cost an `lstat` in the area, plus one per directory above
   the name.
-- **Replication and patches are not built**: a tree volume pushes to no remote
-  and applies no patch queue. A configured remote or patch source is said at
-  every boot and counted by `agentfs.not_built` ([operator
-  settings](#operator-settings)). The recording commands (`status`, `push`,
-  `restore`, `revert`, `patch` and the rest) refuse a tree volume with `not built
-  yet`.
+- **Patches are not built, and pushes in part**: a tree volume applies no patch
+  queue, and its pushes raise no alarm (failures are stderr lines), have no
+  spacing, size or blob limits and no LFS, push no fork's line, and never replace
+  a diverged ref ([remotes](remotes.md#what-tree-volumes-pushes-do-not-do)). A
+  configured patch source or push setting not built is said at every boot and
+  counted by `agentfs.not_built` ([operator settings](#operator-settings)). The
+  recording commands (`status`, `push`, `restore`, `revert`, `patch` and the
+  rest) refuse a tree volume with `not built yet`.
 - **Nested forks, transactions, `Client::Outside`, view profiles, CSI, several
   view hosts, upgrades and snapshot opens** are not built. The designs for them
   are in [target-architecture](target-architecture/README.md).

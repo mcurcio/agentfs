@@ -133,7 +133,8 @@ libgit2, which follows the includes, and:
 
 The remotes are read at boot: a change takes effect at the next `mount` or
 host start. Each mirrored remote is pushed to in the background, never
-delaying a save, and gets one last push within `--push-grace` at a stop.
+delaying a save, and gets one last push within `--push-grace` at a stop
+([remotes](remotes.md#tree-volumes)).
 
 `agentfs host` reads the file the same way. The keys tree volumes build:
 
@@ -142,7 +143,7 @@ delaying a save, and gets one last push within `--push-grace` at a stop.
 | `agentfs.overlayLimit` | positive size | `32m` | Bounds each tree's overlay: the memory the actor holds for changes history has not built yet, estimated per changed entry ([trees](trees.md#history-trails-the-files)). Over it, a call that starts new work in that tree waits for the builder, as over the lag limit. Read at every mount and host; the last value set wins. A value that is not a positive size (`0`, `-1`, `x`) refuses the mount (exit 1) |
 | `remote.<name>.url` | URL or path | none: a section without one is no remote | A remote the volume mirrors: a path, `file://`, `http://`, `https://` or SSH URL (the last two need the binary's `https` and `ssh` features, [Transports](#transports)). Its pushes run; a failed, diverged or refused push is logged on stderr (`tree PushFailed`, `tree PushDiverged`, `tree PushRefused`, `tree PushHeldBy`, then `tree PushSettled` once it clears), never alarmed: logged `not built: remote.<name>.url (alarms)`. A URL with a password, or an `http(s)` URL with a user, leaves the remote out |
 | `remote.<name>.pushurl` | URL or path | `url` | Where pushes go; wins over `url`, as in git |
-| `remote.<name>.agentfsRootBranch` | branch name | unset: the volume's refs only | Also push the volume's root to `refs/heads/<value>` on this remote, created or fast-forwarded, never forced. A short branch name by git's rules; `HEAD`, a leading `-`, `refs/...`, `agentfs` and `agentfs/...` leave the remote out. A new value never deletes or moves the branch under the old one |
+| `remote.<name>.agentfsRootBranch` | branch name | unset: the volume's refs only | Also push the volume's root to `refs/heads/<value>` on this remote, created or fast-forwarded, never forced. A short branch name by git's rules; `HEAD`, a leading `-`, `refs/...`, `agentfs` and `agentfs/...` leave the remote out. A new value never deletes or moves the branch under the old one ([the published branch](remotes.md#the-published-branch)) |
 | `remote.<name>.agentfsCredentials` | absolute path | none | HTTP and HTTPS only: a token or `username=`/`password=` lines, as for the recording engine ([HTTPS](#https-and-http-remotes)) |
 | `remote.<name>.agentfsSshKey` | absolute path | none | SSH only: the private key ([SSH](#ssh-remotes)); exactly one of this and `agentfsSshAgent` |
 | `remote.<name>.agentfsSshKeyPassphrase` | absolute path | none | SSH only, with `agentfsSshKey`: the key's passphrase |
@@ -154,7 +155,7 @@ delaying a save, and gets one last push within `--push-grace` at a stop.
 A mirrored remote holds the volume's refs under
 `refs/agentfs/<volume>/v<major>/` (`root`, collision refs, rows) and its
 notes under `refs/notes/agentfs/<volume>/v<major>/`, beside the plain
-branch `agentfsRootBranch` names.
+branch `agentfsRootBranch` names ([the layout](remotes.md#the-layout-on-a-remote)).
 
 ## `[agentfs]`
 
@@ -1055,7 +1056,7 @@ COMMAND once every view is up, with the mount's stdio and environment
 | `--threads N` | `AGENTFS_THREADS` | CPUs, 2 to 16 | `front` |
 | `--unmount-grace DURATION` | | `10s` | `front`: how long shutdown waits for the session to end |
 | `--workload-mount PATH[=DIR]` (repeatable) | `AGENTFS_WORKLOAD_MOUNTS` (comma-separated) | the mount point, and its bind mounts | `front`: where a workload sees the mount when not at the mount point (a container's `mountPath`; `=DIR` when it sees the tree's directory `DIR`, a `subPath`), so absolute `gitdir:` targets that `git worktree add` writes map exactly to nested repositories (see [recording](recording.md)); a front sends them to its history service |
-| `--push-grace DURATION` | | `5s` | `run`, `serve-history`, `mount`, `host`: how long shutdown may spend on a last push of the final commit (one attempt per remote that lacks commits; a tree volume's `mount` and `host`: of every record built, to each mirrored remote that does not hold it, printing `final push: <remote>: <outcome>`); `0s` skips it. A push to a path or `file://` remote already updating it is waited for up to 10 s more, so shutdown spends at most this + 10 s on pushes; keep this + 10 s + the final commit under the pod's `terminationGracePeriodSeconds`, or a kill can leave a ref lock in a local remote ([stuck-pushes.md](runbooks/stuck-pushes.md#at-shutdown)) |
+| `--push-grace DURATION` | | `5s` | `run`, `serve-history`, `mount`, `host`: how long shutdown may spend on a last push of the final commit (one attempt per remote that lacks commits; a tree volume's `mount` and `host`: of every record built, to each mirrored remote that does not hold it, printing `final push: <remote>: <outcome>`, [remotes](remotes.md#at-a-tree-volumes-stop)); `0s` skips it. A push to a path or `file://` remote already updating it is waited for up to 10 s more, so shutdown spends at most this + 10 s on pushes; keep this + 10 s + the final commit under the pod's `terminationGracePeriodSeconds`, or a kill can leave a ref lock in a local remote ([stuck-pushes.md](runbooks/stuck-pushes.md#at-shutdown)) |
 | `--listen ADDR` | `AGENTFS_HISTORY_LISTEN` | `<state>/meta/history/history.sock` | `serve-history`: `unix:<path>` or an absolute socket path |
 | `--shutdown-grace DURATION` | | `10s` | `serve-history`: how long shutdown waits for fronts' requests |
 | `--workload-attached` | | off | `serve-history`: a workload may be attached, so the patch queue is judged at start and not applied (see [patches](patches.md)) |

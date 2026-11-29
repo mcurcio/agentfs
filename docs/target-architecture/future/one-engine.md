@@ -1,11 +1,12 @@
 # One engine: the tree views run the sidecar, CSI and CLI
 
-**Proposed; M1, M2, M3, M7 and M8 are built.** This page plans how agentfs goes from two engines to one: the tree views take over every
+**Proposed; M1, M2, M3, M4, M7 and M8 are built.** This page plans how agentfs goes from two engines to one: the tree views take over every
 launcher, and the recording engine is deleted. It is the system-level plan; each milestone below starts with its
 own architect and design gate, one layer down. M1 (volumes, clients, forks and their lifecycle on the tree views),
-M2 (directories, metadata and links), M3 (operator rules and the untracked area), M7 (the `agentfs` binary's
-`init` and `mount`, so the sidecar, the Docker examples and the CLI) and M8 (the CSI driver, through `agentfs host`)
-are built and described in [tree views](../../trees.md), [the CSI driver](../../csi.md) and the
+M2 (directories, metadata and links), M3 (operator rules and the untracked area), M4 (mirrors and the published
+name), M7 (the `agentfs` binary's `init` and `mount`, so the sidecar, the Docker examples and the CLI) and M8 (the
+CSI driver, through `agentfs host`) are built and described in [tree views](../../trees.md),
+[remotes](../../remotes.md#tree-volumes), [the CSI driver](../../csi.md) and the
 [library](../../library/engine.md#git-backed-tree-views). The commit that lands the last milestone (M9) deletes this page and
 moves the behaviour into the library and operator docs.
 
@@ -39,16 +40,16 @@ page's; "speed" is [save and take speed](save-and-take-speed.md).
 | One volume that root and non-root processes both use (the problem ArtifactFS stalled on) | built: other users reach the tree mount (M1); modes and owners decide what each may do (M2) |
 | The launchers' speed holds | built: release-build figures against the tree-view budgets, `ci/trees-budget.json` (M1); speed (before M2, below); M7's gate, the tracer's many-file step (`create`) gated in `ci/trees-budget.json` |
 | History knows the root by identity; no hardcoded `main` | module cut 5b |
-| Consumers configure the name the root is published under, and may change it | [Root branch name](root-branch-name.md), built in M4 (the publisher and its key) |
+| Consumers configure the name the root is published under, and may change it | built: `remote.<name>.agentfsRootBranch`, read at every boot; a new name never deletes the old branch (M4, [remotes](../../remotes.md#the-published-branch)) |
 | The trailer records meaningful information | built: which tree, by identity (5b), and where, the volume and the pod (M1) |
 | Configuration: iac and the agent both edit it (`AGENTS.md`, "What agentfs is for") | M6, after the first Hermes deploy; until it lands, a configured patch source raises a standing alarm and logs the gap: built for the binary (M7, [operator settings](../../trees.md#operator-settings)) and each CSI volume's host (M8) |
 | Audit; recording is the baseline (principle 1) | built (a write is journaled before it returns; power loss replayed by `phase-1.yml`; where, and the volume's own events as commits: M1; every kind of change recorded or refused loudly: M2; only operator rules and named built-ins skip a path: M3) |
-| Invisible and untouchable (principle 2) | built (state outside the mount; the untracked area, M3); M4 (credentials never in a view) |
-| Git idioms (principle 3) | built: `info/exclude`, `info/attributes` (M3); operator settings as a git-config include (M7, [operator settings](../../trees.md#operator-settings)); M4 (the published name's key) |
-| The right technology, recorded (principle 4) | M4 (the reused transports in architecture.md's "Technology choices"); M9 |
-| Keep operating (principle 5) | built: a view restarted after a crash stacks over its stale mount (M7, [restarting](../../trees.md#restarting-after-a-crash)); M4 (retry, divergence saved), M5 (alarms, liveness, each of today's alerts and runbooks ported or dropped), both after the first Hermes deploy; until then what is not built is said with the `agentfs.not_built` gauge, `AgentfsNotBuilt` and a log line, never silently (built for the binary, M7, and the CSI driver, M8) |
-| Any remote, or none (principle 6) | built: the mirror leaves the model's world (module cut 6), and zero remotes is a valid volume (M1); M4 |
-| History is the product (principle 7) | built: identity (5b), where (M1); old state areas refused at boot, archived and never deleted, by the [upgrading runbook](../../runbooks/upgrading-the-sidecar.md) (M7); M4 (never forced; a divergence is saved); built for CSI volumes: a deleted claim's volume is kept, and a recording-format one is never served or deleted (M8) |
+| Invisible and untouchable (principle 2) | built (state outside the mount; the untracked area, M3; a view over a remote's credential file refused, M4) |
+| Git idioms (principle 3) | built: `info/exclude`, `info/attributes` (M3); operator settings as a git-config include (M7, [operator settings](../../trees.md#operator-settings)); git's own `[remote]` sections, and the published name's key beside them (M4) |
+| The right technology, recorded (principle 4) | built: the reused transports in [architecture](../../architecture.md#technology-choices)'s "Technology choices" (M4); M9 |
+| Keep operating (principle 5) | built: a view restarted after a crash stacks over its stale mount (M7, [restarting](../../trees.md#restarting-after-a-crash)); a failed push retried and a divergence saved, the filesystem working on (M4); M5 (alarms, liveness, each of today's alerts and runbooks ported or dropped), both after the first Hermes deploy; until then what is not built is said with the `agentfs.not_built` gauge, `AgentfsNotBuilt` and a log line, never silently (built for the binary, M7, and the CSI driver, M8) |
+| Any remote, or none (principle 6) | built: the mirror leaves the model's world (module cut 6), and zero remotes is a valid volume (M1); any git remote, several volumes per repository under their own prefixes (M4) |
+| History is the product (principle 7) | built: identity (5b), where (M1); old state areas refused at boot, archived and never deleted, by the [upgrading runbook](../../runbooks/upgrading-the-sidecar.md) (M7); never forced, never deleted, a divergence saved (M4); built for CSI volumes: a deleted claim's volume is kept, and a recording-format one is never served or deleted (M8) |
 | Recovery is manual but supported (principle 8); merging is an extra (principle 9) | M6 (restore, revert; patches at mount only, and `serve-git` as a patch source), after the first Hermes deploy |
 | Three layers; OpenTelemetry for everything observable (principle 10) | each milestone's library page; M5 (telemetry, and the recorder's engine source) |
 | The model stays the baseline proof | module cut 6 and 7; built: the tree engine's core tests on every PR ([CI tiers](#ci-tiers)) |
@@ -59,7 +60,7 @@ page's; "speed" is [save and take speed](save-and-take-speed.md).
 
 The launchers compose the domains of [the system](../system.md). The four a launcher composes (Volume, Clients,
 Views, Trees) are built ([tree views](../../trees.md#clients)), and the rest arrive where they are needed (Rules in
-M3, Replication in M4, Health and Telemetry in M5). The recording engine's own concepts (frozen copies and `pending/`,
+M3, Replication in M4, both built; Health and Telemetry in M5). The recording engine's own concepts (frozen copies and `pending/`,
 the front, history service v2, forked volumes, checkpoints, the fsync class, the overlay's tmp layer) leave, and each
 returns only as a slice of its own ([deferred extras](#deferred-extras)).
 
@@ -75,23 +76,23 @@ is never a spec mismatch.
 | Thing | Identity (what history records) | Name (configuration at the edge) |
 |---|---|---|
 | volume | a UUID assigned at create | its `VolumeName`, from the launcher's configuration |
-| tree | `root`, or `fork/<n>`, a short number within its volume (5b) | the root's published name, the publisher's setting (M4), changeable at any boot |
+| tree | `root`, or `fork/<n>`, a short number within its volume (5b) | the root's published name, `agentfsRootBranch` per remote (M4), changeable at any boot |
 
 A volume's state is found by its location, not its name: the sidecar's and Docker's state path, or the CSI volume's
 handle (today's `agentfs init` and CSI CreateVolume work the same way). The name is a label stored with the volume,
 and a guard: a repeated `ensure` with another name at the same location is refused, as `agentfs init` refuses it
 today, because a launcher whose configured name changed while it points at the same state is more likely
-misconfigured than renamed. Whether the name may later change depends on M4's prefix question: under a prefix built
-from the name, a rename moves the volume's published refs; under one built from the UUID, it moves nothing. M4's
-gate settles both. History does not depend on the name: the trailer records it beside the UUID, which identifies
-the volume.
+misconfigured than renamed. The name is fixed at create (M4; the owner's guidance of 2026-11-29, (c) with (A), in `OWNER-GUIDANCE.md`): it is the prefix
+a volume's refs sit under on every remote, and the UUID in the commits there says whose they are
+([remotes](../../remotes.md#held-by-another-volume)). History does not depend on the name: the trailer records it
+beside the UUID, which identifies the volume.
 
-Each volume publishes its refs under a prefix of its own (M4), so several volumes share one repository without their
-`root` and `fork/<n>` refs meeting. Its form (the name, the UUID or both) is M4's question.
+Each volume publishes its refs under a prefix of its own, `refs/agentfs/<volume>/v<major>/` (M4), so several volumes
+share one repository without their refs meeting.
 
 **The trailer.** Every tree-view commit records which tree, the writer, the cause and where it was made, and never
 the published name ([trailers](../../trees.md#volume-identity-and-trailers)). Pod and node names reach every remote
-once M4 pushes, as they do today.
+with the commits (M4).
 
 ## Forks and landing approval
 
@@ -155,14 +156,16 @@ setting at their defaults (`nested = exclude` is built in). M3 needed no full ru
 changed, and the whole-file replace, which no model call reaches, is guarded by a test that its commit equals an
 open, truncate, write and close of the same bytes; the conformance replay ran at the regression tier.
 
-**M4. Mirrors and the published name.** Mirrors on the tree model ([replication](../domains/replication.md)), the
-publisher, each volume's refs under its own prefix, and history a mirror's reader can read
-([line map and renames](line-map-and-renames.md)). The SSH and HTTP transports, credentials and the fast-forward
-claim are reused, re-homed under Replication, and recorded in architecture.md's "Technology choices". Its gate
-decides the published name's key, what a rename does to the old remote ref, the prefix's form, and whether a
-volume's name may change ([root branch name](root-branch-name.md), which M4 deletes; git-model's
-`refs/agentfs/<volume>/` stands for that prefix until then). Its crates, agentfs-replication and
-agentfs-transport, are in [the crate split](crate-split.md). Gate: a short run.
+**M4. Mirrors and the published name.** Built, and described in [remotes](../../remotes.md#tree-volumes): every
+launcher mirrors each remote its operator settings name, the volume's refs under `refs/agentfs/<volume>/v<major>/`,
+the root also as `refs/heads/<agentfsRootBranch>` where set, commits pushed as recorded with their line maps. A
+reused name or a re-created volume is held by another volume and pushes nothing there; a moved ref is saved under
+`diverged/`; a rename never deletes the old branch; failures are retried on a schedule and logged on stderr until
+M5's alarms. The recording engine's SSH and HTTP transports, credentials and fast-forward claim moved whole into
+agentfs-transport, which both engines push through ([architecture](../../architecture.md#technology-choices)); the
+Replication domain is agentfs-replication ([library](../../library/domains.md#replication)). Not built, and kept
+on [replication](../domains/replication.md): an operator's replace of a diverged ref, fetches, fork lines, spacing,
+push size and blob limits, LFS, and a release that waits for remotes. Gate: a short run.
 
 **M5. Keep operating.** Telemetry, alarms, liveness and restart in place
 ([tree-view telemetry](tree-view-telemetry.md), [health](../domains/health.md)). Its gate lists each of today's 12
@@ -236,8 +239,8 @@ The plan's first acceptance point: the first Hermes deploy, on a CSI volume clai
 sidecar (the owner, 2026-11-19, `OWNER-GUIDANCE.md`). It is upstream Hermes
 ([deployment](../../deployment.md#10-hermes)) on the tree engine through the CSI driver. The baseline builds nothing
 of its own. It is reached when M3, M7 and M8 have landed and its gate passes; a failure is fixed in the milestone
-that owns the gap. Push, alarms and patches (M4, M5, M6) come after it, and until they land M7 and M8 say plainly,
-with an alarm and a log line and never silently, what is not built yet.
+that owns the gap. Push (M4, built), alarms and patches (M5, M6) come after it, and until they land M7 and M8 say
+plainly, with an alarm and a log line and never silently, what is not built yet.
 
 What the deploy needs, and the milestone that gives it:
 
@@ -292,16 +295,14 @@ claim, is next.
   and divergence alarms need the publisher, and M6 because patches need M4's remotes.
 - **Goals may lapse during the move.** agentfs is before its 1.0 release, so a launcher moves without waiting for
   every goal its users rely on. M4, M5 and M6 are off M7's and M8's path: from each launcher's move until they land,
-  it pushes to no remote, has no tree-engine alarms beyond the ones M7 and M8 raise for these gaps, applies no iac
-  patches at mount, and has no `restore` or `revert`. Each gap is logged at boot and alarmed while it lasts, never
+  it pushed to no remote (until M4), has no tree-engine alarms beyond the ones M7 and M8 raise for these gaps, applies
+  no iac patches at mount, and has no `restore` or `revert`. Each gap is logged at boot and alarmed while it lasts, never
   silent, and example 3 of [supported configurations](../../supported-configurations.md) is marked "not built" (built
   for M7: its section 1.5 lists the binary's gaps). Each [deferred extra](#deferred-extras) is marked "not built" in
   supported configurations from its launcher's move (M7 or M8) until its slice lands.
 - **Links to deleted pages.** The commit that deletes a plan page repoints every link to it: step 7's commit,
-  which deletes the module cut, rewrites the references to its steps here and in
-  [root branch name](root-branch-name.md) as the built behaviour's library pages; M4's commit, which deletes root
-  branch name, does the same for its links here, in the domain pages and in the baseline pages; M9's, which deletes
-  this page, for every link to it. The docs workflow's link check fails otherwise.
+  which deletes the module cut, rewrites the references to its steps here as the built behaviour's library pages;
+  M9's, which deletes this page, does the same for every link to it. The docs workflow's link check fails otherwise.
 
 ## Deferred extras
 
@@ -343,8 +344,10 @@ for the full sweep once before it merges (its "full run").
 
 Built for the binary (M7): `init` and `mount` refuse a recording state area and name the
 [upgrading runbook](../../runbooks/upgrading-the-sidecar.md), which pushes the backlog, archives the old state area
-(never deleted) and copies the files in through the new mount. There is no converter. What the new root's first push
-meets on a remote that holds the old branch depends on M4's prefix, which M4's gate checks.
+(never deleted) and copies the files in through the new mount. There is no converter. The new root pushes under its
+prefix, beside the old branch `refs/heads/agentfs/<volume>`, which it never meets; a published name under
+`agentfs/` is refused, and one that names a branch with other history only reports it
+([upgrading runbook](../../runbooks/upgrading-the-sidecar.md#the-old-branch-on-the-remote)).
 
 **CSI volumes (M8).** Built: the driver finds a recording-format volume by its state area's format and never serves
 it; NodePublish and DeleteVolume answer `FAILED_PRECONDITION` naming the directory and
@@ -365,8 +368,9 @@ M3: with `*.db` and `.env` marked `-agentfs`, the workload's `state.db` and `.en
 restart, and never reach history. Built for M7: the same steps through the sidecar on kind (`ci/e2e-kind.sh`), and
 the `not built:` line for the configured remote at every boot, with nothing reaching the git server (Hermes' kind
 jobs check the patch source's line too; `ci/e2e-telemetry.sh` and `ci/e2e-alerts.sh` the `agentfs.not_built` gauge).
-To come: M4 a refusing
-remote (the filesystem keeps working), then a push under a configured name; M5 the alarm at a collector; M6 a
+Built for M4: a refusing
+remote (the workload's writes succeed, `tree PushFailed` is logged), then a push under a configured name, the prefix
+and the branch on the git server. To come: M5 the alarm at a collector; M6 a
 producer's patch at the next mount and a `restore`. Built for M8 by the CSI jobs rather than the tracer: image's
 `e2e-csi` (a CSI volume, a killed host, a plugin restart) and `e2e-csi-forks` (a fork claim landing in its source).
 Not covered: several pods, LFS,
@@ -384,14 +388,15 @@ database groups, nested forks, transactions, upgrades.
 ## Costs
 
 - Eight milestones and the speed slice after M1, touching every crate, doc, chart and workflow.
-- Goals and extras go dark for a while: pushes until M4, tree-engine alarms until M5, iac's patches, `restore` and
+- Goals and extras go dark for a while: pushes went dark from each launcher's move until M4, tree-engine alarms until M5, iac's patches, `restore` and
   `revert` until M6, each from its launcher's move (M7 or M8) and said with an alarm and a log line; each
   [deferred extra](#deferred-extras) from its launcher's move until its own slice lands, which no milestone here
   schedules. A user who needs one stays on a release before its launcher's move until then.
-- Existing volumes' history does not continue inside new ones. Whether a published name that a recording volume
-  used diverges, fails loudly or meets nothing depends on M4's prefix.
+- Existing volumes' history does not continue inside new ones. A published name that a recording volume's history
+  holds is reported as a diverged plain branch and left as it is (M4).
 - A volume re-created at a location whose state was lost (an `emptyDir`, a deleted Docker volume) gets a new UUID.
-  Under a prefix built from the UUID it publishes a parallel history beside the old one, with no alarm.
+  Under its name's prefix it finds the lost volume's commits and pushes nothing there (`tree PushHeldBy`, M4) until
+  the operator gives it another name or repository.
 - Old state areas are archived, not converted: an operator keeps them, and their disk, as long as the audit trail
   is wanted.
 - M7 retired the recording launcher's CI: the scripts and jobs that drove a standalone recording `init` and `mount`

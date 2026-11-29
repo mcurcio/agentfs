@@ -163,8 +163,22 @@ order.
    beside it stay untracked. Then check the history (`git --git-dir
    /data/state/history.git log --stat root`) and scale the workload back
    to 1 with the new pod spec. The new volume's history starts at this
-   import; nothing is pushed until push is built for tree volumes, and
-   the old branch stays on its remotes.
+   import. It pushes to the same remotes under its own prefix,
+   `refs/agentfs/<volume>/v0/`, beside the old branch
+   `refs/heads/agentfs/<volume>`, which stays on its remotes untouched
+   (below).
+
+### The old branch on the remote
+
+The recording volume's branch and namespace never meet the tree volume's
+refs ([remotes](../remotes.md#the-layout-on-a-remote)), and nothing deletes
+them. What the operator may see:
+
+| Seen | Why | Do |
+|---|---|---|
+| `refs/heads/agentfs/<volume>` stops moving; `refs/agentfs/<volume>/v0/root` appears beside it | the tree volume pushes under its prefix | nothing: the old branch is the recording engine's audit trail up to the move |
+| `warning: remote origin is left out: remote.origin.agentfsRootBranch = "agentfs/<volume>": ...` | a published name under `agentfs/` would meet the old branch, so it is refused | pick another name, such as `main` |
+| `tree PushDiverged: origin: refs/heads/<name> holds <commit>; left as it is` | `agentfsRootBranch` names a branch with other history, such as one a person or the old volume's CI pushed | keep it, and read the root under the prefix; or pick a new name. Never force it: the branch is someone's history |
 
 ## Rolling back
 

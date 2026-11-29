@@ -22,7 +22,7 @@ are under [Future designs](#future-designs).
 | [Tree views](trees.md) | What the sidecar, Docker, the CLI and the CSI driver run: `init`, `mount`, `host`, operator settings, restarting after a crash, upstreams and forks, how saves flow |
 | [Guarantees and limits](guarantees.md) | What agentfs promises, what it does not, and which test backs each claim |
 | [How agentfs records changes](recording.md) | The recording engine: what is recorded and when, and how records become commits |
-| [Remotes and pushing](remotes.md) | The recording engine's remotes: configuring them, when pushes run, what a failed push does, several volumes on one repository. Tree volumes push to no remote yet |
+| [Remotes and pushing](remotes.md) | Remotes for both engines: a tree volume's mirrors (its prefix on each remote, the published branch, when pushes run, divergence, a volume holding the name, the stop), then the recording engine's: configuring remotes, when pushes run, what a failed push does, several volumes on one repository |
 | [Operator guide](operator-guide.md) | Running the recording engine (`serve-history` and `front`) on a recording state area: requirements, layout, flags, settings, permissions, what is recorded when, lifecycle, the state-area lock, crashes, recovery, LFS, databases, troubleshooting, several mounts of one volume |
 | [Patches](patches.md) | Changing a recording volume's files from outside it through the patch queue. Not built on tree volumes |
 | [Forked volumes](forks.md) | The recording engine's forked volumes: a copy of a volume that publishes one change for review, and delivering that change |
@@ -39,6 +39,7 @@ are under [Future designs](#future-designs).
 | [The library: `agentfs-service`](library/service.md) | One tree volume composed: its domains wired onto one store from the capabilities its caller mints, their events dispatched, the drain at a stop |
 | [The library: `agentfs-core`](library/core.md) | The recording engine: recording, history, pushing, restore, patches, forks and the history service, for building another front end or tooling |
 | [The library: `agentfs-engine`](library/engine.md) | The tree engine: git-backed tree views, their sessions, the domains' rows and the state area, for building another front end over tree views or tooling |
+| [The library: `agentfs-transport`](library/transport.md) | Git remotes for both engines: binding a remote, the push with its claim judged in the negotiation, credentials and host keys, failure kinds and the push stop |
 | [The tree engine's landing rules: `agentfs-referee`](library/referee.md) | The tree views' landing rules, pure: how a fork's change lands in its upstream and what a sync shows, the queue's order and locks, and how their purity is checked |
 | [The filesystem: `agentfs-fuse` and `agentfs-cli`](library/filesystem.md) | The FUSE operations, the `agentfs` binary's commands, exit codes and control socket |
 | [The Kubernetes adapter: `agentfs-csi`](library/kubernetes.md) | The CSI driver as the adapter layer, and how to build on it |

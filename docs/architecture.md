@@ -12,7 +12,7 @@ is. The libraries behind it, and why each was chosen, are under
 |---|---|---|
 | `agentfs-core` | library | The recording engine: path rules, the journal, frozen copies, commits, pushes, restores, the patch queue, the history service, LFS, telemetry. No FUSE and no CLI |
 | `agentfs-engine` | library | The tree engine, the recording engine's sibling: the tree views' one actor per volume over its journal, history and rows (`tree_actor`), its git store (`tree_git`), sessions, the domains' store adapters, the state area, the operator's settings and its OpenTelemetry instruments ([library](library/engine.md)). No FUSE, no CLI and no remote |
-| `agentfs-service` | library | One tree volume composed: the Volume, Trees and Clients domains wired onto the engine's store as one launcher, the one queue that dispatches their events, and the drain at a stop, from the capabilities its caller mints. The `agentfs` binary serves its views on it; the domains decide |
+| `agentfs-service` | library | One tree volume composed: the Volume, Trees and Clients domains wired onto the engine's store as one launcher, the one queue that dispatches their events, one Replication mirror per remote on its own thread over agentfs-transport, and the drain and last push at a stop, from the capabilities its caller mints ([library](library/service.md)). The `agentfs` binary serves its views on it; the domains decide |
 | `agentfs` | library | The library under one name, the one crate a consumer depends on: re-exports only, the tree engine, the shared kernel, the domains and the service each as a module, whole ([library](library/agentfs.md)). No crate of the workspace depends on it |
 | `agentfs-fuse` | library | The FUSE layer: a passthrough filesystem over the backing tree that calls the engine at every change boundary |
 | `agentfs-cli` | binary | The `agentfs` command, the package's one binary (every subcommand is listed in [configuration](configuration.md#commands)); OpenTelemetry export |
@@ -29,7 +29,7 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs-clients` | library | The Clients domain, pure over its ports: attachments, grants and each fork's one writer |
 | `agentfs-trees` | library | The Trees domain, pure over its ports: each fork's lifecycle |
 | `agentfs-replication` | library | The Replication domain, pure over its ports and `no_std` outside its tests: one mirror of a volume's carried refs on one remote: when an attempt is due, what it sends under the volume's prefix and as its published branch, and how it judges what the remote holds |
-| `agentfs-transport` | library | Git remotes: libgit2's smart HTTP(S) and local transports, agentfs's SSH transport, the credentials and host keys bound to each remote, and the fast-forward claim judged in each push's connection. It implements Replication's `Remote` port, and the recording engine pushes through it too |
+| `agentfs-transport` | library | Git remotes: libgit2's smart HTTP(S) and local transports, agentfs's SSH transport, the credentials and host keys bound to each remote, and the fast-forward claim judged in each push's connection. It implements Replication's `Remote` port, and the recording engine pushes through it too ([library](library/transport.md)) |
 | `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18). Depends on `agentfs-engine` and `agentfs-model`; nothing depends on it |
 | `agentfs-test-metrics` | library, tests only | The one in-memory reader of OpenTelemetry metrics the engines' tests share: a meter over the SDK's in-memory exporter, and the point of a metric by name and exact attributes. Depends on no other agentfs crate |
 | `agentfs-repo` | library, tests only | Checks over the whole repository, as its tests: the documentation against the code, the workflows and CI scripts, the sources' repository-wide rules, the crates and their ranks. Its library is what the documentation tests share: a reader of the markdown in `docs/` and of the workspace as `cargo metadata` describes it. Its library depends on no other agentfs crate |
@@ -587,7 +587,7 @@ order:
    set, carries these requests and libgit2's `http(s)` connections below;
 3. **refs**: the branch and the volume's `diverged/*` and `accepted/*`
    refs, never forced. In libgit2's push negotiation, from the branch's
-   old value in that connection, `push/claim.rs` decides: the branch is
+   old value in that connection, `agentfs_transport::claim` decides: the branch is
    created or fast-forwarded only; one another worktree wrote stops the
    push before anything is sent, and is a divergence.
    The push state records the last pushed commit. For a started volume
@@ -598,6 +598,36 @@ order:
    only when the branch push worked, the `applied/<n>` refs; then, once
    those are on the remote, the deletion of each applied `inbox/<n>`,
    leased on the oid listed. Its failures never count against the branch.
+
+### A tree volume's mirrors
+
+The tree engine's push path ([remotes](remotes.md#tree-volumes)). At
+`stage`, the service (`agentfs-service`'s `mirrors.rs`) starts one thread per
+remote the operator settings mirror (`operator_settings.rs`, `remotes()`,
+each remote checked by agentfs-transport's `git_remote::check`):
+
+```text
+tree actor's builder ── built event ──▶ built_refs.rs BuiltRefs (root, collision refs, rows: History's
+                                         built pointers; notes tips from the store)
+                                              │ next(after) / carried()
+                                              ▼
+ mirrors.rs Driver (tree-mirror-<remote>) ── offer ──▶ agentfs-replication mirror.rs Mirror: due? which refs,
+                                                       which rule; a stopped ref's owner; a save's name
+                                                              │ Remote::push / owner_of
+                                                              ▼
+                                               agentfs-transport git_remote.rs GitRemote: history.git read-only,
+                                               "<commit>:<ref>" refspecs, claim.rs in the negotiation,
+                                               remote_auth.rs credentials ─▶ remote
+```
+
+The driver only waits as the mirror asks (a built point past the last, or
+the retry schedule's end) and offers what is built; it prints a `tree
+Push...` line when an attempt's result changes. At the stop
+(`Domains::stop_mirrors`, which `agentfs mount` and `host` call with
+`--push-grace` after the drain), every record appended is built, each
+mirror not settled gets `Mirror::finish`, and the grace's end cancels every
+attempt through its `PushStop`, as the recording engine's shutdown does
+below.
 
 ### Shutdown
 
@@ -620,7 +650,7 @@ history service's `service.rs`):
    open);
 6. each remote that lacks commits gets one more push of the final
    commit, all within `--push-grace` from the stop (pushes in progress
-   included); at the deadline every push is cancelled (`push/stop.rs`),
+   included); at the deadline every push is cancelled (agentfs-transport's `stop.rs`),
    one still running is abandoned on its thread, unless it is updating a
    local remote's pack and refs, which is waited for up to
    `LOCAL_UPDATE_CAP`, and `--push-grace 0s` skips the final push. `run` and
@@ -637,8 +667,9 @@ program where git does the job better.
 | Need | Choice | Why |
 |---|---|---|
 | FUSE | `fuser` 0.18, vendored with the upstream `FUSE_TMPFILE` dispatch backport | Multi-threaded dispatch with cloned fds and passthrough (`BackingId`). Its default features are pure Rust: `mount(2)` as root, `fusermount3` otherwise, no libfuse. The backport exposes anonymous file creation; provenance is in `vendor/fuser/AGENTFS-PATCH.md`. It sends the attribute inode number as the node id, so `st_ino` is the node id |
-| Git objects, commits, push, credentials | `git2` (libgit2), set up once per process by `agentfs_git::init` | It has no filter or merge-driver registration, and its fsync option is only reachable through `libgit2-sys`. libgit2's options are process-wide, so one function sets them all (fsync, no config outside the repository, no home directory, the remote timeouts) and `clippy.toml` disallows every setter elsewhere; agentfs-core's `init_git` then registers its SSH transport, inside a `Once` every path that opens a remote passes first. `clippy.toml` also disallows every git2 call that creates a transport (a remote, a clone, a submodule's clone or update), so each site that opens one is marked, and the tree engine opens none |
+| Git objects, commits, push, credentials | `git2` (libgit2), set up once per process by `agentfs_git::init` | It has no filter or merge-driver registration, and its fsync option is only reachable through `libgit2-sys`. libgit2's options are process-wide, so one function sets them all (fsync, no config outside the repository, no home directory, the remote timeouts) and `clippy.toml` disallows every setter elsewhere; `agentfs_transport::init` then registers the SSH transport, inside a `Once` every path that opens a remote passes first (agentfs-core's `init_git` calls it). `clippy.toml` also disallows every git2 call that creates a transport (a remote, a clone, a submodule's clone or update), so each site that opens one is marked: agentfs-transport's and the recording engine's; the tree engine opens none |
 | TLS and SSH transports | `git2`'s `https` feature (OpenSSL) behind agentfs's `https` cargo feature. For SSH, agentfs's own libgit2 subtransport over `russh` (ring and the pure-Rust `rsa` crate), with libgit2 built without libssh2 | `https` is a C library, so it is feature-gated and default builds stay free of OpenSSL. `ssh` needs no OpenSSL or libssh2 (`ci/check-deps.sh` checks), and russh gives the transport the host key before authentication, a host key algorithm preference and host certificates, which libssh2 cannot negotiate. The `rsa` crate has a timing side-channel advisory on private-key operations: Ed25519 keys are recommended |
+| Remotes for tree volumes | The recording engine's transports, credentials, host-key checks, proxies and branch claim, moved whole into `agentfs-transport` (by `git mv`, their rules and messages unchanged) and shared by both engines; `GitRemote` pushes explicit `<commit>:<ref>` refspecs on an anonymous remote, each claim judged in libgit2's push negotiation | Reuse over a rewrite: that code has carried the recording engine's pushes over smart HTTP(S), SSH and local paths with its alarms and runbooks, and its claim already judges create-or-fast-forward from the remote's own answer in the push's connection, which is the tree volumes' rule. A second client would have been a second set of host-key, credential-binding and proxy rules to keep equal. libgit2 is already linked for history; gitoxide has no push. Moving it out of agentfs-core lets the tree side use it without depending on the recording engine, which M9 deletes. The one new piece is the claim per ref and the owner read of a stopped ref's commit (`Agentfs-Volume-Id`), fetched alone at depth 1 when the remote is not local |
 | SSH host keys | agentfs's own known_hosts parser over `base64` and `sha1_smol` | Pure Rust. The transport checks host keys with it before any authentication and never reads `~/.ssh` |
 | Ignore and attribute rules | `gix-ignore`, `gix-attributes` | Pure Rust, fed only buffers agentfs reads itself, so nothing global can leak in. libgit2's rules cannot do this: it always loads every working-tree `.gitignore` on the path, merges every source by git's precedence without saying which file an attribute came from, takes `core.excludesFile` from the merged system and global config, and `git2::Repository` is not `Sync`. gitoxide has no push, so it does not replace `git2` |
 | LFS | agentfs's own client over `ureq` 3 and `sha2` | No LFS client library exists. `ureq` is pure Rust with no TLS by default and proxies through its built-in `CONNECT` support. The `https` feature adds its `native-tls` (OpenSSL). agentfs builds `ureq`'s connector chain itself, through `ureq`'s `unversioned::transport` API, which is outside its semver promise: a `ureq` upgrade must check the chain against `ureq`'s `DefaultConnector`. The reason is that `ureq`'s TCP transport fails a read that returns `EINTR`, and Linux never restarts such a read after a signal |

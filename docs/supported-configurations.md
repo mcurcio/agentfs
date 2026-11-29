@@ -150,7 +150,7 @@ Under the CSI driver each volume's `agentfs host` logs the same lines at
 every start, through the node plugin's log, and exports the gauge through
 the `OTEL_*` variables the plugin passes on. A
 `not built:` line names each configured key, one per key at every boot,
-with its capability (`push`, `patches`, `lfs`, `other`); the
+with its capability (`alarms`, `push`, `patches`, `lfs`, `other`); the
 `agentfs.not_built{capability}` gauge counts them and `AgentfsNotBuilt`
 alerts on it ([operator settings](trees.md#operator-settings),
 [telemetry](telemetry.md)). A recording command run on a tree volume exits
@@ -163,7 +163,8 @@ alerts on it ([operator settings](trees.md#operator-settings),
 | Operator settings as git-config includes (`init --include`) | **built** ([trees](trees.md#operator-settings)) | |
 | Restart in place after a crash (`--on-stale-mount recover`) | **built** ([trees](trees.md#restarting-after-a-crash)) | |
 | A command run in the mount (`mount ROOT -- COMMAND`) | **built** ([trees](trees.md#running-a-command-in-the-mount)) | |
-| Pushing to a remote (`[remote]`, `agentfs.pushInterval`, `agentfs.forkRefs`, `http.proxy`), and `push` | **not built**: history stays in the state area | `not built: remote.origin.url (push): this volume pushes to no remote yet; its history stays in the state area`; `agentfs.not_built{capability="push"}`; `push` and `status` refuse |
+| Pushing to remotes (`[remote]` with `url` or `pushurl`, credentials, SSH keys, proxies, `agentfsRootBranch`) | **built** ([remotes](remotes.md#tree-volumes)): under `refs/agentfs/<volume>/v0/`, the root also as the published branch; failures logged on stderr, not alarmed | `not built: remote.origin.url (alarms): pushes run; ...`; `agentfs.not_built{capability="alarms"}` |
+| `agentfs.pushInterval`, push size and blob limits, `agentfsPush`, fork remotes (`agentfsForkRemote`), `agentfs.forkRefs`, and the `push` and `status` commands | **not built** | `not built: <key> (push): ...`; `capability="push"`; a fork-remote section is left out (`warning: remote <name> is left out: ...`); `push` and `status` refuse |
 | Patches (`agentfs.patch*`, `[agentfsPusher]`), `patch`, `serve-git` and patch notices | **not built**: queued patches are not applied | `not built: agentfs.patchremote (patches): queued patches are not applied`; `capability="patches"`; the commands refuse |
 | `restore` and `revert` | **not built** | the commands refuse; the history is plain git in `<state>/history.git` |
 | Git LFS (`agentfs.lfsThreshold`, `lfs.*`, `filter=lfs`) | **not built** | `capability="lfs"`; a `filter=lfs` rule refuses the volume, naming its line; `lfs` refuses |
@@ -191,7 +192,8 @@ The CSI driver on tree volumes ([csi.md](csi.md)):
 | Unlinked forks (`link: unlinked`, `remotes`) | **not built** | CreateVolume: `unlinked forks are not built` |
 | Landing approvals (`landing: approval`) | **not built** | CreateVolume, from Trees: `landing approvals are not built` |
 | Forks of forks | **not built** | CreateVolume, from Trees: `forks of forks are not built` |
-| Push, the patch queue at publish, LFS, restore and revert | **not built** | each host's `not built:` lines and `agentfs.not_built` |
+| Pushing to the profile's remotes | **built**, failures logged on stderr | each host's `not built: remote.<name>.url (alarms)` line |
+| Alarms for pushes, the patch queue at publish, LFS, restore and revert | **not built** | each host's `not built:` lines and `agentfs.not_built` |
 | Recording-format volumes made by an older driver | **not supported**: never served | NodePublish and DeleteVolume: `FAILED_PRECONDITION` naming the directory and [moving.md](runbooks/moving.md); the plugin logs each at start |
 | Several nodes (`ReadWriteMany`, `ReadOnlyMany`) | **not supported** | `multi-node access modes are not supported` |
 
@@ -226,10 +228,10 @@ docker exec agentfs-example git --git-dir /data/state/history.git log --stat roo
   volume ([trees](trees.md)).
 - **Limits:** Linux with Docker Engine 25 or later; not Docker Desktop.
   The history is lost with the Docker volume unless the volume is backed
-  up: tree volumes push to no remote yet, so adding one keeps nothing
+  up or given a remote, which then gets all of it at the next start
   ([docker.md](docker.md#6-volumes-with-no-remote)).
 
-### Example 2: a Kubernetes sidecar with a GitHub remote configured (push not built)
+### Example 2: a Kubernetes sidecar pushing to a GitHub remote
 
 **For:** one pod whose directory should be on record in a GitHub
 repository.
@@ -238,7 +240,7 @@ repository.
 |---|---|
 | Integration point | filesystem, packaged as the sidecar (tree views) |
 | Sharing | one pod, one mount |
-| Remotes | one (GitHub): **not built** on tree volumes |
+| Remotes | one (GitHub), with the root published as `main` |
 
 `deploy/sidecar/config/config`, with the GitHub repository, which
 `init --include` makes one of the operator settings' includes
@@ -248,17 +250,23 @@ repository.
 [remote "origin"]
 	url = https://github.com/<owner>/<history repo>.git
 	agentfsCredentials = /run/secrets/agentfs/origin
+	agentfsRootBranch = main
 ```
 
 - **The workload sees** the FUSE mount in its container
   ([deployment.md](deployment.md#3-the-pod-piece-by-piece)).
 - **History:** the branch `root` in `/data/state/history.git`, on the
-  pod's claim. Nothing reaches GitHub: pushing is **not built** on tree
-  volumes. Each boot logs `not built: remote.origin.url (push): this
-  volume pushes to no remote yet; its history stays in the state area`,
-  one line per remote key, and `agentfs.not_built{capability="push"}`
+  pod's claim, pushed to GitHub as `refs/heads/main` and under
+  `refs/agentfs/<volume>/v0/` (the root, rows and notes), in the
+  background, never delaying a save ([remotes](remotes.md#tree-volumes)).
+  A failed push is a `tree PushFailed` line on the sidecar's stderr,
+  retried; alarms are not built yet, so each boot logs `not built:
+  remote.origin.url (alarms): ...` and `agentfs.not_built{capability="alarms"}`
   raises `AgentfsNotBuilt` for as long as the remote stays configured
-  (section 1.5).
+  (section 1.5). A protected `main` refuses the push (`tree PushRefused`)
+  while the prefix still updates; a pull request merged into `main` on
+  GitHub stops `main` for good (`tree PushDiverged`), never forced. No
+  forge is tested: CI pushes to a plain git server.
 - **Limits:** a privileged sidecar
   ([deployment.md](deployment.md#9-security-trade-offs-of-the-privileged-sidecar));
   one pod per volume.
@@ -272,7 +280,7 @@ persona and profiles, whose configuration iac also changes.
 |---|---|
 | Integration point | filesystem, as the sidecar (tree views) |
 | Sharing | several processes on one mount: Hermes and the docker-in-docker sidecar that runs its tool containers |
-| Remotes | one; it is the patch remote; iac is the patch producer: pushing and patches **not built** on tree volumes |
+| Remotes | one; it is the patch remote; iac is the patch producer: pushes built, patches **not built** on tree volumes |
 | Knobs | the Hermes rule files under `history.git/info`: an allowlist `exclude`, `-agentfs` on secrets, databases, sessions, logs and checkpoints |
 
 The files are in [`deploy/examples/hermes`](../deploy/examples/hermes),
@@ -285,10 +293,13 @@ and the pod changes are in
   branch `root` in the state area. Secrets, databases, sessions and logs
   live in the tree's untracked area and never reach history
   ([trees](trees.md#rules-and-the-untracked-area)).
-- **Not built:** iac's patches and the push. A patch iac queues is not
+- **Pushed** to the remote under the volume's prefix, and as the branch
+  the example's `agentfsRootBranch` names ([remotes](remotes.md#tree-volumes)).
+- **Not built:** iac's patches and push alarms. A patch iac queues is not
   applied; each boot logs `not built: agentfs.patchremote (patches):
-  queued patches are not applied` and a `push` line per remote key, and
-  `agentfs.not_built` raises `AgentfsNotBuilt` (section 1.5).
+  queued patches are not applied` and `not built: remote.<name>.url
+  (alarms): ...`, and `agentfs.not_built` raises `AgentfsNotBuilt`
+  (section 1.5).
 - **Limits:** whether tool containers get the mount is the deployment's
   policy choice; with `terminal.docker_volumes` empty they still write
   their home into the volume (never recorded). Check the profile layout
@@ -306,7 +317,7 @@ not built`, a `FailedMount` event on the pod
 |---|---|
 | Integration point | Kubernetes adapter |
 | Sharing | one pod per claim; **not built** for several |
-| Remotes | the profile's, logged as not built |
+| Remotes | the profile's, pushed to by the volume's host |
 
 The example is [`deploy/csi/example`](../deploy/csi/example): the
 `agentfs` StorageClass (`profile: example`, `onDelete: retain`,
@@ -408,11 +419,13 @@ Each volume's config names the same remote:
 ```
 
 Under CSI, the default `volumeName` template already makes each claim's
-name unique. Tree volumes (`agentfs init --volume agent-a`) push to no
-remote yet (section 1.5).
+name unique. Tree volumes (`agentfs init --volume agent-a`) push under
+`refs/agentfs/agent-a/v0/` and `refs/agentfs/agent-b/v0/`, never meeting;
+a reused name is held by the first volume, and the second pushes nothing
+there (`tree PushHeldBy`, [remotes](remotes.md#held-by-another-volume)).
 
 - **Each workload sees** only its own volume.
-- **History:** `refs/heads/agentfs/agent-a` and `agentfs/agent-b`, with
+- **History:** on the recording engine, `refs/heads/agentfs/agent-a` and `agentfs/agent-b`, with
   each volume's patch queue under its own `refs/agentfs/<volume>/`. Pushes from different volumes never contend.
 - **Limits:** a token is scoped to the repository, so every volume can
   write every other's refs. agentfs detects another writer as a
@@ -499,7 +512,7 @@ built (docs/runbooks/moving.md)`), and the claim stays Pending with a
 |---|---|
 | Integration point | Kubernetes adapter |
 | Sharing | the new claim: one pod, on the new node |
-| Remotes | none: push is not built |
+| Remotes | the profile's; the old volume's refs stay on them, and the new claim's volume pushes beside them under its own name |
 
 - **What an operator can do:** copy the files out through the old
   volume's mount into a new claim on the other node; the history does

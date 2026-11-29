@@ -248,13 +248,13 @@ Ref names are a design choice; the model uses the first five (with `refs/collisi
 
 | Ref | Holds | Kept locally | Pushed to the shared remote (design choice) |
 |---|---|---|---|
-| `refs/heads/root` | the root's decided line | always | yes, under its published name, in the volume's own prefix ([root branch name](future/root-branch-name.md)) |
+| `refs/heads/root` | the root's decided line | always | yes, as `refs/agentfs/<volume>/v<major>/root` in the volume's own prefix, and also as `refs/heads/<published name>` on a remote that names one ([remotes](../remotes.md#the-layout-on-a-remote)) |
 | `refs/heads/fork/<id>` | a fork's line, syncs included | until the fork drops | only where Replication pushes fork lines (A4); its losing commits go regardless, as collision refs |
 | `refs/heads/txn/<id>` | an open transaction: the commit it began at, never moved (its saves stage in its index) | until commit or rollback | never |
-| `refs/collisions/<loser>` | one per losing change, named by its losing commit (the model numbers them, one per losing change, with a record for each file and cause it lost by) | past the fork's drop | yes, by Replication, under `refs/agentfs/<volume>/collisions/` ("i want to know who changed what when", 2026-11-03) |
+| `refs/collisions/<loser>` | one per losing change, named by its losing commit (the model numbers them, one per losing change, with a record for each file and cause it lost by) | past the fork's drop | yes, by Replication, create-only, as `refs/agentfs/<volume>/v<major>/collisions/<tree>/<loser>` ("i want to know who changed what when", 2026-11-03) |
 | `refs/queue/<tree>/<n>` | one queue entry (§5) | until taken | never |
-| `refs/agentfs/trees/fork/<n>`, `refs/agentfs/clients/<tree>`, `refs/agentfs/volume` | the volume's rows: one chain of event commits per row, beside the tree it concerns, each commit's tree one `row.json` and its message the event ([trees](../trees.md#rows-and-event-commits)) | always, a fork's past its drop | yes, by Replication, from M4 (design choice) |
-| `refs/notes/agentfs-verify`, `refs/notes/agentfs-verify-evidence` | git notes on flagged saves: their verdicts, and the builder's evidence ([trees](../trees.md#when-history-cannot-check-a-save)). Not pointers: no journal record names them, and the ref rebuild leaves them alone | always | by Replication under per-volume names, once tree push is built ([replication](domains/replication.md)) |
+| `refs/agentfs/trees/fork/<n>`, `refs/agentfs/clients/<tree>`, `refs/agentfs/volume` | the volume's rows: one chain of event commits per row, beside the tree it concerns, each commit's tree one `row.json` and its message the event ([trees](../trees.md#rows-and-event-commits)) | always, a fork's past its drop | yes, by Replication, under `refs/agentfs/<volume>/v<major>/rows/` (design choice) |
+| `refs/notes/agentfs-verify`, `refs/notes/agentfs-verify-evidence` | git notes on flagged saves: their verdicts, and the builder's evidence ([trees](../trees.md#when-history-cannot-check-a-save)). Not pointers: no journal record names them, and the ref rebuild leaves them alone | always | yes, by Replication, as `refs/notes/agentfs/<volume>/v<major>/verify` and `verify-evidence` |
 
 A commit's tree (a design choice, the owner's pick Q1-A of 2026-11-14, hashed sub-folders) keeps each file at
 `files/<aa>/<bb>/<name>`, its line map (runs of line identities and versions, never bytes) at `lines/<aa>/<bb>/<name>` and each file identity's name history at
@@ -262,7 +262,8 @@ A commit's tree (a design choice, the owner's pick Q1-A of 2026-11-14, hashed su
 decimal): fixed, so a file's path never moves, and a commit rewrites only its changed files' folders
 ([trees](../trees.md#what-a-commit-holds)). No ref holds object numbers; they are the journal's (§3).
 
-Replication adds the release major to pushed names (replication.md). It is the only pusher: the collision refs
+Every pushed name sits under the volume's prefix with the release major, `v<major>`: history stays compatible within a
+major (the owner, 2026-11-02), so another major's refs are never read, moved or deleted. Replication is the only pusher: the collision refs
 join its refspec, and a move of the root or a recorded collision makes a push due (design
 choice). In the model a mirror (`mirror::Mirror`) sits outside the trees: tree history publishes each move of a head
 (`world::TreeMoved`, with the collision refs its take recorded), the mirror is due once a move it has not read moved the

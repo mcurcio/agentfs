@@ -7,9 +7,12 @@ values, capabilities, each domain's trait, errors and events, and the ports
 an adapter implements. None does I/O, and no domain depends on another.
 Each domain, the Rules domain (`agentfs-rules`) among them, is `no_std`
 outside its tests, so the compiler refuses its code naming the file system,
-a process or the network ([ranks](../architecture.md#ranks)). A
+a process or the network ([ranks](../architecture.md#ranks)). A fourth,
+Replication (`agentfs-replication`), keeps no rows: it decides what a
+volume's mirror sends to each remote ([Replication](#replication)). A
 consumer reaches them as `agentfs::contracts`, `agentfs::volume`,
-`agentfs::clients` and `agentfs::trees` ([the library](agentfs.md)).
+`agentfs::clients`, `agentfs::trees` and `agentfs::replication` ([the
+library](agentfs.md)).
 
 The kernel's values are each named from it alone, never through a crate
 that uses them: a tree's identity (`agentfs_contracts::TreeId`, with
@@ -80,6 +83,31 @@ settles Trees, a `ForkDropped` releases Clients' writer claim,
 `VolumeDraining` and `VolumeStaged` refuse and allow attaches, and each end
 re-judges the volume's release ([trees](../trees.md#forks-keys-end-and-the-drop)). Each event is on record as
 a commit on its chain ([trees](../trees.md#rows-and-event-commits)).
+
+## Replication
+
+`agentfs_replication::Mirror` is one remote's mirror of one volume, pure
+over the `Remote` port (`agentfs_contracts::replication`), which
+[`agentfs-transport`](transport.md) implements. Its driver, a thread of
+the service ([mirrors](service.md#mirrors)), only waits and offers: every
+decision is the mirror's. What it does on a remote is in
+[remotes](../remotes.md#tree-volumes).
+
+| Call | What it does |
+|---|---|
+| `Mirror::new(remote, published, volume, retry, port)` | A mirror of the volume (`VolumeIdentity`: its name and UUID) on `remote`, its root also published as `published` (`agentfsRootBranch`), failures retried on `retry` (`RetrySchedule::DEFAULT`: 60 s doubling to 15 min) |
+| `wait()` | What the driver waits for next: `Wait::Built { after }`, a built point past the last offered, or `Wait::Retry { at_most }` after a failure |
+| `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root or collision refs changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
+| `finish(&carried)` | The stop's last attempt, never retried; none when the last attempt carried the same values and either pushed with nothing diverged or refused, or found the prefix held by another volume |
+| `last()`, `seen()`, `remote()` | The last `PushSettled`, the last built point offered, the remote's name |
+
+The shared kernel's values say where every ref goes. `Prefix::of(&name)`
+gives `refs/agentfs/<volume>/v<MAJOR>/` and the notes prefix: `carried`,
+`collision` and `diverged` build each `RemoteRef`, which has a private field,
+and `RemoteRef::published` the plain branch. `MAJOR` is the package's major
+version. An attempt's `Outcome` is `Pushed { root_held, diverged, refused }`,
+`HeldBy { holder }`, `Failed { kind, message, retry_in }` or `Cancelled`;
+`root_held` is settlement: the prefix's root holds the carried root.
 
 ## Domain invariants
 

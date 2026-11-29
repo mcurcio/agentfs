@@ -4,9 +4,12 @@ Someone else moved the volume's branch on a remote, so agentfs can no
 longer push to it without overwriting their commits, which it never
 does. How pushes and shared branches work is in [remotes](../remotes.md).
 
-This runbook is for the recording engine, on recording state areas, which no launcher runs any more ([moving.md](moving.md) moves the CSI volumes
-an older driver made). Its "Under CSI" steps apply to no volume today: the CSI driver runs tree volumes. Tree volumes (the sidecar, the Docker
-examples, `agentfs mount` and the CSI driver) push to no remote yet, so they never diverge.
+Tree volumes (the sidecar, the Docker examples, `agentfs mount` and the
+CSI driver) have their own section: [Tree volumes](#tree-volumes), at the
+end. Every other section is for the recording engine, on recording state
+areas, which no launcher runs any more ([moving.md](moving.md) moves the
+CSI volumes an older driver made); its "Under CSI" steps apply to no
+volume today.
 
 ## Symptoms
 
@@ -185,3 +188,109 @@ To keep it from happening again: restrict who can push the
 keep volume names unique per repository. Runbooks never `git push` a
 branch: a test (`runbooks_push_only_the_namespace`) holds every `git push`
 in them to refs under `refs/agentfs/`, without a force.
+
+## Tree volumes
+
+A tree volume pushes its refs under its own prefix,
+`refs/agentfs/<volume>/v0/`, and where `agentfsRootBranch` is set its root
+as a plain branch too ([remotes](../remotes.md#tree-volumes)). It never
+forces and never deletes, and keeps no push state: every attempt judges
+from what the remote answers, so a repair is seen at the next attempt.
+
+### Symptoms
+
+| Line on the volume's stderr | What happened |
+|---|---|
+| `tree PushDiverged: <remote>: refs/agentfs/<volume>/v0/<ref> holds <found>; saved as refs/agentfs/<volume>/v0/diverged/<ref>/<found>` | Another writer moved one of the prefix's refs (`root`, a `rows/...` chain) or notes refs to `<found>`, a commit of no other volume. This volume's value is saved under `diverged/`, and later attempts move the save forward with it |
+| `tree PushDiverged: <remote>: refs/heads/<name> holds <found>; left as it is` | The published branch holds other history: someone pushed to it, a pull request was merged into it on a forge, or the name was another history's already. The prefix's root is unaffected |
+| `tree PushHeldBy: <remote>: refs/agentfs/<volume>/v0/root holds volume <uuid>'s history; nothing is pushed there` | The prefix holds another volume's commits: two volumes with one name on this remote, or this volume was re-created after its state was lost |
+
+Recording, saves and the other remotes carry on. Each line is printed
+once, when it starts, and `tree PushSettled` follows once the remote holds
+the root again.
+
+Throughout:
+
+```sh
+STATE=/data/state                                  # the state area
+VOL=demo                                           # the volume
+URL=https://github.com/acme/agent-history.git      # the remote's push URL
+P=refs/agentfs/$VOL/v0
+```
+
+Git needs its own credentials for `$URL`, as above.
+
+### Inspect
+
+```sh
+SCRATCH=$(mktemp -d)
+git init -q --bare "$SCRATCH"
+git --git-dir "$SCRATCH" fetch -q "$URL" "+$P/*:refs/theirs/*"
+git --git-dir "$SCRATCH" fetch -q "$STATE/history.git" "+refs/heads/root:refs/ours/root"
+git --git-dir "$SCRATCH" for-each-ref refs/theirs
+FOUND=<found>                                      # from the line
+# Whose it is: a tree volume's commits carry Agentfs-Volume and Agentfs-Volume-Id.
+git --git-dir "$SCRATCH" log -1 --format=%B "$FOUND"
+git --git-dir "$SCRATCH" log --format='%h %an <%ae> / %cn: %s' refs/ours/root.."$FOUND"
+```
+
+This volume's id is the second word `agentfs init` prints, and every one of
+its commits carries it (`git --git-dir "$STATE/history.git" log -1
+--format=%B root`).
+
+### A diverged prefix ref
+
+The commit at `<found>` is not this volume's: a person or a tool pushed to
+the prefix. To give the ref back to the volume, set `<found>` aside, then
+delete the ref while it still holds `<found>`; the volume's next attempt,
+at its next save or start, creates it again from its own value:
+
+```sh
+git --git-dir "$SCRATCH" push -q "$URL" "$FOUND:refs/agentfs/$VOL/v0/overwritten/$FOUND"
+git --git-dir "$SCRATCH" push -q --force-with-lease="refs/agentfs/$VOL/v0/root:$FOUND" \
+  "$URL" ":refs/agentfs/$VOL/v0/root"
+```
+
+For a row chain, name that ref (`rows/...`) in both places instead of
+`root`. A diverged notes ref, under `refs/notes/agentfs/`, is left as it
+is: runbooks write only under `refs/agentfs/`, and its save holds the
+volume's notes.
+
+A broken lease means the ref moved again: inspect again. Once
+`tree PushSettled` is printed, the save
+`refs/agentfs/<volume>/v0/diverged/<ref>/<found>` is only a safety copy of
+values the ref now holds; delete it the same way, leased on what it holds
+(`git ls-remote "$URL" "$P/diverged/*"`). Keep `overwritten/` as long as
+the foreign commits are wanted. Leave the ref diverged instead, and the
+volume keeps its newer history under the save, moved forward at every
+attempt.
+
+### A diverged published branch
+
+agentfs never saves or forces a plain branch, and no runbook writes one.
+Either keep it as the other writer left it, and point readers at the
+prefix's `root`; set another `agentfsRootBranch` (the next start publishes
+there, and the old branch stays); or have the branch's owner, with the
+host's own tools, put it back on the root's line, after which the next
+attempt fast-forwards it.
+
+### Held by another volume
+
+The other volume's refs are its history, maybe its only copy off its disk:
+never delete them. Compare `<uuid>` with this volume's id:
+
+- **Another live volume with the same name** (two sidecars or Docker
+  volumes given one `--volume`, sharing a repository): one of them needs a
+  new name. A volume's name is fixed when it is created, so that is a new
+  volume: `agentfs init --volume <new name>` in a new state area, and the
+  files copied in through its mount, as
+  [upgrading-the-sidecar.md](upgrading-the-sidecar.md#moving-a-recording-volume-to-the-tree-engine)
+  does. Or point one volume's remote at another repository.
+- **This volume re-created after its state was lost** (an `emptyDir`, a
+  deleted Docker volume): the remote holds the lost volume's history under
+  the name. Give the new volume another name, as above, or another
+  repository, and keep the old refs as the lost volume's record.
+
+Nothing in this case is exercised by CI; the service's tests cover the
+lines and that the other volume's refs are never written
+(`crates/agentfs-service/tests/mirrors.rs`).

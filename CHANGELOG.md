@@ -12,6 +12,23 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **A remote a tree volume cannot push to is left out, saying why**
+  (`warning: remote <name> is left out: <key> = "<value>": <why>`): a bad
+  name, a relative credential path, a bad `agentfsRootBranch`,
+  `agentfsForkRemote = true`, a password or token in the URL, or a URL or
+  key the transport refuses. A view whose mount point is, or holds, a
+  mirrored remote's credential file is refused: `mount` exits 1, `host`
+  refuses the open (`mount_failed`). The `not built` capability `push` now
+  names only the push settings tree volumes do not build (a left-out
+  remote's `url`, `agentfsMaxBlobSize`, `agentfsMaxPushSize`,
+  `agentfsPush`, `agentfsForkRemote`, `agentfs.pushInterval`,
+  `agentfs.forkRefs`); a remote's `fetch`, `push` and `mirror` are `other`.
+- **The recording engine's remotes code moved to `agentfs-transport`**
+  (the SSH transport, credentials, known_hosts, proxies, the branch claim
+  and the push stop), unchanged in behaviour and messages; `agentfs-core`
+  pushes through it.
+- **CSI `onDelete: delete`** is refused with "a deleted claim's volume is
+  kept, because no remote is sure to hold all of its history".
 - **The landing rules are a crate of their own, `agentfs-referee`.** `land`,
   `sync`, `touches`, the queue's order and locks, and the values they read
   (`EventNumber`, `LineVersion`, `MergeFileIdentity`, `NameHistory`) moved
@@ -125,6 +142,34 @@ design was reviewed on 2026-10-12.
 
 ### Added
 
+- **Tree volumes push to their remotes.** Every launcher of a tree volume
+  (`agentfs mount` and `agentfs host`, so the sidecar, the Docker examples,
+  the CLI and the CSI driver) mirrors each `[remote "<name>"]` of its
+  operator settings: the volume's root, collision refs and rows under
+  `refs/agentfs/<volume>/v<major>/`, its notes under
+  `refs/notes/agentfs/<volume>/v<major>/`, created or fast-forwarded, never
+  forced and never deleted, over paths, `file://`, HTTP(S) and SSH with the
+  recording engine's credential, host-key and proxy keys. An attempt is due
+  at start and whenever the root or a collision moves; a failure is retried
+  60 s doubling to 15 min. A ref another writer moved is saved under
+  `diverged/<ref>/<found>`; a prefix holding another volume's commits (a
+  reused name, a re-created volume) is left alone. Until alarms are built,
+  each change of a remote's state is a stderr line (`tree PushFailed`,
+  `PushDiverged`, `PushRefused`, `PushHeldBy`, `PushSettled`), and each
+  mirrored remote's `url` is logged and gauged as not built `(alarms)`
+  (docs/remotes.md, "Tree volumes").
+- **`remote.<name>.agentfsRootBranch`** publishes the root as
+  `refs/heads/<name>` on that remote too. A new name never deletes or moves
+  the branch under the old one.
+- **`mount` and `host` take `--push-grace DURATION`** (default `5s`): at a
+  stop each remote gets one last push of every record built, printed as
+  `final push: <remote>: <outcome>`.
+- **`agentfs-replication` and `agentfs-transport`.** The Replication domain
+  (`agentfs::replication`, pure and `no_std`) decides each mirror's
+  attempts; the transport crate holds the remotes' code both engines push
+  through (docs/library/transport.md). `agentfs-service`'s `Domains` gains
+  `mirrors`, `settle_mirrors`, `stop_mirrors` and `credentials_under`, and
+  the features `https` and `ssh`.
 - **`agentfs-service`: a working volume from the library.** A consumer
   serves a tree volume through `agentfs::service`: its composition root
   mints a `Launcher`'s capabilities, `init` makes or finds the volume,

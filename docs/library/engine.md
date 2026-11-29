@@ -183,9 +183,20 @@ its `git` children read.
   read is `SettingsError::Read`. `includes()` gives the top-level includes as
   written, and `missing_includes()` those that do not exist: git skips them
   silently, so the launcher warns.
+- `remotes()` is the one decision of which remotes the volume mirrors: every
+  `[remote "<name>"]` with a `url`, in name order, as `Remotes { mirrored,
+  left_out }`. Each mirrored `RemoteSpec` holds `pushurl` (else `url`),
+  `agentfsRootBranch`, the five credential paths and the proxy, and has passed
+  the transport's `git_remote::check` ([transport](transport.md#binding-a-remote)),
+  so it binds. A bad name, a relative path, a bad root branch,
+  `agentfsForkRemote = true` or a refused check is a `LeftOut { remote, key,
+  value, why }`, its URL value redacted. The service's `stage` mirrors
+  `mirrored` ([service](service.md#mirrors)).
 - `not_built()` lists every configured key whose capability tree volumes do not
-  build yet, one per key, sorted. Each is a `NotBuilt { key, capability }`.
-  Nothing configured is silently ignored.
+  build in full, one per key, sorted. Each is a `NotBuilt { key, capability }`.
+  A `remote.<name>.url` is judged by `remotes()`: `Alarms` for a mirrored
+  remote's, `Push` for a left-out one's. Nothing configured is silently
+  ignored.
 - `overlay_limit()` gives `agentfs.overlayLimit`, the last value set, as a
   positive size, or `DEFAULT_OVERLAY_LIMIT` (32 MiB) unset; any other value is
   `SettingsError::BadValue { key, value, expected }`.
@@ -200,10 +211,15 @@ the first match wins:
 | `agentfs.overlayLimit` | none: tree volumes build it |
 | `agentfs.lfsThreshold`, `lfs.*`, `remote.<name>.lfsurl`, `remote.<name>.lfspushurl`, `remote.<name>.agentfsLfsCredentials`, `remote.<name>.agentfsMaxLfsObjectSize` | `Lfs` |
 | `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
-| `remote.*`, `agentfs.pushInterval`, `agentfs.forkRefs`, `http.proxy` | `Push` |
-| anything else | `Other` |
+| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, and `http.proxy` | none: tree volumes build them |
+| `remote.<name>.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
+| `remote.<name>.url` | by `remotes()`: `Alarms` or `Push` |
+| anything else, a remote's `fetch`, `push` and `mirror` among them | `Other` |
 
-`Capability::as_str` names each (`push`, `patches`, `lfs`, `other`) and
+A test holds `BUILT_KEYS` to [configuration](../configuration.md#tree-volumes-the-operator-settings-file)'s
+table of the keys tree volumes build.
+
+`Capability::as_str` names each (`push`, `patches`, `lfs`, `alarms`, `other`) and
 `Capability::meaning` says in one sentence what the volume does without it, for
 the boot log. `telemetry::observe_process(&meter, &not_built)` registers the
 `agentfs.not_built` gauge: per capability, the number of settings configured
@@ -568,9 +584,11 @@ consumer's `main` is its composition root and mints.
   layer](filesystem.md#tree-views).
 - It has no command line, takes no signals and starts no OpenTelemetry
   exporter. The `agentfs` binary does those.
-- It opens no remote: it does not push, fetch or apply the patch queue. A
-  tree volume's operator settings for those are reported as not built
-  (`agentfs.not_built`).
+- It opens no remote: it does not push, fetch or apply the patch queue. It
+  reads which remotes a volume mirrors (`OperatorSettings::remotes`) and what
+  they carry (`built_refs::BuiltRefs`); the service's mirrors push
+  ([service](service.md#mirrors)). The patch queue's settings are reported as
+  not built (`agentfs.not_built`).
 - It does not share the recording engine's state format, and neither engine
   depends on the other.
 - Its public types may change between versions; the Rust API is not

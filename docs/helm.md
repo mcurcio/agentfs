@@ -64,9 +64,10 @@ storageClasses:
       fork: "true"
 ```
 
-Push is not built on tree volumes: a profile's remote, and the
-credentials it names, are accepted, and each volume's host logs the
-remote as not built at every start (csi.md §1).
+Each volume's host pushes to its profile's remotes, with the credentials
+they name ([remotes](remotes.md#tree-volumes)), and logs each mirrored
+remote's `url` as not built `(alarms)` at every start, because push
+failures are stderr lines, not alarms yet (csi.md §1).
 
 The release notes (`helm status`) warn when the namespace enforces a Pod
 Security level other than `privileged`, and when no profile or
@@ -127,9 +128,9 @@ part of the one chart, and off by default.
   The credentials Secret
   (`credentials.*`) must not have its own `agentfs-server` key.
 - **A profile naming it**, as the release notes print it (csi.md §4).
-  Push is not built on tree volumes: each volume's host logs `not built:
-  remote.server.url (push): ...` at every start, and nothing reaches the
-  server yet:
+  Each volume's host pushes its history to the server under
+  `refs/agentfs/<volume>/v0/` and logs `not built: remote.server.url
+  (alarms): ...` at every start:
 
   ```ini
   [remote "server"]
@@ -161,7 +162,7 @@ The defaults are those of `deploy/`, with these differences:
 |---|---|---|
 | `image.tag` (CSI) | the chart's appVersion | a published chart pins the image of its own commit (§7); in the repository it is `latest` |
 | `image.tag` (sidecar) | none, required | the library cannot know its consumer's release, so it refuses to render without a tag or digest |
-| `profiles` | none | `deploy/csi`'s `example` profile names a placeholder remote, logged as not built at each host's start |
+| `profiles` | none | `deploy/csi`'s `example` profile names a placeholder remote, which each host pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
 | `credentials.existingSecret` | empty: the chart renders an empty `agentfs-csi-credentials` Secret | set it to keep secrets out of the release record |
 | `storageClasses` | none | they belong to the workloads' operator; `deploy/csi/example` has two |
 
@@ -239,8 +240,8 @@ agentfs:
 plus `agentfs-sidecar.configMap`, `.secret` and `.claim` for the objects
 they mount. The workload uses `/agentfs/workspace`. The sidecar runs the
 tree engine ([trees](trees.md)): `config.settings` is the operator
-settings include, whose keys not built yet (remotes, patches, LFS) are
-logged and alarmed, and `config.exclude` and `config.attributes` are
+settings include: its remotes are pushed to, and its keys not built yet
+(push alarms and intervals, patches, LFS) are logged and alarmed, and `config.exclude` and `config.attributes` are
 mounted as `history.git/info/exclude` and `info/attributes`. `owner`
 (`UID:GID`) records a new volume's root as a non-root workload's. What the
 pod itself must do (one pod at a time on the claim, a grace period long
@@ -315,9 +316,10 @@ on every push and pull request:
   (not named `*-values.yaml`, so `ct install` above does not take it),
   then `helm install` on one kind node and
   [`ci/e2e-chart-server.sh`](../ci/e2e-chart-server.sh): a pod's write
-  is recorded and its host logs the server remote as not built, `git
-  ls-remote` through `kubectl port-forward` shows no agentfs ref, a push
-  from the runner with the chart's password succeeds, the repository
+  is recorded and its host logs the server remote `(alarms)`, `git
+  ls-remote` through `kubectl port-forward` shows the volume's prefix
+  root at the volume's root commit, a push from the runner with the
+  chart's password succeeds, the repository
   has `core.fsync committed`, a wrong password
   is refused, the repository survives deleting the server pod, and
   `helm upgrade` keeps the password.

@@ -23,7 +23,7 @@ Every statement here is about one fork and its one upstream.
 
 | Term | Means | Source |
 |---|---|---|
-| root | The native tree with no upstream. It holds the canonical history. History knows it by its identity, `root`; the branch name it is published under is a consumer's setting, changeable ([root branch name](root-branch-name.md)) | Guidance, owner, 2026-11-08: "I like the idea of agentfs having a native root to its tree which holds the canonical history, and then having a different model for mirror repos" |
+| root | The native tree with no upstream. It holds the canonical history. History knows it by its identity, `root`; the branch name it is published under is a consumer's setting, changeable ([remotes](../../remotes.md#the-published-branch)) | Guidance, owner, 2026-11-08: "I like the idea of agentfs having a native root to its tree which holds the canonical history, and then having a different model for mirror repos" |
 | upstream | The one tree a fork syncs from and lands into. It is itself a tree, and may be a fork of another | Guidance, owner, 2026-11-08: "from the perspective of f2, f1 is its upstream. remember, there is no "main" in this new model of upstreams and forks" |
 | fork | A tree with exactly one upstream | Same |
 | mirror | A remote copy, such as GitHub. It is not an upstream and is not part of the tree | Guidance, owner, 2026-11-08: "GitHub is something closer to a peer than an upstream" |

@@ -5,9 +5,10 @@
 ## Where the line map lives
 
 The model keeps the line map in each file's blob. A real tree keeps the file's bytes as they are. The proposal is a
-sidecar per file or a notes ref, written in the save's own commit, hidden from views and pushed or stripped by
-Replication. The tree library keeps the line maps in `metadata.json` in the commit today
-([trees](../../trees.md)). This slice changes that.
+sidecar per file or a notes ref, written in the save's own commit and hidden from views. Whatever holds them,
+Replication pushes commits as recorded, line maps included, never stripped, so every remote holds the same commit
+ids ([remotes](../../remotes.md#the-layout-on-a-remote)). The tree library keeps the line maps under `lines/` in the
+commit today ([trees](../../trees.md#what-a-commit-holds)). This slice changes that.
 
 ## Two renames to one path before the upstream decides
 
