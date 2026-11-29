@@ -15,8 +15,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentfs_contracts::name::RemoteName;
+use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::replication::{
-    BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushSettled, RemoteSpec, RetrySchedule,
+    BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushFailureKind, PushSettled, RemoteSpec,
+    RetrySchedule,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
@@ -36,6 +38,9 @@ pub struct MirrorStatus {
     pub seen: Option<BuiltPoint>,
     /// The last attempt's result; none before the first.
     pub last: Option<PushSettled>,
+    /// Why the last read of the built values failed, until a read succeeds;
+    /// the read is retried on the mirror's schedule.
+    pub unread: Option<String>,
 }
 
 /// A mirrored remote's credential file at or under a view's mount point.
@@ -52,6 +57,8 @@ pub struct CredentialUnderView {
 struct State {
     seen: Option<BuiltPoint>,
     last: Option<PushSettled>,
+    /// The last failed read of the built values, until one succeeds.
+    unread: Option<String>,
     /// Inside an offer or the last attempt.
     attempting: bool,
     /// The stop has begun: no new offer starts.
@@ -134,6 +141,7 @@ impl Mirrors {
                 stop: Arc::clone(&stop),
                 shared: Arc::clone(&shared),
                 prefix: Prefix::of(&identity.name),
+                retry,
             };
             let thread = std::thread::Builder::new()
                 .name(format!("tree-mirror-{}", spec.name))
@@ -160,6 +168,7 @@ impl Mirrors {
                     remote: running.remote.clone(),
                     seen: state.seen,
                     last: state.last.clone(),
+                    unread: state.unread.clone(),
                 }
             })
             .collect()
@@ -173,12 +182,19 @@ impl Mirrors {
         if self.stopped {
             return self.statuses();
         }
-        let Ok(built) = first.source.built_all() else {
-            return self.statuses();
+        // A built point the store cannot read is waited for as each
+        // mirror's failed read of it.
+        let built = match first.source.built_all() {
+            Ok(built) => Some(built.at),
+            Err(StoreError::Stopped) => return self.statuses(),
+            Err(_) => None,
         };
         for running in &self.running {
             let mut state = running.shared.lock();
-            while !(state.seen >= Some(built.at) && !state.attempting) && !state.done {
+            while !(!state.attempting
+                && (built.is_some_and(|at| state.seen >= Some(at)) || state.unread.is_some()))
+                && !state.done
+            {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -381,13 +397,45 @@ struct Driver {
     stop: Arc<PushStop>,
     shared: Arc<Shared>,
     prefix: Prefix,
+    /// The schedule a failed read of the built values is retried on.
+    retry: RetrySchedule,
 }
 
 impl Driver {
     fn run(mut self) {
         // The first offer, at once: whatever is built.
         let mut next = self.source.carried().map(|carried| (carried, Woke::Built));
-        while let Ok((carried, woke)) = next {
+        // Consecutive reads of the built values that failed.
+        let mut read_failures = 0u32;
+        loop {
+            let (carried, woke) = match next {
+                Ok(next) => next,
+                Err(StoreError::Stopped) => break,
+                // Any other read failure is this side's, retried on the
+                // schedule: it never ends the mirror.
+                Err(e) => {
+                    read_failures = read_failures.saturating_add(1);
+                    let delay = self.retry.delay(read_failures);
+                    let why = format!("the built values not read: {e}");
+                    eprintln!(
+                        "tree PushFailed: {}: {}: {why}; retry in {delay:?}",
+                        self.mirror.remote(),
+                        PushFailureKind::Local
+                    );
+                    self.shared.update(|state| state.unread = Some(why));
+                    let woke = match self.mirror.wait() {
+                        Wait::Retry { .. } => Woke::Retry,
+                        Wait::Built { .. } => Woke::Built,
+                    };
+                    next = self
+                        .source
+                        .rest(delay)
+                        .and_then(|()| self.source.carried())
+                        .map(|c| (c, woke));
+                    continue;
+                }
+            };
+            read_failures = 0;
             if !self.begin() {
                 break;
             }
@@ -413,6 +461,7 @@ impl Driver {
             return false;
         }
         state.attempting = true;
+        state.unread = None;
         drop(state);
         self.stop.begin_attempt();
         true
@@ -501,8 +550,9 @@ impl Domains {
     }
 
     /// Waits until history has built every record appended before the call
-    /// and each mirror has been offered that point and is not mid-attempt,
-    /// or `at_most` passes; answers `mirrors()`.
+    /// and each mirror has been offered that point, or failed to read it
+    /// ([`MirrorStatus::unread`]), and is not mid-attempt, or `at_most`
+    /// passes; answers `mirrors()`.
     pub fn settle_mirrors(&self, at_most: Duration) -> Vec<MirrorStatus> {
         self.mirrors.settle(at_most)
     }

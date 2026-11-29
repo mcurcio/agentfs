@@ -13,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use agentfs_contracts::name::{PublishedName, RemoteName};
-use agentfs_contracts::replication::{CredentialFiles, ProxySpec, RemoteSpec};
+use agentfs_contracts::replication::{CredentialFiles, RemoteSpec};
 use agentfs_os::fsutil::sync_dir;
 use agentfs_transport::connection::ConnectionError;
 use agentfs_transport::git_remote::{self, BindError};
@@ -105,7 +105,10 @@ impl Capability {
     /// One plain sentence for the boot log.
     pub fn meaning(self) -> &'static str {
         match self {
-            Self::Push => "tree volumes do not build this push setting: nothing is pushed by it",
+            Self::Push => {
+                "tree volumes do not build this push setting: a mirrored remote is pushed to \
+                 without it, and a left-out remote's url pushes nothing"
+            }
             Self::Patches => "queued patches are not applied",
             Self::Lfs => "large files are recorded as ordinary git blobs",
             Self::Alarms => {
@@ -247,9 +250,11 @@ impl OperatorSettings {
 
     /// Every `[remote "<name>"]` with a `url`, in name order: `pushurl` (else
     /// `url`), `agentfsRootBranch`, the five credential paths (absolute),
-    /// `proxy` (else `http.proxy`; empty: none), then
-    /// `agentfs_transport::git_remote::check`. `agentfsForkRemote = true`, a
-    /// bad name, relative path, root branch or a refused check: left out.
+    /// `proxy` (else `http.proxy`; empty: none; through
+    /// `agentfs_transport::proxy::for_remote`, the recording engine's rule),
+    /// then `agentfs_transport::git_remote::check`. `agentfsForkRemote =
+    /// true`, `agentfsPush` other than `branch`, a bad name, relative path,
+    /// root branch or proxy, or a refused check: left out.
     /// Each value is the last set (git's rule). The one decision of which
     /// remotes a volume mirrors: `Domains::stage` mirrors `mirrored`, and
     /// [`Self::not_built`] reads the same answer.
@@ -349,6 +354,17 @@ fn remote_spec(
             "a fork remote: forks' remotes are not built on tree volumes".to_owned(),
         ));
     }
+    if let Some(value) = last("agentfsPush")
+        && value != "branch"
+    {
+        return Err(left_out(
+            "agentfsPush",
+            &value,
+            "only `branch` is built on tree volumes: a tree volume pushes every commit, so a \
+             remote limited to checkpoints is not pushed to"
+                .to_owned(),
+        ));
+    }
     let push_url = last("pushurl").unwrap_or_else(|| url.to_owned());
     let published = match last("agentfsRootBranch") {
         None => None,
@@ -374,17 +390,13 @@ fn remote_spec(
         ssh_agent,
         known_hosts,
     ] = paths;
-    let proxy = match last("proxy") {
-        Some(value) if value.is_empty() => None,
-        Some(value) => Some(ProxySpec {
-            url: value,
-            key: format!("remote.{name}.proxy"),
-        }),
-        None => http_proxy.filter(|p| !p.is_empty()).map(|value| ProxySpec {
-            url: value.to_owned(),
-            key: "http.proxy".to_owned(),
-        }),
-    };
+    let proxy = agentfs_transport::proxy::for_remote(name, last("proxy").as_deref(), http_proxy)
+        .map_err(|refused| LeftOut {
+            remote: name.to_owned(),
+            key: refused.key,
+            value: refused.value,
+            why: refused.why,
+        })?;
     let spec = RemoteSpec {
         name: remote,
         push_url,
@@ -705,7 +717,15 @@ mod tests {
              [remote \"token\"]\n\turl = http://bot:hunter2@git.example/t.git\n\
              [remote \"creds\"]\n\turl = http://git.example/c.git\n\tagentfsCredentials = /run/c\n\
              [remote \"tls\"]\n\turl = https://git.example/t.git\n\
-             [remote \"ssh\"]\n\turl = ssh://git@git.example/s.git\n\tagentfsSshKey = /run/k\n",
+             [remote \"ssh\"]\n\turl = ssh://git@git.example/s.git\n\tagentfsSshKey = /run/k\n\
+             [remote \"cl\"]\n\turl = /srv/cl.git\n\tagentfsPush = changeLine\n\
+             [remote \"pushodd\"]\n\turl = /srv/o.git\n\tagentfsPush = everything\n\
+             [remote \"pushbranch\"]\n\turl = /srv/p.git\n\tagentfsPush = branch\n\
+             [remote \"pxpass\"]\n\turl = https://git.example/p.git\n\
+             \tproxy = http://alice:s3cret@proxy.example:3128\n\
+             [remote \"pxsocks\"]\n\turl = https://git.example/s.git\n\tproxy = socks5://proxy.example:1080\n\
+             [remote \"pxtls\"]\n\turl = https://git.example/t.git\n\tproxy = https://proxy.example\n\
+             [remote \"pxbare\"]\n\turl = https://git.example/b.git\n\tproxy = proxy.example\n",
         )
         .remotes();
         let mirrored: Vec<(&str, &str, Option<&str>)> = remotes
@@ -724,6 +744,8 @@ mod tests {
             [
                 ("alpha", "/srv/a.git", None),
                 ("creds", "http://git.example/c.git", None),
+                ("pushbranch", "/srv/p.git", None),
+                ("pxbare", "https://git.example/b.git", None),
                 ("tls", "https://git.example/t.git", None),
                 ("zed", "/srv/z.git", Some("main"))
             ]
@@ -738,7 +760,12 @@ mod tests {
             [
                 ("bad branch", "remote.bad branch"),
                 ("branch", "remote.branch.agentfsRootBranch"),
+                ("cl", "remote.cl.agentfsPush"),
                 ("fork", "remote.fork.agentfsForkRemote"),
+                ("pushodd", "remote.pushodd.agentfsPush"),
+                ("pxpass", "remote.pxpass.proxy"),
+                ("pxsocks", "remote.pxsocks.proxy"),
+                ("pxtls", "remote.pxtls.proxy"),
                 ("relative", "remote.relative.agentfsCredentials"),
                 ("ssh", "remote.ssh.agentfsKnownHosts"),
                 ("token", "remote.token.url"),
@@ -751,6 +778,22 @@ mod tests {
             .unwrap();
         assert!(!format!("{token:?}").contains("hunter2"), "{token:?}");
         assert!(token.why.contains("agentfsCredentials"), "{}", token.why);
+        let pxpass = remotes
+            .left_out
+            .iter()
+            .find(|l| l.remote == "pxpass")
+            .unwrap();
+        assert!(!format!("{pxpass:?}").contains("s3cret"), "{pxpass:?}");
+        // A bare proxy host is git's: http, port 1080.
+        let pxbare = remotes
+            .mirrored
+            .iter()
+            .find(|r| r.name.as_str() == "pxbare")
+            .unwrap();
+        assert_eq!(
+            pxbare.proxy.as_ref().map(|p| p.url.as_str()),
+            Some("http://proxy.example:1080")
+        );
         assert!(settings_of("").remotes().mirrored.is_empty());
     }
 
@@ -771,6 +814,26 @@ mod tests {
             [("a", Some("http.proxy")), ("b", None)]
         );
         assert!(remotes.left_out.is_empty(), "{:?}", remotes.left_out);
+        // A refused `http.proxy` leaves out every remote, even one with its
+        // own proxy: the recording engine's rule.
+        let remotes = settings_of(
+            "[http]\n\tproxy = http://bob:pw@proxy:3128\n\
+             [remote \"a\"]\n\turl = http://git.example/a.git\n\
+             [remote \"b\"]\n\turl = http://git.example/b.git\n\tproxy = proxy:3128\n",
+        )
+        .remotes();
+        assert!(remotes.mirrored.is_empty(), "{:?}", remotes.mirrored);
+        assert_eq!(
+            remotes
+                .left_out
+                .iter()
+                .map(|l| (l.remote.as_str(), l.key.as_str(), l.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("a", "http.proxy", "http://***@proxy:3128"),
+                ("b", "http.proxy", "http://***@proxy:3128")
+            ]
+        );
     }
 
     /// A volume's git directory, as `init` leaves it, and two rule files.

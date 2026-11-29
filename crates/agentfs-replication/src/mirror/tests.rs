@@ -383,6 +383,62 @@ fn a_second_push_that_stops_is_a_failure() {
 }
 
 #[test]
+fn a_save_that_itself_diverged_is_only_reported_and_the_rest_sent() {
+    let (mut m, fake) = mirror(Some("main"));
+    let published = RemoteRef::published(&PublishedName::parse("main").unwrap());
+    let save = prefix().diverged(CarriedRef::Root, commit(50));
+    fake.answer(Ok(PushReport::Stopped(vec![(root_ref(), commit(50))])));
+    fake.answer(Ok(PushReport::Stopped(vec![(save.clone(), commit(70))])));
+    let offered = m.offer(&carried(1, 1), Woke::Built).unwrap();
+    assert_eq!(
+        offered.settled.outcome,
+        Outcome::Pushed {
+            root_held: false,
+            diverged: vec![Divergence {
+                at: root_ref(),
+                found: commit(50),
+                saved_as: None
+            }],
+            refused: vec![],
+        }
+    );
+    let pushes = fake.pushes();
+    assert_eq!(pushes.len(), 3);
+    let third: Vec<&RemoteRef> = pushes[2].iter().map(|p| &p.name).collect();
+    assert!(
+        !third.contains(&&save),
+        "the diverged save is left as it is"
+    );
+    assert!(
+        third.contains(&&published),
+        "the published branch still goes"
+    );
+    assert!(third.contains(&&prefix().carried(CarriedRef::Row(RowRef::Volume))));
+    // Divergence does not back off.
+    assert!(matches!(m.wait(), Wait::Built { .. }));
+}
+
+#[test]
+fn a_third_push_that_stops_is_a_failure() {
+    let (mut m, fake) = mirror(None);
+    let save = prefix().diverged(CarriedRef::Root, commit(50));
+    fake.answer(Ok(PushReport::Stopped(vec![(root_ref(), commit(50))])));
+    fake.answer(Ok(PushReport::Stopped(vec![(save, commit(70))])));
+    fake.answer(Ok(PushReport::Stopped(vec![(
+        prefix().carried(CarriedRef::Row(RowRef::Volume)),
+        commit(60),
+    )])));
+    let offered = m.offer(&carried(1, 1), Woke::Built).unwrap();
+    assert!(matches!(
+        offered.settled.outcome,
+        Outcome::Failed {
+            kind: PushFailureKind::NonFastForward,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn a_refused_root_is_not_held() {
     let (mut m, fake) = mirror(None);
     fake.answer(Ok(PushReport::Sent(vec![(

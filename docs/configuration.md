@@ -110,9 +110,10 @@ libgit2, which follows the includes, and:
   not build in full: `not built: <key> (<capability>): <meaning>`, with
   `capability` one of `alarms` (a mirrored remote's `remote.<name>.url`:
   its pushes run, and a failed, diverged or refused push is logged on
-  stderr, never alarmed), `push` (a left-out remote's `url`,
+  stderr, never alarmed), `push` (a left-out remote's `url`, and
   `agentfsMaxBlobSize`, `agentfsMaxPushSize`, `agentfsPush`,
-  `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`),
+  `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`: a
+  mirrored remote is pushed to without them),
   `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs`
   (`agentfs.lfsThreshold`, `lfs.*`, a remote's LFS keys) and `other` (every
   other key, a remote's `fetch`, `push` and `mirror` among them, but
@@ -122,8 +123,12 @@ libgit2, which follows the includes, and:
 - warns `warning: remote <name> is left out: <key> = "<value>": <why>` for
   each remote with a `url` it does not push to: a bad name, a relative
   credential path, a bad `agentfsRootBranch`, `agentfsForkRemote = true`
-  (forks' remotes are not built on tree volumes), or a URL, credential or
-  proxy the transport refuses (the URL shown without its password). The
+  (forks' remotes are not built on tree volumes), an `agentfsPush` other
+  than `branch` (a tree volume pushes every commit, so a remote limited to
+  checkpoints is not pushed to), a proxy the recording engine refuses
+  (with a user or password, `https://` or SOCKS; a bad `http.proxy` leaves
+  out every remote), or a URL or credential the transport refuses (the URL
+  and proxy shown without their password). The
   volume serves anyway, and that remote's `url` is logged `push`;
 - refuses a view at a mount point that is, or holds, a mirrored remote's
   credential file (`agentfsCredentials`, `agentfsSshKey`,

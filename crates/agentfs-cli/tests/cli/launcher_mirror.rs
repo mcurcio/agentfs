@@ -300,37 +300,53 @@ fn the_stop_pushes_the_last_record() {
     );
 }
 
-/// A remote whose `agentfsRootBranch` is refused is left out, warned of
-/// with the key, value and why, and its url logged `push`; the volume
-/// serves, and the mirrored remote beside it is pushed to.
+/// A remote whose `agentfsRootBranch`, `agentfsPush` or proxy is refused is
+/// left out, warned of with the key, value (no password) and why, and its
+/// url logged `push`; the volume serves, and the mirrored remote beside it
+/// is pushed to.
 #[test]
-fn a_remote_with_a_bad_root_branch_is_left_out() {
+fn refused_remotes_are_left_out() {
     if !have_git() {
         return;
     }
     let v = Volume::new("");
     let good = v.remote("origin");
     let bad = v.remote("bad");
+    let cl = v.remote("cl");
+    let px = v.remote("px");
     v.settings(&format!(
-        "{}[remote \"bad\"]\n\turl = {}\n\tagentfsRootBranch = agentfs/x\n",
+        "{}[remote \"bad\"]\n\turl = {}\n\tagentfsRootBranch = agentfs/x\n\
+         [remote \"cl\"]\n\turl = {}\n\tagentfsPush = changeLine\n\
+         [remote \"px\"]\n\turl = {}\n\tproxy = http://alice:s3cret@proxy.invalid:3128\n",
         origin(&good, None),
-        bad.display()
+        bad.display(),
+        cl.display(),
+        px.display()
     ));
     let mut host = v.host(&["--push-grace", "0s"]);
     let (code, _, log) = host.eof();
     assert_eq!(code, Some(0), "{log}");
-    assert!(
-        log.contains(
-            "warning: remote bad is left out: remote.bad.agentfsRootBranch = \"agentfs/x\": "
-        ),
-        "{log}"
-    );
-    assert!(log.contains("not built: remote.bad.url (push): "), "{log}");
+    for warning in [
+        "warning: remote bad is left out: remote.bad.agentfsRootBranch = \"agentfs/x\": ",
+        "warning: remote cl is left out: remote.cl.agentfsPush = \"changeLine\": ",
+        "warning: remote px is left out: remote.px.proxy = \"http://***@proxy.invalid:3128\": ",
+    ] {
+        assert!(log.contains(warning), "{warning}\n{log}");
+    }
+    assert!(!log.contains("s3cret"), "{log}");
+    for name in ["bad", "cl", "px"] {
+        assert!(
+            log.contains(&format!("not built: remote.{name}.url (push): ")),
+            "{log}"
+        );
+    }
     assert!(
         log.contains("not built: remote.origin.url (alarms): "),
         "{log}"
     );
-    assert!(refs(&bad).is_empty(), "a remote left out got refs");
+    for remote in [&bad, &cl, &px] {
+        assert!(refs(remote).is_empty(), "a remote left out got refs");
+    }
 }
 
 /// A mirrored remote's credential file under a view's mount point: `mount`

@@ -1195,19 +1195,13 @@ impl Settings {
             concurrent_transfers,
             concurrent_transfers_error,
         };
-        let http_proxy = match string(config, "http.proxy")? {
-            None => Ok(None),
-            Some(value) => agentfs_transport::proxy::parse(&value).map_err(|why| {
-                ConfigError::BadProxy {
-                    key: "http.proxy".into(),
-                    value: agentfs_transport::proxy::redact(&value),
-                    why,
-                }
-                .to_string()
-            }),
+        let http_proxy_value = string(config, "http.proxy")?;
+        let http_proxy = match &http_proxy_value {
+            None => None,
+            Some(value) => agentfs_transport::proxy::parse(value).ok().flatten(),
         };
         let (valid, invalid) = match remotes_config {
-            Some(c) => remotes(c, &lfs, &http_proxy)?,
+            Some(c) => remotes(c, &lfs, http_proxy_value.as_deref())?,
             None => (Vec::new(), Vec::new()),
         };
         let patch_remote = match string(config, "agentfs.patchRemote")?.as_deref() {
@@ -1292,7 +1286,7 @@ impl Settings {
                 DEFAULT_PATCH_NOTIFY_TIMEOUT,
             )?,
             lfs,
-            http_proxy: http_proxy.ok().flatten(),
+            http_proxy,
             remotes: split.remotes,
             invalid_remotes: split.invalid,
             fork_remote: split.fork_remote,
@@ -1385,7 +1379,7 @@ fn includes(config: &git2::Config) -> Result<Vec<PathBuf>, ConfigError> {
 fn remotes(
     config: &git2::Config,
     lfs: &LfsSettings,
-    http_proxy: &Result<Option<String>, String>,
+    http_proxy: Option<&str>,
 ) -> Result<(Vec<RemoteSettings>, Vec<InvalidRemote>), ConfigError> {
     let mut names = BTreeSet::new();
     note("remote.<name>.url");
@@ -1443,7 +1437,7 @@ fn remote_files(config: &git2::Config, name: &str) -> Vec<(&'static str, PathBuf
 fn remote(
     config: &git2::Config,
     name: &str,
-    http_proxy: &Result<Option<String>, String>,
+    http_proxy: Option<&str>,
 ) -> Result<RemoteSettings, ConfigError> {
     validate_name(&format!("remote.{name}"), name)?;
     // The transport's name rule too (at most 253 bytes), so `spec` holds.
@@ -1500,34 +1494,29 @@ fn push_source(config: &git2::Config, key: &str) -> Result<PushSource, ConfigErr
     }
 }
 
-/// A remote's effective proxy: `remote.<name>.proxy` (empty:
-/// none), else `http.proxy`. A bad `http.proxy` misconfigures every
-/// remote.
+/// A remote's effective proxy (`agentfs_transport::proxy::for_remote`,
+/// the rule tree volumes read too): `remote.<name>.proxy` (empty: none),
+/// else `http.proxy`. A bad `http.proxy` misconfigures every remote.
 fn remote_proxy(
     config: &git2::Config,
     name: &str,
-    http_proxy: &Result<Option<String>, String>,
+    http_proxy: Option<&str>,
 ) -> Result<Option<ProxySpec>, ConfigError> {
-    let global = match http_proxy {
-        Ok(global) => global,
-        Err(error) => return Err(ConfigError::Global(error.clone())),
-    };
-    let key = format!("remote.{name}.proxy");
-    match string(config, &key)? {
-        Some(value) => match agentfs_transport::proxy::parse(&value) {
-            Ok(url) => Ok(url.map(|url| ProxySpec { url, key })),
-            Err(why) => Err(ConfigError::BadProxy {
-                key,
-                // Never echo a password the value may carry.
-                value: agentfs_transport::proxy::redact(&value),
-                why,
-            }),
-        },
-        None => Ok(global.clone().map(|url| ProxySpec {
-            url,
-            key: "http.proxy".into(),
-        })),
-    }
+    let own = string(config, &format!("remote.{name}.proxy"))?;
+    agentfs_transport::proxy::for_remote(name, own.as_deref(), http_proxy).map_err(|refused| {
+        // Never echo a password the value may carry: `refused.value` is
+        // redacted.
+        let bad = ConfigError::BadProxy {
+            key: refused.key,
+            value: refused.value,
+            why: refused.why,
+        };
+        if matches!(&bad, ConfigError::BadProxy { key, .. } if key == "http.proxy") {
+            ConfigError::Global(bad.to_string())
+        } else {
+            bad
+        }
+    })
 }
 
 /// Checks the agentfs keys against the push URL's transport

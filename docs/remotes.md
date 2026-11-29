@@ -35,9 +35,13 @@ remote.
   volume. The boot warns `warning: remote <name> is left out: <key> =
   "<value>": <why>` for a bad remote name, a relative credential path, a bad
   `agentfsRootBranch`, `agentfsForkRemote = true` (forks' remotes are not
-  built on tree volumes), a URL with a password or an `http(s)` URL with a
-  user (a token belongs in `agentfsCredentials`), or a URL, credential or
-  proxy the transport refuses. The URL is shown without its password.
+  built on tree volumes), an `agentfsPush` other than `branch` (a tree
+  volume pushes every commit, so a remote limited to checkpoints is not
+  pushed to), a URL with a password or an `http(s)` URL with a user (a
+  token belongs in `agentfsCredentials`), a proxy with a user or password,
+  an `https://` or SOCKS proxy (a bad `http.proxy` leaves out every
+  remote), or a URL or credential the transport refuses. The URL and proxy
+  are shown without their password.
 - **Zero remotes is a volume like any other.** No mirror runs, nothing
   waits and nothing alarms.
 - **Read at boot.** A remote added, changed or removed takes effect at the
@@ -142,14 +146,16 @@ remote never delays a save, a landing or another remote.
 - Network timeouts are the recording engine's: 30 s to connect, 5 min for a
   stalled transfer.
 
-An attempt is one push, or two. The first sends every ref. If each claim
-holds, it is the whole attempt. If any claim fails, nothing was sent, and
-the commit each stopped ref of the prefix holds is checked for whose it is
-(next section): another volume's ends the attempt with nothing sent;
+An attempt is one push, two or three. The first sends every ref. If each
+claim holds, it is the whole attempt. If any claim fails, nothing was sent,
+and the commit each stopped ref of the prefix holds is checked for whose it
+is (next section): another volume's ends the attempt with nothing sent;
 otherwise a second push sends the rest, each stopped ref saved under
-`diverged/` instead. A second push that is itself stopped, because the
-remote moved between the two, is a failure (`non_fast_forward`), retried on
-the schedule.
+`diverged/` instead. A second push stopped only on saves (a save that
+itself diverged) reports them left as they are, and a third push sends the
+rest. A later push stopped on any other ref, because the remote moved
+between the pushes, is a failure (`non_fast_forward`), retried on the
+schedule.
 
 ### Held by another volume
 
@@ -252,9 +258,10 @@ attempt:
 ### What tree volumes' pushes do not do
 
 - **Not built**, each logged at boot as `not built: <key> (push)` or
-  `(lfs)` where a key asks for it: `agentfsMaxBlobSize`,
-  `agentfsMaxPushSize`, `agentfsPush`, fork remotes (`agentfsForkRemote`),
-  `agentfs.pushInterval`, `agentfs.forkRefs`, LFS. `agentfs push` and
+  `(lfs)` where a key asks for it: `agentfsMaxBlobSize` and
+  `agentfsMaxPushSize` (a mirrored remote is pushed to without them),
+  `agentfsPush = changeLine` and fork remotes (`agentfsForkRemote`), both
+  left out, `agentfs.pushInterval`, `agentfs.forkRefs`, LFS. `agentfs push` and
   `agentfs status` refuse a tree volume, and there is no operator lease push
   that replaces a diverged ref: an operator repairs one with the host's own
   tools ([runbooks/divergence.md](runbooks/divergence.md#tree-volumes)).

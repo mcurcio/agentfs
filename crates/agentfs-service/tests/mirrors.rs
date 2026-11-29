@@ -539,6 +539,91 @@ fn a_moved_root_is_saved_not_overwritten() {
 }
 
 #[test]
+fn a_save_that_itself_diverged_is_left_and_the_rest_still_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = Volume::create(
+        dir.path(),
+        "v",
+        "vol-a",
+        &origin(remote.to_str().unwrap(), Some("main")),
+    );
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    let root = prefixed("vol-a", "root");
+    let outside = outside_commit(&remote, "someone else");
+    git(&remote, &["update-ref", &root, &outside]);
+    staged.save("a.txt", b"2\n");
+    staged.settle();
+    let save = prefixed("vol-a", &format!("diverged/root/{outside}"));
+    assert_eq!(refs(&remote)[&save], staged.head());
+    // The save itself moved from elsewhere.
+    let moved = outside_commit(&remote, "the save moved");
+    git(&remote, &["update-ref", &save, &moved]);
+    staged.save("a.txt", b"3\n");
+    match staged.outcome() {
+        Outcome::Pushed {
+            root_held: false,
+            diverged,
+            refused,
+        } => {
+            assert_eq!(diverged.len(), 1, "{diverged:?}");
+            assert_eq!(diverged[0].at.as_str(), root);
+            assert_eq!(diverged[0].saved_as, None, "left as it is");
+            assert!(refused.is_empty(), "{refused:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let on_remote = refs(&remote);
+    assert_eq!(on_remote[&root], outside);
+    assert_eq!(on_remote[&save], moved);
+    assert_eq!(on_remote["refs/heads/main"], staged.head());
+    assert_eq!(
+        on_remote[&prefixed("vol-a", "rows/volume")],
+        staged.built().1
+    );
+}
+
+#[test]
+fn a_failed_read_of_the_built_values_is_retried_not_the_mirrors_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = Volume::create(
+        dir.path(),
+        "v",
+        "vol-a",
+        &origin(remote.to_str().unwrap(), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    // A notes ref the store cannot read: every read of the built values
+    // fails until it is repaired.
+    let notes_ref = volume.store().join("refs/notes/agentfs-verify");
+    std::fs::create_dir_all(notes_ref.parent().unwrap()).unwrap();
+    std::fs::write(&notes_ref, "not a ref\n").unwrap();
+    staged.save("a.txt", b"2\n");
+    let statuses = staged.settle();
+    let unread = statuses[0].unread.as_deref().expect("the read failed");
+    assert!(unread.contains("the built values not read"), "{unread}");
+    let root = prefixed("vol-a", "root");
+    assert_ne!(refs(&remote)[&root], staged.head());
+    std::fs::remove_file(&notes_ref).unwrap();
+    // The next read, on the schedule, pushes what is built.
+    // A settle ends at once while the failed read is still shown: once the
+    // read succeeded, the next waits for the attempt.
+    let deadline = Instant::now() + SETTLE;
+    while staged.settle()[0].unread.is_some() {
+        assert!(Instant::now() < deadline, "the read is never retried");
+    }
+    let statuses = staged.settle();
+    assert_eq!(statuses[0].unread, None, "{statuses:?}");
+    assert_eq!(statuses[0].last.as_ref().unwrap().outcome, clean());
+    assert_eq!(refs(&remote)[&root], staged.head());
+}
+
+#[test]
 fn a_diverged_published_branch_only_alarms() {
     let dir = tempfile::tempdir().unwrap();
     let remote = bare(&dir.path().join("remote.git"));

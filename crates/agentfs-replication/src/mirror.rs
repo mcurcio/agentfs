@@ -112,7 +112,7 @@ impl<R: Remote> Mirror<R> {
     /// (rows and notes go with the next attempt: git-model §4, "a move of
     /// the root or a recorded collision makes a push due").
     ///
-    /// An attempt is at most two pushes and the owner reads between them.
+    /// An attempt is at most three pushes; the owner reads follow the first.
     /// The first sends the root to the prefix's root and, where set, to the
     /// published branch, every row chain and notes ref (`FastForward`) and
     /// every collision ref (`CreateOnly`). `Sent` ends it as `Pushed`.
@@ -120,9 +120,11 @@ impl<R: Remote> Mirror<R> {
     /// prefix is read (memoized); another volume's ends it as `HeldBy` (the
     /// root's holder first) with nothing sent. Otherwise a second push sends
     /// the rest, each stopped fast-forward ref of the prefix saved under
-    /// [`Prefix::diverged`], the stopped published branch, collision refs and
-    /// saves only reported. A second push that is itself `Stopped` (the
-    /// remote moved between the two) ends as `Failed` (`NonFastForward`),
+    /// [`Prefix::diverged`], the stopped published branch and collision refs
+    /// only reported. A save that itself diverged (the second push
+    /// stopped on saves alone) is only reported, its `saved_as` none, and a
+    /// third push sends the rest. A later push stopped on any other ref (the
+    /// remote moved between the pushes) ends as `Failed` (`NonFastForward`),
     /// retried on the schedule. A call that reaches no result is `Failed`,
     /// its `retry_in` from `retry` and the consecutive failures; any result
     /// resets them. `RemoteError::Cancelled` is `Cancelled`.
@@ -201,7 +203,7 @@ impl<R: Remote> Mirror<R> {
     }
 
     /// The attempt's pushes and what the remote's answers settle: at most
-    /// two pushes, the owner reads between them.
+    /// three pushes, the owner reads after the first.
     fn judge(&mut self, carried: &Carried) -> Result<Outcome, RemoteError> {
         let carried_refs = self.carried_refs(carried);
         let published = self.published.as_ref().map(RemoteRef::published);
@@ -260,21 +262,49 @@ impl<R: Remote> Mirror<R> {
                 saved_as,
             });
         }
+        // A save that itself diverged is only reported: its value stays
+        // unsent and the rest go in a third push. A stop of any other ref,
+        // or of the third push, is a ref that moved between the pushes.
+        let moved = match self.remote.push(&second)? {
+            PushReport::Sent(sent) => return Ok(self.pushed(&sent, diverged)),
+            PushReport::Stopped(moved) => moved,
+        };
+        let saves_only = moved
+            .iter()
+            .all(|(at, _)| diverged.iter().any(|d| d.saved_as.as_ref() == Some(at)));
+        if !saves_only {
+            return Err(Self::moved(&moved));
+        }
+        for divergence in &mut diverged {
+            if moved
+                .iter()
+                .any(|(at, _)| divergence.saved_as.as_ref() == Some(at))
+            {
+                divergence.saved_as = None;
+            }
+        }
+        second.retain(|push| !moved.iter().any(|(at, _)| *at == push.name));
         match self.remote.push(&second)? {
             PushReport::Sent(sent) => Ok(self.pushed(&sent, diverged)),
-            PushReport::Stopped(moved) => Err(RemoteError::Failed {
-                kind: PushFailureKind::NonFastForward,
-                message: moved.iter().fold(
-                    String::from("moved on the remote during the attempt:"),
-                    |mut text, (at, found)| {
-                        text.push(' ');
-                        text.push_str(at.as_str());
-                        text.push('=');
-                        text.push_str(&alloc::format!("{found}"));
-                        text
-                    },
-                ),
-            }),
+            PushReport::Stopped(moved) => Err(Self::moved(&moved)),
+        }
+    }
+
+    /// The failure of an attempt whose later push found `moved` refs moved
+    /// since its first.
+    fn moved(moved: &[(RemoteRef, CommitId)]) -> RemoteError {
+        RemoteError::Failed {
+            kind: PushFailureKind::NonFastForward,
+            message: moved.iter().fold(
+                String::from("moved on the remote during the attempt:"),
+                |mut text, (at, found)| {
+                    text.push(' ');
+                    text.push_str(at.as_str());
+                    text.push('=');
+                    text.push_str(&alloc::format!("{found}"));
+                    text
+                },
+            ),
         }
     }
 

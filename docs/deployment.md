@@ -230,7 +230,7 @@ per key:
 
 ```text
 not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
-not built: agentfs.pushinterval (push): tree volumes do not build this push setting: nothing is pushed by it
+not built: agentfs.pushinterval (push): tree volumes do not build this push setting: a mirrored remote is pushed to without it, and a left-out remote's url pushes nothing
 not built: agentfs.patchremote (patches): queued patches are not applied
 ```
 
