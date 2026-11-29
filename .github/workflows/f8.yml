@@ -7,7 +7,7 @@ name: f8
 # (ci/e2e-csi-move.sh, docs/runbooks/moving.md), and a deleted claim's
 # directory is kept on its node. e2e-chart-server runs the chart's own git
 # server (server.enabled, ci/e2e-chart-server.sh, docs/helm.md): the
-# server works, and pushing to it is logged as not built.
+# server works, and the volume's host pushes its prefix there.
 # e2e-csi-fork-of-fork asserts that a fork claim of a fork claim is refused
 # by design until nested forks are built (ci/e2e-csi-fork-of-fork.sh,
 # docs/target-architecture/future/nested-forks.md).
@@ -79,7 +79,7 @@ jobs:
 
   # The CSI chart's git server (server.enabled): ci/e2e-chart-server.sh on
   # one kind node, with charts/agentfs-csi/ci/server.yaml. The server takes
-  # the runner's push; the volume's host logs its remote as not built.
+  # the runner's push and the volume's host's push of its prefix.
   e2e-chart-server:
     name: e2e (the chart's git server)
     runs-on: ubuntu-24.04
@@ -126,8 +126,8 @@ jobs:
   # Forks of forks on the CSI driver (ci/e2e-csi-fork-of-fork.sh): a child
   # fork claim binds and lands in its source; a fork claim of the child is
   # refused (`forks of forks are not built`). The git server
-  # (ci/git-http-server.sh) is the profile's remote, logged as not built:
-  # the job checks it never gets a ref.
+  # (ci/git-http-server.sh) is the profile's remote: the job checks it
+  # gets the source volume's prefix.
   e2e-csi-fork-of-fork:
     name: e2e (CSI forks of forks)
     runs-on: ubuntu-24.04

@@ -4,10 +4,9 @@
 # this tree with charts/agentfs-csi/ci/server.yaml, its server on the
 # cluster's default StorageClass with the chart's own random password, and
 # a profile naming it as a remote with the credentials the chart wires
-# into the node plugin. Push is not built on tree volumes yet: the volume's
-# host logs the remote as not built, so the server gets no agentfs ref,
-# while a push from the runner shows the server itself works. Each line is
-# one assertion:
+# into the node plugin. The volume's host pushes its prefix to the server,
+# and a push from the runner shows the server takes other pushes too. Each
+# line is one assertion:
 #
 #   a. rendering: with the server off, no server object and the plain
 #      credentials Secret; with it on, a Secret, Service and StatefulSet,
@@ -15,14 +14,15 @@
 #      whose `htpasswd` key the server reads;
 #   b. the install's notes name the server's URL and the credentials key;
 #   c. a pod writes a file, recorded in the volume's history: the plugin
-#      logs `not built: remote.server.url (push): ` for the volume's host,
+#      logs `not built: remote.server.url (alarms): ` for the volume's host,
 #      and `git ls-remote` through `kubectl port-forward` to the Service
-#      shows no agentfs/ ref; a push from the runner with the chart's
+#      shows the volume's prefix root (refs/agentfs/<volume>/v0/root) at
+#      the volume's root commit; a push from the runner with the chart's
 #      password succeeds; the repository has core.fsync committed (loose
 #      objects synced before the ref);
 #   d. a wrong password is refused, and the server logs the mismatch;
 #   e. the server pod is deleted and comes back with the runner's pushed
-#      ref intact (its claim);
+#      ref and the volume's prefix root intact (its claim);
 #   f. `helm upgrade` keeps the password (the chart's lookup).
 #
 # Needs docker, kind, kubectl, helm and git, a kind cluster $KIND_CLUSTER
@@ -111,7 +111,24 @@ history_file_is() { [ "$(history_file "$1" "$2" 2>/dev/null)" = "$3" ]; } # pv p
 not_built_logged() { # pv
   local said # captured first: grep -q closing a pipe would fail it (pipefail)
   said=$(plugin_log 2>/dev/null)
-  grep -qF "[host $1] not built: remote.server.url (push): " <<<"$said"
+  grep -qF "[host $1] not built: remote.server.url (alarms): " <<<"$said"
+}
+# The volume's root commit, in the node plugin.
+history_root() { # pv
+  kd exec "$(plugin)" -c agentfs-csi -- git --git-dir "$BASE/$1/state/history.git" rev-parse root
+}
+# The server's volume prefix roots (refs/agentfs/<volume>/v0/root): one
+# `<oid> <ref>` line each.
+prefix_roots() {
+  local said
+  said=$(git ls-remote --refs "$(url "$PASSWORD")") || return 1
+  grep -E '	refs/agentfs/[^/]+/v0/root$' <<<"$said" || true
+}
+# The server holds the volume's root commit as its prefix root.
+prefix_root_is() { # oid
+  local roots
+  roots=$(prefix_roots) || return 1
+  grep -q "^$1	" <<<"$roots"
 }
 # The token as the chart made it: `username=` and `password=` lines.
 token() { kd get secret "$SERVER" -o jsonpath='{.data.token}' | base64 -d; }
@@ -197,7 +214,7 @@ metadata:
     pod-security.kubernetes.io/enforce: restricted
 EOF
 
-step "(c) a pod writes: push is logged as not built; the runner's push works"
+step "(c) a pod writes: the volume's host pushes its prefix; the runner's push works"
 ka apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -243,12 +260,13 @@ echo "volume $PV"
 port_forward
 in_pod 'printf one > /data/one.txt'
 until_ok 120 "the volume's history has one.txt" history_file_is "$PV" one.txt one
-until_ok 60 "the plugin logs: [host $PV] not built: remote.server.url (push): " not_built_logged "$PV"
-refs=$(git ls-remote "$(url "$PASSWORD")")
-if grep -q "agentfs/" <<<"$refs"; then
-  fail "the server holds an agentfs ref, though push is not built: $refs"
+until_ok 60 "the plugin logs: [host $PV] not built: remote.server.url (alarms): " not_built_logged "$PV"
+ROOT=$(history_root "$PV")
+until_ok 120 "the server holds the volume's root $ROOT as its prefix root" prefix_root_is "$ROOT"
+if git ls-remote --refs "$(url "$PASSWORD")" | cut -f2 | grep -v -E '^refs/(notes/)?agentfs/[^/]+/v0/'; then
+  fail "the server holds a ref outside the volume's prefix before the runner's push"
 fi
-pass "the server holds no agentfs ref: nothing pushed to it"
+pass "every ref on the server is under the volume's prefix"
 # The server works: a push from the runner with the chart's password.
 RUNNER=refs/heads/ci-runner
 git init -q "$WORK/runner"
@@ -282,11 +300,9 @@ assert_eq "$PUSHED" "$(remote_ref "$RUNNER")" "the runner's pushed ref survived 
 git init -q --bare "$WORK/clone.git"
 git --git-dir "$WORK/clone.git" fetch -q "$(url "$PASSWORD")" "$RUNNER"
 assert_eq runner "$(git --git-dir "$WORK/clone.git" show "$PUSHED:runner.txt")" "and its commit holds runner.txt"
-refs=$(git ls-remote "$(url "$PASSWORD")")
-if grep -q "agentfs/" <<<"$refs"; then
-  fail "the server holds an agentfs ref, though push is not built: $refs"
-fi
-pass "the server still holds no agentfs ref"
+# The volume's root may have moved on since (c): any prefix root, held.
+[ -n "$(prefix_roots)" ] || fail "the volume's prefix root did not survive the server pod"
+pass "the volume's prefix root survived the server pod (its claim)"
 
 step "(f) helm upgrade keeps the password"
 before=$(token)

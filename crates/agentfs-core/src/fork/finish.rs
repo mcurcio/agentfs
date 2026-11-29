@@ -55,19 +55,19 @@ use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ForkRemote, Settings};
-use crate::events::{Event, Events, PushFailureKind};
+use crate::events::{Event, Events};
 use crate::history::{HistoryError, finish_from_message};
 use crate::identity::Context;
 use crate::lock::StateLock;
 use crate::patch::submit::{DEFAULT_ATTEMPTS, listed_as, next_seq};
 use crate::patch::{applied_prefix, inbox_prefix, inbox_ref, seq_of_ref};
-use crate::push::{
-    CreateOnlyOutcome, CreateOnlyRef, PUSH_BACKOFF_CAP, PushOutcome, RemotePusher, backoff,
-};
+use crate::push::{CreateOnlyOutcome, CreateOnlyRef, PushOutcome, RemotePusher};
 use crate::record::{Caller, Trigger, read_repairs};
 use crate::telemetry::{Telemetry, spans};
 use crate::volume::{self, Committer, Input, Recorder, StateDir, VolumeError};
 use agentfs_contracts::paths::RepoPath;
+use agentfs_contracts::replication::PushFailureKind;
+use agentfs_contracts::replication::RetrySchedule;
 
 use super::identity::{ForkIdentity, ForkLink, change_ref, finish_ref};
 use super::receive::{ReceiveError, Receiver, ReceiverError, SOURCE_HISTORY, UnderLock};
@@ -879,7 +879,11 @@ impl Finisher {
             failures = failures.saturating_add(1);
             let now = Instant::now();
             let interval = self.committer.history().settings().push_interval;
-            let delay = backoff(interval, failures, PUSH_BACKOFF_CAP);
+            let delay = RetrySchedule {
+                base: interval,
+                cap: RetrySchedule::DEFAULT.cap,
+            }
+            .delay(failures);
             let delay = match deadline {
                 Some(deadline) if now >= deadline => {
                     return Ok(PublishOutcome::Pending {

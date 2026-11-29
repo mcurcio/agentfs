@@ -1,8 +1,8 @@
 # agentfs-core along domain lines: what remains
 
-**Design of what remains after the crate split's built steps (0 and A to G): M4's two crates and M9's deletion of
+**Design of what remains after the crate split's built steps (0 and A to G) and M4's two crates: M9's deletion of
 the recording engine. The owner's answers are in [OWNER-GUIDANCE.md](../../../OWNER-GUIDANCE.md) ("Performance",
-2026-11-24); no question is open. [One engine](one-engine.md)'s M4 and M9 deliver what remains, and the commit
+2026-11-24); no question is open. [One engine](one-engine.md)'s M9 delivers what remains, and the commit
 that lands M9 deletes this page.** Layer: module (crate boundaries). **[read]**: in code. **[measured]**: timed in a
 4-CPU container, or `docs/development.md` "Build settings". What is built is described by the
 [architecture](../../architecture.md) (crates, ranks, module map) and the library pages; what the repository's
@@ -23,7 +23,7 @@ hands consumers a working volume: "Q1 A"; cargo-nextest locally and in CI: "Q2 A
  LIBRARY      agentfs-service (one volume: the domains wired onto one store, event dispatch, drain;
                  uses the domains below and agentfs-engine's adapters: state area, store, sessions)
         ┌────────────┬──────────────┬──────────────┬──────────────┬───────────────────────┐
-   agentfs-volume agentfs-clients agentfs-trees agentfs-rules agentfs-replication (M4)   pure domains (rank `domain`)
+   agentfs-volume agentfs-clients agentfs-trees agentfs-rules agentfs-replication        pure domains (rank `domain`)
         └────────────┴──────────────┴──────┬───────┴──────────────┘
                     agentfs-contracts (values incl. RepoPath and entry metadata, capabilities, traits, events, ports)
                             ▲ implements the ports
@@ -33,7 +33,7 @@ hands consumers a working volume: "Q1 A"; cargo-nextest locally and in CI: "Q2 A
         ├─ agentfs-rules
         ├─ agentfs-git (git_cli, libgit2 setup, pack settings)
         └─ agentfs-os (file locks, fsutil, confined, mountinfo, shared_fs, listening sockets, allocator) · agentfs-failpoints
-   agentfs-transport (M4: SSH and HTTP clients, credentials) implements replication's Remote port
+   agentfs-transport (SSH, HTTP(S) and local transports, credentials, the claim) implements replication's Remote port
    tests only: agentfs-model, agentfs-conformance, agentfs-repo (checks over the whole repository),
                agentfs-test-metrics (an in-memory metric reader both engines' tests use)
 ```
@@ -44,6 +44,7 @@ hands consumers a working volume: "Q1 A"; cargo-nextest locally and in CI: "Q2 A
 | agentfs-referee | The landing rules are pure; as a crate with no git2 in what it links and `no_std` outside its tests, that is checked, and its tests run in seconds |
 | agentfs-lines | The line maps need neither git2 nor the engine (they depend on align, serde and thiserror); the referee's values build on them |
 | agentfs-os, agentfs-git, agentfs-failpoints | The leaves both engines share; once out, M9 deletes agentfs-core whole |
+| agentfs-replication, agentfs-transport | Replication's decisions are pure, so `no_std` and checked; the remotes' code is shared by both engines, and only the service may depend on a domain crate, so the recording engine pushes through the transport (the claim included), never through the domain |
 | agentfs-service | The library is an integration point (principle 10); before F only the binary wired a volume (its launcher's `domains.rs`, which F moved to `crates/agentfs-service/src/domains.rs`) |
 | agentfs (front) | Consumers' one name; internal crates keep names that say what they hold |
 | agentfs-repo | The repository-wide checks, out of core's documentation test; a docs-only change stops compiling core |
@@ -61,9 +62,6 @@ course. The front re-exports neither agentfs-core nor agentfs-fuse until M9.
 
 ## 2. What remains [read]
 
-- **M4** adds agentfs-replication, a pure domain over the shared kernel's ports, and agentfs-transport (the SSH and
-  HTTP clients and credentials), which implements replication's `Remote` port. agentfs-replication takes the rank
-  `domain`, so it is `no_std` outside its tests and `the_pure_ranks_are_no_std` checks it.
 - **M9** deletes agentfs-core whole, and the FUSE layer's recording half with it; the front gains a `fuse` feature,
   and its rank `umbrella` then uses `filesystem`. That is why no rank uses `umbrella` (a rank using it under
   `filesystem` would then be a cycle) and why it is listed after `kubernetes`. The deletion also ends:

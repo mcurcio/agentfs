@@ -3,8 +3,9 @@
 `agentfs-service` hands a consumer a working tree volume. It wires the
 Volume, Trees and Clients domains ([the shared kernel and the
 domains](domains.md)) onto the tree engine's store as one launcher, and hands
-each domain event to its consumers through one queue. At a stop it drains
-the volume until Volume releases it. It is the one place a volume is
+each domain event to its consumers through one queue, and runs one
+Replication mirror per remote ([Mirrors](#mirrors)). At a stop it gives the
+remotes a last push and drains the volume until Volume releases it (the binary drains first, then pushes). It is the one place a volume is
 composed: the `agentfs` binary's `init`, `mount`, `host` and `fork end` use
 it ([the filesystem](filesystem.md)), and a consumer reaches it as
 `agentfs::service` ([the library](agentfs.md)). `crates/agentfs-repo`
@@ -45,11 +46,13 @@ LaunchScope::Root)`. Volume refuses a fork launcher (VO6).
   Volume. It refuses a bad overlay limit in `settings` before it stages
   anything. It recovers the volume and never creates one. It sets the
   overlay limit before any view opens, then restores Trees
-  and Clients on one store. It holds the state area's lock until the
+  and Clients on one store, and starts one mirror for each remote
+  `settings.remotes()` mirrors ([Mirrors](#mirrors)). It holds the state
+  area's lock until the
   `Domains` is dropped. `settings` is `OperatorSettings::read(state)`, the
   one value that type has: read it once, check it, and stage with it.
   Nothing ties it to `state`, so a caller that passes another volume's
-  settings gets that volume's overlay limit.
+  settings gets that volume's overlay limit and remotes.
 
 A `Domains` is not `Send`: its services and their queue are shared on one
 thread. Its calls:
@@ -67,7 +70,48 @@ thread. Its calls:
 | `unstage(views)` | The drain begins (below); answers `Unstaged` |
 | `abandon()` | The stop with no drain, which consumes the domains (below) |
 | `released()` | Whether Volume has released the volume |
+| `mirrors()` | Each mirror's last built point offered, last result and, until a read succeeds, why its last read of the built values failed (`MirrorStatus`), in remote name order; empty for zero remotes. A failed read is a `tree PushFailed: <remote>: local: ...` line, retried on the mirror's schedule; only the stop ends a mirror |
+| `settle_mirrors(at_most)` | Waits until every record appended is built and each mirror has been offered that point, or failed to read it, and is not mid-attempt, or `at_most` passes; answers `mirrors()` |
+| `stop_mirrors(grace)` | The stop's last push (below); answers `mirrors()` |
+| `credentials_under(at)` | A mirrored remote's credential file at or under the mount point `at`, both resolved (`CredentialUnderView`: the remote, the key and the path), if any |
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
+
+## Mirrors
+
+`stage` starts one mirror per remote the operator settings mirror
+(`OperatorSettings::remotes()`, [the engine](engine.md#operator-settings)),
+each on its own thread, `tree-mirror-<remote>`, with a `GitRemote`
+([transport](transport.md)) bound to the volume's `history.git` and the
+scratch directory `<state>/replication/`. Zero remotes start none. Each
+thread only waits as its Replication `Mirror` asks and offers it what is
+built, read from History's built pointers
+(`agentfs_engine::built_refs::BuiltRefs`), never the store's refs; every
+decision is the domain's ([domains](domains.md#replication)). Mirrors read
+only built values, so a remote never delays a save. When an attempt's
+result changes what an operator sees, the thread prints a `tree Push...`
+line ([remotes](../remotes.md#the-log-lines)).
+
+**No credential in a view.** A caller that mounts a view asks
+`credentials_under(mount point)` first and refuses the view on an answer:
+the workload could read the secret. The `agentfs` binary's `mount` and
+`host` do, before each view; a library caller mounting its own views must
+too.
+
+**The stop.** `stop_mirrors(grace)` builds every record appended, gives each
+mirror not settled through it one last attempt (`Mirror::finish`), all
+within `grace` (`0` skips it), then cancels every attempt: one still
+negotiating sends nothing, a local or `file://` update past its negotiation
+is waited for at most `LOCAL_UPDATE_CAP` (10 s) more, and a network attempt
+still sending is left on its thread, which holds only its read-only handle.
+It prints one `final push: <remote>: <outcome>` line per remote and is
+idempotent. The binary calls it with `--push-grace` before the domains
+drop. Dropping a `Domains` without it is the stop with no grace, and
+`abandon()` cancels every mirror, waits only for a local update, and joins
+none. Bounds: `stop_mirrors` takes at most the build, plus `grace`, plus
+10 s; a drop or `abandon` at most 10 s.
+
+**Features.** `https` and `ssh` turn on the transport's features of the
+same names; without them an `https://` or SSH remote is left out at boot.
 
 ## Errors
 
@@ -80,6 +124,7 @@ thread. Its calls:
   refused.
 - `Forks` and `Clients`: the forks' or the clients' rows not read.
 - `Fork`: `end_fork`'s refusal, such as `TreeError::KeyUnknown`.
+- `MirrorThread`: a mirror's thread could not be started.
 
 `bind`, `fork` and `end_keyed` answer their domain's error. A staged volume
 is always served: that is an invariant, not an error.
@@ -140,4 +185,8 @@ is stopped with views open, then exits 3.
 - `init` and then `stage` recover the volume twice. The second recovery
   replays nothing new.
 - `stage` does not read the operator settings: the caller reads them once
-  and passes them in.
+  and passes them in. Remotes are read then: a change takes effect at the
+  next `stage`.
+- A volume's release does not wait for its remotes: records built after the
+  last push within the stop's grace reach a remote at a later start, or
+  never if the state area is lost first.

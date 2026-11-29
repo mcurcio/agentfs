@@ -71,7 +71,7 @@ SDK and the exporter.
 | `agentfs.start.moved` | gauge, per remote (the start remote of a started volume) | 1 while the start-branch alarm holds, as the last push to that remote saw it; 0 before the first push and after one that does not raise it |
 | `agentfs.push.limited` | counter, per remote | Pushes that sent only part of the backlog because it was over `agentfsMaxPushSize` |
 | `agentfs.remote.misconfigured` | gauge, per remote | 1 for each invalid `[remote]` section |
-| `agentfs.not_built` | gauge, by `capability` | Operator settings a tree volume has configured whose capability it does not build yet: `push`, `patches`, `lfs` or `other`; no point for a capability with none ([engine](library/engine.md#operator-settings)) |
+| `agentfs.not_built` | gauge, by `capability` | Operator settings a tree volume has configured whose capability it does not build in full yet: `alarms` (a mirrored remote: its pushes run, and their failures are stderr lines, never alarms; [remotes](remotes.md#the-log-lines)), `push`, `patches`, `lfs` or `other`; no point for a capability with none ([engine](library/engine.md#operator-settings)) |
 | `agentfs.remotes.mode` | gauge, by `mode` | 1, with the volume's remotes mode: `pushed`, `none_valid` or `local_only` |
 | `agentfs.precheck.rejected_paths` | counter | Paths refused by fsck or limit checks, by stage and reason |
 | `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included |
@@ -354,7 +354,8 @@ installs them with `alerts.enabled=true` ([helm.md](helm.md#3-values)).
 One of them, `AgentfsNotBuilt`, is for tree volumes: it warns, at once
 and for as long as the setting stays, while `agentfs_not_built` counts a
 configured operator setting whose capability tree volumes do not build
-yet, labelled by `capability`; it links
+in full yet, labelled by `capability` (`alarms` for each mirrored remote,
+until tree volumes' push alarms are built); it links
 [Operator settings](trees.md#operator-settings). The `alerts` workflow
 causes it from a real tree mount whose settings name a remote. The other
 rules but `AgentfsTelemetryExportFailing` are on the recording engine's

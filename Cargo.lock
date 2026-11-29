@@ -46,6 +46,7 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-replication",
  "agentfs-rules",
  "agentfs-service",
  "agentfs-trees",
@@ -75,6 +76,7 @@ dependencies = [
  "agentfs-repo",
  "agentfs-rules",
  "agentfs-service",
+ "agentfs-transport",
  "anyhow",
  "clap",
  "git2",
@@ -144,10 +146,10 @@ dependencies = [
  "agentfs-repo",
  "agentfs-rules",
  "agentfs-test-metrics",
+ "agentfs-transport",
  "base64 0.23.1",
  "bstr",
  "crc32fast",
- "futures",
  "git2",
  "gix-attributes",
  "gix-ignore",
@@ -159,11 +161,9 @@ dependencies = [
  "opentelemetry_sdk",
  "prost",
  "protox",
- "russh",
  "rustix",
  "serde",
  "serde_json",
- "sha1_smol",
  "sha2",
  "socket2",
  "tempfile",
@@ -221,6 +221,7 @@ dependencies = [
  "agentfs-referee",
  "agentfs-rules",
  "agentfs-test-metrics",
+ "agentfs-transport",
  "agentfs-trees",
  "agentfs-volume",
  "crc32fast",
@@ -322,6 +323,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-replication"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+ "uuid",
+]
+
+[[package]]
 name = "agentfs-repo"
 version = "0.0.0"
 dependencies = [
@@ -351,10 +360,13 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-replication",
+ "agentfs-transport",
  "agentfs-trees",
  "agentfs-volume",
  "tempfile",
  "thiserror",
+ "tiny_http",
 ]
 
 [[package]]
@@ -363,6 +375,25 @@ version = "0.0.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
+]
+
+[[package]]
+name = "agentfs-transport"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+ "agentfs-git",
+ "agentfs-os",
+ "base64 0.23.1",
+ "futures",
+ "git2",
+ "russh",
+ "sha1_smol",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

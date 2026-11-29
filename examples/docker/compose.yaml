@@ -8,9 +8,8 @@
 #
 # The history stays in the Docker volume `data`, in
 # state/history.git. compose.remote.yaml adds a git server and names it as
-# a remote (`-f compose.yaml -f compose.remote.yaml`); push is not built on
-# tree volumes yet, so the mount logs that remote as not built at every
-# boot.
+# a remote (`-f compose.yaml -f compose.remote.yaml`), which the mount
+# pushes the volume's history to.
 #
 #   ./mnt                 on the host: the directory the mount appears in
 #   ./mnt/workspace       the FUSE mount; the workload's /agentfs/workspace

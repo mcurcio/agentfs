@@ -58,17 +58,12 @@ pub enum HistoryError {
 }
 
 /// The process's git setup, done once before any repository is opened or
-/// remote used: [`agentfs_git::init`], then, with the `ssh` feature, this
-/// engine's SSH transport (`ssh_transport::register`). The transport is
-/// registered inside this `Once`, so no call returns before it is, and
-/// every recording-engine path that opens a remote calls this first.
+/// remote used: [`agentfs_transport::init`], which runs
+/// [`agentfs_git::init`] and, with the `ssh` feature, registers the SSH
+/// transport once. Every recording-engine path that opens a remote calls
+/// this first.
 pub(crate) fn init_git() {
-    agentfs_git::init();
-    #[cfg(feature = "ssh")]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(crate::ssh_transport::register);
-    }
+    agentfs_transport::init();
 }
 
 pub struct History {

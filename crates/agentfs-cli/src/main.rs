@@ -526,12 +526,12 @@ fn real_main() -> Result<ExitCode> {
                         Err(e) => println!("           lfs: none ({e})"),
                     }
                     if let Some(proxy) = &r.proxy {
-                        let scope = if agentfs_core::proxy::git_uses_proxy(r.push_url()) {
+                        let scope = if agentfs_transport::proxy::git_uses_proxy(r.push_url()) {
                             "git and LFS"
                         } else {
                             "LFS only"
                         };
-                        println!("           proxy: {proxy}, {scope}");
+                        println!("           proxy: {} ({}), {scope}", proxy.url, proxy.key);
                     }
                 }
             }
@@ -1226,7 +1226,7 @@ fn report_stop(report: agentfs_core::service::ShutdownReport) -> ExitCode {
             "final push: {name}: still updating the local remote {:?} after the push grace's \
              end; abandoned, and a ref lock may remain in the remote (runbook: stuck-pushes.md, \
              \"At shutdown\")",
-            agentfs_core::service::LOCAL_UPDATE_CAP
+            agentfs_transport::stop::LOCAL_UPDATE_CAP
         );
     }
     code

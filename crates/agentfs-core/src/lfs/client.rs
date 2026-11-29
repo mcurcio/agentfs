@@ -21,7 +21,7 @@
 //! and the server gave the action no `Authorization` of its own. The
 //! headers a server gives an action are sent as given. Redirects are never
 //! followed; the remote's proxy (`remote.<name>.proxy`, else `http.proxy`,
-//! [`crate::proxy`]) carries every request, with `CONNECT`, and proxy
+//! [`agentfs_transport::proxy`]) carries every request, with `CONNECT`, and proxy
 //! environment variables are ignored.
 //!
 //! **Timeouts:** 30 s to connect; 5 minutes for a batch or verify request;
@@ -54,8 +54,8 @@ use super::pool;
 use super::ssh_auth::authenticate;
 use super::{LfsError, Pointer};
 use crate::config::{RemoteSettings, Settings};
-use crate::credentials::{Credential, CredentialFile};
-use crate::events::PushFailureKind;
+use agentfs_contracts::replication::PushFailureKind;
+use agentfs_transport::credentials::{Credential, CredentialFile};
 
 /// Without the `ssh` feature an SSH remote is misconfigured, so this is
 /// never reached; it fails closed all the same.
@@ -72,7 +72,7 @@ fn authenticate(
         remote.name
     )))
 }
-use crate::remote_url::{self, Transport};
+use agentfs_transport::remote_url::{self, Transport};
 
 /// The git-lfs media type of batch requests and responses.
 pub const MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
@@ -379,8 +379,12 @@ impl HttpTransfer {
             .proxy
             .as_ref()
             .map(|p| {
-                ureq::Proxy::new(&p.url)
-                    .map_err(|e| LfsError::local(format!("the proxy {p} cannot be used: {e}")))
+                ureq::Proxy::new(&p.url).map_err(|e| {
+                    LfsError::local(format!(
+                        "the proxy {} ({}) cannot be used: {e}",
+                        p.url, p.key
+                    ))
+                })
             })
             .transpose()?;
         Ok(Self {
@@ -444,7 +448,10 @@ impl HttpTransfer {
             return Ok(Arc::clone(base));
         }
         let auth = authenticate(remote, ssh_url, path, *direction)?;
-        let origin = Self::origin_of(&auth.href, &crate::push::redact_url(&auth.href))?;
+        let origin = Self::origin_of(
+            &auth.href,
+            &agentfs_transport::failure::redact_url(&auth.href),
+        )?;
         let mut credentials = Credentials::None;
         let mut headers = Vec::new();
         for (name, value) in auth.headers {
@@ -1103,7 +1110,7 @@ pub(crate) fn agent(concurrency: usize, proxy: Option<ureq::Proxy>) -> ureq::Age
 /// retries, and std's `connect_timeout` too.
 ///
 /// The chain is ureq's `DefaultConnector` without the SOCKS warning
-/// (agentfs refuses SOCKS proxies, [`crate::proxy`]) and with the retry
+/// (agentfs refuses SOCKS proxies, [`agentfs_transport::proxy`]) and with the retry
 /// between TCP and TLS, so TLS reads through it as well. The connector
 /// API is ureq's `unversioned` module, outside its semver promise: an
 /// upgrade of ureq rechecks this chain against its `DefaultConnector`.
@@ -1209,7 +1216,7 @@ pub fn webhook_url_refused(url: &str) -> Option<&'static str> {
         Some("it is not an http:// or https:// URL")
     } else if https && !cfg!(feature = "https") {
         Some("it is https, and this build has no TLS (the `https` feature)")
-    } else if crate::push::redact_url(url) != url {
+    } else if agentfs_transport::failure::redact_url(url) != url {
         Some(
             "it carries a user or password, which would reach logs and alarms: put the token \
              in the credential file",
@@ -1258,14 +1265,14 @@ pub fn post(
         Ok(r) => r,
         Err(e @ (ureq::Error::BadUri(_) | ureq::Error::Http(_))) => {
             return Err(PostError::Malformed {
-                url: crate::push::redact_url(url),
-                detail: crate::push::scrub_userinfo(&e.to_string(), url),
+                url: agentfs_transport::failure::redact_url(url),
+                detail: agentfs_transport::failure::scrub_userinfo(&e.to_string(), url),
             });
         }
         Err(e) => {
             return Err(PostError::Unreachable {
-                url: crate::push::redact_url(url),
-                detail: crate::push::scrub_userinfo(&e.to_string(), url),
+                url: agentfs_transport::failure::redact_url(url),
+                detail: agentfs_transport::failure::scrub_userinfo(&e.to_string(), url),
             });
         }
     };

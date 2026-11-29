@@ -5,11 +5,12 @@ committing are unaffected: commits stay safe in the state area and go out
 with the next successful push. How it works: [remotes](../remotes.md), alarms and metrics:
 [telemetry](../telemetry.md).
 
-This runbook is for the recording engine, on recording state areas, which no launcher runs any more ([moving.md](moving.md) moves the CSI volumes
-an older driver made). Its "Under CSI" steps apply to no volume today: the CSI driver runs tree volumes. Tree volumes (the sidecar, the Docker
-examples, `agentfs mount` and the CSI driver) push to no remote yet: a configured remote
-is logged at every boot as not built and counted by the
-`agentfs.not_built` gauge ([trees](../trees.md#operator-settings)).
+Tree volumes (the sidecar, the Docker examples, `agentfs mount` and the
+CSI driver) have their own section: [A tree volume's
+remotes](#a-tree-volumes-remotes), at the end. Every other section is for
+the recording engine, on recording state areas, which no launcher runs any
+more ([moving.md](moving.md) moves the CSI volumes an older driver made);
+its "Under CSI" steps apply to no volume today.
 
 ## Symptoms
 
@@ -176,3 +177,51 @@ tested through a live mount). Its status
 keeps the previous `last pushed` until libgit2 gives up (5 minutes
 without progress), which counts as `unreachable`; a shutdown meanwhile
 abandons it at the push grace's end, as above.
+
+## A tree volume's remotes
+
+A tree volume mirrors each remote its operator settings name on a thread
+of its own, so a stuck remote never holds up a save or another remote
+([remotes](../remotes.md#tree-volumes)). Until alarms are built for tree
+volumes, the volume's stderr says what each remote does, once each time it
+changes:
+
+| Seen | What it means | Do |
+|---|---|---|
+| `warning: remote <name> is left out: <key> = "<value>": <why>` at boot | The section cannot be pushed to (a relative credential path, a bad `agentfsRootBranch`, `agentfsForkRemote = true`, an `agentfsPush` other than `branch`, a proxy with a user or password, an `https://` or SOCKS proxy, a password or token in the URL, a URL or key the transport refuses); its `url` is logged `not built: ... (push)` | Fix `<key>` in the operator settings; it takes effect at the next start |
+| `tree PushFailed: <remote>: <kind>: <message>; retry in <delay>` | No result; retried at 1, 2, 4, 8, then every 15 minutes, a success resetting it | By kind, as in [Diagnose by kind](#diagnose-by-kind): `unreachable`, `auth`, `untrusted_host` and `refused` read the same. `local` is this side: the volume's `history.git` unreadable, or a pack the repack removed under a long push (retried with a fresh handle). `non_fast_forward` here means a ref other than a save moved on the remote between an attempt's pushes: it clears at the next attempt (a save that itself diverged is a `tree PushDiverged` line, left as it is). Credential and key files are re-read at the next attempt; a changed URL or key needs a restart |
+| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused one ref: a hook, a protected branch, a forge rule | The message says why. A host that refuses every ref outside `refs/heads/` refuses each `refs/agentfs/<volume>/v0/...` ref, so the remote is never settled while the published branch updates: allow `refs/agentfs/*` there (a rule or a hook), or use another host. No forge is tested |
+| `tree PushDiverged`, `tree PushHeldBy` | Another writer, or another volume, holds one of the volume's refs | [divergence.md](divergence.md#tree-volumes) |
+| `tree PushSettled: <remote>: held through <point>` | The remote holds the root again | Nothing |
+
+There is no `agentfs push` or `status` for a tree volume, and no push
+state to inspect: what the remote holds is the record. Compare it with the
+volume's root:
+
+```sh
+git ls-remote "$URL" "refs/agentfs/$VOL/v0/*" "refs/heads/<agentfsRootBranch>"
+git --git-dir "$STATE/history.git" rev-parse root
+```
+
+The root on the remote trails the volume's while saves are being built or
+an attempt is due; it catches up at the next attempt.
+
+**At a stop**, `agentfs mount` and `agentfs host` print one `final push:
+<remote>: <outcome>` line per remote ([remotes](../remotes.md#at-a-tree-volumes-stop)).
+Records a failed or abandoned final push missed go out at the next start.
+A push to a path or `file://` remote still updating it 10 s after
+`--push-grace` is abandoned with `final push: <remote>: still updating the
+local remote 10s after the push grace's end; abandoned, and a ref lock may
+remain in the remote`, and a kill inside such an update leaves a lock with
+no line at all. Every later push of that ref then fails as `tree
+PushFailed: <remote>: refused: ... failed to lock file
+'<remote>/<ref>.lock' for writing`, the ref one under
+`refs/agentfs/<volume>/v0/`, `refs/notes/agentfs/<volume>/v0/` or the
+published branch, or `packed-refs.lock`. Make sure nothing else writes the
+remote (no other volume's host or mount pushing to it at that moment), then
+remove the lock the error names; the next attempt goes through:
+
+```sh
+find <remote>/refs/agentfs/<volume> <remote>/refs/notes/agentfs/<volume> <remote>/refs/heads -name '*.lock'
+rm <the lock the error names>
+```

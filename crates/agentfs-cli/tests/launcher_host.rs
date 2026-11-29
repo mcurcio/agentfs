@@ -3,7 +3,8 @@
 //! standard input, one JSON line per request and reply. Without root: the
 //! control channel's check, the hello, keyed forks and their refusals,
 //! reconcile, the drain at EOF, a busy volume, the name guard and the
-//! not-built log. With root and /dev/fuse (ignored by default; run by
+//! not-built log (a remote's pushes and the host's refusals of a view where
+//! one's credentials are: tests/cli/launcher_mirror.rs). With root and /dev/fuse (ignored by default; run by
 //! ci/fuse-tests.sh with sudo): views opened with a pod context, closed,
 //! landed from a fork, rebound and stacked after a kill, a fork's one
 //! writer, a close held open by a file waiting alone while the requests
@@ -605,23 +606,32 @@ fn another_name_is_refused_before_any_write() {
     assert_eq!(v.snapshot(), before, "the state area was touched");
 }
 
-/// (h) A remote in the operator settings is logged as not built at boot.
+/// (h) A mirrored remote in the operator settings is logged at boot with
+/// capability `alarms` (its pushes run, its failures are only logged), and
+/// `agentfs.pushInterval` as not built (`push`).
 #[test]
 fn not_built_settings_are_logged() {
     let dir = tempfile::tempdir().unwrap();
     let include = dir.path().join("operator.conf");
     std::fs::write(
         &include,
-        "[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+        format!(
+            "[agentfs]\n\tpushInterval = 60s\n[remote \"origin\"]\n\turl = {}\n",
+            dir.path().join("absent.git").display()
+        ),
     )
     .unwrap();
     let v = Volume::with_init(&["--include", include.to_str().unwrap()]);
-    let mut host = v.host(&[]);
+    let mut host = v.host(&["--push-grace", "0s"]);
     host.hello();
     let (status, log) = host.eof();
     assert_eq!(status.code(), Some(0), "{log}");
     assert!(
-        log.contains("not built: remote.origin.url (push): "),
+        log.contains("not built: remote.origin.url (alarms): pushes run"),
+        "{log}"
+    );
+    assert!(
+        log.contains("not built: agentfs.pushinterval (push): "),
         "{log}"
     );
 }

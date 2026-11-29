@@ -64,7 +64,7 @@ Telemetry receives every event and is left off the picture.
 | **Clients** | clients, writers, grants, sessions, attachments, every capability | liveness, what lands | [clients](domains/clients.md) |
 | **Views** | serving each client's file calls, open files until close, kernel caches, what each consistency setting shows, forwarded file locks | ordering, merging, history | [views](domains/views.md) |
 | **Trees** | where a tree's files live (working trees, pinned snapshots), confinement, space limits, when a fork is created, ends and drops | branches and commits (the git model) | [trees](domains/trees.md) |
-| **Replication** | remotes, credentials, pushes (the one pusher), fetches, settlement, divergence | moving any local branch or ref | [replication](domains/replication.md) |
+| **Replication** | remotes, credentials, pushes (the one pusher), fetches, settlement, divergence | moving any local branch or ref | built: [remotes](../remotes.md#tree-volumes); the rest, [replication](domains/replication.md) |
 | **Volume** | lifecycle, start point, release verdict, an upgrade's drain | which forks exist (Trees) | [volume](domains/volume.md) |
 | **Health** | whether the history service and each view host are alive | any serving or landing decision | [health](domains/health.md) |
 | **Telemetry** | metrics, traces, alarms | any decision; never blocks | [telemetry](domains/telemetry.md) |

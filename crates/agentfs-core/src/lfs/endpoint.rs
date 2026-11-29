@@ -42,8 +42,8 @@ use std::path::{Path, PathBuf};
 
 use super::LfsError;
 use crate::config::{RemoteSettings, Settings};
-use crate::push::redact_url;
-use crate::remote_url::{self, Transport};
+use agentfs_transport::failure::redact_url;
+use agentfs_transport::remote_url::{self, Transport};
 
 /// Which way objects move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +281,7 @@ fn auth_for(remote: &RemoteSettings, url: &str) -> EndpointAuth {
     if let Some(password) = remote_url::url_password(url) {
         return EndpointAuth::Url {
             username: remote_url::url_username(url)
-                .unwrap_or(crate::credentials::DEFAULT_USERNAME)
+                .unwrap_or(agentfs_transport::credentials::DEFAULT_USERNAME)
                 .to_owned(),
             password,
         };
@@ -484,7 +484,10 @@ mod tests {
             }
         }
         let err = resolve(&s, &remote("/nonexistent/r.git"), Direction::Upload).unwrap_err();
-        assert_eq!(err.kind, crate::events::PushFailureKind::Local);
+        assert_eq!(
+            err.kind,
+            agentfs_contracts::replication::PushFailureKind::Local
+        );
         assert!(err.message.contains("not a git repository"), "{err}");
         // Userinfo in a file URL is ignored, and never echoed.
         let url = format!("file://u:secret@{}", bare.display());
@@ -538,7 +541,10 @@ mod tests {
         );
         r.url = "ssh://git@elsewhere/read/r.git".into();
         let err = resolve(&s, &r, Direction::Download).unwrap_err();
-        assert_eq!(err.kind, crate::events::PushFailureKind::Local);
+        assert_eq!(
+            err.kind,
+            agentfs_contracts::replication::PushFailureKind::Local
+        );
         assert!(err.message.contains("set remote.origin.lfsurl"), "{err}");
         // git:// derives nothing.
         let err = resolve(&s, &remote("git://h/r.git"), Direction::Upload).unwrap_err();

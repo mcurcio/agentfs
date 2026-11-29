@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::checks::Refusal;
 use crate::record::Trigger;
 use agentfs_contracts::paths::RepoPath;
+use agentfs_contracts::replication::PushFailureKind;
 
 /// Where a path was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,53 +42,6 @@ impl CheckStage {
 }
 
 impl fmt::Display for CheckStage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Why a push failed, as a telemetry label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PushFailureKind {
-    /// The remote could not be reached: network, timeouts, or a missing
-    /// path.
-    Unreachable,
-    /// The remote rejected the credentials, or none were available.
-    Auth,
-    /// The remote host is not trusted: its SSH host key is unknown, changed
-    /// or revoked in `agentfsKnownHosts`, or its TLS certificate failed
-    /// verification. Possibly an attack, so it is told apart from
-    /// `unreachable`.
-    UntrustedHost,
-    /// Someone else wrote one of the volume's refs on the remote.
-    NonFastForward,
-    /// The remote refused a ref update for another reason (a hook, a lock,
-    /// a size limit).
-    Refused,
-    /// A problem on this side: the history repository or the push state.
-    Local,
-    /// A single commit's git pack is larger than the remote's
-    /// `agentfsMaxPushSize`, so it can never be pushed in
-    /// steps; nothing was sent.
-    TooLarge,
-}
-
-impl PushFailureKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unreachable => "unreachable",
-            Self::Auth => "auth",
-            Self::UntrustedHost => "untrusted_host",
-            Self::NonFastForward => "non_fast_forward",
-            Self::Refused => "refused",
-            Self::Local => "local",
-            Self::TooLarge => "too_large",
-        }
-    }
-}
-
-impl fmt::Display for PushFailureKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }

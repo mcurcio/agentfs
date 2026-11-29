@@ -4,7 +4,7 @@
 # workload in a second container as 10000:10000 that reaches the mount by
 # propagation, as the Docker example does (docs/docker.md).
 #
-#   ci/e2e-trees-tracer.sh                 steps 1 to 3 below
+#   ci/e2e-trees-tracer.sh                 steps 1 to 3b below
 #   ci/e2e-trees-tracer.sh --figures FS    steps 1 to 4, with the state area
 #                                          on a fresh loop filesystem, FS
 #                                          ext4 or xfs (sudo)
@@ -13,9 +13,10 @@
 # 1. `init --volume t` twice gives one id, `created` then `found`;
 #    `--volume u` at the same state area exits 1 with every file's bytes
 #    unchanged.
-# 2. With an operator settings include naming a remote, the mount logs
-#    `not built: remote.origin.url (push)` and serves anyway. The workload
-#    writes a.txt. Right after its close returns, the root's head
+# 2. With an operator settings include naming a remote that refuses (an
+#    unreachable URL), the mount logs `not built: remote.origin.url
+#    (alarms)`, serves anyway and logs `tree PushFailed: origin: `. The
+#    workload writes a.txt. Right after its close returns, the root's head
 #    holds it (at `files/<aa>/<bb>/a.txt`, as every envelope commit does: docs/trees.md), with `Agentfs-Volume: t`, the volume's id and the pod trailers
 #    the mount was given. The workload makes a directory and an executable
 #    script and runs it: history holds the script as `100755` and the
@@ -28,6 +29,11 @@
 #    left: every write the workload saw answered is in history, with its pod
 #    trailers, and a restarted workload writes through the new mount;
 #    state.db and .env are still there.
+# 3b. The include names a local bare remote with `agentfsRootBranch = main`
+#    instead; after a clean stop the mount reads it at boot, and `git
+#    ls-remote` shows the volume's prefix root (refs/agentfs/t/v0/root)
+#    and refs/heads/main, both at the root's head. The include is then
+#    emptied again, so the figures run with no remote.
 # 4. (--figures) The flat workloads of ci/trees-figures.py through the mount,
 #    on the image's release build, each against its own deadline: the report
 #    is $RUNNER_TEMP/trees-figures-FS.json (docs/performance.md, "Tree views,
@@ -207,13 +213,13 @@ step '2. a close returns with its save on record, named'
 # The operator's rules, read when the volume opens.
 in_state sh -c 'mkdir -p /data/state/history.git/info &&
   printf "*.db -agentfs\n.env -agentfs\n" > /data/state/history.git/info/attributes'
-# An operator settings include naming a remote: push is not built on tree
-# volumes yet, so the mount says so at boot and serves anyway.
-in_state sh -c 'printf "[remote \"origin\"]\n\turl = /nowhere\n" > /data/operator.conf'
+# An operator settings include naming a remote that refuses: the mount
+# mirrors it, logs each failed push and serves anyway.
+in_state sh -c 'printf "[remote \"origin\"]\n\turl = http://127.0.0.1:9/history.git\n" > /data/operator.conf'
 in_state agentfs --state /data/state init --volume t --include /data/operator.conf >/dev/null
 mount_view
-assert_contains "$(docker logs "$NAME" 2>&1)" 'not built: remote.origin.url (push)' \
-  'the mount logs the remote it does not push to'
+assert_contains "$(docker logs "$NAME" 2>&1)" 'not built: remote.origin.url (alarms)' \
+  'the mount logs the remote it pushes to, whose failures are only logged'
 # The root starts owned by whoever ran `init` (root here), mode 0755:
 # root gives it to the workload's user through the mount, as with the
 # recording engine, and history records the new owner.
@@ -224,6 +230,9 @@ pass 'root chowned the mount root to the workload user through the mount'
 workload -- 'printf hello > /agentfs/root/a.txt && cat /agentfs/root/a.txt >/dev/null'
 built "root:files/$(tree_git_fanned a.txt)" hello 'the root holds a.txt once its close returned and history is built'
 pass 'the root holds a.txt once its close returned and history is built'
+push_failed() { docker logs "$NAME" 2>&1 | grep -F 'tree PushFailed: origin: ' >/dev/null; }
+wait_for 60 push_failed || fail 'the mount never logged its failed push'
+pass 'the refusing remote is logged as tree PushFailed while the writes succeed'
 message=$(in_history log -1 --format=%B root)
 assert_contains "$message" 'Agentfs-Volume: t' 'the save names its volume'
 assert_contains "$message" "Agentfs-Volume-Id: $id" 'and its id'
@@ -297,6 +306,28 @@ workload -- '[ "$(cat /agentfs/root/state.db)" = "SQLite format 3" ] &&
   [ "$(cat /agentfs/root/.env)" = "TOKEN=x" ]' || fail 'state.db or .env did not survive the restart'
 pass 'state.db and .env survive the kill and restart'
 has_trailers "$(in_history log -1 --format=%B root)" 'its save'
+
+step '3b. a remote with a published name gets the prefix and the branch'
+in_state git init -q --bare /data/remote.git
+in_state sh -c 'printf "[remote \"origin\"]\n\turl = /data/remote.git\n\tagentfsRootBranch = main\n" > /data/operator.conf'
+# Read at boot: a clean stop, then a mount on the new settings.
+docker stop "$NAME" >/dev/null
+mount_view
+assert_contains "$(docker logs "$NAME" 2>&1)" 'not built: remote.origin.url (alarms)' 'the mount mirrors the new remote'
+# Pushes run behind the saves: the remote's prefix root and main both
+# reach the root's head.
+remote_holds_root() {
+  local head refs
+  head=$(in_history rev-parse root) && refs=$(in_state git ls-remote /data/remote.git) &&
+    grep -qxF "$head	refs/agentfs/t/v0/root" <<<"$refs" &&
+    grep -qxF "$head	refs/heads/main" <<<"$refs"
+}
+wait_for 120 remote_holds_root || fail "git ls-remote never showed the root's head at refs/agentfs/t/v0/root and refs/heads/main: $(in_state git ls-remote /data/remote.git)"
+pass 'git ls-remote shows the prefix root and refs/heads/main at the root head'
+# The figures run with no remote.
+in_state sh -c ': > /data/operator.conf'
+docker stop "$NAME" >/dev/null
+mount_view
 
 if [ -n "$FS" ]; then
   step "4. figures: the flat workloads on the release build, on $FS"

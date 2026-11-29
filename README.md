@@ -135,8 +135,10 @@ git --git-dir /data/state/history.git log --stat root
 `init` creates the volume (and prints `demo <id> created`); `mount` serves
 it at `/workspace` until its command exits, SIGINT or SIGTERM, then drains
 and exits. History is in the state area's `history.git`, on the `root`
-branch. Leave out `-- COMMAND` to keep the mount up until a signal. Tree
-volumes push to no remote yet ([trees](docs/trees.md#limits)). Next: the
+branch. Leave out `-- COMMAND` to keep the mount up until a signal. A
+`[remote "<name>"]` in an `--include` file is pushed to, under the
+volume's own prefix and, with `agentfsRootBranch`, as a plain branch
+([remotes](docs/remotes.md#tree-volumes)). Next: the
 [tree views](docs/trees.md).
 
 ### Docker
@@ -165,8 +167,8 @@ The driver gives pods agentfs volumes as ordinary claims, with no
 privilege in the workload. Each claim is a tree volume on the disk of the
 node its first pod runs on, served to one pod by one `agentfs host` per
 volume; a fork claim gives a second pod a fork whose saves land in the
-volume. Push is not built yet: a profile's remotes are logged as not
-built, and a deleted claim's volume is kept on its node. Create the
+volume. Each volume's host pushes to the remotes its profile names, and a
+deleted claim's volume is kept on its node. Create the
 namespace and the credentials, then install the chart (the full steps
 and the values: [docs/helm.md](docs/helm.md)):
 
@@ -200,8 +202,9 @@ kubectl -n agents apply -k deploy/sidecar
 kubectl -n agents logs deploy/agentfs-example -c agentfs | grep -E '^(mounted|not built) '
 ```
 
-The example's settings name a remote: push is not built for the sidecar
-yet, so it logs each remote key as `not built` at every boot.
+The example's settings name a remote: the sidecar pushes the volume's
+history there, and logs its `url` as `not built: ... (alarms)` at every
+boot, because push failures are stderr lines, not alarms yet.
 
 The steps, the pod piece by piece and the security trade-offs:
 [docs/deployment.md](docs/deployment.md). With Helm, the
@@ -230,8 +233,11 @@ flowchart LR
 4. Names the operator's rules leave out live in the tree's untracked
    area, merged into the view and never in history.
 5. A fork's saves land in its upstream, and the upstream's flow back.
+6. A mirror per remote pushes what is built, in the background, under the
+   volume's own prefix: created or fast-forwarded, never forced, never
+   deleted ([remotes](docs/remotes.md#tree-volumes)).
 
-Tree volumes push to no remote and apply no patches yet. Under the CSI
+Tree volumes apply no patches yet. Under the CSI
 driver each volume in use on a node has one `agentfs host`, and each pod's
 mount is a view it serves ([csi.md](docs/csi.md)). The full model:
 [docs/architecture.md](docs/architecture.md) and

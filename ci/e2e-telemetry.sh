@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end test of a tree mount's telemetry against a real OpenTelemetry
 # Collector: a volume whose operator settings (docs/trees.md, "Operator
-# settings") name a remote and a patch source is mounted with OTEL_* set,
-# runs one command and drains. Its stderr must carry one `not built:` line
-# per key, and the collector must get `agentfs.not_built` points for
-# capability=push and capability=patches, and none for a capability no key
-# names, from a resource carrying agentfs.volume and service.name.
+# settings") name a mirrored remote, a push interval and a patch source is
+# mounted with OTEL_* set, runs one command and drains. Its stderr must
+# carry one `not built:` line per key, and the collector must get
+# `agentfs.not_built` points for capability=alarms (the remote's url),
+# push and patches, and none for a capability no key names, from a
+# resource carrying agentfs.volume and service.name.
 #
 # Needs OTEL_OUT, the file the collector from ci/otelcol.yaml writes, the
 # collector listening on localhost:4318, jq, /dev/fuse and fusermount3. Runs
@@ -23,11 +24,14 @@ WORK=$(mktemp -d)
 STATE=$WORK/state
 VOLUME=telem
 
-step "a tree volume whose settings name a remote and a patch source"
-cat >"$WORK/settings" <<'EOF'
+step "a tree volume whose settings name a remote, a push interval and a patch source"
+# A local path that does not exist: mirrored on every build, each push
+# fails and is logged.
+cat >"$WORK/settings" <<EOF
 [remote "origin"]
-	url = https://git.example.com/acme/history.git
+	url = $WORK/absent.git
 [agentfs]
+	pushInterval = 60s
 	patchRemote = origin
 EOF
 "$AGENTFS_BIN" --state "$STATE" init --volume "$VOLUME" --include "$WORK/settings" >/dev/null
@@ -39,7 +43,8 @@ mkdir "$WORK/mnt"
   sh -c 'echo ok >"$1/ok.txt"' sh "$WORK/mnt" 2>"$WORK/mount.err" ||
   { cat "$WORK/mount.err"; fail "the mount failed"; }
 ERR=$(cat "$WORK/mount.err")
-assert_contains "$ERR" "not built: remote.origin.url (push): " "stderr names the remote as not built"
+assert_contains "$ERR" "not built: remote.origin.url (alarms): " "stderr names the remote as mirrored, its failures only logged"
+assert_contains "$ERR" "not built: agentfs.pushinterval (push): " "stderr names the push interval as not built"
 assert_contains "$ERR" "not built: agentfs.patchremote (patches): " "stderr names the patch source as not built"
 case "$ERR" in *"warning: telemetry"*) echo "$ERR"; fail "telemetry warned" ;; esac
 pass "no telemetry warning"
@@ -56,7 +61,7 @@ not_built() {
     | "\(.asInt // .asDouble) \(.attributes[]? | select(.key == "capability") | .value.stringValue)"' "$OTEL_OUT"
 }
 has_point() { not_built | grep -x -- "$1" >/dev/null; }
-for capability in push patches; do
+for capability in alarms push patches; do
   wait_for 20 has_point "1 $capability" || {
     not_built
     fail "no agentfs.not_built point of 1 for capability=$capability from agentfs.volume=$VOLUME"

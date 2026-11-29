@@ -18,8 +18,9 @@
 #   3. secrets, sessions, logs and databases written during the run, by
 #      Hermes and by the tool container, are in the tree but never in the
 #      history (run after 5, so it covers the tool container's writes too);
-#   4. the remote and the patch source of the Hermes settings are logged
-#      as not built at every boot of agentfs, which serves anyway, and
+#   4. the remote (mirrored, `alarms`) and the patch source (not built)
+#      of the Hermes settings are logged at every boot of agentfs, which
+#      serves anyway, and
 #      Hermes' files are as it left them after agentfs restarts with
 #      nothing attached;
 #   5. a tool container's edit, made through Hermes' terminal tool, reaches

@@ -5,6 +5,7 @@
 use std::cell::RefMut;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentfs_clients::ClientsService;
 use agentfs_contracts::TreeId;
@@ -15,9 +16,9 @@ use agentfs_contracts::clients::{
 };
 use agentfs_contracts::name::{ClientLabel, ForkKey};
 use agentfs_contracts::pod::PodContext;
-use agentfs_contracts::ports::Event;
+use agentfs_contracts::ports::{Event, Found, StateArea as _};
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError, Trees, TreesEvent};
-use agentfs_contracts::volume::{Volume, VolumeEvent};
+use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent};
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::session::Sessions;
 use agentfs_engine::state_area::TreeStateArea;
@@ -29,6 +30,7 @@ use agentfs_volume::VolumeService;
 use crate::error::ServiceError;
 use crate::events::DomainEvents;
 use crate::launch::Launcher;
+use crate::mirrors::Mirrors;
 use crate::shared::Shared;
 
 type Forks = TreesService<TreeStore, DomainEvents>;
@@ -72,14 +74,26 @@ pub struct Domains {
     draining: bool,
     /// `VolumeReleased` consumed.
     released: bool,
+    /// One mirror per remote the settings mirror; none for `end_fork`.
+    pub(crate) mirrors: Mirrors,
+}
+
+/// The stop with no grace, unless [`Domains::stop_mirrors`] ran: no mirror
+/// thread outlives the domains but one still sending over the network.
+impl Drop for Domains {
+    fn drop(&mut self) {
+        self.mirrors.stop(Duration::ZERO, true);
+    }
 }
 
 impl Domains {
     /// Volume staged as the launcher (it recovers the volume, and never
     /// creates one); `settings`' overlay limit set before any view opens;
-    /// Trees and Clients restored on one store. Holds the state area's lock
-    /// until dropped. `settings` is the one read of the operator settings,
-    /// of this volume's state area: nothing ties the two.
+    /// Trees and Clients restored on one store; one mirror started for each
+    /// remote `settings.remotes()` mirrors, on its own thread
+    /// (`tree-mirror-<remote>`), none for zero remotes. Holds the state
+    /// area's lock until dropped. `settings` is the one read of the
+    /// operator settings, of this volume's state area: nothing ties the two.
     ///
     /// # Errors
     ///
@@ -87,13 +101,14 @@ impl Domains {
     /// another holds the state area, `OtherFormat`, ...);
     /// [`ServiceError::Settings`]: an overlay limit refused, before the
     /// volume is staged;
-    /// [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not read.
+    /// [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not read;
+    /// [`ServiceError::MirrorThread`]: a mirror's thread not started.
     pub fn stage(
         state: &Path,
         launcher: Launcher,
         settings: &OperatorSettings,
     ) -> Result<Self, ServiceError> {
-        let (minter, cap, at, upkeep) = launcher.into_parts();
+        let (minter, cap, at, upkeep, retry) = launcher.into_parts();
         let events = DomainEvents::default();
         let clients = ClientsSlot::new(None);
         let mut volume = VolumeService::new(
@@ -103,9 +118,23 @@ impl Domains {
         );
         let overlay_limit = settings.overlay_limit()?;
         volume.stage(&at, &cap)?;
+        let identity = match volume.area().inspect()? {
+            Found::Volume(identity) => identity,
+            Found::Nothing | Found::Other => return Err(VolumeError::NotCreated.into()),
+        };
         let recording = served(volume.area());
         recording.set_overlay_limit(overlay_limit);
-        Self::restore(recording, (minter, cap, at), events, clients, Some(volume))
+        let mirrors = Mirrors::start(
+            state,
+            &recording,
+            &identity,
+            settings.remotes().mirrored,
+            retry,
+        )?;
+        let mut domains =
+            Self::restore(recording, (minter, cap, at), events, clients, Some(volume))?;
+        domains.mirrors = mirrors;
+        Ok(domains)
     }
 
     /// Trees and Clients restored over `recording`, as every start restores
@@ -142,6 +171,7 @@ impl Domains {
             at,
             draining: false,
             released: false,
+            mirrors: Mirrors::default(),
         })
     }
 
@@ -236,7 +266,9 @@ impl Domains {
     /// The stop with no drain, which ends the domains: the volume stays
     /// staged and its clients attached, as a crash leaves them, and no
     /// drop of the domains runs (they are forgotten, so nothing waits on a
-    /// session). Before it returns, the engine has ended the volume's own
+    /// session). Every mirror is cancelled first, waiting only for a local
+    /// update past its negotiation (at most `LOCAL_UPDATE_CAP`); no mirror's
+    /// thread is joined. Before it returns, the engine has ended the volume's own
     /// processes (`Recording::end_git_children`): once the caller's process
     /// exits, the volume's lease is free. The caller ends its process next.
     ///
@@ -244,7 +276,8 @@ impl Domains {
     ///
     /// As `Recording::end_git_children`: the lease is then free only once
     /// those processes have exited. The domains are forgotten all the same.
-    pub fn abandon(self) -> std::io::Result<()> {
+    pub fn abandon(mut self) -> std::io::Result<()> {
+        self.mirrors.abandon();
         let ended = self.sessions.recording().end_git_children();
         std::mem::forget(self);
         ended

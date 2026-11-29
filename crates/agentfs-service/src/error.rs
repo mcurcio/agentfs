@@ -25,4 +25,7 @@ pub enum ServiceError {
     /// [`crate::end_fork`]'s refusal: `KeyUnknown`, ...
     #[error(transparent)]
     Fork(TreeError),
+    /// [`crate::Domains::stage`] could not start a mirror's thread.
+    #[error("starting a mirror's thread: {0}")]
+    MirrorThread(#[source] std::io::Error),
 }

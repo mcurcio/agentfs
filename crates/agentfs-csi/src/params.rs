@@ -57,7 +57,7 @@ pub const MAX_PROFILE_LEN: usize = 63;
 
 /// What `onDelete: delete` is told.
 pub const ON_DELETE_NOT_BUILT: &str = "onDelete: delete is not built on tree volumes: a deleted \
-    claim's volume is kept, because its history is pushed nowhere yet";
+    claim's volume is kept, because no remote is sure to hold all of its history";
 /// What `startFrom` is told.
 pub const START_FROM_NOT_BUILT: &str = "startFrom is not built on tree volumes: a volume starts \
     empty; moving a volume between nodes is not built (docs/runbooks/moving.md)";
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(
             refused(&[("onDelete", "delete")]),
             "onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, \
-             because its history is pushed nowhere yet"
+             because no remote is sure to hold all of its history"
         );
         assert_eq!(
             refused(&[("onDelete", "Retain")]),

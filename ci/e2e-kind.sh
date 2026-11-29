@@ -3,8 +3,10 @@
 # overlay of deploy/sidecar) and checks, from real pods:
 #
 #   - init creates the volume and the sidecar mounts it; the remote of the
-#     operator settings (the runner's git server) is logged as not built
-#     (push) at every boot, and nothing reaches the server;
+#     operator settings (the runner's git server, HTTP with credentials) is
+#     mirrored, logged `(alarms)` at every boot, and the server gets the
+#     volume's prefix root (refs/agentfs/ci-kind/v0/root) at the volume's
+#     root commit, and the branch `main` (agentfsRootBranch) with it;
 #   - root and uid 10000 write through the mount with normal permissions,
 #     the uid 10000 writer through a subPath mount of the view at a fixed
 #     path;
@@ -15,9 +17,9 @@
 #     history.git/info, keep an excluded file and a `-agentfs` file out of
 #     history, and nothing of the state area is visible to the writers
 #     (test 5);
-#   - a replaced pod (Recreate) finds the volume, logs the remote as not
-#     built again, and the old pod's last write is in history with its pod
-#     trailer;
+#   - a replaced pod (Recreate) finds the volume, logs the remote again,
+#     the old pod's last write is in history with its pod trailer, and the
+#     server's prefix root holds it;
 #   - the sidecar seals the bare mount point (root's, mode 0000; checked
 #     from the node through a non-recursive bind of the emptyDir);
 #   - a clean exit of the sidecar mid-pod: the drain unmounts the view and
@@ -59,7 +61,8 @@ NS=agentfs-e2e
 APP=app.kubernetes.io/name=agentfs-example
 VOLUME=ci-kind
 WS=/agentfs/workspace
-NOT_BUILT='not built: remote.origin.url (push): '
+NOT_BUILT='not built: remote.origin.url (alarms): '
+PREFIX_ROOT=refs/agentfs/$VOLUME/v0/root
 
 k() { kubectl -n "$NS" "$@"; }
 
@@ -156,6 +159,18 @@ never_recorded() { # path what
   fi
   pass "$1 is not in history ($2)"
 }
+# Pushes run behind the saves: waits until the git server's prefix root,
+# and `main` with it, is the volume's root commit.
+wait_pushed() { # what
+  local deadline=$((SECONDS + 120)) want
+  until want=$(history rev-parse root) &&
+    [ "$(rgit rev-parse --verify --quiet "$PREFIX_ROOT" 2>/dev/null)" = "$want" ] &&
+    [ "$(rgit rev-parse --verify --quiet refs/heads/main 2>/dev/null)" = "$want" ]; do
+    [ $SECONDS -lt $deadline ] || fail "$1: the git server never held the volume's root $(history rev-parse root) at $PREFIX_ROOT and main: $(rgit for-each-ref); $(k logs "$POD" -c agentfs | grep -E '^tree Push' || true)"
+    sleep 1
+  done
+  pass "$1"
+}
 # The not built line, once per boot in this container's current log.
 assert_not_built_logged() { # what
   assert_eq 1 "$(k logs "$POD" -c agentfs | grep -cF "$NOT_BUILT" || true)" "$1"
@@ -199,7 +214,7 @@ FIRST_POD=$POD
 assert_contains "$(k logs "$POD" -c agentfs-init)" "$VOLUME " "the init container ran"
 assert_contains "$(k logs "$POD" -c agentfs-init)" " created" "the init container created the volume"
 assert_contains "$(k logs "$POD" -c agentfs)" "mounted volume $VOLUME at $WS" "the sidecar mounted the volume"
-assert_not_built_logged "the sidecar logged the remote as not built"
+assert_not_built_logged "the sidecar logged the remote as mirrored"
 assert_eq "live agentfs mount (agentfs:$VOLUME)" "$(in_sidecar agentfs probe "$WS")" "probe sees the tree view"
 
 step "root and uid 10000 write with normal permissions"
@@ -239,9 +254,13 @@ in_root "printf later > $WS/later.txt"
 wait_history later.txt later
 never_recorded scratch/x.log "excluded by info/exclude"
 never_recorded secrets/k "-agentfs in info/attributes"
-assert_eq "" "$(rgit for-each-ref)" "nothing reached the git server: push is not built"
+wait_pushed "the git server holds the volume's root under its prefix and as main"
+if rgit for-each-ref --format='%(refname)' | grep -v -e "^refs/agentfs/$VOLUME/v0/" -e "^refs/notes/agentfs/$VOLUME/v0/" -e '^refs/heads/main$'; then
+  fail "the git server holds a ref outside the volume's prefix and its branch"
+fi
+pass "every ref on the git server is the volume's"
 
-step "a replaced pod finds the volume and logs not built again"
+step "a replaced pod finds the volume and logs its remote again"
 in_root "printf final > $WS/final.txt"
 OLD=$POD
 # The subPath writer's bind holds the view until the pod's volumes are torn
@@ -251,9 +270,10 @@ wait_ready
 [ "$POD" != "$OLD" ] || fail "the pod was not replaced"
 assert_contains "$(k logs "$POD" -c agentfs-init)" "$VOLUME " "init ran in the new pod"
 assert_contains "$(k logs "$POD" -c agentfs-init)" " found" "init found the volume"
-assert_not_built_logged "the new pod's sidecar logged the remote as not built"
+assert_not_built_logged "the new pod's sidecar logged the remote again"
 wait_history final.txt final
 assert_contains "$(message final.txt)" "Agentfs-Pod: $OLD" "final.txt was recorded by the deleted pod"
+wait_pushed "the git server's prefix root holds final.txt"
 assert_eq root "$(in_root "cat $WS/root.txt")" "the new pod serves the volume's files"
 
 # Restart counts and pids on the node.
@@ -362,7 +382,7 @@ done
 echo "$n write(s) refused in the gap; gap-$n.txt went to the new mount"
 wait_sidecar_restarted "$restarts"
 assert_contains "$(k logs "$POD" -c agentfs)" "mounted volume $VOLUME at $WS" "the restarted sidecar mounted the volume"
-assert_not_built_logged "the restarted sidecar logged the remote as not built again"
+assert_not_built_logged "the restarted sidecar logged the remote again"
 in_root "printf post-gap > $WS/post-gap.txt"
 wait_history post-gap.txt post-gap
 wait_history "gap-$n.txt" gap
@@ -420,7 +440,7 @@ wait_sidecar_restarted "$restarts"
 recovered=$(k logs "$POD" -c agentfs)
 echo "$recovered" | grep -E '^(stacked|mounted|not built) ' || true
 assert_contains "$recovered" "stacked over a stale mount at $WS left by a crashed daemon" "the sidecar stacked over the stale mount"
-assert_not_built_logged "the stacked sidecar logged the remote as not built again"
+assert_not_built_logged "the stacked sidecar logged the remote again"
 assert_eq "live agentfs mount (agentfs:$VOLUME)" "$(in_sidecar agentfs probe "$WS")" "probe sees the new mount"
 in_root "printf after > $WS/after-crash.txt"
 in_user 'printf after-subpath > /workspace/u10000/after-crash-subpath.txt'

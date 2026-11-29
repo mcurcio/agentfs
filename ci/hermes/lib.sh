@@ -209,15 +209,16 @@ hermes_check_exclusions() {
     "a secret, session, log or database"
 }
 
-# On the tree engine, push and the patch queue are not built: every boot
-# of the volume's agentfs process (the sidecar, or the CSI driver's host
-# of the volume) logs the remote and the patch source the operator
-# settings name (deploy/examples/hermes/config), one line per key, and
-# serves anyway. <boots> is how many times it has started.
+# On the tree engine the patch queue is not built and push failures are
+# only logged: every boot of the volume's agentfs process (the sidecar, or
+# the CSI driver's host of the volume) logs the remote it mirrors
+# (`alarms`) and the patch source the operator settings name
+# (deploy/examples/hermes/config), one line per key, and serves anyway.
+# <boots> is how many times it has started.
 hermes_check_not_built() { # boots
   local logs key n
   logs=$(agentfs_logs)
-  for key in 'remote.origin.url (push)' 'agentfs.patchremote (patches)'; do
+  for key in 'remote.origin.url (alarms)' 'agentfs.patchremote (patches)'; do
     n=$(printf '%s\n' "$logs" | grep -cF "not built: $key: " || true)
     [ "$n" -ge "$1" ] || fail "not built: $key was logged $n time(s) in $1 boot(s)"
     pass "not built: $key, logged at each of $1 boot(s)"

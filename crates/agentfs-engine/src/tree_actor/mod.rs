@@ -52,6 +52,7 @@ use history::builder::{BuildState, Builder, JournalReader, copy_all};
 pub use history::built::{
     BuildError, BuiltSnapshot, Checkpointed, Health, History, Lag, TreeLag, WaitError,
 };
+pub(crate) use history::built::{CarriedPointers, WeakHistory};
 use history::built_log::{self, BuiltLog};
 use history::compactor::{COMPACT_FROM, Compactor};
 use history::message::Message;

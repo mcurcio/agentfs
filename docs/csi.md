@@ -39,11 +39,15 @@ Both run the same engine, the tree views. The image is the same
 (`ghcr.io/mcurcio/agentfs`): it ships `agentfs`, `agentfs-csi` and `tini`.
 The driver's name is `agentfs.mcurcio.github.io`.
 
-**What is not built yet**, and says so: push, the patch queue and LFS. A
-profile's remotes, push settings and patch settings are accepted, and each
-volume host logs them at every start as `not built: <key> (<capability>):
-...` and counts them in the `agentfs.not_built` gauge (§9). The history stays
-in the volume's state area on its node. Deleting a volume, several pods on one
+**Pushes.** Each volume's host mirrors the remotes its profile names
+([remotes](remotes.md#tree-volumes)): the history stays in the volume's state
+area on its node and reaches each remote in the background.
+
+**What is not built yet**, and says so: alarms for those pushes, the patch
+queue and LFS. A profile's remotes, push settings and patch settings are
+accepted, and each volume host logs what it does not build at every start as
+`not built: <key> (<capability>): ...` and counts them in the
+`agentfs.not_built` gauge (§9). Deleting a volume, several pods on one
 volume, moving a volume and forks of forks are refused with an error that
 says they are not built (§5, §7, §14).
 
@@ -172,20 +176,27 @@ ConfigMap, mounted into the driver's pods at `/etc/agentfs-csi/profiles`:
 A fragment must not set `agentfs.volume` or `agentfs.branch`. The ConfigMap has
 no hash suffix, so edits reach the running pods without restarts: a host reads
 the included config at each start, and installs the rule files again each time
-it starts. A setting that tree volumes do not build yet (remotes, push and
-patch settings, LFS) is logged as not built at each start, and the volume
-serves anyway.
+it starts. Each `[remote "<name>"]` the profile names is mirrored: the
+volume's host pushes the volume's history there under
+`refs/agentfs/<volume>/v0/`, and as `refs/heads/<agentfsRootBranch>` where
+set ([remotes](remotes.md#tree-volumes)). Every claim of a class shares its
+profile, so a published branch in a shared profile is the first claim's;
+the others report it as diverged and keep their prefix. A setting that tree
+volumes do not build yet (push intervals and limits, patch settings, LFS)
+is logged as not built at each start, and the volume serves anyway.
 
 **Credentials.** The `agentfs-csi-credentials` Secret is mounted into the node
 plugin at `/etc/agentfs-csi/credentials` (mode 0400), for a profile's
-`agentfsCredentials` and SSH keys. Push is not built on tree volumes, so
-nothing reads them yet.
+`agentfsCredentials` and SSH keys, which each volume's host reads for its
+pushes. A pod's view never holds them: a host refuses to open a view at a
+target that is, or holds, a mirrored remote's credential file.
 
 **The chart's git server.** With `server.enabled=true`, the chart runs a
 minimal git server in its namespace and mounts its password into the node
 plugin as the key `agentfs-server` ([helm.md](helm.md#the-git-server)). A
-profile may name it as a remote; the host then logs `not built:
-remote.server.url (push): ...`, and nothing is pushed to it.
+profile may name it as a remote; each volume's host then pushes to it and
+logs `not built: remote.server.url (alarms): ...`: its failures are stderr
+lines, not yet alarms.
 
 ## 5. Parameters
 
@@ -195,7 +206,7 @@ A StorageClass's `parameters`:
 |---|---|---|
 | `profile` | required: the profile (`<profile>.config` must exist); a DNS label | |
 | `volumeName` | the agentfs volume name (the views' mount source, the volume in every commit's trailers), a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}` | `{pvcNamespace}.{pvcName}.{pvName}` (the provisioner runs with `--extra-create-metadata`), else the PV name |
-| `onDelete` | `retain` only: DeleteVolume keeps the volume's directory. `delete` is refused: `onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, because its history is pushed nowhere yet` | `retain` |
+| `onDelete` | `retain` only: DeleteVolume keeps the volume's directory. `delete` is refused: `onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, because no remote is sure to hold all of its history` | `retain` |
 | `fork` | `"true"` makes a fork class (§14) | `"false"` |
 
 Refused as not built, each with `InvalidArgument` naming it:
@@ -300,7 +311,7 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 | Call | Does | Fails with |
 |---|---|---|
 | CreateVolume | Validates the parameters and capabilities; runs `agentfs --state <base>/<pv>/state init --volume <name> --include <profiles>/<profile>.config` (Volume's ensure: it creates the tree volume or finds it under the same name), installs `<profile>.exclude` and `.attributes` as `state/history.git/info/{exclude,attributes}`, writes `csi.json`, and answers this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14) | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory) |
-| DeleteVolume | A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because its history is pushed nowhere yet. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
+| DeleteVolume | A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
 | ControllerPublish, ControllerUnpublish | Not offered (`Unimplemented`): there is no attach step (`attachRequired: false`) | |
 | NodeStage, NodeUnstage | Not offered (`Unimplemented`): the plugin does not advertise `STAGE_UNSTAGE_VOLUME`, and NodePublish opens the view | |
 | NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<pv>.json` | `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
@@ -310,8 +321,9 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 | NodeGetCapabilities, Probe, GetPluginInfo, GetPluginCapabilities | as the spec says; the plugin offers the Controller service and volume accessibility constraints | |
 
 Snapshots, expansion, volume stats and listing are not offered; clones only
-into a fork class (§14). No call pushes, fetches or lands patches: there is no
-release scan, no push and no patch landing.
+into a fork class (§14). No CSI call pushes, fetches or lands patches: the
+volume's host pushes on its own ([remotes](remotes.md#tree-volumes)), and
+there is no release scan and no patch landing.
 
 **Recording-format volumes are never served.** A directory under the base path
 whose state area is the recording engine's format (a volume made by an older
@@ -509,8 +521,9 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   use `ReadWriteOncePod` and `strategy: Recreate`.
 - Not built, and refused: deleting a volume (`onDelete: delete`), `startFrom`,
   `workloadMounts`, unlinked forks, landing approvals and forks of forks.
-- Not built, logged and gauged as not built at each host start: push, the
-  patch queue and LFS.
+- Not built, logged and gauged as not built at each host start: alarms for
+  pushes (failures are stderr lines), push intervals and limits, the patch
+  queue and LFS.
 - Kept volumes use disk until an operator removes them by hand.
 - Draining a node leaves its agentfs pods `Pending` until its plugin returns.
   A fork claim's pod needs affinity to its source's pod (§14).
@@ -556,8 +569,9 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   label and the PV's node affinity, the class and provisioner admission
   policies, a restricted writer whose `/data` is a view (source
   `agentfs:<volume>`) of its volume's one host, its files in the history with
-  its pod's trailers, the profile's remote logged as not built and the git
-  server given no ref, a second pod refused, `kill -9` of the host and deletion
+  its pod's trailers, the profile's remote logged `(alarms)` and the git
+  server given the volume's prefix root at its root commit and no other
+  ref, a second pod refused, `kill -9` of the host and deletion
   of the node plugin pod each recovered with a new write recorded, the refusals
   of inline volumes, `ReadWriteMany`, `onDelete: delete` and `startFrom`, and
   teardown: no view and no host left, the PV deleted and the directory kept
@@ -567,13 +581,14 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   source's volume (its own directory holds only `csi.json`); the fork pod's
   write landing in the source with the fork pod's trailer, seen by the source's
   pod; the class admission policy; `link: unlinked` and `landing: approval`
-  refused; deleting the fork claim ending the fork while the source keeps its
-  files.
+  refused; the git server holding the source volume's prefix root at its
+  root commit; deleting the fork claim ending the fork while the source keeps
+  its files.
 - **The f8 workflow, on kind:** `ci/e2e-csi-move.sh` (two workers: a volume
   recorded on its node only, a `startFrom` class refused, the deleted claim's
   directory kept with its history); `ci/e2e-chart-server.sh` (the chart's git
-  server: the volume's remote logged as not built and no agentfs ref on the
-  server, while the server itself takes a push); `ci/e2e-csi-fork-of-fork.sh`
+  server: the volume's remote logged `(alarms)` and the volume's prefix root
+  on the server, while the server itself takes a push); `ci/e2e-csi-fork-of-fork.sh`
   (a fork claim of a fork claim refused with `forks of forks are not built`,
   while the first fork keeps landing in its source).
 - **Hermes** (`ci/e2e-hermes-kind.sh csi`, the hermes workflow): upstream

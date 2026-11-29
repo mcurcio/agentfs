@@ -281,6 +281,13 @@ does.
 `push::status` and `push::backlog` read per-remote status without opening
 the volume.
 
+The transports, credentials, host keys and proxies, the branch rule's
+`claim` and the push stop (`PushStop`, `LOCAL_UPDATE_CAP`) are
+[`agentfs-transport`](transport.md)'s, which this layer pushes, fetches and
+authenticates through, as tree volumes' mirrors do. `config` checks each
+remote with the transport's `connection::check`, and its `ConfigError`
+wraps the transport's `ConnectionError` with the same messages.
+
 ## Settings
 
 `config::Settings::load(&state.git())` reads the operator's settings from the

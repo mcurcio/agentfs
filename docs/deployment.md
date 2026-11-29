@@ -64,10 +64,10 @@ rebuilds only the agentfs crates.
 
 1. Edit [`deploy/sidecar/config/exclude`](../deploy/sidecar/config/exclude)
    and `attributes` next to it: the paths not to record. `config` holds the
-   operator settings; the remote it names is logged as not built until push
-   is built for tree volumes (§4).
+   operator settings: the remote it names gets the volume's history, and
+   the root as `main` (§4).
 2. Create the namespace (the sidecar is privileged), and the credentials
-   Secret out of band for when push is built:
+   Secret out of band:
 
    ```sh
    kubectl create namespace agents
@@ -92,9 +92,11 @@ rebuilds only the agentfs crates.
 The workload sees the volume at `/agentfs/workspace`. The sidecar runs the
 tree engine ([trees](trees.md)): every change the workload makes there is
 recorded before the call returns, and lands in the volume's history,
-`/data/state/history.git` (branch `root`), on the claim. Push is not built
-on tree volumes yet: the history stays on the claim, and the sidecar logs
-each remote of its settings as not built at every boot.
+`/data/state/history.git` (branch `root`), on the claim. The sidecar pushes
+that history to each remote of its settings, in the background, under
+`refs/agentfs/<volume>/v0/` and as the branch `agentfsRootBranch` names
+([remotes](remotes.md#tree-volumes)); a failed push is a `tree PushFailed`
+line on its stderr, retried.
 
 With Helm, the `agentfs-sidecar` library chart renders the same pod
 pieces into your workload's own chart ([helm.md](helm.md#4-the-sidecar-helpers)).
@@ -212,14 +214,23 @@ keys](configuration.md#tree-volumes-the-operator-settings-file)). It is
 kept out of `history.git/config`, which the engine rewrites. An include
 under the mount point exits 1: the workload could change it.
 
-**What is not built yet.** Tree volumes do not build push, the patch
-queue or LFS yet. A key of one of them (a `[remote]` section,
-`agentfs.pushInterval`, `http.proxy`, `agentfs.patch*`, `lfs.*`, ...) does
-nothing: the sidecar serves anyway, and logs each such key at every
-boot, one line per key:
+**Remotes.** Each `[remote "<name>"]` with a `url` is mirrored
+([remotes](remotes.md#tree-volumes)); one the sidecar cannot push to is
+warned of at boot (`warning: remote <name> is left out: ...`), and the
+sidecar serves anyway. A remote's credential files must lie outside the
+mount point: a view over one is refused. At a stop the sidecar gives each
+remote one last push within `--push-grace` (5 s).
+
+**What is not built yet.** Tree volumes do not build push alarms, push
+intervals and limits, the patch queue or LFS yet. A key of one of them
+(`agentfs.pushInterval`, `agentfs.patch*`, `lfs.*`, ...) does nothing, and
+a mirrored remote's `url` is logged because its failures are not alarmed:
+the sidecar serves anyway, and logs each such key at every boot, one line
+per key:
 
 ```text
-not built: remote.origin.url (push): this volume pushes to no remote yet; its history stays in the state area
+not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
+not built: agentfs.pushinterval (push): tree volumes do not build this push setting: a mirrored remote is pushed to without it, and a left-out remote's url pushes nothing
 not built: agentfs.patchremote (patches): queued patches are not applied
 ```
 
@@ -244,9 +255,9 @@ ConfigMap edited in place would not reach the `subPath` mounts.
 
 **Credentials** come from the Secret mounted at `/run/secrets/agentfs`
 (mode `0400`), named in the settings (`remote.origin.agentfsCredentials =
-/run/secrets/agentfs/origin`). Nothing reads them until push is built;
-keeping the Secret in the pod means the remote works without a pod change
-then. The keys of each kind of remote are in the
+/run/secrets/agentfs/origin`), read at each push and again when they
+change, so a rotated Secret needs no restart. The keys of each kind of
+remote are in the
 [configuration reference](configuration.md#remote-name).
 
 **The downward API** fills `AGENTFS_POD`, `AGENTFS_POD_UID`,
@@ -486,7 +497,8 @@ as both users with normal permissions; that the history holds them with
 their owners and the `Agentfs-Pod`/`-Pod-Uid`/`-Namespace`/`-Node`
 trailers; that the operator rules keep an excluded and a `-agentfs` file
 out of history; that the state area is invisible; that the remote is
-logged as not built at every boot and nothing reaches the server; a
+logged `(alarms)` at every boot and the server gets the volume's prefix
+root and the branch `main`, and nothing else; a
 replaced pod finding the volume; the sealed mount point (checked from the
 node); the clean stop of §7 (the pod turns NotReady, `EROFS` in the gap,
 the drained sidecar waiting for the `subPath` bind until killed, the
@@ -725,7 +737,8 @@ that:
 - `.env`, `state.db` (which holds the sessions), `response_store.db`,
   `logs/`, and an `auth.json` and a log a tool container writes inside
   `skills/`, are in the tree but never in history;
-- the remote and the patch source are logged as not built at each boot,
+- the remote (mirrored, its pushes failing on stderr: no git server
+  answers it in CI) and the patch source are logged as not built at each boot,
   across a restart of agentfs with Hermes and docker-in-docker stopped,
   after which Hermes reads the files it had;
 - with `terminal.docker_volumes` emptied, a tool container's write to
@@ -769,9 +782,9 @@ fence's `HERMES_WRITE_SAFE_ROOT`.
 ## 11. Limitations
 
 - `linux/amd64` images only.
-- Push, the patch queue and LFS are not built on tree volumes yet: the
-  history stays on the claim, and their settings are logged and alarmed
-  (§4). `status`, `restore`, `revert` and `flush` refuse a tree volume
+- Push alarms, push intervals and limits, the patch queue and LFS are not
+  built on tree volumes yet: their settings are logged and gauged (§4), and
+  a failed push is a stderr line, not an alarm. `status`, `restore`, `revert` and `flush` refuse a tree volume
   (§6).
 - Recording's cost per save is in [performance.md](performance.md); keep
   bulk trees such as `node_modules/` off the mount, or out of history

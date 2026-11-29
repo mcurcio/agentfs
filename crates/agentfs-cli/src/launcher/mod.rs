@@ -8,7 +8,9 @@
 //! client's session, optionally runs a command in it ([`command`]), detaches
 //! each client as its view ends, and on a stop (SIGTERM, SIGINT, the
 //! command's exit, or its last view gone) unstages and exits once Volume
-//! releases; `host` serves one volume's views on its parent's requests
+//! releases and the mirrors' last push within `--push-grace` has run; a
+//! view where a mirrored remote's credential file is refuses the boot;
+//! `host` serves one volume's views on its parent's requests
 //! ([`host`]); `fork end` ends a keyed fork. `mount` and `host` share their
 //! boot and drain ([`serving`]). The volume is composed by the service
 //! (`agentfs_service`), whose one dispatcher hands each domain event to its
@@ -29,6 +31,7 @@ pub use self::verify::{VerifyArgs, verify};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::caps::{LaunchCap, LaunchScope, Minter};
@@ -50,7 +53,7 @@ use agentfs_service::{Domains, Launcher, ServiceError};
 use anyhow::{Context, Result, bail};
 use opentelemetry::metrics::Meter;
 
-use self::serving::{Serving, Trigger};
+use self::serving::{OpenError, Serving, Trigger};
 use crate::daemon::Daemon;
 use crate::otel::Identity;
 use crate::pod_args::PodArgs;
@@ -189,6 +192,10 @@ pub struct MountArgs {
     /// writing where nothing records it. Needs root.
     #[arg(long, env = "AGENTFS_SEAL_MOUNTPOINT")]
     pub seal_mountpoint: bool,
+    /// How long the stop may spend on a last push of what is built to each
+    /// mirrored remote that lacks it; 0s skips it.
+    #[arg(long, default_value = "5s", value_parser = agentfs_contracts::units::duration_arg)]
+    pub push_grace: Duration,
     #[command(flatten)]
     pub pod: PodArgs,
     /// Run this command once every view is up, with this process's stdio
@@ -426,6 +433,7 @@ pub fn mount(state: &Path, args: MountArgs, minter: Minter) -> Result<ExitCode> 
         volume: name,
         settings: boot.settings,
         meter: otel.meter().clone(),
+        push_grace: args.push_grace,
     };
     let code = mount.run(state, root, fork, minter);
     drop(otel);
@@ -500,12 +508,14 @@ struct Mount {
     settings: OperatorSettings,
     /// The process's meter: the flagged saves' gauge registers on it.
     meter: Meter,
+    /// `--push-grace`: the stop's last push.
+    push_grace: Duration,
 }
 
 /// What a view that could not open says.
-fn open_failure(at: &Path, error: &ViewError) -> String {
+fn open_failure(at: &Path, error: &OpenError) -> String {
     match error {
-        ViewError::Stale { found } => format!(
+        OpenError::View(ViewError::Stale { found }) => format!(
             "mounting {}: it is a stale agentfs mount ({found}) this mount does not stack \
              over: another volume's, or --on-stale-mount is not recover; detach it first: \
              umount -l {}",
@@ -572,6 +582,20 @@ impl Mount {
             Err(code) => return Ok(code),
         };
         let _gauge = observe_unverified(&self.meter, &staged.domains)?;
+        // At boot, before any client attaches: no view where the workload
+        // could read a mirrored remote's credentials (`Serving::open` asks
+        // again before each mount).
+        let views = std::iter::once(&root.at).chain(fork.as_ref().map(|f| &f.spec.at));
+        for at in views {
+            if let Some(credential) = staged.domains.credentials_under(at) {
+                eprintln!(
+                    "error: mounting {}: {}",
+                    at.display(),
+                    OpenError::Credential(credential)
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         let domains = &mut staged.domains;
         let mut specs = vec![root];
         if let Some(ForkView { mut spec, key }) = fork {
@@ -671,7 +695,7 @@ impl Mount {
                 }
             }
         }
-        serving.finish()?;
+        serving.finish(self.push_grace)?;
         if let Some(failed) = failed {
             bail!("serving tree views: {failed}");
         }

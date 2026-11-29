@@ -1,6 +1,6 @@
-//! Authenticating to one remote, shared by the push
-//! ([`crate::push`]) and the patch-queue fetch and push
-//! ([`crate::patch`]).
+//! Authenticating to one remote, shared by the recording engine's pushes
+//! and patch-queue fetches and the tree volumes' mirrors
+//! ([`crate::git_remote::GitRemote`]).
 //!
 //! HTTP(S) remotes authenticate through libgit2's credentials callback,
 //! which gives one username and password (token) per connection from
@@ -22,7 +22,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use git2::{Cred, CredentialType, Error as GitError, ErrorClass, ErrorCode, RemoteCallbacks};
 
-use crate::config::RemoteSettings;
+use agentfs_contracts::replication::RemoteSpec;
+
 use crate::credentials::{Credential, CredentialFile, PassphraseFile, SshKey, SshKeyFile};
 use crate::known_hosts::{self, HostCertificate, KnownHostsFile};
 use crate::remote_url::{Endpoint, ssh_endpoint};
@@ -30,7 +31,7 @@ use crate::remote_url::{Endpoint, ssh_endpoint};
 /// What one connection's authentication saw, read once libgit2 returns.
 /// Shared with the SSH transport, which may run on another thread.
 #[derive(Debug, Default)]
-pub(crate) struct AuthState {
+pub struct AuthState {
     /// The credential or key was refused, or none could be read.
     auth_failed: AtomicBool,
     /// Why the SSH host key was refused, if it was: libgit2 replaces the
@@ -39,19 +40,19 @@ pub(crate) struct AuthState {
 }
 
 impl AuthState {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    pub(crate) fn auth_failed(&self) -> bool {
+    pub fn auth_failed(&self) -> bool {
         self.auth_failed.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn fail_auth(&self) {
+    pub fn fail_auth(&self) {
         self.auth_failed.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn host_key_failure(&self) -> Option<String> {
+    pub fn host_key_failure(&self) -> Option<String> {
         self.host_key_failure
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -292,7 +293,7 @@ impl SshRemote {
 /// this remote's key and known hosts and report into its [`AuthState`]
 /// (see [`RemoteAuth::ssh_scope`]).
 #[must_use = "the scope ends when dropped"]
-pub(crate) struct SshScope {
+pub struct SshScope {
     #[cfg(feature = "ssh")]
     _scope: Option<crate::ssh_transport::Scope>,
 }
@@ -307,30 +308,31 @@ pub struct RemoteAuth {
 }
 
 impl RemoteAuth {
-    pub fn new(remote: &RemoteSettings) -> Self {
-        let url = remote.push_url();
+    pub fn new(spec: &RemoteSpec) -> Self {
+        let url = spec.push_url.as_str();
+        let files = &spec.files;
         Self {
-            name: remote.name.clone(),
-            credentials: remote
+            name: spec.name.as_str().to_owned(),
+            credentials: files
                 .credentials
                 .as_ref()
                 .map(|path| CredentialFile::new(path, url)),
             ssh: ssh_endpoint(url).map(|endpoint| {
                 Arc::new(SshRemote {
-                    name: remote.name.clone(),
+                    name: spec.name.as_str().to_owned(),
                     endpoint,
-                    key: remote
+                    key: files
                         .ssh_key
                         .as_ref()
                         .map(|path| SshKeyFile::new(path, url)),
-                    passphrase: remote
+                    passphrase: files
                         .ssh_key_passphrase
                         .as_ref()
                         .map(|path| PassphraseFile::new(path, url)),
-                    agent: remote.ssh_agent.clone(),
+                    agent: files.ssh_agent.clone(),
                     #[cfg(feature = "ssh")]
                     decoded: Mutex::new(None),
-                    known_hosts: remote.known_hosts.as_ref().map(KnownHostsFile::new),
+                    known_hosts: files.known_hosts.as_ref().map(KnownHostsFile::new),
                 })
             }),
         }
@@ -350,7 +352,7 @@ impl RemoteAuth {
     /// libgit2 calls made on this thread until the scope is dropped.
     /// Without it, or for a remote that is not an ssh remote, the transport
     /// refuses every connection.
-    pub(crate) fn ssh_scope(&self, state: &Arc<AuthState>) -> SshScope {
+    pub fn ssh_scope(&self, state: &Arc<AuthState>) -> SshScope {
         #[cfg(feature = "ssh")]
         {
             SshScope {
@@ -367,7 +369,7 @@ impl RemoteAuth {
     }
 
     /// The credentials callback of one connection, reporting into `state`.
-    pub(crate) fn callbacks<'a>(&'a self, state: &'a AuthState) -> RemoteCallbacks<'a> {
+    pub fn callbacks<'a>(&'a self, state: &'a AuthState) -> RemoteCallbacks<'a> {
         let mut callbacks = RemoteCallbacks::new();
         let calls = Cell::new(0);
         callbacks.credentials(move |url, username, allowed| {
@@ -390,7 +392,7 @@ impl RemoteAuth {
     /// password (token) per connection, from the remote's own file, for its
     /// own host only. SSH remotes never get one: their transport is
     /// agentfs's own.
-    pub(crate) fn answer(
+    pub fn answer(
         &self,
         url: &str,
         username: Option<&str>,
@@ -435,5 +437,236 @@ impl RemoteAuth {
             Some(remote) => remote.check_host_key(hostname, raw, sha256),
             None => Err(format!("remote {} is not an ssh remote", self.name)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use agentfs_contracts::name::RemoteName;
+    use agentfs_contracts::replication::CredentialFiles;
+
+    use super::*;
+    use crate::known_hosts::tests::{ecdsa, ed25519, line};
+
+    /// The remote `origin` at `url`, with no files.
+    fn spec(url: &str) -> RemoteSpec {
+        RemoteSpec {
+            name: RemoteName::parse("origin").unwrap(),
+            push_url: url.into(),
+            published: None,
+            files: CredentialFiles::default(),
+            proxy: None,
+        }
+    }
+
+    #[test]
+    fn credentials_callback_without_a_file_is_an_auth_error() {
+        let auth = RemoteAuth::new(&spec("/srv/r.git"));
+        let calls = Cell::new(0);
+        let err = auth
+            .answer(
+                "https://h/r",
+                None,
+                CredentialType::USER_PASS_PLAINTEXT,
+                &calls,
+            )
+            .unwrap_err();
+        assert!(err.contains("agentfsCredentials is not set"), "{err}");
+    }
+
+    #[test]
+    fn credentials_callback_gives_one_credential_per_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("token");
+        fs::write(&cred, "tok\n").unwrap();
+        let url = "https://git.example/o/r.git";
+        let mut remote = spec(url);
+        remote.files.credentials = Some(cred);
+        let auth = RemoteAuth::new(&remote);
+        let calls = Cell::new(0);
+        assert_eq!(
+            auth.answer(url, None, CredentialType::USER_PASS_PLAINTEXT, &calls),
+            Ok(Credential {
+                username: crate::credentials::DEFAULT_USERNAME.into(),
+                password: "tok".into()
+            })
+        );
+        let again = auth
+            .answer(url, None, CredentialType::USER_PASS_PLAINTEXT, &calls)
+            .unwrap_err();
+        assert!(again.contains("rejected the credentials"), "{again}");
+        // Never for another host, never an SSH key, and a user name alone
+        // is not answered for a non-ssh remote.
+        let calls = Cell::new(0);
+        assert!(
+            auth.answer(
+                "https://evil.example/o/r.git",
+                None,
+                CredentialType::USER_PASS_PLAINTEXT,
+                &calls
+            )
+            .is_err()
+        );
+        for allowed in [
+            CredentialType::SSH_KEY,
+            CredentialType::SSH_MEMORY | CredentialType::SSH_KEY,
+            CredentialType::USERNAME,
+        ] {
+            let calls = Cell::new(0);
+            assert!(
+                auth.answer(url, None, allowed, &calls).is_err(),
+                "{allowed:?}"
+            );
+        }
+    }
+
+    /// An unencrypted OpenSSH private key file; only its header and cipher
+    /// name are parsed by these tests (the transport decodes the rest).
+    fn openssh_key() -> String {
+        let mut body = b"openssh-key-v1\0".to_vec();
+        for field in [&b"none"[..], b"none", b""] {
+            body.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            body.extend_from_slice(field);
+        }
+        body.extend_from_slice(&[0u8; 64]);
+        format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&body)
+        )
+    }
+
+    const SSH_URL: &str = "ssh://git@git.example:2222/o/r.git";
+
+    /// The ssh remote `origin` with a key and a known_hosts file listing
+    /// `known` for `[git.example]:2222`, in `dir`. Runs without the `ssh`
+    /// feature.
+    fn ssh_spec(dir: &std::path::Path, known: &[u8]) -> (RemoteSpec, PathBuf, PathBuf) {
+        let key = dir.join("id");
+        fs::write(&key, openssh_key()).unwrap();
+        let kh = dir.join("known_hosts");
+        fs::write(&kh, line("[git.example]:2222", known)).unwrap();
+        let mut remote = spec(SSH_URL);
+        remote.files.ssh_key = Some(key.clone());
+        remote.files.known_hosts = Some(kh.clone());
+        (remote, key, kh)
+    }
+
+    #[test]
+    fn ssh_remotes_get_only_their_own_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (remote, _key, _kh) = ssh_spec(dir.path(), &ed25519(1));
+        let auth = RemoteAuth::new(&remote);
+        // libgit2's credentials callback never serves an ssh remote: its
+        // transport is agentfs's own.
+        for allowed in [
+            CredentialType::USERNAME,
+            CredentialType::SSH_KEY | CredentialType::SSH_MEMORY,
+            CredentialType::USER_PASS_PLAINTEXT,
+        ] {
+            let err = auth
+                .answer(SSH_URL, None, allowed, &Cell::new(0))
+                .unwrap_err();
+            assert!(err.contains("agentfs's SSH transport"), "{err}");
+        }
+        let ssh = auth.ssh_remote().unwrap();
+        assert_eq!(ssh.key(SSH_URL).unwrap().text, openssh_key());
+        // Never for another host or port.
+        for url in [
+            "ssh://git@evil.example:2222/o/r.git",
+            "ssh://git@git.example/o/r.git",
+        ] {
+            let err = ssh.key(url).unwrap_err();
+            assert!(err.contains("bound to host"), "{err}");
+        }
+    }
+
+    #[test]
+    fn ssh_key_problems_are_auth_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut remote, key, _kh) = ssh_spec(dir.path(), &ed25519(1));
+        fs::write(&key, "ssh-ed25519 AAAA me@host\n").unwrap();
+        let auth = RemoteAuth::new(&remote);
+        let ssh = auth.ssh_remote().unwrap();
+        let err = ssh.key(SSH_URL).unwrap_err();
+        assert!(err.contains("no private key"), "{err}");
+        assert!(err.contains(&key.display().to_string()), "{err}");
+        fs::remove_file(&key).unwrap();
+        assert!(
+            ssh.key(SSH_URL)
+                .unwrap_err()
+                .contains("reading credentials")
+        );
+        remote.files.ssh_key = None;
+        let auth = RemoteAuth::new(&remote);
+        let err = auth.ssh_remote().unwrap().key(SSH_URL).unwrap_err();
+        assert!(err.contains("agentfsSshKey is not set"), "{err}");
+    }
+
+    #[test]
+    fn host_key_verdicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = ed25519(1);
+        let (remote, _key, kh) = ssh_spec(dir.path(), &trusted);
+        let auth = RemoteAuth::new(&remote);
+        let hash = [7u8; 32];
+        let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
+        auth.check_host_key("git.example", Some(&trusted), Some(&hash))
+            .unwrap();
+        auth.check_host_key("GIT.example", Some(&trusted), None)
+            .unwrap();
+        let refused = |hostname: &str, raw: Option<&[u8]>| {
+            auth.check_host_key(hostname, raw, Some(&hash)).unwrap_err()
+        };
+        let common = |err: &str, key_type: &str| {
+            for part in [
+                &kh.display().to_string(),
+                "[git.example]:2222",
+                key_type,
+                &fingerprint,
+                "ssh-keyscan -p 2222 git.example",
+            ] {
+                assert!(err.contains(part), "{part:?} missing from {err}");
+            }
+        };
+        // A changed key of the same type.
+        let err = refused("git.example", Some(&ed25519(2)));
+        common(&err, "ssh-ed25519");
+        assert!(err.contains("does not match"), "{err}");
+        // A key type known_hosts does not list.
+        let err = refused("git.example", Some(&ecdsa(1)));
+        common(&err, "ecdsa-sha2-nistp256");
+        assert!(err.contains("lists only ssh-ed25519"), "{err}");
+        // Revoked.
+        let mut text = fs::read_to_string(&kh).unwrap();
+        text.push_str(&format!("\n@revoked {}\n", line("*", &trusted)));
+        fs::write(&kh, text).unwrap();
+        let err = refused("git.example", Some(&trusted));
+        common(&err, "ssh-ed25519");
+        assert!(err.contains("@revoked"), "{err}");
+        // Unknown: the file names another host.
+        fs::write(&kh, line("[otherhost]:2222", &trusted)).unwrap();
+        let err = refused("git.example", Some(&trusted));
+        common(&err, "ssh-ed25519");
+        assert!(err.contains("unknown"), "{err}");
+        // Unreadable.
+        fs::remove_file(&kh).unwrap();
+        let err = refused("git.example", Some(&trusted));
+        assert!(err.contains("reading known_hosts"), "{err}");
+        assert!(err.contains(&kh.display().to_string()), "{err}");
+        // Another host than the push URL's, and no raw key.
+        let err = refused("evil.example", Some(&trusted));
+        assert!(err.contains("not \"git.example\""), "{err}");
+        let err = refused("git.example", None);
+        assert!(err.contains("no host key"), "{err}");
+    }
+
+    #[test]
+    fn host_key_check_needs_an_ssh_remote() {
+        let auth = RemoteAuth::new(&spec("/srv/r.git"));
+        assert!(auth.ssh().is_none());
+        assert!(auth.check_host_key("h", Some(&ed25519(1)), None).is_err());
     }
 }

@@ -2,19 +2,23 @@
 # (`agentfs init --include /etc/agentfs/config`) and read at every mount.
 # Every key is in docs/configuration.md.
 #
-# Push is not built on tree volumes yet: the sidecar serves anyway and
-# logs each of these keys at every boot, one line per key, for example
+# The sidecar pushes the volume's history to each remote below, under
+# refs/agentfs/<volume>/v<major>/, and the root also to the branch
+# agentfsRootBranch names. Push failures are logged on stderr (tree
+# PushFailed, ...), not alarmed yet; at every boot it logs
 #
-#   not built: remote.origin.url (push): this volume pushes to no remote yet; its history stays in the state area
+#   not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
+#   not built: agentfs.pushinterval (push): tree volumes do not build this push setting: nothing is pushed by it
 #
-# and exports the agentfs.not_built gauge (alert AgentfsNotBuilt). The
-# history stays in /data/state/history.git until push is built.
+# and exports the agentfs.not_built gauge (alert AgentfsNotBuilt).
 [agentfs]
 	pushInterval = 60s
 
 [remote "origin"]
 	url = https://git.example.com/acme/agent-history.git
 	agentfsCredentials = /run/secrets/agentfs/origin
+	# The root also as this branch, created or fast-forwarded, never forced.
+	agentfsRootBranch = main
 
 # Over SSH instead (the Secret holds ssh-privatekey and known_hosts):
 # [remote "origin"]

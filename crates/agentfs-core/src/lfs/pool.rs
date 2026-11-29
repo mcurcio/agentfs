@@ -87,7 +87,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::events::PushFailureKind;
+    use agentfs_contracts::replication::PushFailureKind;
 
     #[test]
     fn at_most_n_items_are_in_flight_and_results_keep_their_order() {

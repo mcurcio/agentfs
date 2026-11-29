@@ -3,13 +3,14 @@
 #
 #   docker compose -f examples/docker/compose.yaml -f examples/docker/compose.remote.yaml up -d
 #   docker compose -f examples/docker/compose.yaml -f examples/docker/compose.remote.yaml \
-#     logs agentfs | grep '^not built'
+#     logs agentfs | grep -e '^tree Push' -e '^final push'
 #
-# Push is not built on tree volumes yet: the volume pushes nothing, and
-# the agentfs container logs each remote key as not built at every boot
-# (`not built: remote.origin.url (push): ...`) and exports the
-# agentfs.not_built gauge. The history stays in the Docker volume until
-# push is built.
+# The mount pushes the volume's history to the git server, under
+# refs/agentfs/<volume>/v<major>/, and its root as `main`
+# (agentfsRootBranch in config/remote). A failed push is logged on stderr
+# (`tree PushFailed: origin: ...`) and retried; at every boot the
+# container logs `not built: remote.origin.url (alarms): ...`, as push
+# failures are not alarmed yet.
 #
 # For a real remote, keep config/remote's [remote] section with your URL,
 # drop the git-server service, and put your token in the secret.

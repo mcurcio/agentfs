@@ -1327,8 +1327,9 @@ mod tests {
     use super::testing::{Harness, any_str, log_attr};
     use super::*;
     use crate::checks::Refusal;
-    use crate::events::{CheckStage, MemorySink, PushFailureKind, PushStage};
+    use crate::events::{CheckStage, MemorySink, PushStage};
     use agentfs_contracts::paths::RepoPath;
+    use agentfs_contracts::replication::PushFailureKind;
 
     fn alarms() -> Vec<Event> {
         let failed = |remote: &str, kind, stage| Event::PushFailed {

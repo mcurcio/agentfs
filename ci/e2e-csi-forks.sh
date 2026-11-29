@@ -22,8 +22,11 @@
 #      and its directory on the node is removed, while the writer still
 #      reads f.txt and the source's history keeps it.
 #
-# Throughout, the profile's remote is logged as not built at each host's
-# boot and the runner's git server never gets a ref: nothing pushes.
+# Throughout, the profile's remote is mirrored, logged `(alarms)` at each
+# host's boot; at the end the runner's git server holds the source
+# volume's prefix root (refs/agentfs/<volume>/v0/root) at the source's root
+# commit, which holds what the fork landed, and no ref outside a volume's
+# prefix.
 #
 # Needs what ci/e2e-csi.sh needs: kind, kubectl, the image agentfs:ci
 # loaded into the cluster $KIND_CLUSTER (default agentfs-forks), and the
@@ -123,7 +126,7 @@ node_path_gone() { ! docker exec "$NODE" test -e "$1"; }
 not_built_logged() { # pv
   local said # captured first: grep -q closing a pipe would fail it (pipefail)
   said=$(plugin_log 2>/dev/null)
-  grep -qF "[host $1] not built: remote.origin.url (push): " <<<"$said"
+  grep -qF "[host $1] not built: remote.origin.url (alarms): " <<<"$said"
 }
 
 # Waits up to <seconds> for <command...> to succeed.
@@ -149,11 +152,20 @@ wait_event() { # object-name reason text seconds
   pass "$1: $2 names '$3'"
 }
 
-no_remote_refs() {
-  local refs
-  refs=$(git ls-remote "$REMOTE")
-  [ -z "$refs" ] || fail "the runner's git server got refs: $refs"
-  pass "the runner's git server has no ref: nothing pushes"
+# The runner's git server holds the source's root commit as a volume's
+# prefix root (pushes run behind the saves).
+remote_holds_source_root() {
+  local want refs
+  want=$(hgit rev-parse root) || return 1
+  refs=$(git ls-remote --refs "$REMOTE") || return 1
+  grep -qE "^$want	refs/agentfs/[^/]+/v0/root\$" <<<"$refs"
+}
+
+remote_holds_only_prefixes() {
+  if git ls-remote --refs "$REMOTE" | cut -f2 | grep -v -E '^refs/(notes/)?agentfs/[^/]+/v0/'; then
+    fail "the runner's git server holds a ref outside a volume's prefix"
+  fi
+  pass "every ref on the runner's git server is under a volume's prefix"
 }
 
 step "git server and driver"
@@ -193,7 +205,7 @@ SOURCE_PV=$(ka get pvc source -o jsonpath='{.spec.volumeName}')
 [ -n "$SOURCE_PV" ] || fail "the source claim is not bound"
 in_pod writer 'printf "from the source" > /data/shared.txt'
 until_ok 120 "the source's history has shared.txt" history_file_is shared.txt "from the source"
-until_ok 60 "the source's host logs its remote as not built" not_built_logged "$SOURCE_PV"
+until_ok 60 "the source's host logs its remote as mirrored" not_built_logged "$SOURCE_PV"
 kubectl apply -f "$HERE/k8s-csi/forks/fork.yaml"
 if ! ka wait --for=condition=Ready pod/fork --timeout=240s >/dev/null; then
   ka get events --field-selector involvedObject.name=fork-data -o wide || true
@@ -259,6 +271,7 @@ in_pod writer 'printf after > /data/after-fork.txt'
 until_ok 120 "the source still records" history_file_is after-fork.txt after
 ka get pod writer -o jsonpath='{.status.phase}' | grep Running >/dev/null || fail "the source's pod stopped"
 pass "the source stayed in use throughout"
-no_remote_refs
+until_ok 120 "the runner's git server holds the source's root, with what the fork landed" remote_holds_source_root
+remote_holds_only_prefixes
 
 step "e2e-csi-forks passed"

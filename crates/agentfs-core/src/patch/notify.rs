@@ -190,7 +190,7 @@ impl Notifier for WebhookNotifier {
             Ok(200..=299) => Ok(()),
             Ok(status) => Err(NotifyError::Webhook(format!(
                 "{} answered {status}",
-                crate::push::redact_url(&self.url)
+                agentfs_transport::failure::redact_url(&self.url)
             ))),
             Err(e) => Err(NotifyError::Webhook(e)),
         }

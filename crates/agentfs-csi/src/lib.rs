@@ -11,8 +11,6 @@
 //! - the node plugin ([`node`], [`supervisor`]) runs one `agentfs host` per
 //!   volume ([`launcher`]), drives it over its standard input
 //!   ([`host_client`]), and opens each pod's view at the kubelet's target.
-//!
-//! Nothing here talks to a remote: push is not built on tree volumes.
 
 /// The CSI driver name (CSIDriver object, StorageClass provisioner).
 pub const DRIVER_NAME: &str = "agentfs.mcurcio.github.io";

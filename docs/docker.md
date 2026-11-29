@@ -76,9 +76,10 @@ workload       <dir> bound at /agentfs, read-only, rslave, recursive writable
 - **Operator settings** come from a git-config file bound at
   `/etc/agentfs/config`, which `agentfs init --include` makes the include
   of the volume's operator settings file, read at every mount
-  ([deployment.md §4](deployment.md#4-configuration)). A key tree volumes
-  do not build yet, such as a remote, is logged as `not built` at every
-  boot.
+  ([deployment.md §4](deployment.md#4-configuration)). A remote there is
+  pushed to ([remotes](remotes.md#tree-volumes)); a key tree volumes do not
+  build yet, and a remote's `url` while push failures are not alarmed, is
+  logged as `not built` at every boot.
 
 ## 3. `docker run`
 
@@ -155,20 +156,24 @@ settings instead (the remote `origin` at
 `http://git-server:8080/git/history.git`), and passes the credentials
 file [`secrets/origin`](../examples/docker/secrets/origin) as a Compose
 secret at `/run/secrets/origin`, which the server also reads for its own
-password. **Push is not built on tree volumes yet:** nothing is pushed,
-and the agentfs container logs the remote's keys as not built at every
-boot:
+password. The mount pushes the volume's history there, in the background,
+under `refs/agentfs/<volume>/v0/` (the volume is `example` unless
+`VOLUME` is set), and its root as `main` (`agentfsRootBranch` in
+`config/remote`). A failed push is a `tree PushFailed` line, retried; at
+every boot the container logs the remote as not built `(alarms)`, because
+push failures are not alarmed yet:
 
 ```sh
 docker compose -f compose.yaml -f compose.remote.yaml up -d
-docker compose -f compose.yaml -f compose.remote.yaml logs agentfs | grep '^not built'
-# not built: remote.origin.agentfscredentials (push): this volume pushes to no remote yet; its history stays in the state area
-# not built: remote.origin.url (push): this volume pushes to no remote yet; its history stays in the state area
+docker compose -f compose.yaml -f compose.remote.yaml logs agentfs | grep -e '^not built' -e '^tree Push' -e '^final push'
+# not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
 ```
 
-For a real remote, put its URL in `config/remote`, your token in the
-secret (never committed), and drop the `git-server` service; it is
-pushed to once push is built. The keys of each kind of remote are in
+At `docker compose down` the mount gives the server one last push within
+its push grace and prints `final push: origin: <outcome>`. For a real
+remote, put its URL in `config/remote`, your token in the secret (never
+committed), and drop the `git-server` service. The keys of each kind of
+remote are in
 [configuration.md](configuration.md#ssh-remotes).
 
 The same image is the CSI chart's git server ([helm.md](helm.md#the-git-server)),
@@ -225,9 +230,9 @@ The examples without `compose.remote.yaml` are local-only:
 [`config/local`](../examples/docker/config/local) names no remote, so
 agentfs records every change into the history in the Docker volume and
 logs nothing as not built. Zero remotes is not an error and needs
-nothing declared. Until push is built for tree volumes every volume is
-local-only: back up the Docker volume if the history must outlive the
-host.
+nothing declared. A local-only volume's history lives only in the Docker
+volume: back it up, or add a remote, which gets the whole history at the
+next start, if the history must outlive the host.
 
 ## 7. Why there is no Docker volume plugin
 
@@ -282,8 +287,9 @@ checks that:
 - the writes are in the history (`state/history.git`, branch `root`) with
   the writers' uids as their owners;
 - `agentfs status` refuses the tree volume, naming what is not built;
-- with the remote, its keys are logged as not built and nothing reaches
-  the git server;
+- with the remote, its `url` is logged `(alarms)`, and the git server gets
+  the volume's prefix root and `main` at the same commit, and no other
+  ref;
 - stopping drains the volume (agentfs exits 0, and history holds the last
   write), and leaves nothing mounted on the host.
 

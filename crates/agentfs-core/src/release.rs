@@ -44,7 +44,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Remotes, Settings};
 use crate::fork::finish::ForkState;
-use crate::push::{Claim, Unreachable};
+use crate::push::Unreachable;
+use agentfs_transport::claim::Claim;
 
 /// What the class (or a static PV) says DeleteVolume does with the
 /// worktree once nothing would be lost: the `onDelete` parameter.
@@ -327,7 +328,7 @@ impl fmt::Display for Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::PushFailureKind;
+    use agentfs_contracts::replication::PushFailureKind;
 
     fn seen(remote: &str, branch: Result<Claim, Unreachable>) -> Seen {
         Seen {

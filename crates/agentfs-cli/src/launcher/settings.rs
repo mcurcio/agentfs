@@ -2,12 +2,13 @@
 //! settings"): `<state>/config` read with its includes followed; an include
 //! a view would show the workload is refused; a missing include is warned
 //! of; each key whose capability tree volumes do not build yet is logged,
-//! one line per key, and counted by the `agentfs.not_built` gauge; the keys
-//! tree volumes build are read and checked (`agentfs.overlayLimit`).
+//! one line per key, and counted by the `agentfs.not_built` gauge; each
+//! remote left out of the mirrors is warned of, with the key and why; the
+//! keys tree volumes build are read and checked (`agentfs.overlayLimit`).
 
 use std::path::{Path, PathBuf};
 
-use agentfs_engine::operator_settings::{NotBuilt, OperatorSettings};
+use agentfs_engine::operator_settings::{LeftOut, NotBuilt, OperatorSettings};
 use anyhow::{Context as _, Result, bail};
 
 use super::mountpoint::resolved;
@@ -19,6 +20,8 @@ pub(super) struct BootSettings {
     /// The settings read, their overlay limit checked: the one read the
     /// volume is staged with.
     pub settings: OperatorSettings,
+    /// Each remote with a `url` the volume does not mirror, logged.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// Reads the operator settings of the volume at `state`, served at
@@ -60,10 +63,18 @@ pub(super) fn at_boot(state: &Path, views: &[&Path]) -> Result<BootSettings> {
             gap.capability.meaning()
         );
     }
-    Ok(BootSettings {
+    let boot = BootSettings {
         not_built,
+        left_out: settings.remotes().left_out,
         settings,
-    })
+    };
+    for remote in &boot.left_out {
+        eprintln!(
+            "warning: remote {} is left out: {} = {:?}: {}",
+            remote.remote, remote.key, remote.value, remote.why
+        );
+    }
+    Ok(boot)
 }
 
 #[cfg(test)]
@@ -104,5 +115,6 @@ mod tests {
         let boot = at_boot(state.path(), &[]).unwrap();
         assert_eq!(boot.settings.overlay_limit().unwrap(), 1 << 20);
         assert!(boot.not_built.is_empty());
+        assert!(boot.left_out.is_empty());
     }
 }

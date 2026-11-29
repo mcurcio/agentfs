@@ -5,7 +5,7 @@ engine ([docs/trees.md](../../../docs/trees.md)):
 
 | File | Becomes | What it does |
 |---|---|---|
-| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: nested repositories kept out (built), a remote and a patch source, logged as not built at every boot until push and the patch queue are built |
+| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: nested repositories kept out (built), a remote the volume pushes to (its root also as `main`), its failures logged, and a patch source, logged as not built at every boot until the patch queue is built |
 | [`exclude`](exclude) | `<state>/history.git/info/exclude` | an allowlist: only `skills/`, `SOUL.md`, `config.yaml` and each profile's `SOUL.md`, `config.yaml`, `profile.yaml` and `skills/` are recorded when new |
 | [`attributes`](attributes) | `<state>/history.git/info/attributes` | `-agentfs` on secrets (`.env`, `auth.json`), databases, sessions, logs and checkpoints, even if tracked |
 
