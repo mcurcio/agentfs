@@ -46,6 +46,7 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-replication",
  "agentfs-rules",
  "agentfs-service",
  "agentfs-trees",
@@ -322,6 +323,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-replication"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+]
+
+[[package]]
 name = "agentfs-repo"
 version = "0.0.0"
 dependencies = [
@@ -363,6 +371,14 @@ version = "0.0.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
+]
+
+[[package]]
+name = "agentfs-transport"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+ "thiserror",
 ]
 
 [[package]]

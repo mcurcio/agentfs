@@ -1,0 +1,16 @@
+[package]
+name = "agentfs-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Git remotes for agentfs: smart HTTP(S), SSH and local transports, credentials and the fast-forward claim, behind Replication's Remote port"
+
+[package.metadata.agentfs]
+rank = "transport"
+
+[dependencies]
+# Replication's values and its Remote port, which this crate implements.
+agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
+thiserror = "2.0.21"

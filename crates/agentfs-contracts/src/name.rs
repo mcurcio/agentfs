@@ -218,6 +218,53 @@ impl ForkKey {
     }
 }
 
+/// A remote's name: the `<name>` of an operator's `[remote "<name>"]` section
+/// (docs/remotes.md). [`is_safe_name`], at most 253 bytes, as the recording
+/// engine's remote names (`agentfs_core::config::validate_name`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteName(String);
+
+impl RemoteName {
+    /// Unimplemented until M4's slice S1 (`.claude/handoff/m4-pages.md`).
+    ///
+    /// # Errors
+    ///
+    /// [`NameError`] (`what`: `remote`) for text that breaks the rule.
+    pub fn parse(text: &str) -> Result<Self, NameError> {
+        let _ = text;
+        unimplemented!("M4 S1: RemoteName::parse")
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The plain branch a remote lists a volume's root under,
+/// `refs/heads/<published name>` (`remote.<name>.agentfsRootBranch`). Never in
+/// history: a volume's identity is its trailers'. git's check-ref-format rules
+/// for `refs/heads/<name>`; refused besides: `HEAD`, a leading `-`, a name
+/// starting `refs/`, and `agentfs` or `agentfs/...`, where the recording
+/// engine's `refs/heads/agentfs/<volume>` lives.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PublishedName(String);
+
+impl PublishedName {
+    /// Unimplemented until M4's slice S1 (`.claude/handoff/m4-pages.md`).
+    ///
+    /// # Errors
+    ///
+    /// [`NameError`] (`what`: `published name`) for text that breaks the rule.
+    pub fn parse(text: &str) -> Result<Self, NameError> {
+        let _ = text;
+        unimplemented!("M4 S1: PublishedName::parse")
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 macro_rules! text_conversions {
     ($($name:ident),*) => {$(
         impl TryFrom<String> for $name {
@@ -248,7 +295,9 @@ text_conversions!(
     WriterLabel,
     ClientLabel,
     LauncherId,
-    ForkKey
+    ForkKey,
+    RemoteName,
+    PublishedName
 );
 
 #[cfg(test)]

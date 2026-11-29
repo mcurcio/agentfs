@@ -188,6 +188,7 @@ fn ranks() -> Vec<Rank> {
         ("shared-kernel", &[]),
         ("domain", &["shared-kernel"]),
         ("landing-rules", &["line-identity", "shared-kernel"]),
+        ("transport", &["leaf", "shared-kernel"]),
         (
             "engine",
             &[
@@ -196,15 +197,20 @@ fn ranks() -> Vec<Rank> {
                 "shared-kernel",
                 "domain",
                 "landing-rules",
+                "transport",
             ],
         ),
-        ("service", &["shared-kernel", "domain", "engine"]),
+        (
+            "service",
+            &["shared-kernel", "domain", "transport", "engine"],
+        ),
         (
             "filesystem",
             &[
                 "leaf",
                 "shared-kernel",
                 "domain",
+                "transport",
                 "engine",
                 "service",
                 "filesystem",
@@ -226,6 +232,7 @@ fn ranks() -> Vec<Rank> {
                 "shared-kernel",
                 "domain",
                 "landing-rules",
+                "transport",
                 "engine",
                 "service",
                 "filesystem",

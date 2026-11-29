@@ -2,8 +2,9 @@
 //! the values every domain shares, the capabilities and their minter, each
 //! domain's trait, error and events, and the ports their adapters implement.
 //! No I/O: the domain crates (`agentfs-volume`, `agentfs-clients`,
-//! `agentfs-trees`) and the adapters in `agentfs-engine` depend on it, and it
-//! depends on no other agentfs crate.
+//! `agentfs-trees`, `agentfs-replication`) and the adapters in
+//! `agentfs-engine` and `agentfs-transport` depend on it, and it depends on
+//! no other agentfs crate.
 
 pub mod audit;
 pub mod caps;
@@ -14,6 +15,7 @@ pub mod name;
 pub mod paths;
 pub mod pod;
 pub mod ports;
+pub mod replication;
 pub mod tree;
 pub mod trees;
 pub mod units;

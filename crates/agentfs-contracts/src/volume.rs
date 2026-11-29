@@ -11,6 +11,11 @@ use crate::name::VolumeName;
 use crate::pod::PodContext;
 use crate::tree::TreeId;
 
+/// The trailer every tree commit names its volume's id in, its one home: the
+/// tree engine writes it, and Replication's transport reads it from a remote's
+/// commit to say whose refs a prefix holds.
+pub const VOLUME_ID_TRAILER: &str = "Agentfs-Volume-Id";
+
 /// A volume's identity: random (RFC 9562 version 4), assigned once by `ensure`
 /// at create, never changed. Text: the hyphenated lower-case form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
