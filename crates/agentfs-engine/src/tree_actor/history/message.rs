@@ -4,7 +4,7 @@
 
 use agentfs_contracts::name::{Label, WriterLabel};
 use agentfs_contracts::pod::{PodContext, WriterAt};
-use agentfs_contracts::volume::VolumeIdentity;
+use agentfs_contracts::volume::{VOLUME_ID_TRAILER, VolumeIdentity};
 
 use super::verify::Flag;
 use crate::tree_actor::journal::RowRecord;
@@ -18,7 +18,6 @@ const CAUSE: &str = "Agentfs-Cause: ";
 const TREE: &str = "Agentfs-Tree: ";
 const EVENT: &str = "Agentfs-Event: ";
 const VOLUME: &str = "Agentfs-Volume: ";
-const VOLUME_ID: &str = "Agentfs-Volume-Id: ";
 const NAMESPACE: &str = "Agentfs-Namespace: ";
 const POD: &str = "Agentfs-Pod: ";
 const POD_UID: &str = "Agentfs-Pod-Uid: ";
@@ -219,7 +218,7 @@ impl Message<'_> {
 /// each present pod field.
 fn push_volume_and_pod(message: &mut String, volume: &VolumeIdentity, at: &PodContext) {
     message.push_str(&format!(
-        "{VOLUME}{}\n{VOLUME_ID}{}\n",
+        "{VOLUME}{}\n{VOLUME_ID_TRAILER}: {}\n",
         volume.name,
         volume.id.0.hyphenated()
     ));

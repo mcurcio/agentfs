@@ -13,4 +13,15 @@ rank = "transport"
 [dependencies]
 # Replication's values and its Remote port, which this crate implements.
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
+# The process's one libgit2 setup, which `init` runs.
+agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
+# Pushes and owner reads. No default features: local, file:// and plain
+# http:// remotes need none; TLS and SSH are agentfs-core's `https` and `ssh`
+# features.
+git2 = { version = "0.21.0", default-features = false }
 thiserror = "2.0.21"
+# The volume id in a remote commit's trailer (`owner_of`).
+uuid = { version = "1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

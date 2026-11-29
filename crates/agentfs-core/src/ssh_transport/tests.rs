@@ -17,10 +17,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::config::RemoteSettings;
-use crate::events::PushFailureKind;
 use crate::history::init_git;
-use crate::push::classify;
 use crate::remote_auth::RemoteAuth;
+use agentfs_contracts::replication::PushFailureKind;
+use agentfs_transport::failure::classify;
 
 /// A deterministic Ed25519 key.
 fn ed25519(seed: u8) -> PrivateKey {

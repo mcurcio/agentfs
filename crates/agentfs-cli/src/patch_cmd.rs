@@ -665,7 +665,7 @@ fn fetch_queue(
             remote: outcome.remote.clone(),
             kind: outcome
                 .kind
-                .unwrap_or(agentfs_core::events::PushFailureKind::Unreachable),
+                .unwrap_or(agentfs_contracts::replication::PushFailureKind::Unreachable),
             message: outcome.message.clone().unwrap_or_default(),
         });
     }

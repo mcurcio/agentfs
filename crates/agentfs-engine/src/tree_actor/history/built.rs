@@ -7,7 +7,8 @@
 use std::io;
 #[cfg(test)]
 use std::sync::PoisonError;
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use git2::Oid;
@@ -19,6 +20,7 @@ use crate::tree_actor::call_path::Then;
 use crate::tree_actor::journal::compaction::Published;
 use crate::tree_actor::pointers::Pointers;
 use crate::tree_actor::recording::FileMap;
+use crate::tree_actor::rows::Chain;
 use crate::tree_actor::stages::InnerLock;
 use crate::tree_actor::tree::Tree;
 use crate::tree_git::TreeGit;
@@ -313,6 +315,56 @@ impl BuiltSnapshot {
     /// `tree`'s queue as built: each entry's ref and commit, in queue order.
     pub(in crate::tree_actor) fn queue(&self, tree: TreeId) -> Vec<(String, Oid)> {
         self.pointers.under(&refs::queue(tree))
+    }
+
+    /// The refs Replication carries at this point: the root's head, every
+    /// collision ref and every row chain's tip from the built pointers (one
+    /// lock with the point), and the notes tips from the store's refs, which
+    /// are not pointers.
+    ///
+    /// # Errors
+    ///
+    /// The store's notes refs not read.
+    pub(crate) fn carried(&self) -> Result<CarriedPointers, crate::tree_git::Error> {
+        let mut carried = CarriedPointers {
+            root: self.head(TreeId::Root),
+            ..CarriedPointers::default()
+        };
+        for (name, oid) in self.pointers.iter() {
+            if let Some(collision) = refs::collision_of(name) {
+                carried.collisions.push((collision.0, collision.1));
+            } else if let Some(chain) = refs::chain_of_row(name) {
+                carried.rows.push((chain, *oid));
+            }
+        }
+        carried.verify = self.inner.repo.note_tip(super::verify::VERIFY_REF)?;
+        carried.evidence = self.inner.repo.note_tip(super::verify::EVIDENCE_REF)?;
+        Ok(carried)
+    }
+}
+
+/// The refs one built point carries to remotes ([`BuiltSnapshot::carried`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CarriedPointers {
+    /// The root's head; none only for a damaged point.
+    pub root: Option<Oid>,
+    /// Each collision ref's tree and losing commit, in ref order.
+    pub collisions: Vec<(TreeId, Oid)>,
+    /// Each row chain's tip, in ref order.
+    pub rows: Vec<(Chain, Oid)>,
+    pub verify: Option<Oid>,
+    pub evidence: Option<Oid>,
+}
+
+/// History, held without keeping its store open: what a remote's mirror
+/// holds between its waits ([`History::downgrade`]).
+#[derive(Clone)]
+pub(crate) struct WeakHistory(Weak<Inner>);
+
+impl WeakHistory {
+    /// History, while the volume is served.
+    pub(crate) fn upgrade(&self) -> Option<History> {
+        self.0.upgrade().map(|inner| History { inner })
     }
 }
 
@@ -1046,6 +1098,81 @@ impl History {
             }
             state = self.wait(state);
         }
+    }
+
+    /// The store's directory, for a reader that opens it itself (a remote's
+    /// push, read-only).
+    pub(crate) fn store_path(&self) -> std::path::PathBuf {
+        self.inner.repo.path().to_path_buf()
+    }
+
+    /// History, held weakly: it keeps neither the store nor the lease.
+    pub(crate) fn downgrade(&self) -> WeakHistory {
+        WeakHistory(Arc::downgrade(&self.inner))
+    }
+
+    /// Returns once a built event moves the built point past `after`; never
+    /// asks the builder to build.
+    ///
+    /// # Errors
+    ///
+    /// [`WaitError::Stopped`] once `cancelled` is set (then
+    /// [`History::wake`]), or the volume is stopping.
+    pub(crate) fn wait_built_past(
+        &self,
+        after: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<(), WaitError> {
+        let mut state = self.state();
+        loop {
+            if cancelled.load(Ordering::SeqCst) || state.stopping || state.stopped {
+                return Err(WaitError::Stopped);
+            }
+            if state.built.get() > after {
+                return Ok(());
+            }
+            state = self.wait(state);
+        }
+    }
+
+    /// Returns after `at_most`.
+    ///
+    /// # Errors
+    ///
+    /// [`WaitError::Stopped`] as soon as `cancelled` is set (then
+    /// [`History::wake`]), or the volume is stopping.
+    pub(crate) fn rest(&self, at_most: Duration, cancelled: &AtomicBool) -> Result<(), WaitError> {
+        let deadline = Instant::now() + at_most;
+        let mut state = self.state();
+        loop {
+            if cancelled.load(Ordering::SeqCst) || state.stopping || state.stopped {
+                return Err(WaitError::Stopped);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            state = state.wait_for(&self.inner.changed, left);
+        }
+    }
+
+    /// Asks the builder to build through the last step appended before the
+    /// call (every commit a step makes), and returns once it has.
+    ///
+    /// # Errors
+    ///
+    /// As [`History::wait_built`].
+    pub(crate) fn wait_built_appended(&self) -> Result<RecordNo, WaitError> {
+        let through = self.state().wanted;
+        self.wait_built(through)
+    }
+
+    /// Wakes every [`History::wait_built_past`] and [`History::rest`], to
+    /// read their cancel: taken under History's lock, so none misses it.
+    pub(crate) fn wake(&self) {
+        let state = self.state();
+        drop(state);
+        self.notify();
     }
 
     /// The built state at the current built point.

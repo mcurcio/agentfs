@@ -76,6 +76,7 @@ dependencies = [
  "agentfs-repo",
  "agentfs-rules",
  "agentfs-service",
+ "agentfs-transport",
  "anyhow",
  "clap",
  "git2",
@@ -145,6 +146,7 @@ dependencies = [
  "agentfs-repo",
  "agentfs-rules",
  "agentfs-test-metrics",
+ "agentfs-transport",
  "base64 0.23.1",
  "bstr",
  "crc32fast",
@@ -222,6 +224,7 @@ dependencies = [
  "agentfs-referee",
  "agentfs-rules",
  "agentfs-test-metrics",
+ "agentfs-transport",
  "agentfs-trees",
  "agentfs-volume",
  "crc32fast",
@@ -327,6 +330,7 @@ name = "agentfs-replication"
 version = "0.1.0"
 dependencies = [
  "agentfs-contracts",
+ "uuid",
 ]
 
 [[package]]
@@ -359,10 +363,13 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-replication",
+ "agentfs-transport",
  "agentfs-trees",
  "agentfs-volume",
  "tempfile",
  "thiserror",
+ "tiny_http",
 ]
 
 [[package]]
@@ -378,7 +385,11 @@ name = "agentfs-transport"
 version = "0.1.0"
 dependencies = [
  "agentfs-contracts",
+ "agentfs-git",
+ "git2",
+ "tempfile",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]

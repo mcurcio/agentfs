@@ -225,14 +225,18 @@ impl ForkKey {
 pub struct RemoteName(String);
 
 impl RemoteName {
-    /// Unimplemented until M4's slice S1 (`.claude/handoff/m4-pages.md`).
-    ///
     /// # Errors
     ///
     /// [`NameError`] (`what`: `remote`) for text that breaks the rule.
     pub fn parse(text: &str) -> Result<Self, NameError> {
-        let _ = text;
-        unimplemented!("M4 S1: RemoteName::parse")
+        check(
+            is_safe_name(text) && text.len() <= 253,
+            "remote",
+            text,
+            "a safe name of at most 253 bytes: an ASCII letter or digit, then letters, digits, \
+             '.', '_' or '-'; no '..', no trailing '.' or '.lock'",
+        )?;
+        Ok(Self(text.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -250,19 +254,45 @@ impl RemoteName {
 pub struct PublishedName(String);
 
 impl PublishedName {
-    /// Unimplemented until M4's slice S1 (`.claude/handoff/m4-pages.md`).
-    ///
     /// # Errors
     ///
     /// [`NameError`] (`what`: `published name`) for text that breaks the rule.
     pub fn parse(text: &str) -> Result<Self, NameError> {
-        let _ = text;
-        unimplemented!("M4 S1: PublishedName::parse")
+        check(
+            is_branch_name(text)
+                && text != "HEAD"
+                && !text.starts_with('-')
+                && !text.starts_with("refs/")
+                && text != "agentfs"
+                && !text.starts_with("agentfs/"),
+            "published name",
+            text,
+            "a branch name as git check-ref-format takes it under refs/heads/, not HEAD, \
+             not starting with '-' or 'refs/', and not agentfs or agentfs/...",
+        )?;
+        Ok(Self(text.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// git's check-ref-format rules for `refs/heads/<name>`: no component empty,
+/// starting with `.` or ending with `.lock`; no `..`, `@{`, control
+/// character, space or any of `~^:?*[\\`; not `@`, and not ending with `.`.
+fn is_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "@"
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b" ~^:?*[\\".contains(&b))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 macro_rules! text_conversions {
@@ -347,6 +377,75 @@ mod tests {
         assert!(WriterLabel::parse("a\nb").is_err());
         assert!(WriterLabel::parse(&"w".repeat(257)).is_err());
         assert_eq!(WriterLabel::agentfs().as_str(), WriterLabel::AGENTFS);
+    }
+
+    #[test]
+    fn remote_names_are_safe_names() {
+        assert!(RemoteName::parse("origin").is_ok());
+        assert!(RemoteName::parse(&"o".repeat(253)).is_ok());
+        assert!(RemoteName::parse(&"o".repeat(254)).is_err());
+        for bad in ["", "a/b", "a b", "-a", "a..b", "a.lock"] {
+            assert_eq!(
+                RemoteName::parse(bad).unwrap_err().what,
+                "remote",
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// git check-ref-format's cases for `refs/heads/<name>`, and the names
+    /// the recording engine's branch or git itself owns.
+    #[test]
+    fn published_names_follow_check_ref_format() {
+        for good in [
+            "main",
+            "trunk",
+            "team/agent",
+            "v1.2",
+            "a-b_c",
+            "x@y",
+            "feature/a.b",
+        ] {
+            assert!(PublishedName::parse(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "HEAD",
+            "-x",
+            "refs/heads/main",
+            "agentfs",
+            "agentfs/vol",
+            "a..b",
+            "a.",
+            ".a",
+            "a/.b",
+            "a.lock",
+            "a/b.lock",
+            "a//b",
+            "a/",
+            "/a",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "a@{1}",
+            "@",
+            "a\tb",
+            "a\u{7f}",
+        ] {
+            assert_eq!(
+                PublishedName::parse(bad).unwrap_err().what,
+                "published name",
+                "{bad:?}"
+            );
+        }
+        // Not refused: `agentfs` only as a whole first component.
+        assert!(PublishedName::parse("agentfs-main").is_ok());
+        assert!(PublishedName::parse("x/agentfs").is_ok());
     }
 
     #[test]

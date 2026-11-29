@@ -12,3 +12,7 @@ rank = "domain"
 
 [dependencies]
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
+
+[dev-dependencies]
+# The volume ids of the mirror's tests.
+uuid = { version = "1", default-features = false }

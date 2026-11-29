@@ -28,10 +28,10 @@ use git2::{AutotagOption, ErrorCode, FetchOptions, FetchPrune, Repository};
 
 use super::{approved_prefix, inbox_prefix};
 use crate::config::RemoteSettings;
-use crate::events::PushFailureKind;
 use crate::history::init_git;
-use crate::push::{classify, redact_url};
 use crate::remote_auth::{AuthState, RemoteAuth};
+use agentfs_contracts::replication::PushFailureKind;
+use agentfs_transport::failure::{classify, redact_url};
 
 /// How one fetch went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,5 +212,5 @@ fn fetch_now(
 
 /// `message` without the URL's userinfo.
 fn scrub(message: &str, url: &str) -> String {
-    crate::push::scrub_userinfo(message, url)
+    agentfs_transport::failure::scrub_userinfo(message, url)
 }

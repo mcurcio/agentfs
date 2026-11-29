@@ -203,6 +203,9 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: the module list and the process's libgit2 setup for remotes (`init`) |
 | `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer; `check`, the one verdict on whether a configured remote can be bound |
+| `claim.rs` | The branch rule's pure decider: `claim` (create or fast-forward, from the remote's value in the connection), shared by the recording engine's pushes and `GitRemote` |
+| `stop.rs` | A push's phase (idle, attempting, updating a local remote, finishing) under one lock, and cancelling it at shutdown: nothing is sent after the cancel, and a local push already updating the remote's pack and refs is waited for until it reports, at most `LOCAL_UPDATE_CAP`, never cut off |
+| `failure.rs` | A failed push's kind (`classify`) and a remote URL's userinfo taken out of what is shown (`redact_url`, `scrub_userinfo`) |
 
 ### `agentfs-engine`
 
@@ -250,7 +253,8 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `tree_actor/untracked.rs` | Each tree's untracked area (`UntrackedArea`): its files the rules leave out, under `<state>/untracked/<tree>/`, reached only beneath it through `confined::Dir`; containers for tracked directories, atomic placement, a new fork's copy of its upstream's area taken while the upstream's untracked changes are held, and the sweep at open of copies no fork owns |
 | `tree_actor/tree.rs` | A tree's shape (names, directories, objects, identities, metadata and times) with its one transition per step (`Shape::apply`, POSIX's errors checked before a record) and the keys its write-opens hold (`Shape::held`), the actor's saved state (`SavedTree`) and the builder's (`Tree`, with line maps and name histories) |
 | `tree_git.rs` | The tree actor's Git store: durable objects, the rebuildable copy of the pointer refs in files format (the rebuild leaves `refs/notes/`, which is not a copy, as it is), git notes read and written in git's layout with a compare-and-swap of the notes ref, and the private checkouts through libgit2 in process (each file written to a temporary name and renamed into place); `config` and `HEAD`; the history walks and `init` as Git children, each started by `TreeGit::start` as a holder of the actor's lease (`agentfs_os::inherited_lock`), which forks no process (the no-fork tests) and is ended with the lease's other children; a failure after that end reads `ENOTCONN`. It knows no ref layout and no trailer |
-| `operator_settings.rs` | A tree volume's operator settings: `<state>/config`, its `include.path` lines written whole and read with libgit2 following them, `classify`, the one table of keys tree volumes do not build yet (push, patches, LFS, other), `overlay_limit` (`agentfs.overlayLimit`, checked), and `install_rules`, which installs a launcher's operator rule files as `info/exclude` and `info/attributes`, each written whole |
+| `operator_settings.rs` | A tree volume's operator settings: `<state>/config`, its `include.path` lines written whole and read with libgit2 following them, `classify`, the one table of keys tree volumes do not build yet (push, patches, LFS, other), `overlay_limit` (`agentfs.overlayLimit`, checked), `remotes` (the one decision of which remotes a volume mirrors and which are left out, with the transport's `check`), and `install_rules`, which installs a launcher's operator rule files as `info/exclude` and `info/attributes`, each written whole |
+| `built_refs.rs` | `BuiltRefs`: the refs a remote's mirror carries, at built points: the root's head, collision refs and row tips from the built event's pointers, the notes tips from the store; waits for the next built event or a retry's end, cancelled by the stop; History held weakly |
 
 ### `agentfs-core`
 
@@ -285,8 +289,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `identity.rs` | Committer and author identities from templates |
 | `service.rs` | The background loops: commit loop, one push loop per remote, repack |
 | `push.rs` | Pushing the volume's own refs to each remote, with per-remote state and backoff |
-| `push/claim.rs` | The branch rule's pure deciders: `claim` (create or fast-forward, from the remote's value in the connection) and `start_branch_moved` (the start-branch alarm) |
-| `push/stop.rs` | A push thread's phase (idle, attempting, updating a local remote, finishing) under one lock, and cancelling it at shutdown: nothing is sent after the cancel, and a local push already updating the remote's pack and refs is waited for until it reports, never cut off |
+| `push/lease.rs` | The recording engine's pure deciders beside the branch rule's claim (`agentfs_transport::claim`): `start_branch_moved` (the start-branch alarm) and `lease_claim` (what the operator's lease push may drop) |
 | `release.rs` | The one deletion decider: delete, keep or wait for a worktree, from its remotes mode, what each remote advertises, the journal's backlog, `onDelete` and a fork's status |
 | `push_size.rs` | Measuring a push's git pack against `agentfsMaxPushSize` before connecting, and the first-parent step that fits |
 | `remote_auth.rs` | Credentials and host-key checks for one remote, shared by push and patch fetch, and the scope that hands an SSH remote to the transport |
@@ -345,11 +348,12 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | The crate's documentation and its API: one tree volume composed on one store as one launcher |
-| `launch.rs` | `Launcher` (the minter, capability, pod context and upkeep its caller's composition root made), `init` (Volume's `ensure`, the recovery every start makes, the operator settings' includes under its lock) and `end_fork` (Trees and Clients restored with no Volume, a keyed fork ended) |
+| `launch.rs` | `Launcher` (the minter, capability, pod context, upkeep and mirrors' retry schedule its caller's composition root made), `init` (Volume's `ensure`, the recovery every start makes, the operator settings' includes under its lock) and `end_fork` (Trees and Clients restored with no Volume, a keyed fork ended) |
 | `domains.rs` | `Domains`: the volume staged through the Volume domain (its overlay limit set from the operator settings), Trees and Clients restored on one store, the one dispatcher that hands each domain event to its consumers, a view's client rebound or attached, forks made, found and ended, `unstage`, which begins the drain (`Unstaged`), and `abandon`, the stop with no drain, which ends the engine's git children and forgets the domains |
 | `error.rs` | `ServiceError`: what the service's calls refuse with |
 | `shared.rs` | One domain service shared on the service's thread (`Shared`): Trees, asked `facts` by Clients; Clients, asked `attached_any` by Volume (none until restored) |
 | `events.rs` | The in-process event queue (`DomainEvents`): every domain service of a volume publishes to one, in order |
+| `mirrors.rs` | A staged volume's mirrors: one thread per remote the operator settings mirror, which only waits and offers built refs to its `Mirror`, printing a line for each change; `mirrors`, `settle_mirrors`, the stop's last push within the grace (`stop_mirrors`) and `credentials_under` |
 
 ### `agentfs`
 

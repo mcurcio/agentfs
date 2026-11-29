@@ -241,8 +241,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::events::PushFailureKind;
     use crate::lfs::fake::FakeLfs;
+    use agentfs_contracts::replication::PushFailureKind;
 
     struct Fx {
         dir: tempfile::TempDir,

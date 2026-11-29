@@ -273,7 +273,7 @@ pub fn delivery<'g, G: GitRunner + 'g>(
         } => {
             if let Some(why) = crate::lfs::client::webhook_url_refused(url) {
                 // Never echo a password the URL may carry.
-                let shown = crate::push::redact_url(url);
+                let shown = agentfs_transport::failure::redact_url(url);
                 return bad(format!("the webhook URL {shown:?} is refused: {why}"));
             }
             if let Some(f) = credential_file
@@ -682,7 +682,7 @@ impl Delivery for WebhookDelivery {
         let body = String::from_utf8_lossy(&body);
         // The factory refuses a URL with userinfo; a caller building this
         // itself may not, so nothing prints it.
-        let shown = crate::push::redact_url(&self.url);
+        let shown = agentfs_transport::failure::redact_url(&self.url);
         let detail = format!("POST {shown} answered {status}: {}", body.trim());
         match status {
             200..=299 => Ok(Delivered::Accepted),

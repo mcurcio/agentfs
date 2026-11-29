@@ -27,6 +27,8 @@ agentfs-fuse = { version = "0.1.0", path = "../agentfs-fuse" }
 agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
 # The allocator, listening sockets and confined access.
 agentfs-os = { version = "0.1.0", path = "../agentfs-os" }
+# The recording engine's push stop at shutdown (`LOCAL_UPDATE_CAP`).
+agentfs-transport = { version = "0.1.0", path = "../agentfs-transport" }
 # One volume composed: its domains on one store (launcher/).
 agentfs-service = { version = "0.1.0", path = "../agentfs-service" }
 anyhow = "1.0.104"

@@ -1,0 +1,1047 @@
+//! A staged volume's mirrors through the service, on real state areas and
+//! real bare remotes, a local path and smart HTTP (`git http-backend`
+//! behind `tiny_http`), every assertion read with the `git` program
+//! (docs/remotes.md).
+
+#[path = "support/git_http.rs"]
+mod git_http;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use agentfs_contracts::TreeId;
+use agentfs_contracts::caps::{LaunchCap, LaunchScope, Minter};
+use agentfs_contracts::clients::{Access, FileOwner, SessionId};
+use agentfs_contracts::meta::{Attrs, Perm};
+use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
+use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::replication::{MAJOR, Outcome, PushFailureKind, RetrySchedule};
+use agentfs_contracts::trees::{ForkSettings, Landing};
+use agentfs_contracts::volume::{StartPoint, VolumeId, VolumeSpec};
+use agentfs_engine::operator_settings::OperatorSettings;
+use agentfs_engine::tree_actor::Took;
+use agentfs_service::{Domains, Launcher, MirrorStatus, Unstaged, init};
+use git_http::GitHttp;
+
+const SETTLE: Duration = Duration::from_secs(20);
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test is its own composition root"
+)]
+fn launcher() -> Launcher {
+    let minter = Minter::new();
+    let cap = LaunchCap::mint(
+        &minter,
+        LauncherId::parse("cli").unwrap(),
+        LaunchScope::Root,
+    );
+    Launcher::new(minter, cap, PodContext::default())
+}
+
+/// `git` in `dir`'s repository (`GIT_DIR`), its output trimmed.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_DIR", dir)
+        .env("GIT_AUTHOR_NAME", "outside")
+        .env("GIT_AUTHOR_EMAIL", "outside@example.invalid")
+        .env("GIT_COMMITTER_NAME", "outside")
+        .env("GIT_COMMITTER_EMAIL", "outside@example.invalid")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A bare repository at `path`.
+fn bare(path: &Path) -> PathBuf {
+    let out = Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    path.to_path_buf()
+}
+
+/// Every ref of `repo` and its value.
+fn refs(repo: &Path) -> BTreeMap<String, String> {
+    git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, oid)| (name.to_owned(), oid.to_owned()))
+        .collect()
+}
+
+/// A commit in `repo` that no volume made: no trailers, no parent.
+fn outside_commit(repo: &Path, message: &str) -> String {
+    let tree = git(repo, &["mktree"]);
+    git(repo, &["commit-tree", &tree, "-m", message])
+}
+
+/// `volume`'s prefix ref `path`.
+fn prefixed(volume: &str, path: &str) -> String {
+    format!("refs/agentfs/{volume}/v{MAJOR}/{path}")
+}
+
+/// `volume`'s notes ref `path`.
+fn notes(volume: &str, path: &str) -> String {
+    format!("refs/notes/agentfs/{volume}/v{MAJOR}/{path}")
+}
+
+/// `[remote "origin"]` at `url`, published as `branch` where given.
+fn origin(url: &str, branch: Option<&str>) -> String {
+    let mut text = format!("[remote \"origin\"]\n\turl = {url}\n");
+    if let Some(branch) = branch {
+        text.push_str(&format!("\tagentfsRootBranch = {branch}\n"));
+    }
+    text
+}
+
+/// One volume's state area and the include its operator settings name.
+struct Volume {
+    name: String,
+    state: PathBuf,
+    include: PathBuf,
+    id: VolumeId,
+}
+
+impl Volume {
+    /// A new volume `name` under `root`, its operator settings `settings`.
+    fn create(root: &Path, dir: &str, name: &str, settings: &str) -> Self {
+        let state = root.join(dir);
+        let include = root.join(format!("{dir}.conf"));
+        std::fs::write(&include, settings).unwrap();
+        let spec = VolumeSpec {
+            name: VolumeName::parse(name).unwrap(),
+            start: StartPoint::Empty,
+            root_owner: None,
+        };
+        let ensured = init(&state, spec, &launcher(), std::slice::from_ref(&include)).unwrap();
+        Self {
+            name: name.to_owned(),
+            state,
+            include,
+            id: ensured.id,
+        }
+    }
+
+    fn settings(&self, text: &str) {
+        std::fs::write(&self.include, text).unwrap();
+    }
+
+    fn stage(&self, retry: RetrySchedule) -> Staged {
+        let settings = OperatorSettings::read(&self.state).unwrap();
+        let domains = Domains::stage(&self.state, launcher().with_retry(retry), &settings).unwrap();
+        Staged {
+            domains,
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    fn store(&self) -> PathBuf {
+        self.state.join("history.git")
+    }
+}
+
+/// A staged volume, with one bound client per tree it wrote.
+struct Staged {
+    domains: Domains,
+    sessions: BTreeMap<TreeId, (SessionId, agentfs_contracts::clients::ClientId)>,
+}
+
+const FILE: Attrs = Attrs {
+    perm: Perm::from_mode(0o644),
+    owner: FileOwner {
+        uid: 1000,
+        gid: 1000,
+    },
+};
+
+impl Staged {
+    /// `name` written whole as `bytes` in `tree` and closed: one save.
+    fn save_in(&mut self, tree: TreeId, name: &str, bytes: &[u8]) {
+        let (session, _) = *self.sessions.entry(tree).or_insert_with(|| {
+            let binding = self
+                .domains
+                .bind(
+                    tree,
+                    ClientLabel::parse("docs").unwrap(),
+                    Access::ReadWrite,
+                    PodContext::default(),
+                )
+                .unwrap();
+            (binding.session, binding.client)
+        });
+        let session = self.domains.sessions().session(session).unwrap();
+        let handle = {
+            let mut guard = session.lock().unwrap();
+            let handle = guard.write_open(name, Some(FILE)).unwrap();
+            guard.write(handle, 0, bytes, false).unwrap();
+            handle
+        };
+        session.close(handle).unwrap();
+    }
+
+    fn save(&mut self, name: &str, bytes: &[u8]) {
+        self.save_in(TreeId::Root, name, bytes);
+    }
+
+    /// The root's head and the volume row's tip, as built.
+    fn built(&self) -> (String, String) {
+        let recording = self.domains.sessions().recording();
+        recording.settle().unwrap();
+        let snapshot = recording.history().snapshot();
+        let row = snapshot
+            .refs()
+            .into_iter()
+            .find(|(name, _)| name == "refs/agentfs/volume")
+            .map(|(_, oid)| oid.to_string())
+            .unwrap_or_default();
+        (snapshot.head(TreeId::Root).unwrap().to_string(), row)
+    }
+
+    fn head(&self) -> String {
+        self.built().0
+    }
+
+    fn settle(&self) -> Vec<MirrorStatus> {
+        self.domains.settle_mirrors(SETTLE)
+    }
+
+    fn outcome(&self) -> Outcome {
+        let statuses = self.settle();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        statuses[0].last.clone().expect("an attempt").outcome
+    }
+
+    /// Unstages and drains; the release's row is appended.
+    fn unstage(&mut self) {
+        let clients: Vec<_> = self
+            .sessions
+            .values()
+            .map(|(_, client)| client.clone())
+            .collect();
+        assert_eq!(self.domains.unstage(&clients), Unstaged::Draining);
+        assert!(self.domains.released());
+    }
+}
+
+/// `git show <rev>:files/<aa>/<bb>/<name>` in `repo`.
+fn file_at(repo: &Path, rev: &str, name: &str) -> String {
+    let hash = {
+        let mut child = Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), name.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(
+        repo,
+        &[
+            "show",
+            &format!("{rev}:files/{}/{}/{name}", &hash[..2], &hash[2..4]),
+        ],
+    )
+}
+
+const QUICK: RetrySchedule = RetrySchedule {
+    base: Duration::from_millis(50),
+    cap: Duration::from_millis(200),
+};
+
+fn clean() -> Outcome {
+    Outcome::Pushed {
+        root_held: true,
+        diverged: vec![],
+        refused: vec![],
+    }
+}
+
+/// Runs `f` until it answers `Some`, at most `within`.
+fn eventually<T>(within: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(found) = f() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "not within {within:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// This test run again in a child process, its stderr captured: `None` in
+/// the child, which runs the scenario.
+fn in_child(name: &str) -> Option<String> {
+    const CHILD: &str = "AGENTFS_MIRRORS_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return None;
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    Some(stderr)
+}
+
+fn two_volumes_share_one_remote(remote: &Path, url: &str) {
+    let root = remote.parent().unwrap();
+    let a = Volume::create(root, "a", "vol-a", &origin(url, Some("main")));
+    let b = Volume::create(root, "b", "vol-b", &origin(url, None));
+    let mut a_staged = a.stage(QUICK);
+    let mut b_staged = b.stage(QUICK);
+    a_staged.save("a.txt", b"from a\n");
+    b_staged.save("b.txt", b"from b\n");
+    assert_eq!(a_staged.outcome(), clean());
+    assert_eq!(b_staged.outcome(), clean());
+    let on_remote = refs(remote);
+    let a_head = a_staged.head();
+    assert_eq!(on_remote[&prefixed("vol-a", "root")], a_head);
+    assert_eq!(on_remote["refs/heads/main"], a_head);
+    assert_eq!(on_remote[&prefixed("vol-b", "root")], b_staged.head());
+    let heads: Vec<&String> = on_remote
+        .keys()
+        .filter(|n| n.starts_with("refs/heads/"))
+        .collect();
+    assert_eq!(heads, ["refs/heads/main"]);
+    for volume in ["vol-a", "vol-b"] {
+        for row in ["rows/volume", "rows/clients/root"] {
+            assert!(
+                on_remote.contains_key(&prefixed(volume, row)),
+                "{volume} {row}: {on_remote:?}"
+            );
+        }
+    }
+    // Pushed as recorded: the files and the line maps.
+    let a_root = prefixed("vol-a", "root");
+    assert_eq!(file_at(remote, &a_root, "a.txt"), "from a");
+    let top = git(remote, &["ls-tree", "--name-only", &a_root]);
+    assert!(top.lines().any(|l| l == "lines"), "{top}");
+    assert!(top.lines().any(|l| l == "names"), "{top}");
+    assert_eq!(a_staged.domains.mirrors()[0].remote.as_str(), "origin");
+}
+
+#[test]
+fn two_volumes_share_one_remote_on_a_local_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    two_volumes_share_one_remote(&remote, remote.to_str().unwrap());
+}
+
+#[test]
+fn two_volumes_share_one_remote_over_smart_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let served = bare(&dir.path().join("served").join("remote.git"));
+    let server = GitHttp::serve(&dir.path().join("served"));
+    // The volumes live beside the served directory.
+    let remote_dir = dir.path().join("vols");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let a = Volume::create(
+        &remote_dir,
+        "a",
+        "vol-a",
+        &origin(&server.url("remote.git"), Some("main")),
+    );
+    let b = Volume::create(
+        &remote_dir,
+        "b",
+        "vol-b",
+        &origin(&server.url("remote.git"), None),
+    );
+    let mut a_staged = a.stage(QUICK);
+    let mut b_staged = b.stage(QUICK);
+    a_staged.save("a.txt", b"from a\n");
+    b_staged.save("b.txt", b"from b\n");
+    assert_eq!(a_staged.outcome(), clean());
+    assert_eq!(b_staged.outcome(), clean());
+    let on_remote = refs(&served);
+    assert_eq!(on_remote[&prefixed("vol-a", "root")], a_staged.head());
+    assert_eq!(on_remote["refs/heads/main"], a_staged.head());
+    assert_eq!(on_remote[&prefixed("vol-b", "root")], b_staged.head());
+    assert!(on_remote.contains_key(&prefixed("vol-b", "rows/clients/root")));
+    assert_eq!(
+        file_at(&served, &prefixed("vol-b", "root"), "b.txt"),
+        "from b"
+    );
+    assert!(server.push_connections() >= 2);
+}
+
+fn held_by_its_first_volume(remote: &Path, url: &str) {
+    let root = remote.parent().unwrap();
+    let first = Volume::create(root, "first", "vol-a", &origin(url, None));
+    let mut staged = first.stage(QUICK);
+    staged.save("a.txt", b"first\n");
+    assert_eq!(staged.outcome(), clean());
+    drop(staged);
+    let before = refs(remote);
+    // Another state area, the same name: a new id.
+    let again = Volume::create(root, "again", "vol-a", &origin(url, None));
+    assert_ne!(again.id, first.id);
+    eprintln!("first volume: {}", first.id.0);
+    let mut staged = again.stage(QUICK);
+    staged.save("b.txt", b"again\n");
+    assert_eq!(staged.outcome(), Outcome::HeldBy { holder: first.id });
+    assert_eq!(refs(remote), before, "nothing was sent");
+    // An operator deletes the root, the rows stay: still held, nothing saved.
+    git(remote, &["update-ref", "-d", &prefixed("vol-a", "root")]);
+    let before = refs(remote);
+    staged.save("c.txt", b"again\n");
+    assert_eq!(staged.outcome(), Outcome::HeldBy { holder: first.id });
+    assert_eq!(refs(remote), before);
+    assert!(
+        !before.keys().any(|name| name.contains("/diverged/")),
+        "{before:?}"
+    );
+}
+
+#[test]
+fn a_reused_name_is_held_by_its_first_volume() {
+    let Some(stderr) = in_child("a_reused_name_is_held_by_its_first_volume") else {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = bare(&dir.path().join("remote.git"));
+        held_by_its_first_volume(&remote, remote.to_str().unwrap());
+        return;
+    };
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("tree PushHeldBy: origin: "))
+        .unwrap_or_else(|| panic!("no PushHeldBy line: {stderr}"));
+    assert!(
+        line.contains(&format!("refs/agentfs/vol-a/v{MAJOR}/root holds volume ")),
+        "{line}"
+    );
+    assert!(
+        line.ends_with("'s history; nothing is pushed there"),
+        "{line}"
+    );
+    // The holder named is the first volume.
+    let first = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("first volume: "))
+        .unwrap();
+    assert!(
+        line.contains(&format!("holds volume {first}'s history")),
+        "{line}"
+    );
+}
+
+/// Over smart HTTP the owner is read by fetching the found commit alone.
+#[test]
+fn a_reused_name_is_held_over_smart_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let served = bare(&dir.path().join("served").join("remote.git"));
+    let server = GitHttp::serve(&dir.path().join("served"));
+    let vols = dir.path().join("vols");
+    std::fs::create_dir_all(&vols).unwrap();
+    let url = server.url("remote.git");
+    let first = Volume::create(&vols, "first", "vol-a", &origin(&url, None));
+    let mut staged = first.stage(QUICK);
+    staged.save("a.txt", b"first\n");
+    assert_eq!(staged.outcome(), clean());
+    drop(staged);
+    let before = refs(&served);
+    let again = Volume::create(&vols, "again", "vol-a", &origin(&url, None));
+    let mut staged = again.stage(QUICK);
+    staged.save("b.txt", b"again\n");
+    assert_eq!(staged.outcome(), Outcome::HeldBy { holder: first.id });
+    assert_eq!(refs(&served), before);
+    assert!(
+        !vols.join("again/replication/origin.git").exists(),
+        "the fetch is removed"
+    );
+}
+
+#[test]
+fn a_rename_leaves_the_old_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let url = remote.to_str().unwrap();
+    let volume = Volume::create(dir.path(), "v", "vol-a", &origin(url, Some("main")));
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    let old = staged.head();
+    drop(staged);
+    volume.settings(&origin(url, Some("trunk")));
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"2\n");
+    assert_eq!(staged.outcome(), clean());
+    let on_remote = refs(&remote);
+    assert_eq!(on_remote["refs/heads/trunk"], staged.head());
+    assert_eq!(
+        on_remote["refs/heads/main"], old,
+        "the old branch is never deleted or moved"
+    );
+    staged.save("a.txt", b"3\n");
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(refs(&remote)["refs/heads/main"], old);
+    assert_eq!(refs(&remote)["refs/heads/trunk"], staged.head());
+    drop(staged);
+    // Published under `main` again: it fast-forwards.
+    volume.settings(&origin(url, Some("main")));
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"4\n");
+    assert_eq!(staged.outcome(), clean());
+    let on_remote = refs(&remote);
+    assert_eq!(on_remote["refs/heads/main"], staged.head());
+    assert_ne!(on_remote["refs/heads/trunk"], staged.head());
+}
+
+#[test]
+fn a_moved_root_is_saved_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = Volume::create(
+        dir.path(),
+        "v",
+        "vol-a",
+        &origin(remote.to_str().unwrap(), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    let first = staged.head();
+    let root = prefixed("vol-a", "root");
+    // `git push --force` from elsewhere: an unrelated commit, no trailers.
+    let outside = outside_commit(&remote, "someone else");
+    git(&remote, &["update-ref", &root, &outside]);
+    staged.save("a.txt", b"2\n");
+    let save = prefixed("vol-a", &format!("diverged/root/{outside}"));
+    match staged.outcome() {
+        Outcome::Pushed {
+            root_held: false,
+            diverged,
+            ..
+        } => assert_eq!(diverged[0].saved_as.as_ref().unwrap().as_str(), save),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(refs(&remote)[&root], outside, "left as it is");
+    assert_eq!(refs(&remote)[&save], staged.head());
+    // The attempt after moves the save forward.
+    staged.save("a.txt", b"3\n");
+    staged.settle();
+    assert_eq!(refs(&remote)[&save], staged.head());
+    assert_eq!(refs(&remote)[&root], outside);
+    // The operator restores the root to an ancestor: held again.
+    git(&remote, &["update-ref", &root, &first]);
+    staged.save("a.txt", b"4\n");
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(refs(&remote)[&root], staged.head());
+    // A row moved the same way is saved apart from the root's.
+    let row = prefixed("vol-a", "rows/volume");
+    let other = outside_commit(&remote, "a row from elsewhere");
+    git(&remote, &["update-ref", &row, &other]);
+    staged.save("a.txt", b"5\n");
+    staged.settle();
+    let on_remote = refs(&remote);
+    let row_save = prefixed("vol-a", &format!("diverged/rows/volume/{other}"));
+    assert_eq!(on_remote[&row], other);
+    assert_eq!(on_remote[&row_save], staged.built().1);
+    assert_eq!(on_remote[&root], staged.head());
+}
+
+#[test]
+fn a_diverged_published_branch_only_alarms() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = Volume::create(
+        dir.path(),
+        "v",
+        "vol-a",
+        &origin(remote.to_str().unwrap(), Some("main")),
+    );
+    // Another writer's `main`, as an upgraded recording volume's old branch.
+    let theirs = outside_commit(&remote, "a recording volume's history");
+    git(&remote, &["update-ref", "refs/heads/main", &theirs]);
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    staged.settle();
+    staged.save("a.txt", b"2\n");
+    match staged.outcome() {
+        Outcome::Pushed {
+            root_held: true,
+            diverged,
+            ..
+        } => {
+            assert_eq!(diverged.len(), 1);
+            assert_eq!(diverged[0].at.as_str(), "refs/heads/main");
+            assert_eq!(diverged[0].saved_as, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    let on_remote = refs(&remote);
+    assert_eq!(on_remote["refs/heads/main"], theirs);
+    assert_eq!(on_remote[&prefixed("vol-a", "root")], staged.head());
+    assert!(
+        !on_remote.keys().any(|name| name.contains("diverged")),
+        "{on_remote:?}"
+    );
+}
+
+/// The threads named `tree-mirror-*` in this process (15 bytes of a name
+/// are kept).
+fn mirror_threads() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
+        .filter(|name| name.starts_with("tree-mirror"))
+        .count()
+}
+
+#[test]
+fn zero_remotes_is_a_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let volume = Volume::create(dir.path(), "v", "vol-a", "");
+    let mut staged = volume.stage(QUICK);
+    assert_eq!(mirror_threads(), 0);
+    assert!(staged.domains.mirrors().is_empty());
+    staged.save("a.txt", b"1\n");
+    assert!(staged.settle().is_empty());
+    staged.unstage();
+    assert!(
+        staged
+            .domains
+            .stop_mirrors(Duration::from_secs(5))
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_failing_remote_never_delays_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("later.git");
+    let volume = Volume::create(
+        dir.path(),
+        "v",
+        "vol-a",
+        &origin(missing.to_str().unwrap(), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    let mut waits = Vec::new();
+    for n in 0..8 {
+        let began = Instant::now();
+        staged.save("a.txt", format!("{n}\n").as_bytes());
+        assert!(began.elapsed() < Duration::from_secs(2), "a save waited");
+        let wait = eventually(Duration::from_secs(5), || {
+            match staged.domains.mirrors()[0].last.as_ref()?.outcome {
+                Outcome::Failed {
+                    kind: PushFailureKind::Unreachable,
+                    retry_in,
+                    ..
+                } => Some(retry_in),
+                ref other => panic!("{other:?}"),
+            }
+        });
+        waits.push(wait);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        waits.iter().max() > waits.iter().min(),
+        "the wait grows: {waits:?}"
+    );
+    assert!(
+        waits.iter().all(|w| *w <= Duration::from_millis(200)),
+        "{waits:?}"
+    );
+    // Once the repository exists, the next retry pushes.
+    bare(&missing);
+    eventually(Duration::from_secs(10), || {
+        matches!(
+            staged.domains.mirrors()[0].last.as_ref()?.outcome,
+            Outcome::Pushed { .. }
+        )
+        .then_some(())
+    });
+    assert_eq!(refs(&missing)[&prefixed("vol-a", "root")], staged.head());
+    // Waiting for the next built event: the drop does not wait for it.
+    let began = Instant::now();
+    drop(staged);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    // Resting on an hour's schedule: the drop does not wait for it.
+    let gone = dir.path().join("gone.git");
+    let resting = Volume::create(
+        dir.path(),
+        "w",
+        "vol-w",
+        &origin(gone.to_str().unwrap(), None),
+    );
+    let staged = resting.stage(RetrySchedule {
+        base: Duration::from_secs(3600),
+        cap: Duration::from_secs(3600),
+    });
+    eventually(Duration::from_secs(5), || {
+        matches!(
+            staged.domains.mirrors()[0].last.as_ref()?.outcome,
+            Outcome::Failed { .. }
+        )
+        .then_some(())
+    });
+    let began = Instant::now();
+    drop(staged);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(mirror_threads(), 0);
+}
+
+/// A stalled push over the network: the stop returns, and nothing reached
+/// the remote.
+fn stalled(stop: impl FnOnce(Staged)) {
+    let dir = tempfile::tempdir().unwrap();
+    let served = bare(&dir.path().join("served").join("remote.git"));
+    let server = GitHttp::serve(&dir.path().join("served"));
+    let vols = dir.path().join("vols");
+    std::fs::create_dir_all(&vols).unwrap();
+    let volume = Volume::create(
+        &vols,
+        "v",
+        "vol-a",
+        &origin(&server.url("remote.git"), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    let before = refs(&served);
+    server.stall_receive_pack();
+    let posts = |server: &GitHttp| {
+        server
+            .log()
+            .iter()
+            .filter(|(method, path)| method == "POST" && path.ends_with("git-receive-pack"))
+            .count()
+    };
+    let posted = posts(&server);
+    staged.save("a.txt", b"2\n");
+    eventually(Duration::from_secs(10), || {
+        (posts(&server) > posted).then_some(())
+    });
+    // A stop that waits on the stalled push never returns: the watchdog
+    // fails the test instead of letting it hang.
+    let (returned, watched) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if watched.recv_timeout(Duration::from_secs(10)).is_err() {
+            eprintln!("the stop waited on a stalled network push");
+            std::process::abort();
+        }
+    });
+    let began = Instant::now();
+    stop(staged);
+    returned.send(()).unwrap();
+    watchdog.join().unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(refs(&served), before, "the stalled push sent nothing");
+}
+
+#[test]
+fn a_stop_never_waits_on_a_stalled_network_push() {
+    stalled(|mut staged| {
+        let began = Instant::now();
+        let statuses = staged.domains.stop_mirrors(Duration::from_millis(200));
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(statuses.len(), 1);
+        let began = Instant::now();
+        drop(staged);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+    });
+}
+
+#[test]
+fn an_abandon_never_waits_on_a_stalled_network_push() {
+    stalled(|staged| {
+        let began = Instant::now();
+        staged.domains.abandon().unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+    });
+}
+
+#[test]
+fn the_stop_pushes_the_last_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = Volume::create(
+        dir.path(),
+        "v",
+        "vol-a",
+        &origin(remote.to_str().unwrap(), None),
+    );
+    let mut staged = volume.stage(RetrySchedule {
+        base: Duration::from_secs(3600),
+        cap: Duration::from_secs(3600),
+    });
+    staged.save("a.txt", b"last\n");
+    staged.unstage();
+    let statuses = staged.domains.stop_mirrors(Duration::from_secs(5));
+    assert!(matches!(
+        statuses[0].last.as_ref().unwrap().outcome,
+        Outcome::Pushed { .. }
+    ));
+    drop(staged);
+    let store = refs(&volume.store());
+    let on_remote = refs(&remote);
+    assert_eq!(
+        on_remote[&prefixed("vol-a", "root")],
+        store["refs/heads/root"]
+    );
+    assert_eq!(
+        on_remote[&prefixed("vol-a", "rows/volume")],
+        store["refs/agentfs/volume"],
+        "the release's row included"
+    );
+    let released = git(
+        &volume.store(),
+        &["log", "-1", "--format=%s", "refs/agentfs/volume"],
+    );
+    assert!(released.contains("VolumeReleased"), "{released}");
+}
+
+#[test]
+fn only_a_moved_root_or_collision_makes_an_attempt_due() {
+    let dir = tempfile::tempdir().unwrap();
+    bare(&dir.path().join("served").join("remote.git"));
+    let server = GitHttp::serve(&dir.path().join("served"));
+    let vols = dir.path().join("vols");
+    std::fs::create_dir_all(&vols).unwrap();
+    let volume = Volume::create(
+        &vols,
+        "v",
+        "vol-a",
+        &origin(&server.url("remote.git"), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    let connections = server.push_connections();
+    let seen = staged.domains.mirrors()[0].seen;
+    // A rows-only built event: a client attaches, nothing is saved.
+    staged
+        .domains
+        .bind(
+            TreeId::Root,
+            ClientLabel::parse("reader").unwrap(),
+            Access::ReadOnly,
+            PodContext::default(),
+        )
+        .unwrap();
+    let statuses = staged.settle();
+    assert!(statuses[0].seen > seen, "the rows' built point was offered");
+    assert_eq!(
+        server.push_connections(),
+        connections,
+        "no connection for rows"
+    );
+    staged.save("a.txt", b"2\n");
+    staged.settle();
+    assert_eq!(server.push_connections(), connections + 1);
+}
+
+#[test]
+fn a_lost_race_on_a_smart_remote_is_refused_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let served = bare(&dir.path().join("served").join("remote.git"));
+    let server = GitHttp::serve(&dir.path().join("served"));
+    let vols = dir.path().join("vols");
+    std::fs::create_dir_all(&vols).unwrap();
+    let volume = Volume::create(
+        &vols,
+        "v",
+        "vol-a",
+        &origin(&server.url("remote.git"), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    let root = prefixed("vol-a", "root");
+    let outside = outside_commit(&served, "raced in");
+    let moved = served.clone();
+    let moving = outside.clone();
+    let name = root.clone();
+    server.before_receive_pack(move || {
+        git(&moved, &["update-ref", &name, &moving]);
+    });
+    staged.save("a.txt", b"2\n");
+    match staged.outcome() {
+        Outcome::Pushed {
+            root_held: false,
+            refused,
+            ..
+        } => assert_eq!(refused[0].0.as_str(), root, "{refused:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(refs(&served)[&root], outside, "the outside commit is kept");
+}
+
+/// A landing that collides in the root: its losing commit, once taken,
+/// and the root's head the fork started from (an ancestor of the loser).
+fn collide(staged: &mut Staged) -> (String, String) {
+    staged.save("a.txt", b"base\n");
+    let base = staged.head();
+    let key = ForkKey::parse("pvc-1").unwrap();
+    let fork = staged
+        .domains
+        .fork(
+            TreeId::Root,
+            Some(key.clone()),
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+        )
+        .unwrap();
+    staged.save("a.txt", b"parent\n");
+    staged.save_in(fork, "a.txt", b"child\n");
+    let recording = staged.domains.sessions().recording().clone();
+    recording.settle().unwrap();
+    let loser = recording
+        .history()
+        .snapshot()
+        .head(fork)
+        .unwrap()
+        .to_string();
+    (loser, base)
+}
+
+/// The landing taken: the collision ref recorded.
+fn land(staged: &mut Staged) {
+    staged
+        .domains
+        .end_keyed(&ForkKey::parse("pvc-1").unwrap())
+        .unwrap();
+    let recording = staged.domains.sessions().recording().clone();
+    while recording.take_next(TreeId::Root).unwrap() == Took::Taken {}
+    recording.settle().unwrap();
+}
+
+#[test]
+fn a_collision_ref_is_pushed_create_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = Volume::create(
+        dir.path(),
+        "v",
+        "vol-a",
+        &origin(remote.to_str().unwrap(), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    let (loser, _) = collide(&mut staged);
+    land(&mut staged);
+    let collision = prefixed("vol-a", &format!("collisions/root/{loser}"));
+    assert!(refs(&volume.store()).contains_key(&format!("refs/collisions/root/{loser}")));
+    staged.settle();
+    assert_eq!(refs(&remote)[&collision], loser);
+
+    // A collision ref another writer made first, at another commit: left,
+    // and reported.
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let remote = bare(&other_dir.join("remote.git"));
+    let volume = Volume::create(
+        &other_dir,
+        "v",
+        "vol-a",
+        &origin(remote.to_str().unwrap(), None),
+    );
+    let mut staged = volume.stage(QUICK);
+    let (loser, base) = collide(&mut staged);
+    assert_eq!(staged.outcome(), clean());
+    let collision = prefixed("vol-a", &format!("collisions/root/{loser}"));
+    // At the fork's start: an ancestor of the loser, which only a
+    // fast-forward rule would move.
+    git(
+        &volume.store(),
+        &["merge-base", "--is-ancestor", &base, &loser],
+    );
+    let first = base;
+    git(&remote, &["update-ref", &collision, &first]);
+    land(&mut staged);
+    match staged.outcome() {
+        Outcome::Pushed {
+            root_held: true,
+            diverged,
+            ..
+        } => {
+            assert_eq!(diverged.len(), 1, "{diverged:?}");
+            assert_eq!(diverged[0].at.as_str(), collision);
+            assert_eq!(diverged[0].saved_as, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(refs(&remote)[&collision], first, "never moved");
+}
+
+#[test]
+fn notes_are_pushed_per_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let url = remote.to_str().unwrap();
+    let mut tips = Vec::new();
+    for (dir_name, name) in [("a", "vol-a"), ("b", "vol-b")] {
+        let volume = Volume::create(dir.path(), dir_name, name, &origin(url, None));
+        let mut staged = volume.stage(QUICK);
+        staged.save("a.txt", b"1\n");
+        staged.settle();
+        let head = staged.head();
+        let store = volume.store();
+        git(
+            &store,
+            &["notes", "--ref", "agentfs-verify", "add", "-m", name, &head],
+        );
+        git(
+            &store,
+            &[
+                "notes",
+                "--ref",
+                "agentfs-verify-evidence",
+                "add",
+                "-m",
+                name,
+                &head,
+            ],
+        );
+        staged.save("a.txt", b"2\n");
+        assert_eq!(staged.outcome(), clean());
+        let store_refs = refs(&store);
+        tips.push((
+            volume.name.clone(),
+            store_refs["refs/notes/agentfs-verify"].clone(),
+            store_refs["refs/notes/agentfs-verify-evidence"].clone(),
+        ));
+    }
+    let on_remote = refs(&remote);
+    for (name, verify, evidence) in &tips {
+        assert_eq!(&on_remote[&notes(name, "verify")], verify);
+        assert_eq!(&on_remote[&notes(name, "verify-evidence")], evidence);
+    }
+    assert_ne!(tips[0].1, tips[1].1);
+    assert!(!on_remote.contains_key("refs/notes/agentfs-verify"));
+}

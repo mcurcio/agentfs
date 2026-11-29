@@ -12,7 +12,10 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use agentfs_contracts::name::{PublishedName, RemoteName};
+use agentfs_contracts::replication::{CredentialFiles, ProxySpec, RemoteSpec};
 use agentfs_os::fsutil::sync_dir;
+use agentfs_transport::git_remote::{self, BindError};
 
 /// The operator settings file's name in the state area.
 pub const FILE: &str = "config";
@@ -24,6 +27,35 @@ pub const OVERLAY_LIMIT_KEY: &str = "agentfs.overlaylimit";
 /// `agentfs.overlayLimit` when unset: 32 MiB, about 40,000 unbuilt creates
 /// (a design choice; docs/trees.md, "History trails the files").
 pub const DEFAULT_OVERLAY_LIMIT: u64 = 32 << 20;
+
+/// The remotes the operator settings name ([`OperatorSettings::remotes`]):
+/// those a volume mirrors, and those left out with why.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Remotes {
+    /// Each remote mirrored, in name order; every one binds.
+    pub mirrored: Vec<RemoteSpec>,
+    pub left_out: Vec<LeftOut>,
+}
+
+/// One remote left out: the remote's name as written, the key and value
+/// that left it out (a URL with its userinfo redacted), and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub remote: String,
+    pub key: String,
+    pub value: String,
+    pub why: String,
+}
+
+/// The five credential keys of a remote, as written, in
+/// [`CredentialFiles::paths`] order.
+const CREDENTIAL_KEYS: [&str; 5] = [
+    "agentfsCredentials",
+    "agentfsSshKey",
+    "agentfsSshKeyPassphrase",
+    "agentfsSshAgent",
+    "agentfsKnownHosts",
+];
 
 /// What a configured key would need that tree volumes do not build yet.
 #[non_exhaustive]
@@ -168,6 +200,55 @@ impl OperatorSettings {
             .collect()
     }
 
+    /// Every `[remote "<name>"]` with a `url`, in name order: `pushurl` (else
+    /// `url`), `agentfsRootBranch`, the five credential paths (absolute),
+    /// `proxy` (else `http.proxy`; empty: none), then
+    /// `agentfs_transport::git_remote::check`. `agentfsForkRemote = true`, a
+    /// bad name, relative path, root branch or a refused check: left out.
+    /// Each value is the last set (git's rule).
+    pub fn remotes(&self) -> Remotes {
+        let mut sections: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for (key, value) in &self.entries {
+            let Some((name, variable)) = key
+                .strip_prefix("remote.")
+                .and_then(|rest| rest.rsplit_once('.'))
+            else {
+                continue;
+            };
+            sections
+                .entry(name.to_owned())
+                .or_default()
+                .push((variable.to_ascii_lowercase(), value.clone()));
+        }
+        let http_proxy = self.last("http.proxy");
+        let mut remotes = Remotes::default();
+        for (name, values) in sections {
+            let last = |variable: &str| {
+                values
+                    .iter()
+                    .rev()
+                    .find(|(v, _)| v == &variable.to_ascii_lowercase())
+                    .map(|(_, value)| value.clone())
+            };
+            let Some(url) = last("url") else { continue };
+            match remote_spec(&name, &url, &last, http_proxy.as_deref()) {
+                Ok(spec) => remotes.mirrored.push(spec),
+                Err(left_out) => remotes.left_out.push(left_out),
+            }
+        }
+        remotes
+    }
+
+    /// The last value of `key` (compared case-insensitively), if set.
+    fn last(&self, key: &str) -> Option<String> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.clone())
+    }
+
     /// `agentfs.overlayLimit`, the last value set (git's rule): a positive
     /// size (`k`, `m`, `g`: powers of 1024, `agentfs_contracts::units::parse_size`), or the
     /// lag gate's default when unset. Tree volumes build it: [`classify`]
@@ -191,6 +272,112 @@ impl OperatorSettings {
             expected: "a positive size, such as 32m (k, m and g are powers of 1024)",
         })
     }
+}
+
+/// One remote's spec from its section's values (`last` answers a
+/// variable's last value), or why it is left out.
+fn remote_spec(
+    name: &str,
+    url: &str,
+    last: &dyn Fn(&str) -> Option<String>,
+    http_proxy: Option<&str>,
+) -> Result<RemoteSpec, LeftOut> {
+    let left_out = |variable: &str, value: &str, why: String| LeftOut {
+        remote: name.to_owned(),
+        key: if variable.is_empty() {
+            format!("remote.{name}")
+        } else {
+            format!("remote.{name}.{variable}")
+        },
+        value: agentfs_transport::failure::redact_url(value),
+        why,
+    };
+    let remote = RemoteName::parse(name).map_err(|e| left_out("", name, e.to_string()))?;
+    if let Some(value) = last("agentfsForkRemote")
+        && git2::Config::parse_bool(value.as_str()).unwrap_or(false)
+    {
+        return Err(left_out(
+            "agentfsForkRemote",
+            &value,
+            "a fork remote: forks' remotes are not built on tree volumes".to_owned(),
+        ));
+    }
+    let push_url = last("pushurl").unwrap_or_else(|| url.to_owned());
+    let published = match last("agentfsRootBranch") {
+        None => None,
+        Some(value) => Some(
+            PublishedName::parse(&value)
+                .map_err(|e| left_out("agentfsRootBranch", &value, e.to_string()))?,
+        ),
+    };
+    let mut paths: [Option<PathBuf>; 5] = Default::default();
+    for (slot, key) in paths.iter_mut().zip(CREDENTIAL_KEYS) {
+        if let Some(value) = last(key) {
+            let path = PathBuf::from(&value);
+            if !path.is_absolute() {
+                return Err(left_out(key, &value, "not an absolute path".to_owned()));
+            }
+            *slot = Some(path);
+        }
+    }
+    let [
+        credentials,
+        ssh_key,
+        ssh_key_passphrase,
+        ssh_agent,
+        known_hosts,
+    ] = paths;
+    let proxy = match last("proxy") {
+        Some(value) if value.is_empty() => None,
+        Some(value) => Some(ProxySpec {
+            url: value,
+            key: format!("remote.{name}.proxy"),
+        }),
+        None => http_proxy.filter(|p| !p.is_empty()).map(|value| ProxySpec {
+            url: value.to_owned(),
+            key: "http.proxy".to_owned(),
+        }),
+    };
+    let spec = RemoteSpec {
+        name: remote,
+        push_url,
+        published,
+        files: CredentialFiles {
+            credentials,
+            ssh_key,
+            ssh_key_passphrase,
+            ssh_agent,
+            known_hosts,
+        },
+        proxy,
+    };
+    git_remote::check(&spec).map_err(|e| {
+        let (key, value) = match &e {
+            BindError::NotBuilt { .. } if !spec.files.paths().is_empty() => {
+                let (key, path) = spec.files.paths()[0];
+                (format!("remote.{name}.{key}"), path.display().to_string())
+            }
+            BindError::NotBuilt { .. } if spec.proxy.is_some() => {
+                let proxy = spec.proxy.as_ref().expect("checked above");
+                (proxy.key.clone(), proxy.url.clone())
+            }
+            _ => {
+                let variable = if last("pushurl").is_some() {
+                    "pushurl"
+                } else {
+                    "url"
+                };
+                (format!("remote.{name}.{variable}"), spec.push_url.clone())
+            }
+        };
+        LeftOut {
+            remote: name.to_owned(),
+            key,
+            value: agentfs_transport::failure::redact_url(&value),
+            why: e.to_string(),
+        }
+    })?;
+    Ok(spec)
 }
 
 /// The `include.path` entries of `file` and, depth first, of each file it
@@ -414,6 +601,93 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    /// The settings `text` names, read as a launcher reads them.
+    fn settings_of(text: &str) -> OperatorSettings {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE), text).unwrap();
+        OperatorSettings::read(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn remotes_are_read_in_name_order_and_bad_ones_left_out() {
+        let remotes = settings_of(
+            "[remote \"zed\"]\n\turl = /srv/z.git\n\tagentfsRootBranch = main\n\
+             [remote \"alpha\"]\n\turl = http://git.example/a.git\n\tpushurl = /srv/a.git\n\
+             [remote \"nourl\"]\n\tagentfsRootBranch = main\n\
+             [remote \"fork\"]\n\turl = /srv/f.git\n\tagentfsForkRemote = true\n\
+             [remote \"bad branch\"]\n\turl = /srv/b.git\n\
+             [remote \"branch\"]\n\turl = /srv/b.git\n\tagentfsRootBranch = agentfs/x\n\
+             [remote \"relative\"]\n\turl = /srv/r.git\n\tagentfsCredentials = secrets/r\n\
+             [remote \"token\"]\n\turl = http://bot:hunter2@git.example/t.git\n\
+             [remote \"creds\"]\n\turl = http://git.example/c.git\n\tagentfsCredentials = /run/c\n\
+             [remote \"tls\"]\n\turl = https://git.example/t.git\n",
+        )
+        .remotes();
+        let mirrored: Vec<(&str, &str, Option<&str>)> = remotes
+            .mirrored
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.push_url.as_str(),
+                    r.published.as_ref().map(PublishedName::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            mirrored,
+            [
+                ("alpha", "/srv/a.git", None),
+                ("zed", "/srv/z.git", Some("main"))
+            ]
+        );
+        let left: Vec<(&str, &str)> = remotes
+            .left_out
+            .iter()
+            .map(|l| (l.remote.as_str(), l.key.as_str()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("bad branch", "remote.bad branch"),
+                ("branch", "remote.branch.agentfsRootBranch"),
+                ("creds", "remote.creds.agentfsCredentials"),
+                ("fork", "remote.fork.agentfsForkRemote"),
+                ("relative", "remote.relative.agentfsCredentials"),
+                ("tls", "remote.tls.url"),
+                ("token", "remote.token.url"),
+            ]
+        );
+        let token = remotes
+            .left_out
+            .iter()
+            .find(|l| l.remote == "token")
+            .unwrap();
+        assert!(!format!("{token:?}").contains("hunter2"), "{token:?}");
+        assert!(token.why.contains("agentfsCredentials"), "{}", token.why);
+        assert!(settings_of("").remotes().mirrored.is_empty());
+    }
+
+    #[test]
+    fn a_remotes_proxy_is_its_own_else_http_proxy() {
+        let remotes = settings_of(
+            "[http]\n\tproxy = http://proxy:3128\n\
+             [remote \"a\"]\n\turl = http://git.example/a.git\n\
+             [remote \"b\"]\n\turl = http://git.example/b.git\n\tproxy = \"\"\n",
+        )
+        .remotes();
+        assert_eq!(
+            remotes
+                .mirrored
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+        assert_eq!(remotes.mirrored[0].proxy, None);
+        assert_eq!(remotes.left_out[0].key, "http.proxy");
+    }
 
     /// A volume's git directory, as `init` leaves it, and two rule files.
     fn rules_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {

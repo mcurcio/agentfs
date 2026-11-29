@@ -27,8 +27,8 @@ use serde::Deserialize;
 
 use super::LfsError;
 use super::endpoint::Direction;
-use crate::events::PushFailureKind;
 use crate::remote_url::{self, Transport};
+use agentfs_contracts::replication::PushFailureKind;
 
 /// The most output read from `git-lfs-authenticate`.
 pub const MAX_RESPONSE: usize = 64 << 10;
@@ -104,7 +104,7 @@ pub fn parse_response(bytes: &[u8], now: SystemTime) -> Result<Authentication, L
         _ => {
             return Err(refused(format!(
                 "an href that is not an http(s) URL ({})",
-                crate::push::redact_url(&href)
+                agentfs_transport::failure::redact_url(&href)
             )));
         }
     }
@@ -216,7 +216,7 @@ pub(crate) fn authenticate(
     };
     let state = AuthState::new();
     let name = &remote.name;
-    let shown = crate::push::redact_url(ssh_url);
+    let shown = agentfs_transport::failure::redact_url(ssh_url);
     let output = crate::ssh_transport::run_command(ssh, &state, ssh_url, &command, MAX_RESPONSE)
         .map_err(|e| {
             let kind = if state.host_key_failure().is_some() {

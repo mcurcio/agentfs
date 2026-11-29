@@ -74,6 +74,12 @@ pub(in crate::tree_actor) fn collision(tree: TreeId, loser: Oid) -> String {
     format!("{COLLISIONS}{tree}/{loser}")
 }
 
+/// The tree and losing commit of the collision ref `name`, if it names one.
+pub(in crate::tree_actor) fn collision_of(name: &str) -> Option<(TreeId, Oid)> {
+    let (tree, loser) = name.strip_prefix(COLLISIONS)?.rsplit_once('/')?;
+    Some((tree.parse().ok()?, loser.parse().ok()?))
+}
+
 /// A row chain's ref: `refs/agentfs/volume`, `refs/agentfs/trees/fork/<n>` or
 /// `refs/agentfs/clients/<tree>`.
 pub(in crate::tree_actor) fn row_chain(chain: Chain) -> String {
@@ -117,6 +123,21 @@ mod tests {
 
     fn oid(n: u8) -> Oid {
         Oid::from_bytes(&[n; 20]).unwrap()
+    }
+
+    #[test]
+    fn a_collision_ref_names_its_tree_and_loser() {
+        let loser = oid(4);
+        assert_eq!(
+            collision_of(&collision(TreeId::Root, loser)),
+            Some((TreeId::Root, loser))
+        );
+        assert_eq!(
+            collision_of(&collision(FORK_7, loser)),
+            Some((FORK_7, loser))
+        );
+        assert_eq!(collision_of("refs/collisions/root"), None);
+        assert_eq!(collision_of(&branch(TreeId::Root)), None);
     }
 
     #[test]

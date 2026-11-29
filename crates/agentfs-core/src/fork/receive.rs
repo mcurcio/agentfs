@@ -38,13 +38,13 @@ use std::time::Duration;
 use git2::{Oid, Repository};
 
 use crate::config::Settings;
-use crate::events::PushFailureKind;
 use crate::fork::finish::FinishRecord;
 use crate::history::{HistoryError, finish_from_message};
 use crate::lfs::ObjectCache;
 use crate::lock::{LockError, StateLock};
-use crate::push::{Claim, claim};
 use crate::volume::StateDir;
+use agentfs_contracts::replication::PushFailureKind;
+use agentfs_transport::claim::{Claim, claim};
 
 use super::identity::{ForkIdentity, PushTarget, change_ref, finish_ref};
 

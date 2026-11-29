@@ -19,7 +19,7 @@ use super::finish::{
     StatusError, refused_reason,
 };
 use super::identity::{ForkIdentity, ForkLink, PushTarget, change_ref, finish_ref};
-use crate::events::{Event, Events, NullSink, PushFailureKind};
+use crate::events::{Event, Events, NullSink};
 use crate::identity::Context;
 use crate::lock::StateLock;
 use crate::record::{Caller, OperationKind, Origin, Trigger};
@@ -27,6 +27,7 @@ use crate::restore::{self, Applied, RecordMode};
 use crate::telemetry::Telemetry;
 use crate::volume::{self, StateDir};
 use agentfs_contracts::paths::RepoPath;
+use agentfs_contracts::replication::PushFailureKind;
 
 const CALLER: Caller = Caller {
     uid: 10000,

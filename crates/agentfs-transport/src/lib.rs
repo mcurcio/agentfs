@@ -6,14 +6,17 @@
 //! engine's mirrors; the recording engine (`agentfs-core`) pushes through the
 //! same code until it is deleted.
 //!
-//! Bodies marked unimplemented are filled by M4's slices S1 and S2
-//! (`.claude/handoff/m4-pages.md`).
+//! Credentials, SSH, HTTPS and proxies are still the recording engine's
+//! (`agentfs-core`): [`git_remote::check`] leaves out a tree volume's remote
+//! that needs them ([`git_remote::BindError::NotBuilt`]).
 
+pub mod claim;
+pub mod failure;
 pub mod git_remote;
+pub mod stop;
 
-/// The process's libgit2 setup for remotes, and (with the `ssh` feature, S2)
-/// the SSH transport's registration. Every caller that opens a remote calls
-/// it first; idempotent. Unimplemented until S1.
+/// The process's libgit2 setup for remotes (`agentfs_git::init`). Every
+/// caller that opens a remote calls it first; idempotent.
 pub fn init() {
-    unimplemented!("M4 S1: agentfs_transport::init")
+    agentfs_git::init();
 }

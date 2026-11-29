@@ -12,6 +12,7 @@ use agentfs_contracts::clients::{AttachedLookup, ClientSet};
 use agentfs_contracts::name::ForkKey;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::StateArea as _;
+use agentfs_contracts::replication::RetrySchedule;
 use agentfs_contracts::volume::{Ensured, Volume as _, VolumeSpec};
 use agentfs_engine::operator_settings;
 use agentfs_engine::state_area::TreeStateArea;
@@ -25,12 +26,14 @@ use crate::events::DomainEvents;
 /// Who opens a volume, as its composition root minted it: the [`Minter`]
 /// lent to Clients alone (each read-write client's capability), the
 /// launcher's capability every call is made as, the pod context every call
-/// is made at, and how the volume keeps its journal.
+/// is made at, how the volume keeps its journal, and its mirrors' retry
+/// schedule.
 pub struct Launcher {
     minter: Minter,
     cap: LaunchCap,
     at: PodContext,
     upkeep: Upkeep,
+    retry: RetrySchedule,
 }
 
 impl fmt::Debug for Launcher {
@@ -39,6 +42,7 @@ impl fmt::Debug for Launcher {
             .field("minter", &self.minter)
             .field("cap", &self.cap)
             .field("at", &self.at)
+            .field("retry", &self.retry)
             .finish_non_exhaustive()
     }
 }
@@ -46,14 +50,22 @@ impl fmt::Debug for Launcher {
 impl Launcher {
     /// `minter` is lent to Clients alone (each read-write client's
     /// `ClientCap`); every call is made as `cap`, at `at`. The volume keeps
-    /// its journal with `Upkeep::default()`.
+    /// its journal with `Upkeep::default()`, and a failing mirror retries on
+    /// `RetrySchedule::DEFAULT`.
     pub fn new(minter: Minter, cap: LaunchCap, at: PodContext) -> Self {
         Self {
             minter,
             cap,
             at,
             upkeep: Upkeep::default(),
+            retry: RetrySchedule::DEFAULT,
         }
+    }
+
+    /// The same launcher, its volume's failing mirrors retried on `retry`.
+    #[must_use]
+    pub fn with_retry(self, retry: RetrySchedule) -> Self {
+        Self { retry, ..self }
     }
 
     /// The same launcher, its volume keeping its journal by `upkeep`.
@@ -68,8 +80,8 @@ impl Launcher {
     }
 
     /// The launcher's parts, for [`Domains`].
-    pub(crate) fn into_parts(self) -> (Minter, LaunchCap, PodContext, Upkeep) {
-        (self.minter, self.cap, self.at, self.upkeep)
+    pub(crate) fn into_parts(self) -> (Minter, LaunchCap, PodContext, Upkeep, RetrySchedule) {
+        (self.minter, self.cap, self.at, self.upkeep, self.retry)
     }
 }
 
@@ -118,7 +130,7 @@ pub fn init(
 /// them); [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not
 /// read; [`ServiceError::Fork`]: the end refused (`KeyUnknown`, ...).
 pub fn end_fork(state: &Path, launcher: Launcher, key: &ForkKey) -> Result<(), ServiceError> {
-    let (minter, cap, at, upkeep) = launcher.into_parts();
+    let (minter, cap, at, upkeep, _) = launcher.into_parts();
     let mut area = TreeStateArea::at(state).with_upkeep(upkeep);
     area.open(&at)?;
     let mut domains = Domains::restore(

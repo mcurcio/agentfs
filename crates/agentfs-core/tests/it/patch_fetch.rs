@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use git2::{Oid, Repository, Signature};
 
+use agentfs_contracts::replication::PushFailureKind;
 use agentfs_core::config::Settings;
-use agentfs_core::events::PushFailureKind;
 use agentfs_core::patch::fetch::fetch_inbox;
 use agentfs_core::volume::{self, StateDir};
 

@@ -14,9 +14,16 @@ rank = "service"
 agentfs-clients = { version = "0.1.0", path = "../agentfs-clients" }
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
+# The Replication domain: each remote's mirror.
+agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }
+# Each mirror's remote, over libgit2, and the stop that cancels it.
+agentfs-transport = { version = "0.1.0", path = "../agentfs-transport" }
 agentfs-trees = { version = "0.1.0", path = "../agentfs-trees" }
 agentfs-volume = { version = "0.1.0", path = "../agentfs-volume" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# The mirrors' tests' smart HTTP git server (tests/support/git_http.rs), as
+# `agentfs serve-git` runs `git http-backend`.
+tiny_http = "0.12.0"

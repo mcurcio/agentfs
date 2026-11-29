@@ -30,7 +30,7 @@ use agentfs_os::file_lock::{Attempt, FileLock, Mode};
 
 use super::LfsError;
 use super::pointer::{Hashing, LfsOid, Pointer};
-use crate::events::PushFailureKind;
+use agentfs_contracts::replication::PushFailureKind;
 
 /// The object cache of one state area.
 #[derive(Debug)]

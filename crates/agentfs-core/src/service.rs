@@ -58,7 +58,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::checkpoint::{self, CheckpointOutcome, CheckpointRequest};
 use crate::events::{Event, Events};
-use crate::push::{PushOutcome, PushPhase, PushStop, QueuePush, RemotePusher, backoff};
+use agentfs_contracts::replication::RetrySchedule;
+use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushPhase, PushStop};
+
+use crate::push::{PushOutcome, QueuePush, RemotePusher};
 use crate::repack::{self, RepackOutcome, RepackSchedule};
 use crate::volume::{CommitReport, Committer, VolumeError};
 
@@ -75,18 +78,6 @@ const DECISION_SETTLE: Duration = Duration::from_secs(2);
 
 /// How often [`Service::shutdown`] looks at its clock while it waits.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
-
-/// How long past the push grace [`Service::shutdown`] still waits for a
-/// push to a local remote that is updating the remote's pack and refs.
-/// That is disk work only (the transfer over a network
-/// never waits), so it is short unless the disk is stalled; the cap keeps
-/// a hung filesystem from holding the stop forever. It is also the
-/// shutdown's ceiling: past the grace plus this, nothing at all is waited
-/// for (a decision's [`DECISION_SETTLE`] included). 10 s: the default
-/// grace (5 s) plus this stays within Kubernetes' default 30 s
-/// termination grace, and the CSI node plugin's 30 s unstage grace, with
-/// room for the final commit.
-pub const LOCAL_UPDATE_CAP: Duration = Duration::from_secs(10);
 
 /// How many push-now commit results are kept for the waiters still to
 /// read them.
@@ -905,7 +896,11 @@ fn commit_loop(
     // The repack schedule runs on `clock`.
     let mut next_repack = repacker.map(|r| clock.now() + r.schedule.first);
     loop {
-        let delay = backoff(window, failures, COMMIT_BACKOFF_CAP);
+        let delay = RetrySchedule {
+            base: window,
+            cap: COMMIT_BACKOFF_CAP,
+        }
+        .delay(failures);
         // A commit request's generation; 0 for checkpoints alone.
         let woke = signal.wait(delay, |s| {
             if s.commit_requested > s.commit_done {
@@ -1000,13 +995,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::events::{Event, MemorySink, NullSink, PushFailureKind};
+    use crate::events::{Event, MemorySink, NullSink};
     use crate::identity::Context;
     use crate::push;
     use crate::record::{Caller, Trigger};
     use crate::telemetry::Telemetry;
     use crate::volume::{self, Input, Recorder, StateDir};
     use agentfs_contracts::paths::RepoPath;
+    use agentfs_contracts::replication::PushFailureKind;
     use agentfs_os::file_lock::{FileLock, Mode};
 
     const CALLER: Caller = Caller {

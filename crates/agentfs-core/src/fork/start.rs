@@ -29,14 +29,14 @@ use std::path::{Path, PathBuf};
 use git2::{AutotagOption, ErrorCode, FetchOptions, FetchPrune, Oid, Repository};
 
 use crate::config::{ConfigError, RemoteSettings, Remotes, Settings};
-use crate::events::PushFailureKind;
 use crate::history::HistoryError;
 use crate::lfs::fetch::Fetcher;
 use crate::non_empty::NonEmpty;
-use crate::push::{classify, scrub_userinfo};
 use crate::remote_auth::{AuthState, RemoteAuth};
 use crate::restore::RestoreError;
 use crate::volume::{self, StateDir, VolumeError};
+use agentfs_contracts::replication::PushFailureKind;
+use agentfs_transport::failure::{classify, scrub_userinfo};
 
 use super::identity::{StartPoint, accepted_ref};
 

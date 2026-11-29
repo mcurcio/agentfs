@@ -55,7 +55,7 @@ use super::ssh_auth::authenticate;
 use super::{LfsError, Pointer};
 use crate::config::{RemoteSettings, Settings};
 use crate::credentials::{Credential, CredentialFile};
-use crate::events::PushFailureKind;
+use agentfs_contracts::replication::PushFailureKind;
 
 /// Without the `ssh` feature an SSH remote is misconfigured, so this is
 /// never reached; it fails closed all the same.
@@ -444,7 +444,10 @@ impl HttpTransfer {
             return Ok(Arc::clone(base));
         }
         let auth = authenticate(remote, ssh_url, path, *direction)?;
-        let origin = Self::origin_of(&auth.href, &crate::push::redact_url(&auth.href))?;
+        let origin = Self::origin_of(
+            &auth.href,
+            &agentfs_transport::failure::redact_url(&auth.href),
+        )?;
         let mut credentials = Credentials::None;
         let mut headers = Vec::new();
         for (name, value) in auth.headers {
@@ -1209,7 +1212,7 @@ pub fn webhook_url_refused(url: &str) -> Option<&'static str> {
         Some("it is not an http:// or https:// URL")
     } else if https && !cfg!(feature = "https") {
         Some("it is https, and this build has no TLS (the `https` feature)")
-    } else if crate::push::redact_url(url) != url {
+    } else if agentfs_transport::failure::redact_url(url) != url {
         Some(
             "it carries a user or password, which would reach logs and alarms: put the token \
              in the credential file",
@@ -1258,14 +1261,14 @@ pub fn post(
         Ok(r) => r,
         Err(e @ (ureq::Error::BadUri(_) | ureq::Error::Http(_))) => {
             return Err(PostError::Malformed {
-                url: crate::push::redact_url(url),
-                detail: crate::push::scrub_userinfo(&e.to_string(), url),
+                url: agentfs_transport::failure::redact_url(url),
+                detail: agentfs_transport::failure::scrub_userinfo(&e.to_string(), url),
             });
         }
         Err(e) => {
             return Err(PostError::Unreachable {
-                url: crate::push::redact_url(url),
-                detail: crate::push::scrub_userinfo(&e.to_string(), url),
+                url: agentfs_transport::failure::redact_url(url),
+                detail: agentfs_transport::failure::scrub_userinfo(&e.to_string(), url),
             });
         }
     };

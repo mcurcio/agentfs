@@ -1587,7 +1587,7 @@ fn validate_lfs(remote: &RemoteSettings, lfs: &LfsSettings) -> Result<(), Config
                 return Err(ConfigError::LfsUrl {
                     key,
                     // Never echo a password a URL may carry.
-                    value: crate::push::redact_url(value),
+                    value: agentfs_transport::failure::redact_url(value),
                 });
             }
         }
@@ -1848,7 +1848,7 @@ fn patch_notify_url(config: &git2::Config) -> Result<Option<String>, ConfigError
         // Never echo a password the URL may carry.
         Some(why) => Err(ConfigError::NotifyUrl {
             key: key.into(),
-            value: crate::push::redact_url(&url),
+            value: agentfs_transport::failure::redact_url(&url),
             why,
         }),
     }

@@ -73,12 +73,12 @@ use agentfs_os::file_lock::{FileLock, Mode};
 #[cfg(test)]
 use git2::CredentialType;
 use git2::{Error as GitError, Repository};
-use git2::{ErrorClass, ErrorCode, Oid, PushOptions};
+use git2::{ErrorCode, Oid, PushOptions};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{RemoteSettings, Settings};
-use crate::events::{Event, Events, PushFailureKind, PushStage};
+use crate::events::{Event, Events, PushStage};
 use crate::history::init_git;
 use crate::lfs::upload::objects_to_upload;
 use crate::lfs::{Direction, LfsError, ObjectCache, Transfer, UploadReport, transfer_for};
@@ -88,17 +88,13 @@ use crate::remote_url::{self, Transport};
 use crate::telemetry::{Telemetry, spans};
 use crate::volume::StateDir;
 
-mod claim;
-mod stop;
+mod lease;
 
-pub use claim::{
-    Claim, LeaseClaim, Recording, Stamp, StartBranchMoved, claim, lease_claim, start_branch_moved,
-};
-pub use stop::{PushPhase, PushStop};
-
-/// The longest delay between retries of a failing remote, unless
-/// `pushInterval` is longer.
-pub const PUSH_BACKOFF_CAP: Duration = Duration::from_secs(900);
+use agentfs_contracts::replication::{PushFailureKind, RetrySchedule};
+use agentfs_transport::claim::{Claim, claim};
+use agentfs_transport::failure::{classify, redact_url, scrub_userinfo};
+use agentfs_transport::stop::PushStop;
+pub use lease::{LeaseClaim, Recording, Stamp, StartBranchMoved, lease_claim, start_branch_moved};
 
 /// Why a remote could not be listed (F8 rule 3: the release decider asks
 /// the remote, [`RemotePusher::branch_claim`]).
@@ -596,11 +592,11 @@ impl RemotePusher {
         if self.step_pending {
             return Duration::ZERO;
         }
-        backoff(
-            self.push_interval,
-            self.state.consecutive_failures,
-            PUSH_BACKOFF_CAP,
-        )
+        RetrySchedule {
+            base: self.push_interval,
+            cap: RetrySchedule::DEFAULT.cap,
+        }
+        .delay(self.state.consecutive_failures)
     }
 
     /// Commits on the branch the remote is not known to have; `None` if
@@ -2333,71 +2329,6 @@ fn unpushed(
     Ok(Some(Unpushed { count, oldest }))
 }
 
-/// The userinfo (`user:pass`) of a `scheme://user:pass@host/…` URL.
-fn userinfo(url: &str) -> Option<&str> {
-    let (_, rest) = url.split_once("://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let at = rest[..end].rfind('@')?;
-    Some(&rest[..at]).filter(|u| !u.is_empty())
-}
-
-/// `url` with the userinfo of a `scheme://user:pass@host/…` URL replaced by
-/// `***`.
-pub fn redact_url(url: &str) -> String {
-    match (userinfo(url), url.split_once("://")) {
-        (Some(info), Some((scheme, rest))) => {
-            format!("{scheme}://***@{}", &rest[info.len() + 1..])
-        }
-        _ => url.to_owned(),
-    }
-}
-
-/// `message` with every copy of `url`'s userinfo replaced by `***`.
-pub(crate) fn scrub_userinfo(message: &str, url: &str) -> String {
-    match userinfo(url) {
-        Some(info) => message.replace(info, "***"),
-        None => message.to_owned(),
-    }
-}
-
-/// Maps a failed push to a failure kind. `negotiated` says whether libgit2
-/// got as far as reading the remote's refs; anything failing before that is
-/// treated as the remote being unreachable, except:
-///
-/// - a certificate error (a TLS certificate that failed verification, or an
-///   SSH host key the SSH transport refused) is an untrusted host;
-/// - an authentication error (from the credentials callback, or the SSH
-///   transport's key being refused or unreadable) is an authentication
-///   failure;
-/// - a timeout is the remote being unreachable.
-pub fn classify(err: &GitError, negotiated: bool) -> PushFailureKind {
-    match err.code() {
-        ErrorCode::Auth => return PushFailureKind::Auth,
-        ErrorCode::NotFastForward => return PushFailureKind::NonFastForward,
-        ErrorCode::Certificate => return PushFailureKind::UntrustedHost,
-        ErrorCode::Timeout => return PushFailureKind::Unreachable,
-        _ => {}
-    }
-    if !negotiated {
-        return PushFailureKind::Unreachable;
-    }
-    match err.class() {
-        ErrorClass::Net | ErrorClass::Http | ErrorClass::Ssh | ErrorClass::Ssl | ErrorClass::Os => {
-            PushFailureKind::Unreachable
-        }
-        _ => PushFailureKind::Refused,
-    }
-}
-
-/// The delay after `failures` consecutive failures: `base` doubled for each
-/// failure after the first, at most `max(base, cap)`. `base` with no
-/// failures.
-pub fn backoff(base: Duration, failures: u32, cap: Duration) -> Duration {
-    let cap = cap.max(base);
-    let doublings = failures.saturating_sub(1).min(31);
-    base.checked_mul(1 << doublings).map_or(cap, |d| d.min(cap))
-}
-
 /// `YYYYMMDDTHHMMSSZ`: an ISO 8601 basic UTC timestamp, without colons so
 /// it is a valid ref component.
 pub fn utc_basic(unix_secs: u64) -> String {
@@ -2452,6 +2383,7 @@ mod tests {
     use crate::record::{Caller, Trigger};
     use crate::volume::{self, Committer, Input, Recorder};
     use agentfs_contracts::paths::RepoPath;
+    use agentfs_transport::stop::PushPhase;
 
     const CALLER: Caller = Caller {
         uid: 1,
@@ -2684,74 +2616,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_errors() {
-        let e = |code, class| GitError::new(code, class, "x");
-        use PushFailureKind::*;
-        assert_eq!(classify(&e(ErrorCode::Auth, ErrorClass::Http), true), Auth);
-        assert_eq!(
-            classify(&e(ErrorCode::Auth, ErrorClass::Callback), false),
-            Auth
-        );
-        assert_eq!(
-            classify(&e(ErrorCode::NotFastForward, ErrorClass::Reference), true),
-            NonFastForward
-        );
-        for class in [ErrorClass::Ssl, ErrorClass::Ssh, ErrorClass::Net] {
-            for negotiated in [false, true] {
-                assert_eq!(
-                    classify(&e(ErrorCode::Certificate, class), negotiated),
-                    UntrustedHost
-                );
-            }
-        }
-        assert_eq!(classify(&e(ErrorCode::Auth, ErrorClass::Ssh), false), Auth);
-        assert_eq!(
-            classify(&e(ErrorCode::Timeout, ErrorClass::Ssh), true),
-            Unreachable
-        );
-        assert_eq!(
-            classify(&e(ErrorCode::GenericError, ErrorClass::Ssh), false),
-            Unreachable
-        );
-        assert_eq!(
-            classify(&e(ErrorCode::GenericError, ErrorClass::Reference), false),
-            Unreachable
-        );
-        for class in [
-            ErrorClass::Net,
-            ErrorClass::Http,
-            ErrorClass::Ssh,
-            ErrorClass::Ssl,
-            ErrorClass::Os,
-        ] {
-            assert_eq!(
-                classify(&e(ErrorCode::GenericError, class), true),
-                Unreachable,
-                "{class:?}"
-            );
-        }
-        assert_eq!(
-            classify(&e(ErrorCode::GenericError, ErrorClass::Reference), true),
-            Refused
-        );
-    }
-
-    #[test]
-    fn backoff_doubles_and_caps() {
-        let s = Duration::from_secs;
-        let delays: Vec<u64> = (1..=6)
-            .map(|n| backoff(s(60), n, PUSH_BACKOFF_CAP).as_secs())
-            .collect();
-        assert_eq!(delays, [60, 120, 240, 480, 900, 900]);
-        assert_eq!(backoff(s(60), 0, PUSH_BACKOFF_CAP), s(60));
-        assert_eq!(backoff(s(60), u32::MAX, PUSH_BACKOFF_CAP), s(900));
-        for n in [1, 2, 10] {
-            assert_eq!(backoff(s(1800), n, PUSH_BACKOFF_CAP), s(1800));
-        }
-        assert_eq!(backoff(Duration::ZERO, 5, PUSH_BACKOFF_CAP), Duration::ZERO);
-    }
-
-    #[test]
     fn utc_basic_formats() {
         assert_eq!(utc_basic(0), "19700101T000000Z");
         assert_eq!(utc_basic(951_782_400), "20000229T000000Z");
@@ -2763,28 +2627,6 @@ mod tests {
             diverged_ref("vol", 0),
             "refs/agentfs/vol/diverged/19700101T000000Z"
         );
-    }
-
-    #[test]
-    fn redacts_userinfo() {
-        assert_eq!(
-            redact_url("https://user:tok@example.com/r.git"),
-            "https://***@example.com/r.git"
-        );
-        assert_eq!(
-            redact_url("https://example.com/a@b"),
-            "https://example.com/a@b"
-        );
-        assert_eq!(redact_url("git@host:r.git"), "git@host:r.git");
-        assert_eq!(redact_url("/srv/r.git"), "/srv/r.git");
-        assert_eq!(
-            scrub_userinfo(
-                "failed to resolve path 'file://u:pw@/x': nope",
-                "file://u:pw@/x"
-            ),
-            "failed to resolve path 'file://***@/x': nope"
-        );
-        assert_eq!(scrub_userinfo("plain", "/x"), "plain");
     }
 
     #[test]

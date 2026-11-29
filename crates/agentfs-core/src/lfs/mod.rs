@@ -45,7 +45,7 @@ pub mod upload;
 
 use std::fmt;
 
-use crate::events::PushFailureKind;
+use agentfs_contracts::replication::PushFailureKind;
 
 pub use cache::ObjectCache;
 pub use client::{Transfer, UploadReport, transfer_for};

@@ -5,9 +5,6 @@
 //! a remote with a published name also gets the root as the plain branch
 //! `refs/heads/<published name>`. A ref is only created or fast-forwarded: no
 //! value here can say "delete" or "force".
-//!
-//! Bodies marked unimplemented are filled by M4's slice S1
-//! (`.claude/handoff/m4-pages.md`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,11 +34,10 @@ impl CommitId {
     }
 }
 
-/// 40 lower-case hex digits. Unimplemented until S1.
+/// 40 lower-case hex digits.
 impl std::fmt::Display for CommitId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = f;
-        unimplemented!("M4 S1: CommitId's text")
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 
@@ -50,13 +46,20 @@ impl std::fmt::Display for CommitId {
 #[error("{0:?} is not a commit id: 40 hex digits")]
 pub struct NotACommitId(pub String);
 
-/// 40 hex digits, either case. Unimplemented until S1.
+/// 40 hex digits, either case.
 impl std::str::FromStr for CommitId {
     type Err = NotACommitId;
 
     fn from_str(text: &str) -> Result<Self, NotACommitId> {
-        let _ = text;
-        unimplemented!("M4 S1: CommitId::from_str")
+        let refused = || NotACommitId(text.to_owned());
+        if text.len() != 40 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(refused());
+        }
+        let mut bytes = [0u8; 20];
+        for (n, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[2 * n..2 * n + 2], 16).map_err(|_| refused())?;
+        }
+        Ok(Self(bytes))
     }
 }
 
@@ -99,17 +102,21 @@ impl Prefix {
     /// `root` (settlement is judged here), `rows/volume`,
     /// `rows/trees/fork/<n>` or `rows/clients/<tree>`; or
     /// `refs/notes/agentfs/<volume>/v<MAJOR>/` `verify` or `verify-evidence`.
-    /// Unimplemented until S1.
     pub fn carried(&self, of: CarriedRef) -> RemoteRef {
-        let _ = of;
-        unimplemented!("M4 S1: Prefix::carried")
+        match of {
+            CarriedRef::Verify | CarriedRef::Evidence => {
+                RemoteRef(format!("{}{}", self.notes(), of.path()))
+            }
+            CarriedRef::Root | CarriedRef::Row(_) => {
+                RemoteRef(format!("{}{}", self.refs(), of.path()))
+            }
+        }
     }
 
     /// `refs/agentfs/<volume>/v<MAJOR>/collisions/<tree>/<loser>`: one losing
-    /// change, created once. Unimplemented until S1.
+    /// change, created once.
     pub fn collision(&self, tree: TreeId, loser: CommitId) -> RemoteRef {
-        let _ = (tree, loser);
-        unimplemented!("M4 S1: Prefix::collision")
+        RemoteRef(format!("{}collisions/{tree}/{loser}", self.refs()))
     }
 
     /// Where this volume's value of `of` goes when another writer moved `of`
@@ -118,10 +125,35 @@ impl Prefix {
     /// `refs/notes/agentfs/<volume>/v<MAJOR>/diverged/<verify or
     /// verify-evidence>/<found>`. Named from the ref and from what the remote
     /// reports, so a retry or a restart finds the same name and two refs
-    /// moved to one commit never share one. Unimplemented until S1.
+    /// moved to one commit never share one.
     pub fn diverged(&self, of: CarriedRef, found: CommitId) -> RemoteRef {
-        let _ = (of, found);
-        unimplemented!("M4 S1: Prefix::diverged")
+        let under = match of {
+            CarriedRef::Verify | CarriedRef::Evidence => self.notes(),
+            CarriedRef::Root | CarriedRef::Row(_) => self.refs(),
+        };
+        RemoteRef(format!("{under}diverged/{}/{found}", of.path()))
+    }
+
+    /// `refs/agentfs/<volume>/v<MAJOR>/`.
+    fn refs(&self) -> String {
+        format!("refs/agentfs/{}/v{MAJOR}/", self.volume)
+    }
+
+    /// `refs/notes/agentfs/<volume>/v<MAJOR>/`.
+    fn notes(&self) -> String {
+        format!("refs/notes/agentfs/{}/v{MAJOR}/", self.volume)
+    }
+}
+
+impl RowRef {
+    /// The chain's path, as under the volume's own `refs/agentfs/`:
+    /// `volume`, `trees/fork/<n>` or `clients/<tree>`.
+    fn path(self) -> String {
+        match self {
+            Self::Volume => "volume".to_owned(),
+            Self::Trees(fork) => format!("trees/{}", TreeId::from(fork)),
+            Self::Clients(tree) => format!("clients/{tree}"),
+        }
     }
 }
 
@@ -138,6 +170,19 @@ pub enum CarriedRef {
     Evidence,
 }
 
+impl CarriedRef {
+    /// The ref's path under its prefix: `root`, `rows/<chain>`, `verify` or
+    /// `verify-evidence`.
+    fn path(self) -> String {
+        match self {
+            Self::Root => "root".to_owned(),
+            Self::Row(row) => format!("rows/{}", row.path()),
+            Self::Verify => "verify".to_owned(),
+            Self::Evidence => "verify-evidence".to_owned(),
+        }
+    }
+}
+
 /// A full ref name on a remote that this volume may write: under its
 /// [`Prefix`], or its published branch. Only `Prefix`'s methods and
 /// [`RemoteRef::published`] build one.
@@ -145,10 +190,9 @@ pub enum CarriedRef {
 pub struct RemoteRef(String);
 
 impl RemoteRef {
-    /// `refs/heads/<name>`. Unimplemented until S1.
+    /// `refs/heads/<name>`.
     pub fn published(name: &PublishedName) -> Self {
-        let _ = name;
-        unimplemented!("M4 S1: RemoteRef::published")
+        Self(format!("refs/heads/{name}"))
     }
 
     pub fn as_str(&self) -> &str {
@@ -243,9 +287,17 @@ pub enum PushFailureKind {
 
 impl PushFailureKind {
     /// `unreachable`, `auth`, `untrusted_host`, `non_fast_forward`, `refused`,
-    /// `local`, `too_large`. Unimplemented until S1 moves the body.
+    /// `local`, `too_large`.
     pub fn as_str(self) -> &'static str {
-        unimplemented!("M4 S1: PushFailureKind::as_str")
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::Auth => "auth",
+            Self::UntrustedHost => "untrusted_host",
+            Self::NonFastForward => "non_fast_forward",
+            Self::Refused => "refused",
+            Self::Local => "local",
+            Self::TooLarge => "too_large",
+        }
     }
 }
 
@@ -352,9 +404,18 @@ pub struct CredentialFiles {
 
 impl CredentialFiles {
     /// Each path set, with its key's name (`agentfsCredentials`, ...): what a
-    /// launcher checks lies outside every view. Unimplemented until S1.
+    /// launcher checks lies outside every view.
     pub fn paths(&self) -> Vec<(&'static str, &Path)> {
-        unimplemented!("M4 S1: CredentialFiles::paths")
+        [
+            ("agentfsCredentials", &self.credentials),
+            ("agentfsSshKey", &self.ssh_key),
+            ("agentfsSshKeyPassphrase", &self.ssh_key_passphrase),
+            ("agentfsSshAgent", &self.ssh_agent),
+            ("agentfsKnownHosts", &self.known_hosts),
+        ]
+        .into_iter()
+        .filter_map(|(key, path)| path.as_deref().map(|path| (key, path)))
+        .collect()
     }
 }
 
@@ -384,10 +445,12 @@ impl RetrySchedule {
     };
 
     /// The wait after `failures` consecutive failures; `base` for none.
-    /// Unimplemented until S1 moves the recording engine's `backoff` here.
     pub fn delay(&self, failures: u32) -> Duration {
-        let _ = failures;
-        unimplemented!("M4 S1: RetrySchedule::delay")
+        let cap = self.cap.max(self.base);
+        let doublings = failures.saturating_sub(1).min(31);
+        self.base
+            .checked_mul(1 << doublings)
+            .map_or(cap, |d| d.min(cap))
     }
 }
 
@@ -435,4 +498,189 @@ pub struct PushSettled {
     pub remote: RemoteName,
     pub at: BuiltPoint,
     pub outcome: Outcome,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(n: u8) -> CommitId {
+        CommitId::from_bytes([n; 20])
+    }
+
+    fn prefix() -> Prefix {
+        Prefix::of(&VolumeName::parse("vol-a").unwrap())
+    }
+
+    #[test]
+    fn the_major_is_the_packages() {
+        assert_eq!(MAJOR, env!("CARGO_PKG_VERSION_MAJOR"));
+        assert_eq!(
+            prefix().carried(CarriedRef::Root).as_str(),
+            format!(
+                "refs/agentfs/vol-a/v{}/root",
+                env!("CARGO_PKG_VERSION_MAJOR")
+            )
+        );
+    }
+
+    #[test]
+    fn a_commit_id_is_forty_hex_digits() {
+        let id = CommitId::from_bytes([0xab; 20]);
+        assert_eq!(id.to_string(), "ab".repeat(20));
+        assert_eq!("AB".repeat(20).parse::<CommitId>(), Ok(id));
+        assert_eq!(id.to_string().parse::<CommitId>(), Ok(id));
+        for bad in [
+            "",
+            "ab",
+            &"ab".repeat(21),
+            &"zz".repeat(20),
+            &"é".repeat(20),
+        ] {
+            assert!(bad.parse::<CommitId>().is_err(), "{bad:?}");
+        }
+    }
+
+    /// The layout of every carried ref, with the major.
+    #[test]
+    fn the_prefix_layout() {
+        let p = prefix();
+        let v = format!("v{MAJOR}");
+        let fork = ForkId(7);
+        let cases = [
+            (CarriedRef::Root, format!("refs/agentfs/vol-a/{v}/root")),
+            (
+                CarriedRef::Row(RowRef::Volume),
+                format!("refs/agentfs/vol-a/{v}/rows/volume"),
+            ),
+            (
+                CarriedRef::Row(RowRef::Trees(fork)),
+                format!("refs/agentfs/vol-a/{v}/rows/trees/fork/7"),
+            ),
+            (
+                CarriedRef::Row(RowRef::Clients(TreeId::Root)),
+                format!("refs/agentfs/vol-a/{v}/rows/clients/root"),
+            ),
+            (
+                CarriedRef::Verify,
+                format!("refs/notes/agentfs/vol-a/{v}/verify"),
+            ),
+            (
+                CarriedRef::Evidence,
+                format!("refs/notes/agentfs/vol-a/{v}/verify-evidence"),
+            ),
+        ];
+        for (of, want) in cases {
+            assert_eq!(p.carried(of).as_str(), want);
+        }
+        assert_eq!(
+            p.collision(TreeId::Fork(7), commit(1)).as_str(),
+            format!("refs/agentfs/vol-a/{v}/collisions/fork/7/{}", commit(1))
+        );
+        assert_eq!(
+            RemoteRef::published(&PublishedName::parse("main").unwrap()).as_str(),
+            "refs/heads/main"
+        );
+    }
+
+    /// Every save is named by its ref and the found commit: no two refs,
+    /// and no two found commits, share one; none is a carried ref.
+    #[test]
+    fn every_diverged_name_is_distinct_per_carried_ref() {
+        let p = prefix();
+        let v = format!("v{MAJOR}");
+        let all = [
+            CarriedRef::Root,
+            CarriedRef::Row(RowRef::Volume),
+            CarriedRef::Row(RowRef::Trees(ForkId(1))),
+            CarriedRef::Row(RowRef::Clients(TreeId::Root)),
+            CarriedRef::Row(RowRef::Clients(TreeId::Fork(1))),
+            CarriedRef::Verify,
+            CarriedRef::Evidence,
+        ];
+        let mut names = std::collections::BTreeSet::new();
+        for of in all {
+            for found in [commit(1), commit(2)] {
+                let saved = p.diverged(of, found);
+                assert!(saved.as_str().ends_with(&found.to_string()));
+                assert!(names.insert(saved.clone()), "{saved:?} twice");
+            }
+            names.insert(p.carried(of));
+        }
+        assert_eq!(names.len(), all.len() * 3);
+        assert_eq!(
+            p.diverged(CarriedRef::Root, commit(1)).as_str(),
+            format!("refs/agentfs/vol-a/{v}/diverged/root/{}", commit(1))
+        );
+        assert_eq!(
+            p.diverged(CarriedRef::Row(RowRef::Volume), commit(1))
+                .as_str(),
+            format!("refs/agentfs/vol-a/{v}/diverged/rows/volume/{}", commit(1))
+        );
+        assert_eq!(
+            p.diverged(CarriedRef::Evidence, commit(1)).as_str(),
+            format!(
+                "refs/notes/agentfs/vol-a/{v}/diverged/verify-evidence/{}",
+                commit(1)
+            )
+        );
+    }
+
+    #[test]
+    fn the_retry_schedule_doubles_to_its_cap() {
+        let s = RetrySchedule {
+            base: Duration::from_secs(60),
+            cap: Duration::from_secs(900),
+        };
+        assert_eq!(s.delay(0), Duration::from_secs(60));
+        assert_eq!(s.delay(1), Duration::from_secs(60));
+        assert_eq!(s.delay(2), Duration::from_secs(120));
+        assert_eq!(s.delay(4), Duration::from_secs(480));
+        assert_eq!(s.delay(5), Duration::from_secs(900));
+        assert_eq!(s.delay(u32::MAX), Duration::from_secs(900));
+        // A base past the cap is never shortened.
+        let long = RetrySchedule {
+            base: Duration::from_secs(3600),
+            cap: Duration::from_secs(900),
+        };
+        assert_eq!(long.delay(3), Duration::from_secs(3600));
+        assert_eq!(RetrySchedule::DEFAULT, s);
+    }
+
+    #[test]
+    fn credential_paths_name_their_keys() {
+        let files = CredentialFiles {
+            credentials: Some("/c".into()),
+            known_hosts: Some("/k".into()),
+            ..CredentialFiles::default()
+        };
+        assert_eq!(
+            files.paths(),
+            [
+                ("agentfsCredentials", Path::new("/c")),
+                ("agentfsKnownHosts", Path::new("/k"))
+            ]
+        );
+        assert!(CredentialFiles::default().paths().is_empty());
+    }
+
+    #[test]
+    fn failure_kinds_keep_their_labels() {
+        use PushFailureKind::*;
+        for (kind, label) in [
+            (Unreachable, "unreachable"),
+            (Auth, "auth"),
+            (UntrustedHost, "untrusted_host"),
+            (NonFastForward, "non_fast_forward"),
+            (Refused, "refused"),
+            (Local, "local"),
+            (TooLarge, "too_large"),
+        ] {
+            assert_eq!(kind.to_string(), label);
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{label}\"")
+            );
+        }
+    }
 }
