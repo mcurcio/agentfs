@@ -265,18 +265,6 @@ fn clean() -> Outcome {
     }
 }
 
-/// Runs `f` until it answers `Some`, at most `within`.
-fn eventually<T>(within: Duration, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Some(found) = f() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "not within {within:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// This test run again in a child process, its stderr captured: `None` in
 /// the child, which runs the scenario.
 fn in_child(name: &str) -> Option<String> {
@@ -632,36 +620,34 @@ fn a_failing_remote_never_delays_a_save() {
         let began = Instant::now();
         staged.save("a.txt", format!("{n}\n").as_bytes());
         assert!(began.elapsed() < Duration::from_secs(2), "a save waited");
-        let wait = eventually(Duration::from_secs(5), || {
-            match staged.domains.mirrors()[0].last.as_ref()?.outcome {
-                Outcome::Failed {
-                    kind: PushFailureKind::Unreachable,
-                    retry_in,
-                    ..
-                } => Some(retry_in),
-                ref other => panic!("{other:?}"),
-            }
-        });
-        waits.push(wait);
-        std::thread::sleep(Duration::from_millis(60));
+        // The attempt that carried this save: its retry offered the point.
+        match staged.outcome() {
+            Outcome::Failed {
+                kind: PushFailureKind::Unreachable,
+                retry_in,
+                ..
+            } => waits.push(retry_in),
+            other => panic!("{other:?}"),
+        }
     }
+    // Failures in a row never shorten the wait, and it stays within the
+    // schedule. How many retries fit between two saves is the scheduler's,
+    // so the doubling itself is the mirror's unit test
+    // (`a_failure_waits_for_the_schedule_and_its_success_resets_it`).
     assert!(
-        waits.iter().max() > waits.iter().min(),
-        "the wait grows: {waits:?}"
+        waits.windows(2).all(|pair| pair[0] <= pair[1]),
+        "the wait never shrinks: {waits:?}"
     );
     assert!(
-        waits.iter().all(|w| *w <= Duration::from_millis(200)),
+        waits.iter().all(|w| (QUICK.base..=QUICK.cap).contains(w)),
         "{waits:?}"
     );
-    // Once the repository exists, the next retry pushes.
+    // Once the repository exists, the next retry pushes what is built: the
+    // settle waits for the attempt offered the last save's built point, not
+    // for an earlier attempt that carried less.
     bare(&missing);
-    eventually(Duration::from_secs(10), || {
-        matches!(
-            staged.domains.mirrors()[0].last.as_ref()?.outcome,
-            Outcome::Pushed { .. }
-        )
-        .then_some(())
-    });
+    staged.save("a.txt", b"pushed\n");
+    assert_eq!(staged.outcome(), clean());
     assert_eq!(refs(&missing)[&prefixed("vol-a", "root")], staged.head());
     // Waiting for the next built event: the drop does not wait for it.
     let began = Instant::now();
@@ -683,13 +669,10 @@ fn a_failing_remote_never_delays_a_save() {
         base: Duration::from_secs(3600),
         cap: Duration::from_secs(3600),
     });
-    eventually(Duration::from_secs(5), || {
-        matches!(
-            staged.domains.mirrors()[0].last.as_ref()?.outcome,
-            Outcome::Failed { .. }
-        )
-        .then_some(())
-    });
+    assert!(
+        matches!(staged.outcome(), Outcome::Failed { .. }),
+        "the first attempt failed"
+    );
     let began = Instant::now();
     drop(staged);
     assert!(
@@ -719,18 +702,8 @@ fn stalled(stop: impl FnOnce(Staged)) {
     assert_eq!(staged.outcome(), clean());
     let before = refs(&served);
     server.stall_receive_pack();
-    let posts = |server: &GitHttp| {
-        server
-            .log()
-            .iter()
-            .filter(|(method, path)| method == "POST" && path.ends_with("git-receive-pack"))
-            .count()
-    };
-    let posted = posts(&server);
     staged.save("a.txt", b"2\n");
-    eventually(Duration::from_secs(10), || {
-        (posts(&server) > posted).then_some(())
-    });
+    server.wait_stalled(Duration::from_secs(10));
     // A stop that waits on the stalled push never returns: the watchdog
     // fails the test instead of letting it hang.
     let (returned, watched) = std::sync::mpsc::channel::<()>();

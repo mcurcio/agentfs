@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
@@ -22,12 +23,15 @@ struct Hooks {
     before_receive_pack: Option<Hook>,
     /// While set, every `git-receive-pack` waits.
     stalled: bool,
+    /// How many `git-receive-pack`s are waiting in the stall now.
+    waiting: usize,
 }
 
 struct Shared {
     log: Mutex<Vec<Logged>>,
     hooks: Mutex<Hooks>,
-    released: Condvar,
+    /// Notified at a release and when a `git-receive-pack` begins waiting.
+    changed: Condvar,
 }
 
 /// The running server. Dropping it stops taking requests and releases a
@@ -46,7 +50,7 @@ impl GitHttp {
         let shared = Arc::new(Shared {
             log: Mutex::new(Vec::new()),
             hooks: Mutex::new(Hooks::default()),
-            released: Condvar::new(),
+            changed: Condvar::new(),
         });
         let accepting = Arc::clone(&server);
         let handling = Arc::clone(&shared);
@@ -98,9 +102,23 @@ impl GitHttp {
         self.hooks().stalled = true;
     }
 
+    /// Returns once a `git-receive-pack` waits in the stall; panics after
+    /// `at_most`.
+    pub fn wait_stalled(&self, at_most: Duration) {
+        let (hooks, timeout) = self
+            .shared
+            .changed
+            .wait_timeout_while(self.hooks(), at_most, |hooks| hooks.waiting == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            hooks.waiting > 0 && !timeout.timed_out(),
+            "no receive-pack stalled within {at_most:?}"
+        );
+    }
+
     pub fn release(&self) {
         self.hooks().stalled = false;
-        self.shared.released.notify_all();
+        self.shared.changed.notify_all();
     }
 
     fn hooks(&self) -> std::sync::MutexGuard<'_, Hooks> {
@@ -130,11 +148,16 @@ fn handle(shared: &Shared, root: &Path, mut request: tiny_http::Request) {
     if method == Method::Post && path.ends_with("/git-receive-pack") {
         let hook = {
             let mut hooks = shared.hooks.lock().unwrap_or_else(PoisonError::into_inner);
-            while hooks.stalled {
-                hooks = shared
-                    .released
-                    .wait(hooks)
-                    .unwrap_or_else(PoisonError::into_inner);
+            if hooks.stalled {
+                hooks.waiting += 1;
+                shared.changed.notify_all();
+                while hooks.stalled {
+                    hooks = shared
+                        .changed
+                        .wait(hooks)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                hooks.waiting -= 1;
             }
             hooks.before_receive_pack.take()
         };
