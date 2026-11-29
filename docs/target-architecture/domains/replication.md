@@ -27,7 +27,6 @@ recorded collisions, retried on a schedule; another volume's prefix left alone; 
 | LFS | uploads before the refs, as the recording engine's | not built for tree volumes |
 | Credentials changing | `CredentialChanged` from `SecretSource`, which wakes a remote in backoff | a changed file is read at the next attempt, which waits out the backoff |
 | Push now and status | `push(remote, by)` skipping spacing and backoff; `status()` with no secret and no credential path | `agentfs push` and `agentfs status` refuse a tree volume; the stderr lines say what each remote does |
-| Release waits for remotes | Volume asks `settlement` before `VolumeReleased`, so the last records reach every remote carrying the root | the release does not wait; the stop gives each remote one last push within `--push-grace` (a question for the owner) |
 | Push state | `PushStateRepository`, audited: the last claim, and a pending divergence name persisted before its push (RP7) | none: every attempt judges from the remote's answer, and a save's name comes from the ref and the commit found, so a retry finds it again |
 | The remote set | the deployment config, watched: a remote added or removed takes effect at once (`RemoteRedefined`) | read at boot from the operator settings |
 | Another major's refs | a fetch that meets `OtherMajor` | another major's refs are never read |
