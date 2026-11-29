@@ -28,7 +28,7 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs-volume` | library | The Volume domain, pure over its ports: `ensure`, the lifecycle and the release verdict |
 | `agentfs-clients` | library | The Clients domain, pure over its ports: attachments, grants and each fork's one writer |
 | `agentfs-trees` | library | The Trees domain, pure over its ports: each fork's lifecycle |
-| `agentfs-replication` | library | The Replication domain, pure over its ports and `no_std` outside its tests: one mirror of a volume's record on one remote, what each attempt sends under the volume's prefix and as its published branch, and how it judges what the remote holds |
+| `agentfs-replication` | library | The Replication domain, pure over its ports and `no_std` outside its tests: one mirror of a volume's carried refs on one remote: when an attempt is due, what it sends under the volume's prefix and as its published branch, and how it judges what the remote holds |
 | `agentfs-transport` | library | Git remotes: libgit2's smart HTTP(S) and local transports, agentfs's SSH transport, the credentials and host keys bound to each remote, and the fast-forward claim judged in each push's connection. It implements Replication's `Remote` port, and the recording engine pushes through it too |
 | `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18). Depends on `agentfs-engine` and `agentfs-model`; nothing depends on it |
 | `agentfs-test-metrics` | library, tests only | The one in-memory reader of OpenTelemetry metrics the engines' tests share: a meter over the SDK's in-memory exporter, and the point of a metric by name and exact attributes. Depends on no other agentfs crate |
@@ -96,7 +96,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `paths.rs` | Repository-relative paths (`RepoPath`), the directory holding a path (`parent_of`) and the names git refuses to store |
 | `pod.rs` | The pod context a writer ran in, and a writer with it (`WriterAt`), as commits name them |
 | `ports.rs` | The ports adapters implement: the state area, each domain's rows as journal steps, queue facts, sessions and the event sink |
-| `replication.rs` | Replication's contract: a volume's prefix and the names of its refs on a remote (`Prefix`, `RemoteRef`), the two rules a ref moves by, the `Remote` port, the record a mirror publishes, a remote as configured (`RemoteSpec`), the retry schedule and what an attempt settled (`PushSettled`) |
+| `replication.rs` | Replication's contract: a volume's prefix and the names of its refs on a remote (`Prefix`, `RemoteRef`), the two rules a ref moves by, the `Remote` port, the refs a mirror carries (`Carried`), a remote as configured (`RemoteSpec`), the retry schedule and what an attempt settled (`PushSettled`) |
 | `tree.rs` | A tree's identity, `root` or `fork/<n>`, and a fork's number: the text history, refs and checkouts name a tree by |
 | `trees.rs` | The Trees domain's contract: fork settings, facts, phases, errors, events and the `Trees` trait |
 | `units.rs` | The units settings and flags are written in: `parse_duration`, `parse_size` (git's `k`, `m`, `g`), and `duration_arg`, the binaries' one value parser for a duration flag |
@@ -195,14 +195,14 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: the Replication domain's overview |
-| `mirror.rs` | One remote's mirror of one volume (`Mirror`): an attempt's pushes of the record, the owner check of a prefix another volume holds, divergence saves, and the retry schedule's wait |
+| `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for, an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, and the stop's last attempt |
 
 ### `agentfs-transport`
 
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: the module list and the process's libgit2 setup for remotes (`init`) |
-| `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer |
+| `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer; `check`, the one verdict on whether a configured remote can be bound |
 
 ### `agentfs-engine`
 

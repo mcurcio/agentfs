@@ -14,7 +14,7 @@ it uses but the recording engine ([ranks](../architecture.md#ranks)).
 | `agentfs::volume` | `agentfs-volume` | The Volume domain: `ensure`, the lifecycle and the release verdict ([page](domains.md)) |
 | `agentfs::clients` | `agentfs-clients` | The Clients domain: attachments, grants and each fork's one writer ([page](domains.md)) |
 | `agentfs::trees` | `agentfs-trees` | The Trees domain: each fork's lifecycle ([page](domains.md)) |
-| `agentfs::replication` | `agentfs-replication` | The Replication domain: one mirror of a volume's record on one remote ([remotes](../remotes.md)) |
+| `agentfs::replication` | `agentfs-replication` | The Replication domain: one mirror of a volume's carried refs on one remote ([remotes](../remotes.md)) |
 | `agentfs::service` | `agentfs-service` | One volume composed: its domains wired onto one store, their events dispatched, the drain ([page](service.md)) |
 | `agentfs::rules` | `agentfs-rules` | The Rules domain: where each new name of a tree lives, recorded or untracked ([trees](../trees.md#rules-and-the-untracked-area)) |
 

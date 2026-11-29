@@ -1,6 +1,6 @@
 //! Replication's contract (docs/remotes.md): how a volume's record is named on a
 //! remote, the one port a remote is reached through, and what one attempt
-//! settled. Every remote gets the volume's record under its prefix,
+//! settled. Every remote gets the volume's carried refs under its prefix,
 //! `refs/agentfs/<volume>/v<MAJOR>/` and `refs/notes/agentfs/<volume>/v<MAJOR>/`;
 //! a remote with a published name also gets the root as the plain branch
 //! `refs/heads/<published name>`. A ref is only created or fast-forwarded: no
@@ -95,10 +95,14 @@ impl Prefix {
         &self.volume
     }
 
-    /// `refs/agentfs/<volume>/v<MAJOR>/root`: the root, always. Settlement is
-    /// judged here. Unimplemented until S1.
-    pub fn root(&self) -> RemoteRef {
-        unimplemented!("M4 S1: Prefix::root")
+    /// The prefix's fast-forward ref `of`: `refs/agentfs/<volume>/v<MAJOR>/`
+    /// `root` (settlement is judged here), `rows/volume`,
+    /// `rows/trees/fork/<n>` or `rows/clients/<tree>`; or
+    /// `refs/notes/agentfs/<volume>/v<MAJOR>/` `verify` or `verify-evidence`.
+    /// Unimplemented until S1.
+    pub fn carried(&self, of: CarriedRef) -> RemoteRef {
+        let _ = of;
+        unimplemented!("M4 S1: Prefix::carried")
     }
 
     /// `refs/agentfs/<volume>/v<MAJOR>/collisions/<tree>/<loser>`: one losing
@@ -108,33 +112,30 @@ impl Prefix {
         unimplemented!("M4 S1: Prefix::collision")
     }
 
-    /// `refs/agentfs/<volume>/v<MAJOR>/rows/volume`, `rows/trees/fork/<n>` or
-    /// `rows/clients/<tree>`. Unimplemented until S1.
-    pub fn row(&self, row: RowRef) -> RemoteRef {
-        let _ = row;
-        unimplemented!("M4 S1: Prefix::row")
-    }
-
-    /// `refs/notes/agentfs/<volume>/v<MAJOR>/verify`: the verdicts on saves
-    /// history could not check. Unimplemented until S1.
-    pub fn verify(&self) -> RemoteRef {
-        unimplemented!("M4 S1: Prefix::verify")
-    }
-
-    /// `refs/notes/agentfs/<volume>/v<MAJOR>/verify-evidence`: their evidence.
-    /// Unimplemented until S1.
-    pub fn evidence(&self) -> RemoteRef {
-        unimplemented!("M4 S1: Prefix::evidence")
-    }
-
-    /// `refs/agentfs/<volume>/v<MAJOR>/diverged/<found>`: where a ref of this
-    /// prefix that another writer moved to `found` is saved, named from what
-    /// the remote reports so a retry finds the same name. Unimplemented until
-    /// S1.
-    pub fn diverged(&self, found: CommitId) -> RemoteRef {
-        let _ = found;
+    /// Where this volume's value of `of` goes when another writer moved `of`
+    /// to `found`: `refs/agentfs/<volume>/v<MAJOR>/diverged/<root, or the row's
+    /// path under rows/>/<found>`, and for a notes ref
+    /// `refs/notes/agentfs/<volume>/v<MAJOR>/diverged/<verify or
+    /// verify-evidence>/<found>`. Named from the ref and from what the remote
+    /// reports, so a retry or a restart finds the same name and two refs
+    /// moved to one commit never share one. Unimplemented until S1.
+    pub fn diverged(&self, of: CarriedRef, found: CommitId) -> RemoteRef {
+        let _ = (of, found);
         unimplemented!("M4 S1: Prefix::diverged")
     }
+}
+
+/// One fast-forward ref of a [`Prefix`]: what a divergence save is named
+/// after. Collision refs are create-only and the published branch is outside
+/// the prefix, so neither is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CarriedRef {
+    Root,
+    Row(RowRef),
+    /// The verdicts on saves history could not check.
+    Verify,
+    /// Their evidence.
+    Evidence,
 }
 
 /// A full ref name on a remote that this volume may write: under its
@@ -166,9 +167,11 @@ pub enum Rule {
     FastForward,
 }
 
-/// One ref an attempt sends. `new` is always a commit, so no update deletes.
+/// One ref a push sends. `new` is always a commit, so no push deletes (the
+/// tree engine's own `RefUpdate`, which may delete, is a local ref write and
+/// never reaches a remote).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RefUpdate {
+pub struct RefPush {
     pub name: RemoteRef,
     pub new: CommitId,
     pub rule: Rule,
@@ -194,7 +197,11 @@ pub enum PushReport {
     /// push's own connection: each update with what the remote did.
     Sent(Vec<(RemoteRef, Applied)>),
     /// At least one claim failed: each such ref with the commit the remote
-    /// held. Nothing was sent.
+    /// held. Nothing was sent. On a local or `file://` remote the claims are
+    /// judged in the negotiation but the update does not compare and swap
+    /// (libgit2's local transport), so a writer racing between the two is
+    /// overwritten there; a smart HTTP or SSH server compares, and a lost
+    /// race is that ref's [`Applied::Refused`].
     Stopped(Vec<(RemoteRef, CommitId)>),
 }
 
@@ -242,11 +249,21 @@ impl PushFailureKind {
     }
 }
 
+/// [`PushFailureKind::as_str`]; moved with the type (the recording engine's
+/// labels and messages use it).
+impl std::fmt::Display for PushFailureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Why a call on a [`Remote`] reached no result.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoteError {
-    /// Nothing the remote holds changed because of this call. `message` is
-    /// scrubbed of any userinfo in the remote's URL.
+    /// No result was read. Before the update starts nothing changed; a
+    /// connection lost after a smart server applied the update may have
+    /// moved refs, which the next attempt reads from what the remote then
+    /// holds. `message` is scrubbed of any userinfo in the remote's URL.
     #[error("{message}")]
     Failed {
         kind: PushFailureKind,
@@ -269,11 +286,13 @@ pub trait Remote {
     ///
     /// [`RemoteError`]: no result reached (unreachable, refused credentials,
     /// an untrusted host, a refused push), or cancelled.
-    fn push(&mut self, updates: &[RefUpdate]) -> Result<PushReport, RemoteError>;
+    fn push(&mut self, pushes: &[RefPush]) -> Result<PushReport, RemoteError>;
 
     /// Whose commit `tip` is, the commit the remote's `at` held in a stopped
-    /// push: read from the volume's store when it holds it, else fetched alone
-    /// from the remote into scratch space, never into the volume's store.
+    /// push: read from the volume's store when it holds it; from a local or
+    /// `file://` remote read in place, opened read-only; else fetched alone
+    /// (depth 1) from the remote into scratch space, never into the volume's
+    /// store. A stop cancels the fetch.
     ///
     /// # Errors
     ///
@@ -281,9 +300,11 @@ pub trait Remote {
     fn owner_of(&mut self, at: &RemoteRef, tip: CommitId) -> Result<TipOwner, RemoteError>;
 }
 
-/// What a mirror publishes, read at one built point.
+/// The refs a mirror carries to every remote, as built at one point: read
+/// from the built event's values, never from the store's refs (the notes
+/// refs, which are not built values, from the store).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
+pub struct Carried {
     pub at: BuiltPoint,
     /// The root's head.
     pub root: CommitId,
@@ -297,13 +318,14 @@ pub struct Record {
     pub evidence: Option<CommitId>,
 }
 
-/// One remote as the operator configured it: where pushes go, the published
-/// name, and where its secrets lie (paths only: no secret byte is read
-/// here).
+/// One remote as the operator configured it and the transport admitted
+/// (`agentfs_transport::git_remote::check`): where pushes go, the published
+/// name, and where its secrets lie. Paths only, and a URL with no password
+/// and no token: no secret byte is held here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSpec {
     pub name: RemoteName,
-    /// `pushurl`, else `url`.
+    /// `pushurl`, else `url`. Its userinfo, if any, is an SSH user name.
     pub push_url: String,
     /// `agentfsRootBranch`: none, the prefix only.
     pub published: Option<PublishedName>,
@@ -353,8 +375,9 @@ pub struct RetrySchedule {
 }
 
 impl RetrySchedule {
-    /// 60 s doubling to 15 min: the recording engine's `pushInterval` default
-    /// and its backoff cap.
+    /// 60 s doubling to 15 min. The one home of both values: the recording
+    /// engine's `pushInterval` default is `DEFAULT.base` and its backoff cap
+    /// `DEFAULT.cap`.
     pub const DEFAULT: Self = Self {
         base: Duration::from_secs(60),
         cap: Duration::from_secs(900),
@@ -385,14 +408,15 @@ pub struct Divergence {
 pub enum Outcome {
     /// The attempt's pushes reached the remote.
     Pushed {
-        /// The prefix's root ref holds the record's root: the remote is
-        /// settled through the record.
+        /// The prefix's root ref holds the carried root: the remote is
+        /// settled through `at`.
         root_held: bool,
         diverged: Vec<Divergence>,
         refused: Vec<(RemoteRef, String)>,
     },
-    /// The prefix's root holds another volume's commit (a reused name, or a
-    /// volume re-created after its state was lost): nothing was sent.
+    /// A ref of the prefix holds another volume's commit, by its trailer (a
+    /// reused name, or a volume re-created after its state was lost):
+    /// nothing was sent.
     HeldBy { holder: VolumeId },
     /// No push reached a result; the next attempt waits `retry_in`.
     Failed {
@@ -404,7 +428,8 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// Replication's event: one attempt at `remote` of the record at `at` ended.
+/// Replication's event: one attempt at `remote` of the refs carried at `at`
+/// ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushSettled {
     pub remote: RemoteName,
