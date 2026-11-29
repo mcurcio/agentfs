@@ -58,6 +58,32 @@ fn classify(stderr: &[u8]) -> Error {
     }
 }
 
+/// Test builds: the directory [`run_git_from`] set.
+#[cfg(feature = "test-util")]
+static GIT_FROM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Test builds only: from now on every git the engine starts as a holder
+/// of a volume's lease is looked up in `dir` alone (its `PATH`), and a git
+/// that runs git runs it from there too (`GIT_EXEC_PATH`), so a test's
+/// `git` wrapper in `dir` sees each one (tests/tree_no_fork.rs). Once per
+/// process: a second call returns `dir`, unset.
+#[cfg(feature = "test-util")]
+pub fn run_git_from(dir: PathBuf) -> std::result::Result<(), PathBuf> {
+    GIT_FROM.set(dir)
+}
+
+/// Points `cmd`, a git about to start as a holder of the lease, at
+/// [`run_git_from`]'s directory in a test build that set one; nothing
+/// otherwise. Both starts of a holder call it: [`TreeGit::start`] and the
+/// repack's.
+pub(crate) fn git_from_tests(cmd: &mut Command) {
+    #[cfg(feature = "test-util")]
+    if let Some(dir) = GIT_FROM.get() {
+        cmd.env("PATH", dir).env("GIT_EXEC_PATH", dir);
+    }
+    let _ = cmd;
+}
+
 static OBJECT_WRITES: AtomicU64 = AtomicU64::new(0);
 static OBJECT_DIR_SYNCS: AtomicU64 = AtomicU64::new(0);
 
@@ -186,6 +212,7 @@ impl TreeGit {
     /// ([`InheritedLock::spawn_with`]). After the lease's holder has ended
     /// its children, refused with `ENOTCONN`.
     pub(crate) fn start(&self, cmd: &mut Command) -> io::Result<Child> {
+        git_from_tests(cmd);
         self.lease.spawn_with(cmd, agentfs_git::git_cli::counted)
     }
 

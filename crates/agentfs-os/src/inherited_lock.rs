@@ -5,20 +5,22 @@
 //!
 //! **What it guarantees, and how.** The lock's file is private to the type:
 //! nothing reads it out, so a child gets the lock's open file only through
-//! [`InheritedLock::spawn_with`], which registers the child by a pidfd. A
-//! holder cannot start a process of its own: the kernel refuses it every
-//! fork (a seccomp filter installed before its exec lets `clone` make
-//! threads only), so the lock never reaches a grandchild. Hence
+//! [`InheritedLock::spawn_with`], which registers the child by a pidfd.
 //! [`InheritedLock::end_children`], which kills and waits for every
-//! registered child, leaves no process but its holder on the lock. A child
-//! started any other way (`Command::spawn` elsewhere in the process) still
-//! shares the open file from its fork to its exec, as every file of the
-//! process (docs/library/core.md, "Locks and sockets"): the lock is free at
-//! its holder's exit once no such start is in flight.
+//! registered child, therefore leaves no process but its holder on the
+//! lock, as long as no child has started a process of its own: a
+//! grandchild would share the lock's open file unregistered. Nothing here
+//! stops a child from forking; a caller that needs the guarantee starts
+//! children that do not fork, and proves it (the tree engine's git
+//! children: docs/library/engine.md). A child started any other way
+//! (`Command::spawn` elsewhere in the process) still shares the open file
+//! from its fork to its exec, as every file of the process
+//! (docs/library/core.md, "Locks and sockets"): the lock is free at its
+//! holder's exit once no such start is in flight.
 //!
-//! Linux system calls only (pidfds, `waitid`, `PR_SET_PDEATHSIG`,
-//! `PR_SET_NO_NEW_PRIVS`, seccomp), for x86_64 and aarch64; `clippy.toml`
-//! disallows the calls that share a descriptor everywhere else.
+//! Linux system calls only (pidfds, `waitid`, `PR_SET_PDEATHSIG`);
+//! `clippy.toml` disallows the calls that share a descriptor everywhere
+//! else.
 
 #![allow(
     clippy::disallowed_methods,
@@ -84,11 +86,8 @@ impl InheritedLock {
     /// `agentfs_git::git_cli::counted` or `Command::spawn`) as a holder of
     /// the lock. Between its fork and its exec the child: gets SIGKILL when
     /// the thread that started it ends (`PR_SET_PDEATHSIG`) and refuses to
-    /// run (`ECHILD`) if that thread ended before; takes the seccomp filter
-    /// under which every fork it tries fails with `EPERM` (`clone` without
-    /// `CLONE_THREAD`, `fork`, `vfork`; `clone3` answers `ENOSYS`, so
-    /// glibc's threads fall back to `clone`); keeps the lock's open file
-    /// across its exec (close-on-exec cleared, in the child only). The child
+    /// run (`ECHILD`) if that thread ended before; keeps the lock's open
+    /// file across its exec (close-on-exec cleared, in the child only). The child
     /// is registered by a pidfd until it has exited. The caller still owns
     /// and waits on the [`Child`].
     ///
@@ -114,9 +113,8 @@ impl InheritedLock {
         // SAFETY: getpid has no preconditions.
         let parent = unsafe { libc::getpid() };
         // SAFETY: the closure runs in the child between its fork and its
-        // exec, so it makes system calls only and allocates nothing (the
-        // filter is a static, its program a stack value). `fd` stays open
-        // across the start: `self` owns the lock's file.
+        // exec, so it makes system calls only and allocates nothing. `fd`
+        // stays open across the start: `self` owns the lock's file.
         unsafe {
             command.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, death) == -1 {
@@ -126,21 +124,6 @@ impl InheritedLock {
                 // armed: this child would outlive it, unregistered.
                 if libc::getppid() != parent {
                     return Err(io::Error::from_raw_os_error(libc::ECHILD));
-                }
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                let program = libc::sock_fprog {
-                    len: NO_FORK.len() as libc::c_ushort,
-                    filter: NO_FORK.as_ptr().cast_mut(),
-                };
-                if libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER as libc::c_ulong,
-                    &raw const program,
-                ) == -1
-                {
-                    return Err(io::Error::last_os_error());
                 }
                 let lock = BorrowedFd::borrow_raw(fd);
                 let mut flags = rustix::io::fcntl_getfd(lock)?;
@@ -173,8 +156,8 @@ impl InheritedLock {
     /// ends them: SIGKILL through each one's pidfd, then a wait until each
     /// has exited, without reaping it (`waitid` with `WNOWAIT`: the thread
     /// that started it still waits on it). No child starts after it. When
-    /// it returns, no process this lock started holds it, and none can: a
-    /// holder starts no process. Idempotent.
+    /// it returns, no process this lock started holds it; one that a child
+    /// started itself still would (see the module docs). Idempotent.
     ///
     /// # Errors
     ///
@@ -287,93 +270,6 @@ fn has_exited(pidfd: BorrowedFd<'_>) -> bool {
     }
 }
 
-/// `BPF_STMT`.
-const fn statement(code: u32, k: u32) -> libc::sock_filter {
-    libc::sock_filter {
-        code: code as u16,
-        jt: 0,
-        jf: 0,
-        k,
-    }
-}
-
-/// `BPF_JUMP`: `jt` and `jf` count the instructions skipped.
-const fn jump(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-    libc::sock_filter {
-        code: code as u16,
-        jt,
-        jf,
-        k,
-    }
-}
-
-const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
-const IF_EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
-const IF_AT_LEAST: u32 = libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K;
-const IF_ANY_SET: u32 = libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K;
-const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
-const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
-const NOT_PERMITTED: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32 & libc::SECCOMP_RET_DATA);
-const NO_SUCH_CALL: u32 = libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32 & libc::SECCOMP_RET_DATA);
-/// Offsets in `struct seccomp_data`: the call's number, the arch, and the
-/// low word of its first argument (both arches are little-endian).
-const NR: u32 = 0;
-const ARCH: u32 = 4;
-const ARG0_LOW: u32 = 16;
-const CLONE_THREAD: u32 = libc::CLONE_THREAD as u32;
-
-/// The no-fork filter, after `samples/seccomp/bpf-direct.c` in the kernel
-/// tree: another arch's calls (and x32's) answer `ENOSYS`; `clone3` answers
-/// `ENOSYS`, so glibc falls back to `clone` (Docker's default profile does
-/// the same); `clone` is allowed only with `CLONE_THREAD` (Firecracker's
-/// rule), `fork` and `vfork` never. Everything else is allowed.
-#[cfg(target_arch = "x86_64")]
-static NO_FORK: [libc::sock_filter; 16] = {
-    const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
-    [
-        /* 0 */ statement(LOAD, ARCH),
-        /* 1 */ jump(IF_EQUAL, AUDIT_ARCH_X86_64, 1, 0),
-        /* 2 */ statement(RETURN, NO_SUCH_CALL),
-        /* 3 */ statement(LOAD, NR),
-        /* 4 */ jump(IF_AT_LEAST, 0x4000_0000, 0, 1),
-        /* 5 */ statement(RETURN, NO_SUCH_CALL),
-        /* 6 */ jump(IF_EQUAL, libc::SYS_clone3 as u32, 8, 0),
-        /* 7 */ jump(IF_EQUAL, libc::SYS_clone as u32, 3, 0),
-        /* 8 */ jump(IF_EQUAL, libc::SYS_fork as u32, 5, 0),
-        /* 9 */ jump(IF_EQUAL, libc::SYS_vfork as u32, 4, 0),
-        /* 10 */ statement(RETURN, ALLOW),
-        /* 11 */ statement(LOAD, ARG0_LOW),
-        /* 12 */ jump(IF_ANY_SET, CLONE_THREAD, 0, 1),
-        /* 13 */ statement(RETURN, ALLOW),
-        /* 14 */ statement(RETURN, NOT_PERMITTED),
-        /* 15 */ statement(RETURN, NO_SUCH_CALL),
-    ]
-};
-
-/// The no-fork filter: see the x86_64 one. aarch64 has no `fork`,
-/// `vfork` or second ABI.
-#[cfg(target_arch = "aarch64")]
-static NO_FORK: [libc::sock_filter; 12] = {
-    const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
-    [
-        /* 0 */ statement(LOAD, ARCH),
-        /* 1 */ jump(IF_EQUAL, AUDIT_ARCH_AARCH64, 1, 0),
-        /* 2 */ statement(RETURN, NO_SUCH_CALL),
-        /* 3 */ statement(LOAD, NR),
-        /* 4 */ jump(IF_EQUAL, libc::SYS_clone3 as u32, 6, 0),
-        /* 5 */ jump(IF_EQUAL, libc::SYS_clone as u32, 1, 0),
-        /* 6 */ statement(RETURN, ALLOW),
-        /* 7 */ statement(LOAD, ARG0_LOW),
-        /* 8 */ jump(IF_ANY_SET, CLONE_THREAD, 0, 1),
-        /* 9 */ statement(RETURN, ALLOW),
-        /* 10 */ statement(RETURN, NOT_PERMITTED),
-        /* 11 */ statement(RETURN, NO_SUCH_CALL),
-    ]
-};
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("agentfs_os::inherited_lock's no-fork filter is written for x86_64 and aarch64");
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,19 +302,12 @@ mod tests {
     /// through it and print their pids; "end" then ends them and exits
     /// without a drop, "hold" and "die" wait to be killed. "end" and "hold"
     /// arm SIGSTOP as the children's death signal, so they outlive the
-    /// holder; "die" arms the production one ([`DEATH_SIGNAL`]). "fork" is
-    /// itself a holder: it makes a thread, then tries to start a process.
+    /// holder; "die" arms the production one ([`DEATH_SIGNAL`]).
     #[test]
     fn holder_process() {
         let Some(mode) = std::env::var_os(MODE) else {
             return;
         };
-        if mode == "fork" {
-            std::thread::spawn(|| ()).join().unwrap();
-            let refused = Command::new("true").spawn().map(|_| ()).unwrap_err();
-            assert_eq!(refused.raw_os_error(), Some(libc::EPERM), "{refused}");
-            std::process::exit(0);
-        }
         if mode != "die" {
             TEST_DEATH_SIGNAL.store(libc::SIGSTOP, std::sync::atomic::Ordering::Relaxed);
         }
@@ -635,34 +524,6 @@ mod tests {
         assert_eq!(lock.live(), 0);
         assert!(unreaped.wait().unwrap().success());
         assert_eq!(running.wait().unwrap().signal(), Some(libc::SIGKILL));
-    }
-
-    /// (g) A holder makes threads but starts no process.
-    #[test]
-    fn a_holder_makes_threads_but_cannot_fork() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock = InheritedLock::new(take(&dir.path().join("lock")));
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "inherited_lock::tests::holder_process",
-                "--nocapture",
-            ])
-            .env(MODE, "fork")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let output = lock
-            .spawn_with(&mut command, Command::spawn)
-            .unwrap()
-            .wait_with_output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     /// (h) `exited` returns once the child has exited, and leaves it to be

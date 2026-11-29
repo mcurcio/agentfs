@@ -58,8 +58,8 @@
 //! removes, at the next, each still there as the same file ([`sweep`]).
 //!
 //! **A stop.** A stop kills a run in progress, its one process (git holds
-//! the volume's lease, as every process the engine starts does, so it
-//! starts none: `agentfs_os::inherited_lock`), but lets an expiry finish.
+//! the volume's lease, as every process the engine starts does, and forks
+//! none: docs/library/engine.md), but lets an expiry finish.
 //! git writes a pack under a temporary name and renames it in, index last, so a killed
 //! run leaves at most a temporary file, which the next start removes
 //! (history/mod.rs, `clean_packs`), or a whole new pack the index does not
@@ -738,8 +738,8 @@ fn packs(dir: &Path) -> Result<Packs, TaskError> {
 
 /// Runs one `git <FSYNC> <PACK_CONFIG> <args>` on `git_dir`, `input` on its
 /// stdin, and returns its stdout. git holds the volume's lease, as every
-/// process the engine starts does ([`InheritedLock::spawn_with`]), so it
-/// starts no process of its own: a stop kills the one process, unless it is
+/// process the engine starts does ([`InheritedLock::spawn_with`]), and
+/// forks none (docs/library/engine.md): a stop kills the one process, unless it is
 /// `finishing` (an expiry), which a stop waits for. The child is reaped
 /// only after the slot lets go of it, so a stop never signals a process id
 /// reused since.
@@ -767,6 +767,7 @@ fn command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::tree_git::git_from_tests(&mut cmd);
     // git dies with this thread; a pack it was writing is a temporary file.
     let mut child = match lease.spawn_with(&mut cmd, Command::spawn) {
         Ok(child) => child,

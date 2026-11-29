@@ -277,3 +277,16 @@ The full entries are in `.claude/errata.md` ("exit 3 frees the volume, review fi
 4. `output` is a method, not a free fn. ECHILD: `wait_exit` returns it, as the frozen `exited` doc says;
    only `end_children` accepts it. `end_children` signals all before waiting. Test (e) uses a label and pod
    per round and a detach guard. Reconcile passes `Never` through.
+
+## Errata (no seccomp requirement, 2026-11-29)
+
+5. Decisions, "The guarantee and its two halves", half (2), and "Costs": the owner, 2026-11-29
+   (OWNER-GUIDANCE.md): "Yes, undo the new requirement. And if we want to cover future errors, we can
+   add integration regression tests that verify the git processes *dont* fork." The seccomp filter and
+   `PR_SET_NO_NEW_PRIVS` are gone from `InheritedLock::spawn_with`, with test (g) and the operator
+   guide's seccomp requirement. Half (2) is now a tested property, not a kernel rule: no git the engine
+   runs as a holder forks, proved on the real engine path by `crates/agentfs-engine/tests/tree_no_fork.rs`
+   (a `git` wrapper put first through the test-only `tree_git::run_git_from`, which reports each git's
+   pid, parent and arguments and execs the real git; and the test process as a child subreaper). The
+   cost "a future one that did fails loudly" becomes "fails that test". Half (1), the one spawn gate and
+   its checks, stands.

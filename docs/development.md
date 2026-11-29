@@ -138,7 +138,8 @@ cargo nextest run -p agentfs-cli --test cli cli_fork::
 
 A test file stays a program of its own when it needs the process to
 itself or CI runs it by name: `tree_stages` and `tree_close` read
-process-wide counters, `tree_batch_alloc` and `tree_overlay_alloc` set
+process-wide counters, `tree_no_fork` points the engine's git at its
+wrapper and makes the process a child subreaper, `tree_batch_alloc` and `tree_overlay_alloc` set
 their own allocator, `config_reference`, `crash_points`, `crash_daemon`,
 `launcher_mount`, `launcher_host` and `csi_trees` are named by CI, and
 `history_service` keeps its timings in a program of its own. Its 5 s

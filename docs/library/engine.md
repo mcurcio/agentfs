@@ -52,9 +52,17 @@ waits for is in flight). Every process the engine starts for the volume holds th
 its git children (the builder's `git fast-import` and its alignment's `git
 diff`, a read's git, the repack's git), each started through
 `agentfs_os::inherited_lock::InheritedLock::spawn_with` (`TreeGit::start`, a
-repo test's rule). A holder cannot start a process of its own: a seccomp
-filter refuses every fork, so a git command that forked would fail loudly
-("cannot fork"); none of those the engine runs does.
+repo test's rule). No git command the engine runs as a holder forks: each is a single
+process, so the lease reaches no grandchild. The kernel does not enforce
+this; the test program `tests/tree_no_fork.rs` proves it, on a real volume's
+writes, settles, alignment, repack, a fork's checkout and landing, and a
+reopen. It puts a `git` wrapper where the engine looks for git
+(`tree_git::run_git_from`, a test build's), which reports each git's pid,
+parent and arguments and then runs the real git in the same process, and it
+makes the test process a child subreaper, so a process that outlives the git
+that started it is found too. Neither sees a helper that is not git and that
+a git starts and waits for; its `PATH` holds only the wrapper, so one run by
+name fails its call.
 `Recording::end_git_children()` ends every one of them at once, as a crash
 ends them (SIGKILL), and returns once each has exited: then no process the
 engine started holds the lease, and none starts. A call that needs git after
@@ -530,8 +538,10 @@ its build would (`ok   library features`). With it:
   init_with_lease}`, and `tree_actor::CompactGate`.
 - Present only with it: `TreeActor::{create, open}`, `Recording::{create,
   open}`, `TreeGit::{open, init}`,
-  `Upkeep::gated`, and `tree_actor::COMPACT_GATE_VAR`, `ChannelGate` and
-  `Gap`.
+  `Upkeep::gated`, `tree_actor::COMPACT_GATE_VAR`, `ChannelGate` and
+  `Gap`, and `tree_git::run_git_from(dir)`, which points every git the
+  engine starts as a lease holder at `dir` (its `PATH` and
+  `GIT_EXEC_PATH`), once per process.
 - Present only with it, compaction's waits and the lock's count:
 
   | Call | Returns |
