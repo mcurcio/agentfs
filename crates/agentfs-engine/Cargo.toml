@@ -10,6 +10,15 @@ description = "The tree engine of agentfs, the recording engine's sibling"
 [package.metadata.agentfs]
 rank = "engine"
 
+# Test builds only: the `git` of tests/tree_no_fork.rs, which reports each
+# git the engine starts and every fork under it. Never in a release.
+[[bin]]
+name = "agentfs-no-fork-git"
+path = "tests/support/no_fork_git.rs"
+required-features = ["test-util"]
+test = false
+doc = false
+
 [dependencies]
 # The shared kernel: values (the tree identity among them), capabilities and
 # the ports the engine's adapters implement.

@@ -55,14 +55,16 @@ diff`, a read's git, the repack's git), each started through
 repo test's rule). No git command the engine runs as a holder forks: each is a single
 process, so the lease reaches no grandchild. The kernel does not enforce
 this; the test program `tests/tree_no_fork.rs` proves it, on a real volume's
-writes, settles, alignment, repack, a fork's checkout and landing, and a
-reopen. It puts a `git` wrapper where the engine looks for git
-(`tree_git::run_git_from`, a test build's), which reports each git's pid,
-parent and arguments and then runs the real git in the same process, and it
-makes the test process a child subreaper, so a process that outlives the git
-that started it is found too. Neither sees a helper that is not git and that
-a git starts and waits for; its `PATH` holds only the wrapper, so one run by
-name fails its call.
+writes, settles, alignment, repack, a fork's checkout, landing and sync, a
+reopen and `verify_flagged`, and it names each git command it must see run. It
+puts a test-built `git`, `agentfs-no-fork-git`, where the engine looks for git
+(`tree_git::run_git_from`, a test build's). That `git` reports its pid, parent,
+lease and arguments, installs a seccomp filter under which every fork it or a
+process under it tries notifies the test, and then runs the real git in the
+same process. The test records each fork, git or not, by name or by absolute
+path, however short-lived, and lets it go on. The test process is also a child
+subreaper, so a process that outlives its git is found too. The filter is the
+test's: a release installs none, and no host needs seccomp.
 `Recording::end_git_children()` ends every one of them at once, as a crash
 ends them (SIGKILL), and returns once each has exited: then no process the
 engine started holds the lease, and none starts. A call that needs git after
@@ -539,9 +541,11 @@ its build would (`ok   library features`). With it:
 - Present only with it: `TreeActor::{create, open}`, `Recording::{create,
   open}`, `TreeGit::{open, init}`,
   `Upkeep::gated`, `tree_actor::COMPACT_GATE_VAR`, `ChannelGate` and
-  `Gap`, and `tree_git::run_git_from(dir)`, which points every git the
-  engine starts as a lease holder at `dir` (its `PATH` and
+  `Gap`, `TreeGit::head`, and `tree_git::run_git_from(dir)`, which points
+  every git the engine starts as a lease holder at `dir` (its `PATH` and
   `GIT_EXEC_PATH`), once per process.
+- Built only with it: the binary `agentfs-no-fork-git`, the `git` that
+  `tests/tree_no_fork.rs` puts in that `dir`.
 - Present only with it, compaction's waits and the lock's count:
 
   | Call | Returns |

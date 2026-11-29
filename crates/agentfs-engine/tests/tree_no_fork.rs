@@ -1,38 +1,46 @@
 //! No git the tree engine runs as a holder of a volume's lease forks
 //! (docs/library/engine.md): each is one process, so the end of the lease's
 //! children (`Recording::end_git_children`) leaves no process on the lease.
-//! Nothing in the kernel enforces it; these tests prove it on the real
+//! Nothing in a release enforces it; these tests prove it on the real
 //! engine path: a volume's writes and settles (`git fast-import`, the
 //! alignment's `git diff`), its repack (`pack-objects`, `multi-pack-index
-//! write` and `expire`), a fork's checkout and landing, and a reopen (the
-//! store's reads). [`no_git_the_engine_runs_forks`] names each command it
-//! must see, so a path that stops running one fails it.
+//! write` and `expire`), a fork's checkout, landing and sync (`merge-base
+//! --is-ancestor`), a reopen (the
+//! store's reads) and `verify_flagged` (`agentfs verify`).
+//! [`no_git_the_engine_runs_forks`] names each command it must see, so a
+//! path that stops running one fails it.
 //!
-//! Two views of the processes, because neither sees every fork alone:
-//! - **A wrapper.** `tree_git::run_git_from` points every holder's git at a
-//!   `git` script that reports its pid, its parent, whether it holds the
-//!   lease and its arguments down a FIFO, then `exec`s the real git, the
-//!   same process. Git runs git through `GIT_EXEC_PATH`, which points at
-//!   the wrapper too, so a git that runs git is reported, with the git it
-//!   runs under.
-//! - **The kernel.** The test process is a child subreaper
+//! Two views of the processes:
+//! - **Every fork, as it is tried.** `tree_git::run_git_from` points every
+//!   holder's git at a copy of the test-built `agentfs-no-fork-git`
+//!   (tests/support/no_fork_git.rs). It sends the test its pid, its parent,
+//!   whether it holds the lease and its arguments, with the listener of a
+//!   seccomp filter under which every fork notifies the test, then `exec`s
+//!   the real git, the same process. The test records each fork, git or
+//!   not, by name or by absolute path, short-lived or not, and lets it go
+//!   on, so the engine's path runs to the end and the test names each one.
+//!   Git runs git through `GIT_EXEC_PATH`, which points at the wrapper too,
+//!   so a git that git runs is reported as well.
+//! - **The kernel's children.** The test process is a child subreaper
 //!   (`PR_SET_CHILD_SUBREAPER`): a process that outlives the git that
-//!   started it, git or not, becomes the test's child, and once the volume
-//!   is closed, when every git has exited, any child left is one.
+//!   started it becomes the test's child, and once the volume is closed,
+//!   when every git has exited, any child left is one.
 //!
-//! What neither sees: a process that is not git (a helper, a shell), which
-//! a git starts and waits for before it exits. Its `PATH` holds only the
-//! wrapper, so such a helper run by name fails its git, and the call with it.
+//! Not seen: a fork the filter lets through, a thread's `clone` (allowed:
+//! git's threads are no processes). The filter is the test's, never a
+//! release's: no host needs seccomp.
 //!
 //! The wrapper and the subreaper are the process's: one test runs at a
 //! time ([`WATCH`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use agentfs_contracts::TreeId;
@@ -46,12 +54,11 @@ mod trees;
 /// never a wait for an event.
 const HANG: Duration = Duration::from_secs(120);
 
-/// The variable the wrapper sets for the git it runs, its own pid: a
-/// process started under a reported git carries it.
-const UNDER: &str = "AGENTFS_NO_FORK_GIT";
-
 /// Between a report's arguments.
 const SEP: char = '\u{1f}';
+
+/// The test's own datagram after every report it waits for.
+const END: &[u8] = b"end";
 
 /// One git the wrapper saw start.
 #[derive(Clone, Debug)]
@@ -61,25 +68,20 @@ struct Started {
     /// It had the volume's lease open: started through
     /// `InheritedLock::spawn_with`.
     held: bool,
-    /// The reported git it was started under (0: none).
-    under: u32,
     args: Vec<String>,
 }
 
 impl Started {
     fn parse(line: &str) -> Option<Self> {
-        let mut fields = line.splitn(4, ' ');
+        let mut args = line.split(SEP);
+        let mut fields = args.next()?.split(' ');
         let pid = fields.next()?.parse().ok()?;
         let parent = fields.next()?.parse().ok()?;
         let held = fields.next()? == "1";
-        let rest = fields.next()?;
-        let mut args = rest.split(SEP);
-        let under = args.next()?.parse().ok()?;
         Some(Self {
             pid,
             parent,
             held,
-            under,
             args: args.map(str::to_owned).collect(),
         })
     }
@@ -99,29 +101,52 @@ impl Started {
     }
 
     /// `git multi-pack-index write`, `git fast-import`, ...: the command
-    /// and its first argument that is not an option.
+    /// and, for the commands with subcommands or modes the test tells
+    /// apart, its next argument. Both index writes of the repack (a
+    /// roll-up's and the rewrite after a failed step) run `git
+    /// multi-pack-index write --preferred-pack=<the last roll-up>`, one
+    /// command: the test drives the roll-up's.
     fn named(&self) -> String {
         let command = self.command();
         let next = self
             .args
             .iter()
             .skip_while(|a| a.as_str() != command)
-            .nth(1)
-            .filter(|a| !a.starts_with('-'));
+            .nth(1);
         match (command, next) {
-            ("multi-pack-index" | "cat-file", Some(sub)) => format!("git {command} {sub}"),
+            ("multi-pack-index" | "cat-file", Some(sub)) if !sub.starts_with('-') => {
+                format!("git {command} {sub}")
+            }
+            ("merge-base", Some(mode)) => format!("git {command} {mode}"),
             _ => format!("git {command}"),
         }
     }
 }
 
-/// The wrapper's directory, its FIFO's two ends and what came down it.
+/// A fork the filter of a reported git notified.
+#[derive(Clone, Debug)]
+struct Fork {
+    /// The reported git whose filter it is: the git, or a process it
+    /// started.
+    git: String,
+    git_pid: u32,
+    pid: u32,
+    comm: String,
+    call: &'static str,
+}
+
+enum Message {
+    Started(Started),
+    End,
+}
+
+/// The wrapper's directory, its socket, what came down it and the forks
+/// its filters notified.
 struct Watch {
     dir: PathBuf,
-    fifo: PathBuf,
-    /// The test's own write end: [`Watch::drain`]'s end mark.
-    mark: std::fs::File,
-    lines: Receiver<String>,
+    socket: PathBuf,
+    lines: Receiver<Message>,
+    forks: Arc<Mutex<Vec<Fork>>>,
 }
 
 /// The process's one watch, set up at the first test: the engine's git
@@ -139,113 +164,234 @@ impl Watch {
     fn install() -> Self {
         // SAFETY: prctl with integer arguments only.
         let set = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) };
-        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
         let dir = tempfile::tempdir().unwrap().keep();
-        let fifo = dir.join("reports");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
-        // Read and write: the FIFO never reads EOF between two gits.
-        let read = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap();
-        let mark = read.try_clone().unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_agentfs-no-fork-git"), bin.join("git")).unwrap();
+        let socket = dir.join("reports");
+        let receiver = UnixDatagram::bind(&socket).unwrap();
+        let forks = Arc::new(Mutex::new(Vec::new()));
         let (tx, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(read).lines() {
-                if tx.send(line.unwrap()).is_err() {
-                    return;
-                }
-            }
-        });
-        agentfs_engine::tree_git::run_git_from(dir.join("bin")).unwrap();
+        {
+            let forks = Arc::clone(&forks);
+            std::thread::spawn(move || read_reports(&receiver, &tx, &forks));
+        }
+        agentfs_engine::tree_git::run_git_from(bin).unwrap();
         Self {
             dir,
-            fifo,
-            mark,
+            socket,
             lines,
+            forks,
         }
     }
 
-    /// Writes the wrapper for a volume whose lease is `lock`, with `inject`
-    /// run before the real git (a probe's fork; empty otherwise), and
-    /// drops what an earlier test left.
-    fn arm(&mut self, lock: &Path, inject: &str) {
+    /// Configures the wrapper for a volume whose lease is `lock`, with
+    /// `probe`, `(command, script)`, run in place of the real git for a git
+    /// whose arguments hold `command`; and drops what an earlier test left.
+    fn arm(&mut self, lock: &Path, probe: Option<(&str, &str)>) {
         let git = agentfs_git::git_cli::find_git().expect("git is installed");
-        for path in [lock, &self.fifo, &git] {
-            assert!(!path.to_str().unwrap().contains('\''), "{path:?}");
-        }
-        let script = format!(
-            "#!/bin/sh\n\
-             held=0\n\
-             for fd in /proc/$$/fd/*; do\n\
-             \tif [ \"$fd\" -ef '{lock}' ]; then held=1; fi\n\
-             done\n\
-             args=\n\
-             for arg do args=\"$args{SEP}$arg\"; done\n\
-             printf '%s %s %s %s%s\\n' \"$$\" \"$PPID\" \"$held\" \"${{{UNDER}:-0}}\" \"$args\" >>'{fifo}'\n\
-             {UNDER}=$$\n\
-             export {UNDER}\n\
-             {inject}\n\
-             exec '{git}' \"$@\"\n",
-            lock = lock.display(),
-            fifo = self.fifo.display(),
-            git = git.display(),
+        let mut config = format!(
+            "{}\n{}\n{}\n",
+            self.socket.display(),
+            lock.display(),
+            git.display()
         );
-        let bin = self.dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let staged = self.dir.join("git.new");
-        std::fs::write(&staged, script).unwrap();
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::rename(&staged, bin.join("git")).unwrap();
+        if let Some((command, script)) = probe {
+            let program = self.dir.join("probe");
+            let staged = self.dir.join("probe.new");
+            std::fs::write(&staged, script.replace("{git}", &git.display().to_string())).unwrap();
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&staged, &program).unwrap();
+            config.push_str(&format!("probe {command} {}\n", program.display()));
+        }
+        let staged = self.dir.join("config.new");
+        std::fs::write(&staged, config).unwrap();
+        std::fs::rename(&staged, self.dir.join("config")).unwrap();
         let _ = self.drain();
+        self.forks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Every git reported until `wanted` is, which is returned last.
     fn until(&self, wanted: impl Fn(&Started) -> bool, what: &str) -> Vec<Started> {
         let mut seen = Vec::new();
         loop {
-            let line = match self.lines.recv_timeout(HANG) {
-                Ok(line) => line,
+            match self.lines.recv_timeout(HANG) {
+                Ok(Message::Started(started)) => {
+                    let found = wanted(&started);
+                    seen.push(started);
+                    if found {
+                        return seen;
+                    }
+                }
+                Ok(Message::End) => panic!("an end mark nobody sent"),
                 Err(RecvTimeoutError::Timeout) => panic!("no {what} started; saw {seen:?}"),
                 Err(RecvTimeoutError::Disconnected) => panic!("the reports ended"),
-            };
-            let started = Started::parse(&line).unwrap_or_else(|| panic!("a report: {line:?}"));
-            let found = wanted(&started);
-            seen.push(started);
-            if found {
-                return seen;
             }
         }
     }
 
-    /// Every git reported since the last drain: the FIFO keeps order, so
-    /// all reports written before the test's end mark come before it.
-    fn drain(&mut self) -> Vec<Started> {
-        writeln!(self.mark, "end").unwrap();
+    /// Every git reported since the last drain, and every fork their
+    /// filters notified. A socket's datagrams keep their order, so every
+    /// report sent before the test's end mark comes before it; a fork is
+    /// recorded before it is let go on, so every fork of a git that has
+    /// exited is.
+    fn drain(&mut self) -> (Vec<Started>, Vec<Fork>) {
+        UnixDatagram::unbound()
+            .unwrap()
+            .send_to(END, &self.socket)
+            .unwrap();
         let mut seen = Vec::new();
-        loop {
-            let line = self.lines.recv_timeout(HANG).expect("the end mark");
-            if line == "end" {
-                return seen;
+        while let Message::Started(started) = self.lines.recv_timeout(HANG).expect("the end mark") {
+            seen.push(started);
+        }
+        let forks = std::mem::take(&mut *self.forks.lock().unwrap_or_else(PoisonError::into_inner));
+        (seen, forks)
+    }
+}
+
+/// The reports' reader: each datagram is a report with its git's listener,
+/// whose notifications a thread of its own answers, or the end mark.
+fn read_reports(receiver: &UnixDatagram, tx: &Sender<Message>, forks: &Arc<Mutex<Vec<Fork>>>) {
+    loop {
+        let (data, listener) = receive(receiver).expect("a report");
+        if data == END {
+            if tx.send(Message::End).is_err() {
+                return;
             }
-            seen.push(Started::parse(&line).unwrap_or_else(|| panic!("a report: {line:?}")));
+            continue;
+        }
+        let line = String::from_utf8(data).expect("a report's text");
+        let started = Started::parse(&line).unwrap_or_else(|| panic!("a report: {line:?}"));
+        let listener = listener.unwrap_or_else(|| panic!("a report without its filter: {line:?}"));
+        let (git, git_pid, forks) = (started.named(), started.pid, Arc::clone(forks));
+        std::thread::spawn(move || answer(&listener, &git, git_pid, &forks));
+        if tx.send(Message::Started(started)).is_err() {
+            return;
         }
     }
 }
 
-/// What forked, once every git has exited: each reported git that the
-/// engine did not start itself, holding the lease, and each process the
-/// subreaper inherited, named by the git it was started under. The
-/// inherited ones are killed and reaped.
-fn forks(started: &[Started]) -> Vec<String> {
+/// One datagram and the descriptor it carries, if any.
+fn receive(socket: &UnixDatagram) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
+    let mut data = vec![0u8; 1 << 16];
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr().cast(),
+        iov_len: data.len(),
+    };
+    // SAFETY: CMSG_SPACE computes a size.
+    let space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: a zeroed msghdr is valid; its buffers outlive the recvmsg,
+    // and a descriptor the kernel passed is this process's to own.
+    unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &raw mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = space as _;
+        let read = libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC);
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        assert_eq!(message.msg_flags & libc::MSG_TRUNC, 0, "a report too long");
+        data.truncate(read as usize);
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        let fd = (!header.is_null()
+            && (*header).cmsg_level == libc::SOL_SOCKET
+            && (*header).cmsg_type == libc::SCM_RIGHTS)
+            .then(|| {
+                OwnedFd::from_raw_fd(
+                    libc::CMSG_DATA(header)
+                        .cast::<libc::c_int>()
+                        .read_unaligned(),
+                )
+            });
+        Ok((data, fd))
+    }
+}
+
+/// Answers the notifications of `git`'s filter, until no process is under
+/// it: each fork is recorded, then let go on.
+fn answer(listener: &OwnedFd, git: &str, git_pid: u32, forks: &Mutex<Vec<Fork>>) {
+    loop {
+        let mut poll = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, this stack value.
+        if unsafe { libc::poll(&raw mut poll, 1, -1) } < 0 {
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted
+            );
+            continue;
+        }
+        if poll.revents & libc::POLLIN == 0 {
+            return;
+        }
+        // SAFETY: a zeroed seccomp_notif, as the kernel requires, which
+        // the ioctl fills.
+        let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        // SAFETY: the listener's ioctl with its own struct.
+        if unsafe {
+            libc::ioctl(
+                listener.as_raw_fd(),
+                libc::SECCOMP_IOCTL_NOTIF_RECV,
+                &raw mut notif,
+            )
+        } < 0
+        {
+            // ENOENT: the caller died before the test read it.
+            continue;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", notif.pid))
+            .map_or_else(|_| "?".to_owned(), |c| c.trim_end().to_owned());
+        let call = match i64::from(notif.data.nr) {
+            libc::SYS_clone => "clone",
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_fork => "fork",
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_vfork => "vfork",
+            _ => "a fork",
+        };
+        forks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Fork {
+                git: git.to_owned(),
+                git_pid,
+                pid: notif.pid,
+                comm,
+                call,
+            });
+        let mut response = libc::seccomp_notif_resp {
+            id: notif.id,
+            val: 0,
+            error: 0,
+            flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32,
+        };
+        // SAFETY: the listener's ioctl with its own struct. ENOENT: the
+        // caller died meanwhile.
+        unsafe {
+            libc::ioctl(
+                listener.as_raw_fd(),
+                libc::SECCOMP_IOCTL_NOTIF_SEND,
+                &raw mut response,
+            );
+        }
+    }
+}
+
+/// What forked, once every git has exited: each fork a filter notified;
+/// each reported git that the engine did not start itself, holding the
+/// lease; and each process the subreaper inherited. The inherited ones are
+/// killed and reaped.
+fn found(started: &[Started], forks: &[Fork]) -> Vec<String> {
     let me = std::process::id();
     let by_pid: BTreeMap<u32, &Started> = started.iter().map(|s| (s.pid, s)).collect();
     let name = |pid: u32| {
@@ -253,16 +399,22 @@ fn forks(started: &[Started]) -> Vec<String> {
             .get(&pid)
             .map_or_else(|| format!("process {pid}"), |s| s.named())
     };
-    let mut found = Vec::new();
+    let mut found: Vec<String> = forks
+        .iter()
+        .map(|f| {
+            let who = if f.pid == f.git_pid {
+                "it".to_owned()
+            } else {
+                format!("process {} ({}) under it", f.pid, f.comm)
+            };
+            format!(
+                "{} (pid {}) forked: {who} called {}",
+                f.git, f.git_pid, f.call
+            )
+        })
+        .collect();
     for s in started {
-        if s.under != 0 {
-            found.push(format!(
-                "{} forked: it ran {} (pid {})",
-                name(s.under),
-                s.named(),
-                s.pid
-            ));
-        } else if s.parent != me {
+        if s.parent != me {
             found.push(format!(
                 "{} (pid {}) was started by {}, not the engine",
                 s.named(),
@@ -278,20 +430,14 @@ fn forks(started: &[Started]) -> Vec<String> {
         }
     }
     for pid in children() {
-        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-        let under = environ
-            .split(|b| *b == 0)
-            .filter_map(|v| v.strip_prefix(format!("{UNDER}=").as_bytes()))
-            .find_map(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok());
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         let comm = stat
             .split_once(" (")
             .and_then(|(_, rest)| rest.rsplit_once(')'))
             .map_or("?", |(comm, _)| comm);
-        found.push(match under {
-            Some(git) => format!("{} forked: process {pid} ({comm}) outlived it", name(git)),
-            None => format!("process {pid} ({comm}) outlived the git that started it"),
-        });
+        found.push(format!(
+            "process {pid} ({comm}) outlived the git that started it"
+        ));
         // SAFETY: kill and waitpid of a child of this process.
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGKILL);
@@ -331,10 +477,12 @@ fn put(v: &mut TreeActor, path: &str, bytes: &[u8]) {
 /// rewrite's alignment, `diff`); a repack's roll-up (`pack-objects`,
 /// `multi-pack-index write`) and the expiry at the run after it; a file git
 /// streams checked out into a fork (`cat-file blob`), whose change lands
-/// beside one of the root's; then a reopen's recovery (`cat-file
-/// --batch-check`, `rev-list`, `log`) and a read. Returns every git
-/// reported.
-fn a_volumes_life(watch: &mut Watch, state: &Path) -> Vec<Started> {
+/// beside one of the root's, and the fork's sync to that landing (`merge-base
+/// --is-ancestor`);
+/// a reopen's recovery (`cat-file --batch-check`, `rev-list`, `log`) and a
+/// read; then `verify_flagged` on the closed volume (`for-each-ref`).
+/// Returns every git reported and every fork.
+fn a_volumes_life(watch: &mut Watch, state: &Path) -> (Vec<Started>, Vec<Fork>) {
     let mut v = new_actor(state);
     put(&mut v, "a", b"one\ntwo\nthree\n");
     v.settle().unwrap();
@@ -370,6 +518,11 @@ fn a_volumes_life(watch: &mut Watch, state: &Path) -> Vec<Started> {
     v.settle().unwrap();
     assert_eq!(v.take_next(TreeId::Root).unwrap(), Took::Taken);
     v.settle().unwrap();
+    // The fork's sync to the root's landing: whether the root's head is in
+    // the fork's history.
+    while v.take_next(fork).unwrap() == Took::Taken {}
+    v.settle().unwrap();
+    assert_eq!(v.read(fork, "a").unwrap(), b"zero\none\n2\nthree\nfour\n");
     drop(v);
     let v = reopen(state);
     assert_eq!(
@@ -377,20 +530,33 @@ fn a_volumes_life(watch: &mut Watch, state: &Path) -> Vec<Started> {
         b"zero\none\n2\nthree\nfour\n"
     );
     drop(v);
-    seen.extend(watch.drain());
-    seen
+    agentfs_engine::tree_actor::verify_flagged(
+        state,
+        &agentfs_contracts::pod::PodContext::default(),
+        None,
+    )
+    .unwrap();
+    let (more, forks) = watch.drain();
+    seen.extend(more);
+    (seen, forks)
 }
 
 /// Every git the engine runs as a holder of the lease is one process: none
-/// runs git, none leaves a process behind, and each holds the lease.
+/// forks, none leaves a process behind, and each holds the lease.
 #[test]
 fn no_git_the_engine_runs_forks() {
     let mut watch = watch();
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path().join("state");
-    watch.arm(&state.join("actor.lock"), "");
-    let started = a_volumes_life(&mut watch, &state);
+    watch.arm(&state.join("actor.lock"), None);
+    let (started, forks) = a_volumes_life(&mut watch, &state);
     let covered: BTreeSet<String> = started.iter().map(Started::named).collect();
+    let found = found(&started, &forks);
+    assert!(
+        found.is_empty(),
+        "{}\n(covered: {covered:?})",
+        found.join("\n")
+    );
     for wanted in [
         "git init",
         "git fast-import",
@@ -399,23 +565,19 @@ fn no_git_the_engine_runs_forks() {
         "git pack-objects",
         "git multi-pack-index write",
         "git multi-pack-index expire",
+        "git merge-base --is-ancestor",
         "git cat-file",
         "git rev-list",
         "git log",
+        "git for-each-ref",
     ] {
         assert!(covered.contains(wanted), "{wanted} never ran: {covered:?}");
     }
-    let forks = forks(&started);
-    assert!(
-        forks.is_empty(),
-        "{}\n(covered: {covered:?})",
-        forks.join("\n")
-    );
 }
 
 /// The check fails when a git forks, and names it: a `git fast-import`
-/// that runs git, and one that leaves a process behind (the wrapper's own
-/// fork, as the git's).
+/// that runs a short-lived program by absolute path, a git by absolute
+/// path, and one that outlives it.
 #[test]
 fn a_git_that_forks_is_found() {
     let mut watch = watch();
@@ -423,18 +585,27 @@ fn a_git_that_forks_is_found() {
     let state = tmp.path().join("state");
     watch.arm(
         &state.join("actor.lock"),
-        "case \" $* \" in *' fast-import '*) git version >/dev/null; /bin/sleep 600 </dev/null >/dev/null 2>&1 & ;; esac",
+        Some((
+            "fast-import",
+            "#!/bin/sh\n\
+             /bin/true\n\
+             '{git}' version >/dev/null\n\
+             /bin/sleep 600 </dev/null >/dev/null 2>&1 &\n\
+             exec '{git}' \"$@\"\n",
+        )),
     );
     let mut v = new_actor(&state);
     put(&mut v, "a", b"a\n");
     v.settle().unwrap();
     drop(v);
-    let forks = forks(&watch.drain());
-    let ran = forks
+    let (started, forks) = watch.drain();
+    let found = found(&started, &forks);
+    let by_fast_import = found
         .iter()
-        .any(|f| f.starts_with("git fast-import forked: it ran git version"));
-    let left = forks.iter().any(|f| {
-        f.starts_with("git fast-import forked: process ") && f.ends_with("(sleep) outlived it")
-    });
-    assert!(ran && left, "{forks:?}");
+        .filter(|f| f.starts_with("git fast-import (pid ") && f.contains(" forked: it called "))
+        .count();
+    let left = found
+        .iter()
+        .any(|f| f.ends_with("(sleep) outlived the git that started it"));
+    assert!(by_fast_import >= 3 && left, "{found:?}");
 }

@@ -290,3 +290,9 @@ The full entries are in `.claude/errata.md` ("exit 3 frees the volume, review fi
    pid, parent and arguments and execs the real git; and the test process as a child subreaper). The
    cost "a future one that did fails loudly" becomes "fails that test". Half (1), the one spawn gate and
    its checks, stands.
+
+6. Erratum 5's test, "a `git` wrapper ... and the test process as a child subreaper": that pair missed a
+   short-lived fork and a git run by absolute path. The wrapper is now the test-built binary
+   `agentfs-no-fork-git`, whose seccomp filter (the test's only) notifies the test of every fork, which it
+   records and lets go on. `merge-base` and `for-each-ref` are on the tested path; `TreeGit::head` is a
+   test build's only (.claude/errata.md, 2026-11-29, "the no-fork test sees every fork").

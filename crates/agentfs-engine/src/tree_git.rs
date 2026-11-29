@@ -602,7 +602,9 @@ impl TreeGit {
         &self.path
     }
 
-    /// Return a reference's value, or None when it does not exist.
+    /// Return a reference's value, or None when it does not exist. Test
+    /// builds only: the engine reads its refs through `list_refs`.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn head(&self, name: &str) -> Result<Option<Oid>> {
         self.run(&["check-ref-format", name], None, true)?;
         let mut cmd = self.command(true);
