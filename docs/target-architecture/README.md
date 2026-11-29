@@ -44,6 +44,7 @@ Smaller slices, one page each:
 | Moving every launcher onto the tree views and deleting the recording engine: milestones M4, M5, M6 and M9 (M1, M2, M3, M7 and M8 are built), the baseline (the first Hermes deploy, on a CSI volume claim), the deferred extras | [One engine](future/one-engine.md) |
 | Cutting the tree actor into six modules | [Module cut](future/module-cut.md) |
 | The name the root is published under, apart from its identity | [Root branch name](future/root-branch-name.md) |
+| M4's gate: the published name's key, a rename, each volume's prefix, whether a volume's name may change | [M4's gate](future/m4-published-name-gate.md) |
 | Transactions | [Transactions](future/transactions.md) |
 | Nested forks on trees | [Nested forks](future/nested-forks.md) |
 | Telemetry export from the tree views | [Tree-view telemetry](future/tree-view-telemetry.md) |

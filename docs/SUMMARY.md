@@ -77,6 +77,7 @@
   - [One engine](target-architecture/future/one-engine.md)
   - [Module cut](target-architecture/future/module-cut.md)
   - [Root branch name](target-architecture/future/root-branch-name.md)
+  - [M4's gate](target-architecture/future/m4-published-name-gate.md)
   - [Transactions](target-architecture/future/transactions.md)
   - [Nested forks](target-architecture/future/nested-forks.md)
   - [Tree-view telemetry](target-architecture/future/tree-view-telemetry.md)
