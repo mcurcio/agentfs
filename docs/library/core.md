@@ -339,6 +339,24 @@ child process spawned by any thread shares an open file from its fork until
 its exec, and a lock released only by closing would stay held for that whole
 window. Nothing else in agentfs calls `flock`: `clippy.toml` disallows it.
 
+`agentfs_os::inherited_lock::InheritedLock` wraps a `FileLock` that the
+holder shares with the child processes it starts. Its file is private: a
+child gets the lock only through `spawn_with(&mut command, spawner)`, which
+keeps the lock's descriptor open across the child's exec and registers the
+child by a pidfd. Before its exec the child also gets SIGKILL when the
+starting thread ends (`PR_SET_PDEATHSIG`). `end_children()` (SIGKILL to each
+registered child, then a wait for its exit that leaves it for its starter to
+reap) leaves no process but the holder on the lock, provided no child started
+a process of its own: a grandchild shares the lock's open file unregistered,
+and nothing in the type stops a child from forking. A caller that needs the
+guarantee starts only children that do not fork; the tree engine's tests prove
+it of its git children ([agentfs-engine](engine.md)). A spawn after the end
+is refused with `ENOTCONN`, and a drop ends the children before it unlocks.
+`inherited_lock::exited(pid)` is the same wait without a reap for one child. A process started any
+other way still shares every open file of its parent, this lock's among
+them, from its fork to its exec: the lock is free at the holder's exit once
+no such start is in flight.
+
 `lock::StateLock::acquire(&state, "command", wait)` takes the
 state-area lock, `meta/lock`. It is exclusive and the kernel releases it
 when the holder exits, even after `kill -9`. The file also holds a one-line
