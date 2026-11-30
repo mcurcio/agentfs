@@ -1,7 +1,7 @@
 //! The trigger of every tracked file today: a save at a write-open's
 //! release, nothing at any other event.
 
-use super::{Closed, Due, Renamed, Synced, Trigger, Unlinked, Write};
+use super::{Closed, Due, Renamed, Synced, Trigger, Truncated, Unlinked, Write};
 use crate::sealed::Sealed;
 
 /// [`super::When::Close`]'s trigger: [`Trigger::closed`] gives
@@ -16,6 +16,10 @@ impl Trigger for AtClose {
     type State = ();
 
     fn writing(&self, _: &mut (), _: &Write<'_>) -> Due {
+        unimplemented!("slice R1")
+    }
+
+    fn truncated(&self, _: &mut (), _: &Truncated<'_>) -> Due {
         unimplemented!("slice R1")
     }
 

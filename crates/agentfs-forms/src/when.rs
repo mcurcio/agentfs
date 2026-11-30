@@ -4,6 +4,13 @@
 //! consumer of a [`Due`]. Pure and total, so no error union: a trigger never
 //! appends, copies, fsyncs, reads bytes or locks
 //! (docs/target-architecture/future/storage-forms.md).
+//!
+//! Each event is asked at a fixed moment of its call, stated on its method:
+//! before the call changes the file ([`Trigger::writing`]) or after its
+//! effect and before it returns (every other event). A point is the group's
+//! bytes at the moment it is asked, so the moment is part of the contract: a
+//! `-journal` cut to zero or unlinked is a rollback commit only once it is
+//! gone.
 
 mod at_close;
 
@@ -22,21 +29,28 @@ pub trait Trigger: Sealed {
     /// Per write-open (`AtClose`) or per group (`AtPoints`). In memory only:
     /// after a restart, [`Trigger::recovering`] gives what is due.
     type State: Default;
-    /// Before a write or a truncate of the file.
+    /// Before a write or a truncate changes the file's bytes or length: a
+    /// step due here holds the file as it was (another writer's first write,
+    /// the bytes past the byte trigger).
     fn writing(&self, s: &mut Self::State, w: &Write<'_>) -> Due;
-    /// An fsync, an fdatasync, `msync(MS_SYNC)` or an `O_SYNC` write.
+    /// After a truncate took effect, before the call returns (a `-journal`
+    /// cut to zero is a rollback commit).
+    fn truncated(&self, s: &mut Self::State, t: &Truncated<'_>) -> Due;
+    /// After the file's own sync (an fsync, an fdatasync, `msync(MS_SYNC)` or
+    /// an `O_SYNC` write), before the call returns.
     fn synced(&self, s: &mut Self::State, f: &Synced<'_>) -> Due;
-    /// A write-open's release.
+    /// After a write-open's release, before the call returns.
     fn closed(&self, s: &mut Self::State, c: &Closed<'_>) -> Due;
-    /// An unlink of the file's name.
+    /// After the file's name is gone, before the call returns.
     fn unlinked(&self, s: &mut Self::State, u: &Unlinked<'_>) -> Due;
-    /// A rename of the file's name: into, out of or within its group.
+    /// After a rename of the file's name took effect (into, out of or within
+    /// its group), before the call returns.
     fn renamed(&self, s: &mut Self::State, r: &Renamed<'_>) -> Due;
-    /// A fork made of the tree.
+    /// At a fork's step, before its base is recorded.
     fn forking(&self, s: &mut Self::State) -> Due;
-    /// The volume stopping.
+    /// At the volume's stop, before its last step.
     fn stopping(&self, s: &mut Self::State) -> Due;
-    /// The first event after a restart.
+    /// At the volume's open after a stop that was not clean, before any call.
     fn recovering(&self, s: &mut Self::State) -> Due;
 }
 
@@ -59,14 +73,22 @@ pub enum Written {
     Truncate { to: u64 },
 }
 
-/// A write or a truncate of an object. Slice DB2 adds the facts `AtPoints`
-/// reads (the path and its role in a group); the actor is the only
-/// constructor of every event.
+/// A write or a truncate of an object, before it runs. Slice DB2 adds the
+/// facts `AtPoints` reads (the path and its role in a group); the actor is
+/// the only constructor of every event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Write<'a> {
     pub object: u64,
     pub by: &'a WriterAt,
     pub what: Written,
+}
+
+/// A truncate of an object that took effect: its length is now `to`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Truncated<'a> {
+    pub object: u64,
+    pub by: &'a WriterAt,
+    pub to: u64,
 }
 
 /// An fsync of an object, or a write that syncs.
@@ -99,8 +121,10 @@ pub struct Renamed<'a> {
     pub by: &'a WriterAt,
 }
 
-/// The dispatch's state for one [`When`]: [`Trigger::State`] of the trigger
-/// it names. Slice DB2 adds `Points`.
+/// The dispatch's state for one file or group: [`Trigger::State`] of the
+/// trigger its [`When`] names, so the state is the `When` and the two cannot
+/// disagree. Made once, by [`TriggerState::new`], when a form is placed; a
+/// form never changes while the state lives. Slice DB2 adds `Points`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TriggerState {
     /// [`AtClose`]'s: nothing.
@@ -115,60 +139,72 @@ impl TriggerState {
         let _ = when;
         unimplemented!("slice R1")
     }
+
+    /// The `When` this state is for.
+    ///
+    /// Skeleton: filled by slice R1.
+    pub fn when(&self) -> When {
+        unimplemented!("slice R1")
+    }
 }
 
-/// The one dispatch on [`When`]: each [`Trigger`] method, given the file's
-/// `When` and its state. A state of another `When` is first replaced by
-/// [`TriggerState::new`], so every method is total.
+/// The one dispatch on [`When`]: each [`Trigger`] method, on the trigger the
+/// state names. Total: every state is of one trigger.
 #[derive(Clone, Debug, Default)]
 pub struct Triggers {
     close: AtClose,
 }
 
-/// Skeleton: every method is filled by slice R1.
+/// Skeleton: every method is filled by slice R1. Each is asked at the moment
+/// its [`Trigger`] method states.
 impl Triggers {
     /// The dispatch over every trigger.
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn writing(&self, when: When, s: &mut TriggerState, w: &Write<'_>) -> Due {
-        let _ = (when, s, w, &self.close);
+    pub fn writing(&self, s: &mut TriggerState, w: &Write<'_>) -> Due {
+        let _ = (s, w, &self.close);
         unimplemented!("slice R1")
     }
 
-    pub fn synced(&self, when: When, s: &mut TriggerState, f: &Synced<'_>) -> Due {
-        let _ = (when, s, f);
+    pub fn truncated(&self, s: &mut TriggerState, t: &Truncated<'_>) -> Due {
+        let _ = (s, t);
         unimplemented!("slice R1")
     }
 
-    pub fn closed(&self, when: When, s: &mut TriggerState, c: &Closed<'_>) -> Due {
-        let _ = (when, s, c);
+    pub fn synced(&self, s: &mut TriggerState, f: &Synced<'_>) -> Due {
+        let _ = (s, f);
         unimplemented!("slice R1")
     }
 
-    pub fn unlinked(&self, when: When, s: &mut TriggerState, u: &Unlinked<'_>) -> Due {
-        let _ = (when, s, u);
+    pub fn closed(&self, s: &mut TriggerState, c: &Closed<'_>) -> Due {
+        let _ = (s, c);
         unimplemented!("slice R1")
     }
 
-    pub fn renamed(&self, when: When, s: &mut TriggerState, r: &Renamed<'_>) -> Due {
-        let _ = (when, s, r);
+    pub fn unlinked(&self, s: &mut TriggerState, u: &Unlinked<'_>) -> Due {
+        let _ = (s, u);
         unimplemented!("slice R1")
     }
 
-    pub fn forking(&self, when: When, s: &mut TriggerState) -> Due {
-        let _ = (when, s);
+    pub fn renamed(&self, s: &mut TriggerState, r: &Renamed<'_>) -> Due {
+        let _ = (s, r);
         unimplemented!("slice R1")
     }
 
-    pub fn stopping(&self, when: When, s: &mut TriggerState) -> Due {
-        let _ = (when, s);
+    pub fn forking(&self, s: &mut TriggerState) -> Due {
+        let _ = s;
         unimplemented!("slice R1")
     }
 
-    pub fn recovering(&self, when: When, s: &mut TriggerState) -> Due {
-        let _ = (when, s);
+    pub fn stopping(&self, s: &mut TriggerState) -> Due {
+        let _ = s;
+        unimplemented!("slice R1")
+    }
+
+    pub fn recovering(&self, s: &mut TriggerState) -> Due {
+        let _ = s;
         unimplemented!("slice R1")
     }
 }

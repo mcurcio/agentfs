@@ -26,8 +26,10 @@ use crate::sealed::Sealed;
 /// The "how kept" half of a form. Sealed: [`Lines`]; database groups add
 /// `Pieces` (slice DB2).
 pub trait Store: Sealed {
-    /// The bytes a point copies for these written ranges (pieces: rounded
-    /// out to whole pieces).
+    /// The bytes a point copies for these written ranges: pieces round them
+    /// out to whole pieces; lines copies them as they are. Every store
+    /// answers, since any trigger may pair with any store (a lines file at
+    /// points is a form the contracts admit, though none is built).
     fn extent(&self, written: &Ranges) -> Ranges;
 
     /// The file's value after step `event`, from the recorded bytes `after`
