@@ -19,6 +19,7 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs-csi` | library and binary | The CSI driver: `agentfs-csi`, one per node beside csi-provisioner, which makes each claim's tree volume with `agentfs init` and supervises one `agentfs host` per volume in use on the node, each pod's view opened on it at the kubelet's target ([csi](csi.md)) |
 | `agentfs-rules` | library | The Rules domain of the tree views, pure: where each new name of a tree lives, recorded or in its untracked area, from the operator's `info/exclude` and `info/attributes` ([trees](trees.md#rules-and-the-untracked-area)). Depends on `gix-ignore` and `gix-attributes` only; both engines and `agentfs-fuse` depend on it |
 | `agentfs-referee` | library | The tree views' landing rules, pure and `no_std` outside its tests: every line, name, metadata and directory rule of a fork and its upstream as a plan (`land`, `sync`, `touches`), the queue's order and locks, and the values they read (event numbers, line versions, file identities, name histories). It reads history only through its `Landed` port. The tree engine is its one user; the crate `agentfs` does not re-export it |
+| `agentfs-forms` | library | The storage forms of the tree views, pure and `no_std` outside its tests: when a tracked file is recorded (the triggers, each answering what is due) and how history keeps it (the stores, over the engine's ports), each a sealed contract with lines as its implementation, and one dispatch on each. A skeleton today: its bodies are built by the slices of [storage forms](target-architecture/future/storage-forms.md). The tree engine is its one user; the crate `agentfs` does not re-export it |
 | `agentfs-align` | library | Git's histogram diff, called one way, for line identity (git-model §7), and the `git` program's isolated environment (`isolated`, with the `PATH` every `git` child gets). It is the lowest crate with no git2, so the model and the line maps run `git` as the engines do. The engines and `agentfs-model` all reach the diff through it, so line identity does not depend on how `git` is called |
 | `agentfs-failpoints` | library | The one registry of failpoints, named places on the durable path where a test build can kill, fail, stall or park the process, and the gates a test drives over FIFOs. In a release build each point is an inlined `Ok(())` |
 | `agentfs-os` | library | The operating-system leaves used outside the recording engine too: advisory file locks, atomic files, confined access to a directory tree, the mount table, the shared-filesystem check, listening Unix sockets, the allocator's arenas. Knows nothing of git, volumes or trees |
@@ -66,14 +67,15 @@ and this table against the workspace manifest.
 | `leaf` | `line-identity`, `leaf` | no | the library | Mechanisms over the operating system, git and the test build's failpoints, which know no domain value and are used outside the recording engine too, so it can be deleted whole |
 | `shared-kernel` | none | no: the host's and views' messages carry std's `PathBuf` | the library | The shared kernel of the domains: values, capabilities, traits, events and ports, with no I/O |
 | `domain` | `shared-kernel` | yes | the library | The pure domains over the shared kernel's ports, and the tree views' rules; no domain depends on another |
-| `landing-rules` | `line-identity`, `shared-kernel` | yes | the library | The tree views' landing rules: how a fork's changes land in its upstream and what a sync shows, pure over the line maps and the shared kernel. The engine carries out their plans; no rank but `engine` and `tests` uses it, so they are not the library's consumer API |
+| `landing-rules` | `line-identity`, `shared-kernel` | yes | the library | The tree views' landing rules: how a fork's changes land in its upstream and what a sync shows, pure over the line maps and the shared kernel. The engine carries out their plans; no rank but `forms`, `engine` and `tests` uses it, so they are not the library's consumer API |
+| `forms` | `line-identity`, `shared-kernel`, `landing-rules` | yes | the library | The storage forms: when a tracked file is recorded and how history keeps it, pure over the engine's ports, giving the landing rules' values. No rank but `engine` and `tests` uses it |
 | `transport` | `leaf`, `shared-kernel` | no | the library | Git remotes behind Replication's `Remote` port: transports, credentials, host keys and the fast-forward claim. Both engines' pushes use it, so it ranks below them; it knows no volume layout |
-| `engine` | `line-identity`, `leaf`, `shared-kernel`, `domain`, `landing-rules`, `transport` | no | the library | What implements the ports and owns the state on disk; no engine depends on another |
+| `engine` | `line-identity`, `leaf`, `shared-kernel`, `domain`, `landing-rules`, `forms`, `transport` | no | the library | What implements the ports and owns the state on disk; no engine depends on another |
 | `service` | `shared-kernel`, `domain`, `transport`, `engine` | no | the library | One volume composed: the domains wired onto the engine's store, the one place a volume is composed, which the binary and the crate `agentfs` both use |
 | `filesystem` | `leaf`, `shared-kernel`, `domain`, `transport`, `engine`, `service`, `filesystem` | no | the filesystem | The FUSE layer and `agentfs-cli`, whose binary `agentfs` is the composition root |
 | `kubernetes` | `leaf`, `shared-kernel`, `engine`, `filesystem` | no | the kubernetes adapter | The CSI driver |
 | `umbrella` | `shared-kernel`, `domain`, `engine`, `service` | no | the library | The crate `agentfs`, consumers' one name for the library: re-exports only, one module for each library of the ranks it uses but the recording engine `agentfs-core`, which `crates/agentfs-repo` checks. No rank uses it, so no package of the workspace depends on it: a workspace crate names each item by the crate that holds it |
-| `tests` | `line-identity`, `leaf`, `shared-kernel`, `domain`, `landing-rules`, `transport`, `engine`, `service`, `filesystem`, `kubernetes`, `tests` | no | none | Packages that exist only for tests: the model, the conformance replay, the metric reader, the repository checks. No other rank uses it |
+| `tests` | `line-identity`, `leaf`, `shared-kernel`, `domain`, `landing-rules`, `forms`, `transport`, `engine`, `service`, `filesystem`, `kubernetes`, `tests` | no | none | Packages that exist only for tests: the model, the conformance replay, the metric reader, the repository checks. No other rank uses it |
 
 ## Module map
 
@@ -90,6 +92,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `audit.rs` | Principals and the audit stamps every row carries (`Audited<T>`), written by the store adapter |
 | `caps.rs` | Capabilities (`LaunchCap`, `ClientCap`) and the one `Minter` a composition root makes |
 | `clients.rs` | The Clients domain's contract: client ids, grants, bindings, errors, events and the `Clients` trait |
+| `forms.rs` | A tracked file's form, Rules' answer for its name (`Form`: when it is recorded, `When`, and how history keeps it, `Keep`), and where a name's bytes are served between steps (`Serving`), the views' only answer |
 | `host.rs` | The view host's control messages, one JSON object per line on `agentfs host`'s standard input and back: the hello, requests (open, close, reconcile, fork create, fork end), replies and refusal kinds |
 | `meta.rs` | An entry's metadata as history records it: its kind (file, link, directory), permission bits (`Perm`, four octal digits, else `NotAPerm`) and owner (`Meta`, compared whole), and what a create or chmod gives (`Attrs`) |
 | `name.rs` | Validated names and labels (volume, pod field, writer, client, launcher, fork key, remote, published name) and the one safe-name rule |
@@ -122,10 +125,23 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `placing.rs` | Where versions go in a file's lines: a landing's applying lines and its joins (R10.4, R10.8), a sync's undecided lines (R10.6, R10.9) |
 | `queue.rs` | Queue and locks: the keys a change holds (`Key`), P1 eligibility and the `Cut` of a prefix sync |
 | `undecided.rs` | A fork's undecided versions and metadata and directory records, through the rules' questions to history (`Landed`, whose error is the caller's) |
-| `values.rs` | A file's merge identity (`MergeFileIdentity`) and its name history (`NameHistory`, `NameVersions`, `NameVersion`) |
+| `values.rs` | A file's merge identity (`MergeFileIdentity`), its value as the rules judge it (`Value`: lines that merge), and its name history (`NameHistory`, `NameVersions`, `NameVersion`) |
 | `verdicts.rs` | Rule 3 for one change, for names and lines alike: each changed version's verdict and its loss so far |
 | `version.rs` | The event number a step is given (`EventNumber`), the line versions it writes (`LineVersion`, `<event>:<index>`, ordered as their text; `NotALineVersion`), a step's new versions in order (`Versions`) and a file's line map (`Lines`) |
 | `whole.rs` | R3e: a change lands whole or not at all; the collisions in their order |
+
+### `agentfs-forms`
+
+| Module | Role |
+|---|---|
+| `lib.rs` | Crate root, `no_std` outside its tests: the storage forms' overview, the seal of their two contracts (a closed set, compiled in) and `Part`, a part of a source image |
+| `ranges.rs` | `Ranges`: one file's byte ranges, sorted, disjoint and joined |
+| `when.rs` | The triggers: `Trigger`, one named method per event (write, sync, close, unlink, rename, fork, stop, recovery), what it makes due (`Due`, recorded only by the actor's `record_due`), the one dispatch on `When` (`Triggers`, `TriggerState`) and `serving`, a form's `Serving` |
+| `when/at_close.rs` | `AtClose`, every tracked file's trigger: a save at a write-open's release, nothing at any other event |
+| `keep.rs` | The stores: `Store` (extent, derive from the recorded bytes only, lay out, remove, check out, bytes, assemble), what a step derives from (`Prior`, `Changed`), `StoreError`, a file's value (`FileValue`: its landing value and the store's own record, `Kept`, both private inside) and the one dispatch on `Keep` (`Stores`) |
+| `keep/leaf.rs` | A file's `lines/` leaf, its one codec for every store (`Leaf`, `encode`, `decode`): today's bytes for lines |
+| `keep/lines.rs` | `Lines`, the lines store: a `files/` blob and a line map, appended or aligned once through the engine's diff |
+| `ports.rs` | The ports a store works through, which the engine implements: the alignment's diff (`Differ`), a commit's entries laid out (`Entries`, at a `Place` in a `Folder`, `BlobId`), a commit read back (`Commit`) and a private checkout (`Checkout`); `PortError`, the engine's error boxed |
 
 ### `agentfs-align`
 

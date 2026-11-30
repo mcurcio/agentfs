@@ -188,6 +188,10 @@ fn ranks() -> Vec<Rank> {
         ("shared-kernel", &[]),
         ("domain", &["shared-kernel"]),
         ("landing-rules", &["line-identity", "shared-kernel"]),
+        (
+            "forms",
+            &["line-identity", "shared-kernel", "landing-rules"],
+        ),
         ("transport", &["leaf", "shared-kernel"]),
         (
             "engine",
@@ -197,6 +201,7 @@ fn ranks() -> Vec<Rank> {
                 "shared-kernel",
                 "domain",
                 "landing-rules",
+                "forms",
                 "transport",
             ],
         ),
@@ -232,6 +237,7 @@ fn ranks() -> Vec<Rank> {
                 "shared-kernel",
                 "domain",
                 "landing-rules",
+                "forms",
                 "transport",
                 "engine",
                 "service",
@@ -245,7 +251,7 @@ fn ranks() -> Vec<Rank> {
     .map(|(name, uses)| Rank {
         name: name.to_owned(),
         uses: uses.iter().map(|u| (*u).to_owned()).collect(),
-        no_std: matches!(name, "domain" | "landing-rules"),
+        no_std: matches!(name, "domain" | "landing-rules" | "forms"),
     })
     .collect()
 }
@@ -2126,6 +2132,7 @@ fn the_pure_ranks_are_no_std() {
         .collect();
     assert!(
         pure.iter().any(|m| m.name == "agentfs-referee")
+            && pure.iter().any(|m| m.name == "agentfs-forms")
             && pure.iter().any(|m| m.name == "agentfs-trees"),
         "the pure libraries read: {:?}: is the scan broken?",
         pure.iter().map(|m| &m.name).collect::<Vec<_>>()

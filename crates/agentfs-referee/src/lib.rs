@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 pub use ancestry::Broken;
 pub use entries::{Cause, Record, with_directories};
 pub use undecided::{Landed, Undecided, ended_files, undecided};
-pub use values::{MergeFileIdentity, NameHistory, NameVersion, NameVersions};
+pub use values::{MergeFileIdentity, NameHistory, NameVersion, NameVersions, Value};
 pub use version::{EventNumber, LineVersion, Lines, NotALineVersion, Versions};
 
 /// Why the landing rules could not decide: the history they were given is

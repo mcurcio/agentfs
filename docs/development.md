@@ -271,7 +271,8 @@ What the checks of the crates, `ci/check-deps.sh` and clippy's bans do not
 read, beside each:
 
 - **Purity** (`the_pure_ranks_are_no_std`, the compiler, and
-  `ci/check-deps.sh`'s `ok   referee alone` and `ok   referee`). A `no_std`
+  `ci/check-deps.sh`'s `ok   referee alone`, `ok   referee` and their
+  `forms` lines). A `no_std`
   crate still calls what its dependencies make `pub`: I/O through a
   dependency's API is not read, but for `agentfs-lines`' I/O half, its `io`
   feature, which `check-deps.sh` refuses in what the landing rules link and
@@ -339,8 +340,9 @@ Every push runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
   set of the binary links, and that the library crate `agentfs` links no
   recording engine, FUSE, OpenTelemetry SDK, TLS or SSH and turns on no
   `test-util` or `failpoints` feature; and that the landing rules
-  (`agentfs-referee`) build alone, without `agentfs-lines`' `io` feature,
-  and link no git, libc, rustix or OpenTelemetry. Then the library as a consumer builds
+  (`agentfs-referee`) and the storage forms (`agentfs-forms`) each build
+  alone, without `agentfs-lines`' `io` feature, and link no git, libc,
+  rustix or OpenTelemetry. Then the library as a consumer builds
   it, without `test-util`: clippy of `agentfs-engine`, `agentfs-service`
   and `agentfs`'s libraries, and `agentfs`'s doctest.
 - **test:** the workspace tests under nextest's `ci` profile, then the

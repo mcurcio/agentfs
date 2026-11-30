@@ -1,6 +1,6 @@
 //! The values the landing rules read beside line versions: a file's merge
-//! identity and its name history (docs/target-architecture/git-model.md §7;
-//! docs/library/referee.md).
+//! identity, its value and its name history
+//! (docs/target-architecture/git-model.md §7; docs/library/referee.md).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -9,7 +9,32 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, EventNumber, Result};
+use crate::{Error, EventNumber, Lines, Result};
+
+/// A file's value as the landing rules judge it: lines that merge line by
+/// line (docs/target-architecture/future/storage-forms.md). Stored under its
+/// kind's key, `"lines": ...`, so a file's JSON keeps today's bytes. Database
+/// groups add `Opaque`, one version won or lost whole, in slice DB2
+/// (`.claude/handoff/forms-pages.md`).
+///
+/// Skeleton: `File` takes it in slice R2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Value<L = Lines> {
+    /// Merged line by line, as today.
+    Lines(L),
+}
+
+impl Value {
+    /// R6.1's fast-forward test: the same content, any ancestry (lines: the
+    /// same runs, whatever each version was written over).
+    ///
+    /// Skeleton: filled by slice R2.
+    pub fn shows_the_same(&self, other: &Self) -> bool {
+        let _ = other;
+        unimplemented!("slice R2")
+    }
+}
 
 // Merge identity follows an atomic replacement; the object number follows an
 // open handle. Keep the types distinct even though both are allocated from

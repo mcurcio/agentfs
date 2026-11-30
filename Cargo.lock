@@ -250,6 +250,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-forms"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+ "agentfs-lines",
+ "agentfs-referee",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "agentfs-fuse"
 version = "0.1.0"
 dependencies = [

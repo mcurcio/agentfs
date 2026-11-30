@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 exclude = ["vendor/fuser"]
-members = ["crates/agentfs-align", "crates/agentfs-lines", "crates/agentfs-failpoints", "crates/agentfs-os", "crates/agentfs-git", "crates/agentfs-rules", "crates/agentfs-referee", "crates/agentfs-contracts", "crates/agentfs-volume", "crates/agentfs-clients", "crates/agentfs-trees", "crates/agentfs-replication", "crates/agentfs-transport", "crates/agentfs-engine", "crates/agentfs-core", "crates/agentfs-service", "crates/agentfs", "crates/agentfs-fuse", "crates/agentfs-cli", "crates/agentfs-csi", "crates/agentfs-model", "crates/agentfs-conformance", "crates/agentfs-test-metrics", "crates/agentfs-repo"]
+members = ["crates/agentfs-align", "crates/agentfs-lines", "crates/agentfs-failpoints", "crates/agentfs-os", "crates/agentfs-git", "crates/agentfs-rules", "crates/agentfs-referee", "crates/agentfs-forms", "crates/agentfs-contracts", "crates/agentfs-volume", "crates/agentfs-clients", "crates/agentfs-trees", "crates/agentfs-replication", "crates/agentfs-transport", "crates/agentfs-engine", "crates/agentfs-core", "crates/agentfs-service", "crates/agentfs", "crates/agentfs-fuse", "crates/agentfs-cli", "crates/agentfs-csi", "crates/agentfs-model", "crates/agentfs-conformance", "crates/agentfs-test-metrics", "crates/agentfs-repo"]
 
 [workspace.package]
 # The product's one version, which every published package takes: it is
@@ -27,13 +27,14 @@ ranks = [
     { name = "shared-kernel", uses = [] },
     { name = "domain", uses = ["shared-kernel"], no_std = true },
     { name = "landing-rules", uses = ["line-identity", "shared-kernel"], no_std = true },
+    { name = "forms", uses = ["line-identity", "shared-kernel", "landing-rules"], no_std = true },
     { name = "transport", uses = ["leaf", "shared-kernel"] },
-    { name = "engine", uses = ["line-identity", "leaf", "shared-kernel", "domain", "landing-rules", "transport"] },
+    { name = "engine", uses = ["line-identity", "leaf", "shared-kernel", "domain", "landing-rules", "forms", "transport"] },
     { name = "service", uses = ["shared-kernel", "domain", "transport", "engine"] },
     { name = "filesystem", uses = ["leaf", "shared-kernel", "domain", "transport", "engine", "service", "filesystem"] },
     { name = "kubernetes", uses = ["leaf", "shared-kernel", "engine", "filesystem"] },
     { name = "umbrella", uses = ["shared-kernel", "domain", "engine", "service"] },
-    { name = "tests", uses = ["line-identity", "leaf", "shared-kernel", "domain", "landing-rules", "transport", "engine", "service", "filesystem", "kubernetes", "tests"] },
+    { name = "tests", uses = ["line-identity", "leaf", "shared-kernel", "domain", "landing-rules", "forms", "transport", "engine", "service", "filesystem", "kubernetes", "tests"] },
 ]
 
 [patch.crates-io]
