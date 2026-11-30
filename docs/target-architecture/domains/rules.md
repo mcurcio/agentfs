@@ -59,13 +59,14 @@ pub enum Visibility {
 
 | Setting | Values | Default (design choice) |
 |---|---|---|
-| `agentfs.group` | a group kind name (`sqlite`: `""`, `-wal`, `-journal`; never `-shm`) | none (a group of one) |
+| `agentfs.group` | a group kind name (`sqlite`: `""`, `-wal`, `-journal`, `-mj*` super-journals; never `-shm`) | none (a group of one) |
 | `agentfs.maxSize` | a size, enforced at the write call | unset |
 | `agentfs.store`, `filter=lfs` | store hints | git's |
 | profiles | name, base, hide patterns | `everything`, `recordable` |
 
 A group is recorded, shown and hidden whole: a save that would record a member without the rest is refused
-(`GroupMemberSkipped`).
+(`GroupMemberSkipped`). How a tree volume records, lands and syncs a group is proposed in
+[database groups](../future/database-groups.md).
 
 ## 3. Rule-set versions, tree rule files, bare repositories
 

@@ -18,4 +18,4 @@ writer trailer, so that no commit holds two writers and the history says who did
 
 - Whether a patch waits until nothing is attached (the existing queue's rule) or lands live: see
   [landing approvals and timing](landing-approvals.md) and [live landing](live-landing.md).
-- How a restore interacts with a file held open ([files changed while open](files-open-groups.md)).
+- How a restore interacts with a file held open ([database groups](database-groups.md)).
