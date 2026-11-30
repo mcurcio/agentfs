@@ -83,6 +83,7 @@
   - [Landing approvals](target-architecture/future/landing-approvals.md)
   - [Integrator patches](target-architecture/future/integrator-patches.md)
   - [Database groups](target-architecture/future/database-groups.md)
+  - [Storage forms](target-architecture/future/storage-forms.md)
   - [Large and binary files](target-architecture/future/large-and-binary-files.md)
   - [Space limits](target-architecture/future/space-limits.md)
   - [Line map and renames](target-architecture/future/line-map-and-renames.md)

@@ -110,17 +110,11 @@ transaction, so R5.5 never stages part of a group.
 | The recording engine's [fsync class](../../recording.md#files-changed-in-place-the-fsync-class) | groups copied at one instant, in CI against SQLite | its lines and kinds; not its timer or mount-wide hold |
 | [LiteFS](https://fly.io/docs/litefs/how-it-works/) | a FUSE filesystem sees a rollback commit at the journal's deletion; keeping changed pages is cheap | that trigger; git's blobs as its LTX files |
 
-## Where each storage form lives (design choice)
+## Where each storage form lives
 
-How a file is stored is decided once, by Rules, from the operator's `info/attributes` when the name is made:
-never from a file's content or size, and never re-decided elsewhere. Rules' `Placement::Tracked` gains the form,
-`Form::Lines` (every tracked file today) or `Form::Pieces { group, role }`. Each form is one module behind one
-trait in the tree engine, `history::form` (`lines.rs`, `pieces.rs`), which owns all four things that differ:
-the save or point it records, the commit entries it writes, the bytes it reads back, and what verification checks.
-The landing rules take only the unit a form gives: lines that merge, or a whole version that one side wins. One
-`match` on `Form` dispatches; no other module tests whether a path is a member, and an `agentfs-repo` source check
-keeps the `pieces/` paths and `Form::Pieces` inside those modules. A later form (a large file in place, from
-[large and binary files](large-and-binary-files.md)) is a third module and a third `Form` arm, nothing more.
+A member is a second implementation of the recording layer's interfaces: a trigger that makes points and a store
+that keeps pieces. Lines is moved behind the same interfaces first. The interfaces, and how they change slices 2 and 3
+below, are in [storage forms](storage-forms.md).
 
 ## Design rules (design choices)
 
