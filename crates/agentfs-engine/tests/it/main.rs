@@ -40,5 +40,6 @@ mod tree_pending_saves;
 mod tree_replace;
 mod tree_rules;
 mod tree_store;
+mod tree_take_objects;
 mod tree_untrack;
 mod tree_verify;
