@@ -611,8 +611,8 @@ evidence. CI scripts judge the build:
   sets up buildx or creates a kind cluster around these helpers, or a job
   that pulls without the action. The examples and charts users run keep
   Docker Hub as their default.
-- **Outside tools have one home each, and neither kind's release download
-  nor the runner's third-party apt sources can fail CI.** Debian packages come from
+- **Outside tools have one home each, and neither kind's nor mdBook's
+  release download nor the runner's third-party apt sources can fail CI.** Debian packages come from
   [`ci/apt-install.sh`](../ci/apt-install.sh) `<packages>`, which runs
   `apt-get update` and `apt-get install` against the runner's Ubuntu
   archive alone (`/etc/apt/sources.list.d/ubuntu.sources`), never the
@@ -634,19 +634,33 @@ evidence. CI scripts judge the build:
   so a runner image without Go breaks it in the open, not in an outage. kubectl has no fallback, because
   its main package is in `k8s.io/kubernetes`, which `go install` cannot
   build; the cache is what shelters it from dl.k8s.io. A bad checksum
-  always fails. A test (`ci_installs_outside_tools_through_their_homes`)
+  always fails. mdBook comes from
+  [`ci/install-mdbook.sh`](../ci/install-mdbook.sh), the one home of its
+  version and SHA-256, in the same pattern: docs.yml's book job restores
+  the release tarball from the Actions cache under a key made of those
+  pins (`ci/install-mdbook.sh --cache-key`) and saves it only when it is
+  the pinned tarball; when GitHub refuses the release, the script builds
+  mdBook at the same version with `cargo install --locked` from
+  crates.io, which checks every crate against the crates.io index's
+  checksum and mdBook's published `Cargo.lock` in place of the release's
+  SHA-256, and raises a warning. That build takes minutes, not seconds,
+  and is not cached, so it runs again on each refused cold-cache run.
+  docs.yml's `book-fallback` job drills it on every run.
+  A test (`ci_installs_outside_tools_through_their_homes`)
   refuses `apt-get`, `apt` or `aptitude` outside `ci/apt-install.sh`
   (lines a shell reads from a heredoc included), a kind or kubectl
-  download outside `ci/install-kind.sh`, a workflow that runs the script
+  download outside `ci/install-kind.sh`, an mdBook download or `cargo
+  install mdbook` outside `ci/install-mdbook.sh`, a workflow that runs the script
   without the action, and a heredoc that never ends, which would hide the
   lines after it. Other outside hosts can still fail a job when they
   refuse, with no cache or fallback yet: dl.k8s.io for kubectl on a cache
   miss; get.helm.sh through `azure/setup-helm`; GitHub releases for
-  Prometheus, helm-docs, resvg, mdBook and the tools
+  Prometheus, helm-docs, resvg and the tools
   `taiki-e/install-action` fetches; kernel.org for git on a cache miss of
   the pinned-git action; raw.githubusercontent.com in
   `ci/install-replay-log.sh`; proxy.golang.org and sum.golang.org for
-  csi-sanity and for kind's fallback itself; Docker Hub's mirror for
+  csi-sanity and for kind's fallback itself; crates.io for mdBook's
+  fallback; Docker Hub's mirror for
   images; and the Python packages of chart-testing. The next refusal
   among them extends this pattern to its host.
 - **The image is published after the kind jobs pass.** The `image`

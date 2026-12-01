@@ -30,6 +30,7 @@
 # Add <dir>/bin to PATH yourself.
 
 set -euo pipefail
+. "$(dirname "$0")/lib.sh"
 
 # kind v0.33.0 (https://github.com/kubernetes-sigs/kind/releases/tag/v0.33.0)
 # and its default node image, Kubernetes v1.37.0; kubectl of the same minor.
@@ -41,28 +42,6 @@ KUBECTL_SHA256=6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f
 
 KIND_URL=${KIND_URL:-https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64}
 KUBECTL_URL=https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl
-
-# have <sha256> <file>: the file is there with that SHA-256.
-have() {
-  [ -f "$2" ] && echo "$1  $2" | sha256sum -c --status - 2>/dev/null
-}
-
-# download <url> <file> <sha256>: fails when the host refuses; exits when
-# what it sent has another SHA-256. Nothing unchecked is left at <file>.
-download() {
-  rm -f "$2.part"
-  if ! curl -fsSL --retry 4 --retry-all-errors -o "$2.part" "$1" >&2; then
-    rm -f "$2.part"
-    return 1
-  fi
-  if ! echo "$3  $2.part" | sha256sum -c --quiet - >&2; then
-    rm -f "$2.part"
-    echo "$1: not the pinned SHA-256 $3" >&2
-    exit 1
-  fi
-  chmod 0755 "$2.part"
-  mv "$2.part" "$2"
-}
 
 # go_program: the runner's go, or the newest one in its tool cache.
 go_program() {
@@ -98,7 +77,7 @@ case "${1:-}" in
     ;;
   --verified)
     dir=${2:?install directory}
-    have "$KIND_SHA256" "$dir/bin/kind" && have "$KUBECTL_SHA256" "$dir/bin/kubectl" &&
+    have_sha256 "$KIND_SHA256" "$dir/bin/kind" && have_sha256 "$KUBECTL_SHA256" "$dir/bin/kubectl" &&
       [ "$(ls -A "$dir/bin")" = "$(printf 'kind\nkubectl')" ]
     exit
     ;;
@@ -107,16 +86,16 @@ esac
 dir=${1:?install directory}
 mkdir -p "$dir/bin"
 
-if ! have "$KIND_SHA256" "$dir/bin/kind"; then
-  if ! download "$KIND_URL" "$dir/bin/kind" "$KIND_SHA256"; then
+if ! have_sha256 "$KIND_SHA256" "$dir/bin/kind"; then
+  if ! download_pinned "$KIND_URL" "$dir/bin/kind" "$KIND_SHA256"; then
     echo "$KIND_URL refused; building kind from Go's module proxy instead" >&2
     [ -z "${GITHUB_ACTIONS:-}" ] ||
       echo "::warning title=install-kind.sh::the kind release download was refused; kind was built from Go's module proxy" >&2
     build_kind "$dir/bin"
   fi
 fi
-if ! have "$KUBECTL_SHA256" "$dir/bin/kubectl"; then
-  download "$KUBECTL_URL" "$dir/bin/kubectl" "$KUBECTL_SHA256" ||
+if ! have_sha256 "$KUBECTL_SHA256" "$dir/bin/kubectl"; then
+  download_pinned "$KUBECTL_URL" "$dir/bin/kubectl" "$KUBECTL_SHA256" ||
     { echo "$KUBECTL_URL refused" >&2; exit 1; }
 fi
 

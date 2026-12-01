@@ -128,7 +128,7 @@ docker run --rm -v "$PWD":/src -w /src agentfs-dev sh -c '
   [ $s = 0 ] && ! grep -q WARN /tmp/mdbook.log'
 ```
 
-The output goes to `target/book`. CI checks the tarball's sha256 (`.github/workflows/docs.yml`); this
+The output goes to `target/book`. CI checks the tarball's sha256 (`ci/install-mdbook.sh`); this
 local build does not.
 
 A sweep's seeds are every seed in `1..=n`, and the regression seeds a measured cover, never a set picked because it

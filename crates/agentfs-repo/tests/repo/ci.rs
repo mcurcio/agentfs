@@ -258,6 +258,8 @@ fn workflows_pull_docker_hub_through_the_mirror() {
 const APT_HOME: &str = "ci/apt-install.sh";
 /// The one home of kind's and kubectl's downloads and pins.
 const KIND_HOME: &str = "ci/install-kind.sh";
+/// The one home of mdBook's download, its fallback build and its pins.
+const MDBOOK_HOME: &str = "ci/install-mdbook.sh";
 /// The one runner of [`KIND_HOME`] in a workflow, which caches what it
 /// verified.
 const KIND_ACTION: &str = ".github/actions/kind/action.yml";
@@ -312,7 +314,8 @@ fn heredoc_opened(name: &str, code: &str) -> Option<(String, bool)> {
 /// outside tool other than through its home: apt (`apt-get`, `apt`,
 /// `aptitude`) outside [`APT_HOME`] (a heredoc's lines, a container's
 /// build, are not the runner's, unless a shell reads them), a download of
-/// kind or kubectl outside [`KIND_HOME`], and a run of [`KIND_HOME`] in a
+/// kind or kubectl outside [`KIND_HOME`] or of mdBook outside
+/// [`MDBOOK_HOME`], and a run of [`KIND_HOME`] in a
 /// workflow outside [`KIND_ACTION`]. A path filter naming a home is no run
 /// of it; comments are skipped. A heredoc that never ends is a problem too,
 /// as the scan cannot tell what follows it.
@@ -355,13 +358,26 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
                 "{at}: apt outside {APT_HOME}; run {APT_HOME} <packages>"
             ));
         }
-        let downloads = [
-            "kubernetes-sigs/kind/releases",
-            "sigs.k8s.io/kind",
-            "dl.k8s.io",
+        let downloads: [(&str, &str, &[&str]); 2] = [
+            (
+                KIND_HOME,
+                "kind or kubectl",
+                &[
+                    "kubernetes-sigs/kind/releases",
+                    "sigs.k8s.io/kind",
+                    "dl.k8s.io",
+                ],
+            ),
+            (
+                MDBOOK_HOME,
+                "mdBook",
+                &["rust-lang/mdBook/releases", "cargo install mdbook"],
+            ),
         ];
-        if name != KIND_HOME && downloads.iter().any(|d| code.contains(d)) {
-            problems.push(format!("{at}: kind or kubectl fetched outside {KIND_HOME}"));
+        for (home, tool, hosts) in downloads {
+            if name != home && hosts.iter().any(|d| code.contains(d)) {
+                problems.push(format!("{at}: {tool} fetched outside {home}"));
+            }
         }
         if workflow
             && name != KIND_ACTION
@@ -385,8 +401,9 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
 /// CI installs the outside tools whose hosts have refused it through one
 /// home each (docs/development.md, "Runners, images and runbooks"): Debian
 /// packages through `ci/apt-install.sh`, which reads only the Ubuntu
-/// archive, and kind and kubectl through the kind action, which caches the
-/// binaries `ci/install-kind.sh` verified.
+/// archive, kind and kubectl through the kind action, which caches the
+/// binaries `ci/install-kind.sh` verified, and mdBook through
+/// `ci/install-mdbook.sh`.
 #[test]
 fn ci_installs_outside_tools_through_their_homes() {
     let root = root();
@@ -452,6 +469,11 @@ fn outside_tools_outside_their_homes_are_found() {
             ".github/actions/y/action.yml",
             "      run: ci/install-kind.sh \"$RUNNER_TEMP/kind\"",
         ),
+        (
+            workflow,
+            "            \"https://github.com/rust-lang/mdBook/releases/download/$MDBOOK_VERSION/$tarball\"",
+        ),
+        ("ci/x.sh", "cargo install mdbook --version 0.5.4 --locked"),
     ] {
         assert!(
             !outside_tool_problems(name, bad).is_empty(),
@@ -468,6 +490,14 @@ fn outside_tools_outside_their_homes_are_found() {
         (workflow, "      - uses: ./.github/actions/kind"),
         (APT_HOME, "sudo apt-get \"${only_ubuntu[@]}\" update"),
         (KIND_HOME, "go install \"sigs.k8s.io/kind@$KIND_VERSION\""),
+        (
+            MDBOOK_HOME,
+            "  (cd \"$1\" && cargo install mdbook --version \"${MDBOOK_VERSION#v}\" --locked \\",
+        ),
+        (
+            workflow,
+            "          ci/install-mdbook.sh \"$RUNNER_TEMP/mdbook\"",
+        ),
         (
             KIND_ACTION,
             "      run: ci/install-kind.sh \"$RUNNER_TEMP/kind\" >>\"$GITHUB_ENV\"",
