@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# SQLite through a tree view, end to end on the built image (docs/trees.md,
+# "Members and points"): `*.db* agentfs.commit=fsync agentfs.group=sqlite`,
+# python3 writers committing numbered rows through the mount, each row logged
+# outside it once its COMMIT returned (ci/trees-groups.py), and every point
+# restored from history afterwards.
+#
+#   ci/e2e-trees-groups.sh            steps 1 to 6 below
+#   ci/e2e-trees-groups.sh diagnose   the agentfs container's log and history
+#
+# 1. A volume on a fresh ext4 loop filesystem, its rules in
+#    info/attributes, mirrored to a local bare remote and to the git server
+#    of ci/git-http-server.sh, mounted from the image.
+# 2. Three loads, each until the mount fails it: `delete` at FULL by two
+#    processes taking turns, WAL at FULL with `wal_autocheckpoint=10`, and
+#    a new database in WAL at OFF, whose group has no point yet. The agentfs
+#    container is killed (`docker kill`) once the loads have logged a seeded
+#    number of rows (AGENTFS_GROUPS_SEED).
+# 3. Mounted again over the stale mount: once history is at rest, its root
+#    is the recovery's (`Point by agentfs`), before any writer resumes. The
+#    loads resume for a number of rows each, and the figures run: a `delete`
+#    load of 4 MiB transactions while tracked files are written, created,
+#    renamed and unlinked in its directory and in another (p50 and p99, no
+#    bar).
+# 4. A clean stop, then a mount of the job's failpoints build
+#    ($AGENTFS_FAILPOINTS_BIN over the image's binary) with
+#    `tree.point_copy=kill@<n>`: a 4 MiB transaction's point is killed inside
+#    its copy.
+# 5. Mounted again from the image, the recovery's root read at rest, the
+#    loads resumed, then a clean stop with its last push.
+# 6. Both remotes hold the volume's root (refs/agentfs/t/v0/root), and
+#    ci/trees-groups.py checks the history the git server received: every
+#    point restores, passes integrity_check and holds rows 1..k; every
+#    logged FULL commit is a point's last row; each `delete` turn starts
+#    after a point; each recovery holds every row logged before its kill;
+#    the new OFF database's first point is its recovery; each point names
+#    one writer. Its two probes must fail it: the database restored without
+#    its -journal or -wal, and one point dropped per transaction. No agentfs
+#    log holds `tree Unadopted`.
+#
+# Needs the agentfs image as $AGENTFS_IMAGE (default agentfs:ci), a failpoints
+# build of `agentfs` as $AGENTFS_FAILPOINTS_BIN (default
+# target/debug/agentfs), the fuse module loaded, ci/git-http-server.sh
+# started (its GIT_SERVER_* variables), a shared mount under $RUNNER_TEMP,
+# python3 with sqlite3, and sudo.
+
+. "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/tree-git-test-lib.sh"
+
+IMAGE=${AGENTFS_IMAGE:-agentfs:ci}
+FAILPOINTS_BIN=$(realpath -m "${AGENTFS_FAILPOINTS_BIN:-target/debug/agentfs}")
+PY=$(cd "$(dirname "$0")" && pwd)/trees-groups.py
+NAME=agentfs-trees-groups
+TMP=${RUNNER_TEMP:-/tmp}
+MOUNT_DIR=$TMP/agentfs-trees-groups
+VIEW=$MOUNT_DIR/root
+DATA=$TMP/agentfs-trees-groups-fs
+LOOP_IMG=$TMP/agentfs-trees-groups.img
+RECEIPTS=$TMP/agentfs-trees-groups-receipts
+STATE_GIT=$DATA/state/history.git
+
+if [ "${1:-}" = diagnose ]; then
+  docker logs "$NAME" 2>&1 | tail -n 100 || true
+  sudo git --git-dir "$STATE_GIT" log --format='%h %s' root 2>&1 | sed -n 1,60p || true
+  grep -F "$MOUNT_DIR" /proc/self/mountinfo || true
+  exit 0
+fi
+[ $# = 0 ] || { echo "usage: $0 [diagnose]" >&2; exit 2; }
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTP_BASE:?}"
+"$FAILPOINTS_BIN" --version | grep failpoints >/dev/null || fail "$FAILPOINTS_BIN is not a failpoints build"
+
+SEED=${AGENTFS_GROUPS_SEED:-$((RANDOM * 32768 + RANDOM))}
+echo "seed $SEED (AGENTFS_GROUPS_SEED=$SEED runs these moments again)"
+KILL_ROWS=$((30 + SEED % 120))
+COPY_HIT=$((1 + SEED % 3))
+REMOTE=$GIT_SERVER_REPOS/groups.git
+DBS=(--db turns=turns/turns.db:FULL --db wal=wal/wal.db:FULL --db off=off/off.db:OFF --db big=big/big.db:FULL)
+
+cleanup() {
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  # Every layer: a view stacked over a stale mount leaves two.
+  while sudo umount -l "$VIEW" 2>/dev/null; do :; done
+  sudo umount "$DATA" 2>/dev/null || sudo umount -l "$DATA" 2>/dev/null || true
+  sudo rm -f "$LOOP_IMG"
+}
+on_exit cleanup
+cleanup
+mkdir -p "$VIEW" "$RECEIPTS" "$DATA"
+sudo rm -f "$RECEIPTS"/*
+sudo truncate -s 4G "$LOOP_IMG"
+sudo mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "$LOOP_IMG"
+sudo mount -o loop "$LOOP_IMG" "$DATA"
+assert_eq ext4 "$(findmnt -no FSTYPE -T "$DATA")" 'the state area is on ext4'
+
+in_state() { # program args...
+  docker run --rm -v "$DATA:/data" --entrypoint "$1" "$IMAGE" "${@:2}"
+}
+# The container's log, kept before it is removed: step 6 reads them all.
+LOGS=0
+keep_log() {
+  if docker inspect "$NAME" >/dev/null 2>&1; then
+    LOGS=$((LOGS + 1))
+    docker logs "$NAME" >"$RECEIPTS/agentfs-$LOGS.out" 2>&1 || true
+  fi
+}
+mounted() { docker logs "$NAME" 2>&1 | grep -F 'mounted volume t at /agentfs/root' >/dev/null; }
+settled() { mounted || [ "$(docker inspect --format '{{.State.Running}}' "$NAME" 2>/dev/null)" != true ]; }
+mount_view() { # [docker run options] -- [mount flags]
+  local options=()
+  while [ "$1" != -- ]; do options+=("$1"); shift; done
+  shift
+  keep_log
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  # The host's network: the git server listens on its loopback.
+  docker run -d --name "$NAME" --network host \
+    --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+    -v "$DATA:/data" "${options[@]}" \
+    --mount "type=bind,src=$MOUNT_DIR,dst=/agentfs,bind-propagation=rshared" \
+    "$IMAGE" --state /data/state mount /agentfs/root --volume t \
+    --metrics-output /data/metrics.json --push-grace 120s "$@" >/dev/null
+  wait_for 60 settled && mounted || { docker logs "$NAME" >&2; fail 'the tree view did not mount'; }
+  pass 'the root is mounted'
+}
+# The root once history is built through every record: after a reopen, and
+# before any writer resumes, the recovery's points are its newest.
+at_rest_root() {
+  sudo env "PATH=$PATH" bash -c '. "$1/tree-git-test-lib.sh" && tree_at_rest "$2"' _ "$(dirname "$0")" "$DATA/metrics.json" >&2 ||
+    fail 'history did not come to rest'
+  sudo git --git-dir "$STATE_GIT" rev-parse root
+}
+load() { # label phase [load args]
+  sudo python3 "$PY" load --log "$RECEIPTS/$1.$2.log" --seed "$SEED-$2" "${@:3}"
+}
+turns() { load turns "$1" --db "$VIEW/turns/turns.db" --journal delete --sync FULL --writers 2 "${@:2}"; }
+wal() { load wal "$1" --db "$VIEW/wal/wal.db" --journal wal --sync FULL --autocheckpoint 10 "${@:2}"; }
+off() { load off "$1" --db "$VIEW/off/off.db" --journal wal --sync OFF "${@:2}"; }
+big() { load big "$1" --db "$VIEW/big/big.db" --journal delete --sync FULL "${@:2}"; }
+logged() { cat "$RECEIPTS"/*."$1".log 2>/dev/null | wc -l; }
+each_logged() { # phase rows: every load of the phase has logged that many
+  local label
+  for label in turns wal off; do
+    [ "$(cat "$RECEIPTS/$label.$1.log" 2>/dev/null | wc -l)" -ge "$2" ] || return 1
+  done
+}
+
+step '1. a volume with database groups, mirrored to two remotes'
+in_state agentfs --state /data/state init --volume t >/dev/null
+in_state sh -c 'mkdir -p /data/state/history.git/info &&
+  printf "*.db* agentfs.commit=fsync agentfs.group=sqlite\n" > /data/state/history.git/info/attributes'
+git init -q --bare "$REMOTE"
+echo "agentfs:$(openssl passwd -apr1 ci-groups-password)" >"$GIT_SERVER_HTPASSWD"
+in_state git init -q --bare /data/remote.git
+in_state sh -c 'printf "username=agentfs\npassword=ci-groups-password\n" > /data/http-credentials &&
+  chmod 0600 /data/http-credentials &&
+  printf "[remote \"bare\"]\n\turl = /data/remote.git\n[remote \"http\"]\n\turl = %s/groups.git\n\tagentfsCredentials = /data/http-credentials\n" \
+    "$1" > /data/operator.conf' _ "$GIT_HTTP_BASE"
+in_state agentfs --state /data/state init --volume t --include /data/operator.conf >/dev/null
+mount_view --
+sudo mkdir -p "$VIEW/turns" "$VIEW/wal" "$VIEW/off" "$VIEW/big" "$VIEW/other"
+
+step "2. three loads, the agentfs container killed after $KILL_ROWS rows"
+turns 1 2>"$RECEIPTS/turns.1.err" &
+w1=$!
+wal 1 2>"$RECEIPTS/wal.1.err" &
+w2=$!
+off 1 2>"$RECEIPTS/off.1.err" &
+w3=$!
+wait_for 300 each_logged 1 3 || fail "the loads did not each log 3 rows: $(logged 1) logged"
+wait_for 300 sh -c "[ \$(cat '$RECEIPTS'/*.1.log | wc -l) -ge $KILL_ROWS ]" || fail "the loads stalled at $(logged 1) rows"
+docker kill -s KILL "$NAME" >/dev/null
+docker wait "$NAME" >/dev/null || true
+for w in "$w1" "$w2" "$w3"; do
+  tree_wait_exit "$w" 120 || fail "a writer did not end after the kill: $(cat "$RECEIPTS"/*.1.err)"
+done
+pass "the kill ended every load: $(logged 1) rows logged before it"
+
+step '3. reopened: the recovery, the loads resumed, the figures'
+mount_view -- --on-stale-mount recover
+recovered1=$(at_rest_root)
+turns 2 --rows 30
+wal 2 --rows 30
+off 2 --rows 30
+pass "the loads resumed through the new mount"
+sudo python3 "$PY" figures --db "$VIEW/big/big.db" --other "$VIEW/other" --log "$RECEIPTS/big.2.log" \
+  --transactions 16 --blob 4194304 --seed "$SEED" || fail 'the figures did not run'
+
+step "4. a kill inside a 4 MiB transaction's copy (tree.point_copy=kill@$COPY_HIT)"
+docker stop -t 120 "$NAME" >/dev/null
+mount_view -v "$FAILPOINTS_BIN:/usr/local/bin/agentfs:ro" -e "AGENTFS_FAILPOINTS=tree.point_copy=kill@$COPY_HIT" --
+big 3 --blob 4194304 2>"$RECEIPTS/big.3.err" &
+w4=$!
+docker wait "$NAME" >/dev/null || true
+assert_contains "$(docker logs "$NAME" 2>&1)" 'agentfs failpoint tree.point_copy triggered (kill)' 'the view was killed inside the copy'
+tree_wait_exit "$w4" 120 || fail "the writer did not end after the kill: $(cat "$RECEIPTS/big.3.err")"
+assert_eq 0 "$(logged 3)" 'the killed transaction was never logged'
+
+step '5. reopened from the image: the recovery, the loads resumed, a clean stop'
+mount_view -- --on-stale-mount recover
+recovered3=$(at_rest_root)
+turns 4 --rows 10
+wal 4 --rows 10
+off 4 --rows 10
+big 4 --rows 3
+docker stop -t 300 "$NAME" >/dev/null
+keep_log
+pass 'a clean stop after the resumed loads'
+
+step '6. pushed, and every point restored from what the git server received'
+root=$(sudo git --git-dir "$STATE_GIT" rev-parse root)
+assert_eq "$root" "$(git --git-dir "$REMOTE" rev-parse refs/agentfs/t/v0/root)" 'the git server holds the root'
+assert_eq "$root" "$(sudo git --git-dir "$DATA/remote.git" rev-parse refs/agentfs/t/v0/root)" 'the bare remote holds the root'
+check() { python3 "$PY" check --git-dir "$REMOTE" --rev refs/agentfs/t/v0/root --receipts "$RECEIPTS" "${DBS[@]}" \
+  --recovered "1=$recovered1" --recovered "3=$recovered3" "$@"; }
+check || fail 'a point did not restore, or a logged commit is not recorded'
+for probe in alone drop; do
+  if check --probe "$probe" >"$RECEIPTS/probe-$probe.out" 2>&1; then
+    fail "the check passes with the probe $probe"
+  fi
+  pass "the probe $probe fails the check"
+done
+if grep -h 'tree Unadopted' "$RECEIPTS"/agentfs-*.out; then fail 'an agentfs log holds tree Unadopted'; fi
+pass 'no agentfs log holds tree Unadopted'
+pass 'database groups tracer'

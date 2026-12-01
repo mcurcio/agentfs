@@ -195,6 +195,45 @@ jobs:
         if: failure()
         run: ci/e2e-trees-tracer.sh diagnose
 
+  # Database groups through a tree view (ci/e2e-trees-groups.sh): SQLite
+  # writers through the image's mount on ext4, a seeded kill, a kill inside
+  # a point's copy on this job's failpoints build, and every point restored
+  # from what the git server received; the directory-wait figures are
+  # printed, with no bar.
+  trees-groups:
+    name: e2e (database groups in the image, ext4)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install # the release rust-toolchain.toml pins
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: trees-groups
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentfs-image
+          path: ${{ runner.temp }}
+      - name: FUSE, nginx, fcgiwrap and the image
+        run: |
+          sudo modprobe fuse
+          ls -l /dev/fuse
+          ci/apt-install.sh nginx fcgiwrap zlib1g-dev
+          docker load -i "$RUNNER_TEMP/agentfs-image.tar"
+      - run: cargo build --locked -p agentfs-cli --features failpoints
+      - name: start git server
+        run: ci/git-http-server.sh start "$RUNNER_TEMP/git-server" >>"$GITHUB_ENV"
+      - run: ci/e2e-trees-groups.sh
+        env:
+          AGENTFS_FAILPOINTS_BIN: ${{ github.workspace }}/target/debug/agentfs
+      - name: diagnose
+        if: failure()
+        run: ci/e2e-trees-groups.sh diagnose
+      - name: clean up
+        if: always()
+        run: ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
+
   # Forked volumes on the CSI driver (ci/e2e-csi-forks.sh): its own job,
   # so e2e-csi's wall time is unchanged; the cost is one more runner.
   e2e-csi-forks:
