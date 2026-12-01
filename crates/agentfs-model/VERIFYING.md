@@ -31,31 +31,32 @@ not hours." So every `cargo test`, every push's CI and every slice run the **reg
 runs only when asked for.
 
 - **The regression tier** is every scenario (each past finding's regression test among them), and the random runs at
-  the regression seeds of [`tests/regression-seeds.txt`](tests/regression-seeds.txt): nine seeds of the random runs and
-  six of the rounds. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
+  the regression seeds of [`tests/regression-seeds.txt`](tests/regression-seeds.txt): nine seeds of the random runs,
+  six of the rounds and three of the database groups (rule 16). They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
   reach every behaviour counter of the run's tally that any seed of the sweep reaches (so every tally floor holds on
   them), the mountable phase 1 seeds among them reach every counter the sweep's mountable seeds reach (so real mounts
   replay seeds too), and they keep the seed that catches the planted corpus's one bug no scenario catches. On this
-  tier the planted corpus is caught whole, 48 of 48, and `matrix.tsv` reproduces.
-- **The full sweep** is the random runs at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
+  tier the planted corpus is caught whole, 52 of 52, and `matrix.tsv` reproduces.
+- **The full sweep** is the random runs and the groups at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
   `AGENTFS_MODEL_SEEDS=N` for 1..N, or `ci/model-digest.sh check --all` (500 seeds), or `run.py --sweep`, or a
   manual run of `phase-1.yml` (the conformance job records the sweep, and the library replays the phase 1
   generators at seeds 1 to 500 in four shards).
 
 | Tier | Regression | Full sweep |
 |---|---|---|
-| The model's tests, `cargo test --locked -p agentfs-model` | 73 s | 228 s (`AGENTFS_MODEL_SWEEP=1`) |
-| The digest, `ci/model-digest.sh check` | 66 s (the scenarios, then eleven seeds) | `check --all`: about 2054 s |
+| The model's tests, `cargo nextest run --locked -p agentfs-model` | 114 s | 1390 s (`AGENTFS_MODEL_SWEEP=1`; the groups alone 538 s) |
+| The digest, `ci/model-digest.sh check` | 96 s (the scenarios, then thirteen seeds) | `check --all`: about 3227 s |
 | The library's replay of the recorded traces, in CI | 140 s (77 scenario and 25 seed traces; 94 and 25 since rules 13 to 15) | 834 s (74 and 94) |
-| The planted corpus, `run.py` | 518 s, 48 of 48 caught | 590 s (`--sweep`) |
+| The planted corpus, `run.py` | 650 s, 52 of 52 caught | 590 s (`--sweep`, before rule 16) |
 | CI's `phase-1` conformance job | 448 s, on every pull request and push | 1400 s, and about 80 minutes with the shards, on a manual run |
 
-Times are one 4-core container on 2026-11-13, except the CI rows. The model is bound by its `git` processes: a
+Times are one 4-core container on 2026-11-13, except the CI rows and the model's, the digest's and the corpus's
+regression figures and the model's and the digest's full sweeps, measured on 2026-12-01 with rule 16's groups. The model is bound by its `git` processes: a
 release build ran a seed no faster (20.7 s against 21.3 s for eight seeds), and a library replay on tmpfs, with no
 fsync cost, took 21 s against 23 s. Fewer runs is what made it fast.
 
 When the generator changes (a new call, a new draw), every seed draws differently and the cover moves. Measure it
-again and put its two lines in `tests/regression-seeds.txt`, then run the corpus on the new set:
+again and put its lines in `tests/regression-seeds.txt`, then run the corpus on the new set:
 
 ```sh
 ci/model-docker.sh -- python3 ci/regression-seeds.py --work /work/cover --must 24   # about 3 minutes
@@ -84,7 +85,7 @@ workspace build is several GB. The commands below are what goes after `ci/model-
 # The model: every scenario, and the random runs at the regression seeds (what CI runs).
 cargo test --locked -p agentfs-model
 
-# The full sweep: the random runs at seeds 1..64, rounds at 1..16.
+# The full sweep: the random runs and the groups at seeds 1..64, rounds at 1..16.
 AGENTFS_MODEL_SWEEP=1 cargo test --locked -p agentfs-model --test interleavings
 
 # One rule's scenarios (they are named r<N>_... after the rule they show).

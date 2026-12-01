@@ -12,5 +12,10 @@
 # scenario catches (crash_relinks_a_dead_open, caught by oracle_orphans at seeds 24, 36 and
 # 40). A change to the generator moves what each seed draws: run the script again and the
 # corpus on this tier, never keep a list because it passes.
+#
+# The `groups` line (MODEL.md, rule 16) was measured the same way at seeds 1..64 on
+# 2026-12-01 by `ci/regression-seeds.py --only groups`, over random_interleavings_groups;
+# every corpus bug of rule 16 is caught by a scenario, so no seed is kept for one.
 random 1 3 9 12 24 32 36 45 63
 rounds 1 3 6 9 11 12
+groups 2 3 13

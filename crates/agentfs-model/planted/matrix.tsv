@@ -34,6 +34,10 @@ p43b_hide_after_an_own_delete	R10.9	64	caught	syncs_deliver
 p46m_a_take_locks_files_not_names	R9.1	64	caught	step_checked
 p46s_sync_name_keys_from_the_parent	R9.1	64	caught	assert
 p47_unlink_loses_to_a_line_of_a_file_unlinked_too	R10.3	64	caught	assert
+point_after_the_fsync_returns	R16.1	64	caught	g3_fsync_is_covered
+point_misses_the_wal	R16.1	64	caught	g1_point_is_one_instant
+point_names_two_writers	R16.1	64	caught	assert
+point_records_the_shm	R16	64	caught	g2_no_part_of_a_group
 rollback_drops_deferred_calls	R5.3	64	caught	locks
 sync_decides_the_collision	R3	64	caught	no_silent_loss
 sync_delivers_past_an_open_file	P2	64	caught	assert

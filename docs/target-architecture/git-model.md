@@ -242,6 +242,21 @@ stores no map of it (R11.5, finding 48).
 The "when" of who changed what when is the commit's committer date, kept as its audit field; no rule reads it
 (rule 2), and the order of decisions is read from ancestry.
 
+### The point step: a database group's commit (rule 16, R16 and R16.1)
+
+A database group's members (a database, its `-wal` and `-journal`; its `-shm` is never recorded) are ordinary files of
+the tree, written at once for every open: the journal above records no member write (R12 is the tracked half's). A
+member is recorded only by a **point**: one step, made before the call that triggered it returns, that copies every
+recorded member's bytes at one instant and commits them on the tree's branch, first parent the head, subject
+`Point by <writer>`, one writer (`Agentfs-Writer`), cause `Point`. The point's move queues a landing at the upstream
+and a sync in each child, as a save's does. What triggers a point and at which moment (before the call's bytes for
+another writer's change, after the call's effect for the rest) is MODEL.md's rule 16 table: a `-journal`'s unlink or
+cut to nothing, a member's fsync, the group's last close, a restart after a crash, another writer's change, a fork's
+step, enough bytes written, a rename into or out of the group. A trigger with nothing changed since the group's last
+point makes none. An fsync while the group's `-journal` is hot (there, not empty) makes none: in rollback-journal
+mode the journal's unlink or its cut to nothing is the transaction's commit, so a transaction makes one point (the
+owner, 2026-12-01: "A makes sense").
+
 ## 4. Refs: what lives where
 
 Ref names are a design choice; the model uses the first five (with `refs/collisions/<n>`, from a counter).
@@ -423,6 +438,23 @@ and its entry stays queued, waiting for the rest; `prefix_cut` checks from git t
 order and that the first commit it held back names an open file. No P3: every call that waits waits on a take that
 is writing its file, judged by the harness's own record (`Oracle::no_wait_on_waiting`), and
 `r9_cooperating_programs_never_deadlock` is finding 24's test, passing.
+
+### Members and pieces (rule 16, R16 and R16.3)
+
+A member is not saved at close and has no line map: its open writes the file itself, so every open of it, in any
+client, reads the bytes at once (R1.1's close-to-open is the tracked half's). A point holds each recorded member
+whole as of its instant. The library keeps a member as fixed 4 KiB **pieces** (the owner, 2026-11-30, piece size
+fixed at 4 KiB with no key): `pieces/<aa>/<bb>/<path>/<i>`, one blob per piece, exactly ceil(length/4096) of them, the
+member's `lines/` entry naming the store, the piece size and the length; a point writes only the pieces written
+since the last, so an unchanged piece keeps its id. The model keeps each member's bytes whole in one record
+(`member.<path>`, beside the group's `group.<db>`, which names the point's version and its members): pieces are a
+storage form, not a rule.
+
+A group is **one lock key** (R16.3, `group:<db>`): any member open for writing in a tree holds it, and a sync or a
+landing that writes any member of the group waits until none is open there, as for a file (rule 9), so a take never
+writes a member under a program. A `-shm` holds nothing: it is never recorded. A rename between a tracked file and a
+member, or a member and a `-shm`, and a link of or onto a member, fail with `EXDEV`, as across the untracked area
+(a choice); a rename between two members' names moves the member, a point in each group.
 
 ## 7. Landing: the referee, per line, each change whole
 
@@ -655,6 +687,15 @@ directory's record, keyed by its path. History records no file times, as git rec
 The model's layout is its own (MODEL.md, rule 13): `meta.<identity>` beside a file's blob when its value is not the
 default, `dir.<path>` per directory. The library's layout is the tree library's.
 
+### A group is one version (rule 16, R16.2)
+
+A group has no lines to merge: its version is its last point's, unique in the volume. At the upstream's queue a
+change that made a point of a group lands it when the upstream still holds the version its writer saw (the change's
+first parent's) or the same version; otherwise the upstream's version wins whole, every member of it, the change
+loses whole (rule 3e), recorded as `group` with the two versions, and its point stays in history under its collision
+ref. Nothing merges inside a member. A point is a commit of its own, so a change holding a point holds no lines.
+A transaction stages no member (a member joins none), so a transaction's commit carries its begin's group.
+
 ## 8. Sync: fetch, then fast-forward to the decided state
 
 A sync decides nothing (rule 3a). It reads the upstream's head as it is when taken, never the one current when
@@ -684,6 +725,11 @@ A sync never records a collision (`step_checked`). Once the upstream's queue has
 next sync replaces it with the upstream's line (`syncs_deliver`). Until then a sync leaves out two kinds of the upstream's lines,
 so no tree shows bytes nobody wrote: its unfinished last line in front of the fork's undecided line (R10.6), and its
 lines behind the fork's undecided unfinished line (R10.9). So the decided version R3d carries waits for that decision.
+
+A group syncs as one version (R16.2): where the fork holds another version than the upstream's, the fork's stays
+while the upstream's queue has not taken the commit that made it, and otherwise the upstream's arrives whole and the
+fork's members are written from it, once none of them is open there (R16.3). A fork's point that lost is replaced by
+the upstream's version at the next sync, as a losing line is.
 
 ## 9. Transactions: a frozen branch
 
@@ -869,6 +915,7 @@ copy after the built-log entry is logged, and the next batch rebuilds the refs w
 | locks | none: held in memory by the actor | none survive: open files ended with their clients and are saved from the journal (row above); an unfinished take has no record, so its entry is still there and is taken again. In the model a take is one step, so none is unfinished at a crash |
 | object table | each tree's object per file identity, in the checkpoint as of its built point; the steps after it move them | rebuilt from the checkpoint and the steps' own transitions, never by file identity; an open whose object no path names is replayed as an orphan (saves nothing, `OrphanDropped`) |
 | objects | none: durable before a record names them | every pointer's commit, tree and blobs are checked (`rev-list --objects --no-walk --missing=print`): anything lost refuses to serve. Unreferenced objects: git's garbage collection |
+| a group's members (rule 16) | none: a member is an ordinary file, its writes in the file, recorded only by points | after an unclean stop, before any call, each group with a change since its last point gets one, the **recovery point**, of its members as the crash left them; their opens ended with the mount. A clean stop's last step is the stop's point, so it makes none. In the model a crash keeps every member's bytes (a process death) and `World::recover` makes the point in each tree |
 
 ## 13. Where the virtual filesystem sits
 
@@ -950,6 +997,11 @@ policy of this revision included. Every check runs after every step, in every sc
 | Trees converge when writes stop, directories and metadata included | `check_converged` | `convergence_when_writes_stop` |
 | D1: every entry's parent is a directory of its tree, and a path names at most one entry, read from git in every live tree (§7, rule 14) | `d1_entries` | `r14_a_sync_keeps_the_directory_of_an_undecided_entry`, `r14_a_create_into_a_directory_the_upstream_removed_loses_whole`, every scenario |
 | A change's metadata and directory records land whole or not at all, and a loss by rule 13 or 14 has its cause in git (§7) | `entries_whole`, `upstream_wins`, `losers_pushed` | `r13_concurrent_chmods_the_upstream_wins_and_the_change_loses_whole`, `r14_removing_a_directory_the_upstream_filled_loses_whole`, `r14_moving_onto_a_path_the_upstream_filled_loses_whole` |
+| G1: a point is one instant: it holds exactly its group's recorded members at its moment, by the checks' own member oracle fed by the group calls as made (§3, rule 16) | `g1_point_is_one_instant` | `r16_a_write_by_another_writer_makes_a_point_first`, `r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`, `random_interleavings_groups` |
+| G2: no commit holds part of a group or a `-shm`, read from git (§6) | `g2_no_part_of_a_group` | `r16_a_shm_is_never_recorded`, `random_interleavings_groups` |
+| G3: a member's fsync outside a hot `-journal`, the `-journal`'s unlink or its cut to nothing is covered by a point before it returns (§3) | `g3_fsync_is_covered` | `r16_a_member_is_an_ordinary_file_recorded_only_at_points`, `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`, `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`, `r16_a_wal_commit_is_one_point_at_its_fsync`, `random_interleavings_groups` |
+| G4: a point names one writer, every change since the group's last point its own (§3) | `g4_point_one_writer` | `r16_a_write_by_another_writer_makes_a_point_first`, `random_interleavings_groups` |
+| A take writes no group with a member open in its tree (R16.3, §6); a group lands, syncs and loses whole, its loss's versions in git (R16.2, §7) | `group_locks`, `upstream_wins` | `r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close`, `r16_3_a_sync_of_a_group_waits_for_the_forks_member_to_close`, `r16_2_both_changed_the_upstreams_group_wins_whole` |
 | No clock decides anything | canonical text compare (`digest.rs`) | `r2_no_clock_commit_dates_decide_nothing`, `random_interleavings_commit_dates_decide_nothing` |
 
 Ignored (open findings): `finding_43_a_sync_hides_a_line_the_fork_deleted_in_a_lost_save`, `finding_1_git_merge_base_on_crossing_merges`, `random_interleavings_git_merge_base`,
@@ -1037,6 +1089,13 @@ power loss, failed save or view-host restart.
 - Losing commits and their refs are pushed and kept: a trim rule is not wanted unless it keeps who changed what when.
 - A stale truncate and rewrite overwrites a synced line in every tree, no collision, credited to its writer (§6).
 - The shared remote lags: a collision ref reaches it when Replication's next push lands, not with the take.
+- **Database groups (rule 16).** A member's writes between points are in the file only, never journaled. A program
+  that holds its database open for life holds back every landing and sync of that group into its tree until it exits
+  (the landing stall, accepted: "it seems low risk for them to be indefinitely delayed", 2026-11-04). A rollback
+  transaction makes one point, at its commit; a point another trigger makes while the `-journal` is hot holds the
+  journal beside its database, which SQLite rolls back on open (MODEL.md, rule 16). A group that both
+  trees changed loses whole, every member. History grows by the pieces a point wrote, and a fork's losing point stays.
+  A plain `git merge` of two branches that both changed a member corrupts it; only the referee merges groups.
 
 **Not modelled.** The first-in-first-out replay test of P1 (§6); power loss
 before an `fsync`, a failed save retried, and refusals at the write call (§3); question 2's sync; an offset write's
@@ -1045,7 +1104,9 @@ moved between files, names that are not UTF-8, devices, FIFOs, sockets and exten
 `mmap`; directories, metadata and links in the random runs (only scenarios make them), in or beside a transaction,
 and a sync that would put an upstream's entry under a directory the fork's undecided change removed (the model stops
 loudly); binary files beyond NUL bytes (the model's bytes are ASCII); approvals and landing timing;
-integrator patches; restarts beyond the crash's journal replay, and the actor (§3, §12); space limits; history truncation; views, rules, commit window.
+integrator patches; restarts beyond the crash's journal replay, and the actor (§3, §12); space limits; history truncation; views, rules, commit window;
+for database groups, pieces (the model keeps a member whole), super-journals, `journal_mode=persist`, a clean stop's point, reads of a member,
+groups in a transaction, and groups under git's own merge (rule 16 runs per line only).
 
 ## 17. The older pages
 

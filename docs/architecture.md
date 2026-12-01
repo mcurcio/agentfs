@@ -458,12 +458,15 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `referee/verdicts.rs` | The referee's verdicts: each line identity's, then a file's existence coupled with its content |
 | `referee/whole.rs` | The referee's whole: a change lands whole or loses whole |
 | `entries.rs` | Directories, metadata and links: what a tree holds beside its files' lines, how a landing judges it, what a sync keeps |
+| `groups.rs` | Database groups (rule 16): members and their forms, the records a point writes, a group's one version at a landing and a sync, its lock key, and each tree's members and opens |
+| `world/points.rs` | Database groups' calls on a tree (rule 16): each member call, the point it makes and at which moment, and a take's write of a group into a tree |
 | `content.rs` | File content as a sequence of lines, each a version of a line identity |
 | `program.rs` | A program's line edits as the byte calls a program makes |
 | `mirror.rs` | A mirror: a remote copy of the root's history, pushed in its own step |
 | `git.rs` | The one adapter: the `git` program with a fixed identity and pinned dates |
 | `check.rs` | The invariants, read back from the repository and the trees after every step |
 | `check/lineage.rs` | What each version was written over, read from the version records in git, the checks' oracle |
+| `check/points.rs` | Rule 16's invariants (G1 to G4, the group's lock), judged by the checks' own member oracle fed by the group calls as made |
 | `digest.rs` | A run's outcome as one digest, read only from git |
 | `calls.rs` | The calls a test makes of a tree system, shared by the model and the real system, recorded with what each tree showed |
 | `bin/phase1-oracle.rs` | Fixed phase 1 mounted conformance cases driven by the model, written as JSON |

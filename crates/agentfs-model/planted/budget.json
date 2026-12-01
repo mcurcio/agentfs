@@ -1,13 +1,14 @@
 {
   "corpus": {
     "jobs": 4,
-    "pass_seconds": 224,
+    "pass_seconds": 650,
     "slowest_bug": "crash_relinks_a_dead_open",
-    "slowest_bug_seconds": 129
+    "slowest_bug_seconds": 165
   },
   "digest": {
-    "full_seconds": 643,
-    "scenarios_seconds": 5,
-    "slowest_seed_seconds": 28
+    "full_seconds": 3227,
+    "note": "measured as eight shards (collect DIR N 8, one after another), full_seconds their sum",
+    "scenarios_seconds": 18,
+    "slowest_seed_seconds": 65
   }
 }
