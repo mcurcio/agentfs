@@ -21,8 +21,8 @@ row's payload (random bytes; 4 MiB makes a 4 MiB transaction).
 bytes in a child process, whose points copy megabytes, and times calls on
 tracked files meanwhile: a 4 KiB write to an open file in --other, and a
 create, a rename and an unlink of a file in the database's directory and in
---other (the directory wait, docs/trees.md). It prints each call's p50 and
-p99 in ms; no figure has a bar.
+--other (the directory wait, docs/trees.md). It prints each call's p50, p99
+and maximum in ms; no figure has a bar.
 
 `check` reads every `Point by` commit reachable from REV (default `root`).
 At each it restores every member of every database named (its pieces in
@@ -173,9 +173,11 @@ def load(args):
 
 
 def quantiles(samples):
+    """p50, p99 and the maximum, in ms: a load of few transactions makes few
+    points, so a directory's waits may sit above p99 and show only in the max."""
     ordered = sorted(samples)
     at = lambda q: ordered[min(len(ordered) - 1, int(q * len(ordered)))]  # noqa: E731
-    return round(at(0.5) * 1000, 3), round(at(0.99) * 1000, 3)
+    return round(at(0.5) * 1000, 3), round(at(0.99) * 1000, 3), round(ordered[-1] * 1000, 3)
 
 
 def timed(samples, call, *a):
@@ -211,10 +213,11 @@ def figures(args):
             timed(took[f"unlink {where}"], os.unlink, b)
     child.join()
     os.close(held)
-    report = {name: dict(zip(("p50_ms", "p99_ms"), quantiles(s)), count=len(s)) for name, s in took.items() if s}
+    report = {name: dict(zip(("p50_ms", "p99_ms", "max_ms"), quantiles(s)), count=len(s))
+              for name, s in took.items() if s}
     for name, figure in report.items():
-        print(f"figure: a tracked file's {name}: p50 {figure['p50_ms']} ms, p99 {figure['p99_ms']} ms "
-              f"({figure['count']} calls, no bar)", flush=True)
+        print(f"figure: a tracked file's {name}: p50 {figure['p50_ms']} ms, p99 {figure['p99_ms']} ms, "
+              f"max {figure['max_ms']} ms ({figure['count']} calls, no bar)", flush=True)
     if args.output:
         Path(args.output).write_text(json.dumps(report, indent=2) + "\n")
     if child.exitcode != 0:
