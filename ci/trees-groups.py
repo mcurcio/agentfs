@@ -9,7 +9,7 @@
                           [--recovered PHASE=REV]... [--probe alone|drop]
     trees-groups.py bars --db PATH --name PATH --journal delete|wal --git-dir DIR --metrics FILE
                          [--size BYTES] [--points N] [--auto-vacuum FULL] [--against JSON]
-                         [--figures-only] [--output JSON] [--seed S]
+                         [--figures-only] [--no-vacuum] [--output JSON] [--seed S]
     trees-groups.py power --git-dir DIR [--rev REV] --area DIR --recovery-log FILE --returned FILE
                           --db KIND=PATH:JOURNAL:SYNC... [--adopted KIND=PATH]...
 
@@ -78,7 +78,8 @@ view showed, and exits 1:
 
 It also prints a member's 4 KiB write round trip and a write with its
 fsync, p50 and p99 (no bar). `--figures-only` prints the figures with no
-verdict: the 1 GiB and `auto_vacuum=FULL` runs.
+verdict: the 1 GiB and `auto_vacuum=FULL` runs. `--no-vacuum` leaves out the
+VACUUM (the 1 GiB run: its rewrite would not fit the job's filesystem).
 
 `power` judges one image of ci/power-loss-trees.sh's `groups` leg, reopened
 (recovered) at REV: RETURNED holds the receipts known returned before the
@@ -746,13 +747,15 @@ def bars(args):
                       member_fsync_p50_ms=quantiles(synced)[0], member_fsync_p99_ms=quantiles(synced)[1])
         # A VACUUM's points against the database compressed: every other
         # row deleted first, so it moves half the pages.
-        con.execute("DELETE FROM t WHERE n % 2 = 0")
-        at_rest(args.metrics)
-        before_vacuum = history.git("rev-parse", "root").strip()
-        con.execute("VACUUM")
-        at_rest(args.metrics)
-        compressed = len(zlib.compress(Path(args.db).read_bytes()))
-        report.update(vacuum_bytes=disk_bytes(history, f"root ^{before_vacuum}"), vacuum_compressed_bytes=compressed)
+        if not args.no_vacuum:
+            con.execute("DELETE FROM t WHERE n % 2 = 0")
+            at_rest(args.metrics)
+            before_vacuum = history.git("rev-parse", "root").strip()
+            con.execute("VACUUM")
+            at_rest(args.metrics)
+            compressed = len(zlib.compress(Path(args.db).read_bytes()))
+            report.update(vacuum_bytes=disk_bytes(history, f"root ^{before_vacuum}"),
+                          vacuum_compressed_bytes=compressed)
     finally:
         con.close()
         shutil.rmtree(scratch, ignore_errors=True)
@@ -791,9 +794,10 @@ def bars(args):
     bar(6, f"{identical} of {len(sampled)} sampled moments byte-identical through the reader", "every one",
         identical == len(sampled))
     vacuum_limit = 2.5 if args.journal == "wal" else 1.2
-    bar(6, f"a VACUUM's points {report['vacuum_bytes']} bytes, the database compressed "
-           f"{report['vacuum_compressed_bytes']}", f"at most {vacuum_limit}x",
-        report["vacuum_bytes"] <= vacuum_limit * report["vacuum_compressed_bytes"])
+    if "vacuum_bytes" in report:
+        bar(6, f"a VACUUM's points {report['vacuum_bytes']} bytes, the database compressed "
+               f"{report['vacuum_compressed_bytes']}", f"at most {vacuum_limit}x",
+            report["vacuum_bytes"] <= vacuum_limit * report["vacuum_compressed_bytes"])
     print(f"figure: a member's 4 KiB write p50 {report['member_write_p50_ms']} ms, p99 "
           f"{report['member_write_p99_ms']} ms; with its fsync p50 {report['member_fsync_p50_ms']} ms, p99 "
           f"{report['member_fsync_p99_ms']} ms (no bar)", flush=True)
@@ -843,6 +847,7 @@ def main():
     p.add_argument("--size", type=int, default=100 * MIB)
     p.add_argument("--points", type=int, default=1000)
     p.add_argument("--auto-vacuum", choices=["FULL"])
+    p.add_argument("--no-vacuum", action="store_true")
     p.add_argument("--against")
     p.add_argument("--figures-only", action="store_true")
     p.add_argument("--output")

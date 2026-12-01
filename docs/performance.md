@@ -861,24 +861,32 @@ WAL mode. A missed bar is a warning. A sampled point that differs from what the 
 | 6 | every sampled point byte-identical through the reader; a VACUUM's points at most 1.2x the compressed database (2.5x in WAL mode) | at 20 moments, once history is at rest, each member read through the view against the head's point read from `pieces/`; the on-disk bytes a VACUUM's points added, after every other row is deleted, against the database's zlib size |
 
 The job also prints a member's 4 KiB write round trip and a write with its `fsync`, p50 and p99, and two runs with
-figures and no bar: `auto_vacuum=FULL` (200 transactions) and 1 GiB (100 transactions). Each run's JSON is the job's
-`trees-groups-bars` artifact. Locally the 1 GiB run took 8.5 minutes on a debug build, 47.9 s of it to fill.
+figures and no bar: `auto_vacuum=FULL` (200 transactions) and 1 GiB (100 transactions, without the VACUUM, whose
+rewrite does not fit the job's 4 GiB filesystem). Each run's JSON is the job's `trees-groups-bars` artifact.
 
-One local run each, on a debug build in a shared 4-CPU container, a volume each as in the job; not CI:
+Two CI jobs (the push's and the pull request's `image` runs of one commit, a release image on ext4), each figure as
+"first; second":
 
 | Figure | `delete` | WAL |
 |---|---|---|
-| points a transaction | 1.0 | 1.035 |
+| points a transaction | 1.0; 1.0 | 1.035; 1.035 |
 | changed piece bytes a point | 77,824 | 142,156 |
-| history a point as built (bar 1: 2x plus 8 KiB) | 70,296 | 127,882 |
-| history a point after a repack (bar 1: 1.0x plus 8 KiB) | 69,403 | 125,235 |
-| `COMMIT` p50 / p99 (bar 3: 50 ms) | 30.6 / 77.4 ms (missed) | 14.7 / 210.5 ms (missed) |
-| full repack (bar 4: 60 s, 512 MiB) | 14.3 s, 421 MiB | 32.8 s, 503 MiB |
-| last 100 points' thin pack against what they added (bar 5: 1.5x) | 6,975,489 / 9,224,344 | 10,653,714 / 11,050,169 |
-| sampled moments byte-identical (bar 6) | 20 of 20 | 20 of 20 |
-| VACUUM's points against the compressed database (bar 6: 1.2x, 2.5x) | 16,213,063 / 45,186,695 | 46,623,322 / 45,186,552 |
-| a member's 4 KiB write p50 / p99 | 0.038 / 0.203 ms | 0.145 / 2.10 ms |
-| a member's write and `fsync` p50 / p99 | 2.00 / 67.9 ms | 4.00 / 46.5 ms |
+| history a point as built (bar 1: 2x plus 8 KiB) | 69,439; 68,366 | 128,004; 128,018 |
+| history a point after a repack (bar 1: 1.0x plus 8 KiB) | 69,400; 69,401 | 125,231; 125,222 |
+| WAL as built against `delete` (bar 2: 2x) | | 1.84x; 1.87x |
+| `COMMIT` p50 / p99 (bar 3: 50 ms) | 11.1 / 16.8 ms; 10.9 / 16.4 ms | 4.3 / 114.1 ms; 4.3 / 112.6 ms (missed) |
+| full repack (bar 4: 60 s, 512 MiB) | 12.1 s, 408 MiB; 12.1 s, 403 MiB | 25.4 s, 553 MiB; 25.4 s, 546 MiB (missed) |
+| last 100 points' thin pack against what they added (bar 5: 1.5x) | 6,954,263 / 8,554,446; 6,950,106 / 7,545,124 | 10,647,698 / 11,244,142; 10,652,818 / 11,252,634 |
+| sampled moments byte-identical (bar 6) | 20 of 20; 20 of 20 | 20 of 20; 20 of 20 |
+| VACUUM's points against the compressed database (bar 6: 1.2x, 2.5x) | 15,824,445 / 45,176,287; 15,824,611 / 45,176,143 | 46,612,228 / 45,176,350; 46,612,410 / 45,176,394 |
+| a member's 4 KiB write p50 / p99 | 0.053 / 0.104 ms; 0.051 / 0.082 ms | 0.054 / 0.096 ms; 0.051 / 0.081 ms |
+| a member's write and `fsync` p50 / p99 | 1.70 / 16.9 ms; 1.77 / 20.7 ms | 1.79 / 16.0 ms; 1.78 / 15.7 ms |
+
+WAL misses two bars in both jobs. Bar 3: its p50 is 4.3 ms, but about one `COMMIT` in a hundred takes over 100 ms.
+Bar 4: the repack's resident memory is about 550 MiB. `auto_vacuum=FULL` (no bar): 1.0 points a transaction; 78,844
+and 73,708 bytes a point as built; `COMMIT` p50 / p99 11.1 / 20.0 ms and 10.9 / 19.2 ms; a VACUUM's points
+30,551,329 and 30,551,335 bytes against 45,177,425 and 45,177,428 compressed. No CI job has reported the 1 GiB
+figures yet; a local debug build took 8.5 minutes for that run, 47.9 s of it to fill.
 
 ## Performance budget
 

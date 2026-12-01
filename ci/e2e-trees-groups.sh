@@ -44,7 +44,8 @@
 # `ci/trees-groups.py bars` on one database in it: `delete` at FULL, then WAL at FULL against it
 # (100 MiB of 4 KiB pages, 1,000 transactions; bars 1 to 6, each missed bar a
 # warning), then the figures with no bar: `auto_vacuum=FULL` (100 MiB, 200
-# transactions) and 1 GiB (100 transactions). Each run's JSON is left in
+# transactions) and 1 GiB (100 transactions, no VACUUM: its rewrite does
+# not fit the 4 GiB filesystem). Each run's JSON is left in
 # $RUNNER_TEMP/trees-groups-bars.
 #
 # Needs the agentfs image as $AGENTFS_IMAGE (default agentfs:ci), a failpoints
@@ -190,7 +191,7 @@ if [ "$MODE" = bars ]; then
   step 'figures: auto_vacuum=FULL'
   bars vacuum --journal delete --auto-vacuum FULL --points 200 --figures-only
   step 'figures: 1 GiB'
-  bars big --journal delete --size $((1024 * 1024 * 1024)) --points 100 --figures-only
+  bars big --journal delete --size $((1024 * 1024 * 1024)) --points 100 --figures-only --no-vacuum
   docker stop -t 300 "$NAME" >/dev/null
   pass 'database groups bars'
   exit 0
