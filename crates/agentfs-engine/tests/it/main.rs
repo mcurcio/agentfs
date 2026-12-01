@@ -25,6 +25,7 @@ fn qualified(module: &str, name: &str) -> String {
 #[path = "../support/trees.rs"]
 mod trees;
 
+mod forms_baseline;
 mod state_area;
 mod tree_actor;
 mod tree_clients;

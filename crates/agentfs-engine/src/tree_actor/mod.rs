@@ -10,6 +10,8 @@
 //! step's commits behind it, and [`History`], the one owner of the Git store,
 //! hands out only what is built (docs/trees.md, "History trails the files").
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod baseline;
 mod call_path;
 mod history;
 mod journal;
