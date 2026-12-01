@@ -366,8 +366,8 @@ impl Domains {
     }
 
     /// Ends every unkeyed fork no client is attached to and drops every
-    /// ended fork nothing holds, then re-judges the release: at boot and
-    /// after each landing.
+    /// ended fork nothing holds, then re-judges the release: at boot,
+    /// after each landing and after each failed take.
     pub fn settle(&mut self) {
         if let Err(e) = self.settle_trees() {
             eprintln!("tree SettleFailed: {e}");

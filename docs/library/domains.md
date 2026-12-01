@@ -59,9 +59,11 @@ Volume's `VolumeStore` (`load`, `record`) keeps the volume's lifecycle row:
 one row step per move, `VolumeStaged`,
 `VolumeDraining` (detail `Stop`) or `VolumeReleased` (detail `Keep`). Its
 `StateArea` port makes and opens the volume, and `QueueFacts` reports what
-the queues hold. `VolumeService` (`agentfs-volume`) stages the volume (`stage`
-opens the state area), unstages it, and on each `rejudge` while it drains
-records the release once no client is attached and no queue holds an entry;
+the queues hold (`queued`) and which trees' takes are failing (`failing`).
+`VolumeService` (`agentfs-volume`) stages the volume (`stage` opens the state
+area), unstages it, and on each `rejudge` while it drains records the release
+once no client is attached and no queue holds an entry of a tree whose take is
+not failing;
 `ClientsService::on_volume_draining` and `on_volume_staged` refuse and allow
 attaches meanwhile ([trees](../trees.md#volume-lifecycle)). Its
 `release_verdict` judges a row or a queue it cannot read as `Staged`: never a

@@ -369,6 +369,10 @@ pub enum Progress {
     Landed,
     /// Every queued entry waits (held, refused, or not built yet).
     Waiting,
+    /// No take landed and at least one failed: its entry stays queued, and
+    /// a stop's drain does not wait for its tree (docs/trees.md, "Volume
+    /// lifecycle").
+    Failed,
     /// No tree has a queued entry.
     Empty,
 }
@@ -918,7 +922,7 @@ impl Recording {
     /// with the actor unlocked, and landed under the lock (docs/trees.md,
     /// "Takes"). A failed take, counted and written as `tree TakeFailed`
     /// where it is judged ([`TreeActor::take_failures`]), stays queued for the
-    /// next event, and the next tree is tried.
+    /// next event, and the next tree is tried; with none landed, `Failed`.
     ///
     /// # Errors
     ///
@@ -932,15 +936,21 @@ impl Recording {
         if trees.is_empty() {
             return Ok(Progress::Empty);
         }
+        let mut failed = false;
         for tree in trees {
             match self.take_next(tree) {
                 Ok(Took::Taken) => return Ok(Progress::Landed),
                 Ok(Took::Waiting | Took::Empty) => {}
-                Err(_) if !self.is_stopped() => {}
+                Err(Error::Unruled { .. }) => {}
+                Err(_) if !self.is_stopped() => failed = true,
                 Err(e) => return Err(e),
             }
         }
-        Ok(Progress::Waiting)
+        Ok(if failed {
+            Progress::Failed
+        } else {
+            Progress::Waiting
+        })
     }
 
     /// Whether the actor has stopped (or its lock is poisoned).

@@ -65,6 +65,9 @@ pub enum HostEvent {
     /// A take landed and the kernel's pages of the files it changed were
     /// dropped.
     Landed,
+    /// A take failed and none landed: its entry stays queued, and a stop's
+    /// drain judges its release again.
+    TakeFailed,
 }
 
 /// Where each open view is mounted, and its kernel channel.
@@ -432,7 +435,7 @@ impl Views for ViewHost {
 
 /// The take worker: takes one at a time, each decided off the actor's lock;
 /// after each landed take, the kernel's pages of what it changed dropped,
-/// then `Landed`. Woken by built and failed events (docs/trees.md, "Takes"),
+/// then `Landed`; after a failed one, `TakeFailed`. Woken by built and failed events (docs/trees.md, "Takes"),
 /// never a timer. A test's gate, while it lasts, takes in its place.
 fn take_worker(
     recording: &Recording,
@@ -451,11 +454,20 @@ fn take_worker(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        while recording.progress().map_err(io::Error::other)? == Progress::Landed {
-            let changed = recording.drain_changed().map_err(io::Error::other)?;
-            // With the actor unlocked: invalidation can wait on a page fill.
-            invalidate_changed(&notifiers(views), &changed);
-            notify(HostEvent::Landed);
+        loop {
+            match recording.progress().map_err(io::Error::other)? {
+                Progress::Landed => {
+                    let changed = recording.drain_changed().map_err(io::Error::other)?;
+                    // With the actor unlocked: invalidation can wait on a page fill.
+                    invalidate_changed(&notifiers(views), &changed);
+                    notify(HostEvent::Landed);
+                }
+                Progress::Failed => {
+                    notify(HostEvent::TakeFailed);
+                    break;
+                }
+                Progress::Waiting | Progress::Empty => break,
+            }
         }
         epoch = recording.wait_for_work(epoch);
     }

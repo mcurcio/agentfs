@@ -345,6 +345,17 @@ impl TakeFailures {
         }
     }
 
+    /// Each failing entry, by name: its tree and its last error. What a
+    /// release that leaves them queued names (docs/trees.md, "Volume
+    /// lifecycle").
+    pub fn failing(&self) -> Vec<(String, TreeId, String)> {
+        self.lock()
+            .failing
+            .iter()
+            .map(|(entry, (tree, error))| (entry.clone(), *tree, error.clone()))
+            .collect()
+    }
+
     /// Counts a failed take of `tree`'s `entry` (none when its queue is
     /// empty) and marks the entry failing. Writes `tree TakeFailed: tree=<t>
     /// entry=<e>: <error>; its entry stays queued` to stderr when the entry

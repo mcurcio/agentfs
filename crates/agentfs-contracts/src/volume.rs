@@ -113,7 +113,8 @@ pub enum Blocker {
     Staged,
     /// `AttachmentEnded`.
     Attached(ClientSet),
-    /// A take (`TreeMoved`): these trees' queues still hold entries.
+    /// A take (`TreeMoved`): these trees' queues still hold entries, and
+    /// none of their takes is failing.
     QueuesNotEmpty(Vec<TreeId>),
 }
 
@@ -131,6 +132,9 @@ pub struct ReleaseFacts {
     pub state: VolumeState,
     pub attached: ClientSet,
     pub queued: Vec<TreeId>,
+    /// The queued trees whose take is failing: the drain does not wait
+    /// for them (docs/trees.md, "Volume lifecycle").
+    pub failing: Vec<TreeId>,
     pub settlement: Settlement,
 }
 

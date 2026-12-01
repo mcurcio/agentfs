@@ -114,6 +114,14 @@ pub trait QueueFacts {
     /// `Stopped` for a volume not served (before its stage, or after a
     /// recording failure): never an empty answer for facts nobody read.
     fn queued(&self) -> Result<Vec<TreeId>, StoreError>;
+
+    /// Every tree whose queue holds an entry whose last take failed: its
+    /// take is failing, and every later entry of it waits behind it.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped`, as [`QueueFacts::queued`].
+    fn failing(&self) -> Result<Vec<TreeId>, StoreError>;
 }
 
 /// Trees' rows: `refs/agentfs/trees/<fork>`, one chain per fork, kept after

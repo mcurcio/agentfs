@@ -307,7 +307,9 @@ impl<T> Serving<T> {
                     }
                     driver.view_ended(self, view);
                 }
-                Trigger::Host(HostEvent::Landed) => self.domains.settle(),
+                // A failed take re-judges too: a drain does not wait for a
+                // failing tree.
+                Trigger::Host(HostEvent::Landed | HostEvent::TakeFailed) => self.domains.settle(),
                 Trigger::Own(own) => driver.own(self, own),
             }
         }

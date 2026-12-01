@@ -507,13 +507,34 @@ impl VolumeStore for TreeStore {
                 (VOLUME_RELEASED, format!("{disposition:?}"))
             }
         };
+        let released = event.0 == VOLUME_RELEASED;
         self.write_row(Chain::Volume, state, event, by, at)?;
+        if released {
+            self.log_left();
+        }
         Ok(())
     }
 }
 
-/// The actor's queue facts, from the journal's pointers: never a wait for
-/// history. A stopped actor answers `Stopped`, never an empty queue.
+impl TreeStore {
+    /// Names each failing entry a release left queued, one
+    /// `tree DrainLeft` line each: the next start decides it again
+    /// (docs/trees.md, "Volume lifecycle").
+    fn log_left(&self) {
+        let Ok(actor) = self.recording.actor() else {
+            return;
+        };
+        for (entry, tree, error) in actor.take_failures().failing() {
+            eprintln!(
+                "tree DrainLeft: tree={tree} entry={entry}: {error}; it stays queued and is decided again at the next start"
+            );
+        }
+    }
+}
+
+/// The actor's queue facts, from the journal's pointers and its failed
+/// takes: never a wait for history. A stopped actor answers `Stopped`, never
+/// an empty queue.
 impl QueueFacts for TreeStore {
     fn queued(&self) -> Result<Vec<TreeId>, StoreError> {
         Ok(self
@@ -521,6 +542,19 @@ impl QueueFacts for TreeStore {
             .actor()
             .map_err(|e| store_error(&e))?
             .queued())
+    }
+
+    fn failing(&self) -> Result<Vec<TreeId>, StoreError> {
+        let actor = self.recording.actor().map_err(|e| store_error(&e))?;
+        let mut trees: Vec<TreeId> = actor
+            .take_failures()
+            .failing()
+            .into_iter()
+            .map(|(_, tree, _)| tree)
+            .collect();
+        trees.sort_unstable();
+        trees.dedup();
+        Ok(trees)
     }
 }
 

@@ -36,7 +36,7 @@ kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- agentfs --state "$STAT
 | `agentfs mount` exits 75 or 1 at start, or does not exit after SIGTERM | the mount's stderr | [7](#7-a-tree-mount-that-will-not-start-or-stop) |
 | `tree HistoryUnverified: step=<n> ...`, `tree HistoryEvidenceNotWritten`, `tree HistoryNotesUnreadable` or `tree HistoryVerifyFailed`; gauge `agentfs.history.unverified` above 0; alert `AgentfsHistoryUnverified` | a tree actor's stderr; telemetry | [8](#8-a-save-history-could-not-check) |
 | `tree SaveFailed: tree=<t> ... it stays pending`, or a tree view's metrics with `failed_saves` rising or `pending_saves` above 0 and `oldest_pending_save_ns` growing | a tree actor's stderr; `--metrics-output` | [9](#9-a-tree-views-save-has-not-landed) |
-| `tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued`; gauge `agentfs.takes.failing` above 0 or the metrics file's `failing_takes`; alert `AgentfsTakeFailing`; a stop whose drain never ends | a tree actor's stderr; telemetry; `--metrics-output` | [10](#10-a-tree-views-take-keeps-failing) |
+| `tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued`; gauge `agentfs.takes.failing` above 0 or the metrics file's `failing_takes`; alert `AgentfsTakeFailing`; `tree DrainLeft: tree=<t> entry=<e>: <error>; it stays queued and is decided again at the next start` at a stop | a tree actor's stderr; telemetry; `--metrics-output` | [10](#10-a-tree-views-take-keeps-failing) |
 
 The `<error>` says what failed: `No space left on device` (`ENOSPC`),
 `Disk quota exceeded`, `Read-only file system` (`EROFS`), `Permission
@@ -296,11 +296,10 @@ volume is released. It waits while:
   state area's disk): the drain asks again at the stop, and the next mount's
   reconcile ends it. Fix the disk, or let the grace period end the process.
 - **a queue holds an entry.** An entry is taken only once history is built
-  behind it, so a failing builder holds the release: the volume stays
-  `Draining`, recording goes on, and the builder's alarm says why
-  ([6](#6-a-tree-volumes-history-is-not-built)). Fix the cause, or let the
-  grace period end the process: nothing recorded is lost, and the next mount
-  builds it.
+  behind it, so a slow builder holds the release until it has built the
+  entry. A take that fails, a failed builder's included, does not hold it: the
+  release leaves that tree's entries queued and names each, `tree DrainLeft`
+  ([10](#10-a-tree-views-take-keeps-failing)).
 - **a save is pending.** A view lands the saves its save worker holds before
   its client's end is recorded, so a hung save worker holds the stop
   ([9](#9-a-tree-views-save-has-not-landed)). Let the grace period end the
@@ -423,9 +422,11 @@ print(m["pending_saves"], m["oldest_pending_save_ns"] / 1e9, m["failed_saves"])'
 A fork's changes reach its upstream, and the upstream's reach the fork, by
 queue takes ([trees](../trees.md#takes)). A take that fails leaves its entry
 queued and is tried again at each built event. Every later entry of that tree
-waits behind it, so later changes of the fork do not land, and the volume's
-stop cannot drain its queues: the mount ends when its grace period ends.
-Recording is not affected: every save is still on record in the fork.
+waits behind it, so later changes of the fork do not land. A stop does not wait
+for that tree: the volume is released with its entries queued, and stderr names
+each, `tree DrainLeft: tree=<t> entry=<e>: <error>; it stays queued and is
+decided again at the next start`. Recording is not affected: every save is
+still on record in the fork.
 
 stderr names the entry once, when it starts failing:
 `tree TakeFailed: tree=<t> entry=refs/queue/<t>/<n>: <error>; its entry stays
@@ -448,7 +449,8 @@ dropped), clears it.
    area as it is (`cp -a "$STATE" "$STATE.saved"`), stderr and the metrics
    file, and report them.
 3. Restart the mount with a release that fixes it. A restart decides the
-   entry again from history; nothing of the failed attempts was recorded.
+   entry again from history, as the next start after a stop that left it does;
+   nothing of the failed attempts was recorded.
    Never remove a queue entry or edit the journal by hand: the entry is the
    fork's change, and history holds it either way.
 

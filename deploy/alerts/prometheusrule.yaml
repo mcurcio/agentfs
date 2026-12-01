@@ -196,8 +196,8 @@ spec:
             description: >-
               {{ $value }} tree(s) of the volume have a queue entry whose take
               failed and is retried at each built event: every later change of
-              a fork waits behind it, and the volume's stop cannot finish its
-              drain. Saves are still recorded. The mount's log names the entry
+              a fork waits behind it, and a stop leaves its entries queued for
+              the next start. Saves are still recorded. The mount's log names the entry
               (tree TakeFailed); see docs/runbooks/recording-failures.md, "A tree
               view's take keeps failing".
             runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing

@@ -63,7 +63,7 @@ thread. Its calls:
 | `bind(tree, label, access, at)` | One view's client on a new session, at `at`: the restored client of this launcher, tree, label and access rebound, else a new one attached, live and consistent per file. Answers the `Binding` or the `ClientError` |
 | `detach_all(ids)` | Detaches each client, its opens saved first |
 | `reconcile(live)` | Ends this launcher's clients not in `live` and releases dropped forks' claims; answers how many it ended |
-| `settle()` | Ends every unkeyed fork no client is attached to, drops every ended fork nothing holds, and re-judges the release: at boot and after each landing |
+| `settle()` | Ends every unkeyed fork no client is attached to, drops every ended fork nothing holds, and re-judges the release: at boot, after each landing and after each failed take |
 | `fork(upstream, key, settings)` | A fork of `upstream`: the open one under `key`, or a new one. Its branch and its row are one step, durable when it returns |
 | `end_keyed(key)` | Ends the keyed fork under `key`; it drops once nothing holds it |
 | `keyed(key)` | The fork under `key` and its phase, whatever the phase; never makes one |

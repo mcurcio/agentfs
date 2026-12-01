@@ -424,19 +424,23 @@ row and counts as released.
   release is judged from Clients alone. A reconcile that cannot record says
   `tree ReconcileFailed` on stderr. Every signal is an event on the mount's one
   channel; nothing polls.
-- **Release.** Each client's end and each landing a take makes re-judge the
-  release. It waits while the volume is staged, while any client is attached, and
-  while any tree's queue holds an entry; with none, `VolumeReleased Keep` (by
+- **Release.** Each client's end, each landing a take makes and each failed
+  take re-judge the release. It waits while the volume is staged, while any
+  client is attached, and while any tree's queue holds an entry, unless that
+  tree's take is failing; with none, `VolumeReleased Keep` (by
   `agentfs`) is recorded, the mount leaves its loop, waits for every view to end,
   and exits 0. A view whose file a process holds open ends when that file closes.
   No remote is asked: the stop gives each remote one last push within
   `--push-grace` ([remotes](remotes.md#at-a-tree-volumes-stop)), and the release
   does not wait for it.
-- **A failed builder holds the release.** Queues are read from the journal, but an
-  entry is taken only once history is built behind it. While the builder fails,
-  the drain waits: the volume stays `Draining`, recording goes on, the process stays
-  up with the builder's alarm, and Kubernetes' grace period ends it. Nothing
-  recorded is lost: the next mount recovers every record and builds it.
+- **A failing take does not hold the release.** A stop does not wait
+  indefinitely for a take that keeps failing. A tree whose queue holds an entry
+  whose last take failed ([takes](#takes)) holds nothing back: every later entry
+  of it waits behind that entry. The release leaves its entries queued and names each on stderr,
+  `tree DrainLeft: tree=<t> entry=<e>: <error>; it stays queued and is decided
+  again at the next start`. A take waits for history built behind its entry, so
+  a failed builder fails it the same way. Nothing recorded is lost: the next
+  mount recovers every record, builds it and decides each entry again.
 - **A stopped actor ends serving.** After a recording failure stops the actor,
   nothing more can be recorded, so no drain can finish. Once its views have
   ended, the mount exits 1 with the actor's error; a stop closes its views first.
@@ -1171,7 +1175,8 @@ record holds them, so its replay, the builder and a checkpoint read the same.
 A take that fails (its decision or its land errs; a sync that waits for its
 upstream to decide, `Unruled`, is not a failure) leaves its entry queued and is
 tried again at each built event. Every later entry of that tree waits behind it,
-and a volume's stop cannot drain its queues. The take writes
+and a volume's stop does not wait for that tree: its entries stay queued for the
+next start ([volume lifecycle](#volume-lifecycle)). The take writes
 `tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued` to
 stderr when the entry starts failing or fails otherwise, and counts every
 attempt: the metrics file's `failed_takes` and `failing_takes`, and

@@ -21,6 +21,11 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **A tree volume's stop does not wait for a take that keeps failing.** The
+  release no longer waits on a tree whose queue take is failing (a failed
+  builder's included): the volume is released with that tree's entries still
+  queued, each named on stderr (`tree DrainLeft`), and the next start decides
+  them again.
 - **A remote a tree volume cannot push to is left out, saying why**
   (`warning: remote <name> is left out: <key> = "<value>": <why>`): a bad
   name, a relative credential path, a bad `agentfsRootBranch`,

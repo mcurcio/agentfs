@@ -101,9 +101,12 @@ saves, and `read_open` gives a write-open's; `take_next` and `progress`
 move queued changes between a tree and its upstream. Each returns a failed
 take (`progress` passes over a sync that waits, `Error::Unruled`), its entry
 still queued; `TreeActor::take_failures()` (`TakeFailures::counts`: `failing`,
-`failed`) counts them for gauges without the actor's lock, and
-`Recording::progress` passes a failed tree to the next
-([trees](../trees.md#takes)). A file a take adds to a tree is on a number the
+`failed`) counts them for gauges without the actor's lock and
+`TakeFailures::failing` names each failing entry, and
+`Recording::progress` passes a failed tree to the next, answering
+`Progress::Failed` when one failed and none landed
+([trees](../trees.md#takes)). `QueueFacts::failing` answers the trees with a
+failing entry, which a stop's drain does not wait for. A file a take adds to a tree is on a number the
 take's step gives it, never its source tree's. `drain_changed` returns
 the objects queue takes changed, each with its `TreeId`. A close that leaves
 the bytes as they were commits nothing. `Error::errno()` maps each error to the errno a file call answers

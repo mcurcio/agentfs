@@ -815,7 +815,9 @@ host.wait()?;
 ```
 
 `new` reads the volume's name and starts the take worker (one take at a time,
-off the actor's lock, woken by built and failed events) and, with a metrics
+off the actor's lock, woken by built and failed events; `HostEvent::Landed`
+after a take lands, `HostEvent::TakeFailed` after one fails and none lands)
+and, with a metrics
 output, the metrics worker. Each view mounts with the source
 `agentfs:<volume>` (`agentfs:<volume>:fork/<n>` for a fork's view) and the
 subtype `agentfs`, so `agentfs probe` and stale detection see it as an agentfs
