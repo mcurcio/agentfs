@@ -34,6 +34,12 @@ const GOLDEN: &str = include_str!("baseline.txt");
 /// The directories of traces, under `tests/`.
 const DIRS: [&str; 2] = ["rules", "regressions"];
 
+/// The root directory's owner. Left unset, it is the euid of the process
+/// that creates the volume, and every commit's tree holds it: the golden
+/// would then depend on who runs the test (root in a container, 1001 on
+/// GitHub Actions).
+const ROOT_OWNER: FileOwner = FileOwner { uid: 0, gid: 0 };
+
 /// A `mkdir` of the root's `name` by writer `baseline`, owned by 0:0.
 fn mkdir(rec: &Recording, name: &str) -> Result<(), Error> {
     let by = WriterAt {
@@ -56,7 +62,7 @@ fn text_of(path: &Path, dir: &Path) -> String {
     let trace = parse(&std::fs::read_to_string(path).unwrap()).unwrap();
     let state = dir.join("state");
     {
-        let mut library = Library::new(&state, EngineNames::new()).unwrap();
+        let mut library = Library::with_root_owner(&state, EngineNames::new(), ROOT_OWNER).unwrap();
         let repo = library.repo();
         let mut history = EngineHistory::new(&repo, EngineNames::new()).unwrap();
         let mut invariants = Invariants::new(&repo, EngineNames::new()).unwrap();
