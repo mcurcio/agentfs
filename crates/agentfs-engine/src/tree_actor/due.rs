@@ -50,7 +50,7 @@ impl Asking {
 }
 
 /// Whose due step it is: the write-open a save closes (a release's only).
-/// A point (slice DB2) adds the writer whose call made it due.
+/// A point names its writer in its own plan.
 struct DueOf {
     handle: Option<u64>,
 }
@@ -66,9 +66,10 @@ impl TreeActor {
         let h = self.handles.get(&handle).ok_or(Error::NotFound)?;
         let (tree, object) = (h.tree, h.object);
         let form = self.tree(tree)?.form_of(object).unwrap_or(Form::LINES);
-        self.asking
-            .opens
-            .insert(handle, TriggerState::new(form.when));
+        // A member's state is its group's: not built, and Rules place no
+        // member yet.
+        let state = TriggerState::new(form.when).ok_or(Error::Invalid)?;
+        self.asking.opens.insert(handle, state);
         Ok(())
     }
 
@@ -128,7 +129,15 @@ impl TreeActor {
         what: Written,
     ) -> Result<Answered> {
         self.ask_open(handle, |triggers, state, object, by| {
-            triggers.writing(state, &Write { object, by, what })
+            triggers.writing(
+                state,
+                &Write {
+                    object,
+                    by,
+                    what,
+                    member: None,
+                },
+            )
         })
     }
 
@@ -140,7 +149,15 @@ impl TreeActor {
     /// As [`TreeActor::on_writing`].
     pub(in crate::tree_actor) fn on_truncated(&mut self, handle: u64, to: u64) -> Result<Answered> {
         self.ask_open(handle, |triggers, state, object, by| {
-            triggers.truncated(state, &Truncated { object, by, to })
+            triggers.truncated(
+                state,
+                &Truncated {
+                    object,
+                    by,
+                    to,
+                    member: None,
+                },
+            )
         })
     }
 
@@ -152,7 +169,14 @@ impl TreeActor {
     /// As [`TreeActor::on_writing`].
     pub(in crate::tree_actor) fn on_synced(&mut self, handle: u64) -> Result<Answered> {
         self.ask_open(handle, |triggers, state, object, by| {
-            triggers.synced(state, &Synced { object, by })
+            triggers.synced(
+                state,
+                &Synced {
+                    object,
+                    by,
+                    member: None,
+                },
+            )
         })
     }
 
@@ -179,7 +203,15 @@ impl TreeActor {
             .iter()
             .any(|(other, o)| *other != handle && o.tree == tree && o.object == object);
         let due = self.due_of(handle, |triggers, state, object, by| {
-            triggers.closed(state, &Closed { object, by, last })
+            triggers.closed(
+                state,
+                &Closed {
+                    object,
+                    by,
+                    last,
+                    member: None,
+                },
+            )
         })?;
         self.record_due(
             DueOf {
@@ -202,7 +234,16 @@ impl TreeActor {
     ) -> Result<Answered> {
         let answers = self.ask_each(
             |_, of| of == object,
-            |triggers, state, object, _| triggers.unlinked(state, &Unlinked { object, by }),
+            |triggers, state, object, _| {
+                triggers.unlinked(
+                    state,
+                    &Unlinked {
+                        object,
+                        by,
+                        member: None,
+                    },
+                )
+            },
         )?;
         self.last_answer(answers)
     }
@@ -220,7 +261,16 @@ impl TreeActor {
     ) -> Result<Answered> {
         let answers = self.ask_each(
             |_, of| of == object,
-            |triggers, state, object, _| triggers.renamed(state, &Renamed { object, by }),
+            |triggers, state, object, _| {
+                triggers.renamed(
+                    state,
+                    &Renamed {
+                        object,
+                        by,
+                        member: None,
+                    },
+                )
+            },
         )?;
         self.last_answer(answers)
     }
@@ -294,7 +344,8 @@ impl TreeActor {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a save due where no release is; as
+    /// [`Error::Invalid`] for a save due where no release is, and for a
+    /// point (not built: no state asked here makes one); as
     /// [`TreeActor::close_begin`] for a save.
     fn record_due(&mut self, of: DueOf, due: Due) -> Result<Answered> {
         match due {
@@ -303,6 +354,7 @@ impl TreeActor {
                 Some(handle) => self.close_begin(handle).map(Answered::Closing),
                 None => Err(Error::Invalid),
             },
+            Due::Point(_) => Err(Error::Invalid),
         }
     }
 

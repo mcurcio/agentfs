@@ -190,7 +190,7 @@ pub(super) fn sync_files(
         let file = match (upstream.files.get(&id), fork.files.get(&id)) {
             (Some(theirs), Some(own)) => super::File {
                 object: own.object,
-                value: Value::Lines(sync_file(theirs.lines(), own.lines(), undecided)?),
+                value: Value::Lines(sync_file(theirs.lines()?, own.lines()?, undecided)?),
                 meta: if own_meta.contains(&id) {
                     own.meta
                 } else {
@@ -206,14 +206,14 @@ pub(super) fn sync_files(
                     .names
                     .get(&id)
                     .map_or(theirs.object, |ended| ended.head.object()),
-                value: Value::Lines(sync_file(theirs.lines(), &empty, undecided)?),
+                value: Value::Lines(sync_file(theirs.lines()?, &empty, undecided)?),
                 meta: theirs.meta,
             },
             (None, Some(own)) => super::File {
                 object: own.object,
                 value: Value::Lines(sync_file(
                     last_lines.get(&id).unwrap_or(&empty),
-                    own.lines(),
+                    own.lines()?,
                     undecided,
                 )?),
                 meta: own.meta,
@@ -282,7 +282,10 @@ mod tests {
             .iter()
             .map(|c| (line(&c.lost), line(&c.winner), c.kind.clone()))
             .collect();
-        (decision.snapshot.files[&FILE].lines().expand(), collisions)
+        (
+            decision.snapshot.files[&FILE].lines().unwrap().expand(),
+            collisions,
+        )
     }
 
     #[test]

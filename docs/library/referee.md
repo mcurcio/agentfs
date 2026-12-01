@@ -37,11 +37,17 @@ no stored byte depends on the type; `NotALineVersion` for any other text),
 with its `NameVersions`. A tree as the rules read it is a `Snapshot` of
 `File`s, name histories and directories, each entry's metadata the shared
 kernel's `agentfs_contracts::meta::Meta`. A `File` holds its object, its
-`value` and its metadata. A file's `Value` is what the rules judge: today
-`Value::Lines`, a line map merged line by line. It is stored flattened under
-its kind's key, so a file's JSON is `{"object":…,"lines":…,"meta":…}`, the
+`value` and its metadata. A file's `Value` is what the rules judge:
+`Value::Lines`, a line map merged line by line, or `Value::Opaque`, a
+database group member's value, one version won or lost whole (`Opaque`: the
+step that wrote it and its `OpaqueHistory`, each version and the one it was
+written over; `descends_from` walks it). It is stored flattened under its
+kind's key, so a lines file's JSON is `{"object":…,"lines":…,"meta":…}`, the
 bytes it had before values. `Value::shows_the_same` is R6.1's fast-forward
-test: the same runs of line versions, whatever each was written over.
+test: the same runs of line versions, whatever each was written over; for an
+opaque value, the same version. `land`, `sync` and `undecided` do not decide
+an opaque value yet: a snapshot that holds one, on any side, is
+`Error::Format`. No tree holds one while Rules place no member.
 
 ## Its port and its errors
 

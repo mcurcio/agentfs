@@ -108,20 +108,20 @@ fn unseen_upstream_line(
     };
     let Some(base) = base else {
         return Ok(upstream
-            .lines()
+            .lines()?
             .lines
             .iter()
             .find(|line| line.live)
             .map(|line| line.version));
     };
-    let graph = ancestry::union(&base.lines().ancestors, &upstream.lines().ancestors)?;
+    let graph = ancestry::union(&base.lines()?.ancestors, &upstream.lines()?.ancestors)?;
     let seen: BTreeMap<_, _> = base
-        .lines()
+        .lines()?
         .lines
         .iter()
         .map(|l| (&l.identity, l))
         .collect();
-    for line in upstream.lines().lines.iter().filter(|line| line.live) {
+    for line in upstream.lines()?.lines.iter().filter(|line| line.live) {
         match seen.get(&line.identity) {
             Some(old) if descends(&graph, old.version, line.version)? => {}
             _ => return Ok(Some(line.version)),
@@ -238,14 +238,17 @@ pub(super) fn verdicts(
             continue;
         }
         let theirs = upstream.files.get(id);
-        let base_lines = old.map_or(&empty, |old| old.lines());
+        let base_lines = match old {
+            Some(old) => old.lines()?,
+            None => &empty,
+        };
         let seen: BTreeMap<&LineVersion, &LineVersion> = base_lines
             .lines
             .iter()
             .map(|line| (&line.identity, &line.version))
             .collect();
         let changed = file
-            .lines()
+            .lines()?
             .lines
             .iter()
             .enumerate()
@@ -276,8 +279,11 @@ pub(super) fn verdicts(
             }
             continue;
         }
-        let upstream_lines = theirs.map_or(&empty, |theirs| theirs.lines());
-        let graph = ancestry::union(&upstream_lines.ancestors, &file.lines().ancestors)?;
+        let upstream_lines = match theirs {
+            Some(theirs) => theirs.lines()?,
+            None => &empty,
+        };
+        let graph = ancestry::union(&upstream_lines.ancestors, &file.lines()?.ancestors)?;
         let current: BTreeMap<&LineVersion, &Line<LineVersion>> = upstream_lines
             .lines
             .iter()

@@ -11,10 +11,13 @@ maps every module.
 
 Every tracked file today has one form, `Form::LINES`: recorded at the last
 close of a write-open (`When::Close`) and kept as lines, a blob and a line map
-(`Keep::Lines`). The triggers, the receipt and the stores below are built;
-database groups add a second form
-([storage forms](../target-architecture/future/storage-forms.md)). History
-keeps lines files as [trees](../trees.md) describes.
+(`Keep::Lines`). A database group's member has a second, recorded at its
+group's points (`When::Points`) and kept as pieces (`Keep::Pieces`): its
+trigger and its store are built below, and reach no file yet, because Rules
+still refuse `agentfs.commit` and `agentfs.group`, the engine refuses a point
+(`Error::Invalid`) and the views refuse `Serving::Reported` (`EINVAL`)
+([database groups](../target-architecture/future/database-groups.md)).
+History keeps lines files as [trees](../trees.md) describes.
 
 ## Rules' answer: the form
 
@@ -24,9 +27,10 @@ answers it:
 | Type | What it is |
 |---|---|
 | `Form { when, keep }` | A tracked file's form. `Form::LINES` is every tracked file's, directories' and links' |
-| `When` | When a step records the file: `Close`, at the last close of a write-open |
-| `Keep` | How history keeps it: `Lines` |
-| `Serving` | Where a name's bytes live between steps: `Journal` (close-to-open, through the journal) or `Untracked` (the tree's untracked area) |
+| `When` | When a step records the file: `Close`, at the last close of a write-open; `Points(Group)`, at its group's points |
+| `Keep` | How history keeps it: `Lines`, or `Pieces` |
+| `Group`, `GroupKind`, `Role` | A group's kind (`Sqlite`: the database, `-wal`, `-journal`, `-mj*`; `One`: the file alone) and `GroupKind::role(main, path)`, a name's part in the group whose main file is `main` (`-shm` is none) |
+| `Serving` | Where a name's bytes live between steps: `Journal` (close-to-open, through the journal), `Untracked` (the tree's untracked area) or `Reported` (a member: a file of the untracked area whose calls the view reports) |
 
 `RuleSet::place` answers `Placement::Tracked(form)` for a name it records
 ([engine](engine.md#rules-and-the-untracked-area)). The tree keeps the form it
@@ -59,10 +63,38 @@ itself is its own).
 | `stopping` | at the volume's stop, before its last step |
 | `recovering` | at open, when the journal left write-opens, before any call is served |
 
-Each answers a `Due`: `Nothing`, or `Save`, the close's save. `AtClose`, the
-trigger of `When::Close`, answers `Save` at `closed` and `Nothing` at every
-other event. `Triggers` is the one dispatch: each method takes a
-`TriggerState`, which is its `When`, so a state and a trigger cannot disagree.
+Each answers a `Due`: `Nothing`, `Save`, the close's save, or `Point`, a
+group's point (`PointPlan`: the group's main path as its `GroupKey`, each
+member's written ranges since the last point or `None` for all, the
+`PointReason` and the writer the point names). `AtClose`, the trigger of
+`When::Close`, answers `Save` at `closed` and `Nothing` at every other event.
+`Triggers` is the one dispatch: each method takes a `TriggerState`, which is
+its `When`, so a state and a trigger cannot disagree. A write-open's state is
+`TriggerState::new(when)`, `None` for a member, whose state is its group's,
+made once by `TriggerState::group`. Each event carries a member's facts
+(`Member`: its path, its group's main path, its `Role`), `None` for any other
+file.
+
+`AtPoints`, the trigger of `When::Points`, keeps one `GroupState` per group:
+whether a member changed since the last point, the written ranges by object,
+the bytes written, the writer and the `-journal`'s length as the calls left it
+(hot while not zero). Its table:
+
+| Event | Point |
+|---|---|
+| `truncated` of the `-journal` to zero, `unlinked` of the `-journal` | always (`JournalGone`): a rollback commit, after it took effect |
+| `synced` of any member | if a member changed, unless the `-journal` is hot (`Synced`): a rollback transaction makes one point, at its journal's end |
+| `closed` with `last` (no write-open of any member left) | if a member changed (`LastClose`) |
+| `writing` by another writer than the last point's | if a member changed, before the write (`OtherWriter`) |
+| `writing` past `POINT_AFTER` (64 MiB) since the last point | if a member changed, before the write (`Bytes`) |
+| `renamed` into or out of the group's names | always (`Renamed`) |
+| `forking`, `stopping` | if a member changed (`Fork`, `Stop`) |
+| `recovering` | always, every member whole (`Recovery`) |
+
+The first point after an open, and the next after `Triggers::point_lost`
+(a copy that failed), copies every member whole. The state reads no bytes:
+`journal_mode=persist` zeroes the journal's header and keeps its length, so
+its journal stays hot and its commits are caught by the other rows.
 The trait is sealed: a new form is a new `When` or `Keep` arm and a module, and
 the compiler lists every match that must answer it.
 
@@ -107,8 +139,8 @@ An append fails with a `RecordError`: `Stopped`, `TooLarge` or `Io`, an
 
 ## The stores
 
-`Store` is how history keeps a file, one implementation per `Keep`; `Lines` is
-every tracked file's. `Stores` is the one dispatch: `store(keep)` for a
+`Store` is how history keeps a file, one implementation per `Keep`: `Lines`,
+every tracked file's, and `Pieces`, a member's. `Stores` is the one dispatch: `store(keep)` for a
 value's or a form's store, `of_value` for the store of a decided value's
 kind, `remove_gone` for a name gone from a tree (every store removes its
 entries for it) and `check_out`, every store's files of a commit. A store
@@ -133,14 +165,31 @@ checks `files/` out whole, reads a file's blob back, and assembles a take's
 file with `agentfs_lines::pieces`. Its `extent` is the written ranges as they
 are.
 
+`Pieces` keeps a member as pieces of `PIECE` (4096) bytes at fixed offsets,
+each a blob at `pieces/<aa>/<bb>/<path>/<i>`, `<i>` the index as eight hex
+digits in four folders (`00/00/63/ff`), and an opaque value: each step a
+version written over the last. Its `extent` rounds the written ranges out to
+whole pieces. A layout writes only what the step changed: the pieces its
+written ranges touch, every index past the old length (a hole's zero pieces
+one shared blob), the last piece after a cut; it deletes the pieces past the
+new length, and an empty member has no folder. A step of unknown change (no
+prior, a recovery, a value read back) replaces the folder whole. It reads no
+piece it does not write and never diffs. `bytes` reads every piece in index
+order; `check_out` writes nothing (a member is a file of the untracked area);
+`assemble` refuses (`OtherStore`), as the landing rules decide no opaque
+value yet. The edits of one layout apply in order: the folder's deletion
+before its pieces.
+
 A `FileValue` is a file's value: the landing value the rules judge
 (`landing()`, an `agentfs_referee::Value`) and the store's own record
-(`Kept`, none for lines), both private inside; only the forms crate makes a
-`Kept`. `FileValue::taken` makes one from a take's decided value, kept by
-the store of the value's kind (slice DB3 carries a record that holds more
-than the value in the take). `keep::leaf` is the one codec of a file's
-`lines/` leaf for every store: `[identity, line map, meta]` for lines, today's
-bytes; any other store adds a fourth element naming it.
+(`Kept`: none for lines, the length for pieces), both private inside; only
+the forms crate makes a `Kept`. `FileValue::taken` makes one from a take's
+decided value, kept by the store of the value's kind; an opaque value is
+refused (`OtherStore`), as its record holds the length the value does not.
+`keep::leaf` is the one codec of a file's `lines/` leaf for every store:
+`[identity, line map, meta]` for lines, today's bytes; a member's is
+`[identity, opaque value, meta, {"pieces": {"piece": 4096, "length": n}}]`,
+another piece size refused.
 
 The engine implements the ports in `tree_actor/history/ports.rs`, the one
 engine source that names the line maps' alignment and versions:

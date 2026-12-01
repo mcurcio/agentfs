@@ -9,12 +9,15 @@ use core::ops::Range;
 
 use agentfs_lines::{Hunk, Image};
 
-/// A top folder of a tree commit a store writes in (`files/` for lines).
-/// Database groups add `Pieces` (slice DB2).
+/// A top folder of a tree commit a store writes in (`files/` for lines,
+/// `pieces/` for pieces).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Folder {
     /// `files/<aa>/<bb>/<path>`: a file's or a link's bytes.
     Files,
+    /// `pieces/<aa>/<bb>/<path>/<i>`: a member's pieces, `<i>` its index
+    /// as eight hex digits in four folders.
+    Pieces,
 }
 
 impl Folder {
@@ -22,6 +25,7 @@ impl Folder {
     pub fn name(self) -> &'static str {
         match self {
             Self::Files => "files",
+            Self::Pieces => "pieces",
         }
     }
 }

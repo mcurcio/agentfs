@@ -36,7 +36,9 @@ use serde::{Deserialize, Serialize};
 pub use ancestry::Broken;
 pub use entries::{Cause, Record, with_directories};
 pub use undecided::{Landed, Undecided, ended_files, undecided};
-pub use values::{MergeFileIdentity, NameHistory, NameVersion, NameVersions, Value};
+pub use values::{
+    MergeFileIdentity, NameHistory, NameVersion, NameVersions, Opaque, OpaqueHistory, Value,
+};
 pub use version::{EventNumber, LineVersion, Lines, NotALineVersion, Versions};
 
 /// Why the landing rules could not decide: the history they were given is
@@ -81,17 +83,22 @@ pub struct File<L = Lines> {
 }
 
 impl<L> File<L> {
-    /// The file's line map: every value is lines until database groups.
-    pub(crate) fn lines(&self) -> &L {
-        let Value::Lines(lines) = &self.value;
-        lines
+    /// The file's line map: [`Error::Format`] for an opaque file, which the
+    /// rules do not decide yet.
+    pub(crate) fn lines(&self) -> Result<&L> {
+        match &self.value {
+            Value::Lines(lines) => Ok(lines),
+            Value::Opaque(_) => Err(Error::Format),
+        }
     }
 
     /// The file's line map, to change.
     #[cfg(test)]
     pub(crate) fn lines_mut(&mut self) -> &mut L {
-        let Value::Lines(lines) = &mut self.value;
-        lines
+        match &mut self.value {
+            Value::Lines(lines) => lines,
+            Value::Opaque(_) => panic!("an opaque file has no lines"),
+        }
     }
 }
 
@@ -103,25 +110,26 @@ pub(crate) type ByLine = Snapshot<Expanded>;
 
 impl Snapshot {
     /// The snapshot line by line: a take's cost, its files' line counts.
-    pub(crate) fn by_line(&self) -> ByLine {
-        Snapshot {
+    /// [`Error::Format`] for a snapshot with an opaque file.
+    pub(crate) fn by_line(&self) -> Result<ByLine> {
+        Ok(Snapshot {
             files: self
                 .files
                 .iter()
                 .map(|(id, f)| {
-                    (
+                    Ok((
                         *id,
                         File {
                             object: f.object,
-                            value: Value::Lines(f.lines().expand()),
+                            value: Value::Lines(f.lines()?.expand()),
                             meta: f.meta,
                         },
-                    )
+                    ))
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             names: self.names.clone(),
             dirs: self.dirs.clone(),
-        }
+        })
     }
 }
 
@@ -137,7 +145,7 @@ impl ByLine {
                         id,
                         File {
                             object: f.object,
-                            value: Value::Lines(Lines::from_expanded(f.lines())?),
+                            value: Value::Lines(Lines::from_expanded(f.lines()?)?),
                             meta: f.meta,
                         },
                     ))
@@ -254,9 +262,9 @@ pub fn land(
     prior: &PriorDecisions,
 ) -> Result<Decision> {
     let decision = land_by_line(
-        &upstream.by_line(),
-        &base.by_line(),
-        &incoming.by_line(),
+        &upstream.by_line()?,
+        &base.by_line()?,
+        &incoming.by_line()?,
         prior,
     )?;
     Ok(Decision {
@@ -315,8 +323,11 @@ fn land_by_line(
         let file = incoming.files.get(&id).ok_or(Error::Format)?;
         let theirs = upstream.files.get(&id);
         let placed = placing::place(
-            theirs.map_or(&empty, |f| f.lines()),
-            file.lines(),
+            match theirs {
+                Some(f) => f.lines()?,
+                None => &empty,
+            },
+            file.lines()?,
             &verdicts,
         )?;
         for (lost, winner) in placed.joins {
@@ -365,14 +376,14 @@ pub fn sync(
     undecided: &Undecided,
     last: &BTreeMap<MergeFileIdentity, Value>,
 ) -> Result<Synced> {
-    let (upstream, fork) = (upstream.by_line(), fork.by_line());
+    let (upstream, fork) = (upstream.by_line()?, fork.by_line()?);
     let last_lines = last
         .iter()
-        .map(|(id, value)| {
-            let Value::Lines(lines) = value;
-            (*id, lines.expand())
+        .map(|(id, value)| match value {
+            Value::Lines(lines) => Ok((*id, lines.expand())),
+            Value::Opaque(_) => Err(Error::Format),
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let mut placed = placing::sync_files(
         &upstream,
         &fork,
@@ -565,8 +576,62 @@ mod tests {
     }
     fn edit(snapshot: &mut Snapshot, id: u64, bytes: &[u8], seq: u64) {
         let file = snapshot.files.get_mut(&MergeFileIdentity(id)).unwrap();
-        let saved = test_bytes::save(file.lines(), bytes, seq);
+        let saved = test_bytes::save(file.lines().unwrap(), bytes, seq);
         *file.lines_mut() = saved;
+    }
+    /// Until the landing rules decide opaque values, a landing, a sync and
+    /// the undecided versions refuse a snapshot that holds one, on any side.
+    #[test]
+    fn an_opaque_file_is_refused_until_the_rules_decide_it() {
+        struct NoneLanded;
+        impl Landed for NoneLanded {
+            type Error = Error;
+            fn landed(&mut self, _: EventNumber) -> Result<bool> {
+                Ok(false)
+            }
+            fn record_landed(&mut self, _: Record<'_>) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        let mut lines = Snapshot::default();
+        file(&mut lines, 1, "a", b"a\n");
+        let mut opaque = lines.clone();
+        opaque.files.get_mut(&MergeFileIdentity(1)).unwrap().value =
+            Value::Opaque(Opaque::first(EventNumber::new(1)));
+        let prior = PriorDecisions::new();
+        for (upstream, base, incoming) in [
+            (&opaque, &lines, &lines),
+            (&lines, &opaque, &lines),
+            (&lines, &lines, &opaque),
+        ] {
+            assert!(matches!(
+                judge(upstream, base, incoming, &prior),
+                Err(Error::Format)
+            ));
+        }
+        let none = Undecided::default();
+        for (upstream, fork) in [(&opaque, &lines), (&lines, &opaque)] {
+            assert!(matches!(
+                sync(upstream, fork, &none, &BTreeMap::new()),
+                Err(Error::Format)
+            ));
+        }
+        let last = [(
+            MergeFileIdentity(1),
+            Value::Opaque(Opaque::first(EventNumber::new(1))),
+        )]
+        .into_iter()
+        .collect();
+        assert!(matches!(
+            sync(&lines, &lines, &none, &last),
+            Err(Error::Format)
+        ));
+        assert!(matches!(
+            undecided(&opaque, &lines, &mut NoneLanded),
+            Err(Error::Format)
+        ));
+        // Lines alone still land.
+        assert!(judge(&lines, &lines, &lines, &prior).is_ok());
     }
     fn rename(snapshot: &mut Snapshot, id: u64, path: &str, seq: u64) {
         snapshot
@@ -665,7 +730,11 @@ mod tests {
             Some("renamed")
         );
         assert_eq!(
-            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"ONE\ntwo\n"
         );
     }
@@ -699,7 +768,11 @@ mod tests {
         let decision = judge(&parent, &base, &child, &BTreeMap::new()).unwrap();
         assert!(!decision.collisions.is_empty());
         assert_eq!(
-            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"one\nPARENT\n"
         );
     }
@@ -779,7 +852,7 @@ mod tests {
         );
         assert_eq!(decision.snapshot.files[&renamed].object, 3);
         assert_eq!(
-            test_bytes::of_map(decision.snapshot.files[&renamed].lines()),
+            test_bytes::of_map(decision.snapshot.files[&renamed].lines().unwrap()),
             b""
         );
         assert_eq!(
@@ -803,7 +876,11 @@ mod tests {
             Some("a")
         );
         assert_eq!(
-            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(2)].lines()),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(2)]
+                    .lines()
+                    .unwrap()
+            ),
             b"parent\n"
         );
         assert!(
@@ -889,7 +966,11 @@ mod tests {
         assert_eq!(decision.collisions.len(), 1);
         assert_eq!(decision.collisions[0].kind, CollisionKind::Line);
         assert_eq!(
-            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"one\nPARENT\n"
         );
     }
@@ -908,7 +989,11 @@ mod tests {
         assert!(decision.collisions.is_empty());
         assert_eq!(decision.snapshot.files[&MergeFileIdentity(1)].object, 1);
         assert_eq!(
-            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"PARENT\nCHILD\n"
         );
         assert!(!decision.snapshot.files.contains_key(&MergeFileIdentity(3)));
@@ -1061,7 +1146,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(kept.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(kept.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"fork\n"
         );
         let decided = sync(
@@ -1073,7 +1158,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(decided.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(decided.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"parent\n"
         );
     }
@@ -1103,7 +1188,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"own\n"
         );
         let result = sync(
@@ -1115,7 +1200,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines()),
+            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"partial"
         );
     }
@@ -1145,7 +1230,10 @@ mod sync_tests {
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(test_bytes::of_map(kept.files[&key].lines()), b"own");
+        assert_eq!(
+            test_bytes::of_map(kept.files[&key].lines().unwrap()),
+            b"own"
+        );
         let decided = sync(
             &parent,
             &kept,
@@ -1155,7 +1243,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(decided.files[&key].lines()),
+            test_bytes::of_map(decided.files[&key].lines().unwrap()),
             b"old\nlater\n"
         );
     }

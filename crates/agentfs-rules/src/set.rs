@@ -76,6 +76,8 @@ pub enum Untracked {
     InsideRepository,
     /// Excluded by `info/exclude`, by this pattern as written.
     Ignored { pattern: String },
+    /// A group's `-shm`: SQLite rebuilds it, so it is never a member.
+    Rebuilt,
 }
 
 impl fmt::Display for Untracked {
@@ -87,6 +89,7 @@ impl fmt::Display for Untracked {
             Self::NeverRecord => f.write_str("marked -agentfs in info/attributes"),
             Self::InsideRepository => f.write_str("inside a nested repository"),
             Self::Ignored { pattern } => write!(f, "ignored by info/exclude ({pattern})"),
+            Self::Rebuilt => f.write_str("a database's -shm is rebuilt, never recorded"),
         }
     }
 }
@@ -103,6 +106,10 @@ pub enum RulesError {
         attribute: String,
         reason: String,
     },
+    /// A line that would record part of a group: `agentfs.group` without
+    /// `agentfs.commit=fsync`, or a kind no group has.
+    #[error("info/attributes line {line}: {reason}")]
+    Group { line: u32, reason: String },
 }
 
 /// The record attribute: `-agentfs` keeps a path out of history.

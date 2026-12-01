@@ -1,15 +1,16 @@
 //! A file's `lines/` leaf, its one codec for every store: JSON
 //! `[identity, value, meta]` for lines, as today, and a fourth element naming
-//! the store for any other. The engine places the leaf (its path and
-//! fan-out); only this module reads or writes what is in it, so History
-//! never branches on a store.
+//! the store and carrying its record for any other: a member's is
+//! `[identity, opaque value, meta, {"pieces": {"piece": 4096, "length": n}}]`.
+//! The engine places the leaf (its path and fan-out); only this module reads
+//! or writes what is in it, so History never branches on a store.
 
 use alloc::vec::Vec;
 
 use agentfs_contracts::meta::Meta;
-use agentfs_referee::{Lines, MergeFileIdentity, Value};
+use agentfs_referee::{Lines, MergeFileIdentity, Opaque, Value};
 
-use super::{FileValue, KeptBy, StoreError};
+use super::{FileValue, KeptBy, StoreError, pieces};
 
 /// A `lines/` leaf, decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +34,11 @@ pub fn encode(
         (Value::Lines(map), KeptBy::Lines) => {
             serde_json::to_vec(&(identity, map, meta)).map_err(|_| StoreError::Format)
         }
+        (Value::Opaque(opaque), KeptBy::Pieces(record)) => {
+            serde_json::to_vec(&(identity, opaque, meta, record.stored()))
+                .map_err(|_| StoreError::Format)
+        }
+        _ => Err(StoreError::Format),
     }
 }
 
@@ -42,11 +48,20 @@ pub fn encode(
 ///
 /// [`StoreError::Format`] for bytes no store wrote.
 pub fn decode(bytes: &[u8]) -> Result<Leaf, StoreError> {
-    let (identity, map, meta): (MergeFileIdentity, Lines, Meta) =
+    if let Ok((identity, map, meta)) =
+        serde_json::from_slice::<(MergeFileIdentity, Lines, Meta)>(bytes)
+    {
+        return Ok(Leaf {
+            identity,
+            value: FileValue::lines(map),
+            meta,
+        });
+    }
+    let (identity, opaque, meta, stored): (MergeFileIdentity, Opaque, Meta, pieces::Stored) =
         serde_json::from_slice(bytes).map_err(|_| StoreError::Format)?;
     Ok(Leaf {
         identity,
-        value: FileValue::lines(map),
+        value: pieces::value(opaque, pieces::Record::read(stored)?),
         meta,
     })
 }
@@ -85,7 +100,9 @@ mod tests {
     fn a_lines_leaf_is_todays_three_elements() {
         let (id, value, meta) = (MergeFileIdentity(7), value(), meta());
         let bytes = encode(id, &value, &meta).unwrap();
-        let Value::Lines(map) = value.landing();
+        let Value::Lines(map) = value.landing() else {
+            panic!("a lines value");
+        };
         assert_eq!(bytes, serde_json::to_vec(&(id, map, meta)).unwrap());
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.starts_with("[7,{"), "{text}");
@@ -97,6 +114,46 @@ mod tests {
                 meta
             }
         );
+    }
+
+    /// A member's leaf is four elements: the opaque value second, the
+    /// fourth naming pieces with its piece size and the member's length.
+    #[test]
+    fn a_members_leaf_is_four_elements_naming_its_store() {
+        use crate::keep::{Changed, Pieces, Prior, Store};
+        struct NoDiff;
+        impl crate::ports::Differ for NoDiff {
+            fn histogram(
+                &mut self,
+                _: &dyn agentfs_lines::Image,
+                _: &dyn agentfs_lines::Image,
+            ) -> Result<Vec<agentfs_lines::Hunk>, agentfs_lines::Error> {
+                unreachable!()
+            }
+        }
+        let image: &[u8] = &[1; 5000];
+        let value = Pieces
+            .derive(
+                EventNumber::new(9),
+                Prior::Fresh,
+                &image,
+                Changed::Unknown,
+                &mut NoDiff,
+            )
+            .unwrap();
+        let bytes = encode(MergeFileIdentity(7), &value, &meta()).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            text.starts_with(r#"[7,{"version":9,"history":{"9":null}},{"#)
+                && text.ends_with(r#"},{"pieces":{"piece":4096,"length":5000}}]"#),
+            "{text}"
+        );
+        let leaf = decode(&bytes).unwrap();
+        assert_eq!(leaf.value, value);
+        assert_eq!(leaf.identity, MergeFileIdentity(7));
+        // Another piece size is not this store's.
+        let other = text.replace(r#""piece":4096"#, r#""piece":512"#);
+        assert!(matches!(decode(other.as_bytes()), Err(StoreError::Format)));
     }
 
     #[test]

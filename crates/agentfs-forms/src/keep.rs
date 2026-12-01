@@ -8,6 +8,7 @@
 
 pub mod leaf;
 mod lines;
+pub mod pieces;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -17,14 +18,14 @@ use agentfs_lines::Image;
 use agentfs_referee::{EventNumber, Value};
 
 pub use lines::Lines;
+pub use pieces::Pieces;
 
 use crate::Part;
 use crate::Ranges;
 use crate::ports::{Checkout, Commit, Differ, Entries, PortError};
 use crate::sealed::Sealed;
 
-/// The "how kept" half of a form. Sealed: [`Lines`]; database groups add
-/// `Pieces` (slice DB2).
+/// The "how kept" half of a form. Sealed: [`Lines`] and [`Pieces`].
 pub trait Store: Sealed {
     /// The bytes a point copies for these written ranges: pieces round them
     /// out to whole pieces; lines copies them as they are. Every store
@@ -169,15 +170,15 @@ impl FileValue {
 
     /// A take's file: the decided value, kept by the store of its kind
     /// with the record that store keeps of it (lines: none). A store whose
-    /// record holds more than its landing value carries it in the take
-    /// (slice DB3: `TakeRecord.kept`).
+    /// record holds more than its landing value (pieces: the length) carries
+    /// it in the take (slice DB3: `TakeRecord.kept`).
     ///
     /// # Errors
     ///
     /// [`StoreError::OtherStore`] for a value no store keeps from the value
-    /// alone.
+    /// alone: an opaque value.
     pub fn taken(value: Value) -> Result<Self, StoreError> {
-        let kept = Kept(KeptBy::of(&value));
+        let kept = Kept(KeptBy::of(&value).ok_or(StoreError::OtherStore)?);
         Ok(Self {
             landing: value,
             kept,
@@ -193,23 +194,26 @@ impl FileValue {
     }
 }
 
-/// A store's own record of a file beside its landing value (lines: none).
-/// Public type, private inside, made only here: slice DB2 decides what
-/// pieces keep and how it is stored.
+/// A store's own record of a file beside its landing value (lines: none;
+/// pieces: the file's length, the `lines/` leaf's fourth element). Public
+/// type, private inside, made only here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept(KeptBy);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KeptBy {
     Lines,
+    Pieces(pieces::Record),
 }
 
 impl KeptBy {
-    /// The record of the store that keeps a value of this kind: each kind
-    /// is kept by its own store.
-    fn of(value: &Value) -> Self {
+    /// The record of the store that keeps a value of this kind from the
+    /// value alone: lines. An opaque value's record holds its length, which
+    /// the value does not.
+    fn of(value: &Value) -> Option<Self> {
         match value {
-            Value::Lines(_) => Self::Lines,
+            Value::Lines(_) => Some(Self::Lines),
+            Value::Opaque(_) => None,
         }
     }
 }
@@ -219,6 +223,7 @@ impl Kept {
     pub fn keep(&self) -> Keep {
         match self.0 {
             KeptBy::Lines => Keep::Lines,
+            KeptBy::Pieces(_) => Keep::Pieces,
         }
     }
 }
@@ -227,6 +232,7 @@ impl Kept {
 #[derive(Clone, Debug, Default)]
 pub struct Stores {
     lines: Lines,
+    pieces: Pieces,
 }
 
 impl Stores {
@@ -239,18 +245,22 @@ impl Stores {
     pub fn store(&self, keep: Keep) -> &dyn Store {
         match keep {
             Keep::Lines => &self.lines,
+            Keep::Pieces => &self.pieces,
         }
     }
 
     /// Every store, each once.
-    fn all(&self) -> [&dyn Store; 1] {
-        [&self.lines]
+    fn all(&self) -> [&dyn Store; 2] {
+        [&self.lines, &self.pieces]
     }
 
     /// The store that keeps a decided value of this kind: a take's file
     /// that no source holds is assembled by it.
     pub fn of_value(&self, value: &Value) -> &dyn Store {
-        self.store(Kept(KeptBy::of(value)).keep())
+        match value {
+            Value::Lines(_) => &self.lines,
+            Value::Opaque(_) => &self.pieces,
+        }
     }
 
     /// The entries of a name gone from a tree whose removed file's value
@@ -276,3 +286,4 @@ impl Stores {
 }
 
 impl Sealed for Lines {}
+impl Sealed for Pieces {}

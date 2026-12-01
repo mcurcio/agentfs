@@ -940,6 +940,9 @@ impl View {
         Ok(match v.serving(path, kind, facts) {
             Serving::Journal => Half::Tracked,
             Serving::Untracked => Half::Untracked,
+            // A member's reported calls are not built, and Rules place no
+            // member yet.
+            Serving::Reported => return Err(Errno::EINVAL),
         })
     }
     /// A call that makes the name `name` in `parent` as a `kind`: run by

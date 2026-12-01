@@ -23,6 +23,7 @@ pub struct Lines;
 fn map_of(value: &FileValue) -> Result<&agentfs_referee::Lines, StoreError> {
     match (&value.landing, &value.kept.0) {
         (Value::Lines(map), super::KeptBy::Lines) => Ok(map),
+        _ => Err(StoreError::OtherStore),
     }
 }
 
@@ -129,7 +130,9 @@ impl Store for Lines {
         decided: &Value,
         sources: &[(&FileValue, &dyn Image)],
     ) -> Result<(FileValue, Vec<Part>), StoreError> {
-        let Value::Lines(map) = decided;
+        let Value::Lines(map) = decided else {
+            return Err(StoreError::OtherStore);
+        };
         let held = sources
             .iter()
             .map(|(value, image)| Ok((map_of(value)?, *image)))
@@ -358,7 +361,10 @@ mod tests {
         let stores = Stores::new();
         let mut laid = Laid::default();
         stores.remove_gone("d/x", &mut laid);
-        assert_eq!(laid.1, vec!["files/d/x".to_owned()]);
+        assert_eq!(
+            laid.1,
+            vec!["files/d/x".to_owned(), "pieces/d/x".to_owned()]
+        );
         let empty = Lines.empty();
         assert_eq!(
             empty.landing(),

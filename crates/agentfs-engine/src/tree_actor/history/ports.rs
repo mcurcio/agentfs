@@ -320,6 +320,8 @@ impl Checkout for PrivateCheckout<'_> {
             std::fs::create_dir_all(&dir)?;
             let files = match folder {
                 Folder::Files => format::files_tree(self.repo, self.head)?,
+                // A member is a file of the untracked area, never checked out.
+                Folder::Pieces => return Err(Error::Invalid),
             };
             self.repo.checkout_tree(files, &dir, self.previous)?;
             Ok::<_, Error>(files)
