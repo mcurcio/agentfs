@@ -28,7 +28,7 @@ use super::built_log::{BuiltEntry, BuiltLog, BuiltValue};
 use super::feed::{BuildRef, CommitSpec, Feed, Parent};
 use super::format::{self, BlobRef};
 use super::message::{self, Action, Message};
-use super::ports::AlignDiffer;
+use super::ports::{AlignDiffer, BlobOf};
 use super::upstreams::Upstreams;
 use super::verify::{self, Evidence, Flag, Inputs, Verification};
 use super::{Objects, TreeMoved, checkout, objects_after, objects_of, refs};
@@ -36,11 +36,11 @@ use crate::tree_actor::journal::durable::{Durability, RecordNo};
 use crate::tree_actor::journal::readback::CallReader;
 use crate::tree_actor::journal::segment::{FramePos, Relocations, Segment};
 use crate::tree_actor::journal::{
-    At, Change, Entry, Frame, Record, RowRecord, SaveOutcome, Tail, TakeHead, TakeRecord, Target,
-    chunk_map, frame_at, link_map, runs_from_frame, take_chunks,
+    At, Change, Entry, Frame, PointMember, Record, RowRecord, SaveOutcome, Tail, TakeHead,
+    TakeRecord, Target, chunk_map, frame_at, link_map, runs_from_frame, take_chunks,
 };
 use crate::tree_actor::pointers::Pointers;
-use crate::tree_actor::recording::file_map::BaseFile;
+use crate::tree_actor::recording::file_map::{BaseFile, Source};
 use crate::tree_actor::recording::layout::{Layout, Positions};
 use crate::tree_actor::recording::{Call, FileMap, pages};
 use crate::tree_actor::stages::{Timer, Which};
@@ -49,6 +49,7 @@ use crate::tree_actor::{Error, Result};
 use crate::tree_git::{RefUpdate, TreeGit};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::forms::Form;
+use agentfs_forms::Ranges;
 use agentfs_forms::keep::{Changed, FileValue, Prior, Stores};
 use agentfs_referee::queue::Key;
 use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory};
@@ -196,6 +197,8 @@ pub(in crate::tree_actor) struct BuildState {
     objects: BuiltObjects,
     /// Chunk records no take has taken yet.
     bytes: imbl::Vector<(u64, Tail)>,
+    /// Each point's batches no point step has read yet, in order.
+    points: imbl::OrdMap<u64, imbl::Vector<Tail>>,
     /// Files whose built map still reads journal frames: what rebase visits.
     framed: imbl::OrdSet<(TreeId, u64)>,
 }
@@ -251,6 +254,15 @@ impl Batch<'_> {
         self.feed
             .as_mut()
             .ok_or_else(|| Error::Io(std::io::Error::other("no feed")))
+    }
+
+    /// Bytes a store writes as a blob of their own: a piece.
+    fn blob_bytes(&mut self, bytes: &[u8]) -> Result<BlobRef> {
+        let mark = self
+            .feed()?
+            .blob_from(bytes.len() as u64, bytes)
+            .map_err(build_error)?;
+        Ok(BlobRef::Mark(mark))
     }
 
     fn blob(&mut self, file: &Arc<TreeFile>) -> Result<BlobRef> {
@@ -350,6 +362,19 @@ impl BuildState {
                 tail.pos.relocate(moved);
             }
         }
+        let points: Vec<u64> = self
+            .points
+            .iter()
+            .filter(|(_, tails)| tails.iter().any(|tail| carried(&tail.pos)))
+            .map(|(point, _)| *point)
+            .collect();
+        for point in points {
+            if let Some(tails) = self.points.get_mut(&point) {
+                for tail in tails.iter_mut() {
+                    tail.pos.relocate(moved);
+                }
+            }
+        }
         let framed: Vec<(TreeId, u64)> = self.framed.iter().copied().collect();
         for (tree, object) in framed {
             let Some(t) = self.trees.get(&tree) else {
@@ -380,7 +405,7 @@ impl BuildState {
         upstreams: Upstreams,
         opens: &BTreeMap<u64, crate::tree_actor::journal::FoldedOpen>,
         pages: BTreeMap<(TreeId, u64), Vec<(u64, pages::Run)>>,
-        bytes: Vec<(u64, Tail)>,
+        (bytes, points): (Vec<(u64, Tail)>, &[PendingBatch]),
         owners: &Owners,
         heads: BTreeMap<RecordNo, Oid>,
     ) -> Result<Self> {
@@ -444,6 +469,12 @@ impl BuildState {
             whole: imbl::OrdSet::new(),
             objects,
             bytes: bytes.into_iter().collect(),
+            points: points
+                .iter()
+                .fold(imbl::OrdMap::new(), |mut points, (point, _, tail)| {
+                    points.entry(*point).or_default().push_back(tail.clone());
+                    points
+                }),
             framed,
         })
     }
@@ -557,6 +588,11 @@ impl BuildState {
                 .or_default()
                 .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
             Entry::Bytes => self.bytes.push_back((seq, tail.clone())),
+            Entry::PointBytes { point } => self
+                .points
+                .entry(*point)
+                .or_default()
+                .push_back(tail.clone()),
             Entry::Step {
                 by,
                 change,
@@ -599,7 +635,13 @@ impl BuildState {
     ) -> Result<Parent> {
         let whole = self.whole.remove(&tree).is_some();
         let after = self.trees.get(&tree).ok_or(Error::Format)?;
-        let edits = format::edits(after, (!whole).then_some(changed), |file| batch.blob(file))?;
+        let edits = format::edits(after, (!whole).then_some(changed), |of| match of {
+            BlobOf::File(file) => batch.blob(file),
+            BlobOf::Bytes(bytes) => batch.blob_bytes(bytes),
+        })?;
+        // A tree that holds a member's pieces is `envelope-3`'s.
+        let pieces = after.holds_pieces();
+        let message = &message::with_pieces(message, pieces);
         let mark = batch
             .feed()?
             .commit(&CommitSpec {
@@ -1117,6 +1159,92 @@ impl BuildState {
                 head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
                 owner = true;
             }
+            Change::Point {
+                tree,
+                group,
+                members,
+                point,
+                dropped,
+                ..
+            } => {
+                let id = tree.parse::<TreeId>()?;
+                let batches: Vec<Tail> = self
+                    .points
+                    .remove(point)
+                    .map(|tails| tails.into_iter().collect())
+                    .unwrap_or_default();
+                for gone in dropped {
+                    self.points.remove(gone);
+                }
+                let images = point_images(members, &batches).map_err(|e| unlaid(e, seq))?;
+                let t = self.tree_mut(id)?;
+                let listed: BTreeMap<u64, &str> = members
+                    .iter()
+                    .map(|m| (m.object, m.path.as_str()))
+                    .collect();
+                let mut gone = Vec::new();
+                for (path, object) in t.shape.group_members(group) {
+                    let identity = t.identity_of(object).ok_or(Error::Format)?;
+                    let history = t.namespace.get_mut(&identity).ok_or(Error::Format)?;
+                    match listed.get(&object) {
+                        Some(to) if *to == path => {}
+                        Some(to) => history.advance(event, Some((*to).to_owned()), None),
+                        None => {
+                            history.advance(event, None, None);
+                            gone.push(object);
+                        }
+                    }
+                }
+                let priors: Vec<Option<Arc<TreeFile>>> = members
+                    .iter()
+                    .map(|m| t.files.get(&m.object).cloned())
+                    .collect();
+                let keys = t.shape.apply(change, event, at_ns)?;
+                for object in gone {
+                    t.files.remove(&object);
+                }
+                for ((member, map), before) in members.iter().zip(images).zip(&priors) {
+                    let form = t.form(member.object);
+                    let ranges = member_ranges(member);
+                    let (from, changed) = match before {
+                        Some(file) if !member.whole() => {
+                            (prior(form, file, false), Changed::Ranges(&ranges))
+                        }
+                        Some(file) => (prior(form, file, false), Changed::Unknown),
+                        None => {
+                            let identity = t.identity_of(member.object).ok_or(Error::Format)?;
+                            t.namespace
+                                .insert(identity, NameHistory::created(event, member.path.clone()));
+                            (Prior::Fresh, Changed::Unknown)
+                        }
+                    };
+                    let value = derive(ctx, form, event, from, &map, changed)?;
+                    t.files.insert(
+                        member.object,
+                        Arc::new(TreeFile {
+                            bytes: map.into(),
+                            value,
+                        }),
+                    );
+                    batch.files.insert((id, member.object));
+                }
+                let message = direct(Action::Point, id, None)?;
+                head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
+                // Laid out: a member's bytes are its pieces now, and its map
+                // keeps its length only, never a frame.
+                let t = self.tree_mut(id)?;
+                for member in members {
+                    if let Some(file) = t.files.get(&member.object) {
+                        let laid = TreeFile {
+                            bytes: FileMap::as_before(member.len).into(),
+                            value: file.value.clone(),
+                        };
+                        t.files.insert(member.object, Arc::new(laid));
+                    }
+                }
+                owner = true;
+                batch.moved.insert(id);
+            }
             Change::Rows => {}
             Change::Drop { fork } => {
                 // Its branch and queue entries go with the step's pointer
@@ -1242,7 +1370,10 @@ impl BuildState {
             .into_iter()
             .collect();
         let mut taken = Vec::new();
-        t.install(snapshot, |_, object, _| match maps.remove(&object) {
+        // A member the take leaves as it was keeps its value: its record
+        // (its length) is not in the snapshot.
+        let kept = |_, object| current.files.get(&object).map(|file| file.value.clone());
+        t.install(snapshot, kept, |_, object, _| match maps.remove(&object) {
             Some(map) => {
                 taken.push(object);
                 Ok(map.into())
@@ -1462,6 +1593,63 @@ fn derive(
     Ok(Stores::new()
         .store(form.keep)
         .derive(event, prior, after, changed, &mut diff)?)
+}
+
+/// A point's batch no step has read: its point, its record and its tail.
+type PendingBatch = (u64, u64, Tail);
+
+/// Each member's bytes as its point copied them: its copied ranges laid
+/// from the point's batches, in the order the point lists them, over zeros
+/// its store never reads (a point's pieces are those its ranges touch).
+/// [`Error::Format`] where the batches hold more or fewer bytes than the
+/// ranges.
+fn point_images(members: &[PointMember], batches: &[Tail]) -> Result<Vec<FileMap>> {
+    let mut batch = 0;
+    let mut used = 0;
+    let mut images = Vec::with_capacity(members.len());
+    for member in members {
+        let mut map = FileMap::as_before(member.len);
+        for (start, end) in &member.ranges {
+            if start > end || *end > member.len {
+                return Err(Error::Format);
+            }
+            let mut at = *start;
+            while at < *end {
+                let tail = batches.get(batch).ok_or(Error::Format)?;
+                let n = (end - at).min(tail.len - used);
+                if n > 0 {
+                    map.lay(
+                        at,
+                        n,
+                        Source::Frame {
+                            pos: tail.pos.clone(),
+                            at: used,
+                        },
+                    );
+                }
+                at += n;
+                used += n;
+                if used == tail.len {
+                    batch += 1;
+                    used = 0;
+                }
+            }
+        }
+        images.push(map);
+    }
+    if batches[batch..].iter().any(|tail| tail.len > used) {
+        return Err(Error::Format);
+    }
+    Ok(images)
+}
+
+/// A member's copied ranges as its store reads them.
+fn member_ranges(member: &PointMember) -> Ranges {
+    let mut ranges = Ranges::new();
+    for (start, end) in &member.ranges {
+        ranges.insert(*start..*end);
+    }
+    ranges
 }
 
 /// The prior a step of a `form` file derives from: `file`'s value and bytes

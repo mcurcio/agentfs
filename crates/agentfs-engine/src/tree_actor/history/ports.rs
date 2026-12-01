@@ -107,6 +107,24 @@ impl Differ for AlignDiffer<'_> {
 
 /// An entry's path in a commit: under its folder's two fan-out levels of
 /// the name, then `within` below it.
+/// `range` of `image`, read whole.
+fn read_range(image: &dyn Image, range: Range<u64>) -> crate::tree_actor::Result<Vec<u8>> {
+    if range.start > range.end || range.end > image.len() {
+        return Err(Error::Format);
+    }
+    let n = usize::try_from(range.end - range.start).map_err(|_| Error::TooLarge)?;
+    let mut bytes = vec![0; n];
+    let mut done = 0;
+    while done < n {
+        let read = image.read_at(&mut bytes[done..], range.start + done as u64)?;
+        if read == 0 {
+            return Err(Error::Format);
+        }
+        done += read;
+    }
+    Ok(bytes)
+}
+
 fn place_path(at: Place<'_>) -> String {
     let path = format::hashed(at.folder.name(), at.name);
     match at.within {
@@ -116,7 +134,14 @@ fn place_path(at: Place<'_>) -> String {
 }
 
 /// The batch's blob of a file's bytes: fed once, or named where stored.
-type FeedBlob<'a> = &'a mut dyn FnMut(&Arc<TreeFile>) -> crate::tree_actor::Result<BlobRef>;
+/// What a layout feeds as a blob: a file's whole bytes, or a part of them
+/// a store writes as a blob of its own (a piece).
+pub(in crate::tree_actor) enum BlobOf<'a> {
+    File(&'a Arc<TreeFile>),
+    Bytes(&'a [u8]),
+}
+
+type FeedBlob<'a> = &'a mut dyn FnMut(BlobOf<'_>) -> crate::tree_actor::Result<BlobRef>;
 
 /// One file's entries being laid out as edits of its commit: its bytes fed
 /// to the batch's packer once (or named where already stored), in the git
@@ -163,9 +188,9 @@ impl<'a> FeedEntries<'a> {
 }
 
 impl Entries for FeedEntries<'_> {
-    /// The file's whole bytes: the image a store lays out is the file's
-    /// own (`lay_out`'s `after`). A part of them is a store that writes
-    /// pieces, which no form builds yet.
+    /// The file's whole bytes, the image a store lays out being the file's
+    /// own (`lay_out`'s `after`): its one blob. A part of them (a piece) is
+    /// read and fed as a blob of its own.
     fn put_image(
         &mut self,
         at: Place<'_>,
@@ -176,10 +201,12 @@ impl Entries for FeedEntries<'_> {
             return Err(PortError::new(Error::Format));
         };
         let len = file.bytes.len();
-        if range != (0..len) || image.len() != len {
-            return Err(PortError::new(Error::Format));
-        }
-        let laid = (blob(file).map_err(PortError::new)?, *mode);
+        let fed = if range == (0..len) && image.len() == len {
+            blob(BlobOf::File(file))
+        } else {
+            read_range(image, range).and_then(|bytes| blob(BlobOf::Bytes(&bytes)))
+        };
+        let laid = (fed.map_err(PortError::new)?, *mode);
         self.edit(at, laid);
         self.blobs.push(laid);
         Ok(BlobId::new(self.blobs.len() as u64 - 1))

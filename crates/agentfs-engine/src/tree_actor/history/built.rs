@@ -666,16 +666,18 @@ impl History {
     /// bytes it adds for the builder to write: the builder's event, and the
     /// gate's count. `None` (rows alone) adds to no tree's lag. `ends` is
     /// the write-open the step ends (`Change::saved_open`), kept for the
-    /// compactor until the step is built.
+    /// compactor until the step is built. `group`: a point's group, whose
+    /// lag is its own.
     pub(in crate::tree_actor) fn appended_step(
         &self,
         step: RecordNo,
         cost: Option<(TreeId, u64)>,
         ends: Option<u64>,
+        group: Option<String>,
     ) {
         let mut state = self.state();
         if let Some((tree, bytes)) = cost {
-            state.gate.appended(tree, step, bytes);
+            state.gate.appended(tree, group, step, bytes);
         }
         if let Some(handle) = ends {
             state.ended.push_back((step, handle));
@@ -1002,6 +1004,35 @@ impl History {
                 return Err(WaitError::Stopped);
             }
             waited.get_or_insert((cause, Instant::now()));
+            state = self.wait(state);
+        }
+    }
+
+    /// The lag gate of a member call of `group` in `tree`: returns once the
+    /// group's own points' lag is under the limit or the builder has
+    /// failed, on a built or failed event (never a timer).
+    ///
+    /// # Errors
+    ///
+    /// [`WaitError::Stopped`] at shutdown.
+    pub(in crate::tree_actor) fn admit_group(
+        &self,
+        tree: TreeId,
+        group: &str,
+    ) -> Result<(), WaitError> {
+        let mut state = self.state();
+        let mut waited: Option<Instant> = None;
+        loop {
+            if state.gate.admits_group(tree, group) {
+                if let Some(since) = waited {
+                    crate::tree_actor::stages::gate_waited(super::lag::GateCause::Lag, since);
+                }
+                return Ok(());
+            }
+            if state.stopped || state.stopping {
+                return Err(WaitError::Stopped);
+            }
+            waited.get_or_insert_with(Instant::now);
             state = self.wait(state);
         }
     }

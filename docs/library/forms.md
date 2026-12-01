@@ -12,11 +12,11 @@ maps every module.
 Every tracked file today has one form, `Form::LINES`: recorded at the last
 close of a write-open (`When::Close`) and kept as lines, a blob and a line map
 (`Keep::Lines`). A database group's member has a second, recorded at its
-group's points (`When::Points`) and kept as pieces (`Keep::Pieces`): its
-trigger and its store are built below, and reach no file yet, because Rules
-still refuse `agentfs.commit` and `agentfs.group`, the engine refuses a point
-(`Error::Invalid`) and the views refuse `Serving::Reported` (`EINVAL`)
-([database groups](../target-architecture/future/database-groups.md)).
+group's points (`When::Points`) and kept as pieces (`Keep::Pieces`): Rules
+place it for `agentfs.commit=fsync` and `agentfs.group`, and the engine
+records its points ([members and points](../trees.md#members-and-points));
+the views refuse `Serving::Reported` (`EINVAL`) until they report a member's
+calls ([database groups](../target-architecture/future/database-groups.md)).
 History keeps lines files as [trees](../trees.md) describes.
 
 ## Rules' answer: the form
@@ -108,7 +108,11 @@ one consumer: `Nothing` appends nothing and mints no receipt, so a write's
 ask takes no lock beyond the actor's and copies nothing of its writer;
 `Save` begins RELEASE's close (its `CloseBegun` record first), the
 only way a close begins. A save due anywhere but a release is refused
-(`Error::Invalid`). The calls' bytes and errnos are those of the engine before
+(`Error::Invalid`). `Point` begins the group's point (`point_begin`: its first
+record appended, `Answered::Point`), which the caller copies off the lock with
+the group's gate held and records (`Recording::copy_point`). A group's state
+is one per group, made at its first member's ask and shared by every member's
+calls; a member is numbered when a call first reports it. The calls' bytes and errnos are those of the engine before
 forms: a golden text of a volume's history and journal
 (`crates/agentfs-engine/tests/it/forms_baseline.txt`) and of every
 conformance trace (`crates/agentfs-conformance/tests/baseline.txt`) holds them.

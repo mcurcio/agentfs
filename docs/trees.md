@@ -693,8 +693,9 @@ identity. See [library/engine.md](library/engine.md).
 
 ## What a commit holds
 
-Each commit (`Agentfs-Format: envelope-2`) keeps three entries per file or link
-and one per directory, in two levels of hashed folders:
+Each commit (`Agentfs-Format: envelope-2`; `envelope-3` where its tree holds a
+member, below) keeps three entries per file or link and one per directory, in
+two levels of hashed folders:
 
 ```text
 files/<aa>/<bb>/<path>      the file's bytes, a link's target
@@ -731,6 +732,29 @@ private checkout (`trees/<tree>/` in the state area) mirrors `files/`:
 `trees/root/2e/65/a`. A link is checked out as a regular file (mode `0600`)
 holding its target: the state area never holds a symbolic link.
 
+A group's member ([members and points](#members-and-points)) has no `files/`
+entry: its bytes are pieces of 4 KiB in a fifth folder, and its `lines/` leaf
+holds four elements, its value an opaque version and the fourth its length:
+
+```text
+pieces/<aa>/<bb>/<path>/<i>   one piece of a member; <i> is offset/4096 as eight hex digits in four folders
+lines/<aa>/<bb>/<path>        JSON [identity, {"version": e, "history": [...]}, meta, {"pieces": {"piece": 4096, "length": n}}]
+```
+
+A member holds exactly ceil(length/4096) pieces, every index present, the last
+holding what remains; an empty member has no folder. A point writes only the
+pieces it copied: a truncate deletes the pieces past the new length and
+rewrites the last, a growth stores every index it reaches, a hole's as zeros.
+Every commit whose tree holds a member is `Agentfs-Format: envelope-3`, which an
+`envelope-2` reader refuses; a volume with no member writes `envelope-2` as
+before. A member's bytes at a commit are its pieces in index order, cut to the
+leaf's length:
+
+```sh
+p=$(printf %s state.db | git hash-object --stdin)
+git archive <commit> "pieces/${p:0:2}/${p:2:2}/state.db" | tar -xO | head -c <length> > state.db
+```
+
 A directory step is a commit like a save: `Mkdir by <writer>`, `Rmdir by
 <writer>`, `Symlink by <writer>`, and `Meta by <writer>` for a chmod or chown. A
 directory's rename is one commit: every file under it gets a new name version,
@@ -757,6 +781,57 @@ tree the batch made (all of it) or dropped. A start after a kill, whose built
 point is past its checkpoint, carries the checkpoint's objects and locals to the
 built point with those records and reads each tree once, at the built point. A
 checkout of history shows checkout times, as git's does.
+
+## Members and points
+
+`info/attributes` lines `<pattern> agentfs.commit=fsync agentfs.group=sqlite`
+make each matching file a member of a group: a SQLite database (`state.db`) and
+its `-wal`, `-journal` and `-mj*` files, known from their names alone. A
+`-shm` is never a member: SQLite rebuilds it, so it stays in the untracked
+area. `agentfs.commit=fsync` without `agentfs.group` is a group of one file
+(a log held open). `agentfs.group` without `agentfs.commit=fsync`, or a kind
+other than `sqlite`, refuses the volume
+([configuration](configuration.md#operator-attributes)).
+
+A member is an ordinary file of its tree's untracked area, written in place
+by every open; only a point records it, never its own close. A point is every
+member's bytes at one instant, one step and one commit, `Point by <writer>`:
+
+| Trigger | The commit it catches |
+|---|---|
+| the `-journal` unlinked or cut to zero | a rollback-journal transaction: one point per transaction |
+| an fsync of a member while the `-journal` is not hot | a WAL commit at `FULL`; a checkpoint |
+| the group's last write-open closed; the volume's stop | the last state |
+| a write by another writer than the last point's | none: a point names one writer |
+| 64 MiB written since the last point | commits that never sync |
+| a rename into or out of the group's names | the new membership |
+| the open after a stop that was not clean | everything a kill left |
+
+A call that makes a point holds its group's gate, outside the actor's lock,
+from before it reports to after its point: the point begins under the lock
+(its first record), its members are read from the area in batches of at most
+1 MiB, each appended to the journal in its own short hold, then the `Point`
+step. Only the group's calls wait meanwhile; other files' calls and other
+groups' go on. The copy holds the pieces each member's calls wrote since the
+group's last point, those it grew into and the last after a cut, read whole,
+so a piece written in part is of one instant; at a group's first point, after
+a failed copy and at a recovery it holds every member whole. A point is
+appended before its call returns and durable before an fsync returns. A copy
+that fails fails its call (EIO) and records no step; its batches are never
+read, and the group's next point copies every member. A clean stop leaves
+`clean-stop` in the state area; without it, the next open makes each group's
+recovery point before any call, for each group a point has recorded: a
+group whose files no point has recorded yet is not known at open, and a kill
+before its first point leaves them unrecorded until the group's next point.
+The lag gate counts a group's points as the
+group's own: no other file waits for them, and a member's call waits only for
+its group's.
+
+The views do not serve members yet: a call that makes a member's name, or
+reaches one a point recorded, is refused with EINVAL. A member's file made
+before its rules (an unadopted file) stays untracked, as any such file does.
+Forks and landings of a tree with a member are not built either
+([database groups](target-architecture/future/database-groups.md)).
 
 ## The journal
 

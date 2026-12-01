@@ -133,7 +133,7 @@ fn rules_decide_only_for_new_names() {
 fn a_rule_not_built_refuses_the_open_before_anything_is_written() {
     let tmp = tempfile::tempdir().unwrap();
     drop(new_actor(tmp.path()));
-    rules(tmp.path(), "", "# keep\n*.db agentfs.group=x\n");
+    rules(tmp.path(), "", "# keep\n*.db agentfs.size=x\n");
     let before = snapshot(tmp.path());
     let Err(error) = TreeActor::open(tmp.path(), &Default::default()) else {
         panic!("opened");
@@ -142,7 +142,7 @@ fn a_rule_not_built_refuses_the_open_before_anything_is_written() {
     assert_eq!(error.errno(), libc::EINVAL);
     assert_eq!(
         error.to_string(),
-        "operator rules: info/attributes line 2: agentfs.group=x is not built for tree volumes"
+        "operator rules: info/attributes line 2: agentfs.size=x is not built for tree volumes"
     );
     assert_eq!(snapshot(tmp.path()), before, "the state area is unchanged");
     let Err(error) = agentfs_engine::tree_actor::Recording::open(tmp.path(), &Default::default())

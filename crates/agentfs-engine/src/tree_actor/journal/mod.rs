@@ -184,6 +184,16 @@ pub(super) enum Entry {
     /// records no step follows (a replace cut short, or one that changed
     /// nothing) are never read.
     Bytes,
+    /// A batch of point `point`'s copy, in its tail: its members' copied
+    /// ranges laid end to end, in the order its [`Change::Point`] lists
+    /// them. The point's first record is one with an empty tail, appended
+    /// when the point is begun, whose own number is `point`. Batches no
+    /// point step reads (a copy that failed, or one a stop or a kill cut
+    /// short) are named by the group's next point (`dropped`) and never
+    /// read (docs/trees.md, "Members and points").
+    PointBytes {
+        point: u64,
+    },
     /// A step: the change itself, the commit point of it, and the pointer
     /// changes its build publishes. The builder makes its commits later:
     /// the change's, then one event commit per row, in order, on its chain.
@@ -334,6 +344,23 @@ pub(super) enum Change {
         tree: String,
         take: Box<TakeRecord>,
     },
+    /// A point of the group whose main path is `group`: every member of
+    /// the group at one instant (`members`, each with its object, path,
+    /// length and the ranges the copy holds, in the [`Entry::PointBytes`]
+    /// records of `point`), recorded as one step. A member of the group the
+    /// tree held and `members` lacks is gone. `dropped` names earlier
+    /// points of the group whose batches no step reads.
+    Point {
+        tree: String,
+        group: String,
+        /// The group's members' form, which a new member takes.
+        form: Form,
+        members: Vec<PointMember>,
+        reason: agentfs_forms::when::PointReason,
+        point: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<u64>,
+    },
     /// A whole-file replace: afterwards `path` holds the `len` bytes in the
     /// tails of the `chunks` [`Entry::Bytes`] records just before it, with
     /// `meta`. A file there keeps its object and identity, as a save; a
@@ -350,6 +377,30 @@ pub(super) enum Change {
         #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
         form: Form,
     },
+}
+
+/// One member of a point: its object, its path in the tree, its length at
+/// the point and the byte ranges (start, end) its copy holds, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PointMember {
+    pub object: u64,
+    pub path: String,
+    /// Its metadata at the point, the area's file's.
+    pub meta: Meta,
+    pub len: u64,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+impl PointMember {
+    /// The bytes its copy holds.
+    pub(super) fn copied(&self) -> u64 {
+        self.ranges.iter().map(|(start, end)| end - start).sum()
+    }
+
+    /// Whether the copy holds the whole member.
+    pub(super) fn whole(&self) -> bool {
+        self.len == 0 || self.ranges.as_slice() == [(0, self.len)]
+    }
 }
 
 /// What one step adds to a commit besides its files' bytes: a commit, its
@@ -380,6 +431,9 @@ impl Change {
             | Self::Rename { tree, .. }
             | Self::Unlink { tree, .. } => (tree, 0),
             Self::Take { tree, take } => (tree, take.lens.iter().sum()),
+            Self::Point { tree, members, .. } => {
+                (tree, members.iter().map(PointMember::copied).sum())
+            }
             Self::Replace { tree, len, .. } => (tree, *len),
             Self::Save { tree, outcome, .. } => match outcome {
                 SaveOutcome::Saved { len, .. } => (tree, *len),
@@ -389,6 +443,14 @@ impl Change {
         };
         let tree = tree.parse().map_err(|_| Error::Format)?;
         Ok(Some((tree, bytes.saturating_add(STEP_LISTINGS))))
+    }
+
+    /// The group a point is of: its lag is the group's own.
+    pub fn group(&self) -> Option<&str> {
+        match self {
+            Self::Point { group, .. } => Some(group),
+            _ => None,
+        }
     }
 
     /// The write-open this step ends: a save's, whatever its outcome. No
@@ -1345,6 +1407,7 @@ mod tests {
             page_saved: Vec::new(),
             page_writes: Vec::new(),
             chunks: Vec::new(),
+            point_bytes: Vec::new(),
             step_heads: BTreeMap::new(),
             carried: Vec::new(),
         }

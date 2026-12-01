@@ -344,11 +344,21 @@ count only there, never in a tracked `.gitattributes`, whatever
 
 **Tree volumes** (`agentfs init` and `mount`) read `<state>/history.git/info/exclude`
 and `<state>/history.git/info/attributes` when the volume opens
-([trees](trees.md#rules-and-the-untracked-area)). They accept only `-agentfs`
-of the attributes above: any other `agentfs.<name>` attribute, `filter=lfs`
-and `agentfs=<value>` refuse the volume, before anything is written, with
-`info/attributes line N: agentfs.group=x is not built for tree volumes`.
-Other git attributes are accepted and change nothing.
+([trees](trees.md#rules-and-the-untracked-area)). They accept `-agentfs`,
+`agentfs.commit=fsync` and `agentfs.group=sqlite` of the attributes above
+([members and points](trees.md#members-and-points)): `agentfs.commit=fsync`
+makes a file a member of a group, recorded at its points, a group of one
+without `agentfs.group`; `agentfs.group=sqlite` makes the database's `-wal`,
+`-journal` and `-mj*` files its members, and its `-shm` untracked. Both
+assign values on a line of their own, never in a macro. Any other
+`agentfs.<name>` attribute, `filter=lfs` and `agentfs=<value>` refuse the
+volume, before anything is written, with
+`info/attributes line N: agentfs.size=x is not built for tree volumes`;
+`agentfs.commit` other than `fsync` with `agentfs.commit takes fsync only`;
+`agentfs.group` without `agentfs.commit=fsync` on its line, or with another
+kind than `sqlite`, with `info/attributes line N: agentfs.group=sqlite
+without agentfs.commit=fsync would record part of a group`. Other git
+attributes are accepted and change nothing.
 
 Values of `agentfs.commit`, `agentfs.coalesce` and `agentfs.maxSize` are
 checked when the volume opens: a bad one fails `front`, `run`, `record`

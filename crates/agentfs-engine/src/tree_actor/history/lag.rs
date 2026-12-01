@@ -26,10 +26,15 @@ pub(in crate::tree_actor) const OVERLAY_LIMIT: u64 =
 const INITIAL_NS_PER_STEP: u64 = 5_000_000;
 const INITIAL_NS_PER_BYTE: u64 = 10;
 
-/// Each tree's unbuilt steps and the bytes each adds, the builder's last
-/// measured rates, and its health.
+/// Whose unbuilt steps a lag counts: a tree's own files (`None`), or one
+/// group's points in it, so no file waits for a group's points and a
+/// group's calls wait for its own (docs/trees.md, "Members and points").
+type LagKey = (TreeId, Option<String>);
+
+/// Each tree's and group's unbuilt steps and the bytes each adds, the
+/// builder's last measured rates, and its health.
 pub(in crate::tree_actor) struct LagGate {
-    unbuilt: BTreeMap<TreeId, VecDeque<(RecordNo, u64)>>,
+    unbuilt: BTreeMap<LagKey, VecDeque<(RecordNo, u64)>>,
     ns_per_step: u64,
     ns_per_byte: u64,
     limit: Duration,
@@ -113,11 +118,17 @@ impl LagGate {
         self.overlay.get(&tree).copied().unwrap_or(0)
     }
 
-    /// The actor appended `step` in `tree`, which adds about `bytes` for the
-    /// builder to write.
-    pub(in crate::tree_actor) fn appended(&mut self, tree: TreeId, step: RecordNo, bytes: u64) {
+    /// The actor appended `step` in `tree`, a point of `group` or (`None`)
+    /// any other step, which adds about `bytes` for the builder to write.
+    pub(in crate::tree_actor) fn appended(
+        &mut self,
+        tree: TreeId,
+        group: Option<String>,
+        step: RecordNo,
+        bytes: u64,
+    ) {
         self.unbuilt
-            .entry(tree)
+            .entry((tree, group))
             .or_default()
             .push_back((step, bytes));
         self.log();
@@ -159,7 +170,12 @@ impl LagGate {
     /// `tree`'s lag: its unbuilt steps' estimated build time, the larger of
     /// their count at the step rate and their bytes at the byte rate.
     pub(in crate::tree_actor) fn lag(&self, tree: TreeId) -> Duration {
-        let Some(queue) = self.unbuilt.get(&tree) else {
+        self.lag_of(&(tree, None))
+    }
+
+    /// The lag of one key's unbuilt steps.
+    fn lag_of(&self, key: &LagKey) -> Duration {
+        let Some(queue) = self.unbuilt.get(key) else {
             return Duration::ZERO;
         };
         let bytes: u64 = queue.iter().map(|(_, bytes)| *bytes).sum();
@@ -176,6 +192,13 @@ impl LagGate {
     /// at history's built point (docs/trees.md, "History trails the files").
     pub(in crate::tree_actor) fn admits(&self, tree: TreeId) -> bool {
         self.failed || (self.lag(tree) <= self.limit && self.overlay_of(tree) <= self.overlay_limit)
+    }
+
+    /// Whether a member call of `group` in `tree` may start now: the
+    /// group's own points' lag is under the limit, or the builder has
+    /// failed. No other file's steps hold it.
+    pub(in crate::tree_actor) fn admits_group(&self, tree: TreeId, group: &str) -> bool {
+        self.failed || self.lag_of(&(tree, Some(group.to_owned()))) <= self.limit
     }
 
     /// Why `tree`'s new work waits now, or None when it may start: the
@@ -195,9 +218,9 @@ impl LagGate {
         let mut trees: Vec<TreeLag> = self
             .unbuilt
             .iter()
-            .map(|(tree, queue)| TreeLag {
-                tree: *tree,
-                seconds: self.lag(*tree).as_secs_f64(),
+            .map(|(key, queue)| TreeLag {
+                tree: key.0,
+                seconds: self.lag_of(key).as_secs_f64(),
                 steps: queue.len() as u64,
             })
             .collect();
@@ -212,7 +235,7 @@ impl LagGate {
         let worst = self
             .unbuilt
             .keys()
-            .map(|tree| self.lag(*tree))
+            .map(|key| self.lag_of(key))
             .max()
             .unwrap_or_default();
         let overlaid = self
@@ -256,7 +279,7 @@ mod tests {
     fn the_gate_holds_only_its_tree() {
         let mut gate = LagGate::with_limits(Duration::from_millis(5), Duration::from_millis(10));
         for n in 1..=3 {
-            gate.appended(A, step(n), 0);
+            gate.appended(A, None, step(n), 0);
         }
         assert_eq!(gate.lag(A), Duration::from_millis(15));
         assert!(!gate.admits(A), "A is over its limit");
@@ -272,11 +295,30 @@ mod tests {
         assert_eq!(gate.health(), Health::Current);
     }
 
+    /// A group's points hold its own calls, never the tree's other files;
+    /// the tree's other steps never hold the group.
+    #[test]
+    fn a_groups_points_hold_the_group_only() {
+        let mut gate = LagGate::with_limits(Duration::from_millis(5), Duration::from_millis(10));
+        for n in 1..=3 {
+            gate.appended(A, Some("s.db".into()), step(n), 0);
+        }
+        assert!(gate.admits(A), "the tree's files do not wait for points");
+        assert!(!gate.admits_group(A, "s.db"));
+        assert!(gate.admits_group(A, "t.db"), "another group does not wait");
+        for n in 4..=6 {
+            gate.appended(A, None, step(n), 0);
+        }
+        assert!(!gate.admits(A));
+        gate.built(step(3), Duration::from_millis(3));
+        assert!(gate.admits_group(A, "s.db"));
+    }
+
     #[test]
     fn a_failed_builder_holds_nothing_back() {
         let mut gate = LagGate::with_limits(Duration::from_millis(5), Duration::from_millis(10));
         for n in 1..=5 {
-            gate.appended(A, step(n), 0);
+            gate.appended(A, None, step(n), 0);
         }
         assert!(!gate.admits(A));
         gate.failed();
@@ -293,7 +335,7 @@ mod tests {
     fn a_long_journal_holds_no_tree() {
         let mut gate = LagGate::default();
         for n in 1..=10 {
-            gate.appended(A, step(n), 1 << 20);
+            gate.appended(A, None, step(n), 1 << 20);
         }
         assert!(gate.lag(A) <= LAG_LIMIT);
         assert_eq!(gate.refusal(A), None, "A is under its limits");
@@ -304,7 +346,7 @@ mod tests {
     #[test]
     fn bytes_count_at_the_byte_rate() {
         let mut gate = LagGate::default();
-        gate.appended(A, step(1), 1_000_000);
+        gate.appended(A, None, step(1), 1_000_000);
         assert_eq!(
             gate.lag(A),
             Duration::from_nanos(INITIAL_NS_PER_STEP.max(1_000_000 * INITIAL_NS_PER_BYTE))
@@ -320,11 +362,11 @@ mod tests {
     fn a_cost_that_grows_with_the_tree_is_estimated_by_its_bytes() {
         let mut gate = LagGate::with_limits(Duration::from_secs(30), Duration::from_secs(120));
         for n in 1..=100 {
-            gate.appended(A, step(n), 1_000);
+            gate.appended(A, None, step(n), 1_000);
         }
         gate.built(step(100), Duration::from_millis(100));
         for n in 101..=200 {
-            gate.appended(A, step(n), 10_000);
+            gate.appended(A, None, step(n), 10_000);
         }
         assert_eq!(gate.lag(A), Duration::from_millis(1_000));
     }
@@ -351,7 +393,7 @@ mod tests {
         gate.set_overlay_limit(1_000);
         assert_eq!(gate.refusal(A), None);
         for n in 1..=1_000 {
-            gate.appended(A, step(n), 0);
+            gate.appended(A, None, step(n), 0);
         }
         assert_eq!(gate.refusal(A), Some(GateCause::Lag));
         gate.overlay(A, 5_000);

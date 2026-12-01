@@ -1473,6 +1473,8 @@ impl TreeActor {
             Answered::Closing(CloseStart::Queued) => Err(self.close_failed(handle, Error::Busy)),
             // No save was due at this release: nothing of the file changes.
             Answered::Nothing => Ok(Saved::Unchanged),
+            // A tracked file's release begins no point.
+            Answered::Point(_) => Err(Error::Invalid),
         }
     }
 
@@ -2043,7 +2045,7 @@ impl TreeActor {
 
     /// Applies a recorded step's shape transition, which was checked before
     /// its record: a failure now is a bug, and stops the actor.
-    fn apply_shape(
+    pub(in crate::tree_actor) fn apply_shape(
         stopped: &mut bool,
         tree: &mut SavedTree,
         change: &Change,
@@ -2059,7 +2061,7 @@ impl TreeActor {
             })
     }
 
-    fn count_save(&mut self, started: std::time::Instant) {
+    pub(in crate::tree_actor) fn count_save(&mut self, started: std::time::Instant) {
         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.metrics.saves = self.metrics.saves.saturating_add(1);
         self.metrics.save_nanos = self.metrics.save_nanos.saturating_add(nanos);

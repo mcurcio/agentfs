@@ -168,6 +168,16 @@ impl FileValue {
         self.kept.keep()
     }
 
+    /// The file's length as its store's own record holds it, where the
+    /// record holds one (pieces); `None` for lines, whose bytes are kept
+    /// whole.
+    pub fn length(&self) -> Option<u64> {
+        match &self.kept.0 {
+            KeptBy::Lines => None,
+            KeptBy::Pieces(record) => Some(record.length()),
+        }
+    }
+
     /// A take's file: the decided value, kept by the store of its kind
     /// with the record that store keeps of it (lines: none). A store whose
     /// record holds more than its landing value (pieces: the length) carries

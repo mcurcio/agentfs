@@ -30,6 +30,8 @@ const UNVERIFIED: &str = "Agentfs-Unverified: ";
 /// The cause a direct save's commit carries, written by `render` and read by `direct_event`.
 const DIRECT: &str = "Direct";
 const ENVELOPE: &str = "Agentfs-Format: envelope-2";
+/// The format of a commit whose tree holds a member's pieces.
+const PIECES: &str = "Agentfs-Format: envelope-3";
 const KIND: &str = "Agentfs-Kind: ";
 const BY: &str = "Agentfs-By: ";
 /// An event commit's format: no file-commit reader takes one for a save.
@@ -48,6 +50,8 @@ pub(in crate::tree_actor) enum Action {
     Meta,
     /// A write-open's close.
     Direct,
+    /// A group's point.
+    Point,
 }
 
 impl Action {
@@ -61,6 +65,7 @@ impl Action {
             Self::Symlink => "Symlink",
             Self::Meta => "Meta",
             Self::Direct => "Direct",
+            Self::Point => "Point",
         }
     }
 }
@@ -357,9 +362,30 @@ pub(in crate::tree_actor) fn collisions(message: &[u8]) -> Result<Vec<agentfs_re
     Ok(all)
 }
 
-/// Whether the commit is an envelope (`Agentfs-Format: envelope-2`): every commit but the Root.
+/// Whether the commit is an envelope (`Agentfs-Format: envelope-2`, or
+/// `envelope-3` where its tree holds a member's pieces): every commit but
+/// the Root.
 pub(in crate::tree_actor) fn is_envelope(message: &[u8]) -> bool {
-    lines(message).is_some_and(|mut lines| lines.any(|line| line == ENVELOPE))
+    lines(message).is_some_and(|mut lines| lines.any(|line| line == ENVELOPE || line == PIECES))
+}
+
+/// A tree commit's message in the format its tree needs: `envelope-3`
+/// exactly where the tree holds `pieces/` (an `envelope-2` reader would
+/// misread a member), else as rendered.
+pub(in crate::tree_actor) fn with_pieces(message: &str, pieces: bool) -> String {
+    if !pieces {
+        return message.to_owned();
+    }
+    let mut out = String::with_capacity(message.len());
+    for line in message.split_inclusive('\n') {
+        if line.strip_suffix('\n') == Some(ENVELOPE) {
+            out.push_str(PIECES);
+            out.push('\n');
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

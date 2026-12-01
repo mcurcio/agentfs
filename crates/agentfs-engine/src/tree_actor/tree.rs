@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use git2::Oid;
 
 use super::history::retired::Retired;
-use super::journal::{Change, SaveOutcome, TakeRecord, TreeLocals};
+use super::journal::{Change, PointMember, SaveOutcome, TakeRecord, TreeLocals};
 use super::meta::Times;
 use super::recording::FileMap;
 use super::{Error, Result};
@@ -655,12 +655,20 @@ fn direct_children<'a, V>(
     })
 }
 
-/// What a take adds to its tree and numbers ([`taken_number`]).
+/// What a take adds to its tree and numbers ([`taken_number`]), and a
+/// group's member, which the actor numbers when a call first reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Taken {
     Dir,
     File,
+    Member,
 }
+
+/// Every member's object number is at or above this and below
+/// [`MEMBERS_END`]: `(1 << 63) | (1 << 61) | …` ([`taken_number`]).
+pub(super) const MEMBERS: u64 = (1 << 63) | (1 << 61);
+/// The end of the members' numbers.
+pub(super) const MEMBERS_END: u64 = (1 << 63) | (1 << 62);
 
 /// How many of each kind one take may add: the index field of
 /// [`taken_number`].
@@ -670,8 +678,9 @@ pub(super) const TAKEN_INDEX: u64 = 1 << 20;
 pub(super) const TAKEN_STEPS: u64 = 1 << 41;
 
 /// The number of the `index`th entry of `kind` a take at `step` adds that
-/// its tree lacks: `(1 << 63) | (kind << 62) | (step << 20) | index`, kind 0
-/// a directory and 1 a file. A take records directories by path only, and
+/// its tree lacks: `(1 << 63) | kind | (step << 20) | index`, kind 0 a
+/// directory, `1 << 62` a file and `1 << 61` a member (the actor's, with
+/// `step` the next record's number when a call first reports it). A take records directories by path only, and
 /// a file new to its tree on no other tree's number, so their numbers are
 /// its step's: unique by construction, apart from every create's object
 /// (`EventNumber::object`, the top bit clear) and, a file's, from the view's
@@ -684,9 +693,10 @@ pub(super) const fn taken_number(kind: Taken, step: EventNumber, index: u64) -> 
     }
     let kind = match kind {
         Taken::Dir => 0,
-        Taken::File => 1,
+        Taken::File => 1 << 62,
+        Taken::Member => 1 << 61,
     };
-    Ok((1 << 63) | (kind << 62) | (step.get() << 20) | index)
+    Ok((1 << 63) | kind | (step.get() << 20) | index)
 }
 
 /// The names-level state of one tree, which both projections of the journal
@@ -1018,12 +1028,62 @@ impl Shape {
                 Some(Kind::Symlink) => Err(Error::Invalid),
                 None => self.check_parent(path),
             },
+            Change::Point { members, .. } => {
+                for member in members {
+                    match self.names.get(member.path.as_str()) {
+                        Some(object) if *object == member.object => {}
+                        Some(object) if self.is_member(*object) => {}
+                        Some(_) => return Err(Error::Exists),
+                        None if self.dirs.contains_key(member.path.as_str()) => {
+                            return Err(Error::IsADirectory);
+                        }
+                        None => self.check_parent(&member.path)?,
+                    }
+                }
+                Ok(())
+            }
             Change::Save { .. }
             | Change::Fork { .. }
             | Change::Rows
             | Change::Drop { .. }
             | Change::Take { .. } => Ok(()),
         }
+    }
+
+    /// Every member the shape names: its path and form, by the members'
+    /// numbers only ([`MEMBERS`]).
+    pub(super) fn members(&self) -> Vec<(String, Form)> {
+        self.objects
+            .map
+            .range(MEMBERS..MEMBERS_END)
+            .flat_map(|(object, state)| {
+                self.paths_of(*object)
+                    .map(|path| (path.to_owned(), state.form))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Whether `object` is a group's member: its form is recorded at points.
+    pub(super) fn is_member(&self, object: u64) -> bool {
+        self.form_of(object)
+            .is_some_and(|form| form.group().is_some())
+    }
+
+    /// The members of the group whose main path is `group` this shape
+    /// names, each path with its object.
+    pub(super) fn group_members(&self, group: &str) -> Vec<(String, u64)> {
+        self.names
+            .range::<_, str>((Bound::Included(group), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(group))
+            .filter(|(path, object)| {
+                self.form_of(**object)
+                    .and_then(|form| form.group())
+                    .and_then(|of| of.kind.member(path))
+                    .is_some_and(|(main, _)| main == group)
+            })
+            .map(|(path, object)| (path.to_string(), *object))
+            .collect()
     }
 
     /// A rename's errors, as POSIX gives them.
@@ -1294,9 +1354,73 @@ impl Shape {
                 }
                 self.keys_of(object, &mut keys);
             }
+            Change::Point {
+                group,
+                members,
+                form,
+                ..
+            } => self.point(group, members, *form, (step, at_ns), &mut keys),
             Change::Save { .. } | Change::Fork { .. } | Change::Rows | Change::Drop { .. } => {}
         }
         Ok(keys)
+    }
+
+    /// A point: the group's members as `members` lists them. A member the
+    /// shape names and the list lacks is gone; a listed object at another
+    /// path moved there; a listed object the shape lacks is new, of `form`.
+    /// Each listed member's metadata is its own at the point.
+    fn point(
+        &mut self,
+        group: &str,
+        members: &[PointMember],
+        form: Form,
+        (step, at_ns): (EventNumber, u64),
+        keys: &mut BTreeSet<queue::Key>,
+    ) {
+        let listed: BTreeMap<u64, &PointMember> = members.iter().map(|m| (m.object, m)).collect();
+        for (path, object) in self.group_members(group) {
+            let stays = listed.get(&object).is_some_and(|m| m.path == path);
+            if stays {
+                continue;
+            }
+            self.keys_of(object, keys);
+            self.names.remove(&path, step);
+            self.dir_modified(parent_of(&path), at_ns, step);
+            if !listed.contains_key(&object) {
+                self.objects.remove(object, step);
+            }
+        }
+        for member in members {
+            if self.names.get(member.path.as_str()) == Some(&member.object) {
+                if let Some(state) = self.objects.get_mut(member.object, step) {
+                    state.meta = member.meta;
+                    state.times.modified(at_ns);
+                }
+            } else if let Some(state) = self.objects.get_mut(member.object, step) {
+                state.meta = member.meta;
+                state.fresh = false;
+                state.times.changed(at_ns);
+                self.names
+                    .insert(member.path.as_str().into(), member.object, step);
+                self.dir_modified(parent_of(&member.path), at_ns, step);
+            } else {
+                if let Some(other) = self.names.get(member.path.as_str()).copied() {
+                    // A member the list moved away left its old name above;
+                    // a member's name another member holds is that one's.
+                    self.keys_of(other, keys);
+                    self.names.remove(&member.path, step);
+                    self.objects.remove(other, step);
+                }
+                self.add_named(
+                    &member.path,
+                    member.object,
+                    (member.meta, form),
+                    at_ns,
+                    step,
+                );
+            }
+            self.keys_of(member.object, keys);
+        }
     }
 
     /// A directory's rename: every entry under it moves with it, each
@@ -1758,6 +1882,12 @@ impl Tree {
         self.shape.form_of(object).unwrap_or(Form::LINES)
     }
 
+    /// Whether the tree holds a member, whose pieces its commits hold: a
+    /// look at the members' numbers only ([`MEMBERS`]).
+    pub(super) fn holds_pieces(&self) -> bool {
+        self.files.range(MEMBERS..MEMBERS_END).next().is_some()
+    }
+
     /// `object`'s bytes as built.
     pub(super) fn bytes_of(&self, object: u64) -> Option<&FileBytes> {
         self.files.get(&object).map(|file| &file.bytes)
@@ -1770,9 +1900,15 @@ impl Tree {
     /// from its commit: a step that would do it fails before its record
     /// (finding 39). Directory numbers and times wait for
     /// [`Shape::restore_locals`].
+    ///
+    /// A file whose store keeps a record beside its landing value (a
+    /// member's length) takes its value from `kept`, given its identity and
+    /// object, and a map of its length only: its bytes are history's pieces
+    /// and its untracked area's file, never a map's.
     pub(super) fn install(
         &mut self,
         snapshot: agentfs_referee::Snapshot,
+        kept: impl Fn(MergeFileIdentity, u64) -> Option<FileValue>,
         mut map: impl FnMut(MergeFileIdentity, u64, &str) -> Result<FileBytes>,
     ) -> Result<()> {
         self.shape.names.clear(UNSEALED);
@@ -1787,8 +1923,13 @@ impl Tree {
             let path = history.path()?.ok_or(Error::Format)?;
             let fresh = history.head_version()?.over.is_none();
             self.shape.names.insert(path.into(), file.object, UNSEALED);
-            let bytes = map(id, file.object, path)?;
-            let value = FileValue::taken(file.value)?;
+            let member = kept(id, file.object)
+                .filter(|value| *value.landing() == file.value)
+                .and_then(|value| Some((value.length()?, value)));
+            let (bytes, value) = match member {
+                Some((len, value)) => (FileMap::as_before(len).into(), value),
+                None => (map(id, file.object, path)?, FileValue::taken(file.value)?),
+            };
             self.files
                 .insert(file.object, Arc::new(TreeFile { bytes, value }));
             let times = self

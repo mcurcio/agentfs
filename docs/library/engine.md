@@ -434,6 +434,16 @@ once a journal fsync has failed, never that fsync's own error. `durable_all`
 blocks the caller until every record so far is durable: what a view waits for
 before a change outside the journal destroys bytes a record carries.
 
+A member's calls ([members and points](../trees.md#members-and-points)) go
+through `TreeSession::member(path)`, which holds the group's gate (after the
+group's own lag) and gives a `MemberCall` for one call: `opened()` (a
+write-open's handle), `writing(handle, range)` and `truncating(handle, to)`
+before the file operation, then `truncated`, `synced` (which waits for the
+point's durability), `closed`, `unlinked` or `renamed(to)` after it. The view
+does the file operation on the untracked area between the reports, never
+with the actor locked. A report that makes a point copies and records it
+before it returns; a copy's failure is the call's (EIO).
+
 Every wait for the disk takes a receipt, `tree_actor::Recorded`: proof the
 journal appended through a record, minted only by the journal (an append,
 `Durability::last()`), so no wait names a number of its own

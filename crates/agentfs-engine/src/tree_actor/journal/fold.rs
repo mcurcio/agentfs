@@ -101,6 +101,9 @@ pub(in crate::tree_actor) struct Folded {
     /// The chunk records no take or replace step has taken yet
     /// ([`super::take_chunks`]).
     pub(in crate::tree_actor) bytes: Vec<(u64, Tail)>,
+    /// The batches of points no point step has read yet: each point, the
+    /// batch's record and tail ([`Entry::PointBytes`]).
+    pub(in crate::tree_actor) points: Vec<(u64, u64, Tail)>,
 }
 
 impl Folded {
@@ -151,6 +154,10 @@ impl Folded {
                 self.upstreams.add(seq, upstream.parse::<TreeId>()?);
             }
             Change::Drop { fork } => self.upstreams.remove(fork.parse::<TreeId>()?),
+            // Its batches, and those of the points it drops, are read.
+            Change::Point { point, dropped, .. } => self
+                .points
+                .retain(|(of, _, _)| of != point && !dropped.contains(of)),
             Change::Rename { .. }
             | Change::Unlink { .. }
             | Change::Take { .. }
@@ -273,6 +280,8 @@ impl Replay {
                 .or_default()
                 .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
             Entry::Bytes => self.bytes.push((seq, tail.clone())),
+            // A point's bytes are history's alone.
+            Entry::PointBytes { .. } => {}
             Entry::Step { change, .. } => self.step(seq, record.at_ns, change, tail)?,
             // No tree changes: the pointers are the fold's.
             Entry::Switch { .. } => {}
@@ -295,6 +304,16 @@ impl Replay {
                 let (_, t) = self.tree(tree)?;
                 t.shape.apply(change, event, at_ns)?;
                 t.bytes.insert(event.object(), link_map(tail, seq)?);
+            }
+            // A member's bytes are its file's, in the untracked area: the
+            // saved map holds its length only.
+            Change::Point { tree, members, .. } => {
+                let (_, t) = self.tree(tree)?;
+                t.shape.apply(change, event, at_ns)?;
+                for member in members {
+                    t.bytes
+                        .insert(member.object, FileMap::as_before(member.len));
+                }
             }
             Change::Link { tree, .. }
             | Change::Rename { tree, .. }
@@ -525,6 +544,7 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
             .map(|(tree, object, seq)| Ok(((tree.parse::<TreeId>()?, *object), *seq)))
             .collect::<Result<_>>()?,
         bytes: Vec::new(),
+        points: Vec::new(),
     };
     for (fork, upstream) in upstreams {
         folded.add_upstream(fork, upstream)?;
@@ -580,6 +600,7 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
                 .or_default()
                 .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
             Entry::Bytes => folded.bytes.push((seq, tail.clone())),
+            Entry::PointBytes { point } => folded.points.push((*point, seq, tail.clone())),
             Entry::Step {
                 by,
                 change,

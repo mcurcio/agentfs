@@ -1,0 +1,451 @@
+//! A group's point: begun under the actor's lock, its members copied off
+//! it with the group's gate held, in batches each appended in its own short
+//! hold, then its step (docs/trees.md, "Members and points"). The copy
+//! reads each member's file in the tree's untracked area: the pieces its
+//! calls wrote since the group's last point, those it grew into and the
+//! last after a cut, or the whole member at a first point, after a failed
+//! copy and at a recovery. Nothing here aligns or line-maps a member.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::os::unix::fs::FileExt;
+
+use agentfs_contracts::TreeId;
+use agentfs_contracts::forms::Form;
+use agentfs_contracts::meta::{Kind, Meta, Perm};
+use agentfs_contracts::pod::WriterAt;
+use agentfs_forms::Ranges;
+use agentfs_forms::keep::Stores;
+use agentfs_forms::when::{GroupKey, PointReason};
+use rustix::fs::FileType;
+
+use super::journal::{Change, Entry, PointMember};
+use super::recording::FileMap;
+use super::untracked::UntrackedArea;
+use super::{Error, RecordNo, Result, TreeActor};
+
+/// The most bytes one batch of a point's copy holds: one record, appended
+/// in its own hold of the actor's lock.
+pub(in crate::tree_actor) const COPY_BATCH: u64 = 1 << 20;
+
+/// A point begun under the lock: its plan, its id (its first record's
+/// number), its tree's untracked area, and what the copy compares with:
+/// the members its calls reported and each member's length at the group's
+/// last point.
+#[derive(Debug)]
+pub(in crate::tree_actor) struct PointStart {
+    pub(in crate::tree_actor) tree: TreeId,
+    pub(in crate::tree_actor) group: GroupKey,
+    form: Form,
+    /// Each member's written ranges since the last point, by object; `None`
+    /// copies every member whole.
+    written: Option<BTreeMap<u64, Ranges>>,
+    reason: PointReason,
+    by: WriterAt,
+    pub(in crate::tree_actor) point: u64,
+    area: UntrackedArea,
+    /// Each member by path: its object, as the tree or a call's report
+    /// named it.
+    known: BTreeMap<String, u64>,
+    /// Each member's length at the group's last point, by object.
+    before: BTreeMap<u64, u64>,
+}
+
+/// One member as its copy found it: its path, object (`None` for a file no
+/// call reported and the tree lacks), metadata, length and copied ranges.
+#[derive(Debug)]
+pub(in crate::tree_actor) struct Copied {
+    path: String,
+    object: Option<u64>,
+    meta: Meta,
+    len: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl PointStart {
+    /// The group's member files in the area, in path order, each with what
+    /// its copy holds, the bytes read and handed to `append` in batches of
+    /// at most [`COPY_BATCH`]. Failpoint `tree.point_copy` before each
+    /// batch but the first.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the area, or `append`'s failure.
+    pub(in crate::tree_actor) fn copy(
+        &self,
+        mut append: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Vec<Copied>> {
+        let kind = self.form.group().ok_or(Error::Invalid)?.kind;
+        let (dir, _) = self.group.0.rsplit_once('/').unwrap_or(("", &self.group.0));
+        let mut members = Vec::new();
+        for (name, file) in self.area.entries(dir)? {
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            if file != FileType::RegularFile
+                || kind
+                    .member(&path)
+                    .is_none_or(|(main, _)| main != self.group.0)
+            {
+                continue;
+            }
+            members.push(path);
+        }
+        let stores = Stores::new();
+        let mut batch: Vec<u8> = Vec::new();
+        let mut batches = 0_u64;
+        let mut copied = Vec::new();
+        for path in members {
+            let fd = match self.area.open_file(&path) {
+                Ok(fd) => fd,
+                Err(e) if agentfs_os::confined::is_gone(&e) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+            let len = u64::try_from(st.st_size).map_err(|_| Error::Format)?;
+            let meta = Meta {
+                kind: Kind::File,
+                mode: Perm::from_mode(st.st_mode & 0o7777),
+                uid: st.st_uid,
+                gid: st.st_gid,
+            };
+            let object = self.known.get(&path).copied();
+            let ranges = self.ranges(&stores, object, len);
+            let file = std::fs::File::from(fd);
+            for (start, end) in &ranges {
+                let mut at = *start;
+                while at < *end {
+                    let room = COPY_BATCH - batch.len() as u64;
+                    let n = (end - at).min(room);
+                    let from = batch.len();
+                    batch.resize(from + usize::try_from(n).map_err(|_| Error::TooLarge)?, 0);
+                    read_exact_at(&file, &mut batch[from..], at)?;
+                    at += n;
+                    if batch.len() as u64 == COPY_BATCH {
+                        if batches > 0 {
+                            agentfs_failpoints::hit("tree.point_copy")?;
+                        }
+                        append(&batch)?;
+                        batches += 1;
+                        batch.clear();
+                    }
+                }
+            }
+            copied.push(Copied {
+                path,
+                object,
+                meta,
+                len,
+                ranges,
+            });
+        }
+        if !batch.is_empty() {
+            if batches > 0 {
+                agentfs_failpoints::hit("tree.point_copy")?;
+            }
+            append(&batch)?;
+        }
+        Ok(copied)
+    }
+
+    /// What the copy of a member of `len` bytes holds: the pieces its calls
+    /// wrote, those it grew into since the last point and the last after a
+    /// cut, each whole; every byte of a member the last point lacks, or of
+    /// a point that copies all.
+    fn ranges(&self, stores: &Stores, object: Option<u64>, len: u64) -> Vec<(u64, u64)> {
+        let whole = if len == 0 { vec![] } else { vec![(0, len)] };
+        let (Some(object), Some(written)) = (object, &self.written) else {
+            return whole;
+        };
+        let Some(before) = self.before.get(&object).copied() else {
+            return whole;
+        };
+        let mut changed = written.get(&object).cloned().unwrap_or_default();
+        if len > before {
+            changed.insert(before..len);
+        } else if len < before && len > 0 {
+            changed.insert(len - 1..len);
+        }
+        stores
+            .store(self.form.keep)
+            .extent(&changed)
+            .iter()
+            .filter(|range| range.start < len)
+            .map(|range| (range.start, range.end.min(len)))
+            .collect()
+    }
+}
+
+/// `buf.len()` bytes of `file` at `at`: a file cut short meanwhile cannot
+/// be, as the group's calls wait at its gate.
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    file.read_exact_at(buf, at)
+}
+
+impl TreeActor {
+    /// Begins a point of `group` in `tree` under the lock: appends its first
+    /// record (an empty batch whose number is the point's id) and takes
+    /// what the copy compares with.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`]; the append's failure; the area's open.
+    pub(in crate::tree_actor) fn point_begin(
+        &mut self,
+        tree: TreeId,
+        group: GroupKey,
+        written: Option<Vec<(u64, Ranges)>>,
+        reason: PointReason,
+        by: Option<WriterAt>,
+    ) -> Result<PointStart> {
+        if self.is_stopped() {
+            return Err(Error::Stopped);
+        }
+        let form = self.member_of(tree, &group.0)?.3;
+        let area = self.untracked_area(tree)?;
+        let t = self.tree(tree)?;
+        let mut known: BTreeMap<String, u64> = t.group_members(&group.0).into_iter().collect();
+        known.extend(self.asking.reported(tree, &group));
+        let before = t
+            .group_members(&group.0)
+            .into_iter()
+            .filter_map(|(_, object)| Some((object, t.bytes.get(&object)?.len())))
+            .collect();
+        let by = by.unwrap_or_else(|| self.agentfs());
+        let point = self.next;
+        let (seq, _) = self.append_record(Entry::PointBytes { point }, &[])?;
+        if seq.record().get() != point {
+            return Err(Error::Format);
+        }
+        Ok(PointStart {
+            tree,
+            group,
+            form,
+            written: written.map(|w| w.into_iter().collect()),
+            reason,
+            by,
+            point,
+            area,
+            known,
+            before,
+        })
+    }
+
+    /// One batch of point `start`'s copy, appended in its own hold.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`]; the append's failure.
+    pub(in crate::tree_actor) fn point_bytes(
+        &mut self,
+        start: &PointStart,
+        batch: &[u8],
+    ) -> Result<()> {
+        if self.is_stopped() {
+            return Err(Error::Stopped);
+        }
+        self.append_record(Entry::PointBytes { point: start.point }, batch)?;
+        Ok(())
+    }
+
+    /// Point `start`'s step, from what its copy found: each member's object
+    /// (a new number for a file no call reported), the step appended, the
+    /// saved tree moved. Failpoint `tree.point_before_step`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`]; a point that does not apply to the tree; the
+    /// step's append.
+    pub(in crate::tree_actor) fn point_finish(
+        &mut self,
+        start: PointStart,
+        copied: Vec<Copied>,
+    ) -> Result<RecordNo> {
+        agentfs_failpoints::hit("tree.point_before_step")?;
+        if self.is_stopped() {
+            return Err(Error::Stopped);
+        }
+        let mut members = Vec::with_capacity(copied.len());
+        for found in copied {
+            let object = match found.object {
+                Some(object) => object,
+                None => self.member_object(start.tree, &found.path)?,
+            };
+            members.push(PointMember {
+                object,
+                path: found.path,
+                meta: found.meta,
+                len: found.len,
+                ranges: found.ranges,
+            });
+        }
+        let change = Change::Point {
+            tree: start.tree.to_string(),
+            group: start.group.0.clone(),
+            form: start.form,
+            members,
+            reason: start.reason,
+            point: start.point,
+            dropped: self.asking.take_lost(),
+        };
+        if let Err(e) = self.tree(start.tree)?.check(&change) {
+            if let Change::Point { dropped, .. } = change {
+                self.asking.lost_at_open(dropped);
+            }
+            return Err(e);
+        }
+        let started = std::time::Instant::now();
+        let seq = self.next;
+        let pointers = self.publish(start.tree, seq);
+        let (recorded, _) = match self.record_step(
+            start.by.clone(),
+            change.clone(),
+            pointers,
+            &mut std::iter::empty(),
+        ) {
+            Ok(recorded) => recorded,
+            Err(e) => {
+                if let Change::Point { dropped, .. } = change {
+                    self.asking.lost_at_open(dropped);
+                }
+                return Err(e);
+            }
+        };
+        let at_ns = self.last_at_ns;
+        let t = self.trees.get_mut(&start.tree).ok_or(Error::NotFound)?;
+        let keys = Self::apply_shape(&mut self.stopped, t, &change, recorded, at_ns);
+        let Change::Point { members, .. } = &change else {
+            return Err(Error::Format);
+        };
+        for member in members {
+            t.bytes
+                .insert(member.object, FileMap::as_before(member.len));
+        }
+        self.asking.pointed(
+            start.tree,
+            &start.group,
+            members.iter().map(|m| (m.path.clone(), m.object)),
+        );
+        self.touch(start.tree, recorded, keys);
+        self.count_save(started);
+        self.after_step();
+        Ok(RecordNo::new(recorded))
+    }
+
+    /// Point `start` copied and recorded with the actor's lock held: a
+    /// stop's and a recovery's, when no call runs. A failure is the point's
+    /// loss ([`TreeActor::point_lost`]).
+    ///
+    /// # Errors
+    ///
+    /// The copy's or the step's failure.
+    pub(in crate::tree_actor) fn point_here(&mut self, start: PointStart) -> Result<RecordNo> {
+        let (tree, group, point) = (start.tree, start.group.clone(), start.point);
+        let done = (|| {
+            let copied = start.copy(|batch| self.point_bytes(&start, batch))?;
+            self.point_finish(start, copied)
+        })();
+        if done.is_err() {
+            self.point_lost(tree, &group, point);
+        }
+        done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::FileExt;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use agentfs_contracts::TreeId;
+    use agentfs_contracts::pod::PodContext;
+
+    use super::COPY_BATCH;
+    use crate::tree_actor::Recording;
+    use crate::tree_actor::test_support::{ATTRS, new_actor_with, writer};
+
+    const ROOT: TreeId = TreeId::Root;
+
+    /// The gate test: while one group's point is copied (its gate held, the
+    /// copy between two batches), another group's member writes and makes
+    /// its own point, and another file is saved, each to its end: the copy
+    /// holds neither the actor's lock nor any other group.
+    #[test]
+    fn a_copy_holds_only_its_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(new_actor_with(
+            tmp.path(),
+            crate::tree_actor::Upkeep::default(),
+        ));
+        let info = tmp.path().join("history.git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(
+            info.join("attributes"),
+            "*.db* agentfs.commit=fsync agentfs.group=sqlite\n",
+        )
+        .unwrap();
+        let recording = Recording::open(tmp.path(), &PodContext::default()).unwrap();
+        let area = recording.untracked_area(ROOT).unwrap().path().to_owned();
+        let w = writer("w");
+        // Two batches of a.db.
+        let big = vec![7_u8; usize::try_from(COPY_BATCH).unwrap() + 4096];
+        std::fs::write(area.join("a.db"), &big).unwrap();
+        std::fs::write(area.join("b.db"), b"").unwrap();
+        let (done, finished) = mpsc::channel();
+        let finished = Mutex::new(finished);
+        let once = Mutex::new(Some(done));
+        let other = Arc::clone(&recording);
+        let (area_b, w_b) = (area.clone(), w.clone());
+        let seen: Arc<Mutex<Vec<Result<(), String>>>> = Arc::default();
+        let seen_hook = Arc::clone(&seen);
+        recording.in_copy_with(move || {
+            let Some(done) = once.lock().unwrap().take() else {
+                return;
+            };
+            let (other, area_b, w_b) = (Arc::clone(&other), area_b.clone(), w_b.clone());
+            std::thread::spawn(move || {
+                let result = (|| -> crate::tree_actor::Result<()> {
+                    let held = other.hold_group(ROOT, "b.db")?;
+                    let h = other.member_open(&held, ROOT, "b.db", w_b.clone())?;
+                    other.member_writing(&held, h, 0..5)?;
+                    std::fs::File::options()
+                        .write(true)
+                        .open(area_b.join("b.db"))?
+                        .write_all_at(b"other", 0)?;
+                    other.member_synced(&held, h)?;
+                    other.member_closed(&held, h)?;
+                    drop(held);
+                    let mut actor = other.actor()?;
+                    let f = actor.write_open(ROOT, "notes.md", &w_b, Some(ATTRS))?;
+                    actor.write(f, 0, b"saved", false)?;
+                    actor.close(f)?;
+                    Ok(())
+                })();
+                let _ = done.send(result.map_err(|e| e.to_string()));
+            });
+            let answer = finished
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(60))
+                .map_err(|e| format!("held by the copy: {e}"))
+                .and_then(|r| r);
+            seen_hook.lock().unwrap().push(answer);
+        });
+        let held = recording.hold_group(ROOT, "a.db").unwrap();
+        let h = recording
+            .member_open(&held, ROOT, "a.db", w.clone())
+            .unwrap();
+        recording
+            .member_writing(&held, h, 0..big.len() as u64)
+            .unwrap();
+        recording.member_synced(&held, h).unwrap();
+        drop(held);
+        assert_eq!(*seen.lock().unwrap(), vec![Ok(())]);
+        let actor = recording.actor().unwrap();
+        assert_eq!(actor.read(ROOT, "notes.md").unwrap(), b"saved");
+    }
+}

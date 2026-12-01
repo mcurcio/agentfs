@@ -39,6 +39,15 @@ impl Form {
     pub fn is_lines(&self) -> bool {
         *self == Self::LINES
     }
+
+    /// The group a file of this form is a member of: `Some` for
+    /// [`When::Points`].
+    pub fn group(&self) -> Option<Group> {
+        match self.when {
+            When::Points(group) => Some(group),
+            When::Close => None,
+        }
+    }
 }
 
 /// When a tracked file is recorded.
@@ -98,6 +107,33 @@ pub enum Role {
 }
 
 impl GroupKind {
+    /// The group a member name belongs to, known from the name alone: its
+    /// main path and the part `path` plays in it. A SQLite name ending in
+    /// `-wal`, `-journal` or `-mj<suffix>` is that file of the database
+    /// before the suffix; any other name is a main file. `None` for a
+    /// `-shm`, which is never a member.
+    pub fn member(self, path: &str) -> Option<(&str, Role)> {
+        if self == Self::One {
+            return Some((path, Role::Main));
+        }
+        let (_, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let Some(dash) = name.rfind('-') else {
+            return Some((path, Role::Main));
+        };
+        let main = &path[..path.len() - (name.len() - dash)];
+        if main.is_empty() || main.ends_with('/') {
+            return Some((path, Role::Main));
+        }
+        let suffix = &name[dash..];
+        match suffix {
+            "-shm" => None,
+            "-wal" => Some((main, Role::Wal)),
+            "-journal" => Some((main, Role::Journal)),
+            s if s.starts_with("-mj") => Some((main, Role::SuperJournal)),
+            _ => Some((path, Role::Main)),
+        }
+    }
+
     /// The part `path` plays in the group whose main file is `main`, or
     /// `None` for a name that is not one of its members (`-shm` among them).
     pub fn role(self, main: &str, path: &str) -> Option<Role> {
@@ -149,6 +185,31 @@ mod tests {
         ] {
             assert_eq!(role(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_member_name_names_its_group() {
+        let member = |path| GroupKind::Sqlite.member(path);
+        assert_eq!(member("d/state.db"), Some(("d/state.db", Role::Main)));
+        assert_eq!(member("d/state.db-wal"), Some(("d/state.db", Role::Wal)));
+        assert_eq!(
+            member("d/state.db-journal"),
+            Some(("d/state.db", Role::Journal))
+        );
+        assert_eq!(
+            member("state.db-mj01AB"),
+            Some(("state.db", Role::SuperJournal))
+        );
+        assert_eq!(member("d/state.db-shm"), None);
+        assert_eq!(member("d/my-app.db"), Some(("d/my-app.db", Role::Main)));
+        assert_eq!(member("d/-wal"), Some(("d/-wal", Role::Main)));
+        for (path, (main, role)) in [
+            ("d/state.db-wal", ("d/state.db", Role::Wal)),
+            ("d/state.db-journal", ("d/state.db", Role::Journal)),
+        ] {
+            assert_eq!(GroupKind::Sqlite.role(main, path), Some(role));
+        }
+        assert_eq!(GroupKind::One.member("a-wal"), Some(("a-wal", Role::Main)));
     }
 
     #[test]

@@ -251,6 +251,150 @@ impl TreeSession {
     }
 }
 
+/// One member call: its group's gate held from before its first report to
+/// after its file operation and any point it makes (docs/trees.md,
+/// "Members and points"). The view does the file operation on the tree's
+/// untracked area between the reports, never with the actor locked; only
+/// the group's own calls wait meanwhile.
+pub struct MemberCall<'a> {
+    session: &'a TreeSession,
+    held: crate::tree_actor::GroupHeld<'a>,
+    path: String,
+}
+
+impl TreeSession {
+    /// Holds `path`'s group for one call, after the group's own lag. The
+    /// view does the file operation through its `AreaWrite` between the
+    /// reports, never with the actor locked.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name of no group; [`Error::Stopped`].
+    pub fn member(&self, path: &str) -> Result<MemberCall<'_>> {
+        let held = self.sessions.recording.hold_group(self.tree, path)?;
+        Ok(MemberCall {
+            session: self,
+            held,
+            path: path.to_owned(),
+        })
+    }
+}
+
+impl MemberCall<'_> {
+    fn writer(&self) -> Result<WriterAt> {
+        self.session.writes_as().ok_or(Error::ReadOnly)
+    }
+
+    /// A write-open of the member by this session's client: its handle,
+    /// which the open's calls report.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] for a read-only session.
+    pub fn opened(&mut self) -> Result<u64> {
+        let by = self.writer()?;
+        self.session
+            .sessions
+            .recording
+            .member_open(&self.held, self.session.tree, &self.path, by)
+    }
+
+    /// Before a write of `range` through open `handle`: a point of the
+    /// group as it was may be copied first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such open; a point's failure (EIO).
+    pub fn writing(&mut self, handle: u64, range: std::ops::Range<u64>) -> Result<()> {
+        self.session
+            .sessions
+            .recording
+            .member_writing(&self.held, handle, range)
+    }
+
+    /// Before a cut or extension of the member to `to` through `handle`.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn truncating(&mut self, handle: u64, to: u64) -> Result<()> {
+        self.session
+            .sessions
+            .recording
+            .member_truncating(&self.held, handle, to)
+    }
+
+    /// After the member was cut or extended to `to` through `handle`.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn truncated(&mut self, handle: u64, to: u64) -> Result<()> {
+        self.session
+            .sessions
+            .recording
+            .member_truncated(&self.held, handle, to)
+    }
+
+    /// After the member's file was synced through `handle`: waits for its
+    /// point's durability.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`]; a failed fsync.
+    pub fn synced(&mut self, handle: u64) -> Result<()> {
+        self.session
+            .sessions
+            .recording
+            .member_synced(&self.held, handle)
+    }
+
+    /// RELEASE of `handle`: the group's last write-open makes a point.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn closed(&mut self, handle: u64) -> Result<()> {
+        self.session
+            .sessions
+            .recording
+            .member_closed(&self.held, handle)
+    }
+
+    /// After the member's name was unlinked.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`]; [`Error::ReadOnly`].
+    pub fn unlinked(&mut self) -> Result<()> {
+        let by = self.writer()?;
+        self.session.sessions.recording.member_unlinked(
+            &self.held,
+            self.session.tree,
+            &self.path,
+            &by,
+        )
+    }
+
+    /// After the member was renamed to `to`, a name of the same group.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`]; [`Error::Invalid`] for a name of
+    /// another group or none.
+    pub fn renamed(&mut self, to: &str) -> Result<()> {
+        let by = self.writer()?;
+        self.session.sessions.recording.member_renamed(
+            &self.held,
+            self.session.tree,
+            (&self.path, to),
+            &by,
+        )?;
+        to.clone_into(&mut self.path);
+        Ok(())
+    }
+}
+
 /// `handle` is an open of `tree` by the writer `writes_as`.
 fn own(actor: &TreeActor, tree: TreeId, writes_as: Option<&WriterAt>, handle: u64) -> Result<()> {
     let (of, writer) = actor.open_by(handle)?;

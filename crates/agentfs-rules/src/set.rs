@@ -5,11 +5,12 @@
 //! asks only when it makes a name.
 
 use alloc::borrow::ToOwned;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use agentfs_contracts::forms::Form;
+use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
 
 use crate::operator::{AttrState, OperatorRules};
 
@@ -114,6 +115,13 @@ pub enum RulesError {
 
 /// The record attribute: `-agentfs` keeps a path out of history.
 const RECORD: &str = "agentfs";
+/// When a file is recorded: `agentfs.commit=fsync` makes it a group's
+/// member, recorded at its group's points.
+const COMMIT: &str = "agentfs.commit";
+/// The one value [`COMMIT`] takes.
+const AT_FSYNC: &str = "fsync";
+/// A group's kind: `agentfs.group=sqlite` (with [`COMMIT`]).
+const GROUP: &str = "agentfs.group";
 
 /// One volume's rules, built once when it opens. `Send + Sync`.
 #[derive(Debug)]
@@ -127,9 +135,12 @@ impl RuleSet {
     ///
     /// # Errors
     ///
-    /// [`RulesError::NotBuilt`] for any `agentfs.<name>` attribute and for
-    /// `filter=lfs`; [`RulesError::BadValue`] for `agentfs=<value>`. Other
-    /// git attributes are accepted and unused.
+    /// [`RulesError::NotBuilt`] for any `agentfs.<name>` attribute but
+    /// `agentfs.commit` and `agentfs.group`, for either in a macro, and for
+    /// `filter=lfs`; [`RulesError::BadValue`] for `agentfs=<value>` and an
+    /// `agentfs.commit` that is not `fsync`; [`RulesError::Group`] for
+    /// `agentfs.group` without `agentfs.commit=fsync` on its line, or a kind
+    /// no group has. Other git attributes are accepted and unused.
     pub fn build(texts: &RuleTexts, nested: Nested) -> Result<Self, RulesError> {
         check_attributes(&texts.attributes)?;
         Ok(Self {
@@ -149,7 +160,10 @@ impl RuleSet {
     /// Where a new name lives. Judged in this order, first match wins: an
     /// untracked parent; a `.git` component; a FIFO or socket; `-agentfs`;
     /// inside a nested repository with [`Nested::Exclude`]; `info/exclude`;
-    /// else tracked, as [`Form::LINES`]. Pure and total.
+    /// a group's `-shm` ([`Untracked::Rebuilt`]); else tracked: a file
+    /// `agentfs.commit=fsync` marks as a member of its group
+    /// ([`When::Points`], [`Keep::Pieces`]), any other name as
+    /// [`Form::LINES`]. Pure and total.
     pub fn place(&self, path: &str, kind: NewKind, facts: PathFacts) -> Placement {
         let untracked = if facts.parent_untracked {
             Untracked::UnderUntrackedDir
@@ -164,14 +178,51 @@ impl RuleSet {
         } else if let Some(pattern) = self.operator.ignored(path, kind == NewKind::Dir) {
             Untracked::Ignored { pattern }
         } else {
-            return Placement::Tracked(Form::LINES);
+            return match self.group_of(path, kind) {
+                Some(None) => Placement::Untracked(Untracked::Rebuilt),
+                Some(Some(group)) => Placement::Tracked(Form {
+                    when: When::Points(group),
+                    keep: Keep::Pieces,
+                }),
+                None => Placement::Tracked(Form::LINES),
+            };
         };
         Placement::Untracked(untracked)
+    }
+
+    /// The group a new file at `path` is a member of: `None` for no group
+    /// (not `agentfs.commit=fsync`, or not a file), `Some(None)` for a
+    /// group's `-shm`, which is never a member.
+    fn group_of(&self, path: &str, kind: NewKind) -> Option<Option<Group>> {
+        if kind != NewKind::File {
+            return None;
+        }
+        let attributes = self.operator.attributes(path);
+        let value = |name: &str| match attributes.get(name) {
+            Some(Some(AttrState::Value(value))) => Some(value.as_str()),
+            _ => None,
+        };
+        if value(COMMIT) != Some(AT_FSYNC) {
+            return None;
+        }
+        let kind = match value(GROUP) {
+            Some(group) => group_kind(group)?,
+            None => GroupKind::One,
+        };
+        Some(kind.member(path).map(|_| Group { kind }))
     }
 
     /// Whether `-agentfs` marks `path`.
     pub fn never_records(&self, path: &str) -> bool {
         self.operator.attributes(path).get(RECORD) == Some(&Some(AttrState::Unset))
+    }
+}
+
+/// The group kind `agentfs.group=<value>` names.
+fn group_kind(value: &str) -> Option<GroupKind> {
+    match value {
+        "sqlite" => Some(GroupKind::Sqlite),
+        _ => None,
     }
 }
 
@@ -188,12 +239,40 @@ fn check_attributes(text: &[u8]) -> Result<(), RulesError> {
         let Some(rest) = after_pattern(line) else {
             continue;
         };
+        let macro_line = line.starts_with("[attr]");
+        let mut commit = false;
+        let mut group = None;
         for token in rest.split_whitespace() {
             let bare = token.trim_start_matches(['-', '!']);
             let (name, value) = match bare.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
                 None => (bare, None),
             };
+            let assigned = bare.len() == token.len();
+            match (name, value) {
+                (COMMIT, Some(AT_FSYNC)) if assigned && !macro_line => {
+                    commit = true;
+                    continue;
+                }
+                (COMMIT, Some(_)) if assigned && !macro_line => {
+                    return Err(RulesError::BadValue {
+                        line: line_no,
+                        attribute: token.to_owned(),
+                        reason: "agentfs.commit takes fsync only".to_owned(),
+                    });
+                }
+                (GROUP, Some(kind)) if assigned && !macro_line => {
+                    if group_kind(kind).is_none() {
+                        return Err(RulesError::Group {
+                            line: line_no,
+                            reason: format!("{token}: no group has the kind {kind}"),
+                        });
+                    }
+                    group = Some(token);
+                    continue;
+                }
+                _ => {}
+            }
             if name.starts_with("agentfs.") {
                 return Err(RulesError::NotBuilt {
                     line: line_no,
@@ -213,6 +292,14 @@ fn check_attributes(text: &[u8]) -> Result<(), RulesError> {
                     reason: "agentfs takes no value: use -agentfs".to_owned(),
                 });
             }
+        }
+        if let (Some(group), false) = (group, commit) {
+            return Err(RulesError::Group {
+                line: line_no,
+                reason: format!(
+                    "{group} without agentfs.commit=fsync would record part of a group"
+                ),
+            });
         }
     }
     Ok(())
@@ -392,10 +479,10 @@ mod tests {
             .unwrap_err()
         };
         assert_eq!(
-            refuse("*.db agentfs.group=x\n"),
+            refuse("*.db agentfs.size=x\n"),
             RulesError::NotBuilt {
                 line: 1,
-                attribute: "agentfs.group=x".into()
+                attribute: "agentfs.size=x".into()
             }
         );
         assert_eq!(
@@ -421,13 +508,102 @@ mod tests {
             RulesError::BadValue { line: 2, .. }
         ));
         assert_eq!(
-            refuse("*.db agentfs.group=x\n").to_string(),
-            "info/attributes line 1: agentfs.group=x is not built for tree volumes"
+            refuse("*.db agentfs.size=x\n").to_string(),
+            "info/attributes line 1: agentfs.size=x is not built for tree volumes"
         );
         // Accepted: -agentfs, !agentfs, agentfs, other attributes.
         set(
             "",
             "*.db -agentfs\n*.md agentfs\n*.x !agentfs text diff=y filter=other\n",
+        );
+    }
+
+    /// `agentfs.commit=fsync` makes a file a member of its group, the
+    /// group's kind from `agentfs.group`; a `-shm` is never a member;
+    /// directories and links stay lines.
+    #[test]
+    fn groups_are_placed_by_their_names() {
+        let rules = set(
+            "",
+            "*.db* agentfs.commit=fsync agentfs.group=sqlite\n*.log agentfs.commit=fsync\n",
+        );
+        let sqlite = Form {
+            when: When::Points(Group {
+                kind: GroupKind::Sqlite,
+            }),
+            keep: Keep::Pieces,
+        };
+        for path in [
+            "d/state.db",
+            "d/state.db-wal",
+            "d/state.db-journal",
+            "state.db-mj1",
+        ] {
+            assert_eq!(
+                rules.place(path, NewKind::File, NONE),
+                Placement::Tracked(sqlite),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            rules.place("d/state.db-shm", NewKind::File, NONE),
+            untracked(Untracked::Rebuilt)
+        );
+        assert_eq!(
+            rules.place("app.log", NewKind::File, NONE),
+            Placement::Tracked(Form {
+                when: When::Points(Group {
+                    kind: GroupKind::One
+                }),
+                keep: Keep::Pieces,
+            })
+        );
+        assert_eq!(
+            rules.place("d.db", NewKind::Dir, NONE),
+            Placement::Tracked(Form::LINES)
+        );
+        assert_eq!(
+            rules.place("l.db", NewKind::Symlink, NONE),
+            Placement::Tracked(Form::LINES)
+        );
+        assert_eq!(
+            rules.place("a.txt", NewKind::File, NONE),
+            Placement::Tracked(Form::LINES)
+        );
+    }
+
+    #[test]
+    fn a_line_that_would_record_part_of_a_group_is_refused() {
+        let refuse = |attributes: &str| {
+            RuleSet::build(
+                &RuleTexts {
+                    exclude: Vec::new(),
+                    attributes: attributes.as_bytes().to_vec(),
+                },
+                Nested::Exclude,
+            )
+            .unwrap_err()
+        };
+        assert!(matches!(
+            refuse("*.db agentfs.group=sqlite\n"),
+            RulesError::Group { line: 1, .. }
+        ));
+        assert!(matches!(
+            refuse("x\n*.db agentfs.commit=fsync agentfs.group=x\n"),
+            RulesError::Group { line: 2, .. }
+        ));
+        assert!(matches!(
+            refuse("*.db agentfs.commit=close\n"),
+            RulesError::BadValue { line: 1, .. }
+        ));
+        assert!(matches!(
+            refuse("*.db -agentfs.commit\n"),
+            RulesError::NotBuilt { line: 1, .. }
+        ));
+        assert_eq!(
+            refuse("*.db agentfs.group=sqlite\n").to_string(),
+            "info/attributes line 1: agentfs.group=sqlite without agentfs.commit=fsync \
+             would record part of a group"
         );
     }
 

@@ -33,6 +33,7 @@ mod tree_clients;
 mod tree_dir_landing;
 mod tree_dirs;
 mod tree_git;
+mod tree_groups;
 mod tree_line_rules;
 mod tree_overlay_limit;
 mod tree_pages;

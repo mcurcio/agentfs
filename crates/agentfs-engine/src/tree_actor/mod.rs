@@ -14,10 +14,12 @@
 pub mod baseline;
 mod call_path;
 mod due;
+mod groups;
 mod history;
 mod journal;
 mod meta;
 mod pointers;
+mod points;
 mod recording;
 mod rows;
 pub mod stages;
@@ -51,6 +53,7 @@ use agentfs_os::inherited_lock::InheritedLock;
 use agentfs_referee::EventNumber;
 pub(crate) use call_path::ActorGuard;
 pub use call_path::{Closing, PathStep, Progress, Recording, SavePending, SaveToDecide, Then};
+pub(crate) use groups::GroupHeld;
 use history::builder::{BuildState, Builder, JournalReader, copy_all};
 pub use history::built::{
     BuildError, BuiltSnapshot, Checkpointed, Health, History, Lag, TreeLag, WaitError,
@@ -497,7 +500,14 @@ pub struct TreeActor {
     /// The state area's lease, which every process the engine starts for
     /// this volume holds ([`InheritedLock::spawn_with`]).
     lease: Arc<InheritedLock>,
+    /// `<state>/clean-stop`: written at a stop whose groups' points were
+    /// all recorded, removed when the volume opens; its absence at open
+    /// makes each group's recovery point.
+    clean_stop: PathBuf,
 }
+
+/// The file a clean stop of a volume with groups leaves in its state area.
+const CLEAN_STOP: &str = "clean-stop";
 
 /// A take's bytes in chunks of at most `journal::TAKE_CHUNK`, recorded before it.
 type Chunks<'a> = &'a mut dyn Iterator<Item = io::Result<Vec<u8>>>;
@@ -806,6 +816,7 @@ impl TreeActor {
                 page_saved: Vec::new(),
                 page_writes: Vec::new(),
                 chunks: Vec::new(),
+                point_bytes: Vec::new(),
                 objects: BTreeMap::new(),
                 locals: [(
                     TreeId::Root.to_string(),
@@ -992,7 +1003,7 @@ impl TreeActor {
             at_built.upstreams.clone(),
             &at_built.opens,
             at_built.page_writes.clone(),
-            at_built.bytes.clone(),
+            (at_built.bytes.clone(), &at_built.points),
             &owners,
             heads,
         )?;
@@ -1001,7 +1012,12 @@ impl TreeActor {
         // and the lag gate's to count, as at their call.
         for (record, _) in &frames[upto..] {
             if let Entry::Step { change, .. } = &record.entry {
-                history.appended_step(record.seq, change.build_cost()?, change.saved_open());
+                history.appended_step(
+                    record.seq,
+                    change.build_cost()?,
+                    change.saved_open(),
+                    change.group().map(str::to_owned),
+                );
             }
         }
         // A switch record past the last step is no step: the builder is
@@ -1200,6 +1216,7 @@ impl TreeActor {
             areas: untracked::Areas::new(&root),
             verification,
             lease: Arc::clone(&lock),
+            clean_stop: root.join(CLEAN_STOP),
         };
         // After the builder, and once the volume stops it on any error below.
         volume.compactor = Some(Compactor::start(
@@ -1218,6 +1235,10 @@ impl TreeActor {
         )?);
         volume.areas.sweep(&volume.trees())?;
         let recovering = !folded.opens.is_empty();
+        // Points a kill cut short: no step reads their batches.
+        volume
+            .asking
+            .lost_at_open(folded.points.iter().map(|(point, _, _)| *point));
         for (handle, open) in folded.opens {
             let (tree, object) = (open.open.tree, open.open.object);
             volume.handles.insert(handle, Handle::recovered(open));
@@ -1248,6 +1269,8 @@ impl TreeActor {
         for (_, _, _, handle) in abandoned {
             volume.close(handle)?;
         }
+        // Each group a stop did not end cleanly is recorded whole.
+        volume.recover_groups()?;
         // Tracked paths the rules now never record leave history.
         volume.untrack_never_recorded()?;
         // Untracked paths the rules would now record stay untracked, said.
@@ -1756,6 +1779,7 @@ impl TreeActor {
         }
         let cost = change.build_cost()?;
         let ends = change.saved_open();
+        let group = change.group().map(str::to_owned);
         let rows: Vec<RowRecord> = rows.into_iter().map(RowWrite::record).collect();
         // A take's step, and a save's, comes after its chunk records.
         let ahead = match &change {
@@ -1833,7 +1857,8 @@ impl TreeActor {
         // The actor acts on the built point here: the switch record comes
         // right behind the step's, never between a step's records.
         let switched = self.switch_built();
-        self.history.appended_step(RecordNo::new(seq), cost, ends);
+        self.history
+            .appended_step(RecordNo::new(seq), cost, ends, group);
         // A batch already running may end one record short of the switch
         // record: the want makes the next one follow.
         if let Some(switched) = switched {
@@ -1969,6 +1994,9 @@ impl TreeActor {
         {
             eprintln!("tree StopFailed: {e}");
         }
+        if !self.is_stopped() {
+            self.stop_groups();
+        }
         // Stopped first: from here the actor answers `Stopped`, so nothing
         // is applied to it after its builder has gone.
         self.stopped = true;
@@ -1987,6 +2015,107 @@ impl TreeActor {
         }
         // A deferred base file's drop removes its link: done before the lease goes.
         self.history.finish_drops();
+    }
+}
+
+impl TreeActor {
+    /// The groups the trees hold, each by its tree, key and group.
+    fn held_groups(
+        &self,
+    ) -> Vec<(
+        TreeId,
+        agentfs_forms::when::GroupKey,
+        agentfs_contracts::forms::Group,
+    )> {
+        let mut groups = BTreeMap::new();
+        for (tree, t) in &self.trees {
+            for (path, form) in t.members() {
+                let Some(group) = form.group() else {
+                    continue;
+                };
+                if let Some((main, _)) = group.kind.member(&path) {
+                    groups.insert(
+                        (*tree, agentfs_forms::when::GroupKey(main.to_owned())),
+                        group,
+                    );
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .map(|((tree, key), group)| (tree, key, group))
+            .collect()
+    }
+
+    /// At open: removes the clean stop's mark, durably, before any call;
+    /// without one, every group the trees hold makes its recovery point, a
+    /// copy of every member. A failed copy is said and left to the group's
+    /// next point, which copies all.
+    ///
+    /// # Errors
+    ///
+    /// The mark's removal.
+    fn recover_groups(&mut self) -> Result<()> {
+        let clean = match fs::remove_file(&self.clean_stop) {
+            Ok(()) => {
+                sync_dir(self.clean_stop.parent().unwrap_or(Path::new("/")))?;
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if clean {
+            return Ok(());
+        }
+        let groups = self.held_groups();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        for answered in self.on_groups_recovering(groups)? {
+            if let due::Answered::Point(start) = answered
+                && let Err(e) = self.point_here(start)
+            {
+                eprintln!("tree PointFailed: recovery: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// At the stop, before its last step: each group's point, copied here
+    /// (no call runs), then the clean stop's mark when every one was
+    /// recorded and durable. A failure is said; the next open recovers.
+    fn stop_groups(&mut self) {
+        let mut clean = true;
+        match self.on_groups_stopping() {
+            Ok(answers) => {
+                for answered in answers {
+                    if let due::Answered::Point(start) = answered
+                        && let Err(e) = self.point_here(start)
+                    {
+                        eprintln!("tree StopFailed: a group's point: {e}");
+                        clean = false;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("tree StopFailed: {e}");
+                clean = false;
+            }
+        }
+        if !clean || self.held_groups().is_empty() {
+            return;
+        }
+        let marked = self
+            .durability()
+            .make_all_durable()
+            .map_err(Error::from)
+            .and_then(|_| {
+                let root = self.clean_stop.parent().unwrap_or(Path::new("/"));
+                Ok(write_durably(root, CLEAN_STOP, b"")?)
+            });
+        if let Err(e) = marked {
+            eprintln!("tree StopFailed: the clean stop's mark: {e}");
+        }
     }
 }
 

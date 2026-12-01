@@ -25,7 +25,6 @@
 //! places its entries and its leaf, never what is in them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use agentfs_contracts::meta::{Kind, Meta};
 use git2::Oid;
@@ -34,9 +33,9 @@ use super::Objects;
 use super::built::TreeAt;
 use super::feed::Edit;
 use super::message;
-use super::ports::FeedEntries;
+use super::ports::{BlobOf, FeedEntries};
 use crate::tree_actor::stages::{Timer, Which};
-use crate::tree_actor::tree::{Tree, TreeFile};
+use crate::tree_actor::tree::Tree;
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{TreeEntry, TreeGit};
 use agentfs_forms::keep::{FileValue, StoreError, Stores, leaf};
@@ -192,7 +191,7 @@ fn port_error(e: PortError) -> Error {
 pub(in crate::tree_actor) fn edits(
     after: &Tree,
     changed: Option<&BTreeSet<Key>>,
-    mut blob: impl FnMut(&Arc<TreeFile>) -> Result<BlobRef>,
+    mut blob: impl FnMut(BlobOf<'_>) -> Result<BlobRef>,
 ) -> Result<Vec<Edit>> {
     let _timer = Timer::start(Which::Objects);
     let stores = Stores::new();
@@ -391,8 +390,22 @@ pub(in crate::tree_actor) fn read_tree(
     repo: &TreeGit,
     at: TreeAt<'_>,
 ) -> Result<agentfs_referee::Snapshot> {
+    Ok(read_snapshot(repo, at.head(), Some(at.objects()))?.0)
+}
+
+/// [`read_tree`], with the value of each file whose store keeps a record
+/// beside its landing value (a member's length): what installing the tree
+/// needs to keep it.
+pub(in crate::tree_actor) fn read_tree_kept(
+    repo: &TreeGit,
+    at: TreeAt<'_>,
+) -> Result<(agentfs_referee::Snapshot, Records)> {
     read_snapshot(repo, at.head(), Some(at.objects()))
 }
+
+/// Each file's value whose store keeps a record beside its landing value,
+/// by identity.
+pub(in crate::tree_actor) type Records = BTreeMap<MergeFileIdentity, FileValue>;
 
 /// The snapshot any commit holds, with no tree's objects: each file carries
 /// its identity's number, which the landing rules carry and no take reads
@@ -401,7 +414,7 @@ pub(in crate::tree_actor) fn read_commit_snapshot(
     repo: &TreeGit,
     commit: Oid,
 ) -> Result<agentfs_referee::Snapshot> {
-    read_snapshot(repo, commit, None)
+    Ok(read_snapshot(repo, commit, None)?.0)
 }
 
 /// The snapshot a commit holds; the Root commit's is empty. Each file's object
@@ -411,7 +424,7 @@ fn read_snapshot(
     repo: &TreeGit,
     commit: Oid,
     objects: Option<&Objects>,
-) -> Result<agentfs_referee::Snapshot> {
+) -> Result<(agentfs_referee::Snapshot, Records)> {
     let _timer = Timer::start(Which::SnapshotRead);
     let commit = repo.read_commit(commit)?;
     let entries = repo.list_tree(commit.tree)?;
@@ -420,13 +433,17 @@ fn read_snapshot(
         // The Root commit alone has no envelope, and the root directory's
         // record alone.
         if entries.iter().all(|e| e.name == DIRS.as_bytes()) && dirs.contains_key("") {
-            return Ok(agentfs_referee::Snapshot {
-                dirs,
-                ..agentfs_referee::Snapshot::default()
-            });
+            return Ok((
+                agentfs_referee::Snapshot {
+                    dirs,
+                    ..agentfs_referee::Snapshot::default()
+                },
+                Records::new(),
+            ));
         }
         return Err(Error::Format);
     }
+    let mut kept = Records::new();
     let mut names = BTreeMap::new();
     for (id, oid) in leaves(repo, entry(&entries, NAMES), as_is)? {
         let id = MergeFileIdentity(id.parse().map_err(|_| Error::Format)?);
@@ -465,8 +482,11 @@ fn read_snapshot(
         {
             return Err(Error::Format);
         }
+        if value.length().is_some() {
+            kept.insert(id, value);
+        }
     }
-    Ok(agentfs_referee::Snapshot { files, names, dirs })
+    Ok((agentfs_referee::Snapshot { files, names, dirs }, kept))
 }
 
 /// The object at `path` (slash-separated) under tree `tree`, if any.

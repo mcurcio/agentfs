@@ -435,8 +435,11 @@ pub(in crate::tree_actor) fn read_trees(
     let mut trees = BTreeMap::new();
     for id in refs::branches(pointers)?.into_keys() {
         let mut tree = Tree::default();
+        let (snapshot, kept) =
+            format::read_tree_kept(repo, built::TreeAt::of(pointers, objects, id)?)?;
         tree.install(
-            tree_snapshot(repo, built::TreeAt::of(pointers, objects, id)?)?,
+            snapshot,
+            |id, _| kept.get(&id).cloned(),
             |_, object, path| map(id, object, path),
         )?;
         trees.insert(id, tree);

@@ -249,6 +249,15 @@ fn checkpoint_at(at: &AtBuilt, folded: &Folded) -> Checkpoint {
             .iter()
             .map(|(seq, _)| RecordNo::new(*seq))
             .collect(),
+        point_bytes: {
+            let mut batches: Vec<RecordNo> = folded
+                .points
+                .iter()
+                .map(|(_, seq, _)| RecordNo::new(*seq))
+                .collect();
+            batches.sort_unstable();
+            batches
+        },
         step_heads,
         carried: Vec::new(),
     }

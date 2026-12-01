@@ -20,12 +20,15 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use agentfs_contracts::clients::FileOwner;
-use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::pod::{PodContext, WriterAt};
 use agentfs_contracts::volume::VolumeIdentity;
+use agentfs_forms::when::Written;
 
 use super::due::Answered;
+use super::groups::{GroupHeld, Groups};
 use super::history::built::History;
 use super::journal::durable::{Durability, RecordNo, Recorded};
+use super::points::PointStart;
 use super::recording::{CloseStart, CloseWork};
 use super::stages::{self, Held};
 use super::takes::{self, Lands};
@@ -420,6 +423,12 @@ pub struct Recording {
     /// save; read under the actor's lock with the state a waiter checks.
     epoch: Mutex<u64>,
     epoch_moved: Condvar,
+    /// Each group's gate, outside the actor's lock.
+    groups: Groups,
+    /// Tests: runs after each batch of a point's copy is appended, with the
+    /// actor's lock released and the group's gate held.
+    #[cfg(test)]
+    in_copy: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Drop for Recording {
@@ -490,6 +499,9 @@ impl Recording {
             waiters: Mutex::default(),
             epoch: Mutex::new(0),
             epoch_moved: Condvar::new(),
+            groups: Groups::default(),
+            #[cfg(test)]
+            in_copy: Mutex::new(None),
         }))
     }
 
@@ -657,6 +669,8 @@ impl Recording {
             Answered::Closing(CloseStart::Queued) => None,
             // No save was due at this release: nothing of the file changes.
             Answered::Nothing => return Ok(Closing::Saved(Saved::Unchanged)),
+            // A tracked file's release begins no point.
+            Answered::Point(_) => return Err(Error::Invalid),
         };
         Ok(Closing::Decide(SaveToDecide {
             recording: Arc::clone(self),
@@ -1041,6 +1055,215 @@ impl Recording {
             Err(_) if self.is_stopped() => Err(Error::Stopped),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// A member call's work through the recording: its group's gate, its lag,
+/// and a point's copy off the actor's lock (docs/trees.md, "Members and
+/// points").
+impl Recording {
+    /// Holds the gate of `path`'s group in `tree` for one member call, then
+    /// waits for the group's own lag (`History::admit_group`). Never with
+    /// the actor locked: the gate comes first (lock order).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name of no group; [`Error::Stopped`].
+    pub(crate) fn hold_group(&self, tree: TreeId, path: &str) -> Result<GroupHeld<'_>, Error> {
+        let group = self.actor()?.member_of(tree, path)?.0;
+        let held = self.groups.hold(tree, &group);
+        self.history.admit_group(tree, &group.0)?;
+        Ok(held)
+    }
+
+    /// A member call's answer acted on: a point begun is copied off the
+    /// lock and recorded before the call returns; the point's record, if
+    /// any.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::copy_point`]; [`Error::Invalid`] for a close.
+    fn member_answered(
+        &self,
+        held: &GroupHeld<'_>,
+        answered: Answered,
+    ) -> Result<Option<RecordNo>, Error> {
+        match answered {
+            Answered::Nothing => Ok(None),
+            Answered::Point(start) => self.copy_point(held, start).map(Some),
+            Answered::Closing(_) => Err(Error::Invalid),
+        }
+    }
+
+    /// The copy off the lock, with `held`: batches read through the
+    /// untracked area, each appended in its own hold, then the step.
+    /// Failpoints `tree.point_copy` (between batches),
+    /// `tree.point_before_step`. A failure records no step, leaves the
+    /// batches unread and makes the group's next point copy every member.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a point of another group than `held`'s; the
+    /// copy's read, an append's or the step's failure.
+    pub(in crate::tree_actor) fn copy_point(
+        &self,
+        held: &GroupHeld<'_>,
+        start: PointStart,
+    ) -> Result<RecordNo, Error> {
+        if *held.key() != (start.tree, start.group.clone()) {
+            return Err(Error::Invalid);
+        }
+        let (tree, group, point) = (start.tree, start.group.clone(), start.point);
+        let copied = start.copy(|batch| {
+            self.actor()?.point_bytes(&start, batch)?;
+            #[cfg(test)]
+            {
+                let hook = self
+                    .in_copy
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            Ok(())
+        });
+        let mut actor = self.actor()?;
+        let done = copied.and_then(|copied| actor.point_finish(start, copied));
+        if let Err(e) = &done {
+            eprintln!("tree PointFailed: tree={tree} group={}: {e}", group.0);
+            actor.point_lost(tree, &group, point);
+        }
+        done
+    }
+
+    /// A member's write-open in `tree` by `by`: its handle.
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeActor::member_open`].
+    pub(crate) fn member_open(
+        &self,
+        _: &GroupHeld<'_>,
+        tree: TreeId,
+        path: &str,
+        by: WriterAt,
+    ) -> Result<u64, Error> {
+        self.actor()?.member_open(tree, path, by)
+    }
+
+    /// Before a write of `range` to member open `handle`: a point due
+    /// before it is copied and recorded first.
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeActor::on_member_writing`] and [`Recording::copy_point`].
+    pub(crate) fn member_writing(
+        &self,
+        held: &GroupHeld<'_>,
+        handle: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<(), Error> {
+        let answered = self
+            .actor()?
+            .on_member_writing(handle, Written::Range(range))?;
+        self.member_answered(held, answered).map(drop)
+    }
+
+    /// Before member open `handle`'s file is cut or extended to `to`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::member_writing`].
+    pub(crate) fn member_truncating(
+        &self,
+        held: &GroupHeld<'_>,
+        handle: u64,
+        to: u64,
+    ) -> Result<(), Error> {
+        let answered = self
+            .actor()?
+            .on_member_writing(handle, Written::Truncate { to })?;
+        self.member_answered(held, answered).map(drop)
+    }
+
+    /// After member open `handle`'s file was cut or extended to `to`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::member_writing`].
+    pub(crate) fn member_truncated(
+        &self,
+        held: &GroupHeld<'_>,
+        handle: u64,
+        to: u64,
+    ) -> Result<(), Error> {
+        let answered = self.actor()?.on_member_truncated(handle, to)?;
+        self.member_answered(held, answered).map(drop)
+    }
+
+    /// After member open `handle`'s file was synced: a point due is
+    /// recorded, and every record so far (the point's among them) made
+    /// durable before this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::member_writing`]; a failed fsync.
+    pub(crate) fn member_synced(&self, held: &GroupHeld<'_>, handle: u64) -> Result<(), Error> {
+        let answered = self.actor()?.on_member_synced(handle)?;
+        self.member_answered(held, answered)?;
+        self.durable_all()
+    }
+
+    /// RELEASE of member open `handle`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::member_writing`].
+    pub(crate) fn member_closed(&self, held: &GroupHeld<'_>, handle: u64) -> Result<(), Error> {
+        let answered = self.actor()?.on_member_closed(handle)?;
+        self.member_answered(held, answered).map(drop)
+    }
+
+    /// After member `path` of `tree` was unlinked by `by`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::member_writing`].
+    pub(crate) fn member_unlinked(
+        &self,
+        held: &GroupHeld<'_>,
+        tree: TreeId,
+        path: &str,
+        by: &WriterAt,
+    ) -> Result<(), Error> {
+        let answered = self.actor()?.on_member_unlinked(tree, path, by)?;
+        self.member_answered(held, answered).map(drop)
+    }
+
+    /// After member `from` of `tree` was renamed to `to`, a name of its
+    /// group, by `by`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::member_writing`].
+    pub(crate) fn member_renamed(
+        &self,
+        held: &GroupHeld<'_>,
+        tree: TreeId,
+        (from, to): (&str, &str),
+        by: &WriterAt,
+    ) -> Result<(), Error> {
+        let answered = self.actor()?.on_member_renamed(tree, (from, to), by)?;
+        self.member_answered(held, answered).map(drop)
+    }
+
+    /// Tests: `hook` runs after each batch of a point's copy is appended,
+    /// the actor's lock released and the group's gate held.
+    #[cfg(test)]
+    pub(in crate::tree_actor) fn in_copy_with(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.in_copy.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 }
 

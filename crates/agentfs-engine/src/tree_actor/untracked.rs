@@ -126,6 +126,17 @@ impl UntrackedArea {
         }
     }
 
+    /// `path` opened for reading beneath the area, never through a link: a
+    /// point's copy reads a member through it.
+    ///
+    /// # Errors
+    ///
+    /// The open's failure.
+    pub(in crate::tree_actor) fn open_file(&self, path: &str) -> io::Result<OwnedFd> {
+        self.dir
+            .open_at(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
+    }
+
     /// `dir`'s entries sorted by name, without `.` and `..`; names that are
     /// not UTF-8 are left out. A directory the area does not have has none.
     ///

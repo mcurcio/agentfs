@@ -71,6 +71,11 @@ pub(super) enum Stored {
 }
 
 impl Record {
+    /// The file's length.
+    pub(super) fn length(&self) -> u64 {
+        self.length
+    }
+
     /// The leaf's fourth element.
     pub(super) fn stored(&self) -> Stored {
         Stored::Pieces {

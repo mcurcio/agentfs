@@ -258,11 +258,11 @@ fn a_rule_not_built_refuses_stage_naming_it() {
     volume(&root).ensure(spec("t"), &at, &root_cap()).unwrap();
     let info = root.join("history.git/info");
     fs::create_dir_all(&info).unwrap();
-    fs::write(info.join("attributes"), "*.db agentfs.group=x\n").unwrap();
+    fs::write(info.join("attributes"), "*.db agentfs.size=x\n").unwrap();
     assert_eq!(
         volume(&root).stage(&at, &root_cap()),
         Err(VolumeError::RulesRefused(
-            "info/attributes line 1: agentfs.group=x is not built for tree volumes".into()
+            "info/attributes line 1: agentfs.size=x is not built for tree volumes".into()
         ))
     );
 }

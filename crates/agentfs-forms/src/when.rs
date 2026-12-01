@@ -96,8 +96,8 @@ pub struct PointPlan {
 pub struct GroupKey(pub String);
 
 /// Why a point is due: one row of the trigger table
-/// (docs/library/forms.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// (docs/library/forms.md). Stored by its name in the point's record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PointReason {
     /// The `-journal` unlinked or cut to zero: a rollback commit.
     JournalGone,
