@@ -312,9 +312,16 @@ What a power cut can lose in a tree view:
   `-journal` is kept beside its database. A database's calls wait for its
   group alone, but its creates, renames and unlinks hold their directory's
   lock while they do. Tests: `crates/agentfs-engine/tests/it/tree_groups.rs`
-  (points, recovery after a kill, adoption, the groups' workers) and the
-  member tests in `crates/agentfs-fuse/src/tree_view.rs`. **Not tested yet:**
-  SQLite itself through a mount, killed or cut off from power.
+  (points, recovery after a kill, adoption, the groups' workers), the
+  member tests in `crates/agentfs-fuse/src/tree_view.rs`, and
+  `ci/e2e-trees-groups.sh` (the `image` workflow, ext4): SQLite writers
+  through a mount (`delete` at `FULL` by two processes taking turns, WAL at
+  `FULL` and at `OFF`), the view killed at a seeded moment and inside a
+  point's copy, then every point restored from what a git server received
+  passes `integrity_check`, every commit a `FULL` writer saw return is a
+  point's last row, and each recovery point holds every commit that returned
+  before its kill. **Not tested yet:** SQLite through a mount cut off from
+  power.
 
 Its git history is built
 behind the calls: a save is visible to its own client at its release, to the views once

@@ -884,6 +884,16 @@ already looked up do not wait. Answering the commit before its point would
 remove the wait and break [recording before return](guarantees.md#tree-views),
 so it stays. Keep a database in a directory of its own.
 
+`ci/e2e-trees-groups.sh` measures it on ext4 with the release image, with no
+bar: while a `delete` database at `FULL` commits sixteen 4 MiB transactions,
+a tracked file's create, rename and unlink in the database's directory took
+p50 0.06 to 0.20 ms, p99 2.3 to 4.5 ms and at most 15 to 33 ms; in another
+directory p50 0.06 to 0.19 ms, p99 2.0 to 3.4 ms and at most 9 to 29 ms. A
+4 KiB write to an open tracked file during the copies took p50 0.02 to
+0.03 ms, p99 0.4 to 0.6 ms and at most 3 to 19 ms. Those are two runs of about two and three
+thousand calls each; sixteen points are fewer than 1% of them, so a wait
+shows only in the maximum.
+
 Forks and landings of a tree with a member are not built, and a fork with a
 member write-open is not dropped
 ([database groups](target-architecture/future/database-groups.md)).
