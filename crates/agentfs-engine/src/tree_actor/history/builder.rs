@@ -599,8 +599,9 @@ impl BuildState {
                 pointers,
                 rows,
             } => self.step(record, tail, by, (change, rows), pointers, ctx, batch)?,
-            // The builder's pointers are built values already.
-            Entry::Switch { .. } => {}
+            // The builder's pointers are built values already; a group's
+            // adoption builds nothing (its first point does).
+            Entry::Switch { .. } | Entry::Group { .. } => {}
         }
         Ok(())
     }

@@ -16,7 +16,7 @@ use crate::tree_actor::journal::compaction::{
     Checkpoint, CompactionError, Gap, JournalCompaction, Sealed,
 };
 use crate::tree_actor::journal::durable::RecordNo;
-use crate::tree_actor::journal::{DropStats, Folded, OpenRecord, Target};
+use crate::tree_actor::journal::{AdoptedGroup, DropStats, Folded, OpenRecord, Target};
 use crate::tree_actor::pointers::Pointers;
 use crate::tree_actor::stages::{Timer, Which};
 use crate::tree_actor::tree::Tree;
@@ -258,6 +258,15 @@ fn checkpoint_at(at: &AtBuilt, folded: &Folded) -> Checkpoint {
             batches.sort_unstable();
             batches
         },
+        groups: folded
+            .groups
+            .iter()
+            .map(|((tree, group), form)| AdoptedGroup {
+                tree: tree.to_string(),
+                group: group.0.clone(),
+                form: *form,
+            })
+            .collect(),
         step_heads,
         carried: Vec::new(),
     }

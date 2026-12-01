@@ -308,7 +308,8 @@ impl ForkStore for TreeStore {
 
     /// The branch, its queue and the row's `Dropped` are one step
     /// (`TreeActor::drop_fork`): the actor, the one judge, refuses it,
-    /// `Busy`, while anything holds the fork.
+    /// `Busy`, while anything holds the fork, a member write-open among
+    /// them. Then, unlocked, its groups take no more member calls.
     fn drop_fork(&mut self, fork: ForkId) -> Result<(), StoreError> {
         self.write(|actor, now| {
             let at = event_at(actor, None);
@@ -322,7 +323,9 @@ impl ForkStore for TreeStore {
             )?;
             #[expect(clippy::disallowed_methods, reason = "the store's own drop step")]
             actor.drop_fork(fork.into(), |_| Ok(vec![write]))
-        })
+        })?;
+        self.recording.close_groups(fork.into());
+        Ok(())
     }
 }
 

@@ -15,7 +15,7 @@ use super::journal::{Change, PointMember, SaveOutcome, TakeRecord, TreeLocals};
 use super::meta::Times;
 use super::recording::FileMap;
 use super::{Error, Result};
-use agentfs_contracts::forms::Form;
+use agentfs_contracts::forms::{Form, GroupKind};
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::parent_of;
 use agentfs_forms::keep::{FileValue, Stores};
@@ -889,6 +889,17 @@ impl Shape {
         skip: usize,
         count: usize,
     ) -> Vec<(String, u64, Kind)> {
+        self.children_where(dir, (skip, count), |_, _| true)
+    }
+
+    /// The listing above of the entries `keep` keeps, counted
+    /// after it: one batch of a filtered listing.
+    pub(super) fn children_where(
+        &self,
+        dir: &str,
+        (skip, count): (usize, usize),
+        keep: impl Fn(u64, Kind) -> bool,
+    ) -> Vec<(String, u64, Kind)> {
         let prefix = under(dir);
         let mut files = direct_children(&*self.names, &prefix).peekable();
         let mut dirs = direct_children(&*self.dirs, &prefix).peekable();
@@ -909,6 +920,7 @@ impl Shape {
             }
         });
         entries
+            .filter(|(_, number, kind)| keep(*number, *kind))
             .skip(skip)
             .take(count)
             .map(|(path, number, kind)| (path[prefix.len()..].to_owned(), number, kind))
@@ -1084,6 +1096,22 @@ impl Shape {
             })
             .map(|(path, object)| (path.to_string(), *object))
             .collect()
+    }
+
+    /// Whether a name of the group whose main path is `main` is an entry of
+    /// this shape that is no member of it: a file of another form, a link
+    /// or a directory, which keeps the group from being adopted.
+    pub(super) fn holds_other_at_group(&self, kind: GroupKind, main: &str) -> bool {
+        let at = |path: &str| kind.role(main, path).is_some();
+        self.names
+            .range::<_, str>((Bound::Included(main), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(main))
+            .any(|(path, object)| at(path) && !self.is_member(*object))
+            || self
+                .dirs
+                .range::<_, str>((Bound::Included(main), Bound::Unbounded))
+                .take_while(|(path, _)| path.starts_with(main))
+                .any(|(path, _)| at(path))
     }
 
     /// A rename's errors, as POSIX gives them.

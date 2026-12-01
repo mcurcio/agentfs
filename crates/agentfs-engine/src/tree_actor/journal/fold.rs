@@ -22,7 +22,9 @@ use crate::tree_actor::recording::{Call, FileMap, pages};
 use crate::tree_actor::tree::SavedTree;
 use crate::tree_actor::{Error, Result};
 use agentfs_contracts::TreeId;
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::meta::Meta;
+use agentfs_forms::when::GroupKey;
 use agentfs_referee::EventNumber;
 
 /// A live write-open: a journal [`OpenRecord`] with its tree parsed.
@@ -104,6 +106,10 @@ pub(in crate::tree_actor) struct Folded {
     /// The batches of points no point step has read yet: each point, the
     /// batch's record and tail ([`Entry::PointBytes`]).
     pub(in crate::tree_actor) points: Vec<(u64, u64, Tail)>,
+    /// The groups adopted whole and not yet pointed, with their form
+    /// ([`Entry::Group`]): one per tree and group, gone at a point of the
+    /// group or its tree's drop.
+    pub(in crate::tree_actor) groups: BTreeMap<(TreeId, GroupKey), Form>,
 }
 
 impl Folded {
@@ -153,11 +159,25 @@ impl Folded {
             Change::Fork { upstream } => {
                 self.upstreams.add(seq, upstream.parse::<TreeId>()?);
             }
-            Change::Drop { fork } => self.upstreams.remove(fork.parse::<TreeId>()?),
-            // Its batches, and those of the points it drops, are read.
-            Change::Point { point, dropped, .. } => self
-                .points
-                .retain(|(of, _, _)| of != point && !dropped.contains(of)),
+            Change::Drop { fork } => {
+                let fork = fork.parse::<TreeId>()?;
+                self.upstreams.remove(fork);
+                self.groups.retain(|(tree, _), _| *tree != fork);
+            }
+            // Its batches, and those of the points it drops, are read; from
+            // it the tree's shape says whether its group is adopted.
+            Change::Point {
+                tree,
+                group,
+                point,
+                dropped,
+                ..
+            } => {
+                self.points
+                    .retain(|(of, _, _)| of != point && !dropped.contains(of));
+                self.groups
+                    .remove(&(tree.parse::<TreeId>()?, GroupKey(group.clone())));
+            }
             Change::Rename { .. }
             | Change::Unlink { .. }
             | Change::Take { .. }
@@ -280,8 +300,9 @@ impl Replay {
                 .or_default()
                 .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
             Entry::Bytes => self.bytes.push((seq, tail.clone())),
-            // A point's bytes are history's alone.
-            Entry::PointBytes { .. } => {}
+            // A point's bytes are history's alone, and a group's adoption
+            // changes no tree.
+            Entry::PointBytes { .. } | Entry::Group { .. } => {}
             Entry::Step { change, .. } => self.step(seq, record.at_ns, change, tail)?,
             // No tree changes: the pointers are the fold's.
             Entry::Switch { .. } => {}
@@ -545,6 +566,16 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
             .collect::<Result<_>>()?,
         bytes: Vec::new(),
         points: Vec::new(),
+        groups: checkpoint
+            .groups
+            .iter()
+            .map(|g| {
+                Ok((
+                    (g.tree.parse::<TreeId>()?, GroupKey(g.group.clone())),
+                    g.form,
+                ))
+            })
+            .collect::<Result<_>>()?,
     };
     for (fork, upstream) in upstreams {
         folded.add_upstream(fork, upstream)?;
@@ -601,6 +632,13 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
                 .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
             Entry::Bytes => folded.bytes.push((seq, tail.clone())),
             Entry::PointBytes { point } => folded.points.push((*point, seq, tail.clone())),
+            Entry::Group {
+                tree, group, form, ..
+            } => {
+                folded
+                    .groups
+                    .insert((tree.parse::<TreeId>()?, GroupKey(group.clone())), *form);
+            }
             Entry::Step {
                 by,
                 change,

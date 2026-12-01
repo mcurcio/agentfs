@@ -362,6 +362,7 @@ mod tests {
     use std::time::Duration;
 
     use agentfs_contracts::TreeId;
+    use agentfs_contracts::clients::FileOwner;
     use agentfs_contracts::pod::PodContext;
 
     use super::COPY_BATCH;
@@ -389,33 +390,32 @@ mod tests {
         )
         .unwrap();
         let recording = Recording::open(tmp.path(), &PodContext::default()).unwrap();
-        let area = recording.untracked_area(ROOT).unwrap().path().to_owned();
         let w = writer("w");
+        let owner = FileOwner {
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+        };
         // Two batches of a.db.
         let big = vec![7_u8; usize::try_from(COPY_BATCH).unwrap() + 4096];
-        std::fs::write(area.join("a.db"), &big).unwrap();
-        std::fs::write(area.join("b.db"), b"").unwrap();
         let (done, finished) = mpsc::channel();
         let finished = Mutex::new(finished);
         let once = Mutex::new(Some(done));
         let other = Arc::clone(&recording);
-        let (area_b, w_b) = (area.clone(), w.clone());
+        let w_b = w.clone();
         let seen: Arc<Mutex<Vec<Result<(), String>>>> = Arc::default();
         let seen_hook = Arc::clone(&seen);
         recording.in_copy_with(move || {
             let Some(done) = once.lock().unwrap().take() else {
                 return;
             };
-            let (other, area_b, w_b) = (Arc::clone(&other), area_b.clone(), w_b.clone());
+            let (other, w_b) = (Arc::clone(&other), w_b.clone());
             std::thread::spawn(move || {
                 let result = (|| -> crate::tree_actor::Result<()> {
-                    let held = other.hold_group(ROOT, "b.db")?;
-                    let h = other.member_open(&held, ROOT, "b.db", w_b.clone())?;
+                    let held = [other.hold_group(ROOT, "b.db")?];
+                    let (fd, h) =
+                        other.member_create(&held, ROOT, "b.db", w_b.clone(), (0o644, owner))?;
                     other.member_writing(&held, h, 0..5)?;
-                    std::fs::File::options()
-                        .write(true)
-                        .open(area_b.join("b.db"))?
-                        .write_all_at(b"other", 0)?;
+                    std::fs::File::from(fd).write_all_at(b"other", 0)?;
                     other.member_synced(&held, h)?;
                     other.member_closed(&held, h)?;
                     drop(held);
@@ -435,13 +435,14 @@ mod tests {
                 .and_then(|r| r);
             seen_hook.lock().unwrap().push(answer);
         });
-        let held = recording.hold_group(ROOT, "a.db").unwrap();
-        let h = recording
-            .member_open(&held, ROOT, "a.db", w.clone())
+        let held = [recording.hold_group(ROOT, "a.db").unwrap()];
+        let (fd, h) = recording
+            .member_create(&held, ROOT, "a.db", w.clone(), (0o644, owner))
             .unwrap();
         recording
             .member_writing(&held, h, 0..big.len() as u64)
             .unwrap();
+        std::fs::File::from(fd).write_all_at(&big, 0).unwrap();
         recording.member_synced(&held, h).unwrap();
         drop(held);
         assert_eq!(*seen.lock().unwrap(), vec![Ok(())]);

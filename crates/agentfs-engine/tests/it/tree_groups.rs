@@ -18,20 +18,22 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use agentfs_clients::ClientsService;
 use agentfs_contracts::TreeId;
 use agentfs_contracts::caps::{LaunchCap, LaunchScope, Minter};
-use agentfs_contracts::clients::{Binding, Clients, Consistency, Grant};
+use agentfs_contracts::clients::{Binding, ClientId, Clients, Consistency, FileOwner, Grant};
 use agentfs_contracts::name::{ClientLabel, LauncherId};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, EventSink};
-use agentfs_engine::session::{Sessions, TreeSession};
+use agentfs_engine::session::{MemberAt, MemberCall, MemberJob, Sessions, TreeSession};
 use agentfs_engine::store::TreeStore;
 use agentfs_engine::tree_actor::Recording;
+use agentfs_engine::tree_actor::baseline::Compaction;
 use agentfs_trees::TreesService;
-use trees::{ATTRS, fanned, identity};
+use trees::{ATTRS, fanned, identity, writer};
 
 use crate::trees;
 
@@ -48,14 +50,18 @@ impl EventSink for Events {
     }
 }
 
-type Service = ClientsService<TreeStore, Sessions, TreesService<TreeStore, Events>, Events>;
+type Forks = TreesService<TreeStore, Events>;
+type Service = ClientsService<TreeStore, Sessions, Forks, Events>;
 
-/// One run of a volume: its recording, sessions, Clients and one writer's
-/// session on the root.
+/// One run of a volume: its recording, store, Clients and one writer's
+/// session on one tree.
 struct Run {
     recording: Arc<Recording>,
+    store: TreeStore,
     session: TreeSession,
-    _clients: Service,
+    clients: Service,
+    client: ClientId,
+    cap: LaunchCap,
 }
 
 fn cap() -> LaunchCap {
@@ -75,27 +81,60 @@ fn volume(dir: &Path) {
 }
 
 fn open(dir: &Path) -> Run {
-    let recording = Recording::open(dir, &PodContext::default()).expect("opens");
+    open_on(dir, |_| ROOT)
+}
+
+/// The volume opened with a writer's session on the tree `tree` picks,
+/// given the volume's Trees (a fork it makes).
+fn open_on(dir: &Path, tree: impl FnOnce(&mut Forks) -> TreeId) -> Run {
+    attach(
+        Recording::open(dir, &PodContext::default()).expect("opens"),
+        tree,
+    )
+}
+
+/// A writer's session on `recording`'s tree that `tree` picks.
+fn attach(recording: Arc<Recording>, tree: impl FnOnce(&mut Forks) -> TreeId) -> Run {
     let store = TreeStore::new(Arc::clone(&recording));
     let events = Events::default();
+    let mut forks = TreesService::restore(store.clone(), events.clone()).unwrap();
+    let tree = tree(&mut forks);
+    drop(forks);
     let forks = TreesService::restore(store.clone(), events.clone()).unwrap();
     let sessions = Sessions::new(Arc::clone(&recording));
-    let mut clients =
-        ClientsService::restore(store, sessions.clone(), forks, events, Minter::new()).unwrap();
+    let mut clients = ClientsService::restore(
+        store.clone(),
+        sessions.clone(),
+        forks,
+        events,
+        Minter::new(),
+    )
+    .unwrap();
+    let cap = cap();
     let binding: Binding = clients
         .attach(
-            Grant::live_read_write(ROOT, Consistency::PerFile),
+            Grant::live_read_write(tree, Consistency::PerFile),
             ClientLabel::parse("w").unwrap(),
             PodContext::default(),
             sessions.open(),
-            &cap(),
+            &cap,
         )
         .unwrap();
     let session = sessions.session(binding.session).expect("bound");
     Run {
         recording,
+        store,
         session,
-        _clients: clients,
+        clients,
+        client: binding.client,
+        cap,
+    }
+}
+
+fn owner() -> FileOwner {
+    FileOwner {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
     }
 }
 
@@ -104,43 +143,55 @@ impl Run {
         self.session.untracked_area().unwrap().path().to_owned()
     }
 
+    fn call(&self, path: &str) -> agentfs_engine::session::MemberCall<'_> {
+        self.session.member(MemberAt::Name(path)).unwrap()
+    }
+
     /// `bytes` written at `at` to member `path`'s area file through open
     /// `handle`, reported before (as the view does).
     fn write(&self, path: &str, handle: u64, at: u64, bytes: &[u8]) {
-        let mut call = self.session.member(path).unwrap();
+        let mut call = self.call(path);
         call.writing(handle, at..at + bytes.len() as u64).unwrap();
         let file = OpenOptions::new()
-            .create(true)
             .write(true)
-            .truncate(false)
             .open(self.area().join(path))
             .unwrap();
         file.write_all_at(bytes, at).unwrap();
     }
 
+    /// A write-open of member `path`: made by the call when it is free,
+    /// else opened.
     fn open_member(&self, path: &str) -> u64 {
-        let file = self.area().join(path);
-        if !file.exists() {
-            fs::write(&file, b"").unwrap();
+        let mut call = self.call(path);
+        if self.area().join(path).exists() {
+            call.opened().unwrap()
+        } else {
+            call.create(0o644, owner()).unwrap().1
         }
-        self.session.member(path).unwrap().opened().unwrap()
     }
 
     fn sync(&self, path: &str, handle: u64) {
-        self.session.member(path).unwrap().synced(handle).unwrap();
+        self.call(path).synced(handle).unwrap();
     }
 
     fn close(&self, path: &str, handle: u64) {
-        self.session.member(path).unwrap().closed(handle).unwrap();
+        self.call(path).closed(handle).unwrap();
     }
 
     fn unlink(&self, path: &str) {
-        fs::remove_file(self.area().join(path)).unwrap();
-        self.session.member(path).unwrap().unlinked().unwrap();
+        self.call(path).unlink().unwrap();
+    }
+
+    fn rename(&self, from: &str, to: &str) {
+        self.session
+            .member(MemberAt::Rename { from, to })
+            .unwrap()
+            .rename()
+            .unwrap();
     }
 
     fn truncate(&self, path: &str, handle: u64, to: u64) {
-        let mut call = self.session.member(path).unwrap();
+        let mut call = self.call(path);
         call.truncating(handle, to).unwrap();
         OpenOptions::new()
             .write(true)
@@ -454,7 +505,7 @@ fn a_copy_cut_short_leaves_no_point_and_the_next_copies_all() {
         run.sync("s.db", db);
         run.write("s.db", db, 0, &big);
         let failing = agentfs_failpoints::configure(&format!("{place}=error")).unwrap();
-        let failed = run.session.member("s.db").unwrap().synced(db);
+        let failed = run.call("s.db").synced(db);
         assert!(failed.is_err(), "{place}: the sync fails");
         drop(failing);
         assert_eq!(run.points(tmp.path()).len(), 1, "{place}: no point");
@@ -483,4 +534,645 @@ fn a_copy_cut_short_leaves_no_point_and_the_next_copies_all() {
             "{place}: the recovery point"
         );
     }
+}
+
+/// A bound on a hang, never a coordination: each answer comes on an event.
+const HANG: Duration = Duration::from_secs(10);
+
+const WORKER: &str = "AGENTFS_TREE_GROUPS_WORKER";
+const SCENARIO: &str = "AGENTFS_TREE_GROUPS_SCENARIO";
+
+/// Runs [`kill_worker`]'s `scenario` on the volume at `dir` in a child
+/// process, kills it once it says `ACK`, and returns once the state area's
+/// lease is free: a kill, as a crash leaves the volume.
+fn run_killed(dir: &Path, scenario: &str) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name!("kill_worker").as_str(), "--nocapture"])
+        .env(WORKER, dir)
+        .env(SCENARIO, scenario)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(
+            output.read_line(&mut line).unwrap(),
+            0,
+            "{scenario}: the worker exited before its acknowledgement"
+        );
+        if line.trim() == "ACK" {
+            break;
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    trees::wait_for_lease(dir);
+}
+
+/// The child of [`run_killed`]: one scenario's calls, each returned, then
+/// `ACK`, then it waits for its kill.
+#[test]
+fn kill_worker() {
+    let Some(dir) = std::env::var_os(WORKER) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let scenario = std::env::var(SCENARIO).unwrap();
+    let mut keep: Vec<Box<dyn std::any::Any>> = Vec::new();
+    match scenario.as_str() {
+        // A group adopted by its first file, written, never pointed.
+        "adopted" => {
+            let run = open(&dir);
+            let db = run.open_member("s.db");
+            run.write("s.db", db, 0, &page(1));
+            keep.push(Box::new(run));
+        }
+        // The same, then a checkpoint past the group's record.
+        "compacted" => {
+            let compaction = Compaction::new();
+            let recording =
+                Recording::open_with(&dir, &PodContext::default(), compaction.upkeep()).unwrap();
+            let run = serve(recording, |_| ROOT);
+            let db = run.open_member("s.db");
+            run.write("s.db", db, 0, &page(2));
+            compaction
+                .compact_at(&run.recording, |rec| {
+                    rec.actor()?.mkdir(ROOT, "d", ATTRS, &writer("w"))?;
+                    Ok(())
+                })
+                .unwrap();
+            keep.push(Box::new(run));
+        }
+        // A `-wal` pointed, then unlinked with no point.
+        "gone" => {
+            let run = open(&dir);
+            let db = run.open_member("s.db");
+            run.write("s.db", db, 0, &page(1));
+            let wal = run.open_member("s.db-wal");
+            run.write("s.db-wal", wal, 0, &page(6));
+            run.sync("s.db-wal", wal);
+            run.close("s.db-wal", wal);
+            run.unlink("s.db-wal");
+            keep.push(Box::new(run));
+        }
+        // A database renamed onto a free name, both groups' points failed.
+        #[cfg(feature = "failpoints")]
+        "renamed" => {
+            let run = open(&dir);
+            let db = run.open_member("s.db");
+            run.write("s.db", db, 0, &page(1));
+            run.sync("s.db", db);
+            run.close("s.db", db);
+            let failing = agentfs_failpoints::configure("tree.point_before_step=error@*").unwrap();
+            let renamed = run
+                .session
+                .member(MemberAt::Rename {
+                    from: "s.db",
+                    to: "r.db",
+                })
+                .unwrap()
+                .rename();
+            assert!(renamed.is_err(), "both points failed");
+            assert!(run.area().join("r.db").exists(), "the area's rename");
+            keep.push(Box::new(failing));
+            keep.push(Box::new(run));
+        }
+        other => panic!("no scenario {other}"),
+    }
+    println!("ACK");
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+
+/// [`open_on`] over a recording already open.
+fn serve(recording: Arc<Recording>, tree: impl FnOnce(&mut Forks) -> TreeId) -> Run {
+    attach(recording, tree)
+}
+
+/// (1) A group adopted by its first file, killed before any point: the open
+/// after knows it from its record and makes its recovery point.
+#[test]
+fn a_group_adopted_before_its_first_point_is_recovered() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    run_killed(tmp.path(), "adopted");
+    let run = open(tmp.path());
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 1, "the recovery point");
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(1));
+    assert!(
+        run.recording
+            .actor()
+            .unwrap()
+            .unadopted()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// (2) A compaction past a group's record keeps the group in its
+/// checkpoint: the open after a kill still recovers it.
+#[test]
+fn a_compaction_keeps_an_adopted_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    run_killed(tmp.path(), "compacted");
+    let run = open(tmp.path());
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 1, "the recovery point");
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(2));
+}
+
+/// (3) A member pointed, then unlinked with no point: the recovery point
+/// after a kill holds the group without it.
+#[test]
+fn a_member_made_and_gone_before_a_kill_is_not_in_the_recovery_point() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    run_killed(tmp.path(), "gone");
+    let run = open(tmp.path());
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 2, "the -wal's point, then the recovery point");
+    assert_eq!(
+        member_at(tmp.path(), &made[1], "s.db-wal").unwrap(),
+        page(6)
+    );
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(1));
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db-wal"), None);
+}
+
+/// A job for [`TreeSession::member_then`] from a closure of the call.
+fn job(
+    f: impl for<'c> FnOnce(Result<MemberCall<'c>, agentfs_engine::tree_actor::Error>) + Send + 'static,
+) -> MemberJob {
+    Box::new(f)
+}
+
+fn thread_name() -> Option<String> {
+    std::thread::current().name().map(str::to_owned)
+}
+
+/// (4) Member calls queued with `member_then` run on their group's worker,
+/// in arrival order, never on the caller's thread.
+#[test]
+fn member_calls_run_on_their_groups_worker_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let (ran, order) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    {
+        let ran = ran.clone();
+        run.session
+            .member_then(
+                MemberAt::Name("s.db"),
+                job(move |call| {
+                    let held = call.is_ok();
+                    let _ = gone.recv_timeout(HANG);
+                    ran.send((0, thread_name(), held)).unwrap();
+                }),
+            )
+            .unwrap();
+    }
+    for n in 1..5 {
+        let ran = ran.clone();
+        run.session
+            .member_then(
+                MemberAt::Name("s.db"),
+                job(move |call| ran.send((n, thread_name(), call.is_ok())).unwrap()),
+            )
+            .unwrap();
+    }
+    go.send(()).unwrap();
+    for n in 0..5 {
+        assert_eq!(
+            order.recv_timeout(HANG).unwrap(),
+            (n, Some("tree-group".to_owned()), true),
+            "job {n}"
+        );
+    }
+}
+
+/// (5) A call held on one group's worker holds no other group: another
+/// group's call runs to its point meanwhile.
+#[test]
+fn a_held_group_holds_only_its_own_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let (inside, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    run.session
+        .member_then(
+            MemberAt::Name("a.db"),
+            job(move |call| {
+                let _call = call.unwrap();
+                inside.send(()).unwrap();
+                let _ = released.recv_timeout(HANG);
+            }),
+        )
+        .unwrap();
+    entered.recv_timeout(HANG).unwrap();
+    let (done, finished) = mpsc::channel();
+    let area = run.area();
+    run.session
+        .member_then(
+            MemberAt::Name("b.db"),
+            job(move |call| {
+                let result = (|| -> Result<(), agentfs_engine::tree_actor::Error> {
+                    let mut call = call?;
+                    let (fd, h) = call.create(0o644, owner())?;
+                    call.writing(h, 0..5)?;
+                    std::fs::File::from(fd).write_all_at(b"other", 0)?;
+                    call.synced(h)?;
+                    call.closed(h)?;
+                    Ok(())
+                })();
+                drop(area);
+                done.send(result.map_err(|e| e.to_string())).unwrap();
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        finished
+            .recv_timeout(HANG)
+            .expect("not held by a.db's call"),
+        Ok(())
+    );
+    release.send(()).unwrap();
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 1);
+    assert_eq!(member_at(tmp.path(), &made[0], "b.db").unwrap(), b"other");
+}
+
+/// (6) A member renamed from one group into another makes a point in each:
+/// the group it left without it, the group it joined with it.
+#[test]
+fn a_rename_between_two_groups_makes_a_point_in_each() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let a = run.open_member("a.db");
+    run.write("a.db", a, 0, &page(1));
+    let wal = run.open_member("a.db-wal");
+    run.write("a.db-wal", wal, 0, &page(2));
+    run.sync("a.db-wal", wal);
+    run.close("a.db-wal", wal);
+    run.close("a.db", a);
+    let b = run.open_member("b.db");
+    run.write("b.db", b, 0, &page(3));
+    run.sync("b.db", b);
+    run.close("b.db", b);
+    let before = run.points(tmp.path()).len();
+    run.rename("a.db-wal", "b.db-wal");
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), before + 2, "a point in each group");
+    let (joined, left) = (&made[0], &made[1]);
+    assert_eq!(member_at(tmp.path(), left, "a.db").unwrap(), page(1));
+    assert_eq!(member_at(tmp.path(), left, "a.db-wal"), None);
+    assert_eq!(member_at(tmp.path(), joined, "b.db").unwrap(), page(3));
+    assert_eq!(member_at(tmp.path(), joined, "b.db-wal").unwrap(), page(2));
+}
+
+/// (7) A client's end closes its member write-opens, on their group's
+/// worker: the last one makes the group's point.
+#[test]
+fn a_clients_end_closes_its_member_opens_with_a_point() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let mut run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(4));
+    assert!(run.points(tmp.path()).is_empty());
+    run.clients
+        .detach(&run.client, &run.cap, &PodContext::default())
+        .unwrap();
+    run.recording.wait_group_worker_ended(ROOT, "s.db");
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 1, "the last close's point");
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(4));
+}
+
+/// (8) A member pointed is not the tracked half's: no node by name or
+/// number, not listed; the views serve it from the untracked area.
+#[test]
+fn a_member_is_not_presented_as_a_tracked_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    run.session.lock().unwrap().mkdir("d", ATTRS).unwrap();
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    run.sync("s.db", db);
+    assert_eq!(run.points(tmp.path()).len(), 1);
+    let guard = run.session.lock().unwrap();
+    assert!(guard.is_member("s.db"));
+    assert!(guard.is_member("s.db-wal"), "a free name of the group");
+    assert!(!guard.is_member("d"));
+    assert!(matches!(
+        guard.node("s.db"),
+        Err(agentfs_engine::tree_actor::Error::NotFound)
+    ));
+    let object = guard.object_at("s.db").unwrap();
+    assert!(guard.node_at(object).is_err());
+    let listed: Vec<String> = guard
+        .children("", 0, 100)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(listed, ["d"]);
+}
+
+/// (14) A group with a name taken by a file it never adopted is not
+/// adopted: its new names stay untracked and are said; moved out and back
+/// in, it is adopted whole.
+#[test]
+fn a_group_is_adopted_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let area = run.area();
+    // As `*.db -agentfs` once left it: an untracked database.
+    fs::write(area.join("x.db"), page(7)).unwrap();
+    {
+        let guard = run.session.lock().unwrap();
+        assert!(!guard.is_member("x.db"));
+        assert!(!guard.is_member("x.db-journal"));
+    }
+    assert!(matches!(
+        run.session.member(MemberAt::Name("x.db-journal")),
+        Err(agentfs_engine::tree_actor::Error::Invalid)
+    ));
+    let (refused, _) = mpsc::channel::<()>();
+    assert!(
+        run.session
+            .member_then(
+                MemberAt::Name("x.db-journal"),
+                job(move |_| refused.send(()).unwrap())
+            )
+            .is_err()
+    );
+    assert_eq!(
+        run.recording.actor().unwrap().unadopted().unwrap(),
+        [(ROOT, "x.db".to_owned())]
+    );
+    assert!(run.points(tmp.path()).is_empty(), "no point");
+    // Moved out of the tree and back in through the view.
+    let outside = tmp.path().join("x.db.moved");
+    fs::rename(area.join("x.db"), &outside).unwrap();
+    assert!(run.session.lock().unwrap().is_member("x.db"));
+    let db = run.open_member("x.db");
+    run.write("x.db", db, 0, &fs::read(&outside).unwrap());
+    let journal = run.open_member("x.db-journal");
+    run.write("x.db-journal", journal, 0, &page(9));
+    run.sync("x.db-journal", journal);
+    run.write("x.db", db, 0, &page(8));
+    run.close("x.db-journal", journal);
+    run.unlink("x.db-journal");
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 1, "one point at the journal's unlink");
+    assert_eq!(member_at(tmp.path(), &made[0], "x.db").unwrap(), page(8));
+    assert!(
+        run.recording
+            .actor()
+            .unwrap()
+            .unadopted()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// (15) A database renamed onto a free name adopts that name's group by
+/// its record first: with both points failed and the volume killed, the
+/// open after recovers it.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_member_renamed_onto_a_free_name_then_killed_is_recovered() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    run_killed(tmp.path(), "renamed");
+    let run = open(tmp.path());
+    let made = run.points(tmp.path());
+    let recovered = made
+        .iter()
+        .find_map(|point| member_at(tmp.path(), point, "r.db"));
+    assert_eq!(recovered, Some(page(1)), "a recovery point holds r.db");
+    assert!(
+        run.recording
+            .actor()
+            .unwrap()
+            .unadopted()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// (16) A first file's group record is durable before the file is made: a
+/// failed fsync makes no file.
+#[cfg(feature = "failpoints")]
+#[test]
+fn an_adoption_is_durable_before_its_first_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    run.settle();
+    let area = run.area();
+    let mut call = run.call("s.db");
+    let failing = agentfs_failpoints::configure("tree.wal_before_fsync=error@*").unwrap();
+    let made = call.create(0o644, owner());
+    drop(failing);
+    drop(call);
+    assert!(made.is_err(), "the record was not durable");
+    assert!(!area.join("s.db").exists(), "no file before it");
+}
+
+/// (17) The volume's stop waits for a member call held on its worker: the
+/// stop's point follows it.
+#[test]
+fn the_stops_point_follows_every_member_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    run.sync("s.db", db);
+    assert_eq!(run.points(tmp.path()).len(), 1);
+    let area = run.area();
+    let (inside, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    run.session
+        .member_then(
+            MemberAt::Name("s.db"),
+            job(move |call| {
+                let mut call = call.unwrap();
+                inside.send(()).unwrap();
+                released.recv_timeout(HANG).unwrap();
+                call.writing(db, 0..PIECE as u64).unwrap();
+                OpenOptions::new()
+                    .write(true)
+                    .open(area.join("s.db"))
+                    .unwrap()
+                    .write_all_at(&page(2), 0)
+                    .unwrap();
+            }),
+        )
+        .unwrap();
+    entered.recv_timeout(HANG).unwrap();
+    // Every handle but the job's let go: the stop runs once it is done.
+    drop(run);
+    release.send(()).unwrap();
+    trees::wait_for_lease(tmp.path());
+    assert!(tmp.path().join("clean-stop").exists(), "a clean stop");
+    let run = open(tmp.path());
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 2, "the stop's point, no recovery point");
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(2));
+}
+
+/// (18) A RELEASE after its file's UNLINK reports `closed` of the file it
+/// opened: the group's last close, which makes its point.
+#[test]
+fn a_release_after_its_members_unlink_reports_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    run.sync("s.db", db);
+    run.close("s.db", db);
+    let wal = run.open_member("s.db-wal");
+    run.write("s.db-wal", wal, 0, &page(2));
+    run.unlink("s.db-wal");
+    // A new file at the gone name, open beside the first.
+    let other = run.open_member("s.db-wal");
+    run.write("s.db-wal", other, 0, &page(3));
+    run.close("s.db-wal", other);
+    assert_eq!(run.points(tmp.path()).len(), 1, "an open is left");
+    let (done, finished) = mpsc::channel();
+    run.session
+        .member_then(
+            MemberAt::Name("s.db-wal"),
+            job(move |call| {
+                done.send(call.and_then(|mut c| c.closed(wal)).is_ok())
+                    .unwrap()
+            }),
+        )
+        .unwrap();
+    assert!(finished.recv_timeout(HANG).unwrap());
+    run.recording.wait_group_worker_ended(ROOT, "s.db");
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 2, "the last close's point");
+    assert_eq!(
+        member_at(tmp.path(), &made[0], "s.db-wal").unwrap(),
+        page(3)
+    );
+}
+
+/// (19) A fork's group, adopted and never pointed, leaves the fold with
+/// the fork's drop: the open after finds no group of a tree it lacks.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_dropped_forks_groups_leave_the_fold() {
+    use agentfs_contracts::ports::ForkStore;
+    use agentfs_contracts::trees::{ForkSettings, Landing, Trees};
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let fork = std::cell::Cell::new(None);
+    let mut run = open_on(tmp.path(), |forks| {
+        let id = forks
+            .create(
+                ROOT,
+                None,
+                ForkSettings {
+                    landing: Landing::Automatic,
+                },
+                &cap(),
+                &PodContext::default(),
+            )
+            .unwrap();
+        fork.set(Some(id));
+        id.into()
+    });
+    let fork = fork.get().unwrap();
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    assert!(
+        run.store.drop_fork(fork).is_err(),
+        "a member write-open holds the fork"
+    );
+    {
+        let _failing = agentfs_failpoints::configure("tree.point_before_step=error@*").unwrap();
+        assert!(run.call("s.db").closed(db).is_err(), "the point failed");
+    }
+    run.store.drop_fork(fork).unwrap();
+    drop(run);
+    let run = open(tmp.path());
+    run.settle();
+}
+
+/// (20) A call `member_then` refuses (no group; a group not adoptable)
+/// drops its job unrun.
+#[test]
+fn member_then_refused_drops_its_job_unrun() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    fs::write(run.area().join("x.db"), b"untracked").unwrap();
+    for at in ["notes.md", "x.db-wal"] {
+        let (ran, answer) = mpsc::channel::<()>();
+        let refused = run
+            .session
+            .member_then(MemberAt::Name(at), job(move |_| ran.send(()).unwrap()));
+        assert!(
+            matches!(refused, Err(agentfs_engine::tree_actor::Error::Invalid)),
+            "{at}"
+        );
+        assert_eq!(
+            answer.recv_timeout(HANG),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "{at}: dropped unrun"
+        );
+    }
+}
+
+/// (21) A group's worker stays while a member is write-open and ends with
+/// its last close.
+#[test]
+fn a_groups_worker_ends_with_its_last_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let (opened, handle) = mpsc::channel();
+    run.session
+        .member_then(
+            MemberAt::Name("s.db"),
+            job(move |call| {
+                let (_, h) = call.unwrap().create(0o644, owner()).unwrap();
+                opened.send(h).unwrap();
+            }),
+        )
+        .unwrap();
+    let h = handle.recv_timeout(HANG).unwrap();
+    assert_eq!(
+        run.recording.group_workers(),
+        [(ROOT, "s.db".to_owned())],
+        "its worker stays for the open"
+    );
+    let (closed, done) = mpsc::channel();
+    run.session
+        .member_then(
+            MemberAt::Name("s.db"),
+            job(move |call| closed.send(call.unwrap().closed(h).is_ok()).unwrap()),
+        )
+        .unwrap();
+    assert!(done.recv_timeout(HANG).unwrap());
+    run.recording.wait_group_worker_ended(ROOT, "s.db");
+    assert!(run.recording.group_workers().is_empty());
 }

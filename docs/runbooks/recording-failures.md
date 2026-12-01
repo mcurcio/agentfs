@@ -8,7 +8,7 @@ usual cause is a state area that is full or cannot be written.
 
 Sections 1 to 4 are the recording engine's, on recording state areas, which no launcher runs any more ([moving.md](moving.md) moves the CSI volumes
 an older driver made); their `kubectl` lines apply to no volume today.
-Sections 5 to 9 are the tree views', which the sidecar, the Docker
+Sections 5 to 11 are the tree views', which the sidecar, the Docker
 examples, `agentfs mount` and the CSI driver run ([trees](../trees.md)); there `$STATE` is the volume's state area (the
 sidecar's and Docker's `/data/state`).
 
@@ -36,6 +36,7 @@ kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- agentfs --state "$STAT
 | `agentfs mount` exits 75 or 1 at start, or does not exit after SIGTERM | the mount's stderr | [7](#7-a-tree-mount-that-will-not-start-or-stop) |
 | `tree HistoryUnverified: step=<n> ...`, `tree HistoryEvidenceNotWritten`, `tree HistoryNotesUnreadable` or `tree HistoryVerifyFailed`; gauge `agentfs.history.unverified` above 0; alert `AgentfsHistoryUnverified` | a tree actor's stderr; telemetry | [8](#8-a-save-history-could-not-check) |
 | `tree SaveFailed: tree=<t> ... it stays pending`, or a tree view's metrics with `failed_saves` rising or `pending_saves` above 0 and `oldest_pending_save_ns` growing | a tree actor's stderr; `--metrics-output` | [9](#9-a-tree-views-save-has-not-landed) |
+| `tree PointFailed: tree=<t> group=<g>: <error>` (a member call failed with `EIO`), `tree StopFailed: ...` at a stop, `tree Unadopted: tree=<t> path=<p>: a name of group <g> that is not adopted ...` at an open, or a workload's SQLite call that does not return while other files' calls do | a tree actor's stderr; the workload | [11](#11-a-database-groups-point-or-adoption) |
 | `tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued`; gauge `agentfs.takes.failing` above 0 or the metrics file's `failing_takes`; alert `AgentfsTakeFailing`; `tree DrainLeft: tree=<t> entry=<e>: <error>; it stays queued and is decided again at the next start` at a stop | a tree actor's stderr; telemetry; `--metrics-output` | [10](#10-a-tree-views-take-keeps-failing) |
 
 The `<error>` says what failed: `No space left on device` (`ENOSPC`),
@@ -454,6 +455,63 @@ dropped), clears it.
    Never remove a queue entry or edit the journal by hand: the entry is the
    fork's change, and history holds it either way.
 
+## 11. A database group's point or adoption
+
+A database group ([members and points](../trees.md#members-and-points)) is
+recorded at its points: each copies the group's members from the untracked
+area into the journal, then its step. Four things can go wrong.
+
+**`tree PointFailed: tree=<t> group=<g>: <error>`.** A point's copy or step
+failed: the call that made it failed with `EIO`, no step was recorded, its
+copied batches are never read, and the group's next point copies every
+member whole. Nothing the workload wrote is lost from the untracked area;
+what is missing is the point. A full or unwritable state area is
+[1](#1-the-state-area-is-full-or-unwritable): fix it and the group's next
+point (its next commit, or the last close) records the lot. Said at an open
+with `recovery`, it is one group's recovery point; the open went on and the
+group's next point covers it. Any other error is a bug of the release: keep
+the state area (`cp -a "$STATE" "$STATE.saved"`) and stderr, and report them.
+
+**`tree StopFailed: ...`.** A group's point at the stop failed, so the stop
+wrote no `clean-stop` mark. The next open makes every group's recovery
+point, a copy of every member whole, before it serves anything: nothing to
+do unless that point fails too (above).
+
+**`tree Unadopted: tree=<t> path=<p>: a name of group <g> that is not
+adopted ...`.** A file sits at a name of a group that was never adopted: an
+`x.db` left untracked by an older rule (`*.db -agentfs`), or put in the
+untracked area by hand. While it is there the group cannot be adopted: its
+new names (`x.db-journal`, `x.db-wal`) are made as untracked files and are
+not recorded. To record the database, adopt it whole: stop the workload's
+use of it, move every file of the group out of the mount and back in (with
+`mv` across the mount's boundary, which copies), then restart the workload.
+
+```sh
+mkdir /tmp/x && mv /mount/dir/x.db* /tmp/x/ && mv /tmp/x/x.db* /mount/dir/
+```
+
+The first file moved back in adopts the group; the next open says nothing
+for it, and its first point holds every member. Until the views serve members
+([members and points](../trees.md#members-and-points)) they refuse a
+member's name with `EINVAL`, so the move back in is the library's
+(`MemberCall::create`) only.
+
+**A `tree-group` worker that does not answer.** Each group's member calls run
+on one thread, `tree-group`, in order. A workload's SQLite call that hangs
+while other files' calls answer is waiting at its group: for the point's
+copy (at most the bytes written since the last point; the whole database at
+a first point or after a failed copy), or for the group's lag
+([6](#6-a-tree-volumes-history-is-not-built)). Linux holds the directory's
+lock through a create, rename or unlink in it, so other files' creates,
+renames, unlinks and first lookups in that directory wait with it; a
+database in a directory of its own keeps them out of it. Check whether
+history builds ([6](#6-a-tree-volumes-history-is-not-built)) and whether
+the state area is full ([1](#1-the-state-area-is-full-or-unwritable)). A
+worker stuck with neither is a bug: keep the state area and the threads'
+stacks (`cat /proc/<pid>/task/*/stack`, or `gdb -p <pid> -batch -ex 'thread
+apply all bt'`), then restart the mount; the open after makes each group's
+recovery point.
+
 ## Verify
 
 - `RecordFailed`, `CommitFailed` and `RepackFailed` alarms have stopped,
@@ -463,3 +521,6 @@ dropped), clears it.
 - `git log` shows the paths named by the alarms.
 - A tree view's metrics show `pending_saves` 0, and history has the file
   each `tree SaveFailed` named.
+- No `tree PointFailed` since the fix, and the group's latest `Point by`
+  commit is newer than the failure; an open says no `tree Unadopted` for a
+  group you adopted.

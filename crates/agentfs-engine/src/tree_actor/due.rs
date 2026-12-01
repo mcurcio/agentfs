@@ -8,18 +8,19 @@
 use std::collections::BTreeMap;
 
 use agentfs_contracts::TreeId;
-use agentfs_contracts::forms::{Form, Group, Role};
+use agentfs_contracts::forms::{Form, Group, GroupKind, Role};
 use agentfs_contracts::pod::WriterAt;
 use agentfs_forms::when::{
     Closed, Due, GroupKey, Member, Renamed, Synced, TriggerState, Triggers, Truncated, Unlinked,
     Write, Written,
 };
 
+use super::journal::Entry;
 use super::points::PointStart;
 use super::recording::CloseStart;
 use super::stages::{Hold, section};
 use super::tree::{MEMBERS, Taken, taken_number};
-use super::{Error, Recorded, Result, TreeActor};
+use super::{Error, RecordNo, Recorded, Result, TreeActor};
 use agentfs_referee::EventNumber;
 
 /// What [`TreeActor::record_due`] did.
@@ -43,15 +44,16 @@ pub(in crate::tree_actor) enum Answered {
 ///
 /// A group's members share one state, made at its first ask and kept while
 /// the volume is open; the members its calls reported are kept by path with
-/// their objects, as are their write-opens (docs/trees.md, "Members and
-/// points").
+/// their objects, as are their write-opens, and the groups adopted and not
+/// yet pointed with their form (docs/trees.md, "Members and points").
 #[derive(Debug, Default)]
 pub(in crate::tree_actor) struct Asking {
     triggers: Triggers,
     opens: BTreeMap<u64, TriggerState>,
     groups: BTreeMap<(TreeId, GroupKey), TriggerState>,
-    /// Each member a call reported, by tree and path: its object.
-    members: BTreeMap<(TreeId, String), u64>,
+    /// Each member name a call reported since its group's last point, by
+    /// tree and path: its object, or `None` for a name gone since.
+    members: BTreeMap<(TreeId, String), Option<u64>>,
     /// Each member write-open: its tree, group, path and writer.
     member_opens: BTreeMap<u64, MemberOpen>,
     next_member_open: u64,
@@ -60,14 +62,38 @@ pub(in crate::tree_actor) struct Asking {
     /// Points whose copy failed, or that a kill cut short: the next point
     /// recorded names them, and no step reads their batches.
     lost: Vec<u64>,
+    /// Each group adopted whole and not yet pointed, with its form
+    /// ([`super::journal::Entry::Group`]); from a point on, the tree's shape
+    /// says.
+    adopted: BTreeMap<(TreeId, GroupKey), Form>,
 }
 
-/// A member's write-open.
+/// Whether a group is adopted (docs/trees.md, "Members and points"):
+/// adoption is a group's, whole, never a name's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tree_actor) enum Adoption {
+    /// Adopted, with its members' form: every regular file of the tree's
+    /// untracked area at its names is a member.
+    Adopted(Form),
+    /// Not adopted and none of its names taken: a first file adopts it
+    /// with this form.
+    Adopts(Form),
+    /// Not adopted while a name of it is taken (an area file, or a tracked
+    /// entry of another form): its new names stay untracked.
+    Taken,
+}
+
+/// A member's write-open: its group and name as its renames leave them,
+/// and its object, fixed at the open. Every report through its handle
+/// names that object, never the path: a RELEASE after its file's UNLINK
+/// reports `closed` of the file it opened.
 #[derive(Clone, Debug)]
 pub(in crate::tree_actor) struct MemberOpen {
     pub(in crate::tree_actor) tree: TreeId,
     pub(in crate::tree_actor) group: GroupKey,
+    pub(in crate::tree_actor) kind: Group,
     pub(in crate::tree_actor) path: String,
+    pub(in crate::tree_actor) object: u64,
     pub(in crate::tree_actor) by: WriterAt,
 }
 
@@ -98,8 +124,34 @@ impl Asking {
         self.members
             .range((tree, group.0.clone())..)
             .take_while(|((of, path), _)| *of == tree && path.starts_with(&group.0))
-            .map(|((_, path), object)| (path.clone(), *object))
+            .filter(|((_, path), _)| of_group(&group.0, path))
+            .filter_map(|((_, path), object)| Some((path.clone(), (*object)?)))
             .collect()
+    }
+
+    /// The groups adopted at open: the fold's ([`super::journal::Folded`]).
+    pub(in crate::tree_actor) fn adopted_at_open(
+        &mut self,
+        groups: BTreeMap<(TreeId, GroupKey), Form>,
+    ) {
+        self.adopted = groups;
+    }
+
+    /// Fork `tree` was dropped: its groups, members and states go.
+    pub(in crate::tree_actor) fn dropped(&mut self, tree: TreeId) {
+        self.adopted.retain(|(of, _), _| *of != tree);
+        self.groups.retain(|(of, _), _| *of != tree);
+        self.members.retain(|(of, _), _| *of != tree);
+    }
+
+    /// The groups adopted and not yet pointed, with their form.
+    pub(in crate::tree_actor) fn adopted(&self) -> &BTreeMap<(TreeId, GroupKey), Form> {
+        &self.adopted
+    }
+
+    /// Whether a member write-open of `tree` lives.
+    pub(in crate::tree_actor) fn has_member_open(&self, tree: TreeId) -> bool {
+        self.member_opens.values().any(|open| open.tree == tree)
     }
 
     /// After a point of `group`: its members are `members` (path, object).
@@ -109,12 +161,51 @@ impl Asking {
         group: &GroupKey,
         members: impl IntoIterator<Item = (String, u64)>,
     ) {
-        for path in self.reported(tree, group).into_keys() {
+        let reported: Vec<String> = self
+            .members
+            .range((tree, group.0.clone())..)
+            .take_while(|((of, path), _)| *of == tree && path.starts_with(&group.0))
+            .filter(|((_, path), _)| of_group(&group.0, path))
+            .map(|((_, path), _)| path.clone())
+            .collect();
+        for path in reported {
             self.members.remove(&(tree, path));
         }
         for (path, object) in members {
-            self.members.insert((tree, path), object);
+            self.members.insert((tree, path), Some(object));
         }
+        // From here the tree's shape says whether the group is adopted.
+        self.adopted.remove(&(tree, group.clone()));
+    }
+}
+
+/// Whether `path` may be a name of the group whose main path is `main`
+/// (its own, or a SQLite member suffix): a prefix of the key alone is not.
+fn of_group(main: &str, path: &str) -> bool {
+    agentfs_contracts::forms::GroupKind::Sqlite
+        .role(main, path)
+        .is_some()
+}
+
+/// A member's rename reported: `renamed`'s answer in the group it left,
+/// if another, then in the group it joined; and each write-open that moved
+/// to another group (its handle, the group left and the group joined).
+pub(in crate::tree_actor) struct Renames {
+    pub(in crate::tree_actor) answers: Vec<Answered>,
+    pub(in crate::tree_actor) moved: Vec<(u64, GroupKey, GroupKey)>,
+}
+
+/// `renamed` asked for a rename by `by`.
+fn renamed_by(by: &WriterAt) -> impl Fn(&Triggers, &mut TriggerState, u64, Member<'_>) -> Due + '_ {
+    move |triggers, state, object, member| {
+        triggers.renamed(
+            state,
+            &Renamed {
+                object,
+                by,
+                member: Some(member),
+            },
+        )
     }
 }
 
@@ -466,7 +557,9 @@ impl TreeActor {
 
     /// The group `path` is a member of in `tree`: its key, its group, its
     /// role and its members' form. A name the tree holds keeps its form; a
-    /// new one takes Rules'. [`Error::Invalid`] for a name of no group.
+    /// new name of a group adopted keeps the group's (a later change of
+    /// Rules does not move it); else Rules'. [`Error::Invalid`] for a name
+    /// of no group.
     pub(in crate::tree_actor) fn member_of(
         &self,
         tree: TreeId,
@@ -474,13 +567,16 @@ impl TreeActor {
     ) -> Result<(GroupKey, Group, Role, Form)> {
         let form = match self.form_at(tree, path) {
             Some(form) => form,
-            None => match self.rules().place(
-                path,
-                agentfs_rules::NewKind::File,
-                agentfs_rules::PathFacts::default(),
-            ) {
-                agentfs_rules::Placement::Tracked(form) => form,
-                agentfs_rules::Placement::Untracked(_) => return Err(Error::Invalid),
+            None => match self.adopted_form_of(tree, path)? {
+                Some(form) => form,
+                None => match self.rules().place(
+                    path,
+                    agentfs_rules::NewKind::File,
+                    agentfs_rules::PathFacts::default(),
+                ) {
+                    agentfs_rules::Placement::Tracked(form) => form,
+                    agentfs_rules::Placement::Untracked(_) => return Err(Error::Invalid),
+                },
             },
         };
         let group = form.group().ok_or(Error::Invalid)?;
@@ -488,16 +584,140 @@ impl TreeActor {
         Ok((GroupKey(main.to_owned()), group, role, form))
     }
 
-    /// `path`'s object as a member of `tree`: the tree's, a call's earlier
-    /// report's, else a new number ([`Taken::Member`]).
-    pub(in crate::tree_actor) fn member_object(&mut self, tree: TreeId, path: &str) -> Result<u64> {
-        if let Some(object) = self.tree(tree)?.names.get(path).copied()
-            && object >= MEMBERS
-        {
-            return Ok(object);
+    /// The form of the adopted group a new name `path` would join, of each
+    /// kind a group may be: none when no such group is adopted.
+    fn adopted_form_of(&self, tree: TreeId, path: &str) -> Result<Option<Form>> {
+        for kind in [GroupKind::Sqlite, GroupKind::One] {
+            let Some((main, _)) = kind.member(path) else {
+                continue;
+            };
+            if let Some(form) = self.adopted_form(tree, &GroupKey(main.to_owned()))?
+                && form.group().is_some_and(|g| g.kind == kind)
+            {
+                return Ok(Some(form));
+            }
         }
-        if let Some(object) = self.asking.members.get(&(tree, path.to_owned())) {
-            return Ok(*object);
+        Ok(None)
+    }
+
+    /// Group `key`'s form while it is adopted: its record's, until a point
+    /// of it, then the form of the members the tree's shape holds.
+    fn adopted_form(&self, tree: TreeId, key: &GroupKey) -> Result<Option<Form>> {
+        if let Some(form) = self.asking.adopted.get(&(tree, key.clone())) {
+            return Ok(Some(*form));
+        }
+        let t = self.tree(tree)?;
+        Ok(t.group_members(&key.0)
+            .first()
+            .and_then(|(_, object)| t.form_of(*object)))
+    }
+
+    /// Whether the group of `path` in `tree` is adopted, would be adopted
+    /// by a first file at `path`, or cannot be (docs/trees.md, "Members and
+    /// points"). A group is taken while a name of it is an area file or a
+    /// tracked entry and it is not adopted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name of no group; a failed read of the
+    /// tree's untracked area.
+    pub(in crate::tree_actor) fn adoption(&self, tree: TreeId, path: &str) -> Result<Adoption> {
+        let (key, group, _, form) = self.member_of(tree, path)?;
+        if let Some(form) = self.adopted_form(tree, &key)? {
+            return Ok(Adoption::Adopted(form));
+        }
+        if self.tree(tree)?.holds_other_at_group(group.kind, &key.0) {
+            return Ok(Adoption::Taken);
+        }
+        if let Some(area) = self.areas.existing(tree)? {
+            let (dir, _) = key.0.rsplit_once('/').unwrap_or(("", &key.0));
+            let taken = area.entries(dir)?.into_iter().any(|(name, _)| {
+                let path = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                group.kind.role(&key.0, &path).is_some()
+            });
+            if taken {
+                return Ok(Adoption::Taken);
+            }
+        }
+        Ok(Adoption::Adopts(form))
+    }
+
+    /// Group `group` of `tree` adopted whole by `by`, with `form`: appends
+    /// its record. The caller makes it durable before the group's first
+    /// file is made.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`]; the append's failure.
+    pub(in crate::tree_actor) fn on_group_adopted(
+        &mut self,
+        tree: TreeId,
+        group: &GroupKey,
+        form: Form,
+        by: &WriterAt,
+    ) -> Result<RecordNo> {
+        let (recorded, _) = self.append_record(
+            Entry::Group {
+                tree: tree.to_string(),
+                group: group.0.clone(),
+                form,
+                by: by.clone(),
+            },
+            &[],
+        )?;
+        self.asking.adopted.insert((tree, group.clone()), form);
+        Ok(recorded.record())
+    }
+
+    /// Whether a call at `path` in `tree` is a member's: a name of an
+    /// adopted group, present or free, or a free name of a group a file
+    /// there would adopt, whose parent is a directory of the tree.
+    pub(crate) fn is_member_name(&self, tree: TreeId, path: &str) -> bool {
+        let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let in_tree_dir = parent.is_empty()
+            || self
+                .tree(tree)
+                .is_ok_and(|t| t.kind_at(parent) == Some(agentfs_contracts::meta::Kind::Dir));
+        in_tree_dir
+            && matches!(
+                self.adoption(tree, path),
+                Ok(Adoption::Adopted(_) | Adoption::Adopts(_))
+            )
+    }
+
+    /// Whether `object` of `tree` is a member, recorded at its group's
+    /// points.
+    pub(crate) fn is_member_object(&self, tree: TreeId, object: u64) -> bool {
+        self.tree(tree).is_ok_and(|t| t.is_member(object))
+    }
+
+    /// Whether group `key` of `tree` is adopted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such tree.
+    pub(in crate::tree_actor) fn is_adopted(&self, tree: TreeId, key: &GroupKey) -> Result<bool> {
+        Ok(self.adopted_form(tree, key)?.is_some())
+    }
+
+    /// `path`'s object as a member of `tree`: a call's report since its
+    /// group's last point, else the tree's, else a new number
+    /// ([`Taken::Member`]). A name gone since the point is new again.
+    pub(in crate::tree_actor) fn member_object(&mut self, tree: TreeId, path: &str) -> Result<u64> {
+        match self.asking.members.get(&(tree, path.to_owned())) {
+            Some(Some(object)) => return Ok(*object),
+            Some(None) => {}
+            None => {
+                if let Some(object) = self.tree(tree)?.names.get(path).copied()
+                    && object >= MEMBERS
+                {
+                    return Ok(object);
+                }
+            }
         }
         let step = self.next;
         let index = match self.asking.minted {
@@ -506,7 +726,9 @@ impl TreeActor {
         };
         self.asking.minted = (step, index);
         let object = taken_number(Taken::Member, EventNumber::new(step), index)?;
-        self.asking.members.insert((tree, path.to_owned()), object);
+        self.asking
+            .members
+            .insert((tree, path.to_owned()), Some(object));
         Ok(object)
     }
 
@@ -521,8 +743,8 @@ impl TreeActor {
         path: &str,
         by: WriterAt,
     ) -> Result<u64> {
-        let (group, ..) = self.member_of(tree, path)?;
-        self.member_object(tree, path)?;
+        let (group, kind, ..) = self.member_of(tree, path)?;
+        let object = self.member_object(tree, path)?;
         self.asking.next_member_open += 1;
         let handle = self.asking.next_member_open;
         self.asking.member_opens.insert(
@@ -530,7 +752,9 @@ impl TreeActor {
             MemberOpen {
                 tree,
                 group,
+                kind,
                 path: path.to_owned(),
+                object,
                 by,
             },
         );
@@ -542,16 +766,40 @@ impl TreeActor {
         self.asking.member_opens.get(&handle).ok_or(Error::NotFound)
     }
 
-    /// Asks `ask` of the state of `path`'s group in `tree`, with the
-    /// member's facts and object, and records what it answers.
-    fn ask_member(
+    /// Member write-open `handle`, whose file was never made, let go with
+    /// no report: its tree and group.
+    pub(in crate::tree_actor) fn member_open_dropped(
+        &mut self,
+        handle: u64,
+    ) -> Option<(TreeId, GroupKey)> {
+        let open = self.asking.member_opens.remove(&handle)?;
+        Some((open.tree, open.group))
+    }
+
+    /// The member write-opens of `tree` by `by`: each handle and group.
+    pub(in crate::tree_actor) fn member_opens_by(
+        &self,
+        tree: TreeId,
+        by: &WriterAt,
+    ) -> Vec<(u64, GroupKey)> {
+        self.asking
+            .member_opens
+            .iter()
+            .filter(|(_, open)| open.tree == tree && open.by == *by)
+            .map(|(handle, open)| (*handle, open.group.clone()))
+            .collect()
+    }
+
+    /// Asks `ask` of the state of group `key` (of `group`) in `tree`, with
+    /// member `path`'s facts and `object`, and records what it answers.
+    fn ask_group(
         &mut self,
         tree: TreeId,
-        path: &str,
+        (key, group): (&GroupKey, Group),
+        (path, object): (&str, u64),
         ask: impl FnOnce(&Triggers, &mut TriggerState, u64, Member<'_>) -> Due,
     ) -> Result<Answered> {
-        let (key, group, role, _) = self.member_of(tree, path)?;
-        let object = self.member_object(tree, path)?;
+        let role = group.kind.role(&key.0, path).ok_or(Error::Invalid)?;
         let Asking {
             triggers, groups, ..
         } = &mut self.asking;
@@ -573,6 +821,21 @@ impl TreeActor {
         )
     }
 
+    /// Asks `ask` of member write-open `handle`'s group with its object.
+    fn ask_open_member(
+        &mut self,
+        handle: u64,
+        ask: impl FnOnce(&Triggers, &mut TriggerState, u64, Member<'_>, &WriterAt) -> Due,
+    ) -> Result<Answered> {
+        let open = self.member_open_of(handle)?.clone();
+        self.ask_group(
+            open.tree,
+            (&open.group, open.kind),
+            (&open.path, open.object),
+            |triggers, state, object, member| ask(triggers, state, object, member, &open.by),
+        )
+    }
+
     /// Before a write or a truncate of member write-open `handle` changes
     /// the file: may begin a point of what its group held before it.
     ///
@@ -584,13 +847,12 @@ impl TreeActor {
         handle: u64,
         what: Written,
     ) -> Result<Answered> {
-        let open = self.member_open_of(handle)?.clone();
-        self.ask_member(open.tree, &open.path, |triggers, state, object, member| {
+        self.ask_open_member(handle, |triggers, state, object, member, by| {
             triggers.writing(
                 state,
                 &Write {
                     object,
-                    by: &open.by,
+                    by,
                     what,
                     member: Some(member),
                 },
@@ -608,13 +870,12 @@ impl TreeActor {
         handle: u64,
         to: u64,
     ) -> Result<Answered> {
-        let open = self.member_open_of(handle)?.clone();
-        self.ask_member(open.tree, &open.path, |triggers, state, object, member| {
+        self.ask_open_member(handle, |triggers, state, object, member, by| {
             triggers.truncated(
                 state,
                 &Truncated {
                     object,
-                    by: &open.by,
+                    by,
                     to,
                     member: Some(member),
                 },
@@ -628,13 +889,12 @@ impl TreeActor {
     ///
     /// As [`TreeActor::on_member_writing`].
     pub(in crate::tree_actor) fn on_member_synced(&mut self, handle: u64) -> Result<Answered> {
-        let open = self.member_open_of(handle)?.clone();
-        self.ask_member(open.tree, &open.path, |triggers, state, object, member| {
+        self.ask_open_member(handle, |triggers, state, object, member, by| {
             triggers.synced(
                 state,
                 &Synced {
                     object,
-                    by: &open.by,
+                    by,
                     member: Some(member),
                 },
             )
@@ -642,13 +902,16 @@ impl TreeActor {
     }
 
     /// RELEASE of member write-open `handle`: the open ends, then `closed`
-    /// is asked, `last` when no write-open of any member of its group is
-    /// left.
+    /// is asked of the object it opened, `last` when no write-open of any
+    /// member of its group is left. Its group, for the caller's count.
     ///
     /// # Errors
     ///
     /// As [`TreeActor::on_member_writing`].
-    pub(in crate::tree_actor) fn on_member_closed(&mut self, handle: u64) -> Result<Answered> {
+    pub(in crate::tree_actor) fn on_member_closed(
+        &mut self,
+        handle: u64,
+    ) -> Result<(GroupKey, Answered)> {
         let open = self
             .asking
             .member_opens
@@ -659,17 +922,23 @@ impl TreeActor {
             .member_opens
             .values()
             .any(|o| o.tree == open.tree && o.group == open.group);
-        self.ask_member(open.tree, &open.path, |triggers, state, object, member| {
-            triggers.closed(
-                state,
-                &Closed {
-                    object,
-                    by: &open.by,
-                    last,
-                    member: Some(member),
-                },
-            )
-        })
+        let answered = self.ask_group(
+            open.tree,
+            (&open.group, open.kind),
+            (&open.path, open.object),
+            |triggers, state, object, member| {
+                triggers.closed(
+                    state,
+                    &Closed {
+                        object,
+                        by: &open.by,
+                        last,
+                        member: Some(member),
+                    },
+                )
+            },
+        )?;
+        Ok((open.group, answered))
     }
 
     /// After member `path` of `tree` was unlinked by `by`.
@@ -683,55 +952,68 @@ impl TreeActor {
         path: &str,
         by: &WriterAt,
     ) -> Result<Answered> {
-        let answered = self.ask_member(tree, path, |triggers, state, object, member| {
-            triggers.unlinked(
-                state,
-                &Unlinked {
-                    object,
-                    by,
-                    member: Some(member),
-                },
-            )
-        });
-        self.asking.members.remove(&(tree, path.to_owned()));
-        answered
+        let (key, group, ..) = self.member_of(tree, path)?;
+        let object = self.member_object(tree, path)?;
+        self.asking.members.insert((tree, path.to_owned()), None);
+        self.ask_group(
+            tree,
+            (&key, group),
+            (path, object),
+            |triggers, state, object, member| {
+                triggers.unlinked(
+                    state,
+                    &Unlinked {
+                        object,
+                        by,
+                        member: Some(member),
+                    },
+                )
+            },
+        )
     }
 
-    /// After member `from` of `tree` was renamed to `to`, a name of the
-    /// same group, by `by`: its object moves with it.
+    /// After member `from` of `tree` was renamed to `to`, a member name of
+    /// the same group or of another adopted one, by `by`: its object moves
+    /// with it, its write-opens with it. `renamed` is asked of the group it
+    /// left, then of the group it joined, if another: each answer with its
+    /// group, for the caller to copy. The write-opens that moved to another
+    /// group, by handle, for the caller's count.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a name of no group, or names of two groups;
-    /// a due point's begin.
+    /// [`Error::Invalid`] for a name of no group; a due point's begin.
     pub(in crate::tree_actor) fn on_member_renamed(
         &mut self,
         tree: TreeId,
         (from, to): (&str, &str),
         by: &WriterAt,
-    ) -> Result<Answered> {
-        let (group, ..) = self.member_of(tree, from)?;
-        if self.member_of(tree, to)?.0 != group {
-            return Err(Error::Invalid);
-        }
+    ) -> Result<Renames> {
+        let (from_key, from_group, ..) = self.member_of(tree, from)?;
+        let (to_key, to_group, ..) = self.member_of(tree, to)?;
         let object = self.member_object(tree, from)?;
-        self.asking.members.remove(&(tree, from.to_owned()));
-        self.asking.members.insert((tree, to.to_owned()), object);
-        for open in self.asking.member_opens.values_mut() {
-            if open.tree == tree && open.path == from {
+        self.asking.members.insert((tree, from.to_owned()), None);
+        self.asking
+            .members
+            .insert((tree, to.to_owned()), Some(object));
+        let mut moved = Vec::new();
+        for (handle, open) in &mut self.asking.member_opens {
+            if open.tree == tree && open.object == object {
                 to.clone_into(&mut open.path);
+                if open.group != to_key {
+                    moved.push((*handle, open.group.clone(), to_key.clone()));
+                    open.group = to_key.clone();
+                    open.kind = to_group;
+                }
             }
         }
-        self.ask_member(tree, to, |triggers, state, object, member| {
-            triggers.renamed(
-                state,
-                &Renamed {
-                    object,
-                    by,
-                    member: Some(member),
-                },
-            )
-        })
+        let renamed = renamed_by(by);
+        let mut answers = Vec::new();
+        if from_key != to_key {
+            let answer = self.ask_group(tree, (&from_key, from_group), (from, object), &renamed)?;
+            answers.push(answer);
+        }
+        answers.push(self.ask_group(tree, (&to_key, to_group), (to, object), &renamed)?);
+        Ok(Renames { answers, moved })
     }
 
     /// Every group's state of `tree` (`None`: every tree) asked `ask`, in
@@ -769,19 +1051,32 @@ impl TreeActor {
         Ok(answers)
     }
 
-    /// At open after a stop that was not clean: each group the tree holds
-    /// is asked `recovering`, which makes a point that copies it whole.
-    pub(in crate::tree_actor) fn on_groups_recovering(
+    /// At open after a stop that was not clean: group `key` of `tree` is
+    /// asked `recovering`, which makes a point that copies it whole.
+    ///
+    /// # Errors
+    ///
+    /// The point's begin.
+    pub(in crate::tree_actor) fn on_group_recovering(
         &mut self,
-        groups: Vec<(TreeId, GroupKey, Group)>,
-    ) -> Result<Vec<Answered>> {
-        for (tree, key, group) in groups {
-            self.asking
-                .groups
-                .entry((tree, key.clone()))
-                .or_insert_with(|| TriggerState::group(group, key));
-        }
-        self.ask_groups(None, |triggers, state| triggers.recovering(state))
+        tree: TreeId,
+        key: GroupKey,
+        group: Group,
+    ) -> Result<Answered> {
+        let Asking {
+            triggers, groups, ..
+        } = &mut self.asking;
+        let state = groups
+            .entry((tree, key.clone()))
+            .or_insert_with(|| TriggerState::group(group, key));
+        let due = triggers.recovering(state);
+        self.record_due(
+            DueOf {
+                handle: None,
+                tree: Some(tree),
+            },
+            due,
+        )
     }
 
     /// At the volume's stop, before its last step: each group asked.

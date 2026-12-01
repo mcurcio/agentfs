@@ -817,6 +817,7 @@ impl TreeActor {
                 page_writes: Vec::new(),
                 chunks: Vec::new(),
                 point_bytes: Vec::new(),
+                groups: Vec::new(),
                 objects: BTreeMap::new(),
                 locals: [(
                     TreeId::Root.to_string(),
@@ -1239,6 +1240,17 @@ impl TreeActor {
         volume
             .asking
             .lost_at_open(folded.points.iter().map(|(point, _, _)| *point));
+        // Groups adopted whole and not yet pointed: known before any call.
+        // One of a tree the journal no longer has cannot come from a good
+        // journal: a fork's drop takes its groups with it.
+        if folded
+            .groups
+            .keys()
+            .any(|(tree, _)| !volume.trees.contains_key(tree))
+        {
+            return Err(Error::Format);
+        }
+        volume.asking.adopted_at_open(folded.groups);
         for (handle, open) in folded.opens {
             let (tree, object) = (open.open.tree, open.open.object);
             volume.handles.insert(handle, Handle::recovered(open));
@@ -1275,9 +1287,15 @@ impl TreeActor {
         volume.untrack_never_recorded()?;
         // Untracked paths the rules would now record stay untracked, said.
         for (tree, path) in volume.unadopted()? {
-            eprintln!(
-                "tree Unadopted: tree={tree} path={path}: the rules would record a new name here; this existing file stays untracked"
-            );
+            match volume.member_of(tree, &path) {
+                Ok((group, ..)) => eprintln!(
+                    "tree Unadopted: tree={tree} path={path}: a name of group {} that is not adopted: its new names stay untracked; move every file of the group out of the tree and back in to adopt it whole",
+                    group.0
+                ),
+                Err(_) => eprintln!(
+                    "tree Unadopted: tree={tree} path={path}: the rules would record a new name here; this existing file stays untracked"
+                ),
+            }
         }
         volume.metrics.queued = volume.pointers.under(refs::QUEUES).len() as u64;
         // Open never compacts: History has no trees at its built point until
@@ -1541,6 +1559,7 @@ impl TreeActor {
         }
         if self.pending_from(fork)
             || self.handles.values().any(|h| h.tree == fork)
+            || self.asking.has_member_open(fork)
             || self.has_child(fork)
         {
             return Err(Error::Busy);
@@ -1569,6 +1588,7 @@ impl TreeActor {
         }
         self.upstreams.remove(fork);
         self.trees.remove(&fork);
+        self.asking.dropped(fork);
         self.pages.retain(|(tree, _), _| *tree != fork);
         self.changed.retain(|(tree, _)| *tree != fork);
         self.heads.remove(&fork);
@@ -2019,7 +2039,8 @@ impl TreeActor {
 }
 
 impl TreeActor {
-    /// The groups the trees hold, each by its tree, key and group.
+    /// The groups the trees hold, each by its tree, key and group: those
+    /// the shapes' members name and those adopted and not yet pointed.
     fn held_groups(
         &self,
     ) -> Vec<(
@@ -2028,6 +2049,11 @@ impl TreeActor {
         agentfs_contracts::forms::Group,
     )> {
         let mut groups = BTreeMap::new();
+        for ((tree, key), form) in self.asking.adopted() {
+            if let Some(group) = form.group() {
+                groups.insert((*tree, key.clone()), group);
+            }
+        }
         for (tree, t) in &self.trees {
             for (path, form) in t.members() {
                 let Some(group) = form.group() else {
@@ -2048,9 +2074,10 @@ impl TreeActor {
     }
 
     /// At open: removes the clean stop's mark, durably, before any call;
-    /// without one, every group the trees hold makes its recovery point, a
-    /// copy of every member. A failed copy is said and left to the group's
-    /// next point, which copies all.
+    /// without one, every group the trees hold, adopted ones with no point
+    /// yet among them, makes its recovery point, a copy of every member. A
+    /// group's failed point is said and left to its next point, which
+    /// copies all; the open goes on.
     ///
     /// # Errors
     ///
@@ -2071,11 +2098,15 @@ impl TreeActor {
         if groups.is_empty() {
             return Ok(());
         }
-        for answered in self.on_groups_recovering(groups)? {
-            if let due::Answered::Point(start) = answered
-                && let Err(e) = self.point_here(start)
-            {
-                eprintln!("tree PointFailed: recovery: {e}");
+        for (tree, key, group) in groups {
+            let group_name = key.0.clone();
+            let answered = self.on_group_recovering(tree, key, group);
+            let done = answered.and_then(|answered| match answered {
+                due::Answered::Point(start) => self.point_here(start).map(drop),
+                _ => Ok(()),
+            });
+            if let Err(e) = done {
+                eprintln!("tree PointFailed: tree={tree} group={group_name}: recovery: {e}");
             }
         }
         Ok(())

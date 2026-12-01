@@ -87,6 +87,7 @@ pub(in crate::tree_actor) const CHECKPOINT_TMP: &str = "checkpoint.tmp";
 /// | `page_writes` | the page writes the fold holds (`Folded::page_writes`), sorted, each once |
 /// | `chunks` | the fold's chunk records no take, replace or save step has taken yet (`Folded::bytes`) |
 /// | `point_bytes` | the fold's point batches no point step has read yet (`Folded::points`) |
+/// | `groups` | the fold's groups adopted and not yet pointed (`Folded::groups`) |
 /// | `step_heads` | every pointer, row chains included, the fold gives as `Target::Step(s)`: one a switch record at or below B names is an oid there. Its oid is `pointers[pointer]`. At most one per pointer (JC3, JC4) |
 /// | `carried` | the carry files this checkpoint names live frames in, written only by [`Sealed::new`] |
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +107,10 @@ pub(in crate::tree_actor) struct Checkpoint {
     /// ([`Entry::PointBytes`]), sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_bytes: Vec<RecordNo>,
+    /// The groups adopted and not yet pointed ([`super::Entry::Group`]),
+    /// one per tree and group, in that order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<super::AdoptedGroup>,
     /// Pointer to the step that last set it at or below B, while a record
     /// after B may still name that step: its oid is `pointers[pointer]`.
     pub step_heads: BTreeMap<String, RecordNo>,

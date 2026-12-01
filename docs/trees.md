@@ -807,6 +807,26 @@ member's bytes at one instant, one step and one commit, `Point by <writer>`:
 | a rename into or out of the group's names | the new membership |
 | the open after a stop that was not clean | everything a kill left |
 
+**A group is adopted whole.** Adoption is a group's, never a name's. A tree's
+group is adopted while the tree holds a member of it, or while its record
+says so: the first file made at a name of a group none of whose names is
+taken (no file in the untracked area, no tracked entry) appends the group's
+record (`Group`, with its form) and makes it durable before the file exists.
+From then on every regular file of the area at the group's names is a member,
+whatever made it: no member's create, rename or unlink is recorded on its
+own, and the group's next point holds what the area holds. A rename onto a
+name of a group not yet adopted adopts that group the same way, before the
+rename. A group one of whose names is already taken is not adoptable (an
+`x.db` that `*.db -agentfs` once left untracked, or a tracked `x.db` of
+another form): its new names stay untracked, as untracked files, and each
+open says them as `tree Unadopted`. Moving every file of the group out of
+the mount and back in adopts it whole
+([runbook](runbooks/recording-failures.md#11-a-database-groups-point-or-adoption)).
+The record carries the form, so a later change of the rules does not move
+an adopted group. A point of the group ends its record: from there the
+tree's shape says, and a point that finds no member leaves the group
+unadopted until its next first file.
+
 A call that makes a point holds its group's gate, outside the actor's lock,
 from before it reports to after its point: the point begins under the lock
 (its first record), its members are read from the area in batches of at most
@@ -816,21 +836,29 @@ groups' go on. The copy holds the pieces each member's calls wrote since the
 group's last point, those it grew into and the last after a cut, read whole,
 so a piece written in part is of one instant; at a group's first point, after
 a failed copy and at a recovery it holds every member whole. A point is
-appended before its call returns and durable before an fsync returns. A copy
+appended before its call returns; the report of an fsync does not wait for
+the disk, and its caller answers the fsync once every record is durable
+(`durable_all_then`). A copy
 that fails fails its call (EIO) and records no step; its batches are never
 read, and the group's next point copies every member. A clean stop leaves
 `clean-stop` in the state area; without it, the next open makes each group's
-recovery point before any call, for each group a point has recorded: a
-group whose files no point has recorded yet is not known at open, and a kill
-before its first point leaves them unrecorded until the group's next point.
-The lag gate counts a group's points as the
+recovery point before any call: each group the tree holds a member of, and
+each adopted by its record with no point yet, so a kill before a group's
+first point leaves it recorded at the next open. A member made and unlinked
+before the kill is not in it. One group's failed recovery point is said
+(`tree PointFailed`) and left to the group's next point; the open goes on.
+Each member call runs on its group's worker, a thread named `tree-group`, in
+arrival order; a worker ends once its queue is empty and its group has no
+write-open. A client's end closes its member write-opens there, and the
+group's last makes its point. The volume's stop waits for every queued
+member call before its own points. The lag gate counts a group's points as the
 group's own: no other file waits for them, and a member's call waits only for
 its group's.
 
 The views do not serve members yet: a call that makes a member's name, or
-reaches one a point recorded, is refused with EINVAL. A member's file made
-before its rules (an unadopted file) stays untracked, as any such file does.
-Forks and landings of a tree with a member are not built either
+reaches one a point recorded, is refused with EINVAL; the library's member
+calls above are the way in. Forks and landings of a tree with a member are
+not built either, and a fork with a member write-open is not dropped
 ([database groups](target-architecture/future/database-groups.md)).
 
 ## The journal
@@ -862,6 +890,14 @@ appends it and applies it to the saved state the views serve; it runs no git.
   of an open with none. Compaction folds it into the open's record in the
   checkpoint while the open lives, so it goes into no carry file: it leaves
   with its segment, and a fold from the checkpoint restores it.
+- **The group record.** A group's adoption is a record of its own, `Group`,
+  naming the tree, the group's main path, its form and its writer, appended
+  and made durable (one journal fsync) before the group's first file is made
+  ([members and points](#members-and-points)). It is no step: it builds no
+  commit, adds to no lag and moves no pointer. The fold keeps one per tree
+  and group until a point of the group or the tree's drop, and a checkpoint
+  carries those it keeps (`groups`). Recovery refuses (`Format`) one whose
+  tree the journal does not have.
 - A failed step keeps serving and saves at the next step in its tree. Only a failed
   journal `fsync` (a leader's, or the fsync of the directory a checkpoint is
   renamed in) or rollback stops the actor; a

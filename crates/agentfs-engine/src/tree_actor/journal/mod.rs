@@ -194,6 +194,18 @@ pub(super) enum Entry {
     PointBytes {
         point: u64,
     },
+    /// Group `group` of `tree` adopted, whole, with `form`: appended and
+    /// made durable before the group's first file is made in the untracked
+    /// area, so a kill or a power cut after it leaves the group known at
+    /// open (docs/trees.md, "Members and points"). Not a step: no commit,
+    /// no lag. The fold keeps one per `(tree, group)` until a point of the
+    /// group, from which the tree's shape says, or its tree's drop.
+    Group {
+        tree: String,
+        group: String,
+        form: Form,
+        by: WriterAt,
+    },
     /// A step: the change itself, the commit point of it, and the pointer
     /// changes its build publishes. The builder makes its commits later:
     /// the change's, then one event commit per row, in order, on its chain.
@@ -377,6 +389,15 @@ pub(super) enum Change {
         #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
         form: Form,
     },
+}
+
+/// A group adopted whole and not yet pointed, as a checkpoint carries it
+/// ([`Entry::Group`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::tree_actor) struct AdoptedGroup {
+    pub tree: String,
+    pub group: String,
+    pub form: Form,
 }
 
 /// One member of a point: its object, its path in the tree, its length at
@@ -1408,6 +1429,7 @@ mod tests {
             page_writes: Vec::new(),
             chunks: Vec::new(),
             point_bytes: Vec::new(),
+            groups: Vec::new(),
             step_heads: BTreeMap::new(),
             carried: Vec::new(),
         }

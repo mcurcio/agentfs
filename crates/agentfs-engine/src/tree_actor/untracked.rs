@@ -233,6 +233,72 @@ impl AreaWrite<'_> {
         Ok(())
     }
 
+    /// A new regular file at `path`, opened `O_RDWR`, with exactly
+    /// `mode`'s permission bits, given to `owner` when this process may
+    /// give files away: a member's create (`O_CREAT | O_EXCL`), never
+    /// through a link. The containers above `path` must exist.
+    ///
+    /// # Errors
+    ///
+    /// `EEXIST` for a taken name; the open's, chmod's or chown's failure.
+    pub fn create_file(&self, path: &str, mode: u32, owner: (u32, u32)) -> io::Result<OwnedFd> {
+        let (parent, name) = self.area.parent(path)?;
+        let mode = Mode::from_raw_mode(mode & 0o7777);
+        let fd = rustix::fs::openat(
+            &parent,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )?;
+        let made = (|| -> io::Result<()> {
+            // The umask does not apply.
+            rustix::fs::fchmod(&fd, mode)?;
+            if confined::can_chown() {
+                rustix::fs::fchown(
+                    &fd,
+                    Some(rustix::fs::Uid::from_raw(owner.0)),
+                    Some(rustix::fs::Gid::from_raw(owner.1)),
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = made {
+            let _ = rustix::fs::unlinkat(&parent, name.as_str(), AtFlags::empty());
+            return Err(e);
+        }
+        Ok(fd)
+    }
+
+    /// Unlinks the file at `path`, never a directory.
+    ///
+    /// # Errors
+    ///
+    /// The unlink's failure (`ENOENT`, `EISDIR`, ...).
+    pub fn unlink_file(&self, path: &str) -> io::Result<()> {
+        let (parent, name) = self.area.parent(path)?;
+        Ok(rustix::fs::unlinkat(
+            &parent,
+            name.as_str(),
+            AtFlags::empty(),
+        )?)
+    }
+
+    /// Renames `from` to `to`, replacing a non-directory there.
+    ///
+    /// # Errors
+    ///
+    /// The rename's failure.
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from_parent, from_name) = self.area.parent(from)?;
+        let (to_parent, to_name) = self.area.parent(to)?;
+        Ok(rustix::fs::renameat(
+            &from_parent,
+            from_name.as_str(),
+            &to_parent,
+            to_name.as_str(),
+        )?)
+    }
+
     /// Puts `len` bytes of `src` at `path` with `meta`'s mode and owner (a
     /// link when `meta.kind` is [`Kind::Symlink`], `src` holding its
     /// target), replacing any non-directory there: written under

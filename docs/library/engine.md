@@ -435,14 +435,44 @@ blocks the caller until every record so far is durable: what a view waits for
 before a change outside the journal destroys bytes a record carries.
 
 A member's calls ([members and points](../trees.md#members-and-points)) go
-through `TreeSession::member(path)`, which holds the group's gate (after the
-group's own lag) and gives a `MemberCall` for one call: `opened()` (a
-write-open's handle), `writing(handle, range)` and `truncating(handle, to)`
-before the file operation, then `truncated`, `synced` (which waits for the
-point's durability), `closed`, `unlinked` or `renamed(to)` after it. The view
-does the file operation on the untracked area between the reports, never
-with the actor locked. A report that makes a point copies and records it
-before it returns; a copy's failure is the call's (EIO).
+through `TreeSession::member(at)`, `at` a `MemberAt` (`Name(path)`, or
+`Rename { from, to }`), which holds the gates of `at`'s groups in key order
+(each after its group's own lag) and gives a `MemberCall` for one call.
+`SessionGuard::is_member(path)` says whether a call at a name is a member's:
+a name of an adopted group, present or free, or a free name of a group a
+file there would adopt; `false` for a group that cannot be adopted, whose
+names stay untracked. The tracked half never presents a member: `node`,
+`node_at` and `children` answer as if its name were not the tree's.
+
+| `MemberCall` | Does |
+|---|---|
+| `create(mode, owner)` | A free name, in this order: the group's record (`Entry::Group`) appended and made durable when this file adopts the group; a write of `0..0` asked; the area's file made (`O_CREAT \| O_EXCL \| O_RDWR`); the open's descriptor and its handle. `Exists` for a taken name, `Invalid` for a group not adoptable |
+| `opened()` | A write-open of an existing member: its handle |
+| `writing(handle, range)`, `truncating(handle, to)` | Before the view's write or cut through its descriptor: a point due before it is copied first |
+| `truncated(handle, to)` | After the cut |
+| `synced(handle)` | After the view's `fsync(2)`: a point due is appended. No wait for the disk: the view answers the FSYNC through `durable_all_then` |
+| `closed(handle)` | RELEASE: `closed` of the object the open was made on, never looked up by its path; the group's last write-open makes a point |
+| `unlink()` | The area's unlink of the call's name, then its report |
+| `rename()` | A `Rename` call: the joined group adopted first, durably, when this adopts it; the area's rename; then a point in each group it leaves or joins |
+
+Every report through a handle names the object fixed at its open. A report
+that makes a point copies and records it before it returns; a copy's failure
+is the call's (EIO).
+
+A view does not call `member` on its own thread: `member_then(at, job)`
+queues `job` on the group's worker, a thread named `tree-group` per tree and
+group that runs its queue's jobs in arrival order (the first group in key
+order for a rename of two). `Ok`: `job` runs once there, never inline, with
+the call held or the error that refused it. `Err` (`Invalid`, `Stopped`):
+`job` is dropped unrun and the caller answers. A worker starts at a submit
+when none runs and ends once its queue is empty and its group has no
+write-open, so threads are bounded by the groups with a member open. Lock
+order inside a job: the gates, then the actor, then the view's handles; no
+`MemberCall` method is called under a view's lock. A client's end
+(`Sessions::unbind`) closes each of its member write-opens by a job on its
+group's worker. The volume's stop closes every group's queue first, so its
+stop's point follows every member call; a fork's drop closes the fork's, and
+is `Busy` while the fork has a member write-open.
 
 Every wait for the disk takes a receipt, `tree_actor::Recorded`: proof the
 journal appended through a record, minted only by the journal (an append,

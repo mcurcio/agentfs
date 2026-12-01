@@ -70,7 +70,10 @@ impl TreeActor {
     /// by tree: a file, link or directory in a tree's untracked area that no
     /// tracked entry hides and that no rule now leaves out. Directories the
     /// area holds as containers of tracked ones are walked; an untracked
-    /// directory is judged as one entry, not walked.
+    /// directory is judged as one entry, not walked. A file at a name of an
+    /// adopted group is a member, never named; one at a name of a group
+    /// not adopted is, as its group cannot be adopted while it is there
+    /// (docs/trees.md, "Members and points").
     ///
     /// # Errors
     ///
@@ -119,10 +122,17 @@ impl TreeActor {
                 parent_untracked: false,
                 inside_repository,
             };
-            if matches!(
-                self.rules.place(&path, kind, facts),
-                agentfs_rules::Placement::Tracked(_)
-            ) {
+            if let agentfs_rules::Placement::Tracked(form) = self.rules.place(&path, kind, facts) {
+                let member = form.group().and_then(|group| {
+                    let (main, _) = group.kind.member(&path)?;
+                    Some(agentfs_forms::when::GroupKey(main.to_owned()))
+                });
+                if let Some(key) = member
+                    && kind == agentfs_rules::NewKind::File
+                    && self.is_adopted(tree, &key)?
+                {
+                    continue;
+                }
                 found.push((tree, path));
             }
         }

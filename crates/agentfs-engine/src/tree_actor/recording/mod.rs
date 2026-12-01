@@ -914,6 +914,33 @@ impl TreeActor {
             .collect())
     }
 
+    /// As [`TreeActor::children`], without members: a view lists their
+    /// names from the untracked area.
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeActor::children`].
+    pub(crate) fn listed_children(
+        &self,
+        tree: TreeId,
+        dir: &str,
+        skip: usize,
+        count: usize,
+    ) -> Result<Vec<DirEntry>> {
+        let t = self.tree(tree)?;
+        match t.kind_at(dir) {
+            Some(Kind::Dir) => {}
+            Some(_) => return Err(Error::NotADirectory),
+            None => return Err(Error::NotFound),
+        }
+        Ok(t.children_where(dir, (skip, count), |number, kind| {
+            kind == Kind::Dir || !t.is_member(number)
+        })
+        .into_iter()
+        .map(|(name, number, kind)| DirEntry { name, number, kind })
+        .collect())
+    }
+
     /// A directory: a step. Its number is its record's, which it returns.
     /// In a set-group-ID directory it takes the directory's group and keeps
     /// the set-group-ID bit.
