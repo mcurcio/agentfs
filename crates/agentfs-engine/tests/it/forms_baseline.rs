@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use agentfs_contracts::TreeId;
+use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::meta::{Attrs, Perm};
 use agentfs_contracts::pod::PodContext;
 use agentfs_engine::tree_actor::baseline::{Compaction, text};
@@ -24,6 +25,12 @@ const ROOT: TreeId = TreeId::Root;
 
 /// The golden text.
 const GOLDEN: &str = include_str!("forms_baseline.txt");
+
+/// The root directory's owner. Left unset, it is the euid of the process
+/// that creates the volume, and every commit's tree holds it: the golden
+/// would then depend on who runs the test (root in a container, 1001 on
+/// GitHub Actions).
+const ROOT_OWNER: FileOwner = FileOwner { uid: 0, gid: 0 };
 
 /// A chmod's attributes: 0600, the owner [`ATTRS`] gives.
 const PRIVATE: Attrs = Attrs {
@@ -70,7 +77,7 @@ fn script(dir: &Path) -> String {
     let rec = Recording::create_with(
         dir,
         &identity(),
-        None,
+        Some(ROOT_OWNER),
         &PodContext::default(),
         Upkeep::default(),
     )
