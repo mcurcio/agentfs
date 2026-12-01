@@ -15,7 +15,9 @@
 # fsynced in the area are in the area or in the tree.
 #
 # With LEG=groups (the databases of power-loss-trees.sh's `groups` leg),
-# steps 3 and 4 are ci/trees-groups.py's `power`: every point restores, the
+# steps 3 and 4 are ci/trees-groups.py's `power`: every writer's point
+# restores, a recovery point holds the files as the database left them and
+# restores once a commit of it had returned, the
 # head holds every row committed before the cut (in `delete` mode at FULL,
 # every one before the last) and a writer's point holds it, and a database's
 # group is adopted once its first file was created.

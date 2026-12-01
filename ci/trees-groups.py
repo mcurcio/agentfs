@@ -12,6 +12,7 @@
                          [--figures-only] [--no-vacuum] [--output JSON] [--seed S]
     trees-groups.py power --git-dir DIR [--rev REV] --area DIR --recovery-log FILE --returned FILE
                           --db KIND=PATH:JOURNAL:SYNC... [--adopted KIND=PATH]...
+    trees-groups.py power-self-test
 
 `load` commits numbered rows to table `t` of the database at PATH, one row
 per transaction (`BEGIN IMMEDIATE`, the next number, `COMMIT`), and appends
@@ -84,8 +85,15 @@ VACUUM (the 1 GiB run: its rewrite would not fit the job's filesystem).
 `power` judges one image of ci/power-loss-trees.sh's `groups` leg, reopened
 (recovered) at REV: RETURNED holds the receipts known returned before the
 cut, `<KIND> <n>` once a database's n-th COMMIT returned (or, for an
---adopted KIND, once its first file was created). Every point restores
-(integrity_check, rows 1..k), and for each database:
+--adopted KIND, once its first file was created). Every writer's point
+restores (integrity_check, rows 1..k). A recovery point (`Point by agentfs`)
+holds the files as the database left them, and restores once a commit of
+that database had returned. Before one had, SQLite may have left a file that
+is not yet a database (a new WAL database's first page, synced before any
+commit, is zeros after a cut in ext4's unwritten-extent window): a head that
+is such a recovery point must then equal the area's files byte for byte
+(no call has run since the recovery), and is said in a `power:` line; an
+earlier recovery point must restore. For each database:
 
   - the head (its latest point, a recovery point perhaps) holds every row
     committed before the cut, and a point by a writer (not a recovery
@@ -98,6 +106,11 @@ cut, `<KIND> <n>` once a database's n-th COMMIT returned (or, for an
     database the head records it.
 
 It prints `power: ...` lines and exits 1 on any failure.
+
+`power-self-test` runs `power` on planted images, with no device: a recovery
+point at the head as SQLite left it with no commit returned passes; the same
+point with a commit returned, one differing from the area by a byte, and a
+writer's point that does not restore are refused.
 
 It prints the points per logged transaction of each database (a rollback
 journal's: 1, but for a close's or a new client's point) and exits 1 on any
@@ -514,8 +527,24 @@ def power(args):
     commits = history.git("log", "--reverse", "--format=%H%x00%s", args.rev).strip("\n").split("\n")
     scratch = Path(tempfile.mkdtemp(prefix="trees-groups-power-"))
 
+    head = history.git("rev-parse", args.rev).strip()
+    head_subject = history.git("log", "-1", "--format=%s", head).strip()
+
+    def as_left(kind, files):
+        """Whether the head's members of `kind` are the area's files byte for byte."""
+        for suffix in SUFFIXES:
+            name = Path(args.area) / (dbs[kind]["path"] + suffix)
+            if files.get(suffix) != (name.read_bytes() if name.exists() else None):
+                return False
+        return True
+
+    judged = {}
+
     def restored(sha, kind, what):
         """The database's rows at `sha`, None where it holds no database."""
+        if (sha, kind) in judged:
+            return judged[sha, kind]
+        judged[sha, kind] = None
         files = {}
         for suffix in SUFFIXES:
             try:
@@ -528,10 +557,21 @@ def power(args):
         if "" not in files:
             return None
         try:
-            return len(rows_at(scratch / kind, files, None))
+            judged[sha, kind] = len(rows_at(scratch / kind, files, None))
         except (Failure, sqlite3.Error) as e:
-            fail(f"{what}: {dbs[kind]['path']} restored: {e}")
-            return None
+            # A recovery point holds the files as the database left them. With
+            # no commit of it returned before the cut, SQLite may have left a
+            # file that is not yet a database (a new WAL database's first page,
+            # synced before any commit, read back as zeros after the cut). At
+            # the head, with no call since the recovery, the area holds those
+            # files: the point must equal them.
+            if (sha == head and head_subject == "Point by agentfs" and returned.get(kind, 0) == 0
+                    and as_left(kind, files)):
+                print(f"power: {dbs[kind]['path']}: recovery point as SQLite left it, not a database "
+                      f"(no commit returned): {e}", flush=True)
+            else:
+                fail(f"{what}: {dbs[kind]['path']} restored: {e}")
+        return judged[sha, kind]
 
     try:
         by_writer = {kind: 0 for kind in dbs}
@@ -545,7 +585,6 @@ def power(args):
                 rows = restored(sha, kind, f"{sha[:12]} ({subject})")
                 if rows is not None and subject != "Point by agentfs":
                     by_writer[kind] = max(by_writer[kind], rows)
-        head = history.git("rev-parse", args.rev).strip()
         log = Path(args.recovery_log).read_text()
         for kind, db in dbs.items():
             committed = returned.get(kind, 0)
@@ -565,10 +604,73 @@ def power(args):
                     fail(f"{db['path']}: in the area, not recorded at the head")
             print(f"power: {db['path']} ({db['journal']}, {db['sync']}): {committed} commits returned; the head "
                   f"holds rows 1..{held}, writers' points 1..{by_writer[kind]}", flush=True)
-        print(f"power: {points} points restored", flush=True)
+        print(f"power: {points} points judged", flush=True)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     return 1 if failures else 0
+
+
+def power_self_test(args):
+    """`power` on planted images, with no device: a recovery point that is not
+    a database passes only as the area's files with no commit returned."""
+    import contextlib
+    import io
+    zeros = bytes(PIECE)
+    cases = [
+        # (what, point's subject, returned, w.db at the point, w.db in the area, a FAIL must say)
+        ("a recovery point as SQLite left it, no commit returned", "Point by agentfs", "", zeros, zeros, None),
+        ("a recovery point that is not a database, GW 1 returned", "Point by agentfs", "GW 1\n", zeros, zeros,
+         "restored: file is not a database"),
+        ("a recovery point one byte off the area", "Point by agentfs", "", zeros, b"\1" + zeros[1:],
+         "restored: file is not a database"),
+        ("a writer's point that is not a database, no commit returned", "Point by GW", "", zeros, zeros,
+         "restored: file is not a database"),
+        ("a writer's point that is not a database, GW 1 returned", "Point by GW", "GW 1\n", zeros, zeros,
+         "restored: file is not a database"),
+    ]
+    refused = accepted = 0
+    for what, subject, returned, point, area, why in cases:
+        with tempfile.TemporaryDirectory(prefix="trees-groups-power-self-test-") as tmp:
+            tmp = Path(tmp)
+            tree, git_dir = tmp / "tree", tmp / "history.git"
+            leaf = tree / "lines" / fanned("w.db")
+            leaf.parent.mkdir(parents=True)
+            leaf.write_text(json.dumps([None, None, None, {"pieces": {"piece": PIECE, "length": len(point)}}]))
+            for i in range(-(-len(point) // PIECE)):
+                piece = tree / "pieces" / fanned("w.db") / f"{i:08x}"
+                piece.parent.mkdir(parents=True, exist_ok=True)
+                piece.write_bytes(point[i * PIECE:(i + 1) * PIECE])
+            git = ["git", "--git-dir", str(git_dir), "--work-tree", str(tree), "-c", "user.name=t",
+                   "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", "init", "-q", "--bare", str(git_dir)], check=True)
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", subject], check=True)
+            subprocess.run([*git, "branch", "root"], check=True)
+            (tmp / "area").mkdir()
+            (tmp / "area" / "w.db").write_bytes(area)
+            (tmp / "returned").write_text(returned)
+            (tmp / "recovery.log").write_text("")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = power(argparse.Namespace(
+                    git_dir=str(git_dir), rev="root", area=str(tmp / "area"),
+                    recovery_log=str(tmp / "recovery.log"), returned=str(tmp / "returned"),
+                    db=["GW=w.db:wal:FULL"], adopted=[]))
+            said = out.getvalue()
+        failed = [line for line in said.splitlines() if line.startswith("FAIL")]
+        if why is None and status == 0:
+            accepted += 1
+            print(f"power self-test: {what}: accepted", flush=True)
+        elif why is not None and status == 1 and any(why in line for line in failed):
+            refused += 1
+            print(f"power self-test: {what}: refused ({failed[0]})", flush=True)
+        else:
+            print(f"power self-test: {what}: exit {status}, expected {'a FAIL: ' + why if why else 'a pass'}",
+                  flush=True)
+            print(said, end="", flush=True)
+            return 1
+    print(f"power self-test: {accepted} images accepted, {refused} planted images refused", flush=True)
+    return 0
 
 
 # ---------------------------------------------------------------- bars
@@ -860,8 +962,10 @@ def main():
     p.add_argument("--returned", required=True)
     p.add_argument("--db", action="append", required=True)
     p.add_argument("--adopted", action="append", default=[])
+    sub.add_parser("power-self-test")
     args = parser.parse_args()
-    return {"load": load, "figures": figures, "check": check, "bars": bars, "power": power}[args.command](args)
+    return {"load": load, "figures": figures, "check": check, "bars": bars, "power": power,
+            "power-self-test": power_self_test}[args.command](args)
 
 
 if __name__ == "__main__":

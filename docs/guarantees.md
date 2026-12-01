@@ -325,9 +325,11 @@ What a power cut can lose in a tree view:
   allows; `EXTRA` keeps it. Power loss: the `groups` leg of
   `ci/power-loss-trees.sh` (the `phase-1` workflow, ext4 and XFS) replays
   each returned `COMMIT` of three databases (`delete` at `FULL` and `EXTRA`,
-  WAL at `FULL`), and the reopened volume's head and a writer's point hold
-  every row committed before the cut (at `delete` and `FULL`, every one
-  before the last).
+  WAL at `FULL`) and every flush in the log. Every writer's point restores;
+  a recovery point holds the files as the database left them, and restores
+  once a commit of that database had returned; the reopened volume's head
+  and a writer's point hold every row committed before the cut (at `delete`
+  and `FULL`, every one before the last).
 
 Its git history is built
 behind the calls: a save is visible to its own client at its release, to the views once

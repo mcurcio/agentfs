@@ -1695,10 +1695,15 @@ jobs in [development.md](development.md); the method is in
   first refuses planted images (`power-loss-trees-check.sh self-test`). Its
   `groups` leg commits rows to three new SQLite databases through the mount
   (`delete` at `FULL` and at `EXTRA`, WAL at `FULL`) and replays to each
-  returned `COMMIT`: every point restores and passes `integrity_check`, the
-  head and a writer's point hold every row committed before the cut (at
-  `delete` and `FULL`, every one before the last), and a database's group is
-  adopted from its first file on (`trees-groups.py power`).
+  returned `COMMIT` and to every flush in the log: every writer's point
+  restores and passes `integrity_check`; a recovery point holds the files as
+  the database left them, and restores once a commit of that database had
+  returned (before one, SQLite may have left a file that is not yet a
+  database, such as a new WAL database's synced first page read back as
+  zeros); the head and a writer's point hold every row committed before the
+  cut (at `delete` and `FULL`, every one before the last); and a database's
+  group is adopted from its first file on (`trees-groups.py power`, which
+  first refuses planted images).
 - `measure-trees.sh`: plain-FUSE comparison, an hour of writes, 10,000 saves, 1 and
   100 MiB files, waits and a held log. `[phase1-measure]` in a pushed commit message
   runs them all.

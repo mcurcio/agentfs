@@ -12,6 +12,7 @@ case "$mode" in fua|flush) ;; *) exit 2 ;; esac
 case "$leg" in files|groups) ;; *) exit 2 ;; esac
 # The oracle refuses planted images before it judges a real one.
 "$(dirname "$0")/power-loss-trees-check.sh" self-test
+[ "$leg" = files ] || python3 "$(dirname "$0")/trees-groups.py" power-self-test
 : "${REPLAY_LOG:?}" "${AGENTFS_BIN:?}"
 . "$(dirname "$0")/lib.sh"
 base=${POWER_LOSS_DIR:-${TMPDIR:-/tmp}}
