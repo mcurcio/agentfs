@@ -427,7 +427,8 @@ before a change outside the journal destroys bytes a record carries.
 
 Every wait for the disk takes a receipt, `tree_actor::Recorded`: proof the
 journal appended through a record, minted only by the journal (an append,
-`Durability::last()`, its readers). `Durability::make_durable(through)` and
+`Durability::last()`), so no wait names a number of its own
+choosing ([forms](forms.md#the-receipt) says what it does not prove). `Durability::make_durable(through)` and
 the deferred waits take one; `TreeActor::durable_through(open)`, which an
 FSYNC, an `msync(MS_SYNC)` and an `O_SYNC` write wait on, asks the triggers
 and gives the receipt of every record appended so far, so a chmod or a

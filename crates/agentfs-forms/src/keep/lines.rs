@@ -42,6 +42,11 @@ impl Store for Lines {
         written.clone()
     }
 
+    /// No line.
+    fn empty(&self) -> FileValue {
+        FileValue::lines(agentfs_referee::Lines::default())
+    }
+
     /// From no prior, or the file's own: bytes that only extend it take new
     /// versions after the old ones, with no diff. Any other change, and a
     /// rename over a fresh file (the replaced file's lines over the new
@@ -100,14 +105,9 @@ impl Store for Lines {
         out.delete(entry(name));
     }
 
-    /// `files/`, whole, as today: the checkout writes what differs from
-    /// `from`'s.
-    fn check_out(
-        &self,
-        _: &dyn Commit,
-        _: Option<&dyn Commit>,
-        out: &mut dyn Checkout,
-    ) -> Result<(), StoreError> {
+    /// `files/`, whole, as today: the port writes the folder of the commit
+    /// it checks out, what differs from what it holds.
+    fn check_out(&self, _: &dyn Commit, out: &mut dyn Checkout) -> Result<(), StoreError> {
         out.tree(Folder::Files)?;
         Ok(())
     }
@@ -117,7 +117,7 @@ impl Store for Lines {
         value: &FileValue,
         name: &str,
         at: &dyn Commit,
-    ) -> Result<Box<dyn Image>, StoreError> {
+    ) -> Result<Box<dyn Image + Send + Sync>, StoreError> {
         map_of(value)?;
         at.blob(entry(name))?.ok_or(StoreError::Format)
     }
@@ -347,5 +347,30 @@ mod tests {
         let mut written = Ranges::new();
         written.insert(3..9);
         assert_eq!(Lines.extent(&written), written);
+    }
+
+    /// The dispatch, not the engine, decides a value's store: a removed
+    /// name is removed by every store, a decided value is assembled by
+    /// its own kind's store, and a take's value is kept by it.
+    #[test]
+    fn the_dispatch_answers_for_every_store() {
+        use super::super::Stores;
+        let stores = Stores::new();
+        let mut laid = Laid::default();
+        stores.remove_gone("d/x", &mut laid);
+        assert_eq!(laid.1, vec!["files/d/x".to_owned()]);
+        let empty = Lines.empty();
+        assert_eq!(
+            empty.landing(),
+            &Value::Lines(agentfs_referee::Lines::default())
+        );
+        assert_eq!(
+            stores.of_value(empty.landing()).empty(),
+            empty,
+            "a lines value is assembled by lines"
+        );
+        let taken = FileValue::taken(empty.landing().clone()).unwrap();
+        assert_eq!(taken, empty);
+        assert_eq!(taken.keep(), agentfs_contracts::forms::Keep::Lines);
     }
 }

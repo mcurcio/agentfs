@@ -491,10 +491,9 @@ pub(in crate::tree_actor) fn checkout(
 ) -> Result<Oid> {
     let _timer = Timer::start(Which::Checkout);
     let mut out = ports::PrivateCheckout::new(repo, root, tree, head, previous);
-    let to = ports::GitCommit::new(repo, head)?;
-    Stores::new()
-        .store(Form::LINES.keep)
-        .check_out(&to, None, &mut out)?;
+    let blobs = ports::Blobs::default();
+    let to = ports::GitCommit::new(repo, head, &blobs)?;
+    Stores::new().check_out(&to, &mut out)?;
     out.files()
 }
 

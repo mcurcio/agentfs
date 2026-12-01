@@ -32,6 +32,10 @@ pub trait Store: Sealed {
     /// points is a form the contracts admit, though none is built).
     fn extent(&self, written: &Ranges) -> Ranges;
 
+    /// The value of a file of this store with no bytes saved yet: what an
+    /// object holds from its create until its first save.
+    fn empty(&self) -> FileValue;
+
     /// The file's value after step `event`, from the recorded bytes `after`
     /// only, never a rebuild's (R2). `event` numbers the step's new versions.
     ///
@@ -62,21 +66,21 @@ pub trait Store: Sealed {
         out: &mut dyn Entries,
     ) -> Result<(), StoreError>;
 
-    /// The file's entries for a name that is gone or moved away.
+    /// The file's entries for a name that is gone or moved away. `prior` is
+    /// the removed file's value, or this store's [`Store::empty`] where the
+    /// caller asks every store ([`Stores::remove_gone`]): a store removes
+    /// its entries for the name whatever `prior` holds, and removing
+    /// entries a commit lacks changes nothing.
     fn remove(&self, name: &str, prior: &FileValue, out: &mut dyn Entries);
 
-    /// The store's files on disk for the views (lines: the `files/`
-    /// checkout, as today), from `from`'s checkout to `to`'s.
+    /// The store's files of commit `to` on disk for the views (lines: the
+    /// `files/` checkout, as today). The port owns the checkout as it is
+    /// now and writes only what differs from it.
     ///
     /// # Errors
     ///
     /// A port's failure.
-    fn check_out(
-        &self,
-        to: &dyn Commit,
-        from: Option<&dyn Commit>,
-        out: &mut dyn Checkout,
-    ) -> Result<(), StoreError>;
+    fn check_out(&self, to: &dyn Commit, out: &mut dyn Checkout) -> Result<(), StoreError>;
 
     /// One file's bytes at a commit: a take, a sync, a rebase.
     ///
@@ -88,7 +92,7 @@ pub trait Store: Sealed {
         value: &FileValue,
         name: &str,
         at: &dyn Commit,
-    ) -> Result<Box<dyn Image>, StoreError>;
+    ) -> Result<Box<dyn Image + Send + Sync>, StoreError>;
 
     /// A value the landing rules decided, as a value of this store and the
     /// parts of its sources' bytes it is made of, in file order.
@@ -163,21 +167,21 @@ impl FileValue {
         self.kept.keep()
     }
 
-    /// A take's file as its record holds it: the decided value and the
-    /// store's record (lines: [`Kept::default`]).
+    /// A take's file: the decided value, kept by the store of its kind
+    /// with the record that store keeps of it (lines: none). A store whose
+    /// record holds more than its landing value carries it in the take
+    /// (slice DB3: `TakeRecord.kept`).
     ///
     /// # Errors
     ///
-    /// [`StoreError::OtherStore`] for a value the store cannot keep.
-    ///
-    pub fn taken(value: Value, kept: Kept) -> Result<Self, StoreError> {
-        // Each value kind is kept by its own store: lines by lines.
-        match (&value, &kept.0) {
-            (Value::Lines(_), KeptBy::Lines) => Ok(Self {
-                landing: value,
-                kept,
-            }),
-        }
+    /// [`StoreError::OtherStore`] for a value no store keeps from the value
+    /// alone.
+    pub fn taken(value: Value) -> Result<Self, StoreError> {
+        let kept = Kept(KeptBy::of(&value));
+        Ok(Self {
+            landing: value,
+            kept,
+        })
     }
 
     /// A lines value: its line map and lines' record.
@@ -190,15 +194,24 @@ impl FileValue {
 }
 
 /// A store's own record of a file beside its landing value (lines: none).
-/// Public type, private inside; slice DB2 decides what pieces keep and how
-/// it is stored.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Public type, private inside, made only here: slice DB2 decides what
+/// pieces keep and how it is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept(KeptBy);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum KeptBy {
-    #[default]
     Lines,
+}
+
+impl KeptBy {
+    /// The record of the store that keeps a value of this kind: each kind
+    /// is kept by its own store.
+    fn of(value: &Value) -> Self {
+        match value {
+            Value::Lines(_) => Self::Lines,
+        }
+    }
 }
 
 impl Kept {
@@ -227,6 +240,38 @@ impl Stores {
         match keep {
             Keep::Lines => &self.lines,
         }
+    }
+
+    /// Every store, each once.
+    fn all(&self) -> [&dyn Store; 1] {
+        [&self.lines]
+    }
+
+    /// The store that keeps a decided value of this kind: a take's file
+    /// that no source holds is assembled by it.
+    pub fn of_value(&self, value: &Value) -> &dyn Store {
+        self.store(Kept(KeptBy::of(value)).keep())
+    }
+
+    /// The entries of a name gone from a tree whose removed file's value
+    /// the caller does not hold (a commit built from the tree after the
+    /// step): every store removes its own, given its empty value.
+    pub fn remove_gone(&self, name: &str, out: &mut dyn Entries) {
+        for store in self.all() {
+            store.remove(name, &store.empty(), out);
+        }
+    }
+
+    /// Every store's files of commit `to` checked out: a tree's files may
+    /// be of any store.
+    ///
+    /// # Errors
+    ///
+    /// A store's failure.
+    pub fn check_out(&self, to: &dyn Commit, out: &mut dyn Checkout) -> Result<(), StoreError> {
+        self.all()
+            .into_iter()
+            .try_for_each(|store| store.check_out(to, out))
     }
 }
 

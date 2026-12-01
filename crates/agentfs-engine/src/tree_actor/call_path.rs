@@ -644,7 +644,7 @@ impl Recording {
             Answered::Closing(CloseStart::Decide(work)) => Some(Box::new(work)),
             Answered::Closing(CloseStart::Queued) => None,
             // No save was due at this release: nothing of the file changes.
-            Answered::Nothing(_) => return Ok(Closing::Saved(Saved::Unchanged)),
+            Answered::Nothing => return Ok(Closing::Saved(Saved::Unchanged)),
         };
         Ok(Closing::Decide(SaveToDecide {
             recording: Arc::clone(self),

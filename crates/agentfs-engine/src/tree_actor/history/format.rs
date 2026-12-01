@@ -38,7 +38,6 @@ use crate::tree_actor::stages::{Timer, Which};
 use crate::tree_actor::tree::{Tree, TreeFile};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{TreeEntry, TreeGit};
-use agentfs_contracts::forms::Form;
 use agentfs_forms::keep::{FileValue, StoreError, Stores, leaf};
 use agentfs_forms::ports::{Folder, PortError};
 use agentfs_referee::queue::Key;
@@ -69,7 +68,9 @@ pub(in crate::tree_actor) fn hashed(top: &str, name: &str) -> String {
     format!("{top}/{aa}/{bb}/{name}")
 }
 
-/// A file's bytes in a commit: `files/<aa>/<bb>/<name>`.
+/// A lines file's bytes in a commit, `files/<aa>/<bb>/<name>`, for tests
+/// that plant or read one: the engine reads them through the store.
+#[cfg(test)]
 pub(in crate::tree_actor) fn file_path(name: &str) -> String {
     hashed(Folder::Files.name(), name)
 }
@@ -209,10 +210,6 @@ pub(in crate::tree_actor) fn edits(
         });
         Ok(())
     };
-    // A name gone from `after` holds no value to ask its store: until a
-    // form other than lines is built, every removed file is lines'.
-    let gone = crate::tree_actor::tree::no_lines();
-    let removed = stores.store(Form::LINES.keep);
     let dir = |edits: &mut Vec<Edit>, path: &str, meta: &Meta| -> Result<()> {
         edits.push(Edit::Inline {
             path: dir_path(path),
@@ -246,7 +243,9 @@ pub(in crate::tree_actor) fn edits(
                 match after.names.get(name.as_str()) {
                     Some(object) => file(&mut edits, name, *object)?,
                     None if !name.is_empty() => {
-                        removed.remove(name, &gone, &mut FeedEntries::new_removing(&mut edits));
+                        // `after` no longer holds the file: every store
+                        // removes its entries for the name.
+                        stores.remove_gone(name, &mut FeedEntries::new_removing(&mut edits));
                         edits.push(Edit::Delete {
                             path: lines_path(name),
                         });
@@ -459,14 +458,15 @@ pub(in crate::tree_actor) fn lookup(repo: &TreeGit, tree: Oid, path: &str) -> Re
     Ok(Some(at))
 }
 
-/// One live file of a commit, by identity: its value and its blob; none
-/// where the commit has no live file of that identity. Three paths read,
-/// never the whole snapshot.
+/// One live file of a commit, by identity: its value and its name, which
+/// its store reads its bytes by ([`agentfs_forms::keep::Store::bytes`]);
+/// none where the commit has no live file of that identity. Two paths
+/// read, never the whole snapshot.
 pub(in crate::tree_actor) fn file_of(
     repo: &TreeGit,
     commit: Oid,
     identity: MergeFileIdentity,
-) -> Result<Option<(FileValue, Oid)>> {
+) -> Result<Option<(FileValue, String)>> {
     let commit = repo.read_commit(commit)?;
     if !message::is_envelope(&commit.message) {
         return Ok(None);
@@ -478,17 +478,14 @@ pub(in crate::tree_actor) fn file_of(
     let Some(path) = history.path()? else {
         return Ok(None);
     };
-    let (Some(lines), Some(blob)) = (
-        lookup(repo, commit.tree, &lines_path(path))?,
-        lookup(repo, commit.tree, &file_path(path))?,
-    ) else {
+    let Some(lines) = lookup(repo, commit.tree, &lines_path(path))? else {
         return Err(Error::Format);
     };
     let leaf = leaf::decode(&repo.read_blob(lines)?)?;
     if leaf.identity != identity {
         return Err(Error::Format);
     }
-    Ok(Some((leaf.value, blob)))
+    Ok(Some((leaf.value, path.to_owned())))
 }
 
 /// A record's value in `commit`: a directory's record, or a live file's

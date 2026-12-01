@@ -1472,7 +1472,7 @@ impl TreeActor {
             },
             Answered::Closing(CloseStart::Queued) => Err(self.close_failed(handle, Error::Busy)),
             // No save was due at this release: nothing of the file changes.
-            Answered::Nothing(_) => Ok(Saved::Unchanged),
+            Answered::Nothing => Ok(Saved::Unchanged),
         }
     }
 

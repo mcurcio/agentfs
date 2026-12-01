@@ -2352,13 +2352,20 @@ const STORES_ONLY: [&str; 5] = [
     "Versions::of",
 ];
 
-/// What no engine source names: a form's halves matched, which only the
-/// forms' dispatch does (`Triggers`, `Stores`).
-const DISPATCH_ONLY: [&str; 2] = ["When::", "Keep::"];
+/// The identifiers no engine source names, an alias's `use` included: a
+/// form's halves and a store's own record, which only the forms' dispatch
+/// matches or makes (`Triggers`, `Stores`). The engine passes a `Form`
+/// and asks a value's `keep()`, never naming what it holds.
+const DISPATCH_ONLY: [&str; 3] = ["When", "Keep", "Kept"];
+
+/// What no engine source writes: one store's value built, or one store
+/// picked by name, where the store of a file or a form decides.
+const ONE_STORE: [&str; 3] = ["Value::Lines", "LINES.keep", "no_lines"];
 
 /// Where the engine source `source` (its path `shown`, relative to the
-/// engine's `src`) names a call of [`STORES_ONLY`] outside [`PORTS`], or a
-/// match of [`DISPATCH_ONLY`] anywhere, in its code (comments are not read).
+/// engine's `src`) names a call of [`STORES_ONLY`] outside [`PORTS`], an
+/// identifier of [`DISPATCH_ONLY`] or a text of [`ONE_STORE`] anywhere, in
+/// its code (comments are not read).
 fn stores_problems(shown: &str, source: &str) -> Vec<String> {
     let code = crate::docs::rust_code(source);
     let only = if shown.ends_with(PORTS) {
@@ -2372,10 +2379,15 @@ fn stores_problems(shown: &str, source: &str) -> Vec<String> {
         .map(|name| format!("{shown} calls `{name}`: only the stores do, through {PORTS}"))
         .collect();
     problems.extend(
-        DISPATCH_ONLY
+        identifiers(&code)
+            .filter(|word| DISPATCH_ONLY.contains(word))
+            .map(|word| format!("{shown} names `{word}`: a form is the forms' dispatch's")),
+    );
+    problems.extend(
+        ONE_STORE
             .iter()
-            .filter(|name| code.contains(**name))
-            .map(|name| format!("{shown} matches `{name}`: a form is the forms' dispatch's")),
+            .filter(|text| code.contains(**text))
+            .map(|text| format!("{shown} writes `{text}`: the file's own store decides")),
     );
     problems
 }
@@ -2422,6 +2434,13 @@ fn a_file_value_derived_outside_the_stores_is_found() {
         "let mut versions = Versions::of(event);",
         "match form.when { When::Close => 1 }",
         "if form.keep == Keep::Lines {}",
+        // An alias is found at its `use`.
+        "use agentfs_contracts::forms::Keep as K;",
+        "fn empty(keep: Keep) -> Self { todo!() }",
+        "let kept = Kept::default();",
+        "let v = Value::Lines(Lines::default());",
+        "let removed = stores.store(Form::LINES.keep);",
+        "let gone = tree::no_lines();",
     ] {
         assert_eq!(stores_problems(builder, planted).len(), 1, "{planted}");
     }
@@ -2429,6 +2448,14 @@ fn a_file_value_derived_outside_the_stores_is_found() {
     let ports = format!("crates/agentfs-engine/src/{PORTS}");
     assert!(stores_problems(&ports, "let mut v = Versions::of(e); x.histogram(a, b)").is_empty());
     assert_eq!(stores_problems(&ports, "Keep::Lines").len(), 1);
+    // A form passed and a value's store asked are the dispatch's input.
+    assert!(
+        stores_problems(
+            builder,
+            "let s = stores.store(form.keep); stores.store(value.keep()); let k = Keeper;"
+        )
+        .is_empty()
+    );
     // A comment is not code.
     assert!(stores_problems(builder, "// a LineMap's Versions::of, When::Close\n").is_empty());
 }

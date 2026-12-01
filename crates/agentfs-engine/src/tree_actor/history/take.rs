@@ -13,13 +13,13 @@ use super::Objects;
 use super::built::{BuiltSnapshot, Owners};
 use super::format::{self, read_snapshot};
 use super::message;
+use super::ports::{Blobs, GitCommit};
 use super::refs;
 use crate::tree_actor::journal::{TAKE_CHUNK, TakeHead};
 use crate::tree_actor::stages::{Timer, Which};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{STREAMED_BLOB, TreeGit};
 use agentfs_contracts::TreeId;
-use agentfs_contracts::forms::Form;
 use agentfs_contracts::meta::Meta;
 use agentfs_forms::Part;
 use agentfs_forms::keep::{FileValue, Stores};
@@ -237,13 +237,15 @@ pub(in crate::tree_actor) fn take_bytes(
     sources: &[Oid],
 ) -> Result<TakeBytes> {
     let repo = snapshot.repo();
-    let commits: Vec<Oid> = snapshot
+    // Each blob is read once, however many commits and files hold it.
+    let blobs = Blobs::default();
+    let commits = snapshot
         .head(tree)
         .into_iter()
         .chain(sources.iter().copied())
-        .collect();
+        .map(|commit| Ok((commit, GitCommit::new(repo, commit, &blobs)?)))
+        .collect::<Result<Vec<_>>>()?;
     let mut images: Vec<Box<dyn Image + Send + Sync>> = Vec::new();
-    let mut by_blob: BTreeMap<Oid, usize> = BTreeMap::new();
     let stores = Stores::new();
     let mut out = Vec::new();
     for (identity, file) in files {
@@ -251,29 +253,21 @@ pub(in crate::tree_actor) fn take_bytes(
             continue;
         };
         let mut held = Vec::new();
-        for commit in &commits {
-            if let Some((value, blob)) = format::file_of(repo, *commit, *identity)? {
-                let at = match by_blob.get(&blob) {
-                    Some(at) => *at,
-                    None => {
-                        images.push(blob_image(repo, blob)?);
-                        by_blob.insert(blob, images.len() - 1);
-                        images.len() - 1
-                    }
-                };
-                held.push((value, at));
+        for (oid, commit) in &commits {
+            if let Some((value, name)) = format::file_of(repo, *oid, *identity)? {
+                images.push(stores.store(value.keep()).bytes(&value, &name, commit)?);
+                held.push((value, images.len() - 1));
             }
         }
         let sources: Vec<(&FileValue, &dyn Image)> = held
             .iter()
             .map(|(value, at)| (value, &*images[*at] as &dyn Image))
             .collect();
-        // Every file of one identity has one store; a file no source holds
-        // is lines' (a decided value with no line).
-        let keep = held
-            .first()
-            .map_or(Form::LINES.keep, |(value, _)| value.keep());
-        let (_, parts) = stores.store(keep).assemble(&file.value, &sources)?;
+        // The decided value's kind names its store, whether or not a source
+        // holds the file.
+        let (_, parts) = stores
+            .of_value(&file.value)
+            .assemble(&file.value, &sources)?;
         out.push(
             parts
                 .into_iter()

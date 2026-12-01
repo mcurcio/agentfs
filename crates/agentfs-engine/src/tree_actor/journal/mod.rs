@@ -1337,6 +1337,27 @@ mod tests {
         seal(past, 2).unwrap();
     }
 
+    /// The compactor's wait is no back door around the receipt: whatever
+    /// built point it names, it waits until every record appended is
+    /// durable, and proves no more than the mark it reached.
+    #[test]
+    fn the_compactors_wait_covers_every_record_appended() {
+        let (_tmp, dir, mut journal) = journal_of(1 << 20);
+        let (record, tail) = call(1, 7, b"x");
+        journal.append(&record, &tail).unwrap();
+        let port = JournalCompaction::new(dir, Arc::clone(journal.durability()), None);
+        port.wait_durable(RecordNo::new(1)).unwrap();
+        for seq in 2..=3 {
+            let (record, tail) = call(seq, 7, b"x");
+            journal.append(&record, &tail).unwrap();
+        }
+        let durable = port.wait_durable(RecordNo::new(1)).unwrap();
+        assert_eq!(journal.durability().mark(), RecordNo::new(3));
+        assert_eq!(durable.through(), RecordNo::new(1));
+        let durable = port.wait_durable(RecordNo::new(9)).unwrap();
+        assert_eq!(durable.through(), RecordNo::new(3));
+    }
+
     #[test]
     fn frames_round_trip_and_compaction_keeps_the_salt_and_live_tails() {
         let (_tmp, dir, mut journal) = journal_of(1);

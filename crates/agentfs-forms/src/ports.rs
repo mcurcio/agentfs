@@ -116,7 +116,7 @@ pub trait Commit {
     /// # Errors
     ///
     /// The store's read.
-    fn blob(&self, at: Place<'_>) -> PortResult<Option<Box<dyn Image>>>;
+    fn blob(&self, at: Place<'_>) -> PortResult<Option<Box<dyn Image + Send + Sync>>>;
 }
 
 /// A tree's private checkout, written for the views.

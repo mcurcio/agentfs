@@ -72,8 +72,9 @@ the compiler lists every match that must answer it.
 `TriggerState` or `Due` (a check in `agentfs-repo`). It keeps one state per
 write-open, made at its first ask from the object's form. Every call asks
 there at its event's moment and hands the `Due` straight to `record_due`, the
-one consumer: `Nothing` appends nothing and answers the receipt of what is
-appended; `Save` begins RELEASE's close (its `CloseBegun` record first), the
+one consumer: `Nothing` appends nothing and mints no receipt, so a write's
+ask takes no lock beyond the actor's and copies nothing of its writer;
+`Save` begins RELEASE's close (its `CloseBegun` record first), the
 only way a close begins. A save due anywhere but a release is refused
 (`Error::Invalid`). The calls' bytes and errnos are those of the engine before
 forms: a golden text of a volume's history and journal
@@ -84,14 +85,21 @@ conformance trace (`crates/agentfs-conformance/tests/baseline.txt`) holds them.
 
 `tree_actor::Recorded` is proof the journal appended through a record. Its
 field is private and only the journal mints one: an append
-(`journal_record`, `append_record`), `Durability::last()` (the last record
-appended), and the journal's readers for records an earlier process appended
-(the compactor's and the builder's built point). Every wait for the disk takes
-one: `Durability::make_durable(through)`, the deferred waits behind
+(`journal_record`, `append_record`), and `Durability::last()` (the last record
+appended, records an earlier process appended among them). Every wait for
+the disk takes one: `Durability::make_durable(through)`, the deferred waits behind
 `durable_then` and `durable_all_then`, and `TreeActor::durable_through(open)`,
 which asks `synced` and gives the receipt of every record appended so far.
-So no call can wait for a record the journal does not hold, and the
-compiler holds it ([recording comes first](../guarantees.md#recording-comes-first)).
+The compactor's wait for its built point waits on `Durability::last()` and
+proves the built point durable, so it is no way to wait on less.
+
+What the compiler holds is narrow: no call can wait on a record number of
+its own choosing, lower than what it must cover. It does not prove that a
+call appended its own record: a call that skipped its append still gets
+`Durability::last()`'s receipt, and `make_durable` clamps any wait to the
+last record appended, as it did before the receipt. That a change is
+appended before its call returns is held by the call paths and their tests
+([recording comes first](../guarantees.md#recording-comes-first)).
 
 An append fails with a `RecordError`: `Stopped`, `TooLarge` or `Io`, an
 `ENOSPC` among them; the call answers `Error::Stopped`, `Error::TooLarge` or
@@ -100,15 +108,19 @@ An append fails with a `RecordError`: `Stopped`, `TooLarge` or `Io`, an
 ## The stores
 
 `Store` is how history keeps a file, one implementation per `Keep`; `Lines` is
-every tracked file's. `Stores::store(keep)` is the one dispatch. A store
+every tracked file's. `Stores` is the one dispatch: `store(keep)` for a
+value's or a form's store, `of_value` for the store of a decided value's
+kind, `remove_gone` for a name gone from a tree (every store removes its
+entries for it) and `check_out`, every store's files of a commit. A store
 answers for one file:
 
 | Method | What it does |
 |---|---|
 | `derive(event, prior, after, changed, diff)` | The file's value after step `event`, from the recorded bytes `after` alone: what the workload saved wins over a rebuild. `prior` is `Fresh` (none, or another store's), `Same` (the file's own value and bytes) or `Replaced` (a rename over a fresh file: the replaced file's); `changed` is `Appended`, `Ranges` or `Unknown` |
+| `empty()` | The value of a file with no bytes saved: what an object holds from its create to its first save |
 | `lay_out(name, value, after, entries)` | The file's entries in a commit, through the `Entries` port |
-| `remove(name, prior, entries)` | The entries of a name that is gone |
-| `check_out(to, from, checkout)` | The store's files in a tree's private checkout |
+| `remove(name, prior, entries)` | The entries of a name that is gone, whatever `prior` holds |
+| `check_out(to, checkout)` | The store's files of commit `to` in a tree's private checkout; the port owns what the checkout holds now and writes only what differs |
 | `bytes(value, name, commit)` | One file's bytes at a commit |
 | `assemble(decided, sources)` | A value the landing rules decided, as the parts of its sources' bytes it is made of, in file order |
 | `extent(written)` | The bytes a point copies for these written ranges |
@@ -123,8 +135,10 @@ are.
 
 A `FileValue` is a file's value: the landing value the rules judge
 (`landing()`, an `agentfs_referee::Value`) and the store's own record
-(`Kept`, none for lines), both private inside. `FileValue::taken` makes one
-from a take's decided value. `keep::leaf` is the one codec of a file's
+(`Kept`, none for lines), both private inside; only the forms crate makes a
+`Kept`. `FileValue::taken` makes one from a take's decided value, kept by
+the store of the value's kind (slice DB3 carries a record that holds more
+than the value in the take). `keep::leaf` is the one codec of a file's
 `lines/` leaf for every store: `[identity, line map, meta]` for lines, today's
 bytes; any other store adds a fourth element naming it.
 
@@ -135,12 +149,19 @@ area's `align/`), `FeedEntries` (a layout fed to the batch's packer, each blob
 once), `GitCommit` (a commit read back, each blob once by its id) and
 `PrivateCheckout` (a tree's checkout under `trees/<tree>/`). The builder
 derives every create, symlink, save, replace and rename over a fresh file
-through `Stores`, a prior of another store being `Fresh`; History lays out,
-reads (`read_snapshot`, `file_of`) and checks out through it; a take's bytes
-are its store's `assemble`; R6.1 asks `Value::shows_the_same`. A check in
+through `Stores`, a prior of another store being `Fresh`; an object with no
+save holds its form's store's `empty` value. History lays out and removes
+(`remove_gone`) and checks out (`Stores::check_out`) through it; a take
+reads each source file's bytes with its store's `bytes` (`file_of` gives
+the value and the name, never a blob), and its parts are the decided
+value's store's `assemble`; R6.1 asks `Value::shows_the_same`. A check in
 `agentfs-repo` refuses any engine source but the ports that names `LineMap`,
 `.histogram(`, `align_bytes_with`, `agentfs_lines::pieces` or `Versions::of`
-in its code, and any that names `When::` or `Keep::`. A lines file runs the
+in its code; any that names the identifier `When`, `Keep` or `Kept` (an
+alias's `use` included); and any that writes `Value::Lines`, `LINES.keep`
+or `no_lines`. A take does not yet ask Rules for the form of a name it adds
+or moves (`TakeRecord.forms` stays empty): with lines the only form, every
+answer is lines. A lines file runs the
 alignments it ran before the stores (`forms_stores`, by
 `tree_actor::alignments`, a count of test builds), and its history keeps the
 bytes of the golden texts above.

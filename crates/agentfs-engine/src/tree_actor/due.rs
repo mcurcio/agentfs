@@ -19,9 +19,15 @@ use super::stages::{Hold, section};
 use super::{Error, Recorded, Result, TreeActor};
 
 /// What [`TreeActor::record_due`] did.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "every answer is matched at once by its caller; boxing a close would allocate at every release"
+)]
 pub(in crate::tree_actor) enum Answered {
-    /// Nothing new was due: the call waits on what is appended.
-    Nothing(Recorded),
+    /// Nothing new was due. A call that waits for the disk takes the
+    /// receipt of what is appended ([`TreeActor::durable_through`]); no
+    /// other call mints one, so a write's ask costs no lock.
+    Nothing,
     /// `Due::Save`: the close begun, as RELEASE has always begun it; its
     /// `CloseBegun` record is its receipt.
     Closing(CloseStart),
@@ -43,30 +49,41 @@ impl Asking {
     }
 }
 
-/// Whose due step it is: the write-open a save closes (a release's only),
-/// and the writer whose call made it due.
-struct DueOf<'a> {
+/// Whose due step it is: the write-open a save closes (a release's only).
+/// A point (slice DB2) adds the writer whose call made it due.
+struct DueOf {
     handle: Option<u64>,
-    #[expect(
-        dead_code,
-        reason = "a point (slice DB2) names the writer whose call made it due"
-    )]
-    by: &'a WriterAt,
 }
 
 impl TreeActor {
-    /// Write-open `handle`'s trigger state, made from its object's form at
-    /// its first ask, with the open's object and writer.
-    fn open_state(&mut self, handle: u64) -> Result<(u64, WriterAt)> {
-        let h = self.handles.get(&handle).ok_or(Error::NotFound)?;
-        let (tree, object, by) = (h.tree, h.object, h.by.clone());
-        if !self.asking.opens.contains_key(&handle) {
-            let form = self.tree(tree)?.form_of(object).unwrap_or(Form::LINES);
-            self.asking
-                .opens
-                .insert(handle, TriggerState::new(form.when));
+    /// Makes write-open `handle`'s trigger state from its object's form at
+    /// its first ask. Allocates nothing once made: a write asks on every
+    /// call.
+    fn open_state(&mut self, handle: u64) -> Result<()> {
+        if self.asking.opens.contains_key(&handle) {
+            return Ok(());
         }
-        Ok((object, by))
+        let h = self.handles.get(&handle).ok_or(Error::NotFound)?;
+        let (tree, object) = (h.tree, h.object);
+        let form = self.tree(tree)?.form_of(object).unwrap_or(Form::LINES);
+        self.asking
+            .opens
+            .insert(handle, TriggerState::new(form.when));
+        Ok(())
+    }
+
+    /// Asks `ask` of write-open `handle`'s state, with its object and the
+    /// open's writer borrowed, never copied.
+    fn due_of(
+        &mut self,
+        handle: u64,
+        ask: impl FnOnce(&Triggers, &mut TriggerState, u64, &WriterAt) -> Due,
+    ) -> Result<Due> {
+        self.open_state(handle)?;
+        let h = self.handles.get(&handle).ok_or(Error::NotFound)?;
+        let Asking { triggers, opens } = &mut self.asking;
+        let state = opens.get_mut(&handle).ok_or(Error::NotFound)?;
+        Ok(ask(triggers, state, h.object, &h.by))
     }
 
     /// Asks `ask` of write-open `handle`'s state and records what it
@@ -76,17 +93,8 @@ impl TreeActor {
         handle: u64,
         ask: impl FnOnce(&Triggers, &mut TriggerState, u64, &WriterAt) -> Due,
     ) -> Result<Answered> {
-        let (object, by) = self.open_state(handle)?;
-        let Asking { triggers, opens } = &mut self.asking;
-        let state = opens.get_mut(&handle).ok_or(Error::NotFound)?;
-        let due = ask(triggers, state, object, &by);
-        self.record_due(
-            DueOf {
-                handle: None,
-                by: &by,
-            },
-            due,
-        )
+        let due = self.due_of(handle, ask)?;
+        self.record_due(DueOf { handle: None }, due)
     }
 
     /// Asks `ask` of every write-open's state that `which` selects, in
@@ -170,21 +178,12 @@ impl TreeActor {
             .handles
             .iter()
             .any(|(other, o)| *other != handle && o.tree == tree && o.object == object);
-        let (object, by) = self.open_state(handle)?;
-        let Asking { triggers, opens } = &mut self.asking;
-        let state = opens.get_mut(&handle).ok_or(Error::NotFound)?;
-        let due = triggers.closed(
-            state,
-            &Closed {
-                object,
-                by: &by,
-                last,
-            },
-        );
+        let due = self.due_of(handle, |triggers, state, object, by| {
+            triggers.closed(state, &Closed { object, by, last })
+        })?;
         self.record_due(
             DueOf {
                 handle: Some(handle),
-                by: &by,
             },
             due,
         )
@@ -205,7 +204,7 @@ impl TreeActor {
             |_, of| of == object,
             |triggers, state, object, _| triggers.unlinked(state, &Unlinked { object, by }),
         )?;
-        self.last_answer(answers, by)
+        self.last_answer(answers)
     }
 
     /// After a rename of `object`'s name took effect, before the call
@@ -223,7 +222,7 @@ impl TreeActor {
             |_, of| of == object,
             |triggers, state, object, _| triggers.renamed(state, &Renamed { object, by }),
         )?;
-        self.last_answer(answers, by)
+        self.last_answer(answers)
     }
 
     /// At a fork of `tree`, before its base is recorded: every state of
@@ -275,18 +274,18 @@ impl TreeActor {
     /// [`Error::NotFound`] for no such open.
     pub fn durable_through(&mut self, open: u64) -> Result<Recorded> {
         match self.on_synced(open)? {
-            Answered::Nothing(recorded) => Ok(recorded),
+            Answered::Nothing => Ok(self.durability().last()),
             // `record_due` begins a close only for a release.
             Answered::Closing(_) => Err(Error::Invalid),
         }
     }
 
-    /// Of several answers to one event, the one the call waits on: the
-    /// last, or what is appended when no state was asked.
-    fn last_answer(&mut self, answers: Vec<Answered>, by: &WriterAt) -> Result<Answered> {
+    /// Of several answers to one event, the one the call acts on: the
+    /// last, or `Nothing` when no state was asked.
+    fn last_answer(&mut self, answers: Vec<Answered>) -> Result<Answered> {
         match answers.into_iter().last() {
             Some(answer) => Ok(answer),
-            None => self.record_due(DueOf { handle: None, by }, Due::Nothing),
+            None => self.record_due(DueOf { handle: None }, Due::Nothing),
         }
     }
 
@@ -297,9 +296,9 @@ impl TreeActor {
     ///
     /// [`Error::Invalid`] for a save due where no release is; as
     /// [`TreeActor::close_begin`] for a save.
-    fn record_due(&mut self, of: DueOf<'_>, due: Due) -> Result<Answered> {
+    fn record_due(&mut self, of: DueOf, due: Due) -> Result<Answered> {
         match due {
-            Due::Nothing => Ok(Answered::Nothing(self.durability().last())),
+            Due::Nothing => Ok(Answered::Nothing),
             Due::Save => match of.handle {
                 Some(handle) => self.close_begin(handle).map(Answered::Closing),
                 None => Err(Error::Invalid),

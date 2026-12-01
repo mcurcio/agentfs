@@ -47,10 +47,13 @@ impl RecordNo {
 }
 
 /// Proof the journal appended through a record: what every durability wait
-/// takes. Minted only in `tree_actor::journal` (by an append, by
-/// [`Durability::last`], and by the journal's readers for records an
-/// earlier process appended), so a wait can only name a record that is in
-/// the journal: principle 1, by visibility (docs/library/forms.md).
+/// takes. Minted only in `tree_actor::journal` (by an append and by
+/// [`Durability::last`], which covers what an earlier process appended),
+/// so no call can name a number of its own
+/// choosing, lower than what it must wait for (docs/library/forms.md). It
+/// does not prove the call appended its own record: a call that skipped
+/// its append still gets [`Durability::last`]'s, and `make_durable` clamps
+/// any wait to what is appended, as it did before the receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Recorded(RecordNo);
 

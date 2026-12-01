@@ -55,7 +55,7 @@ use std::sync::{Mutex, PoisonError, mpsc};
 
 use serde::{Deserialize, Serialize};
 
-use super::durable::{Durability, DurableError, RecordNo, Recorded};
+use super::durable::{Durability, DurableError, RecordNo};
 use super::fold::{Folded, fold};
 use super::segment::{FramePos, Segment, carry_name};
 use super::{
@@ -240,6 +240,14 @@ pub(super) fn write_first(dir: &Path, checkpoint: &Checkpoint) -> io::Result<()>
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::tree_actor) struct Durable {
     through: RecordNo,
+}
+
+#[cfg(test)]
+impl Durable {
+    /// The point it proves durable.
+    pub(in crate::tree_actor) fn through(&self) -> RecordNo {
+        self.through
+    }
 }
 
 /// The bytes each segment holds at or below a fold's point, by the
@@ -634,7 +642,14 @@ impl JournalCompaction {
         self.gate.is_some()
     }
 
-    /// Every record at or below `through` made durable (group commit).
+    /// Every record appended so far made durable (group commit), with the
+    /// proof that `through`, the compactor's built point, is: the point it
+    /// asked for, or the mark reached where `through` names a record not
+    /// appended. It waits on [`Durability::last`], never on `through`, so
+    /// no caller can use it to wait on less than the journal holds: a
+    /// durability wait takes only a receipt the journal minted. It may lead
+    /// an fsync of records appended past the built point; group commit
+    /// shares it with any writer's.
     ///
     /// # Errors
     ///
@@ -643,9 +658,10 @@ impl JournalCompaction {
         &self,
         through: RecordNo,
     ) -> std::result::Result<Durable, DurableError> {
-        // The compactor's built point: records an earlier batch read back.
-        self.durability.make_durable(Recorded::new(through))?;
-        Ok(Durable { through })
+        let mark = self.durability.make_durable(self.durability.last())?;
+        Ok(Durable {
+            through: through.min(mark),
+        })
     }
 
     /// The recovery fold (`journal::fold`) over the published checkpoint,

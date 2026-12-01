@@ -18,8 +18,8 @@ use super::{Error, Result};
 use agentfs_contracts::forms::Form;
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::parent_of;
-use agentfs_forms::keep::{FileValue, Kept};
-use agentfs_referee::{EventNumber, Lines, MergeFileIdentity, NameHistory, queue};
+use agentfs_forms::keep::{FileValue, Stores};
+use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, queue};
 
 /// A built file's map and, once built, its blob. A new map is a new value,
 /// so a blob found once holds for as long as the map is shared, and for
@@ -1672,16 +1672,17 @@ pub(super) struct TreeFile {
 }
 
 impl TreeFile {
-    /// A file with no bytes and no lines: an object with no saved state.
-    fn empty() -> Self {
-        Self::fresh(FileMap::empty())
+    /// A file of form `form` with no bytes: an object with no saved state.
+    fn empty(form: Form) -> Self {
+        Self::fresh(FileMap::empty(), form)
     }
 
-    /// `map`'s bytes with no lines yet.
-    pub(super) fn fresh(map: FileMap) -> Self {
+    /// `map`'s bytes in form `form`, with no value derived yet: its store's
+    /// empty value.
+    pub(super) fn fresh(map: FileMap, form: Form) -> Self {
         Self {
             bytes: map.into(),
-            value: no_lines(),
+            value: Stores::new().store(form.keep).empty(),
         }
     }
 
@@ -1693,15 +1694,6 @@ impl TreeFile {
             value: self.value.clone(),
         }
     }
-}
-
-/// A lines value with no line: what an empty file's store keeps.
-pub(super) fn no_lines() -> FileValue {
-    FileValue::taken(
-        agentfs_referee::Value::Lines(Lines::default()),
-        Kept::default(),
-    )
-    .unwrap_or_else(|_| unreachable!("lines keep a lines value"))
 }
 
 /// The builder's state of one tree: its shape, its files (bytes and value)
@@ -1727,7 +1719,8 @@ impl Tree {
     /// Adds an object that has no name and no saved state.
     pub(super) fn add_anonymous(&mut self, object: u64, meta: Meta, at_ns: u64) {
         self.shape.add_anonymous(object, meta, at_ns);
-        self.files.insert(object, Arc::new(TreeFile::empty()));
+        let form = self.form(object);
+        self.files.insert(object, Arc::new(TreeFile::empty(form)));
     }
 
     pub(super) fn drop_object(&mut self, object: u64) {
@@ -1771,7 +1764,7 @@ impl Tree {
             let fresh = history.head_version()?.over.is_none();
             self.shape.names.insert(path.into(), file.object, UNSEALED);
             let bytes = map(id, file.object, path)?;
-            let value = FileValue::taken(file.value, Kept::default())?;
+            let value = FileValue::taken(file.value)?;
             self.files
                 .insert(file.object, Arc::new(TreeFile { bytes, value }));
             let times = self
@@ -2217,7 +2210,9 @@ mod tests {
                         );
                         for (o, map) in maps {
                             match map {
-                                Some(map) => tree.files.insert(o, Arc::new(TreeFile::fresh(map))),
+                                Some(map) => tree
+                                    .files
+                                    .insert(o, Arc::new(TreeFile::fresh(map, tree.form(o)))),
                                 None => tree.files.remove(&o),
                             };
                         }

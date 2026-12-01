@@ -217,14 +217,19 @@ impl Image for Shared {
 
 /// A commit read back through Git: each blob read once by its id, however
 /// many places name it.
+/// The blobs read through [`GitCommit`]s, each read once by its id however
+/// many commits and files hold it.
+#[derive(Default)]
+pub(in crate::tree_actor) struct Blobs(RefCell<BTreeMap<Oid, Arc<dyn Image + Send + Sync>>>);
+
 pub(in crate::tree_actor) struct GitCommit<'a> {
     repo: &'a TreeGit,
     tree: Oid,
-    images: RefCell<BTreeMap<Oid, Arc<dyn Image + Send + Sync>>>,
+    images: &'a Blobs,
 }
 
 impl<'a> GitCommit<'a> {
-    /// `commit` of `repo`.
+    /// `commit` of `repo`, its blobs read once into `images`.
     ///
     /// # Errors
     ///
@@ -232,30 +237,34 @@ impl<'a> GitCommit<'a> {
     pub(in crate::tree_actor) fn new(
         repo: &'a TreeGit,
         commit: Oid,
+        images: &'a Blobs,
     ) -> crate::tree_actor::Result<Self> {
         Ok(Self {
             repo,
             tree: repo.read_commit(commit)?.tree,
-            images: RefCell::new(BTreeMap::new()),
+            images,
         })
     }
 
-    fn read(&self, at: Place<'_>) -> crate::tree_actor::Result<Option<Box<dyn Image>>> {
+    fn read(
+        &self,
+        at: Place<'_>,
+    ) -> crate::tree_actor::Result<Option<Box<dyn Image + Send + Sync>>> {
         let Some(oid) = format::lookup(self.repo, self.tree, &place_path(at))? else {
             return Ok(None);
         };
-        if let Some(image) = self.images.borrow().get(&oid) {
+        if let Some(image) = self.images.0.borrow().get(&oid) {
             return Ok(Some(Box::new(Shared(Arc::clone(image)))));
         }
         let image: Arc<dyn Image + Send + Sync> =
             Arc::from(super::take::blob_image(self.repo, oid)?);
-        self.images.borrow_mut().insert(oid, Arc::clone(&image));
+        self.images.0.borrow_mut().insert(oid, Arc::clone(&image));
         Ok(Some(Box::new(Shared(image))))
     }
 }
 
 impl Commit for GitCommit<'_> {
-    fn blob(&self, at: Place<'_>) -> PortResult<Option<Box<dyn Image>>> {
+    fn blob(&self, at: Place<'_>) -> PortResult<Option<Box<dyn Image + Send + Sync>>> {
         self.read(at).map_err(PortError::new)
     }
 }
@@ -338,6 +347,7 @@ mod tests {
     use agentfs_forms::keep::{StoreError, Stores};
 
     use super::*;
+    use crate::tree_actor::recording::FileMap;
     use crate::tree_git::TreeEntry;
 
     /// A tree holding `blob` at the slash-separated `path`, folders made on
@@ -367,16 +377,17 @@ mod tests {
         let blob = repo.write_blob(b"one\ntwo\n").unwrap();
         let tree = tree_with(&repo, &format::file_path("d/a"), blob);
         let commit = repo.write_commit(tree, &[], "c").unwrap();
-        let at = GitCommit::new(&repo, commit).unwrap();
-        let value = crate::tree_actor::tree::no_lines();
+        let blobs = Blobs::default();
+        let at = GitCommit::new(&repo, commit, &blobs).unwrap();
+        let value = TreeFile::fresh(FileMap::empty(), Form::LINES).value;
         let stores = Stores::new();
-        let store = stores.store(Form::LINES.keep);
+        let store = stores.store(value.keep());
         let image = store.bytes(&value, "d/a", &at).unwrap();
         let mut buf = vec![0; 8];
         assert_eq!(image.read_at(&mut buf, 0).unwrap(), 8);
         assert_eq!(buf, b"one\ntwo\n");
         store.bytes(&value, "d/a", &at).unwrap();
-        assert_eq!(at.images.borrow().len(), 1);
+        assert_eq!(blobs.0.borrow().len(), 1);
         assert!(matches!(
             store.bytes(&value, "d/missing", &at),
             Err(StoreError::Format)
