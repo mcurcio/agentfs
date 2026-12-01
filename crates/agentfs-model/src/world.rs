@@ -31,9 +31,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::calls::{
-    CallError, Caller, Client, EntryCollision, HandleId, History, Recorded, RecordedCall, Shown,
-    ShownCollision, Took, TreeCalls, TreeId, TxnId, gather_collisions, gather_entry_collisions,
-    out_of_scope, shown_entries,
+    CallError, Caller, Client, EntryCollision, GroupShown, HandleId, History, Recorded,
+    RecordedCall, Shown, ShownCollision, Took, TreeCalls, TreeId, TxnId, gather_collisions,
+    gather_entry_collisions, out_of_scope, shown_entries,
 };
 use crate::content::{self, Content, Edit, Layout, Line, PATHS, UNBORN};
 use crate::entries::{self, Entries, Meta, Raw, Writes};
@@ -3076,12 +3076,41 @@ impl World {
                     }
                 }),
         );
+        // Rule 16: none until a group call was made.
+        let groups = if self.groups.used {
+            self.live_trees()
+                .into_iter()
+                .map(|t| (t, self.shown_groups(t)))
+                .filter(|(_, g)| !g.is_empty())
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Shown {
             trees,
             entries,
             collisions,
             entry_collisions,
+            groups,
         }
+    }
+
+    /// Tree `t`'s groups as its head holds them: each with a point.
+    fn shown_groups(&self, t: TreeId) -> BTreeMap<String, GroupShown> {
+        let raw = self.group_raw(&self.head(t));
+        groups::GROUPS
+            .into_iter()
+            .filter_map(|g| {
+                let p = groups::Point::read(&raw, g)?;
+                Some((
+                    g.to_string(),
+                    GroupShown {
+                        writer: p.writer,
+                        members: p.members,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Tree `t`'s entries as [`Shown::entries`] keeps them.
@@ -3360,6 +3389,62 @@ impl TreeCalls for World {
         let e = World::entries(self, &self.head(t));
         Ok(e.files.into_values().chain(e.dirs).collect())
     }
+
+    fn open_member(&mut self, c: &Caller, path: &str) -> Result<HandleId, CallError> {
+        if groups::of(path).is_none() {
+            return Err(CallError::new(format!("{path} is no group's name")));
+        }
+        Ok(World::open_member(self, &client_of(c), path))
+    }
+
+    fn member_write(&mut self, h: HandleId, at: u64, bytes: &[u8]) -> Result<(), CallError> {
+        World::member_write(self, h, at as usize, bytes);
+        Ok(())
+    }
+
+    fn member_truncate(&mut self, h: HandleId, len: u64) -> Result<(), CallError> {
+        World::member_truncate(self, h, len as usize);
+        Ok(())
+    }
+
+    fn member_fsync(&mut self, h: HandleId) -> Result<(), CallError> {
+        World::member_fsync(self, h);
+        Ok(())
+    }
+
+    fn close_member(&mut self, h: HandleId) -> Result<(), CallError> {
+        World::close_member(self, h);
+        Ok(())
+    }
+
+    fn unlink_member(&mut self, c: &Caller, path: &str) -> Result<(), CallError> {
+        let client = client_of(c);
+        let errno = self.unlink_member_errno(&client, path);
+        World::unlink_member(self, &client, path);
+        errno.map_or(Ok(()), |n| Err(errno_error("unlink", path, n)))
+    }
+
+    fn rename_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        let client = client_of(c);
+        let errno = self.rename_member_errno(&client, from, to);
+        let _ = World::rename_member(self, &client, from, to);
+        errno.map_or(Ok(()), |n| Err(errno_error("rename", from, n)))
+    }
+
+    fn link_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        let client = client_of(c);
+        let errno = self.link_member_errno(&client, from, to);
+        let _ = World::link(self, &client, from, to);
+        Err(errno_error("link", from, errno))
+    }
+}
+
+/// A group call's failure, as a program reads it.
+fn errno_error(what: &str, path: &str, errno: i32) -> CallError {
+    CallError {
+        errno: Some(errno),
+        message: format!("{what} of {path}: errno {errno}"),
+    }
 }
 
 /// The model's own history, for [`crate::calls::replay`] driving a world: its
@@ -3377,6 +3462,10 @@ impl History<World> for ModelHistory {
 
     fn head(&mut self, w: &World, t: TreeId) -> Result<(String, usize), CallError> {
         Ok(w.head_shape(t))
+    }
+
+    fn group(&mut self, w: &World, t: TreeId, g: &str) -> Result<Option<GroupShown>, CallError> {
+        Ok(w.shown_groups(t).remove(g))
     }
 }
 

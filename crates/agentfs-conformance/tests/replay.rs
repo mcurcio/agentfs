@@ -516,3 +516,42 @@ fn finding_51_a_sync_after_a_lost_save_fast_forwards() {
     assert_eq!(w.take_next(TreeId::new(1)).unwrap(), Took::Waiting);
     passes(&w);
 }
+
+/// Rule 16 on the library: a rollback transaction's point at its journal's
+/// unlink, a WAL commit's at its fsync, another writer's point first, and a
+/// crash with a hot journal, whose restart records the journal beside its
+/// database. Each group compared after every call, model and library.
+#[test]
+fn group_points_replay_the_same_on_the_library() {
+    let mut w = world();
+    let m2 = Client::Root("m2".into());
+    let db = w.open_member(&m1(), "q.db");
+    let j = w.open_member(&m1(), "q.db-journal");
+    w.member_write(j, 0, b"old");
+    w.member_fsync(j);
+    w.member_write(db, 0, b"new1");
+    w.member_fsync(db);
+    w.close_member(j);
+    w.unlink_member(&m1(), "q.db-journal");
+    let other = w.open_member(&m2, "q.db");
+    w.member_write(other, 4, b"m2");
+    w.close_member(other);
+    let r = w.open_member(&m1(), "r.db");
+    let wal = w.open_member(&m1(), "r.db-wal");
+    w.member_write(wal, 0, b"frame");
+    w.member_fsync(wal);
+    assert!(w.rename_member(&m1(), "r.db-wal", "a").is_err(), "EXDEV");
+    let j = w.open_member(&m1(), "q.db-journal");
+    w.member_write(j, 0, b"hot");
+    w.member_fsync(j);
+    w.member_write(db, 0, b"half");
+    World::crash(&mut w);
+    let _ = r;
+    let calls = w
+        .trace()
+        .iter()
+        .filter(|r| matches!(r.call, RecordedCall::Group(_)))
+        .count();
+    assert!(calls > 10, "group calls are recorded: {calls}");
+    passes(&w);
+}

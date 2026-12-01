@@ -74,9 +74,9 @@ jobs:
           AGENTFS_MODEL_SWEEP: ${{ env.SWEEP }}
       - run: cargo build --locked -p agentfs-conformance --bin phase1-replay
       - name: replay on a fresh model
-        run: target/debug/phase1-replay model "$RUNNER_TEMP/traces" --min-scenarios 94 --min-seeds "$MIN_SEEDS"
+        run: target/debug/phase1-replay model "$RUNNER_TEMP/traces" --min-scenarios 103 --min-seeds "$MIN_SEEDS"
       - name: replay on the library
-        run: target/debug/phase1-replay library "$RUNNER_TEMP/traces" --min-scenarios 94 --min-seeds "$MIN_SEEDS"
+        run: target/debug/phase1-replay library "$RUNNER_TEMP/traces" --min-scenarios 103 --min-seeds "$MIN_SEEDS"
       - run: cargo build --locked -p agentfs-cli --features failpoints
       # As root: the model's entries are root's, and the harness chowns.
       - name: replay on mounts

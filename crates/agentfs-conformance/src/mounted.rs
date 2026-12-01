@@ -696,6 +696,74 @@ impl TreeCalls for Mounted {
             })
             .collect()
     }
+
+    /// `open(2)` with `O_CREAT | O_RDWR`: the view makes or opens the member
+    /// on its group's worker.
+    fn open_member(&mut self, c: &Caller, path: &str) -> Result<RawFd, CallError> {
+        let file = c_path(&self.at(c, path))?;
+        // SAFETY: `file` is a valid C string; the mode argument is read for O_CREAT.
+        let fd = unsafe {
+            libc::open(
+                file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR,
+                0o644 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(last_error("open"));
+        }
+        self.opens.insert(fd, c.clone());
+        self.settle()?;
+        Ok(fd)
+    }
+
+    fn member_write(&mut self, fd: RawFd, at: u64, bytes: &[u8]) -> Result<(), CallError> {
+        // SAFETY: `fd` is an open this harness holds; `bytes` is valid for its length.
+        let n = unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), at as libc::off_t) };
+        if n < 0 {
+            return Err(last_error("pwrite"));
+        }
+        if n as usize != bytes.len() {
+            return Err(CallError::new(format!(
+                "pwrite wrote {n} of {}",
+                bytes.len()
+            )));
+        }
+        self.settle()
+    }
+
+    fn member_truncate(&mut self, fd: RawFd, len: u64) -> Result<(), CallError> {
+        // SAFETY: `fd` is an open this harness holds.
+        if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+            return Err(last_error("ftruncate"));
+        }
+        self.settle()
+    }
+
+    fn member_fsync(&mut self, fd: RawFd) -> Result<(), CallError> {
+        // SAFETY: `fd` is an open this harness holds.
+        if unsafe { libc::fsync(fd) } != 0 {
+            return Err(last_error("fsync"));
+        }
+        self.settle()
+    }
+
+    fn close_member(&mut self, fd: RawFd) -> Result<(), CallError> {
+        self.close_fd(fd)
+    }
+
+    fn unlink_member(&mut self, c: &Caller, path: &str) -> Result<(), CallError> {
+        TreeCalls::unlink(self, c, path)
+    }
+
+    fn rename_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        TreeCalls::rename(self, c, from, to)
+    }
+
+    fn link_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        std::fs::hard_link(self.at(c, from), self.at(c, to)).map_err(|e| io_fail("link", &e))?;
+        self.settle()
+    }
 }
 
 impl crate::Objects for Mounted {

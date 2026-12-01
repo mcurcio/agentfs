@@ -289,6 +289,9 @@ impl Invariants {
                     self.close_in_oracle(h)?;
                 }
             }
+            // Rule 16: a member is no tracked file of the oracle's; the replay
+            // compares each group's points (`Shown::groups`).
+            RecordedCall::Group(_) => {}
             RecordedCall::OutOfScope(why) => return Err(format!("out of scope: {why}")),
         }
         Ok(())
@@ -977,6 +980,30 @@ mod tests {
                 .get(&t)
                 .map(|f| f.keys().map(|p| (p.clone(), Meta::FILE)).collect())
                 .unwrap_or_default())
+        }
+        fn open_member(&mut self, _: &Caller, _: &str) -> Result<u64, CallError> {
+            unreachable!("drained only reads")
+        }
+        fn member_write(&mut self, _: u64, _: u64, _: &[u8]) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn member_truncate(&mut self, _: u64, _: u64) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn member_fsync(&mut self, _: u64) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn close_member(&mut self, _: u64) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn unlink_member(&mut self, _: &Caller, _: &str) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn rename_member(&mut self, _: &Caller, _: &str, _: &str) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn link_member(&mut self, _: &Caller, _: &str, _: &str) -> Result<(), CallError> {
+            unreachable!("drained only reads")
         }
     }
 

@@ -469,6 +469,16 @@ What a replay decides, each reported rather than hidden:
   runs do not, so these rules meet the others only where a scenario puts them together. Their seventeen scenarios
   are also kept as traces in `crates/agentfs-conformance/tests/rules/`, which `cargo test -p agentfs-conformance`
   replays on the model and the library (re-record them as that test's header says).
+  Database groups (rule 16) are in scope on the root: each member call is a `g-` call (`RecordedCall::Group`), and
+  after the first one every call's record holds each tree's groups as its head holds them (`Shown::groups`: the
+  point's writer and every member's bytes, which `EngineHistory::group` reads from `pieces/` in index order, cut to
+  the leaf's length). The library replays them through a bound session's member calls, with the untracked area's
+  file operations between their reports as a view makes them, under `*.db* agentfs.commit=fsync
+  agentfs.group=sqlite`. A failed `unlink`, `rename` or `link` is recorded with the errno a program reads (`ENOENT`,
+  `EEXIST` from the kernel, then the view's `EXDEV`). Two reasons keep a group trace out: `group-fork`, groups and
+  forks together, whose points the tree library does not fork, land or sync yet; and `point-after`, a point made by
+  the model's scaled byte trigger (24 bytes), which the library makes at 64 MiB. Every `groups` seed ends its forks
+  (`drop`), so no seed of that generator is in scope; the nine root scenarios of rule 16 are.
 - **A take.** A take is one atomic step, at `take_next`, in the model as in the real system (the owner, 2026-11-08,
   finding 49: "Without any other information, B sounds reasonable. Obviously atomic operations are more reliable"): it
   chooses its entry, locks its keys and writes, with no call in between. So the trace is the order the calls ran in, a
@@ -476,7 +486,8 @@ What a replay decides, each reported rather than hidden:
   `world.rs`'s trace (`record_take`): a queue step that only marks a wait while another entry is free is not a call,
   since a real take goes on to the free entry. No take is in progress at a crash. Until 2026-11-08 the model's take
   was two steps, and a take recorded later than it began could pick another entry at its recorded place (finding 49).
-- **Mounts.** `mountable` takes at most one fork, made before any client call, and no open that both appends and
+- **Mounts.** `mountable` takes no group call: a mount writes as its view's client
+  (`<label>#<n>@<launcher>/<tree>`), never as the trace's writer, and each group's point names its writer. It takes at most one fork, made before any client call, and no open that both appends and
   writes at an offset: Linux has no such descriptor. Nor a call of rules 13 to 15 that Linux makes in two system
   calls, which would be two changes: a metadata change of both mode and owner (`chmod(2)` and `lchown(2)`), a
   directory or link owned by anyone but the harness (root), or a directory mode `mkdir(2)` drops (set-user-ID,
@@ -498,13 +509,13 @@ What a replay decides, each reported rather than hidden:
 | Automatic takes (R1) | a mount takes only through the gate | mounted P1/P2 cases |
 | R1.3 an open's own read, R1.1 another reader | no calls: the replay makes neither read, so nothing compares them | byte and page-cache jobs |
 
-At the regression seeds the in-scope traces are 94 from scenarios (17 of them rules 13 to 15's) and 25 from seeds (9
+At the regression seeds the in-scope traces are 103 from scenarios (17 of them rules 13 to 15's, 9 rule 16's) and 25 from seeds (9
 and 6 of the tree-library generators, and 10 of the ordinary ones that happened to stay in scope); 79 of the
 scenario traces (5 of the rules') and 14 of the seeds are mountable. At the full sweep they
 were 74 and 94 (64 and 16 of the tree-library generators, and 14 of the ordinary ones), 16 of them mountable. The rest are
 excluded by the reasons above, and the replay prints the count of each. The floors in `.github/workflows/phase-1.yml` are
-what passes: on a push 74 and 25 on the library and 71 and 14 on mounts; on a manual run, the full sweep, 74 and 94 and
-71 and 16. Library and model replay every in-scope trace. `[phase1-seeds]` in a pushed commit message, or a manual run,
+what passes: on a push 103 and 25 on the model and the library and 79 and 14 on mounts; on a manual run, the full
+sweep, 103 and 94 and 79 and 16. Library and model replay every in-scope trace. `[phase1-seeds]` in a pushed commit message, or a manual run,
 replays the tree-library generators at seeds 1 to 500 on the library, in four shards (`ci/replay-seeds.sh`): too slow for
 every push, and fast enough for a job. `[phase1-measure]` runs every measurement mode, and `[phase1-held]`, `[phase1-calls]` or
 `[phase1-pilot]` one; the [tree views page](../../docs/trees.md#how-it-is-verified) has each exit row's run.

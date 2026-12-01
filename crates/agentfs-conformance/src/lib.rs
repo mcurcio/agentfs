@@ -64,7 +64,15 @@ pub fn against_library(trace: &[Recorded], sink: &mut dyn Sink) -> Result<(), St
     // A mismatch to read: `PHASE1_REPLAY_KEEP=DIR` leaves the state there.
     let state = std::env::var_os("PHASE1_REPLAY_KEEP")
         .map_or_else(|| dir.path().join("state"), PathBuf::from);
-    let mut library = Library::new(&state, EngineNames::new()).map_err(|e| e.to_string())?;
+    let grouped = trace
+        .iter()
+        .any(|r| matches!(r.call, RecordedCall::Group(_)));
+    let mut library = if grouped {
+        Library::grouped(&state, EngineNames::new())
+    } else {
+        Library::new(&state, EngineNames::new())
+    }
+    .map_err(|e| e.to_string())?;
     let repo = library.repo();
     against_real(trace, &mut library, &repo, sink)
 }
@@ -103,8 +111,8 @@ pub fn against_model(trace: &[Recorded], sink: &mut dyn Sink) -> Result<(), Stri
     })
 }
 
-/// Whether a trace fits "the root and one fork" on a real mount: at most one
-/// fork, made before the first client call, no open that both appends and
+/// Whether a trace fits "the root and one fork" on a real mount: no group
+/// call, at most one fork, made before the first client call, no open that both appends and
 /// writes at an offset, and no call of rules 13 to 15 that Linux cannot make in
 /// one system call ([`one_syscall`]). Linux has no descriptor that both appends
 /// and writes at an offset: `pwrite` on an `O_APPEND` file appends, and the view
@@ -120,6 +128,10 @@ pub fn mountable(trace: &[Recorded]) -> bool {
                 }
             }
             RecordedCall::Take { .. } => {}
+            // A mount writes as its view's client (`<label>#<n>@<launcher>/<tree>`),
+            // never as the trace's writer, and each group's point names its
+            // writer (`Shown::groups`): a group call's trace is the library's.
+            RecordedCall::Group(_) => return false,
             _ => called = true,
         }
         let before = i.checked_sub(1).and_then(|j| trace[j].shown.as_ref());

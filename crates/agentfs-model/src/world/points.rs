@@ -19,8 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::World;
-use crate::calls::{Client, TreeId, out_of_scope};
+use super::{EEXIST, World, libc_enoent};
+use crate::calls::{Client, RecordedCall, TreeId, out_of_scope};
 use crate::entries::{self, Raw};
 use crate::groups::{self, Call, Due, Form, Made, Open, Point, Role};
 
@@ -29,6 +29,9 @@ use crate::groups::{self, Call, Due, Form, Made, Open, Point, Role};
 /// untracked area; or a link of a member at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exdev;
+
+/// `EXDEV` on Linux, as `libc_enoent`: this crate has no dependencies.
+pub(super) const EXDEV: i32 = 18;
 
 impl World {
     /// Rule 16's records of commit or tree `at`: every group's and member's.
@@ -85,17 +88,82 @@ impl World {
         }
     }
 
-    /// Logs `call` before the model acts on it.
+    /// Logs `call` before the model acts on it. A group call once a fork was
+    /// made is out of phase 1's scope: the tree library does not fork, land or
+    /// sync a group yet.
     fn group_call(&mut self, call: Call) -> usize {
         self.note(format!("group call {call:?}"));
-        self.trace_call(out_of_scope("policy"));
+        if self.next_fork > 1 {
+            self.trace_call(out_of_scope("group-fork"));
+        }
         let from = self.moves.len();
         self.groups.log(call, from)
     }
 
-    fn group_call_done(&mut self, i: usize) {
+    /// The call logged at `i` is done: it is traced with what the trees show
+    /// now, failed with `errno` when a program would read one (a fork's, a
+    /// crash's and a restart's are not calls of their own: the trace's fork
+    /// and crash are).
+    fn group_call_done(&mut self, i: usize, errno: Option<i32>) {
         let to = self.moves.len();
         self.groups.moves_end(i, to);
+        let call = self.groups.made()[i].call.clone();
+        if matches!(call, Call::Fork { .. } | Call::Crash | Call::Recover { .. }) {
+            return;
+        }
+        self.trace_call(RecordedCall::Group(call));
+        if let (Some(errno), false, Some(last)) = (
+            errno,
+            self.trace_mute,
+            self.trace.as_mut().and_then(|t| t.last_mut()),
+        ) {
+            last.failed = Some(crate::calls::Failed { errno: Some(errno) });
+        }
+    }
+
+    /// A client from outside a fork's transaction is out of phase 1's scope,
+    /// as for files ([`World::caller_of`]).
+    fn member_client(&mut self, c: &Client) {
+        if matches!(c, Client::Outside(_)) {
+            self.trace_call(out_of_scope("outside"));
+        }
+    }
+
+    /// Whether name `p` is there in `c`'s tree: a tracked file, or a group's.
+    fn name_there(&self, c: &Client, p: &str) -> bool {
+        match groups::form(p) {
+            Form::Lines => self.client_lookup(c, p).is_some(),
+            _ => self.groups.bytes(Self::member_tree(c), p).is_some(),
+        }
+    }
+
+    /// The errno `unlink(2)` of group name `p` gives: `ENOENT` when it is not
+    /// there.
+    pub(super) fn unlink_member_errno(&self, c: &Client, p: &str) -> Option<i32> {
+        (!self.name_there(c, p)).then(libc_enoent)
+    }
+
+    /// The errno `rename(2)` of `from` to `to` gives: `ENOENT` when `from` is
+    /// not there (the kernel's lookup, before the view's answer), else
+    /// `EXDEV` across forms.
+    pub(super) fn rename_member_errno(&self, c: &Client, from: &str, to: &str) -> Option<i32> {
+        if !self.name_there(c, from) {
+            Some(libc_enoent())
+        } else {
+            (groups::form(from) != groups::form(to)).then_some(EXDEV)
+        }
+    }
+
+    /// The errno `link(2)` of `from` to `to` gives: the kernel's `ENOENT`
+    /// for no `from` and `EEXIST` for a taken `to`, else the view's `EXDEV`.
+    pub(super) fn link_member_errno(&self, c: &Client, from: &str, to: &str) -> i32 {
+        if !self.name_there(c, from) {
+            libc_enoent()
+        } else if self.name_there(c, to) {
+            EEXIST
+        } else {
+            EXDEV
+        }
     }
 
     /// Makes the point `due` (none if nothing changed since the group's last).
@@ -155,6 +223,7 @@ impl World {
     pub fn open_member(&mut self, c: &Client, p: &str) -> u32 {
         let t = Self::member_tree(c);
         let writer = self.who(c).0;
+        self.member_client(c);
         let i = self.group_call(Call::Open {
             id: 0,
             tree: t,
@@ -171,7 +240,7 @@ impl World {
             *made = id;
         }
         self.note(format!("open member m{id} {c:?} {t:?}:{p}"));
-        self.group_call_done(i);
+        self.group_call_done(i, None);
         id
     }
 
@@ -193,9 +262,12 @@ impl World {
         self.groups.write(id, at, bytes);
         if let Some((_, g, _)) = named {
             let due = self.groups.written_enough(o.tree, g);
+            if due.is_some() {
+                self.trace_call(out_of_scope("point-after"));
+            }
             self.point_if(due);
         }
-        self.group_call_done(i);
+        self.group_call_done(i, None);
     }
 
     /// Rule 16: `ftruncate` through member open `id`. The `-journal` cut to
@@ -216,7 +288,7 @@ impl World {
             let due = self.groups.due(o.tree, g);
             self.point_if(due);
         }
-        self.group_call_done(i);
+        self.group_call_done(i, None);
     }
 
     /// Rule 16: `fsync` (or `fdatasync`, or an `O_SYNC` write's sync) of member
@@ -233,7 +305,7 @@ impl World {
             let due = self.groups.due(t, g);
             self.point_if(due);
         }
-        self.group_call_done(i);
+        self.group_call_done(i, None);
     }
 
     /// Rule 16: closes member open `id`; the group's last close in its tree makes
@@ -246,7 +318,7 @@ impl World {
             self.last_close(o.tree, g);
         }
         self.wake(o.tree);
-        self.group_call_done(i);
+        self.group_call_done(i, None);
     }
 
     /// The point of `g`'s last close in `t`, if none of its members is open now.
@@ -263,6 +335,8 @@ impl World {
     pub fn unlink_member(&mut self, c: &Client, p: &str) {
         let t = Self::member_tree(c);
         let writer = self.who(c).0;
+        self.member_client(c);
+        let errno = self.unlink_member_errno(c, p);
         let i = self.group_call(Call::Unlink {
             tree: t,
             writer: writer.clone(),
@@ -282,7 +356,7 @@ impl World {
             }
         }
         self.wake(t);
-        self.group_call_done(i);
+        self.group_call_done(i, errno);
     }
 
     /// Rule 16: renames `from` to `to` in the client's tree, a member's name on
@@ -297,6 +371,8 @@ impl World {
         );
         let t = Self::member_tree(c);
         let writer = self.who(c).0;
+        self.member_client(c);
+        let errno = self.rename_member_errno(c, from, to);
         let exdev = ff != ft;
         let i = self.group_call(Call::Rename {
             tree: t,
@@ -333,7 +409,7 @@ impl World {
             self.wake(t);
             Ok(())
         };
-        self.group_call_done(i);
+        self.group_call_done(i, errno);
         out
     }
 
@@ -345,13 +421,15 @@ impl World {
             groups::form(from) != Form::Lines || groups::form(to) != Form::Lines,
             "a hard link of a tracked file is not modelled (MODEL.md, \"Left out\")"
         );
+        self.member_client(c);
+        let errno = self.link_member_errno(c, from, to);
         let i = self.group_call(Call::Link {
             tree: Self::member_tree(c),
             from: from.to_string(),
             to: to.to_string(),
         });
         self.note(format!("link {from} to {to}: EXDEV"));
-        self.group_call_done(i);
+        self.group_call_done(i, Some(errno));
         Err(Exdev)
     }
 
@@ -362,6 +440,7 @@ impl World {
         if !self.groups.used {
             return None;
         }
+        self.trace_call(out_of_scope("group-fork"));
         let i = self.group_call(Call::Fork { upstream, fork });
         for g in self.groups.dirty(upstream) {
             let due = self.groups.due(upstream, g);
@@ -373,7 +452,7 @@ impl World {
     /// The fork's first head is published: its members are its base's points.
     pub(super) fn forked(&mut self, i: Option<usize>) {
         if let Some(i) = i {
-            self.group_call_done(i);
+            self.group_call_done(i, None);
         }
     }
 
@@ -385,7 +464,7 @@ impl World {
         }
         let i = self.group_call(Call::Crash);
         self.groups.end_opens();
-        self.group_call_done(i);
+        self.group_call_done(i, None);
     }
 
     /// The restart after a crash, in tree `t`, before any call: each group with
@@ -401,7 +480,9 @@ impl World {
             let due = self.groups.due(t, g);
             self.point_if(due);
         }
-        self.group_call_done(i);
+        self.group_call_done(i, None);
+        // The trace's crash shows its restart's recovery points.
+        self.reshow();
     }
 
     /// A client's end event closes its member opens, as the kernel's close on
