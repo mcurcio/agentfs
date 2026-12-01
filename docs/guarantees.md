@@ -320,8 +320,14 @@ What a power cut can lose in a tree view:
   point's copy, then every point restored from what a git server received
   passes `integrity_check`, every commit a `FULL` writer saw return is a
   point's last row, and each recovery point holds every commit that returned
-  before its kill. **Not tested yet:** SQLite through a mount cut off from
-  power.
+  before its kill. A rollback-journal commit at `synchronous=FULL` is not an
+  fsync: a power cut right after it may lose it with its point, as SQLite
+  allows; `EXTRA` keeps it. Power loss: the `groups` leg of
+  `ci/power-loss-trees.sh` (the `phase-1` workflow, ext4 and XFS) replays
+  each returned `COMMIT` of three databases (`delete` at `FULL` and `EXTRA`,
+  WAL at `FULL`), and the reopened volume's head and a writer's point hold
+  every row committed before the cut (at `delete` and `FULL`, every one
+  before the last).
 
 Its git history is built
 behind the calls: a save is visible to its own client at its release, to the views once

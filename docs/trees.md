@@ -838,7 +838,12 @@ so a piece written in part is of one instant; at a group's first point, after
 a failed copy and at a recovery it holds every member whole. A point is
 appended before its call returns; the report of an fsync does not wait for
 the disk, and its caller answers the fsync once every record is durable
-(`durable_all_then`). A copy
+(`durable_all_then`). A rollback-journal commit's point is made inside its
+`-journal`'s unlink, which is not an fsync: at `synchronous=FULL` SQLite does
+not sync that unlink, so a power cut right after a `COMMIT` may lose the
+transaction and its point together; the next transaction's journal
+fsync makes that point durable. `synchronous=EXTRA` syncs the directory after the
+unlink (FSYNCDIR), which makes the point durable before `COMMIT` returns. A copy
 that fails fails its call (EIO) and records no step; its batches are never
 read, and the group's next point copies every member. A clean stop leaves
 `clean-stop` in the state area; without it, the next open makes each group's
@@ -1687,7 +1692,13 @@ jobs in [development.md](development.md); the method is in
   last returned `fsync` or FSYNCDIR, and the refs rebuild from the journal alone.
   Its legs include closes and a rename with no fsync, and an editor's temporary
   file moved in from the untracked area, with and without an fsync. Its checker
-  first refuses planted images (`power-loss-trees-check.sh self-test`).
+  first refuses planted images (`power-loss-trees-check.sh self-test`). Its
+  `groups` leg commits rows to three new SQLite databases through the mount
+  (`delete` at `FULL` and at `EXTRA`, WAL at `FULL`) and replays to each
+  returned `COMMIT`: every point restores and passes `integrity_check`, the
+  head and a writer's point hold every row committed before the cut (at
+  `delete` and `FULL`, every one before the last), and a database's group is
+  adopted from its first file on (`trees-groups.py power`).
 - `measure-trees.sh`: plain-FUSE comparison, an hour of writes, 10,000 saves, 1 and
   100 MiB files, waits and a held log. `[phase1-measure]` in a pushed commit message
   runs them all.

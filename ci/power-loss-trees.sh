@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Tree recorder power cuts. Run only on a dedicated privileged Linux CI runner:
-# sudo REPLAY_LOG=/path/to/replay-log AGENTFS_BIN=/path/to/agentfs ci/power-loss-trees.sh ext4|xfs [fua|flush]
+# sudo REPLAY_LOG=/path/to/replay-log AGENTFS_BIN=/path/to/agentfs ci/power-loss-trees.sh ext4|xfs [fua|flush] [files|groups]
+# The `files` leg (the default) drives tracked files on the upstream and a
+# fork; the `groups` leg drives SQLite databases, a database group each
+# (docs/trees.md, "Members and points"), and ci/trees-groups.py's `power`
+# judges each image.
 set -euo pipefail
-fs=${1:?expected ext4 or xfs}; mode=${2:-fua}
+fs=${1:?expected ext4 or xfs}; mode=${2:-fua}; leg=${3:-files}
 case "$fs" in ext4|xfs) ;; *) exit 2 ;; esac
 case "$mode" in fua|flush) ;; *) exit 2 ;; esac
+case "$leg" in files|groups) ;; *) exit 2 ;; esac
 # The oracle refuses planted images before it judges a real one.
 "$(dirname "$0")/power-loss-trees-check.sh" self-test
 : "${REPLAY_LOG:?}" "${AGENTFS_BIN:?}"
@@ -30,7 +35,7 @@ notrun() { printf 'NOTRUN\t%s\tsetup\t%s\n' "$fs" "$*" | tee -a "$results" >&2; 
 [ -c /dev/fuse ] || notrun 'missing /dev/fuse'
 # The compaction marks park the mount's compactor through AGENTFS_COMPACT_GATE,
 # which only a failpoints build reads.
-"$AGENTFS_BIN" --version | grep failpoints >/dev/null || notrun 'agentfs is not a failpoints build'
+[ "$leg" = groups ] || "$AGENTFS_BIN" --version | grep failpoints >/dev/null || notrun 'agentfs is not a failpoints build'
 for cmd in dmsetup losetup blockdev mount umount fusermount3 git python3 modprobe "mkfs.$fs"; do command -v "$cmd" >/dev/null || notrun "missing $cmd"; done
 for mod in dm_log_writes dm_snapshot; do modprobe "$mod" || notrun "missing kernel module $mod"; done
 suffix=$$
@@ -65,13 +70,21 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 # The operator's rules: an editor's temporary file is untracked (docs/trees.md,
 # "Rules and the untracked area").
 printf '%s\n' '*.tmp' > "$work/mnt/state/history.git/info/exclude"
-"$AGENTFS_BIN" --state "$work/mnt/state" mount "$work/main" --fork-mount "$work/sandbox" --fork-key power-loss \
-  --metrics-output "$work/metrics.json" >"$work/mount.log" 2>&1 & pid=$!
+# The groups leg's databases: each one's files a group (docs/trees.md,
+# "Members and points").
+[ "$leg" = files ] || printf '%s\n' '*.db* agentfs.commit=fsync agentfs.group=sqlite' \
+  > "$work/mnt/state/history.git/info/attributes"
+if [ "$leg" = files ]; then
+  "$AGENTFS_BIN" --state "$work/mnt/state" mount "$work/main" --fork-mount "$work/sandbox" --fork-key power-loss \
+    --metrics-output "$work/metrics.json" >"$work/mount.log" 2>&1 & pid=$!
+else
+  "$AGENTFS_BIN" --state "$work/mnt/state" mount "$work/main" >"$work/mount.log" 2>&1 & pid=$!
+fi
 for _ in $(seq 1 200); do
-  if mountpoint -q "$work/main" && mountpoint -q "$work/sandbox"; then break; fi
+  if mountpoint -q "$work/main" && { [ "$leg" = groups ] || mountpoint -q "$work/sandbox"; }; then break; fi
   kill -0 "$pid"; sleep .1
 done
-mountpoint -q "$work/main"; mountpoint -q "$work/sandbox"
+mountpoint -q "$work/main"; [ "$leg" = groups ] || mountpoint -q "$work/sandbox"
 # The driver's log, off the device, read by the oracle in
 # ci/power-loss-trees-check.sh: every call that changes the volume is written
 # there before it is made, every fsync once it has returned, and every receipt
@@ -116,6 +129,37 @@ class Driver:
         os.fsync(fd)
         self.log(t='sync')
 PYLIB
+if [ "$leg" = groups ]; then
+# Three new databases, one row committed per transaction, a mark once each
+# COMMIT returned: `delete` at FULL, `delete` at EXTRA (SQLite syncs the
+# directory after the `-journal`'s unlink: FSYNCDIR) and WAL at FULL with
+# a checkpoint every 4 pages. d.db's first file is made empty before its
+# first commit and marked: its group is adopted from that mark on.
+python3 - "$work" "$lw" "$(dirname "$0")/trees-groups.py" <<'PYGROUPS'
+import importlib.util, os, sys
+work, device, groups = sys.argv[1:]
+sys.path.insert(0, work)
+from driver_lib import Driver
+spec = importlib.util.spec_from_file_location('groups', groups)
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+root = f'{work}/main'
+d = Driver(f'{work}/mnt/receipts', f'{work}/external-receipts', f'{work}/ops', device, f'{work}/marks')
+d.append(d.external, 'S'); d.on_disk('S')
+dirfd = os.open(os.path.dirname(d.disk), os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(dirfd); os.close(dirfd)
+os.close(os.open(f'{root}/d.db', os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o644))
+d.mark('GA', 1); d.on_disk('GA 1')
+for kind, name, journal, sync in (('GD', 'd.db', 'delete', 'FULL'), ('GE', 'e.db', 'delete', 'EXTRA'),
+                                  ('GW', 'w.db', 'wal', 'FULL')):
+    con = g.connect(f'{root}/{name}', journal, sync, 4 if journal == 'wal' else 0)
+    for n in range(1, 9):
+        assert g.commit_row(con, kind, os.urandom(64)) == n
+        d.mark(kind, n); d.on_disk(f'{kind} {n}')
+    con.close()
+PYGROUPS
+fusermount3 -u "$work/main"
+wait "$pid"; pid=
+else
 # A dm-log-writes mark follows each returned fsync/close before any receipt
 # is written to this device. Off-device receipts associate marks with calls.
 # Only after both marks do we fsync on-device receipts for the sweep oracle.
@@ -344,17 +388,18 @@ os.write(go, b'\n')
 PYGATE
 fusermount3 -u "$work/main"
 wait "$pid"; pid=
+fi
 umount "$work/mnt"
 dmsetup remove "$lw"
 export REPLAY_DEV=$replay COW_DEV=$cow CHECK_MNT=$work/check CHECK_DM=$ck CHECK_COUNT=$work/count
 export FS=$fs AGENTFS_BIN RESULTS=$results EXTERNAL_RECEIPTS=$work/external-receipts OPS=$work/ops
-export FORK
+export FORK LEG=$leg
 FORK=$(sed -n 's/^fork tree: //p' "$work/mount.log")
-[ -n "$FORK" ] || notrun 'mount log names no sandbox tree'
+[ -n "$FORK" ] || [ "$leg" = groups ] || notrun 'mount log names no sandbox tree'
 : > "$CHECK_COUNT"
 # Replay each returned-call mark from an empty device. Reusing the final image
 # would leave later sectors behind and could make a broken checkpoint pass.
-python3 - "$work/marks" <<'PYMARKS' || { printf 'FAIL\t%s\tmarks\tmissing or invalid acknowledgement marks\n' "$fs" >> "$results"; exit 1; }
+python3 - "$work/marks" "$leg" <<'PYMARKS' || { printf 'FAIL\t%s\tmarks\tmissing or invalid acknowledgement marks\n' "$fs" >> "$results"; exit 1; }
 import sys
 actual = open(sys.argv[1]).read().splitlines()
 expected = [f'ack-{kind.lower()}-{n} {kind} {n}' for n in range(1, 9) for kind in ('F', 'C')]
@@ -362,6 +407,8 @@ expected += [f'ack-{kind.lower()}-{n} {kind} {n}' for n in range(1, 3) for kind 
 expected += [f'ack-xw-{n} XW {n}' for n in range(1, 3)] + ['ack-rn-1 RN 1', 'ack-ns-1 NS 1']
 expected += ['ack-ef-1 EF 1', 'ack-er-1 ER 1', 'ack-er-2 ER 2', 'ack-hc-1 HC 1']
 expected += [f'ack-cp-{n} CP {n}' for n in range(1, 6)] + ['ack-cn-1 CN 1']
+if sys.argv[2] == 'groups':
+    expected = ['ack-ga-1 GA 1'] + [f'ack-{kind.lower()}-{n} {kind} {n}' for kind in ('GD', 'GE', 'GW') for n in range(1, 9)]
 assert actual == expected, (actual, expected)
 PYMARKS
 # Locate each mark and scan the pinned replay tool's flagged entries once.
@@ -370,7 +417,7 @@ while read -r mark kind n; do
   [[ "$entry" =~ ^[0-9]+@[0-9]+$ ]] || { printf 'FAIL\t%s\t%s\tinvalid replay entry\n' "$fs" "$mark" >> "$results"; exit 1; }
   printf '%s\t%s\t%s\t%s\n' "$mark" "$kind" "$n" "$entry" >> "$work/mark-entries.tsv"
 done < "$work/marks"
-"$REPLAY_LOG" --log "$log" --find -vv --end-mark ack-cn-1 > "$work/entry-flags.log"
+"$REPLAY_LOG" --log "$log" --find -vv --end-mark "$(tail -n 1 "$work/marks" | cut -d' ' -f1)" > "$work/entry-flags.log"
 python3 - "$work/mark-entries.tsv" "$work/entry-flags.log" "$work/durable-entries.tsv" <<'PYDURABLE' || { printf 'FAIL\t%s\tmarks\tdurable entry mapping failed\n' "$fs" >> "$results"; exit 1; }
 import bisect, re, sys
 marks, flags_file, result = sys.argv[1:]
@@ -411,4 +458,4 @@ if ! "$REPLAY_LOG" --log "$log" --replay "$replay" --start-mark mkfs --check "$m
 fi
 [ -s "$CHECK_COUNT" ] || { printf 'FAIL\t%s\treplay\tno checkpoints\n' "$fs" >> "$results"; exit 1; }
 CHECK_FINAL=1 ci/power-loss-trees-check.sh
-printf 'PASS\t%s\tcomplete\t%s checkpoints; mode=%s\n' "$fs" "$(wc -l < "$CHECK_COUNT")" "$mode" | tee -a "$results"
+printf 'PASS\t%s\tcomplete\t%s checkpoints; mode=%s; leg=%s\n' "$fs" "$(wc -l < "$CHECK_COUNT")" "$mode" "$leg" | tee -a "$results"

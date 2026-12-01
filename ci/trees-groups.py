@@ -10,6 +10,8 @@
     trees-groups.py bars --db PATH --name PATH --journal delete|wal --git-dir DIR --metrics FILE
                          [--size BYTES] [--points N] [--auto-vacuum FULL] [--against JSON]
                          [--figures-only] [--output JSON] [--seed S]
+    trees-groups.py power --git-dir DIR [--rev REV] --area DIR --recovery-log FILE --returned FILE
+                          --db KIND=PATH:JOURNAL:SYNC... [--adopted KIND=PATH]...
 
 `load` commits numbered rows to table `t` of the database at PATH, one row
 per transaction (`BEGIN IMMEDIATE`, the next number, `COMMIT`), and appends
@@ -77,6 +79,24 @@ view showed, and exits 1:
 It also prints a member's 4 KiB write round trip and a write with its
 fsync, p50 and p99 (no bar). `--figures-only` prints the figures with no
 verdict: the 1 GiB and `auto_vacuum=FULL` runs.
+
+`power` judges one image of ci/power-loss-trees.sh's `groups` leg, reopened
+(recovered) at REV: RETURNED holds the receipts known returned before the
+cut, `<KIND> <n>` once a database's n-th COMMIT returned (or, for an
+--adopted KIND, once its first file was created). Every point restores
+(integrity_check, rows 1..k), and for each database:
+
+  - the head (its latest point, a recovery point perhaps) holds every row
+    committed before the cut, and a point by a writer (not a recovery
+    point) holds the last of them, so the point was durable when its
+    COMMIT returned. In `delete` mode at FULL SQLite does not sync the
+    `-journal`'s unlink, its commit and the point inside it: the last
+    commit may be lost with them, and every row before it is required;
+  - once its first file was created, its group is adopted: the recovery
+    log says no `tree Unadopted` of it, and where the area holds the
+    database the head records it.
+
+It prints `power: ...` lines and exits 1 on any failure.
 
 It prints the points per logged transaction of each database (a rollback
 journal's: 1, but for a close's or a new client's point) and exits 1 on any
@@ -468,6 +488,88 @@ def check(args):
     return 0
 
 
+# ---------------------------------------------------------------- power
+
+
+def power(args):
+    history = History(args.git_dir)
+    returned = {}
+    for line in Path(args.returned).read_text().splitlines():
+        kind, _, n = line.partition(" ")
+        if n:
+            returned[kind] = max(returned.get(kind, 0), int(n))
+    adopted = dict(spec.split("=", 1) for spec in args.adopted)
+    dbs = {}
+    for spec in args.db:
+        kind, _, rest = spec.partition("=")
+        path, journal, sync = rest.rsplit(":", 2)
+        dbs[kind] = {"path": path, "journal": journal, "sync": sync, "names": [fanned(path + s) for s in SUFFIXES]}
+    failures = []
+
+    def fail(message):
+        print(f"FAIL: {message}", flush=True)
+        failures.append(message)
+
+    commits = history.git("log", "--reverse", "--format=%H%x00%s", args.rev).strip("\n").split("\n")
+    scratch = Path(tempfile.mkdtemp(prefix="trees-groups-power-"))
+
+    def restored(sha, kind, what):
+        """The database's rows at `sha`, None where it holds no database."""
+        files = {}
+        for suffix in SUFFIXES:
+            try:
+                data = history.member(sha, dbs[kind]["path"] + suffix)
+            except Failure as e:
+                fail(f"{what}: {e}")
+                return None
+            if data is not None:
+                files[suffix] = data
+        if "" not in files:
+            return None
+        try:
+            return len(rows_at(scratch / kind, files, None))
+        except (Failure, sqlite3.Error) as e:
+            fail(f"{what}: {dbs[kind]['path']} restored: {e}")
+            return None
+
+    try:
+        by_writer = {kind: 0 for kind in dbs}
+        points = 0
+        for entry in filter(None, commits):
+            sha, subject = entry.split("\0")
+            if not subject.startswith("Point by "):
+                continue
+            points += 1
+            for kind in dbs:
+                rows = restored(sha, kind, f"{sha[:12]} ({subject})")
+                if rows is not None and subject != "Point by agentfs":
+                    by_writer[kind] = max(by_writer[kind], rows)
+        head = history.git("rev-parse", args.rev).strip()
+        log = Path(args.recovery_log).read_text()
+        for kind, db in dbs.items():
+            committed = returned.get(kind, 0)
+            # SQLite's own FULL in rollback mode: the last commit's unlink is not synced.
+            required = max(committed - 1, 0) if (db["journal"], db["sync"]) == ("delete", "FULL") else committed
+            held = restored(head, kind, f"the head {head[:12]}") or 0
+            if held < required:
+                fail(f"{db['path']}: the head holds rows 1..{held}, {committed} commits returned, {required} required")
+            if by_writer[kind] < required:
+                fail(f"{db['path']}: writers' points hold rows 1..{by_writer[kind]}, {required} required")
+            first = next((k for k, path in adopted.items() if path == db["path"]), kind)
+            if returned.get(first, 0) > 0:
+                said = [line for line in log.splitlines() if "tree Unadopted" in line and f"path={db['path']}" in line]
+                if said:
+                    fail(f"{db['path']}: not adopted after its first file: {said[0]}")
+                if (Path(args.area) / db["path"]).exists() and history.object(f"{head}:lines/{db['names'][0]}") is None:
+                    fail(f"{db['path']}: in the area, not recorded at the head")
+            print(f"power: {db['path']} ({db['journal']}, {db['sync']}): {committed} commits returned; the head "
+                  f"holds rows 1..{held}, writers' points 1..{by_writer[kind]}", flush=True)
+        print(f"power: {points} points restored", flush=True)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return 1 if failures else 0
+
+
 # ---------------------------------------------------------------- bars
 
 KIB = 1024
@@ -745,8 +847,16 @@ def main():
     p.add_argument("--figures-only", action="store_true")
     p.add_argument("--output")
     p.add_argument("--seed", default="0")
+    p = sub.add_parser("power")
+    p.add_argument("--git-dir", required=True)
+    p.add_argument("--rev", default="root")
+    p.add_argument("--area", required=True)
+    p.add_argument("--recovery-log", required=True)
+    p.add_argument("--returned", required=True)
+    p.add_argument("--db", action="append", required=True)
+    p.add_argument("--adopted", action="append", default=[])
     args = parser.parse_args()
-    return {"load": load, "figures": figures, "check": check, "bars": bars}[args.command](args)
+    return {"load": load, "figures": figures, "check": check, "bars": bars, "power": power}[args.command](args)
 
 
 if __name__ == "__main__":
