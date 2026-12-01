@@ -395,20 +395,14 @@ pub(in crate::tree_actor) fn open_store(
     Ok(TreeGit::open_with_lease(git_dir, lease)?)
 }
 
-/// `tree`'s snapshot as built: its head's, each file on the object
-/// `objects` gives it. A named file `objects` lacks is [`Error::Format`].
+/// `tree`'s snapshot as built: its head's, each file on the object its tree's
+/// map at the same point gives it. A named file the map lacks is
+/// [`Error::Format`].
 pub(in crate::tree_actor) fn tree_snapshot(
     repo: &TreeGit,
-    pointers: &Pointers,
-    objects: &Objects,
-    tree: TreeId,
+    at: built::TreeAt<'_>,
 ) -> Result<agentfs_referee::Snapshot> {
-    let head = pointers.get(&refs::branch(tree)).ok_or(Error::NotFound)?;
-    let snapshot = format::read_snapshot(repo, head, objects)?;
-    if snapshot.files.keys().any(|id| !objects.contains_key(&id.0)) {
-        return Err(Error::Format);
-    }
-    Ok(snapshot)
+    format::read_tree(repo, at)
 }
 
 #[cfg(test)]
@@ -423,18 +417,16 @@ thread_local! {
 pub(in crate::tree_actor) fn read_trees(
     repo: &TreeGit,
     pointers: &Pointers,
-    objects: &BTreeMap<TreeId, Objects>,
+    objects: &built::BuiltObjects,
     mut map: impl FnMut(TreeId, u64, &str) -> Result<FileBytes>,
 ) -> Result<BTreeMap<TreeId, Tree>> {
     #[cfg(test)]
     TREE_READS.with(|n| n.set(n.get() + 1));
     let mut trees = BTreeMap::new();
-    let none = Objects::new();
     for id in refs::branches(pointers)?.into_keys() {
         let mut tree = Tree::default();
-        let objects = objects.get(&id).unwrap_or(&none);
         tree.install(
-            tree_snapshot(repo, pointers, objects, id)?,
+            tree_snapshot(repo, built::TreeAt::of(pointers, objects, id)?)?,
             |_, object, path| map(id, object, path),
         )?;
         trees.insert(id, tree);

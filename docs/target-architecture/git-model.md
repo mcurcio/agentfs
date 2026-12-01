@@ -599,9 +599,10 @@ the kept identity, so an old writer could overwrite an editor's new save.)
 | a write-open's `RELEASE` | the save goes to the identity at its object's path then | an object no path names saves nothing |
 
 An atomic save that loses leaves two files, each on its own object: the replaced file keeps the new object it took, and the new
-file comes back on an object numbered by the event that ended it (`finding_39_a_losing_atomic_save_keeps_two_files_apart`). So does
-a file whose unlink or rename-over lost: its old object stays orphaned (R11.3). The history and each tree's commit never held any of
-this; object numbers are the tree's own (§3).
+file comes back on an object numbered by the take that brings it back (`finding_39_a_losing_atomic_save_keeps_two_files_apart`). So does
+a file whose unlink or rename-over lost: its old object stays orphaned (R11.3). Every file a take adds to a tree, new to it or back,
+is on a number that take's step gives it, never one another tree's map gives (`a_fork_rename_over_lands_when_the_root_lags`). The
+history and each tree's commit never held any of this; object numbers are the tree's own (§3).
 
 So an editor's atomic save and a long-lived writer of the old file never meet in one tree: the writer's later
 calls reach the old object, and its close saves nothing, as on Linux, where those bytes reach no path. Across trees

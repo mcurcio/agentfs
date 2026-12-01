@@ -60,9 +60,11 @@ use agentfs_contracts::forms::Form;
 use agentfs_contracts::pod::WriterAt;
 use serde::{Deserialize, Serialize};
 
+use super::history::Objects;
 use super::meta::{SetTime, Times};
 use super::recording::{Call, FileMap};
 use super::stages::{self, Timer, Which};
+use super::tree::{Taken, taken_number};
 use super::{Error, RecordError, Result};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::Meta;
@@ -424,14 +426,18 @@ pub(super) enum SaveOutcome {
 /// A take as decided: how the head moves, and the files and names it leaves
 /// that differ from the tree before it, each file's line map here and its
 /// bytes in the chunk records before it.
+///
+/// `F` is a file as the record holds it: on its object in the receiving
+/// tree ([`agentfs_referee::File`]), as the journal keeps it; or as decided,
+/// on no object yet ([`DecidedFile`]), until [`TakeRecord::numbered`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct TakeRecord {
+pub(super) struct TakeRecord<F = agentfs_referee::File> {
     pub entry: String,
     pub whole: bool,
     /// Audit: the built point the decision read.
     pub decided_at: RecordNo,
     pub head: TakeHead,
-    pub files: Vec<(MergeFileIdentity, Option<agentfs_referee::File>)>,
+    pub files: Vec<(MergeFileIdentity, Option<F>)>,
     pub names: Vec<(MergeFileIdentity, Option<NameHistory>)>,
     pub collisions: Vec<agentfs_referee::Collision>,
     /// Each directory it adds, changes (`Some`) or removes (`None`).
@@ -446,6 +452,69 @@ pub(super) struct TakeRecord {
     /// its bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forms: Vec<(MergeFileIdentity, Form)>,
+}
+
+/// A file a take leaves, as decided: its value and metadata, on no object.
+/// The tree it lands in gives it one when the take is recorded
+/// ([`TakeRecord::numbered`]): no take reads another tree's object numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DecidedFile {
+    pub value: agentfs_referee::Value,
+    pub meta: Meta,
+}
+
+impl TakeRecord<DecidedFile> {
+    /// The record step `step` appends to a tree whose named files are on
+    /// `held` (each object by its identity's number, as the tree is when the
+    /// take is recorded): a file the tree holds stays on its object; the
+    /// `i`th file it lacks, in `files` order, is on
+    /// `taken_number(Taken::File, step, i)`, new or back after the tree
+    /// ended it (docs/trees.md, "Takes").
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] past `TAKEN_INDEX` new files or `TAKEN_STEPS`.
+    pub fn numbered(
+        self,
+        step: agentfs_referee::EventNumber,
+        held: &Objects,
+    ) -> Result<TakeRecord> {
+        let mut added = 0;
+        let mut files = Vec::with_capacity(self.files.len());
+        for (id, file) in self.files {
+            let file = match file {
+                Some(DecidedFile { value, meta }) => {
+                    let object = match held.get(&id.0) {
+                        Some(object) => *object,
+                        None => {
+                            added += 1;
+                            taken_number(Taken::File, step, added - 1)?
+                        }
+                    };
+                    Some(agentfs_referee::File {
+                        object,
+                        value,
+                        meta,
+                    })
+                }
+                None => None,
+            };
+            files.push((id, file));
+        }
+        Ok(TakeRecord {
+            entry: self.entry,
+            whole: self.whole,
+            decided_at: self.decided_at,
+            head: self.head,
+            files,
+            names: self.names,
+            collisions: self.collisions,
+            dirs: self.dirs,
+            lens: self.lens,
+            chunks: self.chunks,
+            forms: self.forms,
+        })
+    }
 }
 
 impl TakeRecord {
@@ -1200,6 +1269,65 @@ impl Journal {
 mod tests {
     use super::compaction::{Below, CompactionError, JournalCompaction, Sealed};
     use super::*;
+
+    #[test]
+    fn numbered_gives_new_files_their_steps_numbers() {
+        use agentfs_contracts::meta::{Kind, Perm};
+        let meta = Meta {
+            kind: Kind::File,
+            mode: Perm::from_mode(0o644),
+            uid: 1,
+            gid: 1,
+        };
+        let file = |n: u8| DecidedFile {
+            // An empty file's value, as a record's JSON holds it.
+            value: serde_json::from_str(r#"{"lines":{"lines":[],"ancestors":[]}}"#).unwrap(),
+            meta: Meta {
+                uid: n.into(),
+                ..meta
+            },
+        };
+        let decided = TakeRecord {
+            entry: "refs/queue".to_owned(),
+            whole: true,
+            decided_at: RecordNo::new(3),
+            head: TakeHead::Stay,
+            files: vec![
+                (MergeFileIdentity(57), Some(file(1))),
+                (MergeFileIdentity(9), Some(file(2))),
+                (MergeFileIdentity(69), Some(file(3))),
+                (MergeFileIdentity(4), None),
+            ],
+            names: Vec::new(),
+            collisions: Vec::new(),
+            dirs: Vec::new(),
+            lens: vec![0, 0, 0],
+            chunks: 0,
+            forms: Vec::new(),
+        };
+        // The tree holds identity 9 on its own object 12; 57 and 69 are new
+        // to it, whatever objects their writer's tree has them on.
+        let held: Objects = [(9_u64, 12_u64)].into_iter().collect();
+        let step = agentfs_referee::EventNumber::new(40);
+        let numbered = decided.numbered(step, &held).unwrap();
+        let objects: Vec<Option<u64>> = numbered
+            .files
+            .iter()
+            .map(|(_, f)| f.as_ref().map(|f| f.object))
+            .collect();
+        assert_eq!(
+            objects,
+            [
+                Some(taken_number(Taken::File, step, 0).unwrap()),
+                Some(12),
+                Some(taken_number(Taken::File, step, 1).unwrap()),
+                None,
+            ]
+        );
+        assert_eq!(numbered.files[2].1.as_ref().unwrap().meta.uid, 3);
+        let json = serde_json::to_string(&numbered).unwrap();
+        assert_eq!(serde_json::from_str::<TakeRecord>(&json).unwrap(), numbered);
+    }
 
     fn checkpoint(built: u64) -> Checkpoint {
         checkpoint_with(built, Vec::new())

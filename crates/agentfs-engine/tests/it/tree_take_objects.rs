@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 use agentfs_contracts::TreeId;
-use agentfs_engine::tree_actor::{RenameMode, Took, TreeActor};
+use agentfs_engine::tree_actor::{RenameMode, TakeFailureCounts, Took, TreeActor};
 use trees::{ATTRS, new_actor, reopen, reopen_after_kill, rowless_fork, writer};
 
 use crate::trees;
@@ -68,6 +68,7 @@ fn a_fork_rename_over_lands_when_the_root_lags() {
     assert_eq!(v.read(ROOT, "isolation").unwrap(), b"fork");
     assert!(v.read(ROOT, "temp").is_err());
     assert!(v.queued().is_empty());
+    assert_eq!(v.take_failures().counts(), TakeFailureCounts::default());
     assert_distinct(&v, ROOT);
     let theirs = objects(&v, fork);
     for (path, object) in objects(&v, ROOT) {
@@ -105,6 +106,30 @@ fn a_sync_reads_older_upstream_commits_without_the_upstreams_map() {
     assert!(v.read(fork, "temp").is_err());
     assert_eq!(v.read(fork, "s").unwrap(), b"root");
     assert_distinct(&v, fork);
+}
+
+/// A file the receiving tree holds stays on its object when a take changes
+/// it: its inode, and an open of it, are the file's still.
+#[test]
+fn a_take_keeps_the_object_of_a_file_its_tree_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    put(&mut v, ROOT, "a", b"one");
+    let object = v.object_at(ROOT, "a").unwrap();
+    let fork = rowless_fork(&mut v);
+    put(&mut v, fork, "a", b"fork");
+    // Not a fast-forward: the root moved past the fork's first parent.
+    put(&mut v, ROOT, "b", b"b");
+    v.settle().unwrap();
+    drain(&mut v);
+    assert_eq!(v.read(ROOT, "a").unwrap(), b"fork");
+    assert_eq!(v.object_at(ROOT, "a").unwrap(), object);
+    assert_eq!(v.read(fork, "b").unwrap(), b"b");
+    assert_eq!(
+        v.object_at(fork, "a").unwrap(),
+        object,
+        "the fork's copy of a keeps the object it forked with"
+    );
 }
 
 /// The objects of the root and the fork, as one line.
@@ -181,5 +206,49 @@ fn taken_numbers_worker() {
     std::io::stdout().flush().unwrap();
     loop {
         std::thread::park();
+    }
+}
+
+/// The counts after each step of [`a_failed_take_is_counted_named_and_cleared`].
+#[cfg(feature = "failpoints")]
+fn counts(v: &TreeActor) -> (u64, u64, u64, u64) {
+    let counts = v.take_failures().counts();
+    let metrics = v.metrics();
+    (
+        counts.failing,
+        counts.failed,
+        metrics.failing_takes,
+        metrics.failed_takes,
+    )
+}
+
+/// A take that fails at its decision or at its trial apply is returned, counted
+/// at each attempt and marks its tree failing until it lands.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_take_is_counted_named_and_cleared() {
+    use agentfs_engine::tree_actor::Error;
+    for (point, at_land) in [("tree.take_decide", false), ("tree.take_apply", true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        let fork = rowless_fork(&mut v);
+        put(&mut v, fork, "x", b"x");
+        v.settle().unwrap();
+        let guard = agentfs_failpoints::configure(&format!("{point}=error@*")).unwrap();
+        let failed = v.take_next(ROOT).unwrap_err();
+        assert_eq!(
+            matches!(failed, Error::TakeDoesNotApply { .. }),
+            at_land,
+            "{point}: {failed}"
+        );
+        assert_eq!(counts(&v), (1, 1, 1, 1), "{point}");
+        // Every attempt counts; the tree stays one failing tree.
+        assert!(v.progress().is_err(), "{point}");
+        assert_eq!(counts(&v), (1, 2, 1, 2), "{point}");
+        assert!(v.queued().contains(&ROOT));
+        drop(guard);
+        drain(&mut v);
+        assert_eq!(v.read(ROOT, "x").unwrap(), b"x");
+        assert_eq!(counts(&v), (0, 2, 0, 2), "{point}");
     }
 }

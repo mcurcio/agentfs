@@ -31,6 +31,7 @@ use agentfs_contracts::meta::{Kind, Meta};
 use git2::Oid;
 
 use super::Objects;
+use super::built::TreeAt;
 use super::feed::Edit;
 use super::message;
 use super::ports::FeedEntries;
@@ -384,13 +385,32 @@ fn read_dirs(repo: &TreeGit, entries: &[TreeEntry]) -> Result<BTreeMap<String, M
     Ok(dirs)
 }
 
-/// The snapshot a commit holds; the Root commit's is empty. Each file's object
-/// is the one `objects` gives its identity; one `objects` lacks keeps its
-/// identity's number, the object its create made (a commit of another tree).
-pub(in crate::tree_actor) fn read_snapshot(
+/// A tree's head as built: each file on the object `at` gives it (docs/trees.md,
+/// "Takes"). A named file `at` lacks is [`Error::Format`].
+pub(in crate::tree_actor) fn read_tree(
+    repo: &TreeGit,
+    at: TreeAt<'_>,
+) -> Result<agentfs_referee::Snapshot> {
+    read_snapshot(repo, at.head(), Some(at.objects()))
+}
+
+/// The snapshot any commit holds, with no tree's objects: each file carries
+/// its identity's number, which the landing rules carry and no take reads
+/// (a take's new files are numbered by the tree it lands in).
+pub(in crate::tree_actor) fn read_commit_snapshot(
     repo: &TreeGit,
     commit: Oid,
-    objects: &Objects,
+) -> Result<agentfs_referee::Snapshot> {
+    read_snapshot(repo, commit, None)
+}
+
+/// The snapshot a commit holds; the Root commit's is empty. Each file's object
+/// is the one `objects` gives its identity, a file it lacks [`Error::Format`];
+/// with none, its identity's number.
+fn read_snapshot(
+    repo: &TreeGit,
+    commit: Oid,
+    objects: Option<&Objects>,
 ) -> Result<agentfs_referee::Snapshot> {
     let _timer = Timer::start(Which::SnapshotRead);
     let commit = repo.read_commit(commit)?;
@@ -428,7 +448,10 @@ pub(in crate::tree_actor) fn read_snapshot(
         if history.path()? != Some(name.as_str()) {
             return Err(Error::Format);
         }
-        let object = objects.get(&id.0).copied().unwrap_or(id.0);
+        let object = match objects {
+            Some(objects) => *objects.get(&id.0).ok_or(Error::Format)?,
+            None => id.0,
+        };
         if files
             .insert(
                 id,

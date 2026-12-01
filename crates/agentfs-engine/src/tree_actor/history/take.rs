@@ -9,13 +9,12 @@ use git2::Oid;
 
 use std::io;
 
-use super::Objects;
 use super::built::{BuiltSnapshot, Owners};
-use super::format::{self, read_snapshot};
+use super::format::{self, read_commit_snapshot};
 use super::message;
 use super::ports::{Blobs, GitCommit};
 use super::refs;
-use crate::tree_actor::journal::{TAKE_CHUNK, TakeHead};
+use crate::tree_actor::journal::{DecidedFile, TAKE_CHUNK, TakeHead};
 use crate::tree_actor::stages::{Timer, Which};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{STREAMED_BLOB, TreeGit};
@@ -233,7 +232,7 @@ fn unlinked_file(dir: &std::path::Path) -> io::Result<std::fs::File> {
 pub(in crate::tree_actor) fn take_bytes(
     snapshot: &BuiltSnapshot,
     tree: TreeId,
-    files: &[(MergeFileIdentity, Option<agentfs_referee::File>)],
+    files: &[(MergeFileIdentity, Option<DecidedFile>)],
     sources: &[Oid],
 ) -> Result<TakeBytes> {
     let repo = snapshot.repo();
@@ -326,10 +325,9 @@ pub(in crate::tree_actor) fn plan_landing(
     let commit = repo.read_commit(incoming)?;
     let base = *commit.parents.first().ok_or(Error::Format)?;
     let source = message::tree_of(&commit.message)?.ok_or(Error::Format)?;
-    let objects = snapshot.objects(source);
     let files = agentfs_referee::touches(
-        &read_snapshot(repo, base, objects)?,
-        &read_snapshot(repo, incoming, objects)?,
+        &read_commit_snapshot(repo, base)?,
+        &read_commit_snapshot(repo, incoming)?,
     );
     Ok(queue::Plan { source, files })
 }
@@ -345,12 +343,11 @@ pub(in crate::tree_actor) fn decide_landing(
     let current = snapshot.head(tree).ok_or(Error::NotFound)?;
     let incoming_commit = repo.read_commit(incoming)?;
     let base_commit = *incoming_commit.parents.first().ok_or(Error::Format)?;
-    // A file new to `tree` comes on the object its writer's tree has it on.
-    let source = message::tree_of(&incoming_commit.message)?.ok_or(Error::Format)?;
-    let objects = snapshot.objects(source);
+    // Read with no tree's objects: a file new to `tree` is numbered by the
+    // take that lands it (`TakeRecord::numbered`).
     let (base, theirs) = (
-        read_snapshot(repo, base_commit, objects)?,
-        read_snapshot(repo, incoming, objects)?,
+        read_commit_snapshot(repo, base_commit)?,
+        read_commit_snapshot(repo, incoming)?,
     );
     let prior = prior_decisions(repo, current)?;
     let decision = {
@@ -406,10 +403,9 @@ pub(in crate::tree_actor) fn plan_sync(
         cursor = *parent;
     }
     todo.reverse();
-    let objects = snapshot.objects(upstream);
     let mut values = BTreeMap::new();
     queue::cut(todo, open, |last: Option<&SyncStep>, oid| {
-        let parent = read_snapshot(repo, oid, objects)?;
+        let parent = read_commit_snapshot(repo, oid)?;
         let undecided = agentfs_referee::undecided(
             fork_snapshot,
             &parent,
@@ -459,7 +455,7 @@ fn last_values(
         let Some(previous) = repo.read_commit(cursor)?.parents.first().copied() else {
             break;
         };
-        let snapshot = read_snapshot(repo, previous, &Objects::new())?;
+        let snapshot = read_commit_snapshot(repo, previous)?;
         let before = wanted.len();
         wanted.retain(|id| match snapshot.files.get(id) {
             Some(file) => {
@@ -520,7 +516,7 @@ pub(in crate::tree_actor) fn decide_sync(
     if let Some(path) = unruled {
         return Err(Error::Unruled { path });
     }
-    let parent = read_snapshot(snapshot.repo(), target, snapshot.objects(upstream))?;
+    let parent = read_commit_snapshot(snapshot.repo(), target)?;
     // R6.1: a sync that can fast-forward does. It can when nothing of the fork waits
     // for the upstream and the sync shows what the upstream's commit shows (the
     // model's `World::sync`). The fork then takes that commit's line maps and names,

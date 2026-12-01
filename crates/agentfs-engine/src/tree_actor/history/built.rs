@@ -273,6 +273,50 @@ pub struct BuiltSnapshot {
 /// [`Objects`].
 pub(in crate::tree_actor) type BuiltObjects = imbl::OrdMap<TreeId, Objects>;
 
+/// A tree's head as built with that head's object numbers: the only input
+/// that gives a snapshot's files their tree's objects
+/// ([`super::format::read_tree`]). Only history makes one, from one point's
+/// pointers and every tree's objects at that same point, choosing the tree's
+/// own: a tree's map never meets another tree's commit or another point's.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tree_actor) struct TreeAt<'a> {
+    head: Oid,
+    objects: &'a Objects,
+}
+
+impl<'a> TreeAt<'a> {
+    /// `tree`'s branch in `pointers`, with its objects in `objects`, every
+    /// tree's at the same point as `pointers`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::tree_actor::Error::NotFound`] for no branch of `tree`.
+    pub(in crate::tree_actor::history) fn of(
+        pointers: &Pointers,
+        objects: &'a BuiltObjects,
+        tree: TreeId,
+    ) -> crate::tree_actor::Result<Self> {
+        static NONE: LazyLock<Objects> = LazyLock::new(Objects::new);
+        let head = pointers
+            .get(&super::refs::branch(tree))
+            .ok_or(crate::tree_actor::Error::NotFound)?;
+        Ok(Self {
+            head,
+            objects: objects.get(&tree).unwrap_or(&NONE),
+        })
+    }
+
+    /// The tree's head commit.
+    pub(in crate::tree_actor) fn head(self) -> Oid {
+        self.head
+    }
+
+    /// Its object numbers, by identity.
+    pub(in crate::tree_actor::history) fn objects(self) -> &'a Objects {
+        self.objects
+    }
+}
+
 impl BuiltSnapshot {
     /// The built point this snapshot is at.
     pub fn at(&self) -> RecordNo {
@@ -306,10 +350,16 @@ impl BuiltSnapshot {
         &self.owners
     }
 
-    /// `tree`'s object numbers as built; none for a tree not built.
-    pub(in crate::tree_actor) fn objects(&self, tree: TreeId) -> &Objects {
-        static NONE: LazyLock<Objects> = LazyLock::new(Objects::new);
-        self.objects.get(&tree).unwrap_or(&NONE)
+    /// `tree`'s head as built, with its object numbers at this point.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::tree_actor::Error::NotFound`] for a tree not built.
+    pub(in crate::tree_actor) fn tree_at(
+        &self,
+        tree: TreeId,
+    ) -> crate::tree_actor::Result<TreeAt<'_>> {
+        TreeAt::of(&self.pointers, &self.objects, tree)
     }
 
     /// `tree`'s queue as built: each entry's ref and commit, in queue order.

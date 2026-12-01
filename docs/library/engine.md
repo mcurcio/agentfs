@@ -98,7 +98,13 @@ adapter below; `read` reads a saved file whole into memory and `files` lists the
 checkout as built, never bytes in memory), which a reader reads with
 `FileMap::read` or `reader` with the actor unlocked and keeps across later
 saves, and `read_open` gives a write-open's; `take_next` and `progress`
-move queued changes between a tree and its upstream. `drain_changed` returns
+move queued changes between a tree and its upstream. Each returns a failed
+take (`progress` passes over a sync that waits, `Error::Unruled`), its entry
+still queued; `TreeActor::take_failures()` (`TakeFailures::counts`: `failing`,
+`failed`) counts them for gauges without the actor's lock, and
+`Recording::progress` passes a failed tree to the next
+([trees](../trees.md#takes)). A file a take adds to a tree is on a number the
+take's step gives it, never its source tree's. `drain_changed` returns
 the objects queue takes changed, each with its `TreeId`. A close that leaves
 the bytes as they were commits nothing. `Error::errno()` maps each error to the errno a file call answers
 with. The behaviour, the state format and the current limits are in

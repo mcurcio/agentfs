@@ -9,13 +9,14 @@
 //! take an atomic decision at the land would have made.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use super::history::built::{BuiltSnapshot, History};
 use super::history::take::{self as plan, Decided};
 use super::history::{self, refs};
 use super::journal::durable::RecordNo;
-use super::journal::{Change, TakeHead, TakeRecord, Target};
+use super::journal::{Change, DecidedFile, TakeHead, TakeRecord, Target};
 use super::stages::{Hold, Timer, Which, section};
 use super::{Error, Result, Took, TreeActor};
 use agentfs_contracts::TreeId;
@@ -50,7 +51,8 @@ pub(in crate::tree_actor) struct Decision {
     pub reads: BTreeSet<Key>,
     /// Its plan's keys (a losing change's files included, R9.1).
     pub writes: BTreeSet<Key>,
-    pub take: TakeRecord,
+    /// Its record, each file on no object until it lands.
+    pub take: TakeRecord<DecidedFile>,
     /// Where the bytes of the files it leaves are, written before its record.
     pub bytes: plan::TakeBytes,
     started: Instant,
@@ -72,7 +74,9 @@ pub(in crate::tree_actor) enum Refused {
 
 /// The tree's first entry P1 lets go, decided on `snapshot`; none when every
 /// entry waits, the queue as built is empty, or the snapshot is older than
-/// the inputs. Pure over the snapshot's Git reads and the inputs.
+/// the inputs. Pure over the snapshot's Git reads and the inputs. `deciding`
+/// is the entry it is deciding when it fails: the queue's first, or the one
+/// it planned or decided last.
 ///
 /// # Errors
 ///
@@ -80,6 +84,7 @@ pub(in crate::tree_actor) enum Refused {
 pub(in crate::tree_actor) fn decide(
     snapshot: &BuiltSnapshot,
     inputs: &TakeInputs,
+    deciding: &mut Option<String>,
 ) -> Result<Option<Decision>> {
     let started = Instant::now();
     let tree = inputs.tree;
@@ -87,13 +92,10 @@ pub(in crate::tree_actor) fn decide(
     if snapshot.at() < inputs.through || entries.is_empty() {
         return Ok(None);
     }
+    *deciding = Some(entries[0].0.clone());
+    agentfs_failpoints::hit("tree.take_decide")?;
     let open = &inputs.held;
-    let mine = history::tree_snapshot(
-        snapshot.repo(),
-        snapshot.pointers(),
-        snapshot.objects(tree),
-        tree,
-    )?;
+    let mine = history::tree_snapshot(snapshot.repo(), snapshot.tree_at(tree)?)?;
     let mut plans = Vec::new();
     let mut cuts = Vec::new();
     let planning = Timer::start(Which::QueuePlan);
@@ -104,7 +106,8 @@ pub(in crate::tree_actor) fn decide(
     } else {
         &entries[..]
     };
-    for (_, oid) in planned {
+    for (entry, oid) in planned {
+        *deciding = Some(entry.clone());
         match inputs.upstream {
             None => {
                 plans.push(plan::plan_landing(snapshot, *oid)?);
@@ -131,6 +134,7 @@ pub(in crate::tree_actor) fn decide(
         .flat_map(|p| p.files.intersection(open).cloned())
         .collect();
     let (entry, incoming) = entries[index].clone();
+    *deciding = Some(entry.clone());
     let decided = match (cuts.swap_remove(index), inputs.upstream) {
         (Some(cut), Some(upstream)) => {
             reads.extend(cut.held().iter().cloned());
@@ -194,18 +198,28 @@ pub(in crate::tree_actor) trait Lands {
     ///
     /// [`Error::Stopped`] when the actor stopped; `f`'s.
     fn with<R>(&mut self, f: impl FnOnce(&mut TreeActor) -> Result<R>) -> Result<R>;
+
+    /// The volume's failed takes, reached without the lock.
+    fn failures(&self) -> &TakeFailures;
 }
 
 impl Lands for &mut TreeActor {
     fn with<R>(&mut self, f: impl FnOnce(&mut TreeActor) -> Result<R>) -> Result<R> {
         f(self)
     }
+
+    fn failures(&self) -> &TakeFailures {
+        &self.take_failures
+    }
 }
 
 /// One take in `tree`, as the view's worker, `take_next` and the CLI run it:
 /// inputs under the lock, the decision on history built through them with the
 /// actor unlocked, the land under the lock. A refused decision is decided
-/// again on the history that refused it.
+/// again on the history that refused it. The one place a take's failure is
+/// judged: [`Error::Stopped`] and [`Error::Unruled`] (a sync that waits for
+/// its upstream) are none; any other error is counted and named
+/// ([`TakeFailures::failed`]) and returned; a take clears its entry.
 ///
 /// # Errors
 ///
@@ -214,6 +228,37 @@ pub(in crate::tree_actor) fn take_one(
     actor: &mut impl Lands,
     history: &History,
     tree: TreeId,
+) -> Result<Took> {
+    let mut deciding = None;
+    let result = attempt(actor, history, tree, &mut deciding);
+    match &result {
+        Ok(Took::Taken) => {
+            if let Some(entry) = &deciding {
+                actor.failures().cleared(entry);
+            }
+        }
+        Ok(Took::Waiting | Took::Empty) | Err(Error::Stopped | Error::Unruled { .. }) => {}
+        Err(error) => {
+            // Failed before a decision named an entry: the queue's first.
+            if deciding.is_none() {
+                deciding = actor
+                    .with(|a| Ok(a.pointers.under(&refs::queue(tree)).into_iter().next()))
+                    .ok()
+                    .flatten()
+                    .map(|(name, _)| name);
+            }
+            actor.failures().failed(tree, deciding.as_deref(), error);
+        }
+    }
+    result
+}
+
+/// [`take_one`]'s take, `deciding` the entry it decides or lands last.
+fn attempt(
+    actor: &mut impl Lands,
+    history: &History,
+    tree: TreeId,
+    deciding: &mut Option<String>,
 ) -> Result<Took> {
     loop {
         let inputs = actor.with(|a| {
@@ -235,7 +280,7 @@ pub(in crate::tree_actor) fn take_one(
         };
         history.wait_built(inputs.through)?;
         let snapshot = history.snapshot();
-        let decision = decide(&snapshot, &inputs)?;
+        let decision = decide(&snapshot, &inputs, deciding)?;
         // The entries before the one decided, or all of them, wait.
         let waiting: Vec<String> = snapshot
             .queue(tree)
@@ -250,12 +295,79 @@ pub(in crate::tree_actor) fn take_one(
         let Some(decision) = decision else {
             return Ok(Took::Waiting);
         };
+        *deciding = Some(decision.entry.clone());
         match actor.with(|a| a.land(decision))? {
             Ok(_) => return Ok(Took::Taken),
             Err(refused) => {
                 eprintln!("tree TakeRefused: tree={tree} {refused:?}");
             }
         }
+    }
+}
+
+/// The volume's failed takes, shared with the gauge, which reads them without
+/// the actor's lock. Kept by queue entry: an entry is failing from its failed
+/// take until it is taken or leaves its queue (landed whole, its fork
+/// dropped), so another entry's take never hides it (docs/trees.md, "Takes").
+#[derive(Clone, Debug, Default)]
+pub struct TakeFailures {
+    inner: Arc<Mutex<FailedTakes>>,
+}
+
+#[derive(Debug, Default)]
+struct FailedTakes {
+    /// Each failing entry: its tree and its last error, as written.
+    failing: BTreeMap<String, (TreeId, String)>,
+    failed: u64,
+}
+
+/// What [`TakeFailures::counts`] answers: `failing`, the trees with a queue
+/// entry whose last take failed and that is still queued; `failed`, the takes
+/// failed since the volume opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TakeFailureCounts {
+    pub failing: u64,
+    pub failed: u64,
+}
+
+impl TakeFailures {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FailedTakes> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The failing trees and the failed takes now.
+    pub fn counts(&self) -> TakeFailureCounts {
+        let failed = self.lock();
+        let trees: BTreeSet<TreeId> = failed.failing.values().map(|(tree, _)| *tree).collect();
+        TakeFailureCounts {
+            failing: trees.len() as u64,
+            failed: failed.failed,
+        }
+    }
+
+    /// Counts a failed take of `tree`'s `entry` (none when its queue is
+    /// empty) and marks the entry failing. Writes `tree TakeFailed: tree=<t>
+    /// entry=<e>: <error>; its entry stays queued` to stderr when the entry
+    /// starts failing or fails otherwise: a take retried at every built event
+    /// writes once, and the counter carries the rate.
+    pub(in crate::tree_actor) fn failed(&self, tree: TreeId, entry: Option<&str>, error: &Error) {
+        let text = error.to_string();
+        let mut failed = self.lock();
+        failed.failed = failed.failed.saturating_add(1);
+        let Some(entry) = entry else {
+            eprintln!("tree TakeFailed: tree={tree}: {text}");
+            return;
+        };
+        let known = failed.failing.get(entry).map(|(_, last)| last);
+        if known != Some(&text) {
+            eprintln!("tree TakeFailed: tree={tree} entry={entry}: {text}; its entry stays queued");
+            failed.failing.insert(entry.to_owned(), (tree, text));
+        }
+    }
+
+    /// `entry` was taken, or left its queue: it is no longer failing.
+    pub(in crate::tree_actor) fn cleared(&self, entry: &str) {
+        self.lock().failing.remove(entry);
     }
 }
 
@@ -441,14 +553,23 @@ impl TreeActor {
             enqueued = self.enqueue_syncs(tree, event, &mut pointers);
         }
         let whole = take.whole;
+        // Each file the tree lacks on this step's own numbers, in the record:
+        // the actor, its replay and the builder read one number.
+        let held = history::objects_of(&self.tree(tree)?.shape)?;
         let change = Change::Take {
             tree: tree.to_string(),
-            take: Box::new(take),
+            take: Box::new(take.numbered(event, &held)?),
         };
         // The shape's transition, tried before the record: a take that would
         // put two files on one object or leave an entry without its
         // directory fails here (finding 39, D1).
-        self.tree(tree)?.shape.clone().apply(&change, event, 0)?;
+        agentfs_failpoints::hit("tree.take_apply")
+            .map_err(Error::from)
+            .and_then(|()| self.tree(tree)?.shape.clone().apply(&change, event, 0))
+            .map_err(|source| Error::TakeDoesNotApply {
+                entry: entry.clone(),
+                source: Box::new(source),
+            })?;
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.
@@ -501,10 +622,7 @@ pub(in crate::tree_actor) type Touched = BTreeMap<TreeId, BTreeMap<Key, RecordNo
 
 /// A take's changed files, names and directories, as its record holds them.
 pub(in crate::tree_actor) type TakeDiff = (
-    Vec<(
-        agentfs_referee::MergeFileIdentity,
-        Option<agentfs_referee::File>,
-    )>,
+    Vec<(agentfs_referee::MergeFileIdentity, Option<DecidedFile>)>,
     Vec<(
         agentfs_referee::MergeFileIdentity,
         Option<agentfs_referee::NameHistory>,
@@ -513,15 +631,27 @@ pub(in crate::tree_actor) type TakeDiff = (
 );
 
 /// A take's decision on a built tree as a record: the files, names and
-/// directories that differ from `mine`.
+/// directories that differ from `mine`. A file is its value and metadata:
+/// the object it is on is the tree's, given when the take lands
+/// ([`TakeRecord::numbered`]).
 pub(in crate::tree_actor) fn take_diff(
     mine: &agentfs_referee::Snapshot,
     decided: &agentfs_referee::Snapshot,
 ) -> TakeDiff {
     let mut files = Vec::new();
     for (id, file) in &decided.files {
-        if mine.files.get(id) != Some(file) {
-            files.push((*id, Some(file.clone())));
+        let same = mine
+            .files
+            .get(id)
+            .is_some_and(|m| m.value == file.value && m.meta == file.meta);
+        if !same {
+            files.push((
+                *id,
+                Some(DecidedFile {
+                    value: file.value.clone(),
+                    meta: file.meta,
+                }),
+            ));
         }
     }
     for id in mine.files.keys() {
@@ -591,7 +721,9 @@ mod tests {
     fn decided(v: &TreeActor, tree: TreeId) -> Decision {
         let inputs = v.take_inputs(tree).unwrap();
         v.history.wait_built(inputs.through).unwrap();
-        decide(&v.history.snapshot(), &inputs).unwrap().unwrap()
+        decide(&v.history.snapshot(), &inputs, &mut None)
+            .unwrap()
+            .unwrap()
     }
 
     /// What history says of the root as built: its head's tree and the
@@ -717,6 +849,8 @@ mod tests {
             Err(Error::Unruled { path }) => assert_eq!(path, "q/x"),
             other => panic!("{other:?}"),
         }
+        // A sync that waits for its upstream is no failed take.
+        assert_eq!(v.take_failures().counts(), TakeFailureCounts::default());
         assert!(v.read(fork, "q/x").is_err());
         assert!(v.queue_holds(fork));
         while v.take_next(ROOT).unwrap() == Took::Taken {}
@@ -740,11 +874,68 @@ mod tests {
         let mut decision = decided(&v, ROOT);
         decision.take.dirs.push(("q".to_owned(), None));
         let next = v.next;
-        assert!(matches!(v.land(decision), Err(Error::Format)));
+        match v.land(decision) {
+            Err(Error::TakeDoesNotApply { source, .. }) => {
+                assert!(matches!(*source, Error::Format), "{source}");
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(v.next, next, "nothing recorded");
         assert_eq!(v.read(ROOT, "q/x").unwrap(), b"x\n");
         assert_eq!(v.take_next(ROOT).unwrap(), Took::Taken);
         assert_eq!(v.read(ROOT, "a").unwrap(), b"fork\n");
+    }
+
+    /// An entry is failing until it is taken or leaves its queue: another
+    /// entry's take does not clear it.
+    #[test]
+    fn a_failing_entry_is_cleared_only_by_its_own_take_or_removal() {
+        let failures = TakeFailures::default();
+        let fork = TreeId::Fork(1);
+        failures.failed(ROOT, Some("e1"), &Error::Format);
+        failures.failed(ROOT, Some("e1"), &Error::Format);
+        failures.failed(fork, Some("f1"), &Error::Format);
+        failures.failed(ROOT, None, &Error::Format);
+        assert_eq!(
+            failures.counts(),
+            TakeFailureCounts {
+                failing: 2,
+                failed: 4
+            }
+        );
+        failures.cleared("e2");
+        assert_eq!(failures.counts().failing, 2);
+        failures.cleared("f1");
+        failures.cleared("e1");
+        assert_eq!(
+            failures.counts(),
+            TakeFailureCounts {
+                failing: 0,
+                failed: 4
+            }
+        );
+    }
+
+    /// A fork dropped while its sync entry fails is no longer failing.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a tree actor test drops a rowless fork below the store"
+    )]
+    fn a_dropped_forks_failing_entry_is_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        put(&mut v, ROOT, "a", b"one\n");
+        let fork = rowless_fork(&mut v);
+        put(&mut v, ROOT, "a", b"two\n");
+        {
+            let _guard = agentfs_failpoints::configure("tree.take_decide=error@*").unwrap();
+            assert!(v.take_next(fork).is_err());
+        }
+        assert_eq!(v.take_failures().counts().failing, 1);
+        v.drop_fork(fork, |_| Ok(Vec::new())).unwrap();
+        assert_eq!(v.take_failures().counts().failing, 0);
     }
 
     #[test]

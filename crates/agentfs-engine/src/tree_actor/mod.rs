@@ -79,6 +79,7 @@ use journal::{
     Change, Entry, Journal, PointerChange, Replay, RowRecord, SaveOutcome, Target, fold,
 };
 pub use meta::{SetTime, Times};
+pub use takes::{TakeFailureCounts, TakeFailures};
 
 /// The histogram diffs this process has run for the line alignments of the
 /// volume whose state area is `root`: the tests' count that the stores run
@@ -229,6 +230,15 @@ pub enum Error {
     /// metadata and links").
     #[error("sync of {path} waits: the fork's undecided change removed its directory")]
     Unruled { path: String },
+    /// A take's transition does not apply to its tree's shape (two files on
+    /// one object, an entry without its directory): nothing was recorded,
+    /// and the entry stays queued (docs/trees.md, "Takes").
+    #[error("take of {entry} does not apply to its tree: {source}")]
+    TakeDoesNotApply {
+        entry: String,
+        #[source]
+        source: Box<Error>,
+    },
     #[error(transparent)]
     Durable(#[from] DurableError),
     /// History could not be built through what a reader waited for.
@@ -403,6 +413,11 @@ pub struct Metrics {
     /// Saves whose decision or land failed, or that were dropped
     /// unfinished, since open.
     pub failed_saves: u64,
+    /// Takes whose decision or land failed since open, each also written as
+    /// `tree TakeFailed` (docs/trees.md, "Takes").
+    pub failed_takes: u64,
+    /// Trees with a queue entry whose last take failed, still queued.
+    pub failing_takes: u64,
 }
 
 /// A single synchronous actor. Sharing requires a mutex; a second process
@@ -459,6 +474,8 @@ pub struct TreeActor {
     stopped: bool,
     metrics: Metrics,
     waiting_since: BTreeMap<String, Instant>,
+    /// Failed takes, kept by queue entry, shared with the gauge.
+    take_failures: takes::TakeFailures,
     pages: BTreeMap<(TreeId, u64), pages::ObjectPages>,
     /// Objects takes changed since the view last asked (`drain_changed`).
     changed: Vec<(TreeId, u64)>,
@@ -919,6 +936,7 @@ impl TreeActor {
         } else {
             (at_built.objects.clone(), at_built.locals.clone())
         };
+        let objects: history::built::BuiltObjects = objects.into_iter().collect();
         let checked_out = copy_all(&repo, root, &pointers, &at_built.upstreams)?;
         let bases = root.join(history::BASES);
         recording::file_map::clear_bases(&bases)?;
@@ -975,7 +993,6 @@ impl TreeActor {
             &owners,
             heads,
         )?;
-        let objects = objects.into_iter().collect();
         let history = History::new(repo, built, pointers.clone(), owners, objects, opened)?;
         // The steps replayed past the built point are the builder's to build,
         // and the lag gate's to count, as at their call.
@@ -1170,6 +1187,7 @@ impl TreeActor {
             stopped: false,
             metrics: Metrics::default(),
             waiting_since: BTreeMap::new(),
+            take_failures: takes::TakeFailures::default(),
             pages: BTreeMap::new(),
             changed: Vec::new(),
             heads: BTreeMap::new(),
@@ -1307,6 +1325,9 @@ impl TreeActor {
             pointers_at_steps: self.at_steps.len() as u64,
             compactor_through: self.history.compactor_through().get(),
         };
+        let takes = self.take_failures.counts();
+        metrics.failed_takes = takes.failed;
+        metrics.failing_takes = takes.failing;
         let pending: Vec<_> = self
             .handles
             .iter()
@@ -1591,35 +1612,39 @@ impl TreeActor {
         self.trees.get(&tree).ok_or(Error::NotFound)
     }
 
-    /// Take at most one eligible queue entry. Callers can release the actor
-    /// mutex between calls, so opens do not wait behind a waiting entry. A take
-    /// that fails stays queued for the next event and this answers `Ok(false)`.
+    /// Take at most one eligible queue entry: the root first, then the forks
+    /// by number. Callers can release the actor mutex between calls, so opens
+    /// do not wait behind a waiting entry. A sync that waits for its upstream
+    /// to decide ([`Error::Unruled`]) passes to the next tree; any other
+    /// failed take, counted in [`TreeActor::take_failures`] and written as
+    /// `tree TakeFailed`, is returned, its entry still queued.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`]; a failed take.
     pub fn progress(&mut self) -> Result<bool> {
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
-        match self.progress_one() {
-            Err(e) if !self.is_stopped() => {
-                eprintln!("tree SaveFailed: {e}");
-                Ok(false)
-            }
-            result => result,
-        }
-    }
-
-    fn progress_one(&mut self) -> Result<bool> {
-        // The root first, then the forks by number: `TreeId`'s order.
         for tree in self.trees() {
-            if self.take_next(tree)? == Took::Taken {
-                return Ok(true);
+            match self.take_next(tree) {
+                Ok(Took::Taken) => return Ok(true),
+                Ok(Took::Waiting | Took::Empty) | Err(Error::Unruled { .. }) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(false)
     }
 
+    /// The volume's failed takes: what `agentfs.takes.failing` and
+    /// `agentfs.takes.failed` read, without the actor's lock.
+    pub fn take_failures(&self) -> TakeFailures {
+        self.take_failures.clone()
+    }
+
     /// One queue step in `tree`: its first entry P1 lets go is taken whole,
     /// decided on history built through every record appended before it
-    /// ([`takes`]). Failures are not swallowed, unlike [`TreeActor::progress`].
+    /// ([`takes`]). A failed take is counted and returned.
     pub fn take_next(&mut self, tree: TreeId) -> Result<Took> {
         if self.is_stopped() {
             return Err(Error::Stopped);
@@ -1818,6 +1843,10 @@ impl TreeActor {
     pub(in crate::tree_actor) fn apply_pointers(&mut self, changes: &[PointerChange]) {
         self.pointers.apply_targets(changes);
         for change in changes {
+            // An entry that left its queue is no longer failing.
+            if change.new.is_none() {
+                self.take_failures.cleared(&change.name);
+            }
             match &change.new {
                 Some(Target::Step(step)) => self.at_steps.insert(change.name.clone(), *step),
                 _ => self.at_steps.remove(&change.name),

@@ -655,20 +655,38 @@ fn direct_children<'a, V>(
     })
 }
 
-/// How many directories one take may add: the index field of
-/// [`taken_dir_number`].
-pub(super) const TAKEN_DIRS: u64 = 1 << 20;
+/// What a take adds to its tree and numbers ([`taken_number`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Taken {
+    Dir,
+    File,
+}
 
-/// The number of the `index`th directory a take adds that its tree lacks: a
-/// take records directories by path only, so their numbers are its step's,
-/// apart from every record's (`EventNumber::object`) by the top bit. Unique
-/// by construction: [`Error::TooLarge`] for an index past [`TAKEN_DIRS`] or a
-/// step past 43 bits, which would share a number.
-pub(super) const fn taken_dir_number(step: EventNumber, index: u64) -> Result<u64> {
-    if index >= TAKEN_DIRS || step.get() >= 1 << 43 {
+/// How many of each kind one take may add: the index field of
+/// [`taken_number`].
+pub(super) const TAKEN_INDEX: u64 = 1 << 20;
+
+/// A take adding an entry at a step past this is [`Error::TooLarge`].
+pub(super) const TAKEN_STEPS: u64 = 1 << 41;
+
+/// The number of the `index`th entry of `kind` a take at `step` adds that
+/// its tree lacks: `(1 << 63) | (kind << 62) | (step << 20) | index`, kind 0
+/// a directory and 1 a file. A take records directories by path only, and
+/// a file new to its tree on no other tree's number, so their numbers are
+/// its step's: unique by construction, apart from every create's object
+/// (`EventNumber::object`, the top bit clear) and, a file's, from the view's
+/// untracked inodes. [`Error::TooLarge`] for an index past [`TAKEN_INDEX`]
+/// or a step past [`TAKEN_STEPS`], which would share a number. A
+/// directory's number is the same as before files had one.
+pub(super) const fn taken_number(kind: Taken, step: EventNumber, index: u64) -> Result<u64> {
+    if index >= TAKEN_INDEX || step.get() >= TAKEN_STEPS {
         return Err(Error::TooLarge);
     }
-    Ok((1 << 63) | (step.get() << 20) | index)
+    let kind = match kind {
+        Taken::Dir => 0,
+        Taken::File => 1,
+    };
+    Ok((1 << 63) | (kind << 62) | (step.get() << 20) | index)
 }
 
 /// The names-level state of one tree, which both projections of the journal
@@ -1447,7 +1465,13 @@ impl Shape {
                     state.times.changed(at_ns);
                 }
                 None => {
-                    self.add_dir(path, taken_dir_number(step, added)?, *meta, at_ns, step);
+                    self.add_dir(
+                        path,
+                        taken_number(Taken::Dir, step, added)?,
+                        *meta,
+                        at_ns,
+                        step,
+                    );
                     added += 1;
                 }
             }
@@ -2228,18 +2252,41 @@ mod tests {
     }
 
     #[test]
-    fn taken_directory_numbers_never_wrap() {
+    fn taken_numbers_never_meet() {
+        for step in [1, 7, TAKEN_STEPS - 1] {
+            let step = EventNumber::new(step);
+            for index in [0, TAKEN_INDEX - 1] {
+                let dir = taken_number(Taken::Dir, step, index).unwrap();
+                let file = taken_number(Taken::File, step, index).unwrap();
+                assert_ne!(dir, file);
+                assert_eq!((dir >> 62, file >> 62), (2, 3));
+                assert_eq!(
+                    dir & !(1 << 63),
+                    file & !(3 << 62),
+                    "the same step and index"
+                );
+            }
+        }
+        // A directory's number is the one it had before files had numbers.
+        assert_eq!(
+            taken_number(Taken::Dir, EventNumber::new(7), 3).unwrap(),
+            (1 << 63) | (7 << 20) | 3
+        );
         let step = EventNumber::new(7);
-        let last = taken_dir_number(step, TAKEN_DIRS - 1).unwrap();
-        assert_ne!(last, taken_dir_number(step, 0).unwrap());
-        assert!(matches!(
-            taken_dir_number(step, TAKEN_DIRS),
-            Err(Error::TooLarge)
-        ));
-        assert!(matches!(
-            taken_dir_number(EventNumber::new(1 << 43), 0),
-            Err(Error::TooLarge)
-        ));
+        assert_ne!(
+            taken_number(Taken::File, step, TAKEN_INDEX - 1).unwrap(),
+            taken_number(Taken::File, EventNumber::new(8), 0).unwrap()
+        );
+        for kind in [Taken::Dir, Taken::File] {
+            assert!(matches!(
+                taken_number(kind, step, TAKEN_INDEX),
+                Err(Error::TooLarge)
+            ));
+            assert!(matches!(
+                taken_number(kind, EventNumber::new(TAKEN_STEPS), 0),
+                Err(Error::TooLarge)
+            ));
+        }
     }
 
     #[test]

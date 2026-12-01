@@ -494,7 +494,12 @@ An open or rejected finding has a test marked `#[ignore = "coherence finding N: 
    `an_old_writer_stays_orphaned_when_the_rename_over_loses`, fixed by the same line). No other path gives a view its own bytes:
    `Tree::install` writes each file's bytes from its line map, a save's commit from the same bytes it installs, and one object
    holding two files now fails the step before its record. The replay checks `commit_files_match_view` after every call,
-   and `one_object_one_file` at every take. `finding_39_a_losing_atomic_save_keeps_two_files_apart`.
+   and `one_object_one_file` at every take. `finding_39_a_losing_atomic_save_keeps_two_files_apart`. Later the same failure
+   came back by a third path: a landing read the fork's older commits through the fork's object map as it was now, so after
+   the fork's own atomic save over a file it had just created, a root that lagged put two identities on one object and the
+   take failed at every retry. Now the engine reads every other tree's commit with no object map, and the take's own step
+   numbers each file it adds, new or back; the referee's number (`referee/placing.rs`) is no longer read
+   (`a_fork_rename_over_lands_when_the_root_lags` in the engine's tests).
 40. **Resolved with finding 37: a line's place among repeated lines (1 of 94).** `random_interleavings_phase1_scope.seed50`'s open
    appends `-` and then writes at offsets. The old model made the appended bytes a new line first, then aligned; the library
    aligned the whole result, so one `}` sat one line apart. The old trace's calls now read the library's bytes on today's model.

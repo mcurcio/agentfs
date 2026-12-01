@@ -388,6 +388,8 @@ pub struct Recording {
     /// The state area's lease, reached without the actor's lock: its
     /// children are ended through it ([`Recording::end_git_children`]).
     lease: Arc<agentfs_os::inherited_lock::InheritedLock>,
+    /// The actor's failed takes, reached without its lock.
+    take_failures: takes::TakeFailures,
     /// The gate thread, joined at drop: it holds the store (and the state
     /// area's lease) until the builder has stopped.
     gate: Option<std::thread::JoinHandle<()>>,
@@ -441,6 +443,10 @@ impl Lands for &Recording {
         let mut actor = self.actor()?;
         f(&mut actor)
     }
+
+    fn failures(&self) -> &takes::TakeFailures {
+        &self.take_failures
+    }
 }
 
 impl Recording {
@@ -452,6 +458,7 @@ impl Recording {
         let history = actor.history().clone();
         let rules = Arc::clone(actor.rules());
         let lease = Arc::clone(actor.lease());
+        let take_failures = actor.take_failures();
         let gate = history.clone();
         let owner = agentfs_failpoints::owner();
         let gate = std::thread::Builder::new()
@@ -466,6 +473,7 @@ impl Recording {
             history,
             rules,
             lease,
+            take_failures,
             gate: Some(gate),
             #[cfg(test)]
             in_decide: Mutex::new(None),
@@ -908,7 +916,9 @@ impl Recording {
     /// At most one take: the root first, then the forks by number. Each is
     /// decided on history built through every record appended before it,
     /// with the actor unlocked, and landed under the lock (docs/trees.md,
-    /// "Takes"). A failed take is logged and stays queued for the next event.
+    /// "Takes"). A failed take, counted and written as `tree TakeFailed`
+    /// where it is judged ([`TreeActor::take_failures`]), stays queued for the
+    /// next event, and the next tree is tried.
     ///
     /// # Errors
     ///
@@ -926,7 +936,7 @@ impl Recording {
             match self.take_next(tree) {
                 Ok(Took::Taken) => return Ok(Progress::Landed),
                 Ok(Took::Waiting | Took::Empty) => {}
-                Err(e) if !self.is_stopped() => eprintln!("tree SaveFailed: {e}"),
+                Err(_) if !self.is_stopped() => {}
                 Err(e) => return Err(e),
             }
         }

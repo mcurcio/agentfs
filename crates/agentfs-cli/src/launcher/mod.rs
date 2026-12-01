@@ -67,27 +67,44 @@ const EXIT_NOT_STARTED: u8 = 127;
 /// What the runbook that moves an old state area aside is called.
 const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 
-/// The gauge of the volume's flagged saves (`agentfs.history.unverified`),
-/// registered on `meter`: it reads the staged volume's counts while the
-/// returned handle lives, never the actor's lock.
+/// The volume's gauges, registered on `meter`: its flagged saves
+/// (`agentfs.history.unverified`) and its failed takes
+/// (`agentfs.takes.failing`, `agentfs.takes.failed`). They read the staged
+/// volume's counts while the returned handles live, never the actor's lock.
 ///
 /// # Errors
 ///
-/// The actor stopped before the gauge could be registered.
-fn observe_unverified(meter: &Meter, domains: &Domains) -> Result<UnverifiedGauge> {
-    let verification = domains
-        .sessions()
-        .recording()
-        .actor()
-        .context("reading the volume's flagged saves")?
-        .verification();
-    let gauge: UnverifiedGauge = std::sync::Arc::new(move || verification.counts());
-    telemetry::observe_unverified(meter, std::sync::Arc::downgrade(&gauge));
-    Ok(gauge)
+/// The actor stopped before the gauges could be registered.
+fn observe_volume(meter: &Meter, domains: &Domains) -> Result<VolumeGauges> {
+    let (verification, takes) = {
+        let actor = domains
+            .sessions()
+            .recording()
+            .actor()
+            .context("reading the volume's flagged saves and failed takes")?;
+        (actor.verification(), actor.take_failures())
+    };
+    let unverified: UnverifiedGauge = std::sync::Arc::new(move || verification.counts());
+    telemetry::observe_unverified(meter, std::sync::Arc::downgrade(&unverified));
+    let takes: TakesGauge = std::sync::Arc::new(move || takes.counts());
+    telemetry::observe_takes(meter, std::sync::Arc::downgrade(&takes));
+    Ok(VolumeGauges {
+        _unverified: unverified,
+        _takes: takes,
+    })
 }
 
-/// What keeps the gauge of [`observe_unverified`] read.
+/// What keeps the gauges of [`observe_volume`] read.
+struct VolumeGauges {
+    _unverified: UnverifiedGauge,
+    _takes: TakesGauge,
+}
+
+/// What keeps `agentfs.history.unverified` read.
 type UnverifiedGauge = std::sync::Arc<dyn Fn() -> tree_actor::UnverifiedCounts + Send + Sync>;
+
+/// What keeps the failed takes' figures read.
+type TakesGauge = std::sync::Arc<dyn Fn() -> tree_actor::TakeFailureCounts + Send + Sync>;
 
 /// Says another process holds the state area, and answers its exit status.
 fn busy() -> ExitCode {
@@ -581,7 +598,7 @@ impl Mount {
             Ok(staged) => staged,
             Err(code) => return Ok(code),
         };
-        let _gauge = observe_unverified(&self.meter, &staged.domains)?;
+        let _gauges = observe_volume(&self.meter, &staged.domains)?;
         // At boot, before any client attaches: no view where the workload
         // could read a mirrored remote's credentials (`Serving::open` asks
         // again before each mount).

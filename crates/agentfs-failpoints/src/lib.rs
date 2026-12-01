@@ -58,6 +58,10 @@ pub const POINTS: &[&str] = &[
     "tree.untrack_after_place",
     "tree.fork_copy_file",
     "tree.fork_after_copy",
+    // Queue takes (docs/trees.md, "Takes"): a decision, and the trial apply
+    // before a take's record.
+    "tree.take_decide",
+    "tree.take_apply",
     // The tree builder, behind the call path (docs/trees.md).
     "tree.build_before_batch",
     "tree.build_replay_skew",

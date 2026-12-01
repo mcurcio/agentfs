@@ -2487,15 +2487,20 @@ mod tests {
         }
     }
 
-    /// Tracked and untracked inodes never meet: a directory a take adds has
-    /// bit 63 set in its number (`taken_dir_number`: bit 63, its step's
-    /// number shifted by 20, its index), and its inode is still tracked; a
-    /// number whose inode would be untracked, or past `u64`, is refused.
+    /// Tracked and untracked inodes never meet: a directory or file a take
+    /// adds has bit 63 set in its number (`taken_number`: bit 63, a file's
+    /// bit 62, its step's number below 2^41 shifted by 20, its index), and
+    /// its inode is still tracked; a number whose inode would be untracked,
+    /// or past `u64`, is refused.
     #[test]
     fn tracked_inodes_stay_out_of_the_untracked_range() {
         let taken_dir = (1_u64 << 63) | (7 << 20) | 3;
-        let ino = tracked_inode(taken_dir).unwrap();
-        assert!(!is_untracked(ino), "{ino:?}");
+        let taken_file = (3_u64 << 62) | (7 << 20) | 3;
+        let last_taken_file = (3_u64 << 62) | (((1 << 41) - 1) << 20) | ((1 << 20) - 1);
+        for number in [taken_dir, taken_file, last_taken_file] {
+            let ino = tracked_inode(number).unwrap();
+            assert!(!is_untracked(ino), "{ino:?}");
+        }
         assert!(!is_untracked(tracked_inode(0).unwrap()));
         assert_eq!(
             tracked_inode(untracked::UNTRACKED - 2),

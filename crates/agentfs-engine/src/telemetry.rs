@@ -1,7 +1,8 @@
 //! The tree engine's OpenTelemetry instruments, registered on a [`Meter`]
 //! its caller makes (the `agentfs` binary): `agentfs.not_built`, the
 //! latency figures of the volume lock, the lag gate, the tree views' FUSE
-//! requests and the journal's checkpoints, and `agentfs.history.unverified`.
+//! requests and the journal's checkpoints, `agentfs.history.unverified`, and
+//! the failed takes (`agentfs.takes.failing`, `agentfs.takes.failed`).
 //! docs/telemetry.md lists them. Telemetry that is off is the API's no-op
 //! meter, which drops every callback: no caller branches.
 
@@ -12,13 +13,15 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Meter;
 
 use crate::operator_settings::{Capability, NotBuilt};
-use crate::tree_actor::UnverifiedCounts;
 use crate::tree_actor::stages::{Stage, Stages};
+use crate::tree_actor::{TakeFailureCounts, UnverifiedCounts};
 
 /// Metric names.
 mod names {
     pub const NOT_BUILT: &str = "agentfs.not_built";
     pub const HISTORY_UNVERIFIED: &str = "agentfs.history.unverified";
+    pub const TAKES_FAILING: &str = "agentfs.takes.failing";
+    pub const TAKES_FAILED: &str = "agentfs.takes.failed";
     pub const LOCK_HOLD: &str = "agentfs.lock.hold";
     pub const LOCK_HOLDS: &str = "agentfs.lock.holds";
     pub const LOCK_HOLD_LONGEST: &str = "agentfs.lock.hold.longest";
@@ -198,6 +201,37 @@ pub fn observe_unverified(meter: &Meter, counts: Weak<dyn Fn() -> UnverifiedCoun
                     counts.mismatch_confirmed,
                     &[KeyValue::new("verdict", "mismatch_confirmed")],
                 );
+            }
+        })
+        .build();
+}
+
+/// Registers a tree volume's failed takes on `meter` (docs/trees.md,
+/// "Takes"), read from `counts` at each collection while it lives:
+/// `agentfs.takes.failing` (gauge, unit `{tree}`), the trees with a queue
+/// entry whose last take failed and that is still queued, and
+/// `agentfs.takes.failed` (counter, unit `{take}`), the takes failed since the
+/// volume opened. Both always observed, zero included. Call once per served
+/// volume.
+pub fn observe_takes(meter: &Meter, counts: Weak<dyn Fn() -> TakeFailureCounts + Send + Sync>) {
+    let failed = counts.clone();
+    meter
+        .u64_observable_gauge(names::TAKES_FAILING)
+        .with_unit("{tree}")
+        .with_description("Trees whose queue holds an entry whose last take failed")
+        .with_callback(move |observer| {
+            if let Some(counts) = counts.upgrade() {
+                observer.observe(counts().failing, &[]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter(names::TAKES_FAILED)
+        .with_unit("{take}")
+        .with_description("Takes whose decision or land failed since the volume opened")
+        .with_callback(move |observer| {
+            if let Some(counts) = failed.upgrade() {
+                observer.observe(counts().failed, &[]);
             }
         })
         .build();

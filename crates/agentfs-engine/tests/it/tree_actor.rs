@@ -2142,13 +2142,16 @@ fn a_failed_take_stays_queued_for_the_next_event() {
     let fork = rowless_fork(&mut v);
     put(&mut v, fork, "a", b"sandbox");
     let guard = agentfs_failpoints::configure("tree.before_step=error").unwrap();
-    assert!(!v.progress().unwrap());
+    // The failed take is returned and counted, its entry still queued.
+    assert!(v.progress().is_err());
+    assert_eq!(v.take_failures().counts().failing, 1);
     drop(guard);
     assert!(!v.is_stopped());
     assert!(matches!(v.read(ROOT, "a"), Err(Error::NotFound)));
     assert!(v.progress().unwrap());
     while v.progress().unwrap() {}
     assert_eq!(v.read(ROOT, "a").unwrap(), b"sandbox");
+    assert_eq!(v.take_failures().counts().failing, 0);
 }
 
 #[cfg(feature = "failpoints")]

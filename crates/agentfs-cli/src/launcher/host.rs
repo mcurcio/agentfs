@@ -129,7 +129,7 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
         Ok(staged) => staged,
         Err(code) => return Ok(code),
     };
-    let _gauge = super::observe_unverified(otel.meter(), &staged.domains)?;
+    let _gauges = super::observe_volume(otel.meter(), &staged.domains)?;
     let (mut serving, sender) = Serving::start(staged, state, None)?;
     let mut driver = HostDriver {
         control: control.try_clone().context("cloning the control channel")?,

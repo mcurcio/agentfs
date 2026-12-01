@@ -167,7 +167,8 @@ pub(super) fn sync_file(
 }
 
 /// Every file either side holds, synced. A file the fork ended comes back as a new object
-/// numbered by the event that ended it (R11.3, `EventNumber::object`); one only the fork holds is
+/// (R11.3): the number here is the event that ended it, and the tree engine, which reads no
+/// file's object from a decision, gives it its take's own number instead; one only the fork holds is
 /// synced over its `last_lines`. A file both hold has the upstream's metadata, or the fork's
 /// when the fork's is undecided (`own_meta`, rule 13).
 pub(super) fn sync_files(

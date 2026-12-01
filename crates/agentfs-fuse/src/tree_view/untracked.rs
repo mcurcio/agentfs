@@ -27,8 +27,9 @@ use super::{AttrChanges, Result};
 
 /// The start of the untracked entries' inodes, `[1 << 62, 1 << 63)`. Tracked
 /// inodes are outside it: a file's or link's object and a directory's number,
-/// plus 2, are below it, and a directory a take adds has bit 63 set
-/// (`taken_dir_number`); the view refuses any that is not (`tracked_inode`).
+/// plus 2, are below it, and a directory or file a take adds has bit 63 set
+/// (`taken_number`: a file bit 62 too, its step's number below bit 61); the
+/// view refuses any that is not (`tracked_inode`).
 pub(super) const UNTRACKED: u64 = 1 << 62;
 
 /// Whether `ino` is an untracked entry's.
