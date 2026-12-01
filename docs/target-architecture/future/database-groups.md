@@ -128,12 +128,20 @@ below, are in [storage forms](storage-forms.md).
 | Trigger | The commit it catches |
 |---|---|
 | the unlink of `-journal`, or its truncation to zero | a rollback-journal commit (`delete`, `truncate`), at once |
-| an `fsync`, `fdatasync` or `O_SYNC` write of a member | a WAL commit at `FULL`; a checkpoint; in `persist` mode the previous commit |
+| an `fsync`, `fdatasync` or `O_SYNC` write of a member; none while the group's `-journal` is hot (there, not empty) | a WAL commit at `FULL`; a checkpoint; a database fsynced with no transaction open |
 | the group's last close; a stop; a recovery after a kill | the last state |
 | a write by another writer than the last point's | none: a commit names one writer |
 | a fork made of the tree | the fork's base |
 | 64 MiB written since the last point (a placeholder constant) | commits that never sync (`synchronous=OFF`; WAL at `NORMAL`) |
 | a rename into or out of a group's names | the new membership |
+
+In rollback-journal mode SQLite fsyncs the `-journal` and the database inside a transaction; the journal's unlink or
+its cut to nothing is the commit, so a rollback transaction makes one point, there (the owner, 2026-12-01: "A makes
+sense"; the model's rule 16, R16.1). G3 holds outside a hot journal. The other triggers still fire while the journal
+is hot, and such a point holds the hot journal beside its database, which SQLite rolls back on open.
+`journal_mode=persist` commits by zeroing the journal's header and keeps its bytes, so its `-journal` is never empty:
+under this rule its commits are caught only by the other triggers (another writer, the last close, 64 MiB, a fork, a
+stop). Whether a zeroed header reads as not hot, and its model run, are DB2's to decide before its `AtPoints`.
 
 `agentfs.commit=fsync` alone makes a group of one: a held-open log is recorded at each fsync, 64 MiB and its
 close. `agentfs.group` alone refuses the volume. When points outrun the builder, the group's own calls wait, never
@@ -228,7 +236,7 @@ This changes save semantics, so it follows [VERIFYING.md](../../../crates/agentf
 | Where | What it gains |
 |---|---|
 | Rules ledger | R16 to R16.4 (Q1); R1.1 and the model's rule 12 scoped to the tracked half |
-| `MODEL.md` | rule 16; group kinds, `fsync`, the triggers; **G1** a point equals the byte oracle's members at one call; **G2** no commit holds part of a group or a `-shm`; **G3** a member's fsync or `-journal` unlink is covered by a point before it returns; **G4** a point names one writer |
+| `MODEL.md` | rule 16; group kinds, `fsync`, the triggers; **G1** a point equals the byte oracle's members at one call; **G2** no commit holds part of a group or a `-shm`; **G3** a member's fsync outside a hot `-journal`, or the `-journal`'s unlink or cut, is covered by a point before it returns; **G4** a point names one writer |
 | `git-model.md` | §3 the point step; §6 members and pieces; §7 a group as one version; §8 its sync; §12 recovery's point; §15 G1–G4; §16 costs |
 
 Once at the end: `r16_*` scenarios, a second random generator, the sweep and digests green, group bugs in the
