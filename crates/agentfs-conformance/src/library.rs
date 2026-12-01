@@ -73,7 +73,17 @@ pub fn identity() -> VolumeIdentity {
 
 /// A new volume at `dir`, served with no pod context and `upkeep`.
 pub fn create(dir: &Path, upkeep: Upkeep) -> Result<TreeActor, Error> {
-    TreeActor::create_with(dir, &identity(), None, &PodContext::default(), upkeep)
+    create_owned(dir, None, upkeep)
+}
+
+/// [`create`], its root directory owned by `root_owner`, else by the
+/// process that creates it.
+fn create_owned(
+    dir: &Path,
+    root_owner: Option<FileOwner>,
+    upkeep: Upkeep,
+) -> Result<TreeActor, Error> {
+    TreeActor::create_with(dir, &identity(), root_owner, &PodContext::default(), upkeep)
 }
 
 /// `label` as a writer with no pod context: the model's labels (`c3`) as they are.
@@ -113,8 +123,29 @@ impl Drop for Library {
 impl Library {
     /// A new volume at `dir`, seeded, its trees named by `names`.
     pub fn new(dir: &Path, names: EngineNames) -> Result<Self, CallError> {
+        Self::created(dir, names, None)
+    }
+
+    /// [`Library::new`], its root directory owned by `root_owner` rather
+    /// than by the process that creates it, so its trees are the same
+    /// whoever runs the replay.
+    pub fn with_root_owner(
+        dir: &Path,
+        names: EngineNames,
+        root_owner: FileOwner,
+    ) -> Result<Self, CallError> {
+        Self::created(dir, names, Some(root_owner))
+    }
+
+    /// The one path of [`Library::new`] and [`Library::with_root_owner`].
+    fn created(
+        dir: &Path,
+        names: EngineNames,
+        root_owner: Option<FileOwner>,
+    ) -> Result<Self, CallError> {
         let turns = Turns::new();
-        let mut volume = create(dir, Upkeep::gated(turns.clone())).map_err(fail)?;
+        let mut volume =
+            create_owned(dir, root_owner, Upkeep::gated(turns.clone())).map_err(fail)?;
         seed(&mut volume, names.name(TreeId::ROOT)?).map_err(fail)?;
         volume.settle().map_err(fail)?;
         Ok(Self {
