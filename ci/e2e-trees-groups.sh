@@ -14,7 +14,7 @@
 # 2. Three loads, each until the mount fails it: `delete` at FULL by two
 #    processes taking turns, WAL at FULL with `wal_autocheckpoint=10`, and
 #    a new database in WAL at OFF, whose group has no point yet. The agentfs
-#    container is killed (`docker kill`) once the loads have logged a seeded
+#    container is killed (`docker kill`) once the turns have logged a seeded
 #    number of rows (AGENTFS_GROUPS_SEED).
 # 3. Mounted again over the stale mount: once history is at rest, its root
 #    is the recovery's (`Point by agentfs`), before any writer resumes. The
@@ -71,7 +71,7 @@ fi
 
 SEED=${AGENTFS_GROUPS_SEED:-$((RANDOM * 32768 + RANDOM))}
 echo "seed $SEED (AGENTFS_GROUPS_SEED=$SEED runs these moments again)"
-KILL_ROWS=$((30 + SEED % 120))
+KILL_ROWS=$((3 + SEED % 30))
 COPY_HIT=$((1 + SEED % 3))
 REMOTE=$GIT_SERVER_REPOS/groups.git
 DBS=(--db turns=turns/turns.db:FULL --db wal=wal/wal.db:FULL --db off=off/off.db:OFF --db big=big/big.db:FULL)
@@ -111,8 +111,10 @@ mount_view() { # [docker run options] -- [mount flags]
   shift
   keep_log
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  # The host's network: the git server listens on its loopback.
-  docker run -d --name "$NAME" --network host \
+  # The host's network: the git server listens on its loopback. --init:
+  # agentfs is not the namespace's init, which no signal of its own kills,
+  # so a failpoint's SIGKILL ends it.
+  docker run -d --name "$NAME" --init --network host \
     --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
     -v "$DATA:/data" "${options[@]}" \
     --mount "type=bind,src=$MOUNT_DIR,dst=/agentfs,bind-propagation=rshared" \
@@ -136,11 +138,14 @@ wal() { load wal "$1" --db "$VIEW/wal/wal.db" --journal wal --sync FULL --autoch
 off() { load off "$1" --db "$VIEW/off/off.db" --journal wal --sync OFF "${@:2}"; }
 big() { load big "$1" --db "$VIEW/big/big.db" --journal delete --sync FULL "${@:2}"; }
 logged() { cat "$RECEIPTS"/*."$1".log 2>/dev/null | wc -l; }
-each_logged() { # phase rows: every load of the phase has logged that many
+# The seeded moment: every load of phase 1 has logged 3 rows, and the
+# slowest, the turns, $KILL_ROWS.
+kill_moment() {
   local label
   for label in turns wal off; do
-    [ "$(cat "$RECEIPTS/$label.$1.log" 2>/dev/null | wc -l)" -ge "$2" ] || return 1
+    [ "$(cat "$RECEIPTS/$label.1.log" 2>/dev/null | wc -l)" -ge 3 ] || return 1
   done
+  [ "$(cat "$RECEIPTS/turns.1.log" | wc -l)" -ge "$KILL_ROWS" ]
 }
 
 step '1. a volume with database groups, mirrored to two remotes'
@@ -158,15 +163,14 @@ in_state agentfs --state /data/state init --volume t --include /data/operator.co
 mount_view --
 sudo mkdir -p "$VIEW/turns" "$VIEW/wal" "$VIEW/off" "$VIEW/big" "$VIEW/other"
 
-step "2. three loads, the agentfs container killed after $KILL_ROWS rows"
+step "2. three loads, the agentfs container killed after $KILL_ROWS turns rows"
 turns 1 2>"$RECEIPTS/turns.1.err" &
 w1=$!
 wal 1 2>"$RECEIPTS/wal.1.err" &
 w2=$!
 off 1 2>"$RECEIPTS/off.1.err" &
 w3=$!
-wait_for 300 each_logged 1 3 || fail "the loads did not each log 3 rows: $(logged 1) logged"
-wait_for 300 sh -c "[ \$(cat '$RECEIPTS'/*.1.log | wc -l) -ge $KILL_ROWS ]" || fail "the loads stalled at $(logged 1) rows"
+wait_for 300 kill_moment || fail "the loads stalled at $(logged 1) rows"
 docker kill -s KILL "$NAME" >/dev/null
 docker wait "$NAME" >/dev/null || true
 for w in "$w1" "$w2" "$w3"; do
@@ -189,7 +193,7 @@ docker stop -t 120 "$NAME" >/dev/null
 mount_view -v "$FAILPOINTS_BIN:/usr/local/bin/agentfs:ro" -e "AGENTFS_FAILPOINTS=tree.point_copy=kill@$COPY_HIT" --
 big 3 --blob 4194304 2>"$RECEIPTS/big.3.err" &
 w4=$!
-docker wait "$NAME" >/dev/null || true
+timeout 300 docker wait "$NAME" >/dev/null || fail "the view was not killed in the copy: $(docker logs "$NAME" 2>&1 | tail -n 20)"
 assert_contains "$(docker logs "$NAME" 2>&1)" 'agentfs failpoint tree.point_copy triggered (kill)' 'the view was killed inside the copy'
 tree_wait_exit "$w4" 120 || fail "the writer did not end after the kill: $(cat "$RECEIPTS/big.3.err")"
 assert_eq 0 "$(logged 3)" 'the killed transaction was never logged'
