@@ -82,13 +82,13 @@ esac
 if [ "$MODE" = tracer ]; then
   : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTP_BASE:?}"
   "$FAILPOINTS_BIN" --version | grep failpoints >/dev/null || fail "$FAILPOINTS_BIN is not a failpoints build"
+  REMOTE=$GIT_SERVER_REPOS/groups.git
 fi
 
 SEED=${AGENTFS_GROUPS_SEED:-$((RANDOM * 32768 + RANDOM))}
 echo "seed $SEED (AGENTFS_GROUPS_SEED=$SEED runs these moments again)"
 KILL_ROWS=$((3 + SEED % 30))
 COPY_HIT=$((1 + SEED % 3))
-REMOTE=$GIT_SERVER_REPOS/groups.git
 DBS=(--db turns=turns/turns.db:FULL --db wal=wal/wal.db:FULL --db off=off/off.db:OFF --db big=big/big.db:FULL)
 
 cleanup() {
