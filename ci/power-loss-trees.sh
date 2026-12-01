@@ -71,9 +71,13 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 # "Rules and the untracked area").
 printf '%s\n' '*.tmp' > "$work/mnt/state/history.git/info/exclude"
 # The groups leg's databases: each one's files a group (docs/trees.md,
-# "Members and points").
+# "Members and points"). The operator's rules are made durable before any
+# mark: a cut that lost them would reopen with no group, and the oracle
+# would read a -shm as a name the rules record (`tree Unadopted`).
 [ "$leg" = files ] || printf '%s\n' '*.db* agentfs.commit=fsync agentfs.group=sqlite' \
   > "$work/mnt/state/history.git/info/attributes"
+sync "$work/mnt/state/history.git/info/exclude" "$work/mnt/state/history.git/info"
+[ "$leg" = files ] || sync "$work/mnt/state/history.git/info/attributes"
 if [ "$leg" = files ]; then
   "$AGENTFS_BIN" --state "$work/mnt/state" mount "$work/main" --fork-mount "$work/sandbox" --fork-key power-loss \
     --metrics-output "$work/metrics.json" >"$work/mount.log" 2>&1 & pid=$!
