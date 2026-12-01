@@ -10,6 +10,15 @@ there are releases.
 Nothing has been released yet. `main` has the following, built since the
 design was reviewed on 2026-10-12.
 
+### Fixed
+
+- **A fork's change could stop landing in its root for good.** When a fork
+  replaced a new file with another by rename while its root's landings lagged,
+  the root gave two files one object, refused the landing, retried it forever,
+  held every later change from that fork behind it, and never finished a stop's
+  drain. A take now numbers the files it adds from the receiving tree and never
+  reads another tree's object map.
+
 ### Changed
 
 - **A remote a tree volume cannot push to is left out, saying why**
@@ -141,6 +150,11 @@ design was reviewed on 2026-10-12.
   workflows. The recording engine is covered by its Rust tests.
 
 ### Added
+
+- **Failed takes are visible.** A take that fails writes `tree TakeFailed`
+  when it starts failing; the metrics `agentfs.takes.failing` and
+  `agentfs.takes.failed` and the example alert `AgentfsTakeFailing` report it,
+  and the recording-failures runbook says what to do.
 
 - **Tree volumes push to their remotes.** Every launcher of a tree volume
   (`agentfs mount` and `agentfs host`, so the sidecar, the Docker examples,
