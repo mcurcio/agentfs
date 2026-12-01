@@ -843,6 +843,43 @@ cffc114. Two cells for one figure are two runs. All times in ms.
   337 ms after, against 33 to 196 ms before; one run each does not say
   whether a land under the lock grew or a run met more contention.
 
+## Database groups, bars
+
+A database's files are recorded at points ([trees](trees.md#members-and-points)). `ci/e2e-trees-groups.sh bars`
+(the `image` workflow's `trees-groups-bars` job, the release image, ext4) runs `ci/trees-groups.py bars` on one SQLite
+database at `synchronous=FULL` through a view, on a volume of its own: 100 MiB of 4 KiB pages filled in 4 MiB
+transactions, then 1,000 transactions that each update 18 rows (about 20 pages). Each run is in `delete` mode and in
+WAL mode. A missed bar is a warning. A sampled point that differs from what the view showed fails the job.
+
+| # | Bar | What is measured |
+|---|---|---|
+| 1 | history a point adds at most 2x its changed pieces' bytes plus 8 KiB as built, 1.0x plus 8 KiB after a repack | the on-disk bytes of the objects the 1,000 transactions' points added, wherever the engine's roll-ups put them, against the bytes of every piece those points changed; the repacked figure from a mirror repacked whole before and after |
+| 2 | WAL mode at most 2x bar 1 | WAL's as-built bytes a point against `delete`'s |
+| 3 | a 20-piece point under 50 ms | a transaction's `COMMIT` round trip, which holds its point and SQLite's own fsyncs, p50 and p99 |
+| 4 | a full repack under 512 MiB and 60 s | `git repack -adf` of the mirror under the engine's 64m limits: seconds and the peak resident memory |
+| 5 | pushing the last 100 points at most 1.5x the history they added | a thin pack of them (`git pack-objects --revs --thin`, standing in for agentfs-transport's push) against the on-disk bytes of the objects they added |
+| 6 | every sampled point byte-identical through the reader; a VACUUM's points at most 1.2x the compressed database (2.5x in WAL mode) | at 20 moments, once history is at rest, each member read through the view against the head's point read from `pieces/`; the on-disk bytes a VACUUM's points added, after every other row is deleted, against the database's zlib size |
+
+The job also prints a member's 4 KiB write round trip and a write with its `fsync`, p50 and p99, and two runs with
+figures and no bar: `auto_vacuum=FULL` (200 transactions) and 1 GiB (100 transactions). Each run's JSON is the job's
+`trees-groups-bars` artifact. Locally the 1 GiB run took 8.5 minutes on a debug build, 47.9 s of it to fill.
+
+One local run each, on a debug build in a shared 4-CPU container, a volume each as in the job; not CI:
+
+| Figure | `delete` | WAL |
+|---|---|---|
+| points a transaction | 1.0 | 1.035 |
+| changed piece bytes a point | 77,824 | 142,156 |
+| history a point as built (bar 1: 2x plus 8 KiB) | 70,296 | 127,882 |
+| history a point after a repack (bar 1: 1.0x plus 8 KiB) | 69,403 | 125,235 |
+| `COMMIT` p50 / p99 (bar 3: 50 ms) | 30.6 / 77.4 ms (missed) | 14.7 / 210.5 ms (missed) |
+| full repack (bar 4: 60 s, 512 MiB) | 14.3 s, 421 MiB | 32.8 s, 503 MiB |
+| last 100 points' thin pack against what they added (bar 5: 1.5x) | 6,975,489 / 9,224,344 | 10,653,714 / 11,050,169 |
+| sampled moments byte-identical (bar 6) | 20 of 20 | 20 of 20 |
+| VACUUM's points against the compressed database (bar 6: 1.2x, 2.5x) | 16,213,063 / 45,186,695 | 46,623,322 / 45,186,552 |
+| a member's 4 KiB write p50 / p99 | 0.038 / 0.203 ms | 0.145 / 2.10 ms |
+| a member's write and `fsync` p50 / p99 | 2.00 / 67.9 ms | 4.00 / 46.5 ms |
+
 ## Performance budget
 
 The recording engine's budget is

@@ -6,6 +6,7 @@
 # restored from history afterwards.
 #
 #   ci/e2e-trees-groups.sh            steps 1 to 6 below
+#   ci/e2e-trees-groups.sh bars       database-groups.md's bars (below)
 #   ci/e2e-trees-groups.sh diagnose   the agentfs container's log and history
 #
 # 1. A volume on a fresh ext4 loop filesystem, its rules in
@@ -38,6 +39,14 @@
 #    its -journal or -wal, and one point dropped per transaction. No agentfs
 #    log holds `tree Unadopted`.
 #
+# `bars`: on a fresh ext4 loop filesystem, a volume for each run with the
+# same rules and no remote, mounted from the image, and
+# `ci/trees-groups.py bars` on one database in it: `delete` at FULL, then WAL at FULL against it
+# (100 MiB of 4 KiB pages, 1,000 transactions; bars 1 to 6, each missed bar a
+# warning), then the figures with no bar: `auto_vacuum=FULL` (100 MiB, 200
+# transactions) and 1 GiB (100 transactions). Each run's JSON is left in
+# $RUNNER_TEMP/trees-groups-bars.
+#
 # Needs the agentfs image as $AGENTFS_IMAGE (default agentfs:ci), a failpoints
 # build of `agentfs` as $AGENTFS_FAILPOINTS_BIN (default
 # target/debug/agentfs), the fuse module loaded, ci/git-http-server.sh
@@ -65,9 +74,15 @@ if [ "${1:-}" = diagnose ]; then
   grep -F "$MOUNT_DIR" /proc/self/mountinfo || true
   exit 0
 fi
-[ $# = 0 ] || { echo "usage: $0 [diagnose]" >&2; exit 2; }
-: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTP_BASE:?}"
-"$FAILPOINTS_BIN" --version | grep failpoints >/dev/null || fail "$FAILPOINTS_BIN is not a failpoints build"
+MODE=${1:-tracer}
+case "$#:$MODE" in
+  0:tracer | 1:bars) ;;
+  *) echo "usage: $0 [bars|diagnose]" >&2; exit 2 ;;
+esac
+if [ "$MODE" = tracer ]; then
+  : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTP_BASE:?}"
+  "$FAILPOINTS_BIN" --version | grep failpoints >/dev/null || fail "$FAILPOINTS_BIN is not a failpoints build"
+fi
 
 SEED=${AGENTFS_GROUPS_SEED:-$((RANDOM * 32768 + RANDOM))}
 echo "seed $SEED (AGENTFS_GROUPS_SEED=$SEED runs these moments again)"
@@ -147,6 +162,39 @@ kill_moment() {
   done
   [ "$(cat "$RECEIPTS/turns.1.log" | wc -l)" -ge "$KILL_ROWS" ]
 }
+
+if [ "$MODE" = bars ]; then
+  BARS=$TMP/trees-groups-bars
+  mkdir -p "$BARS"
+  # Each run on a volume of its own, so its repack (bar 4) is its history's.
+  bars() { # label [bars args]
+    if docker inspect "$NAME" >/dev/null 2>&1; then docker stop -t 300 "$NAME" >/dev/null; fi
+    sudo rm -rf "$DATA/state" "$DATA/metrics.json"
+    in_state agentfs --state /data/state init --volume t >/dev/null
+    in_state sh -c 'mkdir -p /data/state/history.git/info &&
+      printf "*.db* agentfs.commit=fsync agentfs.group=sqlite\n" > /data/state/history.git/info/attributes'
+    mount_view --
+    sudo mkdir -p "$VIEW/bars"
+    # pipefail (lib.sh): the status is the script's, not tee's.
+    if ! sudo python3 "$PY" bars --db "$VIEW/bars/$1.db" --name "bars/$1.db" --git-dir "$STATE_GIT" \
+      --metrics "$DATA/metrics.json" --output "$BARS/$1.json" --seed "$1" "${@:2}" | tee "$BARS/$1.out"; then
+      fail "the $1 bars did not run, or a point differs from the view"
+    fi
+    # A missed bar is a warning, not a failure (database-groups.md).
+    grep ' MISS$' "$BARS/$1.out" | sed 's/^/::warning::trees-groups bars ('"$1"'): /' || true
+  }
+  step 'bars: delete at FULL'
+  bars delete --journal delete
+  step 'bars: WAL at FULL, bar 2 against delete'
+  bars wal --journal wal --against "$BARS/delete.json"
+  step 'figures: auto_vacuum=FULL'
+  bars vacuum --journal delete --auto-vacuum FULL --points 200 --figures-only
+  step 'figures: 1 GiB'
+  bars big --journal delete --size $((1024 * 1024 * 1024)) --points 100 --figures-only
+  docker stop -t 300 "$NAME" >/dev/null
+  pass 'database groups bars'
+  exit 0
+fi
 
 step '1. a volume with database groups, mirrored to two remotes'
 in_state agentfs --state /data/state init --volume t >/dev/null

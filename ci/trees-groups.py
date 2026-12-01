@@ -7,6 +7,9 @@
     trees-groups.py figures --db PATH --other DIR --log FILE --transactions N --blob BYTES
     trees-groups.py check --git-dir DIR [--rev REV] --receipts DIR --db LABEL=PATH:SYNC...
                           [--recovered PHASE=REV]... [--probe alone|drop]
+    trees-groups.py bars --db PATH --name PATH --journal delete|wal --git-dir DIR --metrics FILE
+                         [--size BYTES] [--points N] [--auto-vacuum FULL] [--against JSON]
+                         [--figures-only] [--output JSON] [--seed S]
 
 `load` commits numbered rows to table `t` of the database at PATH, one row
 per transaction (`BEGIN IMMEDIATE`, the next number, `COMMIT`), and appends
@@ -43,6 +46,38 @@ under --receipts (`<label>.<phase>.log`):
     group's first point (the kill before any first point);
   - each point names one writer: its subject's and its one `Agentfs-Writer`.
 
+`bars` measures database-groups.md's bars on one database of 4 KiB pages
+at FULL, `--size` bytes (default 100 MiB) filled in 4 MiB transactions, then
+`--points` (default 1,000) transactions of about 20 changed pages each, at
+the database's PATH in a mounted view and NAME in its tree, with history in
+--git-dir and the mount's --metrics-output at --metrics (it waits for the
+mount to be at rest, ci/tree-git-test-lib.sh's tree_at_rest, before each
+reading). Each bar is printed with its figure per point and per
+transaction and `ok` or `MISS`. A miss is a warning (exit status 0), but a
+sampled moment of bar 6 that differs is a point that does not hold what the
+view showed, and exits 1:
+
+  1. the history the points added (as built: the bytes git holds for the
+     objects they added, wherever the engine's roll-ups put them; after a
+     repack: a mirror repacked whole) against their changed pieces' bytes, at most 2x plus 8 KiB a point as built, 1.0x plus 8 KiB after
+     the repack;
+  2. with `--against` the delete run's output, WAL's bar 1 at most 2x it;
+  3. a ~20-page transaction's COMMIT round trip, which holds its point,
+     p50 and p99 under 50 ms;
+  4. that repack (`git repack -adf` under the engine's 64m limits) under
+     512 MiB and 60 s;
+  5. a thin pack of the last 100 points (`git pack-objects --revs --thin`,
+     a stand-in for agentfs-transport's push) at most 1.5x the history they
+     added;
+  6. every member of 20 sampled moments read through the view byte-identical
+     to the head's point read from history, and, with every other row
+     deleted, a VACUUM's points at most 1.2x the zlib-compressed database
+     (2.5x in WAL mode).
+
+It also prints a member's 4 KiB write round trip and a write with its
+fsync, p50 and p99 (no bar). `--figures-only` prints the figures with no
+verdict: the 1 GiB and `auto_vacuum=FULL` runs.
+
 It prints the points per logged transaction of each database (a rollback
 journal's: 1, but for a close's or a new client's point) and exits 1 on any
 failure. The two probes break the reader on purpose and must make it fail:
@@ -55,6 +90,7 @@ import json
 import multiprocessing
 import os
 import random
+import resource
 import shutil
 import sqlite3
 import statistics
@@ -62,6 +98,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 PIECE = 4096
@@ -431,6 +468,242 @@ def check(args):
     return 0
 
 
+# ---------------------------------------------------------------- bars
+
+KIB = 1024
+MIB = 1024 * KIB
+# The engine's limits for git's own packing (docs/performance.md, "Database
+# groups, bars"): what a repack of a volume's history may hold in memory.
+REPACK_LIMITS = ("-c", "pack.windowMemory=64m", "-c", "pack.deltaCacheSize=16m",
+                 "-c", "core.bigFileThreshold=64m", "-c", "core.packedGitLimit=128m")
+ROW = 3500  # bytes a row's payload: about one 4 KiB page
+FILL = 1024  # rows a fill transaction: 4 MiB
+CHANGED = 18  # rows a measured transaction updates: about 20 pages with its b-tree's
+SAMPLES = 20
+
+
+def at_rest(metrics, windows=10):
+    """tree_at_rest, given up to `windows` of its 60 s: a 1 GiB fill's
+    history takes longer than one to build."""
+    lib = Path(__file__).resolve().parent / "tree-git-test-lib.sh"
+    for _ in range(windows - 1):
+        if subprocess.run(["bash", "-c", '. "$1" && tree_at_rest "$2"', "_", str(lib), metrics]).returncode == 0:
+            return
+    subprocess.run(["bash", "-c", '. "$1" && tree_at_rest "$2"', "_", str(lib), metrics], check=True)
+
+
+def object_bytes(git_dir):
+    """The bytes history holds as built: loose objects and packs."""
+    counts = dict(line.split(": ") for line in History(git_dir).git("count-objects", "-v").splitlines())
+    return (int(counts["size"]) + int(counts["size-pack"])) * KIB
+
+
+def point_commits(history, rev_range):
+    return [line.split(" ", 1)[0] for line in history.git("log", "--format=%H %s", rev_range).splitlines()
+            if line.split(" ", 1)[1].startswith("Point by ")]
+
+
+def changed_piece_bytes(history, rev_range):
+    """Every changed piece's bytes, summed over the points of `rev_range`."""
+    raw = history.git("log", "--raw", "-z", "--no-abbrev", "--format=", "--first-parent", rev_range, "--", "pieces/")
+    new = []
+    fields = raw.split("\0")
+    i = 0
+    while i < len(fields):
+        if fields[i].startswith(":"):
+            parts = fields[i][1:].split()
+            if parts[4][0] in "AM":
+                new.append(parts[3])
+            i += 2
+        else:
+            i += 1
+    if not new:
+        return 0
+    out = subprocess.run(["git", "--git-dir", history.git_dir, "cat-file", "--batch-check=%(objectsize)"],
+                         input="\n".join(new).encode(), check=True, capture_output=True).stdout.decode()
+    return sum(int(n) for n in out.split())
+
+
+def disk_bytes(history, rev_range):
+    """The bytes git holds for the objects `rev_range` added, as built."""
+    objects = history.git("rev-list", "--objects", *rev_range.split()).split("\n")
+    oids = "\n".join(o.split(" ", 1)[0] for o in objects if o)
+    out = subprocess.run(["git", "--git-dir", history.git_dir, "cat-file", "--batch-check=%(objectsize:disk)"],
+                         input=oids.encode(), check=True, capture_output=True).stdout.decode()
+    return sum(int(n) for n in out.split())
+
+
+def repacked(git_dir, scratch):
+    """A mirror of `git_dir` repacked whole under the engine's limits: its
+    bytes, the repack's seconds and its peak resident memory."""
+    mirror = Path(scratch) / "mirror.git"
+    shutil.rmtree(mirror, ignore_errors=True)
+    subprocess.run(["git", "clone", "-q", "--mirror", "--no-hardlinks", git_dir, str(mirror)], check=True)
+    start = time.monotonic()
+    subprocess.run(["git", "--git-dir", str(mirror), *REPACK_LIMITS, "repack", "-adfq"], check=True)
+    took = time.monotonic() - start
+    # The largest child's so far: the repack, unless an earlier one was larger.
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * KIB
+    size = object_bytes(str(mirror))
+    shutil.rmtree(mirror, ignore_errors=True)
+    return size, took, peak
+
+
+def members_identical(history, view_db, name):
+    """Every recorded member read through the view equals the head's point."""
+    head = history.git("rev-parse", "root").strip()
+    for suffix in SUFFIXES:
+        path = Path(view_db + suffix)
+        through = path.read_bytes() if path.exists() else None
+        recorded = history.member(head, name + suffix)
+        if through != recorded:
+            return f"{name}{suffix}: {len(through or b'')} bytes through the view, {len(recorded or b'')} at {head[:12]}"
+    return None
+
+
+def bars(args):
+    rng = random.Random(args.seed)
+    history = History(args.git_dir)
+    con = sqlite3.connect(args.db, isolation_level=None, timeout=60)
+    con.execute("PRAGMA page_size=4096")
+    if args.auto_vacuum:
+        con.execute(f"PRAGMA auto_vacuum={args.auto_vacuum}")
+    con.execute("PRAGMA synchronous=FULL")
+    mode = con.execute(f"PRAGMA journal_mode={args.journal}").fetchone()[0]
+    if mode != args.journal:
+        raise RuntimeError(f"journal_mode is {mode}, not {args.journal}")
+    con.execute("CREATE TABLE IF NOT EXISTS t(n INTEGER PRIMARY KEY, pad BLOB NOT NULL)")
+    rows = max(args.size // 4096, CHANGED)
+    start = time.monotonic()
+    for first in range(1, rows + 1, FILL):
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany("INSERT INTO t VALUES (?, ?)",
+                        ((n, os.urandom(ROW)) for n in range(first, min(first + FILL, rows + 1))))
+        con.execute("COMMIT")
+    filled = time.monotonic() - start
+    at_rest(args.metrics)
+    base = history.git("rev-parse", "root").strip()
+    scratch = Path(tempfile.mkdtemp(prefix="trees-groups-bars-"))
+    report = {"journal": args.journal, "bytes": rows * 4096, "fill_s": round(filled, 1)}
+    failures = []
+    try:
+        packed0 = repacked(args.git_dir, scratch)[0] if not args.figures_only else 0
+        commits = []
+        sampled = []
+        every = max(args.points // SAMPLES, 1)
+        for i in range(1, args.points + 1):
+            changed = rng.sample(range(1, rows + 1), CHANGED)
+            t0 = time.monotonic()
+            con.execute("BEGIN IMMEDIATE")
+            con.executemany("UPDATE t SET pad = ? WHERE n = ?", ((os.urandom(ROW), n) for n in changed))
+            con.execute("COMMIT")
+            commits.append(time.monotonic() - t0)
+            if i % every == 0:
+                at_rest(args.metrics)
+                differs = members_identical(history, args.db, args.name)
+                sampled.append(differs)
+                if differs:
+                    failures.append(f"bar 6: {differs}")
+        at_rest(args.metrics)
+        head = history.git("rev-parse", "root").strip()
+        span = f"{base}..{head}"
+        points = point_commits(history, span)
+        changed = changed_piece_bytes(history, span)
+        n = max(len(points), 1)
+        per_tx = len(points) / args.points
+        added = disk_bytes(history, f"{head} ^{base}")
+        report.update(points=len(points), transactions=args.points, points_per_transaction=round(per_tx, 3),
+                      changed_piece_bytes_per_point=changed // n, built_bytes_per_point=added // n)
+        p50, p99, worst = quantiles(commits)
+        report.update(commit_p50_ms=p50, commit_p99_ms=p99, commit_max_ms=worst)
+        if not args.figures_only:
+            packed1, repack_s, repack_rss = repacked(args.git_dir, scratch)
+            report.update(repacked_bytes_per_point=(packed1 - packed0) // n, repack_s=round(repack_s, 1),
+                          repack_rss_mib=repack_rss // MIB)
+            last = min(100, len(points))
+            if last:
+                thin = subprocess.run(["git", "--git-dir", args.git_dir, "pack-objects", "--revs", "--thin",
+                                       "--stdout", "-q"], input=f"{head}\n^{points[last - 1]}~1\n".encode(),
+                                      check=True, capture_output=True).stdout
+                report.update(push_last_points=last, push_bytes=len(thin),
+                              push_added_bytes=disk_bytes(history, f"{head} ^{points[last - 1]}~1"))
+        # A member's own round trips: a 4 KiB write, and a write with its fsync.
+        rt = Path(args.db).with_name("round-trip.db")
+        fd = os.open(rt, os.O_CREAT | os.O_RDWR, 0o644)
+        writes, synced = [], []
+        page = os.urandom(4096)
+        for i in range(1000):
+            timed(writes, os.pwrite, fd, page, rng.randrange(1024) * 4096)
+        for i in range(100):
+            t0 = time.monotonic()
+            os.pwrite(fd, page, rng.randrange(1024) * 4096)
+            os.fsync(fd)
+            synced.append(time.monotonic() - t0)
+        os.close(fd)
+        report.update(member_write_p50_ms=quantiles(writes)[0], member_write_p99_ms=quantiles(writes)[1],
+                      member_fsync_p50_ms=quantiles(synced)[0], member_fsync_p99_ms=quantiles(synced)[1])
+        # A VACUUM's points against the database compressed: every other
+        # row deleted first, so it moves half the pages.
+        con.execute("DELETE FROM t WHERE n % 2 = 0")
+        at_rest(args.metrics)
+        before_vacuum = history.git("rev-parse", "root").strip()
+        con.execute("VACUUM")
+        at_rest(args.metrics)
+        compressed = len(zlib.compress(Path(args.db).read_bytes()))
+        report.update(vacuum_bytes=disk_bytes(history, f"root ^{before_vacuum}"), vacuum_compressed_bytes=compressed)
+    finally:
+        con.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    def bar(number, figure, limit, holds):
+        verdict = "" if args.figures_only else (" ok" if holds else " MISS")
+        print(f"bar {number}: {figure} ({limit}){verdict}", flush=True)
+        if not holds and not args.figures_only:
+            report.setdefault("missed", []).append(number)
+
+    label = f"{args.journal}, {report['bytes'] // MIB} MiB" + (f", auto_vacuum={args.auto_vacuum}" if args.auto_vacuum else "")
+    print(f"bars ({label}): {report['points']} points for {args.points} transactions "
+          f"({report['points_per_transaction']} a transaction), filled in {report['fill_s']} s", flush=True)
+    changed_pp, built_pp = report["changed_piece_bytes_per_point"], report["built_bytes_per_point"]
+    bar(1, f"as built {built_pp} bytes a point, {round(built_pp * per_tx)} a transaction, "
+           f"for {changed_pp} changed piece bytes a point", "at most 2x plus 8 KiB a point",
+        built_pp <= 2 * changed_pp + 8 * KIB)
+    if "repacked_bytes_per_point" in report:
+        rp = report["repacked_bytes_per_point"]
+        bar(1, f"after a repack {rp} bytes a point, {round(rp * per_tx)} a transaction",
+            "at most 1.0x plus 8 KiB a point", rp <= changed_pp + 8 * KIB)
+    if args.against:
+        theirs = json.loads(Path(args.against).read_text())
+        bar(2, f"{built_pp} bytes a point as built, {theirs['built_bytes_per_point']} in delete mode",
+            "at most 2x bar 1", built_pp <= 2 * max(theirs["built_bytes_per_point"], 1))
+    bar(3, f"a {CHANGED}-row transaction's COMMIT p50 {report['commit_p50_ms']} ms, p99 {report['commit_p99_ms']} ms, "
+           f"max {report['commit_max_ms']} ms", "under 50 ms", report["commit_p99_ms"] < 50)
+    if "repack_s" in report:
+        bar(4, f"a full repack {report['repack_s']} s, {report['repack_rss_mib']} MiB resident",
+            "under 60 s and 512 MiB", report["repack_s"] < 60 and report["repack_rss_mib"] < 512)
+    if "push_bytes" in report:
+        bar(5, f"the last {report['push_last_points']} points' thin pack {report['push_bytes']} bytes, "
+               f"{report['push_added_bytes']} added", "at most 1.5x",
+            report["push_bytes"] <= 1.5 * report["push_added_bytes"])
+    identical = sum(1 for d in sampled if d is None)
+    bar(6, f"{identical} of {len(sampled)} sampled moments byte-identical through the reader", "every one",
+        identical == len(sampled))
+    vacuum_limit = 2.5 if args.journal == "wal" else 1.2
+    bar(6, f"a VACUUM's points {report['vacuum_bytes']} bytes, the database compressed "
+           f"{report['vacuum_compressed_bytes']}", f"at most {vacuum_limit}x",
+        report["vacuum_bytes"] <= vacuum_limit * report["vacuum_compressed_bytes"])
+    print(f"figure: a member's 4 KiB write p50 {report['member_write_p50_ms']} ms, p99 "
+          f"{report['member_write_p99_ms']} ms; with its fsync p50 {report['member_fsync_p50_ms']} ms, p99 "
+          f"{report['member_fsync_p99_ms']} ms (no bar)", flush=True)
+    if args.output:
+        Path(args.output).write_text(json.dumps(report, indent=2) + "\n")
+    for f in failures:
+        print(f"FAIL: {f}", flush=True)
+    # A sampled moment that differs is a point that does not hold what the
+    # view showed: a failure, not a missed bar.
+    return 1 if failures else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -459,8 +732,21 @@ def main():
     p.add_argument("--db", action="append", required=True)
     p.add_argument("--recovered", action="append", default=[])
     p.add_argument("--probe", choices=["alone", "drop"])
+    p = sub.add_parser("bars")
+    p.add_argument("--db", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--journal", choices=["delete", "wal"], required=True)
+    p.add_argument("--git-dir", required=True)
+    p.add_argument("--metrics", required=True)
+    p.add_argument("--size", type=int, default=100 * MIB)
+    p.add_argument("--points", type=int, default=1000)
+    p.add_argument("--auto-vacuum", choices=["FULL"])
+    p.add_argument("--against")
+    p.add_argument("--figures-only", action="store_true")
+    p.add_argument("--output")
+    p.add_argument("--seed", default="0")
     args = parser.parse_args()
-    return {"load": load, "figures": figures, "check": check}[args.command](args)
+    return {"load": load, "figures": figures, "check": check, "bars": bars}[args.command](args)
 
 
 if __name__ == "__main__":
