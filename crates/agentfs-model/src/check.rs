@@ -7,6 +7,7 @@
 //! the world, the mirror and git but writes none of them.
 
 mod lineage;
+mod points;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
@@ -18,6 +19,7 @@ use crate::calls::{Client, TreeId, TxnId};
 use crate::content::{Content, Line, PATHS, State, is_root, writer_of};
 use crate::entries::{self, Entries, Key, Raw};
 use crate::git::{git, try_git};
+use crate::groups;
 use crate::mirror::Mirror;
 use crate::queue::{Entry, Take, name_key};
 use crate::recording::{Kind, Target};
@@ -156,6 +158,8 @@ struct Checker {
     met: Met,
     /// The heads invariant D1 has held for (commits never change).
     d1_held: BTreeSet<String>,
+    /// Rule 16: the members as the workload's calls left them, the checks' own.
+    members: points::Oracle,
 }
 
 /// How many of each of the world's records the checks have read.
@@ -202,6 +206,17 @@ impl Checker {
         named("no_joined_lines", no_joined_lines(w))?;
         named("d1_entries", self.d1_entries(w))?;
         named("entries_whole", self.entries_whole(w))?;
+        // Rule 16, by the checks' own member oracle (`points`).
+        if let Err((check, e)) = self.members.check(w) {
+            let e = Err(e);
+            return match check {
+                points::Check::G1 => named("g1_point_is_one_instant", e),
+                points::Check::G2 => named("g2_no_part_of_a_group", e),
+                points::Check::G3 => named("g3_fsync_is_covered", e),
+                points::Check::G4 => named("g4_point_one_writer", e),
+                points::Check::Locks => named("group_locks", e),
+            };
+        }
         Ok(())
     }
 
@@ -261,6 +276,32 @@ impl Checker {
     }
 }
 
+/// R16.2, read from git: collision `c`, a group's loss, has its cause there. The
+/// losing change made a point of the group (its version differs from its first
+/// parent's), the upstream held another version than both, which the change's
+/// writer never saw, and the result keeps the upstream's.
+fn group_lost(w: &World, c: &Collision) -> Result<(), String> {
+    let (Some(base), [lost], [won]) = (
+        commit_parents(w.repo(), &c.loser).first().cloned(),
+        &c.lost[..],
+        &c.won[..],
+    ) else {
+        return Err(format!("{c:?}: not one lost and one won version"));
+    };
+    let v = |at: &str| {
+        let raw = entries::read_raw_where(w.repo(), at, groups::is_record);
+        groups::version(&raw, &c.path).unwrap_or_else(|| "-".to_string())
+    };
+    let (b, t, o, r) = (v(&base), v(&c.loser), v(&c.winner), v(&c.result));
+    if b != t && t == *lost && o == *won && o != b && o != t && r == o {
+        Ok(())
+    } else {
+        Err(format!(
+            "{c:?}: git shows no group collision there (base {b}, change {t}, upstream {o}, result {r})"
+        ))
+    }
+}
+
 /// What commit `at` holds beside its files' lines (rules 13 to 15), read from git.
 fn entries_at(w: &World, at: &str) -> Entries {
     Entries::read(
@@ -316,7 +357,7 @@ fn entry_lost(w: &World, c: &Collision) -> Result<(), String> {
                 && entries::parent(lost) == d
                 && !t.at(lost).is_empty()
         }
-        By::Line | By::File | By::Whole => false,
+        By::Line | By::File | By::Whole | By::Group => false,
     };
     if real {
         Ok(())
@@ -500,8 +541,19 @@ fn prefix_cut(
         files.extend(
             decisions_in(w.repo(), &["-1", c])
                 .into_iter()
+                .filter(|(_, x)| x.by != By::Group.word())
                 .map(|(_, x)| x.path),
         );
+        // R16.3: a group whose version the commit gives the fork, one of whose
+        // members is open there.
+        let raw = |at: &str| entries::read_raw_where(w.repo(), at, groups::is_record);
+        let group = groups::changed(&raw(c), &raw(ours))
+            .into_iter()
+            .map(groups::key)
+            .find(|k| open.contains(k));
+        if group.is_some() {
+            return group;
+        }
         files.into_iter().find(|f| {
             let (now, was) = (w.file(c, f), w.file(ours, f));
             now != was
@@ -642,7 +694,8 @@ pub fn change_files(w: &World, commit: &str) -> BTreeSet<String> {
     lock_keys(w, &format!("{commit}^1"), commit)
 }
 
-/// The files that differ from `a` to `b`, and each one's name on each side (R9.1).
+/// The files that differ from `a` to `b`, and each one's name on each side (R9.1);
+/// and each group whose version differs, one key for all its members (R16.3).
 fn lock_keys(w: &World, a: &str, b: &str) -> BTreeSet<String> {
     let files = diff_files(w, a, b);
     let names: Vec<String> = files
@@ -650,15 +703,19 @@ fn lock_keys(w: &World, a: &str, b: &str) -> BTreeSet<String> {
         .flat_map(|f| [name_key(&w.file(a, f)), name_key(&w.file(b, f))])
         .flatten()
         .collect();
-    files.into_iter().chain(names).collect()
+    let raw = |at: &str| entries::read_raw_where(w.repo(), at, groups::is_record);
+    let groups = groups::changed(&raw(a), &raw(b))
+        .into_iter()
+        .map(groups::key);
+    files.into_iter().chain(names).chain(groups).collect()
 }
 
-/// The files (by identity) that differ from `a` to `b`: records of directories and
-/// metadata are not files, and lock nothing.
+/// The files (by identity) that differ from `a` to `b`: records of directories,
+/// metadata and groups are not files.
 fn diff_files(w: &World, a: &str, b: &str) -> BTreeSet<String> {
     git(w.repo(), &["diff-tree", "-r", "--name-only", a, b])
         .lines()
-        .filter(|n| !entries::is_record(n))
+        .filter(|n| !entries::is_record(n) && !groups::is_record(n))
         .map(str::to_string)
         .collect()
 }
@@ -671,7 +728,8 @@ fn diff_files(w: &World, a: &str, b: &str) -> BTreeSet<String> {
 fn check_converged(s: &HistoryService) -> Result<(), String> {
     named("check_converged", drained(s))?;
     named("losers_pushed", losers_pushed(s, s.mirror()))?;
-    named("check_converged", trees_equal_root(s))
+    named("check_converged", trees_equal_root(s))?;
+    named("check_converged", points::converged(s))
 }
 
 fn drained(w: &HistoryService) -> Result<(), String> {
@@ -820,6 +878,8 @@ impl Checker {
                 && d.by != By::Whole
                 // excuse: R13 a loss by rule 13 or 14 is real when git shows its cause
                 && (d.by.of_entry()
+                    // excuse: R16.2 a group's loss is real when git shows its two versions
+                    || d.by == By::Group
                     || d.lost
                         .iter()
                         .zip(&d.won)
@@ -851,7 +911,10 @@ impl Checker {
                                 By::Whole => self.really_collided(w, c),
                                 By::Line | By::File => self.concurrent(x, won),
                                 // A loss by rule 13 or 14 names an entry, never a line.
-                                By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone => false,
+                                By::Metadata
+                                | By::DirectoryNotEmpty
+                                | By::DirectoryGone
+                                | By::Group => false,
                             }
                     })
         })
@@ -1026,6 +1089,11 @@ impl Checker {
                 Self::recorded(w, c)?;
                 continue;
             }
+            if c.by == By::Group {
+                group_lost(w, c)?;
+                Self::recorded(w, c)?;
+                continue;
+            }
             let (r, win, lose) = (
                 w.file(&c.result, &c.path),
                 w.file(&c.winner, &c.path),
@@ -1051,8 +1119,8 @@ impl Checker {
                 By::File => pairs.any(|(x, y)| self.concurrent(x, y)),
                 // excuse: R3e a line lost with its change needs a real collision of that change
                 By::Whole => self.really_collided(w, c),
-                By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone => {
-                    unreachable!("a loss by rule 13 or 14 is read by entry_lost")
+                By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone | By::Group => {
+                    unreachable!("a loss by rule 13, 14 or 16 is read by entry_lost or group_lost")
                 }
             };
             if !real {
@@ -1277,6 +1345,10 @@ fn remote_entry_lost(remote: &Path, c: &Decision) -> Result<(), String> {
             entries::value_text(e.value(&k)) == lost
         }
         "directory-gone" => !e.at(lost).is_empty(),
+        "group" => {
+            let raw = entries::read_raw_where(remote, r, groups::is_record);
+            groups::version(&raw, &c.path).as_deref() == Some(lost)
+        }
         _ => true,
     };
     let by = git(

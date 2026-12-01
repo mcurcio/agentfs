@@ -159,13 +159,20 @@ pub type Raw = BTreeMap<String, String>;
 
 /// The records commit or tree `at` holds in repository `repo`, read from git.
 pub fn read_raw(repo: &Path, at: &str) -> Raw {
+    read_raw_where(repo, at, is_record)
+}
+
+/// The leaves of commit or tree `at` in repository `repo` whose names `keep`
+/// accepts, with their text, read from git: [`read_raw`]'s records, or rule 16's
+/// (`groups`).
+pub fn read_raw_where(repo: &Path, at: &str, keep: impl Fn(&str) -> bool) -> Raw {
     let mut out = Raw::new();
     for line in git(repo, &["ls-tree", at]).lines() {
         let Some((head, name)) = line.split_once('\t') else {
             continue;
         };
         if let Some(blob) = head.split_whitespace().nth(2)
-            && is_record(name)
+            && keep(name)
         {
             out.insert(name.to_string(), git(repo, &["cat-file", "-p", blob]));
         }

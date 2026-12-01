@@ -19,6 +19,7 @@
 //! | 13. Metadata | [`World::set_meta`] writes a record ([`entries`]); `resolve` asks `entries::land` before the referee, and a loss there loses the change whole; `adopt` keeps the fork's undecided records (`entries::sync`) |
 //! | 14. Directories | [`World::mkdir`], [`World::rmdir`], and [`World::rename`] of a directory (one commit moving every entry under it); judged and synced as rule 13 |
 //! | 15. Links | [`World::symlink`]: a file whose bytes are its target, made by one commit |
+//! | 16. Database groups | `points` (this module's own): a member's calls ([`World::open_member`], [`World::member_write`], [`World::member_fsync`], ...) and the points they make, each a commit on the tree's head before the call returns; `resolve` asks [`groups::land`] and `adopt` [`groups::sync`], a group one version; [`World::write_open`] and the take's keys hold a group's one lock key; [`World::create_fork`] makes the upstream's point first; [`World::recover`] the restart's |
 //!
 //! No clock: commits carry a fixed date (`git.rs`) and order comes only
 //! from the queues and from git history.
@@ -37,6 +38,7 @@ use crate::calls::{
 use crate::content::{self, Content, Edit, Layout, Line, PATHS, UNBORN};
 use crate::entries::{self, Entries, Meta, Raw, Writes};
 use crate::git::{git, git_in, try_git};
+use crate::groups::{self, Groups, RollbackPoints};
 use crate::program;
 pub use crate::program::LineEdit;
 use crate::queue::{
@@ -44,6 +46,9 @@ use crate::queue::{
 };
 use crate::recording::{self, Files, Handle, Kind, Recording, Save, Saved, Target, Write};
 use crate::referee::{self, Incoming, Lost};
+
+mod points;
+pub use points::Exdev;
 
 /// The design choice under rules 2 and 3: how a sync builds the fork's
 /// new version.
@@ -67,14 +72,18 @@ pub enum MergeRule {
 pub struct Policies {
     pub merge: MergeRule,
     pub layout: Layout,
+    /// Rule 16, owner question 0.8 a: the points of a rollback transaction.
+    pub rollback: RollbackPoints,
 }
 
 impl Default for Policies {
-    /// The model's choices: per-line syncs, slots on separate hunks.
+    /// The model's choices: per-line syncs, slots on separate hunks; and rule 16's
+    /// approved trigger table (every fsync makes a point).
     fn default() -> Self {
         Self {
             merge: MergeRule::PerLine,
             layout: Layout::Separated,
+            rollback: RollbackPoints::EveryFsync,
         }
     }
 }
@@ -170,6 +179,11 @@ pub enum By {
     /// Rule 14: the change puts an entry into a directory the upstream no longer
     /// has and did not make it. Its one line is `dir`, its lost the entry's path.
     DirectoryGone,
+    /// R16.2: the change's point of a group lands over a version of it the
+    /// upstream no longer holds, so the upstream's version wins whole. Its `path`
+    /// is the group, its one line `group`, its lost and won the two versions
+    /// ([`groups::Loss`]).
+    Group,
 }
 
 impl By {
@@ -184,6 +198,7 @@ impl By {
             By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone => {
                 self.cause().map_or("", entries::Cause::word)
             }
+            By::Group => "group",
         }
     }
 
@@ -198,7 +213,7 @@ impl By {
             By::Metadata => Some(entries::Cause::Metadata),
             By::DirectoryNotEmpty => Some(entries::Cause::DirectoryNotEmpty),
             By::DirectoryGone => Some(entries::Cause::DirectoryGone),
-            By::Line | By::File | By::Whole => None,
+            By::Line | By::File | By::Whole | By::Group => None,
         }
     }
 
@@ -556,6 +571,8 @@ pub struct World {
     /// This world's name for its trace and digest files, taken at the first
     /// ask ([`World::run_name`]).
     run_name: OnceCell<String>,
+    /// Rule 16: every tree's members, their opens, and the group calls made.
+    groups: Groups,
 }
 
 /// The trailer naming the open a save came from (git-model.md §3).
@@ -637,6 +654,7 @@ impl World {
             entries_used: false,
             records: RefCell::new(BTreeMap::new()),
             run_name: OnceCell::new(),
+            groups: Groups::default(),
         };
         let files = PATHS
             .iter()
@@ -834,6 +852,7 @@ impl World {
                     .flat_map(move |f| [name_key(&self.file(&at, &f)), Some(f)])
             })
             .flatten()
+            .chain(self.groups.open_keys(t))
             .collect()
     }
 
@@ -1004,6 +1023,9 @@ impl World {
             to: c.to_string(),
             collisions,
         });
+        if self.groups.used {
+            self.follow_groups(t);
+        }
     }
 
     fn tree_of(&self, c: &str) -> String {
@@ -1039,6 +1061,13 @@ impl World {
     /// absence), found as [`origin_in`] finds a version's.
     fn record_decided(&self, ours: &str, up: &str, name: &str) -> bool {
         let mine = self.records(ours).get(name).cloned();
+        self.decided_by(ours, up, |c| self.records(c).get(name).cloned() == mine)
+    }
+
+    /// Whether the upstream at `up` has taken the commit that wrote what the fork
+    /// at `ours` holds (`same` says a commit holds it too): the first commit back
+    /// through parents holding it, found as [`origin_in`] finds a version's.
+    fn decided_by(&self, ours: &str, up: &str, same: impl Fn(&str) -> bool) -> bool {
         let parents = |c: &str| {
             if let Some(v) = self.parents.borrow().get(c) {
                 return v.clone();
@@ -1047,9 +1076,7 @@ impl World {
             self.parents.borrow_mut().insert(c.to_string(), v.clone());
             v
         };
-        let origin = origin_in(ours, parents, |c| {
-            self.records(c).get(name).cloned() == mine
-        });
+        let origin = origin_in(ours, parents, same);
         self.is_ancestor(&origin, up)
     }
 
@@ -1181,10 +1208,22 @@ impl World {
         } else {
             (Vec::new(), Writes::new())
         };
+        // R16.2: each group the change made a point of, one version.
+        let (group_losses, group_writes) = if self.groups.used {
+            let base = self.first_parent(tip);
+            groups::land(
+                &self.group_raw(&base),
+                &self.group_raw(tip),
+                &self.group_raw(ours),
+            )
+        } else {
+            (Vec::new(), Writes::new())
+        };
+        let lost_already = !entry_losses.is_empty() || !group_losses.is_empty();
         let referee::Plan {
             files,
             mut collisions,
-        } = referee::land(self, ours, incoming, tip, !entry_losses.is_empty());
+        } = referee::land(self, ours, incoming, tip, lost_already);
         collisions.extend(entry_losses.into_iter().map(|l| Lost {
             path: l.path,
             lines: vec![if l.cause == entries::Cause::Metadata {
@@ -1197,9 +1236,17 @@ impl World {
             by: By::of(l.cause),
             loser: tip.to_string(),
         }));
+        collisions.extend(group_losses.into_iter().map(|l| Lost {
+            path: l.group,
+            lines: vec!["group".to_string()],
+            lost: vec![l.lost],
+            won: vec![l.won],
+            by: By::Group,
+            loser: tip.to_string(),
+        }));
         // Rule 3e: the change's records land with it, or not at all.
         let records = if collisions.is_empty() {
-            records
+            records.into_iter().chain(group_writes).collect()
         } else {
             Writes::new()
         };
@@ -1252,6 +1299,18 @@ impl World {
         } else {
             Writes::new()
         };
+        // R16.2: the fork's undecided group versions stay.
+        let records = if self.groups.used {
+            let mine = self.group_raw(ours);
+            let decided = |g: &str| {
+                let v = groups::version(&mine, g);
+                self.decided_by(ours, up, |c| groups::version(&self.group_raw(c), g) == v)
+            };
+            let kept = groups::sync(&mine, &self.group_raw(up), decided);
+            records.into_iter().chain(kept).collect()
+        } else {
+            records
+        };
         let tree = if files.is_empty() && records.is_empty() {
             self.tree_of(up)
         } else {
@@ -1279,6 +1338,10 @@ impl World {
     /// `ours`, on git's merge base, a conflicting hunk keeping the fork's
     /// side.
     fn git_merge(&self, ours: &str, up: &str) -> String {
+        assert!(
+            !self.groups.used,
+            "git's merge of a group's records is not modelled: rule 16 runs per line"
+        );
         let o = try_git(
             &self.repo,
             &[
@@ -1395,6 +1458,8 @@ impl World {
     pub fn create_fork(&mut self, upstream: TreeId) -> TreeId {
         let id = TreeId::new(self.next_fork);
         self.next_fork += 1;
+        // R16.4: the fork starts from a point of each group, taken at its step.
+        let forking = self.forking(upstream, id);
         let head = self.head(upstream);
         self.forks.insert(
             id,
@@ -1409,6 +1474,7 @@ impl World {
             },
         );
         self.set_head(id, &head, Vec::new());
+        self.forked(forking);
         self.note(format!("create f{id} over {upstream:?}"));
         self.trace_call(match self.upstream_of(upstream) {
             None => RecordedCall::Fork { id },
@@ -2313,6 +2379,7 @@ impl World {
             let _ = self.rollback(f);
         }
         self.release(&[Client::Fork(f), Client::Outside(f)]);
+        self.end_member_opens(&[Client::Fork(f), Client::Outside(f)]);
         self.forks.get_mut(&f).expect("fork").life = Life::Ended;
         self.wake(f);
         self.note(format!("end f{f}"));
@@ -2328,6 +2395,7 @@ impl World {
     pub fn end_root_client(&mut self, writer: &str) {
         let muted = std::mem::replace(&mut self.trace_mute, true);
         self.release(&[Client::Root(writer.to_string())]);
+        self.end_member_opens(&[Client::Root(writer.to_string())]);
         self.recording.end_root_client(writer);
         self.wake(TreeId::ROOT);
         self.note(format!("end root client {writer}"));
@@ -2371,6 +2439,9 @@ impl World {
     /// and found again at the next take.
     pub fn crash(&mut self) {
         let replay = self.crash_down();
+        for t in self.live_trees() {
+            self.recover(t);
+        }
         let forks: Vec<TreeId> = self.forks.keys().copied().collect();
         for f in forks {
             while self.apply_deferred(f).is_some() {}
@@ -2403,6 +2474,9 @@ impl World {
             .map(|h| h.id)
             .collect();
         self.trace_call(RecordedCall::Crash);
+        // Rule 16: member opens die too; the restart's recovery points
+        // ([`World::recover`]) come before any call.
+        self.crash_groups();
         replay
     }
 
@@ -2598,15 +2672,18 @@ impl World {
     fn changed(&self, ours: &str, tree: &str) -> BTreeSet<String> {
         git(&self.repo, &["diff-tree", "-r", "--name-only", ours, tree])
             .lines()
-            .filter(|p| !entries::is_record(p))
+            .filter(|p| !entries::is_record(p) && !groups::is_record(p))
             .map(str::to_string)
             .collect()
     }
 
     /// What going from `ours` to `tree` locks (R9, R9.1): each file it changes, and
-    /// that file's name on each side, because two files can compete for a name.
+    /// that file's name on each side, because two files can compete for a name; and
+    /// each group whose version it changes, one key for all its members (R16.3).
     fn changed_keys(&self, ours: &str, tree: &str) -> BTreeSet<String> {
-        self.keys_of(self.changed(ours, tree), ours, tree)
+        let mut keys = self.keys_of(self.changed(ours, tree), ours, tree);
+        keys.extend(self.group_keys(ours, tree));
+        keys
     }
 
     /// `files` as lock keys: each file, and its name in `ours` and in `tree`.
@@ -2783,6 +2860,7 @@ impl World {
         assert!(self.droppable(f), "drop f{f} when ready");
         self.update_ref(&["-d", &self.names.branch(f)]);
         self.queues.forget(f);
+        self.forget_groups(f);
         self.forks.get_mut(&f).expect("fork").life = Life::Dropped;
         self.note(format!("drop f{f}"));
     }
@@ -2979,7 +3057,7 @@ impl World {
         let collisions = gather_collisions(
             self.collisions
                 .iter()
-                .filter(|c| !c.by.of_entry())
+                .filter(|c| !c.by.of_entry() && c.by != By::Group)
                 .map(|c| {
                     let lost = self.file(&c.loser, &c.path);
                     let path = self

@@ -48,6 +48,7 @@ pub mod content;
 pub mod digest;
 pub mod entries;
 pub mod git;
+pub mod groups;
 pub mod mirror;
 pub mod program;
 pub mod queue;

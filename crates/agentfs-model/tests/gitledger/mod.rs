@@ -168,9 +168,17 @@ pub fn observe(w: &World) -> Result<(), String> {
                 moved.push((tree_of_name(&root, b).expect("branch"), l.heads.get(b).cloned(), h.clone()));
             }
         }
-        if moved.len() > 1 {
+        // A fork made after a point of its upstream (R16.4) is one call that moves
+        // two branches: the upstream's, and the new fork's onto that same head. Any
+        // other pair is two moves the ledger cannot order.
+        let made_at_a_point = moved.len() == 2
+            && moved.iter().filter(|(_, old, _)| old.is_none()).count() == 1
+            && moved[0].2 == moved[1].2;
+        if moved.len() > 1 && !made_at_a_point {
             return Err(format!("ledger: {} trees moved between two observations", moved.len()));
         }
+        // The existing branch first, the new fork's after.
+        moved.sort_by_key(|(_, old, _)| old.is_none());
         let mut found = Vec::new();
         for (x, old, h) in moved {
             // Walk the new commits back by first (stored) parent.
@@ -199,7 +207,10 @@ pub fn observe(w: &World) -> Result<(), String> {
             for c in &chain {
                 let m = l.meta(c);
                 if m.tree == name(&root, x)
-                    && (m.cause == "Direct" || m.cause == "Landing" || m.cause.starts_with("Transaction "))
+                    && (m.cause == "Direct"
+                        || m.cause == "Landing"
+                        || m.cause == "Point"
+                        || m.cause.starts_with("Transaction "))
                 {
                     queued.push(c.clone());
                 }

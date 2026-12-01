@@ -521,3 +521,48 @@ find = '''
                 (t != b).then_some((p, t))'''
 replace = '''
                 Some((p, t))'''
+
+# Rule 16's four (G1 to G4), from the storage-forms slice pages, DB1.
+
+[[bug]]
+id = "point_misses_the_wal"
+rule = "R16.1"
+seeds = 64
+find = '''
+            .into_iter()
+            .filter_map(|r| {
+                let p = member(due.group, r);'''
+replace = '''
+            .into_iter()
+            .filter(|r| *r != Role::Wal)
+            .filter_map(|r| {
+                let p = member(due.group, r);'''
+
+[[bug]]
+id = "point_records_the_shm"
+rule = "R16"
+seeds = 64
+find = '''
+        let members = Role::RECORDED
+            .into_iter()'''
+replace = '''
+        let members = [Role::Main, Role::Wal, Role::Journal, Role::Shm]
+            .into_iter()'''
+
+[[bug]]
+id = "point_after_the_fsync_returns"
+rule = "R16.1"
+seeds = 64
+find = '''
+            if !held {'''
+replace = '''
+            if held {'''
+
+[[bug]]
+id = "point_names_two_writers"
+rule = "R16.1"
+seeds = 64
+find = '''
+            .filter(|w| w.as_str() != writer)'''
+replace = '''
+            .filter(|_| false)'''

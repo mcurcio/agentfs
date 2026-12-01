@@ -49,6 +49,7 @@ of their day: "main" is the root, a "sandbox" is a fork, a "parent" is an upstre
   Open conflict: a call deferred by R5.3 is not in its tree at once (git-model, Questions for the owner).
   Tests: `r1_writes_never_wait_and_forks_sync_both_ways`
 - **R1.1** · owner · An open file is private until close: other readers see only saved content (close-to-open).
+  It governs tracked files; a database group's member is an ordinary file, its writes seen at once (R16).
   Source: "Go" (2026-11-03), accepting that recommendation. The replay does not compare reads (VERIFYING.md);
   the mounted page-cache job (`ci/trees-pagecache.py`) does.
   Tests: `two_writers_in_every_combination`, `a_writable_descriptor_reads_page_writes_and_a_read_only_one_keeps_its_snapshot`
@@ -429,6 +430,8 @@ of their day: "main" is the root, a "sandbox" is a fork, a "parent" is an upstre
 
 - **R12** · approved · Every write call is in its tree's journal before it returns. After a crash, each open
   file is saved from the journal as its close would have saved it, exactly once, before any tree is served again.
+  It governs tracked files; a database group's member is recorded only by points, a crash's recovery point
+  among them (R16, R16.1).
   An open inside a transaction is not: the crash rolls its transaction back first, so it ends unsaved
   (`r12_a_crash_rolls_back_an_open_transaction`). That exception is the model's choice, not part of the approval:
   it extends R5.3's pick to every open transaction, revisable, the owner to confirm (R5.3).
@@ -478,3 +481,37 @@ non-UTF-8 names, devices, pipes, sockets and extended attributes left out: "Yes"
   (R13). Owner, 2026-11-18: "Yes".
   Tests: `r15_a_link_is_a_file_whose_bytes_are_its_target`, `r15_concurrent_retargets_the_upstream_wins`,
   `r15_replacing_a_file_by_a_link_changes_its_kind`
+
+## 11. Database groups
+
+The owner, 2026-11-30, shown an expert panel's measurements and asked three questions on the database groups design
+(adopt R16 to R16.4; the piece size fixed at 4 KiB with no key; secrets beside the databases kept out), each
+recommended as yes, and whether pieces should apply globally, told they suit only files changed in place: "yes, im
+good with this proposal" (`OWNER-GUIDANCE.md`). A group is a database and its journal files: `agentfs.commit=fsync`
+and `agentfs.group` in `info/attributes`. Which calls make a point is MODEL.md's rule 16; how many points a rollback
+transaction makes is an open owner question, both answers modelled as a setting.
+
+- **R16** · approved · A member of a database group is an ordinary file of its tree, its writes seen at once by
+  every open, and history records it only by points (R1.1 and R12 govern tracked files). Owner, 2026-11-30: "yes, im
+  good with this proposal".
+  Tests: `r16_a_member_is_an_ordinary_file_recorded_only_at_points`, `r16_a_shm_is_never_recorded`,
+  `r16_rename_and_link_across_forms_fail_with_exdev`
+- **R16.1** · approved · A point is made at every trigger, none dropped or folded: every recorded member's bytes at
+  one instant, one commit naming one writer, made before the call that triggered it returns. Owner, 2026-11-30:
+  "yes, im good with this proposal".
+  Tests: `r16_a_rollback_transaction_makes_a_point_at_each_fsync_and_at_the_unlink`,
+  `r16_at_commit_makes_one_point_per_rollback_transaction`, `r16_a_wal_commit_is_one_point_at_its_fsync`,
+  `r16_a_write_by_another_writer_makes_a_point_first`, `r16_the_last_close_and_enough_bytes_make_points`,
+  `r16_a_crash_makes_a_recovery_point`
+- **R16.2** · approved · A group is one version that lands, syncs and loses whole, the upstream winning: a fork's
+  point lands when the upstream still holds the version its writer saw; otherwise the upstream's version wins and
+  the fork's stays in history. Owner, 2026-11-30: "yes, im good with this proposal".
+  Tests: `r16_2_a_forks_point_lands_whole_over_an_unchanged_group`,
+  `r16_2_both_changed_the_upstreams_group_wins_whole`
+- **R16.3** · approved · A group is one lock key: a sync or landing writing any member waits until no member is open
+  in that tree. Owner, 2026-11-30: "yes, im good with this proposal".
+  Tests: `r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close`,
+  `r16_3_a_sync_of_a_group_waits_for_the_forks_member_to_close`
+- **R16.4** · approved · A fork starts from a point taken at its step. Owner, 2026-11-30: "yes, im good with this
+  proposal".
+  Tests: `r16_4_a_fork_starts_from_a_point_taken_at_its_step`
