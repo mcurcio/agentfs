@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! files/<aa>/<bb>/<path>      the file's bytes (a link's: its target), in git's mode
-//! lines/<aa>/<bb>/<path>      JSON [identity, line map, meta]
+//! lines/<aa>/<bb>/<path>      JSON [identity, line map, meta]: the leaf, `agentfs_forms::keep::leaf`'s
 //! names/<cc>/<dd>/<id>        JSON name history, one per file identity, ended ones included
 //! dirs/<aa>/<bb>/<key>       JSON {path, meta} of one directory
 //! dirs/root                   JSON {path: "", meta} of the root directory
@@ -20,7 +20,9 @@
 //! deep, makes a name longer than a file system allows, and the record holds
 //! the path. Object and directory numbers and times
 //! are not in history: they are the journal's. The builder writes a commit as
-//! edits of its parent's tree; snapshots and checkouts read it.
+//! edits of its parent's tree; snapshots and checkouts read it. What a file's
+//! store writes and reads is its own (`agentfs_forms::keep`): this module
+//! places its entries and its leaf, never what is in them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -31,16 +33,19 @@ use git2::Oid;
 use super::Objects;
 use super::feed::Edit;
 use super::message;
+use super::ports::FeedEntries;
 use crate::tree_actor::stages::{Timer, Which};
-use crate::tree_actor::tree::{FileBytes, Tree};
+use crate::tree_actor::tree::{Tree, TreeFile};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{TreeEntry, TreeGit};
+use agentfs_contracts::forms::Form;
+use agentfs_forms::keep::{FileValue, StoreError, Stores, leaf};
+use agentfs_forms::ports::{Folder, PortError};
 use agentfs_referee::queue::Key;
-use agentfs_referee::{Lines, MergeFileIdentity, NameHistory};
+use agentfs_referee::{MergeFileIdentity, NameHistory};
 
 /// An event commit's one blob: its chain's row, as the store wrote it.
 pub(in crate::tree_actor) const ROW_FILE: &str = "row.json";
-const FILES: &str = "files";
 const LINES: &str = "lines";
 const NAMES: &str = "names";
 const DIRS: &str = "dirs";
@@ -58,14 +63,15 @@ pub(in crate::tree_actor) fn fanout(name: &str) -> (String, String) {
     (hex[..2].to_owned(), hex[2..4].to_owned())
 }
 
-fn hashed(top: &str, name: &str) -> String {
+/// `name` under `top`'s two fan-out folders: `<top>/<aa>/<bb>/<name>`.
+pub(in crate::tree_actor) fn hashed(top: &str, name: &str) -> String {
     let (aa, bb) = fanout(name);
     format!("{top}/{aa}/{bb}/{name}")
 }
 
 /// A file's bytes in a commit: `files/<aa>/<bb>/<name>`.
 pub(in crate::tree_actor) fn file_path(name: &str) -> String {
-    hashed(FILES, name)
+    hashed(Folder::Files.name(), name)
 }
 
 /// A file's line map in a commit: `lines/<aa>/<bb>/<name>`.
@@ -158,34 +164,55 @@ pub(in crate::tree_actor) enum BlobRef {
     Mark(u64),
 }
 
+/// A store's failure as the engine's: a port's own error taken back out.
+impl From<StoreError> for Error {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Port(e) => port_error(e),
+            StoreError::Lines(e) => Self::Lines(e),
+            StoreError::Format | StoreError::OtherStore => Self::Format,
+        }
+    }
+}
+
+/// The engine's error a port boxed, or an I/O error carrying another.
+fn port_error(e: PortError) -> Error {
+    match e.into_inner().downcast::<Error>() {
+        Ok(e) => *e,
+        Err(other) => Error::Io(std::io::Error::other(other)),
+    }
+}
+
 /// The edits that take a commit of the tree before a step to one of `after`:
-/// for each path in `changed`, its file and line map written or deleted, and
-/// for each identity, its name history. With no `changed` (the parent's tree
-/// is not known to match) the whole tree.
+/// for each path in `changed`, its file's entries (its store's layout) and
+/// leaf written or deleted, and for each identity, its name history. With no
+/// `changed` (the parent's tree is not known to match) the whole tree.
 pub(in crate::tree_actor) fn edits(
     after: &Tree,
     changed: Option<&BTreeSet<Key>>,
-    mut blob: impl FnMut(&Arc<FileBytes>) -> Result<BlobRef>,
+    mut blob: impl FnMut(&Arc<TreeFile>) -> Result<BlobRef>,
 ) -> Result<Vec<Edit>> {
     let _timer = Timer::start(Which::Objects);
+    let stores = Stores::new();
     let mut edits = Vec::new();
     let mut file = |edits: &mut Vec<Edit>, name: &str, object: u64| -> Result<()> {
-        let bytes = after.bytes.get(&object).ok_or(Error::Format)?;
+        let file = after.files.get(&object).ok_or(Error::Format)?;
         let id = after.identity_of(object).ok_or(Error::Format)?;
-        let lines = after.lines.get(&object).ok_or(Error::Format)?;
         let meta = after.meta_of(object).ok_or(Error::Format)?;
-        let path = file_path(name);
-        let mode = git_mode(meta);
-        edits.push(match blob(bytes)? {
-            BlobRef::Stored(oid) => Edit::Stored { path, oid, mode },
-            BlobRef::Mark(mark) => Edit::Blob { path, mark, mode },
-        });
+        let mut entries = FeedEntries::new(file, git_mode(meta), edits, &mut blob);
+        stores
+            .store(file.value.keep())
+            .lay_out(name, &file.value, &*file.bytes, &mut entries)?;
         edits.push(Edit::Inline {
             path: lines_path(name),
-            bytes: serde_json::to_vec(&(&id, &**lines, meta))?,
+            bytes: leaf::encode(id, &file.value, meta)?,
         });
         Ok(())
     };
+    // A name gone from `after` holds no value to ask its store: until a
+    // form other than lines is built, every removed file is lines'.
+    let gone = crate::tree_actor::tree::no_lines();
+    let removed = stores.store(Form::LINES.keep);
     let dir = |edits: &mut Vec<Edit>, path: &str, meta: &Meta| -> Result<()> {
         edits.push(Edit::Inline {
             path: dir_path(path),
@@ -219,9 +246,7 @@ pub(in crate::tree_actor) fn edits(
                 match after.names.get(name.as_str()) {
                     Some(object) => file(&mut edits, name, *object)?,
                     None if !name.is_empty() => {
-                        edits.push(Edit::Delete {
-                            path: file_path(name),
-                        });
+                        removed.remove(name, &gone, &mut FeedEntries::new_removing(&mut edits));
                         edits.push(Edit::Delete {
                             path: lines_path(name),
                         });
@@ -391,8 +416,11 @@ pub(in crate::tree_actor) fn read_snapshot(
     }
     let mut files = BTreeMap::new();
     for (name, oid) in leaves(repo, entry(&entries, LINES), as_is)? {
-        let (id, lines, meta): (MergeFileIdentity, Lines, Meta) =
-            serde_json::from_slice(&repo.read_blob(oid)?)?;
+        let leaf::Leaf {
+            identity: id,
+            value,
+            meta,
+        } = leaf::decode(&repo.read_blob(oid)?)?;
         if meta.kind == Kind::Dir {
             return Err(Error::Format);
         }
@@ -407,7 +435,7 @@ pub(in crate::tree_actor) fn read_snapshot(
                 id,
                 agentfs_referee::File {
                     object,
-                    lines,
+                    value: value.landing().clone(),
                     meta,
                 },
             )
@@ -420,7 +448,7 @@ pub(in crate::tree_actor) fn read_snapshot(
 }
 
 /// The object at `path` (slash-separated) under tree `tree`, if any.
-fn lookup(repo: &TreeGit, tree: Oid, path: &str) -> Result<Option<Oid>> {
+pub(in crate::tree_actor) fn lookup(repo: &TreeGit, tree: Oid, path: &str) -> Result<Option<Oid>> {
     let mut at = tree;
     for part in path.split('/') {
         match entry(&repo.list_tree(at)?, part) {
@@ -431,14 +459,14 @@ fn lookup(repo: &TreeGit, tree: Oid, path: &str) -> Result<Option<Oid>> {
     Ok(Some(at))
 }
 
-/// One live file of a commit, by identity: its line map and its blob; none
+/// One live file of a commit, by identity: its value and its blob; none
 /// where the commit has no live file of that identity. Three paths read,
 /// never the whole snapshot.
 pub(in crate::tree_actor) fn file_of(
     repo: &TreeGit,
     commit: Oid,
     identity: MergeFileIdentity,
-) -> Result<Option<(Lines, Oid)>> {
+) -> Result<Option<(FileValue, Oid)>> {
     let commit = repo.read_commit(commit)?;
     if !message::is_envelope(&commit.message) {
         return Ok(None);
@@ -456,12 +484,11 @@ pub(in crate::tree_actor) fn file_of(
     ) else {
         return Err(Error::Format);
     };
-    let (id, lines, _): (MergeFileIdentity, Lines, Meta) =
-        serde_json::from_slice(&repo.read_blob(lines)?)?;
-    if id != identity {
+    let leaf = leaf::decode(&repo.read_blob(lines)?)?;
+    if leaf.identity != identity {
         return Err(Error::Format);
     }
-    Ok(Some((lines, blob)))
+    Ok(Some((leaf.value, blob)))
 }
 
 /// A record's value in `commit`: a directory's record, or a live file's
@@ -505,7 +532,7 @@ pub(in crate::tree_actor) fn meta_of(
 /// tree).
 pub(in crate::tree_actor) fn files_tree(repo: &TreeGit, commit: Oid) -> Result<Oid> {
     let commit = repo.read_commit(commit)?;
-    Ok(entry(&repo.list_tree(commit.tree)?, FILES).unwrap_or_else(empty_tree))
+    Ok(entry(&repo.list_tree(commit.tree)?, Folder::Files.name()).unwrap_or_else(empty_tree))
 }
 
 /// The empty tree's id; written at create, so always stored.

@@ -40,7 +40,7 @@ pub fn undecided<L: Landed + ?Sized>(
 ) -> Result<Undecided, L::Error> {
     let mut undecided = Undecided::default();
     for file in fork.files.values() {
-        for run in file.lines.runs() {
+        for run in file.lines().runs() {
             // A run's versions are one event's.
             if !landed.landed(run.version.event())? {
                 undecided

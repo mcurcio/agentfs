@@ -170,10 +170,22 @@ impl FileValue {
     ///
     /// [`StoreError::OtherStore`] for a value the store cannot keep.
     ///
-    /// Skeleton: filled by slice R2.
     pub fn taken(value: Value, kept: Kept) -> Result<Self, StoreError> {
-        let _ = (value, kept);
-        unimplemented!("slice R2")
+        // Each value kind is kept by its own store: lines by lines.
+        match (&value, &kept.0) {
+            (Value::Lines(_), KeptBy::Lines) => Ok(Self {
+                landing: value,
+                kept,
+            }),
+        }
+    }
+
+    /// A lines value: its line map and lines' record.
+    pub(crate) fn lines(map: agentfs_referee::Lines) -> Self {
+        Self {
+            landing: Value::Lines(map),
+            kept: Kept(KeptBy::Lines),
+        }
     }
 }
 
@@ -191,11 +203,10 @@ enum KeptBy {
 
 impl Kept {
     /// The store whose record this is.
-    ///
-    /// Skeleton: filled by slice R2.
     pub fn keep(&self) -> Keep {
-        let _ = &self.0;
-        unimplemented!("slice R2")
+        match self.0 {
+            KeptBy::Lines => Keep::Lines,
+        }
     }
 }
 
@@ -212,11 +223,10 @@ impl Stores {
     }
 
     /// The store `keep` names.
-    ///
-    /// Skeleton: filled by slice R2.
     pub fn store(&self, keep: Keep) -> &dyn Store {
-        let _ = (keep, &self.lines);
-        unimplemented!("slice R2")
+        match keep {
+            Keep::Lines => &self.lines,
+        }
     }
 }
 

@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use super::{ByLine as Snapshot, Expanded as Lines, Verdict, ancestry};
 use crate::{Error, Result};
-use crate::{LineVersion, MergeFileIdentity};
+use crate::{LineVersion, MergeFileIdentity, Value};
 use agentfs_lines::Line;
 
 /// One file's lines placed, and the joins that lose: each as the losing version and the
@@ -189,7 +189,7 @@ pub(super) fn sync_files(
         let file = match (upstream.files.get(&id), fork.files.get(&id)) {
             (Some(theirs), Some(own)) => super::File {
                 object: own.object,
-                lines: sync_file(&theirs.lines, &own.lines, undecided)?,
+                value: Value::Lines(sync_file(theirs.lines(), own.lines(), undecided)?),
                 meta: if own_meta.contains(&id) {
                     own.meta
                 } else {
@@ -205,12 +205,16 @@ pub(super) fn sync_files(
                     .names
                     .get(&id)
                     .map_or(theirs.object, |ended| ended.head.object()),
-                lines: sync_file(&theirs.lines, &empty, undecided)?,
+                value: Value::Lines(sync_file(theirs.lines(), &empty, undecided)?),
                 meta: theirs.meta,
             },
             (None, Some(own)) => super::File {
                 object: own.object,
-                lines: sync_file(last_lines.get(&id).unwrap_or(&empty), &own.lines, undecided)?,
+                value: Value::Lines(sync_file(
+                    last_lines.get(&id).unwrap_or(&empty),
+                    own.lines(),
+                    undecided,
+                )?),
                 meta: own.meta,
             },
             (None, None) => return Err(Error::Format),
@@ -238,7 +242,7 @@ mod tests {
                 FILE,
                 File {
                     object: 100,
-                    lines: super::super::Lines::from_expanded(lines).unwrap(),
+                    value: crate::Value::Lines(super::super::Lines::from_expanded(lines).unwrap()),
                     meta: crate::TEST_FILE,
                 },
             )]
@@ -277,7 +281,7 @@ mod tests {
             .iter()
             .map(|c| (line(&c.lost), line(&c.winner), c.kind.clone()))
             .collect();
-        (decision.snapshot.files[&FILE].lines.expand(), collisions)
+        (decision.snapshot.files[&FILE].lines().expand(), collisions)
     }
 
     #[test]

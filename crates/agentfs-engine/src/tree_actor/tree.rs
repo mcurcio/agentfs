@@ -18,21 +18,29 @@ use super::{Error, Result};
 use agentfs_contracts::forms::Form;
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::parent_of;
+use agentfs_forms::keep::{FileValue, Kept};
 use agentfs_referee::{EventNumber, Lines, MergeFileIdentity, NameHistory, queue};
 
 /// A built file's map and, once built, its blob. A new map is a new value,
-/// so a blob found once holds for as long as the map is shared: a build
-/// stores only the blobs of the files it changed.
+/// so a blob found once holds for as long as the map is shared, and for
+/// every map of the same bytes made from it ([`FileBytes::with_map`]): a
+/// build stores only the blobs of the files it changed.
 #[derive(Debug, Default)]
 pub(super) struct FileBytes {
     map: FileMap,
-    blob: OnceLock<Oid>,
+    blob: Arc<OnceLock<Oid>>,
 }
 
 impl FileBytes {
     /// The bytes' blob, once one is known to be stored.
     pub(super) fn known_blob(&self) -> Option<Oid> {
         self.blob.get().copied()
+    }
+
+    /// The same bytes' one key: every map made from these by
+    /// [`FileBytes::with_map`] shares it, so a batch feeds their blob once.
+    pub(super) fn bytes_key(&self) -> *const OnceLock<Oid> {
+        Arc::as_ptr(&self.blob)
     }
 
     /// Notes the bytes' stored blob.
@@ -47,7 +55,7 @@ impl FileBytes {
     pub(super) fn with_map(&self, map: FileMap) -> Self {
         Self {
             map,
-            blob: self.blob.clone(),
+            blob: Arc::clone(&self.blob),
         }
     }
 }
@@ -56,7 +64,7 @@ impl From<FileMap> for FileBytes {
     fn from(map: FileMap) -> Self {
         Self {
             map,
-            blob: OnceLock::new(),
+            blob: Arc::default(),
         }
     }
 }
@@ -465,14 +473,15 @@ impl Objects {
 
 /// What [`Files::rebuilt`] let go, for its caller to drop: the old built
 /// layer and the changed maps the built point covers.
-type LetGo = (imbl::OrdMap<u64, Arc<FileBytes>>, Vec<Option<FileMap>>);
+type LetGo = (imbl::OrdMap<u64, Arc<TreeFile>>, Vec<Option<FileMap>>);
 
-/// The actor's saved maps by object: the builder's maps at the built point
-/// (`built`, shared, never copied) with each map this actor saved, replaced
-/// or dropped since laid over them (`changed`, read first).
+/// The actor's saved maps by object: the builder's files at the built point
+/// (`built`, shared, never copied; the actor reads their bytes only) with
+/// each map this actor saved, replaced or dropped since laid over them
+/// (`changed`, read first).
 #[derive(Clone, Default)]
 pub(super) struct Files {
-    built: imbl::OrdMap<u64, Arc<FileBytes>>,
+    built: imbl::OrdMap<u64, Arc<TreeFile>>,
     changed: BTreeMap<u64, (EventNumber, Option<FileMap>)>,
 }
 
@@ -480,7 +489,7 @@ impl Files {
     pub(super) fn get(&self, object: &u64) -> Option<&FileMap> {
         match self.changed.get(object) {
             Some((_, map)) => map.as_ref(),
-            None => self.built.get(object).map(|bytes| &***bytes),
+            None => self.built.get(object).map(|file| &*file.bytes),
         }
     }
 
@@ -495,7 +504,7 @@ impl Files {
     )]
     pub(super) fn get_mut(&mut self, object: &u64) -> Option<&mut FileMap> {
         if !self.changed.contains_key(object) {
-            let map = (**self.built.get(object)?).clone();
+            let map = (*self.built.get(object)?.bytes).clone();
             self.changed.insert(*object, (UNSEALED, Some(map)));
         }
         self.changed_mut(object)
@@ -542,7 +551,7 @@ impl Files {
             .built
             .iter()
             .filter(|(object, _)| !self.changed.contains_key(object))
-            .map(|(object, bytes)| (object, &***bytes))
+            .map(|(object, file)| (object, &*file.bytes))
             .peekable();
         let mut changed = self
             .changed
@@ -567,11 +576,7 @@ impl Files {
 
     /// `built`'s maps with every map changed after `through` as this has it;
     /// answers what it let go, for the caller to drop.
-    fn rebuilt(
-        &mut self,
-        built: &imbl::OrdMap<u64, Arc<FileBytes>>,
-        through: EventNumber,
-    ) -> LetGo {
+    fn rebuilt(&mut self, built: &imbl::OrdMap<u64, Arc<TreeFile>>, through: EventNumber) -> LetGo {
         let old = std::mem::replace(&mut self.built, built.clone());
         let mut changed = Vec::new();
         self.changed = std::mem::take(&mut self.changed)
@@ -1606,7 +1611,7 @@ impl SavedTree {
         Self {
             shape: tree.shape.tracked(),
             bytes: Files {
-                built: tree.bytes.clone(),
+                built: tree.files.clone(),
                 changed: BTreeMap::new(),
             },
         }
@@ -1621,7 +1626,7 @@ impl SavedTree {
     pub(super) fn rebuilt(&mut self, built: &Tree, through: EventNumber) -> Retired {
         let shape = self.shape.rebuilt(&built.shape, through);
         let old = std::mem::replace(&mut self.shape, shape);
-        let maps = self.bytes.rebuilt(&built.bytes, through);
+        let maps = self.bytes.rebuilt(&built.files, through);
         let mut retired = Retired::default();
         retired.push((old, maps));
         retired
@@ -1658,15 +1663,55 @@ impl SavedTree {
     }
 }
 
-/// The builder's state of one tree: its shape, bytes, line maps and name
-/// histories. A batch builds on a copy and keeps it once its commits are
-/// built: every map is persistent, so the copy is O(1), and file bytes and
-/// line maps sit behind `Arc`.
+/// One built file: its bytes and the value its store derived from them
+/// (docs/library/forms.md).
+#[derive(Debug)]
+pub(super) struct TreeFile {
+    pub(super) bytes: FileBytes,
+    pub(super) value: FileValue,
+}
+
+impl TreeFile {
+    /// A file with no bytes and no lines: an object with no saved state.
+    fn empty() -> Self {
+        Self::fresh(FileMap::empty())
+    }
+
+    /// `map`'s bytes with no lines yet.
+    pub(super) fn fresh(map: FileMap) -> Self {
+        Self {
+            bytes: map.into(),
+            value: no_lines(),
+        }
+    }
+
+    /// The same value on other bytes of the same content (a rebase, a
+    /// relocation), keeping the blob.
+    pub(super) fn with_map(&self, map: FileMap) -> Self {
+        Self {
+            bytes: self.bytes.with_map(map),
+            value: self.value.clone(),
+        }
+    }
+}
+
+/// A lines value with no line: what an empty file's store keeps.
+pub(super) fn no_lines() -> FileValue {
+    FileValue::taken(
+        agentfs_referee::Value::Lines(Lines::default()),
+        Kept::default(),
+    )
+    .unwrap_or_else(|_| unreachable!("lines keep a lines value"))
+}
+
+/// The builder's state of one tree: its shape, its files (bytes and value)
+/// and name histories. A batch builds on a copy and keeps it once its
+/// commits are built: every map is persistent, so the copy is O(1), and
+/// each file sits behind `Arc`.
 #[derive(Clone, Default)]
 pub(super) struct Tree {
     pub(super) shape: Shape,
-    pub(super) bytes: imbl::OrdMap<u64, Arc<FileBytes>>,
-    pub(super) lines: imbl::OrdMap<u64, Arc<Lines>>,
+    pub(super) files: imbl::OrdMap<u64, Arc<TreeFile>>,
     pub(super) namespace: imbl::OrdMap<MergeFileIdentity, NameHistory>,
 }
 
@@ -1682,18 +1727,28 @@ impl Tree {
     /// Adds an object that has no name and no saved state.
     pub(super) fn add_anonymous(&mut self, object: u64, meta: Meta, at_ns: u64) {
         self.shape.add_anonymous(object, meta, at_ns);
-        self.bytes.insert(object, Arc::default());
-        self.lines.insert(object, Arc::default());
+        self.files.insert(object, Arc::new(TreeFile::empty()));
     }
 
     pub(super) fn drop_object(&mut self, object: u64) {
         self.shape.drop_object(object);
-        self.bytes.remove(&object);
-        self.lines.remove(&object);
+        self.files.remove(&object);
+    }
+
+    /// `object`'s form: Rules' answer kept in its state, [`Form::LINES`]
+    /// for an object with none.
+    pub(super) fn form(&self, object: u64) -> Form {
+        self.shape.form_of(object).unwrap_or(Form::LINES)
+    }
+
+    /// `object`'s bytes as built.
+    pub(super) fn bytes_of(&self, object: u64) -> Option<&FileBytes> {
+        self.files.get(&object).map(|file| &file.bytes)
     }
 
     /// Replaces the names, directories and files with `snapshot`'s, each
-    /// file's map from `map` (given its identity, object and path). Two files
+    /// file's map from `map` (given its identity, object and path) and its
+    /// value the snapshot's, kept as lines. Two files
     /// on one object would read each other's bytes, so a view could differ
     /// from its commit: a step that would do it fails before its record
     /// (finding 39). Directory numbers and times wait for
@@ -1701,7 +1756,7 @@ impl Tree {
     pub(super) fn install(
         &mut self,
         snapshot: agentfs_referee::Snapshot,
-        mut map: impl FnMut(MergeFileIdentity, u64, &str) -> Result<Arc<FileBytes>>,
+        mut map: impl FnMut(MergeFileIdentity, u64, &str) -> Result<FileBytes>,
     ) -> Result<()> {
         self.shape.names.clear(UNSEALED);
         self.shape.clear_fresh(UNSEALED);
@@ -1715,8 +1770,10 @@ impl Tree {
             let path = history.path()?.ok_or(Error::Format)?;
             let fresh = history.head_version()?.over.is_none();
             self.shape.names.insert(path.into(), file.object, UNSEALED);
-            self.bytes.insert(file.object, map(id, file.object, path)?);
-            self.lines.insert(file.object, Arc::new(file.lines));
+            let bytes = map(id, file.object, path)?;
+            let value = FileValue::taken(file.value, Kept::default())?;
+            self.files
+                .insert(file.object, Arc::new(TreeFile { bytes, value }));
             let times = self
                 .shape
                 .times_of(file.object)
@@ -1748,7 +1805,7 @@ impl Tree {
                     state.identity.of_object(*object)?,
                     agentfs_referee::File {
                         object: *object,
-                        lines: (*self.lines[object]).clone(),
+                        value: self.files.get(object)?.value.landing().clone(),
                         meta: state.meta,
                     },
                 ))
@@ -2160,8 +2217,8 @@ mod tests {
                         );
                         for (o, map) in maps {
                             match map {
-                                Some(map) => tree.bytes.insert(o, Arc::new(map.into())),
-                                None => tree.bytes.remove(&o),
+                                Some(map) => tree.files.insert(o, Arc::new(TreeFile::fresh(map))),
+                                None => tree.files.remove(&o),
                             };
                         }
                     }

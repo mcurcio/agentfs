@@ -28,6 +28,7 @@ use super::built_log::{BuiltEntry, BuiltLog, BuiltValue};
 use super::feed::{BuildRef, CommitSpec, Feed, Parent};
 use super::format::{self, BlobRef};
 use super::message::{self, Action, Message};
+use super::ports::AlignDiffer;
 use super::upstreams::Upstreams;
 use super::verify::{self, Evidence, Flag, Inputs, Verification};
 use super::{Objects, TreeMoved, checkout, objects_after, objects_of, refs};
@@ -43,13 +44,14 @@ use crate::tree_actor::recording::file_map::BaseFile;
 use crate::tree_actor::recording::layout::{Layout, Positions};
 use crate::tree_actor::recording::{Call, FileMap, pages};
 use crate::tree_actor::stages::{Timer, Which};
-use crate::tree_actor::tree::{FileBytes, Tree};
+use crate::tree_actor::tree::{Tree, TreeFile};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{RefUpdate, TreeGit};
 use agentfs_contracts::TreeId;
-use agentfs_lines::{Window, histogram_files_with};
+use agentfs_contracts::forms::Form;
+use agentfs_forms::keep::{Changed, FileValue, Prior, Stores};
 use agentfs_referee::queue::Key;
-use agentfs_referee::{EventNumber, Lines, MergeFileIdentity, NameHistory, Versions};
+use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory};
 
 /// The most steps one batch builds: a batch's built event wakes the lag gate,
 /// so a long backlog is built in slices that each end in one.
@@ -199,10 +201,10 @@ pub(in crate::tree_actor) struct BuildState {
 }
 
 /// A map for a file the builder's state just took: a save, a create, a take.
-fn saved_map(map: FileMap, step: u64) -> Arc<FileBytes> {
+fn saved_map(map: FileMap, step: u64) -> FileMap {
     let mut map = map;
     map.saved_at(RecordNo::new(step));
-    Arc::new(map.into())
+    map
 }
 
 /// One batch's packer and what it fed.
@@ -210,8 +212,8 @@ struct Batch<'a> {
     repo: &'a TreeGit,
     marks: &'a Path,
     feed: Option<Feed>,
-    /// Blobs fed this batch, by the bytes they hold.
-    blobs: HashMap<*const FileBytes, (Arc<FileBytes>, u64)>,
+    /// Blobs fed this batch, by the file whose bytes they hold.
+    blobs: HashMap<*const std::sync::OnceLock<Oid>, (Arc<TreeFile>, u64)>,
     /// Every `Target::Step` the batch's records name, resolved.
     values: Vec<(RecordNo, String, Parent)>,
     /// The last commit each scratch ref got.
@@ -251,19 +253,19 @@ impl Batch<'_> {
             .ok_or_else(|| Error::Io(std::io::Error::other("no feed")))
     }
 
-    fn blob(&mut self, bytes: &Arc<FileBytes>) -> Result<BlobRef> {
-        if let Some(oid) = bytes.known_blob() {
+    fn blob(&mut self, file: &Arc<TreeFile>) -> Result<BlobRef> {
+        if let Some(oid) = file.bytes.known_blob() {
             return Ok(BlobRef::Stored(oid));
         }
-        let key = Arc::as_ptr(bytes);
+        let key = file.bytes.bytes_key();
         if let Some((_, mark)) = self.blobs.get(&key) {
             return Ok(BlobRef::Mark(*mark));
         }
         let mark = self
             .feed()?
-            .blob_from(bytes.len(), bytes.reader())
+            .blob_from(file.bytes.len(), file.bytes.reader())
             .map_err(build_error)?;
-        self.blobs.insert(key, (Arc::clone(bytes), mark));
+        self.blobs.insert(key, (Arc::clone(file), mark));
         Ok(BlobRef::Mark(mark))
     }
 }
@@ -353,14 +355,14 @@ impl BuildState {
             let Some(t) = self.trees.get(&tree) else {
                 continue;
             };
-            let Some(bytes) = t.bytes.get(&object) else {
+            let Some(file) = t.files.get(&object) else {
                 continue;
             };
-            let mut map = (**bytes).clone();
+            let mut map = (*file.bytes).clone();
             if map.relocate(moved) {
-                let relocated = Arc::new(bytes.with_map(map));
+                let relocated = Arc::new(file.with_map(map));
                 if let Some(t) = self.trees.get_mut(&tree) {
-                    t.bytes.insert(object, relocated);
+                    t.files.insert(object, relocated);
                 }
             }
         }
@@ -402,9 +404,9 @@ impl BuildState {
         let framed = trees
             .iter()
             .flat_map(|(id, tree)| {
-                tree.bytes
+                tree.files
                     .iter()
-                    .filter(|(_, bytes)| bytes.on_frames())
+                    .filter(|(_, file)| file.bytes.on_frames())
                     .map(|(object, _)| (*id, *object))
             })
             .collect();
@@ -597,9 +599,7 @@ impl BuildState {
     ) -> Result<Parent> {
         let whole = self.whole.remove(&tree).is_some();
         let after = self.trees.get(&tree).ok_or(Error::Format)?;
-        let edits = format::edits(after, (!whole).then_some(changed), |bytes| {
-            batch.blob(bytes)
-        })?;
+        let edits = format::edits(after, (!whole).then_some(changed), |file| batch.blob(file))?;
         let mark = batch
             .feed()?
             .commit(&CommitSpec {
@@ -718,8 +718,22 @@ impl BuildState {
                 let t = self.tree_mut(id)?;
                 let keys = t.shape.apply(change, event, at_ns)?;
                 let object = event.object();
-                t.bytes.insert(object, saved_map(FileMap::empty(), seq));
-                t.lines.insert(object, Arc::default());
+                let map = saved_map(FileMap::empty(), seq);
+                let value = derive(
+                    ctx,
+                    t.form(object),
+                    event,
+                    Prior::Fresh,
+                    &map,
+                    Changed::Appended,
+                )?;
+                t.files.insert(
+                    object,
+                    Arc::new(TreeFile {
+                        bytes: map.into(),
+                        value,
+                    }),
+                );
                 batch.files.insert((id, object));
                 let identity = t.identity_of(object).ok_or(Error::Format)?;
                 t.namespace
@@ -736,11 +750,21 @@ impl BuildState {
                 let keys = t.shape.apply(change, event, at_ns)?;
                 let object = event.object();
                 let map = link_map(tail, seq)?;
-                let mut versions = Versions::of(event);
-                let lines = Lines::default()
-                    .append(&Window::new(&map, 0, map.len()), |n| versions.take(n))?;
-                t.bytes.insert(object, Arc::new(map.into()));
-                t.lines.insert(object, Arc::new(lines));
+                let value = derive(
+                    ctx,
+                    t.form(object),
+                    event,
+                    Prior::Fresh,
+                    &map,
+                    Changed::Appended,
+                )?;
+                t.files.insert(
+                    object,
+                    Arc::new(TreeFile {
+                        bytes: map.into(),
+                        value,
+                    }),
+                );
                 batch.files.insert((id, object));
                 let identity = t.identity_of(object).ok_or(Error::Format)?;
                 t.namespace
@@ -799,8 +823,7 @@ impl BuildState {
                 let keys = t.shape.save(open.object, *outcome, at_ns);
                 match outcome {
                     SaveOutcome::AnonymousDropped => {
-                        t.bytes.remove(&open.object);
-                        t.lines.remove(&open.object);
+                        t.files.remove(&open.object);
                         self.framed.remove(&(id, open.object));
                     }
                     SaveOutcome::Unchanged | SaveOutcome::OrphanDropped => {}
@@ -815,7 +838,7 @@ impl BuildState {
                             .map(|runs| runs.iter().cloned().collect())
                             .unwrap_or_default();
                         let t = self.trees.get_mut(&id).ok_or(Error::Format)?;
-                        let saved = t.bytes.get(&open.object).ok_or_else(|| disagrees(seq))?;
+                        let saved = t.bytes_of(open.object).ok_or_else(|| disagrees(seq))?;
                         // The open's calls are read where they are held.
                         let replayed =
                             Layout::replay(saved.len(), open.calls.iter(), &writes, pieces)?;
@@ -846,14 +869,25 @@ impl BuildState {
                                     .map(|(_, tail)| tail.pos.at(place.at)))
                             })
                             .map_err(|e| unlaid(e, seq))?;
-                        let base = t.bytes.get(&open.object).ok_or_else(|| disagrees(seq))?;
-                        let old = t.lines.get(&open.object).ok_or_else(|| disagrees(seq))?;
-                        let appended = recorded.only_extends(base.len());
-                        let before_len = base.len();
-                        let lines =
-                            saved_lines(ctx.root, ctx.repo, old, base, &map, appended, event)?;
-                        t.lines.insert(open.object, Arc::new(lines));
-                        t.bytes.insert(open.object, saved_map(map, seq));
+                        let old = t.files.get(&open.object).ok_or_else(|| disagrees(seq))?;
+                        let appended = recorded.only_extends(old.bytes.len());
+                        let before_len = old.bytes.len();
+                        let form = t.form(open.object);
+                        let changed = if appended {
+                            Changed::Appended
+                        } else {
+                            Changed::Unknown
+                        };
+                        let value =
+                            derive(ctx, form, event, prior(form, old, false), &map, changed)?;
+                        let map = saved_map(map, seq);
+                        t.files.insert(
+                            open.object,
+                            Arc::new(TreeFile {
+                                bytes: map.into(),
+                                value,
+                            }),
+                        );
                         batch.files.insert((id, open.object));
                         let flag = (replayed.as_ref() != Some(&recorded)).then(|| Flag {
                             recorded: recorded.fingerprint(),
@@ -949,16 +983,22 @@ impl BuildState {
                             .get_mut(&source)
                             .ok_or(Error::Format)?
                             .advance(event, None, None);
-                        let mut versions = Versions::of(event);
-                        let lines = align(
-                            ctx.root,
-                            ctx.repo,
-                            t.lines.get(&replaced).ok_or(Error::Format)?,
-                            t.bytes.get(&replaced).ok_or(Error::Format)?,
-                            t.bytes.get(&object).ok_or(Error::Format)?,
-                            &mut versions,
+                        let form = t.form(object);
+                        let over = t.files.get(&replaced).ok_or(Error::Format)?;
+                        let fresh = t.files.get(&object).ok_or(Error::Format)?;
+                        let value = derive(
+                            ctx,
+                            form,
+                            event,
+                            prior(form, over, true),
+                            &fresh.bytes,
+                            Changed::Unknown,
                         )?;
-                        t.lines.insert(object, Arc::new(lines));
+                        let file = TreeFile {
+                            bytes: fresh.bytes.with_map((*fresh.bytes).clone()),
+                            value,
+                        };
+                        t.files.insert(object, Arc::new(file));
                     }
                     replaced => {
                         if let Some(replaced) = replaced {
@@ -1018,8 +1058,7 @@ impl BuildState {
                     .map(|(_, object)| *object)
                     .filter(|object| {
                         fork_tree
-                            .bytes
-                            .get(object)
+                            .bytes_of(*object)
                             .is_some_and(|bytes| bytes.on_frames())
                     })
                     .collect();
@@ -1050,34 +1089,29 @@ impl BuildState {
                 let existing = t.names.get(path.as_str()).copied();
                 let keys = t.shape.apply(change, event, at_ns)?;
                 let object = existing.unwrap_or(event.object());
-                let lines = match existing {
-                    Some(object) => saved_lines(
-                        ctx.root,
-                        ctx.repo,
-                        t.lines.get(&object).ok_or_else(|| disagrees(seq))?,
-                        t.bytes.get(&object).ok_or_else(|| disagrees(seq))?,
-                        &map,
+                let form = t.form(object);
+                let from = match existing {
+                    Some(object) => prior(
+                        form,
+                        t.files.get(&object).ok_or_else(|| disagrees(seq))?,
                         false,
-                        event,
-                    )?,
+                    ),
                     None => {
                         let identity = t.identity_of(object).ok_or(Error::Format)?;
                         t.namespace
                             .insert(identity, NameHistory::created(event, path.clone()));
                         batch.moved.insert(id);
-                        saved_lines(
-                            ctx.root,
-                            ctx.repo,
-                            &Lines::default(),
-                            &FileMap::empty(),
-                            &map,
-                            false,
-                            event,
-                        )?
+                        Prior::Fresh
                     }
                 };
-                t.lines.insert(object, Arc::new(lines));
-                t.bytes.insert(object, Arc::new(map.into()));
+                let value = derive(ctx, form, event, from, &map, Changed::Unknown)?;
+                t.files.insert(
+                    object,
+                    Arc::new(TreeFile {
+                        bytes: map.into(),
+                        value,
+                    }),
+                );
                 batch.files.insert((id, object));
                 let message = direct(Action::Direct, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
@@ -1211,12 +1245,11 @@ impl BuildState {
         t.install(snapshot, |_, object, _| match maps.remove(&object) {
             Some(map) => {
                 taken.push(object);
-                Ok(Arc::new(map.into()))
+                Ok(map.into())
             }
             None => current
-                .bytes
-                .get(&object)
-                .cloned()
+                .bytes_of(object)
+                .map(|bytes| bytes.with_map((**bytes).clone()))
                 .ok_or_else(|| disagrees(seq)),
         })?;
         batch
@@ -1358,9 +1391,9 @@ impl BuildState {
     #[cfg(test)]
     fn check_framed(&self) {
         for (id, tree) in &self.trees {
-            for (object, bytes) in &tree.bytes {
+            for (object, file) in &tree.files {
                 assert!(
-                    !bytes.on_frames() || self.framed.contains(&(*id, *object)),
+                    !file.bytes.on_frames() || self.framed.contains(&(*id, *object)),
                     "{id} {object} reads frames but is not noted"
                 );
             }
@@ -1374,7 +1407,7 @@ impl BuildState {
             let framed = self
                 .trees
                 .get(tree)
-                .and_then(|t| t.bytes.get(object))
+                .and_then(|t| t.bytes_of(*object))
                 .is_some_and(|bytes| bytes.on_frames());
             if framed {
                 self.framed.insert((*tree, *object));
@@ -1411,58 +1444,38 @@ pub(in crate::tree_actor) struct Context<'a> {
     pub salt: u32,
 }
 
-/// The line map of `after`'s bytes over `old`, the map of `before`'s: one
-/// histogram alignment, reading both maps a line at a time. Only when the two
-/// differ and `before` has bytes are they written to files for `git diff`, in
-/// the state area's `align/` (never memory or `/tmp`), and removed after.
-/// `git diff` starts as every git of `repo` does ([`TreeGit::start`]): it
-/// holds the volume's lease, and the end of the lease's children ends it.
-fn align(
-    root: &Path,
-    repo: &TreeGit,
-    old: &Lines,
-    before: &FileMap,
+/// The value `form`'s store derives for step `event` from the recorded
+/// bytes `after` alone (what the workload saved wins over a rebuild). A
+/// step that does not only append is timed as the line alignment it may run
+/// ([`Which::Align`]); the diff, when one runs, writes both images to the
+/// state area's `align/` ([`AlignDiffer`]).
+fn derive(
+    ctx: &Context<'_>,
+    form: Form,
+    event: EventNumber,
+    prior: Prior<'_>,
     after: &FileMap,
-    versions: &mut Versions,
-) -> Result<Lines> {
-    let _timer = Timer::start(Which::Align);
-    let dir = root.join("align");
-    let diff = || {
-        std::fs::create_dir_all(&dir)?;
-        let (a, b) = (dir.join("old"), dir.join("new"));
-        let written = (|| {
-            for (path, map) in [(&a, before), (&b, after)] {
-                let mut file = std::fs::File::create(path)?;
-                std::io::copy(&mut map.reader(), &mut file)?;
-            }
-            histogram_files_with(&a, &b, |cmd| repo.start(cmd))
-        })();
-        let _ = std::fs::remove_file(&a);
-        let _ = std::fs::remove_file(&b);
-        written
-    };
-    Ok(old.align(before, after, diff, |n| versions.take(n))?)
+    changed: Changed<'_>,
+) -> Result<FileValue> {
+    let _timer = (!matches!(changed, Changed::Appended)).then(|| Timer::start(Which::Align));
+    let mut diff = AlignDiffer::new(ctx.root, ctx.repo);
+    Ok(Stores::new()
+        .store(form.keep)
+        .derive(event, prior, after, changed, &mut diff)?)
 }
 
-/// The line map a save of step `event` leaves: `after`'s bytes over `old`,
-/// the map of `before`'s. Lines a close only appended (`appended`) take new
-/// versions after the old ones; any other save is aligned ([`align`]). A
-/// close's save and a replace both build their lines here.
-fn saved_lines(
-    root: &Path,
-    repo: &TreeGit,
-    old: &Lines,
-    before: &FileMap,
-    after: &FileMap,
-    appended: bool,
-    event: EventNumber,
-) -> Result<Lines> {
-    let mut versions = Versions::of(event);
-    if appended {
-        let added = Window::new(after, before.len(), after.len() - before.len());
-        return Ok(old.append(&added, |n| versions.take(n))?);
+/// The prior a step of a `form` file derives from: `file`'s value and bytes
+/// (`replaced`: a rename over a fresh file, the replaced file's), or none
+/// when another store kept it, so a value's two records never disagree.
+fn prior(form: Form, file: &TreeFile, replaced: bool) -> Prior<'_> {
+    if file.value.keep() != form.keep {
+        return Prior::Fresh;
     }
-    align(root, repo, old, before, after, &mut versions)
+    if replaced {
+        Prior::Replaced(&file.value, &*file.bytes)
+    } else {
+        Prior::Same(&file.value, &*file.bytes)
+    }
 }
 
 /// The builder thread's own state.
@@ -1612,9 +1625,9 @@ impl Builder {
             next.objects.insert(*tree, objects);
         }
         let objects = next.objects.clone();
-        for (bytes, mark) in batch.blobs.values() {
+        for (file, mark) in batch.blobs.values() {
             if let Some(oid) = marks.get(mark) {
-                bytes.set_blob(*oid);
+                file.bytes.set_blob(*oid);
             }
         }
         let mut values = Vec::with_capacity(batch.values.len());
@@ -1718,11 +1731,11 @@ impl Builder {
             .collect();
         for (tree, object) in visit {
             let state = &mut self.state;
-            let Some(bytes) = state
+            let Some(file) = state
                 .trees
                 .get(&tree)
-                .and_then(|t| t.bytes.get(&object))
-                .filter(|bytes| bytes.on_frames())
+                .and_then(|t| t.files.get(&object))
+                .filter(|file| file.bytes.on_frames())
                 .cloned()
             else {
                 state.framed.remove(&(tree, object));
@@ -1741,7 +1754,7 @@ impl Builder {
                 &self.root.join(super::BASES),
                 &super::checkout_path(&self.root, tree, &path),
                 through,
-                bytes.known_blob(),
+                file.bytes.known_blob(),
             ) {
                 Ok(base) => base,
                 Err(e) => {
@@ -1749,21 +1762,21 @@ impl Builder {
                     continue;
                 }
             };
-            let mut map = (*bytes).clone();
+            let mut map = (*file.bytes).clone();
             map.rebase(base);
-            let rebased = Arc::new(bytes.with_map(map));
-            if !rebased.on_frames() {
+            let rebased = Arc::new(file.with_map(map));
+            if !rebased.bytes.on_frames() {
                 state.framed.remove(&(tree, object));
             }
             if let Some(t) = state.trees.get_mut(&tree) {
-                t.bytes.insert(object, rebased);
+                t.files.insert(object, rebased);
             }
             changed.insert((tree, object));
         }
         changed
             .into_iter()
             .filter_map(|(tree, object)| {
-                let map = self.state.trees.get(&tree)?.bytes.get(&object)?;
+                let map = self.state.trees.get(&tree)?.bytes_of(object)?;
                 Some((tree, object, (**map).clone()))
             })
             .collect()

@@ -9,10 +9,7 @@
 //! process, and outside its tests the crate is `no_std`, so its code cannot
 //! name the file system, a process or the network.
 //!
-//! See docs/target-architecture/future/storage-forms.md.
-//!
-//! Skeleton: each body still marked `unimplemented!` names the slice that
-//! fills it (`.claude/handoff/forms-pages.md`).
+//! See docs/library/forms.md.
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;

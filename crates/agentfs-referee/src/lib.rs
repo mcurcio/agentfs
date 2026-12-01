@@ -69,11 +69,30 @@ pub struct Snapshot<L = Lines> {
     pub dirs: BTreeMap<String, Meta>,
 }
 
+/// One file as the landing rules read it: its object, its value and its
+/// metadata. Its value is flattened, so a lines file's JSON keeps today's
+/// `"lines": ...` field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File<L = Lines> {
     pub object: u64,
-    pub lines: L,
+    #[serde(flatten)]
+    pub value: Value<L>,
     pub meta: Meta,
+}
+
+impl<L> File<L> {
+    /// The file's line map: every value is lines until database groups.
+    pub(crate) fn lines(&self) -> &L {
+        let Value::Lines(lines) = &self.value;
+        lines
+    }
+
+    /// The file's line map, to change.
+    #[cfg(test)]
+    pub(crate) fn lines_mut(&mut self) -> &mut L {
+        let Value::Lines(lines) = &mut self.value;
+        lines
+    }
 }
 
 /// A file's lines one by one, every version with its ancestor: what the rules read.
@@ -94,7 +113,7 @@ impl Snapshot {
                         *id,
                         File {
                             object: f.object,
-                            lines: f.lines.expand(),
+                            value: Value::Lines(f.lines().expand()),
                             meta: f.meta,
                         },
                     )
@@ -118,7 +137,7 @@ impl ByLine {
                         id,
                         File {
                             object: f.object,
-                            lines: Lines::from_expanded(&f.lines)?,
+                            value: Value::Lines(Lines::from_expanded(f.lines())?),
                             meta: f.meta,
                         },
                     ))
@@ -285,7 +304,7 @@ fn land_by_line(
             let file = incoming.files.get(&id).ok_or(Error::Format)?;
             entry.insert(File {
                 object: file.object,
-                lines: Expanded::default(),
+                value: Value::Lines(Expanded::default()),
                 meta: file.meta,
             });
         }
@@ -295,7 +314,11 @@ fn land_by_line(
     for (id, verdicts) in files {
         let file = incoming.files.get(&id).ok_or(Error::Format)?;
         let theirs = upstream.files.get(&id);
-        let placed = placing::place(theirs.map_or(&empty, |f| &f.lines), &file.lines, &verdicts)?;
+        let placed = placing::place(
+            theirs.map_or(&empty, |f| f.lines()),
+            file.lines(),
+            &verdicts,
+        )?;
         for (lost, winner) in placed.joins {
             let lost = Version::Line {
                 file: id,
@@ -315,7 +338,7 @@ fn land_by_line(
             id,
             File {
                 object: theirs.map_or(file.object, |f| f.object),
-                lines: placed.lines,
+                value: Value::Lines(placed.lines),
                 meta: theirs.map_or(file.meta, |f| f.meta),
             },
         );
@@ -333,19 +356,22 @@ pub fn consulted(base: &Snapshot, incoming: &Snapshot) -> Result<BTreeSet<queue:
 
 /// A sync never decides (R3a): the upstream's snapshot with the fork's undecided versions kept
 /// (R3d). Placing over every file either side holds, then names; a live name with no placed file
-/// is [`Error::Format`]. `last_lines` holds the upstream's last lines of each file it ended that
-/// the fork keeps under an undecided name: until the upstream decides, that file reads as any
-/// other (R3a, R3d, finding 44).
+/// is [`Error::Format`]. `last` holds the upstream's last value of each file it ended that the
+/// fork keeps under an undecided name: until the upstream decides, that file reads as any other
+/// (R3a, R3d, finding 44).
 pub fn sync(
     upstream: &Snapshot,
     fork: &Snapshot,
     undecided: &Undecided,
-    last_lines: &BTreeMap<MergeFileIdentity, Lines>,
+    last: &BTreeMap<MergeFileIdentity, Value>,
 ) -> Result<Synced> {
     let (upstream, fork) = (upstream.by_line(), fork.by_line());
-    let last_lines = last_lines
+    let last_lines = last
         .iter()
-        .map(|(id, lines)| (*id, lines.expand()))
+        .map(|(id, value)| {
+            let Value::Lines(lines) = value;
+            (*id, lines.expand())
+        })
         .collect();
     let mut placed = placing::sync_files(
         &upstream,
@@ -391,8 +417,8 @@ pub fn touches(before: &Snapshot, after: &Snapshot) -> BTreeSet<queue::Key> {
         let old = before.names.get(&id);
         let new = after.names.get(&id);
         if old.map(|h| h.head) == new.map(|h| h.head)
-            && before.files.get(&id).map(|file| (&file.lines, file.meta))
-                == after.files.get(&id).map(|file| (&file.lines, file.meta))
+            && before.files.get(&id).map(|file| (&file.value, file.meta))
+                == after.files.get(&id).map(|file| (&file.value, file.meta))
         {
             continue;
         }
@@ -532,14 +558,15 @@ mod tests {
             key,
             File {
                 object: id,
-                lines,
+                value: Value::Lines(lines),
                 meta: TEST_FILE,
             },
         );
     }
     fn edit(snapshot: &mut Snapshot, id: u64, bytes: &[u8], seq: u64) {
         let file = snapshot.files.get_mut(&MergeFileIdentity(id)).unwrap();
-        file.lines = test_bytes::save(&file.lines, bytes, seq);
+        let saved = test_bytes::save(file.lines(), bytes, seq);
+        *file.lines_mut() = saved;
     }
     fn rename(snapshot: &mut Snapshot, id: u64, path: &str, seq: u64) {
         snapshot
@@ -638,7 +665,7 @@ mod tests {
             Some("renamed")
         );
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
             b"ONE\ntwo\n"
         );
     }
@@ -672,7 +699,7 @@ mod tests {
         let decision = judge(&parent, &base, &child, &BTreeMap::new()).unwrap();
         assert!(!decision.collisions.is_empty());
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
             b"one\nPARENT\n"
         );
     }
@@ -752,7 +779,7 @@ mod tests {
         );
         assert_eq!(decision.snapshot.files[&renamed].object, 3);
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&renamed].lines),
+            test_bytes::of_map(decision.snapshot.files[&renamed].lines()),
             b""
         );
         assert_eq!(
@@ -776,7 +803,7 @@ mod tests {
             Some("a")
         );
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(2)].lines),
+            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(2)].lines()),
             b"parent\n"
         );
         assert!(
@@ -862,7 +889,7 @@ mod tests {
         assert_eq!(decision.collisions.len(), 1);
         assert_eq!(decision.collisions[0].kind, CollisionKind::Line);
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
             b"one\nPARENT\n"
         );
     }
@@ -881,7 +908,7 @@ mod tests {
         assert!(decision.collisions.is_empty());
         assert_eq!(decision.snapshot.files[&MergeFileIdentity(1)].object, 1);
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(decision.snapshot.files[&MergeFileIdentity(1)].lines()),
             b"PARENT\nCHILD\n"
         );
         assert!(!decision.snapshot.files.contains_key(&MergeFileIdentity(3)));
@@ -926,7 +953,10 @@ mod sync_tests {
             &upstream.stored_snapshot(),
             &fork.stored_snapshot(),
             &undecided,
-            last_lines,
+            &last_lines
+                .iter()
+                .map(|(id, lines)| (*id, Value::Lines(lines.clone())))
+                .collect(),
         )
         .map(|synced| synced.snapshot)
     }
@@ -961,10 +991,10 @@ mod sync_tests {
                 identity,
                 File {
                     object: id,
-                    lines: Expanded {
+                    value: Value::Lines(Expanded {
                         lines: vec![line],
                         ancestors: [(v(version), None)].into_iter().collect(),
-                    },
+                    }),
                     meta: TEST_FILE,
                 },
             )]
@@ -982,7 +1012,7 @@ mod sync_tests {
             .files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .lines[0]
             .version = v("parent");
         test_bytes::set(
@@ -990,7 +1020,7 @@ mod sync_tests {
                 .files
                 .get_mut(&MergeFileIdentity(1))
                 .unwrap()
-                .lines
+                .lines_mut()
                 .lines[0],
             b"parent\n",
         );
@@ -998,13 +1028,13 @@ mod sync_tests {
             .files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .ancestors
             .insert(v("parent"), Some(v("base")));
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .lines[0]
             .version = v("fork");
         test_bytes::set(
@@ -1012,14 +1042,14 @@ mod sync_tests {
                 .files
                 .get_mut(&MergeFileIdentity(1))
                 .unwrap()
-                .lines
+                .lines_mut()
                 .lines[0],
             b"fork\n",
         );
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .ancestors
             .insert(v("fork"), Some(v("base")));
         let kept = sync(
@@ -1031,7 +1061,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&kept.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(kept.files[&MergeFileIdentity(1)].lines()),
             b"fork\n"
         );
         let decided = sync(
@@ -1043,7 +1073,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&decided.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(decided.files[&MergeFileIdentity(1)].lines()),
             b"parent\n"
         );
     }
@@ -1055,13 +1085,13 @@ mod sync_tests {
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .lines
             .push(test_bytes::line(v("insert"), v("insert"), b"own\n"));
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .ancestors
             .insert(v("insert"), None);
         let result = sync(
@@ -1073,7 +1103,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&result.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines()),
             b"own\n"
         );
         let result = sync(
@@ -1085,7 +1115,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&result.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines()),
             b"partial"
         );
     }
@@ -1097,12 +1127,12 @@ mod sync_tests {
         let key = MergeFileIdentity(1);
         let mut parent = file(1, "a", "base", b"old\n");
         let mut fork = parent.clone();
-        let lines = &mut parent.files.get_mut(&key).unwrap().lines;
+        let lines = parent.files.get_mut(&key).unwrap().lines_mut();
         lines
             .lines
             .push(test_bytes::line(v("later"), v("later"), b"later\n"));
         lines.ancestors.insert(v("later"), None);
-        let lines = &mut fork.files.get_mut(&key).unwrap().lines;
+        let lines = fork.files.get_mut(&key).unwrap().lines_mut();
         lines.lines[0].version = v("own");
         test_bytes::set(&mut lines.lines[0], b"own");
         lines.ancestors.insert(v("own"), Some(v("base")));
@@ -1115,7 +1145,7 @@ mod sync_tests {
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(test_bytes::of_map(&kept.files[&key].lines), b"own");
+        assert_eq!(test_bytes::of_map(kept.files[&key].lines()), b"own");
         let decided = sync(
             &parent,
             &kept,
@@ -1125,7 +1155,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&decided.files[&key].lines),
+            test_bytes::of_map(decided.files[&key].lines()),
             b"old\nlater\n"
         );
     }

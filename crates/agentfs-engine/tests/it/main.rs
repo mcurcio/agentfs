@@ -26,6 +26,7 @@ fn qualified(module: &str, name: &str) -> String {
 mod trees;
 
 mod forms_baseline;
+mod forms_stores;
 mod state_area;
 mod tree_actor;
 mod tree_clients;

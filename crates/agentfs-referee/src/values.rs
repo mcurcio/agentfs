@@ -16,8 +16,6 @@ use crate::{Error, EventNumber, Lines, Result};
 /// kind's key, `"lines": ...`, so a file's JSON keeps today's bytes. Database
 /// groups add `Opaque`, one version won or lost whole, in slice DB2
 /// (`.claude/handoff/forms-pages.md`).
-///
-/// Skeleton: `File` takes it in slice R2.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Value<L = Lines> {
@@ -28,11 +26,10 @@ pub enum Value<L = Lines> {
 impl Value {
     /// R6.1's fast-forward test: the same content, any ancestry (lines: the
     /// same runs, whatever each version was written over).
-    ///
-    /// Skeleton: filled by slice R2.
     pub fn shows_the_same(&self, other: &Self) -> bool {
-        let _ = other;
-        unimplemented!("slice R2")
+        match (self, other) {
+            (Self::Lines(a), Self::Lines(b)) => a.runs() == b.runs(),
+        }
     }
 }
 
@@ -179,6 +176,25 @@ impl NameHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R6.1: two values show the same when their runs of versions are the
+    /// same, whatever their ancestry holds.
+    #[test]
+    fn a_value_shows_the_same_as_its_runs_whatever_its_ancestry() {
+        let a = crate::test_bytes::save(&Lines::default(), b"a\nb\n", 1);
+        // The same runs, with a version of another step in its ancestry.
+        let mut ancestors = a.ancestors().to_vec();
+        ancestors.push(agentfs_lines::Over {
+            version: crate::Versions::of(EventNumber::new(9)).take(1),
+            count: 1,
+            over: None,
+        });
+        let other_ancestry = Lines::from_runs(a.runs().to_vec(), ancestors).unwrap();
+        assert_ne!(a, other_ancestry);
+        assert!(Value::Lines(a.clone()).shows_the_same(&Value::Lines(other_ancestry)));
+        let later = crate::test_bytes::save(&a, b"a\nB\n", 2);
+        assert!(!Value::Lines(a).shows_the_same(&Value::Lines(later)));
+    }
 
     #[test]
     fn name_versions_keep_event_order() {

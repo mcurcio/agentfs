@@ -22,9 +22,9 @@ maps every module.
 |---|---|
 | `land(upstream, base, incoming, prior)` | One change (`incoming`, made on `base`) into the upstream's head: a `Decision`, the snapshot the upstream gets and the change's collisions. A change lands whole or not at all; `prior` holds the upstream history's earlier decisions |
 | `undecided(fork, upstream, landed)` | The fork's versions and records the upstream has not decided (`Undecided`), asked of history through `landed` |
-| `sync(upstream, fork, undecided, last_lines)` | A sync: the upstream's snapshot with the fork's undecided versions kept (`Synced`). It decides nothing. `Synced::unruled` names the first entry the rules do not decide, which the engine refuses to show (`Error::Unruled` there) |
-| `ended_files(upstream, undecided)` | The files the upstream ended that the fork keeps under an undecided name, whose last lines the engine passes to `sync` |
-| `touches(before, after)` | A step's lock keys: every file whose name, lines or metadata differ, each path it had or has, every directory that changed |
+| `sync(upstream, fork, undecided, last)` | A sync: the upstream's snapshot with the fork's undecided versions kept (`Synced`); `last` holds the upstream's last value of each file it ended that the fork keeps. It decides nothing. `Synced::unruled` names the first entry the rules do not decide, which the engine refuses to show (`Error::Unruled` there) |
+| `ended_files(upstream, undecided)` | The files the upstream ended that the fork keeps under an undecided name, whose last values the engine passes to `sync` |
+| `touches(before, after)` | A step's lock keys: every file whose name, value or metadata differ, each path it had or has, every directory that changed |
 | `consulted(base, incoming)` | The upstream's keys a landing reads beside its own (rule 14): a later step that touches one refuses the take |
 | `with_directories(keys)` | Those keys with the key of every directory above each name, the root left out |
 | `queue::eligible`, `queue::cut` | The queue's order (P1) and the `Cut` a prefix sync takes to, which stops at the first change an open file holds |
@@ -36,7 +36,12 @@ no stored byte depends on the type; `NotALineVersion` for any other text),
 `agentfs_lines::LineMap<LineVersion>`), `MergeFileIdentity` and `NameHistory`
 with its `NameVersions`. A tree as the rules read it is a `Snapshot` of
 `File`s, name histories and directories, each entry's metadata the shared
-kernel's `agentfs_contracts::meta::Meta`.
+kernel's `agentfs_contracts::meta::Meta`. A `File` holds its object, its
+`value` and its metadata. A file's `Value` is what the rules judge: today
+`Value::Lines`, a line map merged line by line. It is stored flattened under
+its kind's key, so a file's JSON is `{"object":…,"lines":…,"meta":…}`, the
+bytes it had before values. `Value::shows_the_same` is R6.1's fast-forward
+test: the same runs of line versions, whatever each was written over.
 
 ## Its port and its errors
 

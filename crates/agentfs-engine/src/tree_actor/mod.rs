@@ -79,6 +79,14 @@ use journal::{
     Change, Entry, Journal, PointerChange, Replay, RowRecord, SaveOutcome, Target, fold,
 };
 pub use meta::{SetTime, Times};
+
+/// The histogram diffs this process has run for the line alignments of the
+/// volume whose state area is `root`: the tests' count that the stores run
+/// the alignments the builder ran before them (docs/library/forms.md).
+#[cfg(any(test, feature = "test-util"))]
+pub fn alignments(root: &std::path::Path) -> u64 {
+    history::ports::alignments(root)
+}
 use pointers::Pointers;
 pub use recording::file_map::FileMapReader;
 pub use recording::layout::Fingerprint;
@@ -921,10 +929,10 @@ impl TreeActor {
             if len == 0 {
                 let mut map = FileMap::empty();
                 map.saved_at(built);
-                return Ok(Arc::new(map.into()));
+                return Ok(map.into());
             }
             let base = recording::file_map::BaseFile::open(&bases, &at, built, None)?;
-            Ok(Arc::new(FileMap::of_base(base, len).into()))
+            Ok(FileMap::of_base(base, len).into())
         })?;
         restore_locals(&mut trees, &locals)?;
         at_built

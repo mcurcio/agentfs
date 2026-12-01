@@ -11,10 +11,10 @@ maps every module.
 
 Every tracked file today has one form, `Form::LINES`: recorded at the last
 close of a write-open (`When::Close`) and kept as lines, a blob and a line map
-(`Keep::Lines`). The triggers and the receipt below are built. The stores'
-dispatch is a skeleton, built by the remaining slices of
-[storage forms](../target-architecture/future/storage-forms.md); history keeps
-lines files as [trees](../trees.md) describes.
+(`Keep::Lines`). The triggers, the receipt and the stores below are built;
+database groups add a second form
+([storage forms](../target-architecture/future/storage-forms.md)). History
+keeps lines files as [trees](../trees.md) describes.
 
 ## Rules' answer: the form
 
@@ -96,6 +96,54 @@ compiler holds it ([recording comes first](../guarantees.md#recording-comes-firs
 An append fails with a `RecordError`: `Stopped`, `TooLarge` or `Io`, an
 `ENOSPC` among them; the call answers `Error::Stopped`, `Error::TooLarge` or
 `Error::Io` with the errno as before.
+
+## The stores
+
+`Store` is how history keeps a file, one implementation per `Keep`; `Lines` is
+every tracked file's. `Stores::store(keep)` is the one dispatch. A store
+answers for one file:
+
+| Method | What it does |
+|---|---|
+| `derive(event, prior, after, changed, diff)` | The file's value after step `event`, from the recorded bytes `after` alone: what the workload saved wins over a rebuild. `prior` is `Fresh` (none, or another store's), `Same` (the file's own value and bytes) or `Replaced` (a rename over a fresh file: the replaced file's); `changed` is `Appended`, `Ranges` or `Unknown` |
+| `lay_out(name, value, after, entries)` | The file's entries in a commit, through the `Entries` port |
+| `remove(name, prior, entries)` | The entries of a name that is gone |
+| `check_out(to, from, checkout)` | The store's files in a tree's private checkout |
+| `bytes(value, name, commit)` | One file's bytes at a commit |
+| `assemble(decided, sources)` | A value the landing rules decided, as the parts of its sources' bytes it is made of, in file order |
+| `extent(written)` | The bytes a point copies for these written ranges |
+
+`Lines` derives with no diff when the bytes only extend the prior (new line
+versions after the old ones, today's append) and from no prior; any other
+change, and a rename over a fresh file, is one histogram alignment through
+the `Differ` port. It lays a file out as one blob at its name in `files/`,
+checks `files/` out whole, reads a file's blob back, and assembles a take's
+file with `agentfs_lines::pieces`. Its `extent` is the written ranges as they
+are.
+
+A `FileValue` is a file's value: the landing value the rules judge
+(`landing()`, an `agentfs_referee::Value`) and the store's own record
+(`Kept`, none for lines), both private inside. `FileValue::taken` makes one
+from a take's decided value. `keep::leaf` is the one codec of a file's
+`lines/` leaf for every store: `[identity, line map, meta]` for lines, today's
+bytes; any other store adds a fourth element naming it.
+
+The engine implements the ports in `tree_actor/history/ports.rs`, the one
+engine source that names the line maps' alignment and versions:
+`AlignDiffer` (git's histogram diff of two images written to the state
+area's `align/`), `FeedEntries` (a layout fed to the batch's packer, each blob
+once), `GitCommit` (a commit read back, each blob once by its id) and
+`PrivateCheckout` (a tree's checkout under `trees/<tree>/`). The builder
+derives every create, symlink, save, replace and rename over a fresh file
+through `Stores`, a prior of another store being `Fresh`; History lays out,
+reads (`read_snapshot`, `file_of`) and checks out through it; a take's bytes
+are its store's `assemble`; R6.1 asks `Value::shows_the_same`. A check in
+`agentfs-repo` refuses any engine source but the ports that names `LineMap`,
+`.histogram(`, `align_bytes_with`, `agentfs_lines::pieces` or `Versions::of`
+in its code, and any that names `When::` or `Keep::`. A lines file runs the
+alignments it ran before the stores (`forms_stores`, by
+`tree_actor::alignments`, a count of test builds), and its history keeps the
+bytes of the golden texts above.
 
 ## `Ranges`
 

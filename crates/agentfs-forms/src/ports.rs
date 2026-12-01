@@ -19,10 +19,10 @@ pub enum Folder {
 
 impl Folder {
     /// The folder's name in a commit.
-    ///
-    /// Skeleton: filled by slice R2.
     pub fn name(self) -> &'static str {
-        unimplemented!("slice R2")
+        match self {
+            Self::Files => "files",
+        }
     }
 }
 

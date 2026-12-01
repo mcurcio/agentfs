@@ -1,0 +1,385 @@
+//! The engine's side of the storage forms' ports (docs/library/forms.md): a
+//! store derives, lays out, reads back and checks out a file only through
+//! these. The alignment's diff writes both images to the state area's
+//! `align/` and runs git's histogram diff there; a layout feeds the batch's
+//! packer; a commit is read back through Git; a checkout writes the views'
+//! private files. This is the one engine module that names the line maps'
+//! alignment and versions: every other reaches them through `Stores`.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use agentfs_contracts::TreeId;
+use agentfs_forms::ports::{
+    BlobId, Checkout, Commit, Differ, Entries, Folder, Place, PortError, PortResult,
+};
+use agentfs_lines::{Hunk, Image, histogram_files_with};
+use git2::Oid;
+
+use super::feed::Edit;
+use super::format::{self, BlobRef};
+use crate::tree_actor::Error;
+use crate::tree_actor::tree::TreeFile;
+use crate::tree_git::TreeGit;
+
+/// The histogram diffs each state area's [`AlignDiffer`]s ran in this
+/// process: the tests' count of alignments, one volume's alone whatever
+/// else runs beside it.
+#[cfg(any(test, feature = "test-util"))]
+static ALIGNMENTS: std::sync::Mutex<BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The histogram diffs this process has run for the line alignments of the
+/// volume whose state area is `root`.
+#[cfg(any(test, feature = "test-util"))]
+pub(in crate::tree_actor) fn alignments(root: &Path) -> u64 {
+    ALIGNMENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Git's histogram diff of two images, through files in the state area's
+/// `align/` (never memory or `/tmp`), removed after. `git diff` starts as
+/// every git of `repo` does ([`TreeGit::start`]): it holds the volume's
+/// lease, and the end of the lease's children ends it.
+pub(in crate::tree_actor) struct AlignDiffer<'a> {
+    root: &'a Path,
+    repo: &'a TreeGit,
+}
+
+impl<'a> AlignDiffer<'a> {
+    /// A diff in `root`'s `align/`, its child started by `repo`.
+    pub(in crate::tree_actor) fn new(root: &'a Path, repo: &'a TreeGit) -> Self {
+        Self { root, repo }
+    }
+}
+
+/// `image`'s bytes into `path`, read a buffer at a time.
+fn write_image(path: &Path, image: &dyn Image) -> std::io::Result<()> {
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut buf = vec![0; 64 << 10];
+    let mut at = 0;
+    while at < image.len() {
+        let n = image.read_at(&mut buf, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        file.write_all(&buf[..n])?;
+        at += n as u64;
+    }
+    file.flush()
+}
+
+impl Differ for AlignDiffer<'_> {
+    fn histogram(
+        &mut self,
+        old: &dyn Image,
+        new: &dyn Image,
+    ) -> Result<Vec<Hunk>, agentfs_lines::Error> {
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            *ALIGNMENTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(self.root.to_owned())
+                .or_default() += 1;
+        }
+        let dir = self.root.join("align");
+        std::fs::create_dir_all(&dir)?;
+        let (a, b) = (dir.join("old"), dir.join("new"));
+        let diffed = (|| {
+            write_image(&a, old)?;
+            write_image(&b, new)?;
+            histogram_files_with(&a, &b, |cmd| self.repo.start(cmd))
+        })();
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+        diffed
+    }
+}
+
+/// An entry's path in a commit: under its folder's two fan-out levels of
+/// the name, then `within` below it.
+fn place_path(at: Place<'_>) -> String {
+    let path = format::hashed(at.folder.name(), at.name);
+    match at.within {
+        Some(within) => format!("{path}/{within}"),
+        None => path,
+    }
+}
+
+/// The batch's blob of a file's bytes: fed once, or named where stored.
+type FeedBlob<'a> = &'a mut dyn FnMut(&Arc<TreeFile>) -> crate::tree_actor::Result<BlobRef>;
+
+/// One file's entries being laid out as edits of its commit: its bytes fed
+/// to the batch's packer once (or named where already stored), in the git
+/// mode of its metadata. A removal's lays out nothing but deletions.
+pub(in crate::tree_actor) struct FeedEntries<'a> {
+    file: Option<(&'a Arc<TreeFile>, u32, FeedBlob<'a>)>,
+    edits: &'a mut Vec<Edit>,
+    /// The blobs this layout handed out, by their token.
+    blobs: Vec<(BlobRef, u32)>,
+}
+
+impl<'a> FeedEntries<'a> {
+    /// `file`'s layout into `edits`, in git mode `mode`, its blob from
+    /// `blob`.
+    pub(in crate::tree_actor) fn new(
+        file: &'a Arc<TreeFile>,
+        mode: u32,
+        edits: &'a mut Vec<Edit>,
+        blob: FeedBlob<'a>,
+    ) -> Self {
+        Self {
+            file: Some((file, mode, blob)),
+            edits,
+            blobs: Vec::new(),
+        }
+    }
+
+    /// A removed name's deletions into `edits`.
+    pub(in crate::tree_actor) fn new_removing(edits: &'a mut Vec<Edit>) -> Self {
+        Self {
+            file: None,
+            edits,
+            blobs: Vec::new(),
+        }
+    }
+
+    fn edit(&mut self, at: Place<'_>, (blob, mode): (BlobRef, u32)) {
+        let path = place_path(at);
+        self.edits.push(match blob {
+            BlobRef::Stored(oid) => Edit::Stored { path, oid, mode },
+            BlobRef::Mark(mark) => Edit::Blob { path, mark, mode },
+        });
+    }
+}
+
+impl Entries for FeedEntries<'_> {
+    /// The file's whole bytes: the image a store lays out is the file's
+    /// own (`lay_out`'s `after`). A part of them is a store that writes
+    /// pieces, which no form builds yet.
+    fn put_image(
+        &mut self,
+        at: Place<'_>,
+        image: &dyn Image,
+        range: Range<u64>,
+    ) -> PortResult<BlobId> {
+        let Some((file, mode, blob)) = &mut self.file else {
+            return Err(PortError::new(Error::Format));
+        };
+        let len = file.bytes.len();
+        if range != (0..len) || image.len() != len {
+            return Err(PortError::new(Error::Format));
+        }
+        let laid = (blob(file).map_err(PortError::new)?, *mode);
+        self.edit(at, laid);
+        self.blobs.push(laid);
+        Ok(BlobId::new(self.blobs.len() as u64 - 1))
+    }
+
+    fn put_blob(&mut self, at: Place<'_>, id: BlobId) {
+        if let Some(blob) = usize::try_from(id.get())
+            .ok()
+            .and_then(|i| self.blobs.get(i))
+            .copied()
+        {
+            self.edit(at, blob);
+        }
+    }
+
+    fn delete(&mut self, at: Place<'_>) {
+        self.edits.push(Edit::Delete {
+            path: place_path(at),
+        });
+    }
+}
+
+/// A blob read through Git, shared by every reader of the same object.
+struct Shared(Arc<dyn Image + Send + Sync>);
+
+impl Image for Shared {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.0.read_at(buf, offset)
+    }
+}
+
+/// A commit read back through Git: each blob read once by its id, however
+/// many places name it.
+pub(in crate::tree_actor) struct GitCommit<'a> {
+    repo: &'a TreeGit,
+    tree: Oid,
+    images: RefCell<BTreeMap<Oid, Arc<dyn Image + Send + Sync>>>,
+}
+
+impl<'a> GitCommit<'a> {
+    /// `commit` of `repo`.
+    ///
+    /// # Errors
+    ///
+    /// The commit's read.
+    pub(in crate::tree_actor) fn new(
+        repo: &'a TreeGit,
+        commit: Oid,
+    ) -> crate::tree_actor::Result<Self> {
+        Ok(Self {
+            repo,
+            tree: repo.read_commit(commit)?.tree,
+            images: RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    fn read(&self, at: Place<'_>) -> crate::tree_actor::Result<Option<Box<dyn Image>>> {
+        let Some(oid) = format::lookup(self.repo, self.tree, &place_path(at))? else {
+            return Ok(None);
+        };
+        if let Some(image) = self.images.borrow().get(&oid) {
+            return Ok(Some(Box::new(Shared(Arc::clone(image)))));
+        }
+        let image: Arc<dyn Image + Send + Sync> =
+            Arc::from(super::take::blob_image(self.repo, oid)?);
+        self.images.borrow_mut().insert(oid, Arc::clone(&image));
+        Ok(Some(Box::new(Shared(image))))
+    }
+}
+
+impl Commit for GitCommit<'_> {
+    fn blob(&self, at: Place<'_>) -> PortResult<Option<Box<dyn Image>>> {
+        self.read(at).map_err(PortError::new)
+    }
+}
+
+/// A tree's private checkout under the state area's `trees/<tree>/`, which
+/// the views read: made `head`'s, rewriting only what differs from
+/// `previous`, the files tree it holds now.
+pub(in crate::tree_actor) struct PrivateCheckout<'a> {
+    repo: &'a TreeGit,
+    root: &'a Path,
+    tree: TreeId,
+    head: Oid,
+    previous: Option<Oid>,
+    /// The files tree the checkout holds once written.
+    files: Option<Oid>,
+}
+
+impl<'a> PrivateCheckout<'a> {
+    pub(in crate::tree_actor) fn new(
+        repo: &'a TreeGit,
+        root: &'a Path,
+        tree: TreeId,
+        head: Oid,
+        previous: Option<Oid>,
+    ) -> Self {
+        Self {
+            repo,
+            root,
+            tree,
+            head,
+            previous,
+            files: None,
+        }
+    }
+
+    /// The files tree the checkout holds: the one written, else the one it
+    /// held.
+    pub(in crate::tree_actor) fn files(&self) -> crate::tree_actor::Result<Oid> {
+        self.files
+            .or(self.previous)
+            .map_or_else(|| format::files_tree(self.repo, self.head), Ok)
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.root.join("trees").join(self.tree.to_string())
+    }
+}
+
+impl Checkout for PrivateCheckout<'_> {
+    fn tree(&mut self, folder: Folder) -> PortResult<()> {
+        let written = (|| {
+            let dir = self.dir();
+            std::fs::create_dir_all(&dir)?;
+            let files = match folder {
+                Folder::Files => format::files_tree(self.repo, self.head)?,
+            };
+            self.repo.checkout_tree(files, &dir, self.previous)?;
+            Ok::<_, Error>(files)
+        })();
+        self.files = Some(written.map_err(PortError::new)?);
+        Ok(())
+    }
+
+    fn file(&mut self, name: &str, image: &dyn Image) -> PortResult<()> {
+        let path = super::checkout_path(self.root, self.tree, name);
+        (|| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            write_image(&path, image)
+        })()
+        .map_err(|e| PortError::new(Error::Io(e)))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "a test makes a store of its own")]
+mod tests {
+    use agentfs_contracts::forms::Form;
+    use agentfs_forms::keep::{StoreError, Stores};
+
+    use super::*;
+    use crate::tree_git::TreeEntry;
+
+    /// A tree holding `blob` at the slash-separated `path`, folders made on
+    /// the way.
+    fn tree_with(repo: &TreeGit, path: &str, blob: Oid) -> Oid {
+        let (name, rest) = path
+            .split_once('/')
+            .map_or((path, None), |(a, b)| (a, Some(b)));
+        let (mode, oid) = match rest {
+            Some(rest) => (0o040000, tree_with(repo, rest, blob)),
+            None => (0o100644, blob),
+        };
+        repo.write_tree(&[TreeEntry {
+            name: name.as_bytes().to_vec(),
+            mode,
+            oid,
+        }])
+        .unwrap()
+    }
+
+    /// A store reads a file's bytes back through a commit: the lines
+    /// store's are its `files/` blob, read once however often asked.
+    #[test]
+    fn a_commits_file_is_read_back_through_its_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TreeGit::init(tmp.path().join("r.git")).unwrap();
+        let blob = repo.write_blob(b"one\ntwo\n").unwrap();
+        let tree = tree_with(&repo, &format::file_path("d/a"), blob);
+        let commit = repo.write_commit(tree, &[], "c").unwrap();
+        let at = GitCommit::new(&repo, commit).unwrap();
+        let value = crate::tree_actor::tree::no_lines();
+        let stores = Stores::new();
+        let store = stores.store(Form::LINES.keep);
+        let image = store.bytes(&value, "d/a", &at).unwrap();
+        let mut buf = vec![0; 8];
+        assert_eq!(image.read_at(&mut buf, 0).unwrap(), 8);
+        assert_eq!(buf, b"one\ntwo\n");
+        store.bytes(&value, "d/a", &at).unwrap();
+        assert_eq!(at.images.borrow().len(), 1);
+        assert!(matches!(
+            store.bytes(&value, "d/missing", &at),
+            Err(StoreError::Format)
+        ));
+    }
+}

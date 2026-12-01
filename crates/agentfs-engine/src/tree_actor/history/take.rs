@@ -19,10 +19,13 @@ use crate::tree_actor::stages::{Timer, Which};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{STREAMED_BLOB, TreeGit};
 use agentfs_contracts::TreeId;
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::meta::Meta;
-use agentfs_lines::{FileImage, Image, Piece};
+use agentfs_forms::Part;
+use agentfs_forms::keep::{FileValue, Stores};
+use agentfs_lines::{FileImage, Image};
 use agentfs_referee::queue;
-use agentfs_referee::{EventNumber, Lines, MergeFileIdentity};
+use agentfs_referee::{EventNumber, MergeFileIdentity, Value};
 
 /// A record's value in one commit, as [`LandedInto`] caches it: the commit, and the record (a
 /// file's identity, or none and a directory's path).
@@ -128,7 +131,7 @@ pub(in crate::tree_actor) struct Decided {
 /// is written from them without a line's bytes in any map.
 pub(in crate::tree_actor) struct TakeBytes {
     images: Vec<Box<dyn Image + Send + Sync>>,
-    files: Vec<Vec<Piece>>,
+    files: Vec<Vec<Part>>,
 }
 
 impl std::fmt::Debug for TakeBytes {
@@ -153,7 +156,7 @@ impl TakeBytes {
     /// chunk in memory at a time.
     pub(in crate::tree_actor) fn chunks(&self) -> impl Iterator<Item = io::Result<Vec<u8>>> + '_ {
         let mut pieces = self.files.iter().flatten().copied();
-        let mut current: Option<Piece> = None;
+        let mut current: Option<Part> = None;
         std::iter::from_fn(move || {
             let mut buf = Vec::new();
             while (buf.len() as u64) < TAKE_CHUNK {
@@ -177,7 +180,7 @@ impl TakeBytes {
                         Err(e) => return Some(Err(e)),
                     }
                 }
-                current = Some(Piece {
+                current = Some(Part {
                     offset: piece.offset + n,
                     len: piece.len - n,
                     ..piece
@@ -190,7 +193,10 @@ impl TakeBytes {
 
 /// A blob as an image: in memory up to [`STREAMED_BLOB`], else streamed by
 /// `git cat-file` into an unlinked file of the state area.
-fn blob_image(repo: &TreeGit, oid: Oid) -> Result<Box<dyn Image + Send + Sync>> {
+pub(in crate::tree_actor) fn blob_image(
+    repo: &TreeGit,
+    oid: Oid,
+) -> Result<Box<dyn Image + Send + Sync>> {
     if repo.blob_size(oid)? <= STREAMED_BLOB {
         return Ok(Box::new(repo.read_blob(oid)?));
     }
@@ -223,7 +229,7 @@ fn unlinked_file(dir: &std::path::Path) -> io::Result<std::fs::File> {
 }
 
 /// The bytes of each file `files` leaves, from the files of the same identity
-/// in the tree's head and in `sources`.
+/// in the tree's head and in `sources`: its store's parts of their blobs.
 pub(in crate::tree_actor) fn take_bytes(
     snapshot: &BuiltSnapshot,
     tree: TreeId,
@@ -238,6 +244,7 @@ pub(in crate::tree_actor) fn take_bytes(
         .collect();
     let mut images: Vec<Box<dyn Image + Send + Sync>> = Vec::new();
     let mut by_blob: BTreeMap<Oid, usize> = BTreeMap::new();
+    let stores = Stores::new();
     let mut out = Vec::new();
     for (identity, file) in files {
         let Some(file) = file else {
@@ -245,7 +252,7 @@ pub(in crate::tree_actor) fn take_bytes(
         };
         let mut held = Vec::new();
         for commit in &commits {
-            if let Some((lines, blob)) = format::file_of(repo, *commit, *identity)? {
+            if let Some((value, blob)) = format::file_of(repo, *commit, *identity)? {
                 let at = match by_blob.get(&blob) {
                     Some(at) => *at,
                     None => {
@@ -254,18 +261,23 @@ pub(in crate::tree_actor) fn take_bytes(
                         images.len() - 1
                     }
                 };
-                held.push((lines, at));
+                held.push((value, at));
             }
         }
-        let sources: Vec<(&Lines, &dyn Image)> = held
+        let sources: Vec<(&FileValue, &dyn Image)> = held
             .iter()
-            .map(|(lines, at)| (lines, &*images[*at] as &dyn Image))
+            .map(|(value, at)| (value, &*images[*at] as &dyn Image))
             .collect();
-        let pieces = agentfs_lines::pieces(&file.lines, &sources)?;
+        // Every file of one identity has one store; a file no source holds
+        // is lines' (a decided value with no line).
+        let keep = held
+            .first()
+            .map_or(Form::LINES.keep, |(value, _)| value.keep());
+        let (_, parts) = stores.store(keep).assemble(&file.value, &sources)?;
         out.push(
-            pieces
+            parts
                 .into_iter()
-                .map(|p| Piece {
+                .map(|p| Part {
                     source: held[p.source].1,
                     ..p
                 })
@@ -275,17 +287,17 @@ pub(in crate::tree_actor) fn take_bytes(
     Ok(TakeBytes { images, files: out })
 }
 
-/// Whether two snapshots show the same: the same files, each with the same line
-/// versions in the same order and the same metadata, the same name versions and
-/// the same directories. The versions each line version was written over may
-/// differ.
+/// Whether two snapshots show the same: the same files, each showing the same
+/// value ([`Value::shows_the_same`]: the same line versions in the same order)
+/// and the same metadata, the same name versions and the same directories.
+/// The versions each line version was written over may differ.
 fn shows_the_same(a: &agentfs_referee::Snapshot, b: &agentfs_referee::Snapshot) -> bool {
     a.files.len() == b.files.len()
         && a.names.len() == b.names.len()
         && a.dirs == b.dirs
         && a.files.iter().all(|(id, file)| {
             b.files.get(id).is_some_and(|other| {
-                other.lines.runs() == file.lines.runs() && other.meta == file.meta
+                other.value.shows_the_same(&file.value) && other.meta == file.meta
             })
         })
         && a.names.iter().all(|(id, history)| {
@@ -416,10 +428,10 @@ pub(in crate::tree_actor) fn plan_sync(
                 values: &mut values,
             },
         )?;
-        let (last_lines, older) = last_lines(repo, &parent, oid, &undecided)?;
+        let (ended, older) = last_values(repo, &parent, oid, &undecided)?;
         let next = {
             let _timer = Timer::start(Which::SyncMerge);
-            agentfs_referee::sync(&parent, fork_snapshot, &undecided, &last_lines)?
+            agentfs_referee::sync(&parent, fork_snapshot, &undecided, &ended)?
         };
         let current = last.map_or(fork_snapshot, |step| &step.snapshot);
         let keys = agentfs_referee::touches(current, &next.snapshot);
@@ -435,18 +447,18 @@ pub(in crate::tree_actor) fn plan_sync(
     })
 }
 
-/// The lines each file held in the parent's last version of it, for the files
-/// the parent at `at` has ended and a fork keeps under an undecided name, and
-/// the commits they were read from. The parent's snapshot has no file to read
-/// them from (finding 44).
-fn last_lines(
+/// The value each file held in the parent's last version of it, for the
+/// files the parent at `at` has ended and a fork keeps under an undecided
+/// name, and the commits they were read from. The parent's snapshot has no
+/// file to read them from (finding 44).
+fn last_values(
     repo: &TreeGit,
     parent: &agentfs_referee::Snapshot,
     at: Oid,
     undecided: &agentfs_referee::Undecided,
-) -> Result<(BTreeMap<MergeFileIdentity, Lines>, Vec<Oid>)> {
+) -> Result<(BTreeMap<MergeFileIdentity, Value>, Vec<Oid>)> {
     let mut wanted = agentfs_referee::ended_files(parent, undecided)?;
-    let mut lines = BTreeMap::new();
+    let mut values = BTreeMap::new();
     let mut older = Vec::new();
     let mut cursor = at;
     while !wanted.is_empty() {
@@ -457,7 +469,7 @@ fn last_lines(
         let before = wanted.len();
         wanted.retain(|id| match snapshot.files.get(id) {
             Some(file) => {
-                lines.insert(*id, file.lines.clone());
+                values.insert(*id, file.value.clone());
                 false
             }
             None => true,
@@ -467,7 +479,7 @@ fn last_lines(
         }
         cursor = previous;
     }
-    Ok((lines, older))
+    Ok((values, older))
 }
 
 /// Whether a landing of `tree` waits in `upstream`'s queue, as built.
@@ -522,7 +534,7 @@ pub(in crate::tree_actor) fn decide_sync(
     let head = if shows_the_same(&parent, &synced) && !pending_from(snapshot, tree, upstream)? {
         for (id, file) in &mut synced.files {
             if let Some(theirs) = parent.files.get(id) {
-                file.lines = theirs.lines.clone();
+                file.value = theirs.value.clone();
             }
         }
         synced.names = parent.names.clone();

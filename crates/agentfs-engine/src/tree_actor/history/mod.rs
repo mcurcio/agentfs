@@ -10,6 +10,7 @@ pub(super) mod feed;
 pub(super) mod format;
 pub(super) mod lag;
 pub(super) mod message;
+pub(super) mod ports;
 pub(super) mod refs;
 pub(super) mod repack;
 pub(super) mod retired;
@@ -24,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentfs_contracts::forms::Form;
+use agentfs_forms::keep::Stores;
 use agentfs_os::inherited_lock::InheritedLock;
 use git2::Oid;
 
@@ -422,7 +424,7 @@ pub(in crate::tree_actor) fn read_trees(
     repo: &TreeGit,
     pointers: &Pointers,
     objects: &BTreeMap<TreeId, Objects>,
-    mut map: impl FnMut(TreeId, u64, &str) -> Result<Arc<FileBytes>>,
+    mut map: impl FnMut(TreeId, u64, &str) -> Result<FileBytes>,
 ) -> Result<BTreeMap<TreeId, Tree>> {
     #[cfg(test)]
     TREE_READS.with(|n| n.set(n.get() + 1));
@@ -478,8 +480,8 @@ pub(in crate::tree_actor) fn checkout_path(root: &Path, tree: TreeId, name: &str
 }
 
 /// Makes `tree`'s checkout `head`'s files, rewriting only what differs from
-/// `previous`, the files tree the checkout holds now. Returns the files tree
-/// it holds after.
+/// `previous`, the files tree the checkout holds now: the store's own
+/// checkout (lines: `files/` whole). Returns the files tree it holds after.
 pub(in crate::tree_actor) fn checkout(
     repo: &TreeGit,
     root: &Path,
@@ -488,11 +490,12 @@ pub(in crate::tree_actor) fn checkout(
     previous: Option<Oid>,
 ) -> Result<Oid> {
     let _timer = Timer::start(Which::Checkout);
-    let dir = root.join("trees").join(tree.to_string());
-    fs::create_dir_all(&dir)?;
-    let files = format::files_tree(repo, head)?;
-    repo.checkout_tree(files, &dir, previous)?;
-    Ok(files)
+    let mut out = ports::PrivateCheckout::new(repo, root, tree, head, previous);
+    let to = ports::GitCommit::new(repo, head)?;
+    Stores::new()
+        .store(Form::LINES.keep)
+        .check_out(&to, None, &mut out)?;
+    out.files()
 }
 
 /// The marker blob of a sync queue entry, written at create.
