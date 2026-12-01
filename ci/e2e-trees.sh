@@ -53,29 +53,29 @@ start() {
 # The first mount writes its metrics file: trees-untracked.py's early-fork
 # waits on it for the fork to take the root's changes.
 start --metrics-output "$work/metrics.json"
-python3 - "$work/main" "$work/fork" <<'PY'
+python3 - "$work/main" "$work/fork" "$work/metrics.json" <<'PY'
+import importlib.util
 import os
 from pathlib import Path
 import sys
 import tempfile
-import time
 
-main, fork_view = map(Path, sys.argv[1:])
+main, fork_view, metrics = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location(
+    "figures", Path("ci/trees-figures.py").resolve())
+figures = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(figures)
 
 def saved(path, expected):
     assert path.read_bytes() == expected, (path, expected)
 
 def delivered(path, expected):
-    # Queue delivery is asynchronous; own-tree close assertions above are immediate.
-    until = time.monotonic() + 10
-    while time.monotonic() < until:
-        try:
-            if path.read_bytes() == expected:
-                return
-        except FileNotFoundError:
-            pass
-        time.sleep(0.01)
-    raise AssertionError((path, expected, path.read_bytes()))
+    # Queue delivery is asynchronous; own-tree close assertions above are
+    # immediate. Wait on the mount's metrics, rewritten at each built event,
+    # until every queue is taken and history is built: a failed take fails
+    # here at once, with the metrics.
+    figures.at_rest(str(metrics), 120)
+    assert path.read_bytes() == expected, (path, expected, path.read_bytes())
 
 for label, root in (("main-", main), ("fork-", fork_view)):
     p = root / (label + "a")

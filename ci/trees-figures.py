@@ -632,29 +632,63 @@ class Renames:
         os.close(self.fd)
 
 
-def drain(metrics, cap):
-    """Seconds from now until the built point reaches the record last appended
-    now, read from the metrics file the view rewrites; None past `cap`. Each
-    file carries `seq`: one numbered two past the file read now was written
-    from a snapshot taken after now, so its `appended` covers the workload."""
-    start = time.monotonic()
-    until = start + cap
+def _after_now(metrics, cap, done):
+    """`done`'s first answer that is not None, on a metrics file the view
+    wrote from a snapshot taken after now; None past `cap`. Each file carries
+    `seq`: one numbered two past the file read now was written after now.
+    Waits on the file's renames (inotify), never on a timer: `cap` only ends
+    a hang."""
+    until = time.monotonic() + cap
     renames = Renames(metrics)
     try:
         seen = metrics_of(metrics)
         floor = (seen or {}).get("seq", 0) + 2
-        target = None
         while True:
             now = metrics_of(metrics)
             if now and now.get("seq", 0) >= floor:
-                if target is None:
-                    target = now["history"]["appended"]
-                if now["history"]["built_through"] >= target:
-                    return round(time.monotonic() - start, 3)
+                answer = done(now)
+                if answer is not None:
+                    return answer
             if not renames.wait(until):
                 return None
     finally:
         renames.close()
+
+
+def drain(metrics, cap):
+    """Seconds from now until the built point reaches the record last appended
+    now, read from the metrics file the view rewrites; None past `cap`."""
+    start = time.monotonic()
+    target = []
+
+    def done(now):
+        if not target:
+            target.append(now["history"]["appended"])
+        if now["history"]["built_through"] >= target[0]:
+            return round(time.monotonic() - start, 3)
+        return None
+
+    return _after_now(metrics, cap, done)
+
+
+def at_rest(metrics, cap):
+    """Returns once the view is at rest after now: no save pending, no queue
+    entry left, history built through every record appended and no pointer
+    left at a step. Raises at once, with the file, when a take or a save has
+    failed, and past `cap`, which only ends a hang. Call it once the calls it
+    waits for have returned (a file's close, and its save begun)."""
+    def done(now):
+        if now.get("failed_takes", 0) or now.get("failed_saves", 0):
+            raise AssertionError(("a take or a save failed", now))
+        history = now["history"]
+        if (now["pending_saves"] == 0 and now["queued"] == 0
+                and history["built_through"] == history["appended"]
+                and history["pointers_at_steps"] == 0):
+            return True
+        return None
+
+    if _after_now(metrics, cap, done) is None:
+        raise AssertionError(("not at rest", cap, metrics_of(metrics)))
 
 
 def host():
