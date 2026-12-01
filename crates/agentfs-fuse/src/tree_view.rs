@@ -1741,6 +1741,11 @@ impl View {
             };
         }
         let object = ino.0.checked_sub(2).ok_or(Errno::EPERM)?;
+        // A tracked file linked onto a member's name crosses forms, as a
+        // rename there does, whether or not the file has a name of its own.
+        if v.is_member(&path) {
+            return Err(Errno::EXDEV);
+        }
         // Existing named-object hard links retain fuser's default EPERM.
         if !v.is_anonymous(object).map_err(errno)? {
             return Err(Errno::EPERM);
@@ -3766,6 +3771,13 @@ mod tests {
         );
         assert_eq!(
             view.link_here(log, INodeNo(1), OsStr::new("w.db")),
+            Err(Errno::EXDEV)
+        );
+        // A named tracked file onto a member's name: EXDEV, not the EPERM of
+        // a named file's link.
+        let a = view.actor().unwrap().node("a.txt").unwrap().number.unwrap() + 2;
+        assert_eq!(
+            view.link_here(INodeNo(a), INodeNo(1), OsStr::new("s.db-wal")),
             Err(Errno::EXDEV)
         );
         let mut names: Vec<String> = std::fs::read_dir(&area)

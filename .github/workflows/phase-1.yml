@@ -80,7 +80,7 @@ jobs:
       - run: cargo build --locked -p agentfs-cli --features failpoints
       # As root: the model's entries are root's, and the harness chowns.
       - name: replay on mounts
-        run: sudo env "PATH=$PATH" ci/e2e-tree-replay.sh "$RUNNER_TEMP/traces" 79 "$MIN_MOUNTED_SEEDS" "$RUNNER_TEMP/recorded"
+        run: sudo env "PATH=$PATH" ci/e2e-tree-replay.sh "$RUNNER_TEMP/traces" 87 "$MIN_MOUNTED_SEEDS" "$RUNNER_TEMP/recorded"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

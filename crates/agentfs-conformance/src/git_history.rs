@@ -721,6 +721,20 @@ pub struct EngineHistory {
     lost_entries: Vec<EntryCollision>,
     /// Each commit read for its groups, by id.
     commits: BTreeMap<String, Commit>,
+    /// On a mount, each tree's one writer of the trace's group calls
+    /// ([`EngineHistory::viewed`]).
+    viewed: BTreeMap<TreeId, String>,
+}
+
+/// The writer agentfs names its own points by: a restart's recovery point.
+const AGENTFS: &str = "agentfs";
+
+/// Whether `writer` is a view's client (`<label>#<n>@<launcher>/<tree>`).
+fn a_views_client(writer: &str) -> bool {
+    writer
+        .split_once('#')
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .is_some_and(|(n, at)| n.parse::<u64>().is_ok() && at.contains('/'))
 }
 
 impl EngineHistory {
@@ -734,7 +748,28 @@ impl EngineHistory {
             lost: Vec::new(),
             lost_entries: Vec::new(),
             commits: BTreeMap::new(),
+            viewed: BTreeMap::new(),
         })
+    }
+
+    /// Read through a mount, whose calls are one view's client in each tree
+    /// (`agentfs_conformance::group_writers`): a point named by a view's client,
+    /// or by agentfs (a restart's recovery point, which the model names by the
+    /// group's last writer), reads as `writers`' writer of its tree. Any other
+    /// writer reads as it is, so a point of the trace's writer, or of none,
+    /// still differs.
+    #[must_use]
+    pub fn viewed(mut self, writers: BTreeMap<TreeId, String>) -> Self {
+        self.viewed = writers;
+        self
+    }
+
+    /// The writer the trace names for a point `writer` made in tree `t`.
+    fn traced_writer(&self, t: TreeId, writer: String) -> String {
+        match self.viewed.get(&t) {
+            Some(traced) if writer == AGENTFS || a_views_client(&writer) => traced.clone(),
+            _ => writer,
+        }
     }
 
     fn read(&mut self, oid: &str) -> Result<Commit, String> {
@@ -765,7 +800,7 @@ impl EngineHistory {
             if c.message.starts_with("Point by ")
                 && group_members(&c, group) != group_members(&before, group)
             {
-                let writer = c.trailers("Agentfs-Writer").concat();
+                let writer = self.traced_writer(t, c.trailers("Agentfs-Writer").concat());
                 return Ok(Some(GroupShown {
                     writer,
                     members: group_members(&at_head, group)

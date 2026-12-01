@@ -555,3 +555,25 @@ fn group_points_replay_the_same_on_the_library() {
     assert!(calls > 10, "group calls are recorded: {calls}");
     passes(&w);
 }
+
+/// A group trace replays on a mount only when each tree's group calls are
+/// one writer's: a view writes as its one client, so the model's point before
+/// another writer's change has no counterpart there. The one writer is what a
+/// mount's points read as.
+#[test]
+fn a_group_trace_is_mountable_with_one_writer_a_tree() {
+    let mut w = world();
+    let db = w.open_member(&m1(), "q.db");
+    w.member_write(db, 0, b"one");
+    w.close_member(db);
+    let one = w.trace().to_vec();
+    assert!(agentfs_conformance::mountable(&one));
+    assert_eq!(
+        agentfs_conformance::group_writers(&one),
+        std::collections::BTreeMap::from([(TreeId::ROOT, "m1".to_owned())])
+    );
+    let other = w.open_member(&Client::Root("m2".into()), "q.db");
+    w.member_write(other, 0, b"two");
+    w.close_member(other);
+    assert!(!agentfs_conformance::mountable(w.trace()));
+}
