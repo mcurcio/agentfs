@@ -133,18 +133,17 @@ pub enum TriggerState {
 
 impl TriggerState {
     /// A fresh state for `when`.
-    ///
-    /// Skeleton: filled by slice R1.
     pub fn new(when: When) -> Self {
-        let _ = when;
-        unimplemented!("slice R1")
+        match when {
+            When::Close => Self::Close,
+        }
     }
 
     /// The `When` this state is for.
-    ///
-    /// Skeleton: filled by slice R1.
     pub fn when(&self) -> When {
-        unimplemented!("slice R1")
+        match self {
+            Self::Close => When::Close,
+        }
     }
 }
 
@@ -155,8 +154,7 @@ pub struct Triggers {
     close: AtClose,
 }
 
-/// Skeleton: every method is filled by slice R1. Each is asked at the moment
-/// its [`Trigger`] method states.
+/// Each method is asked at the moment its [`Trigger`] method states.
 impl Triggers {
     /// The dispatch over every trigger.
     pub fn new() -> Self {
@@ -164,56 +162,64 @@ impl Triggers {
     }
 
     pub fn writing(&self, s: &mut TriggerState, w: &Write<'_>) -> Due {
-        let _ = (s, w, &self.close);
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.writing(&mut (), w),
+        }
     }
 
     pub fn truncated(&self, s: &mut TriggerState, t: &Truncated<'_>) -> Due {
-        let _ = (s, t);
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.truncated(&mut (), t),
+        }
     }
 
     pub fn synced(&self, s: &mut TriggerState, f: &Synced<'_>) -> Due {
-        let _ = (s, f);
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.synced(&mut (), f),
+        }
     }
 
     pub fn closed(&self, s: &mut TriggerState, c: &Closed<'_>) -> Due {
-        let _ = (s, c);
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.closed(&mut (), c),
+        }
     }
 
     pub fn unlinked(&self, s: &mut TriggerState, u: &Unlinked<'_>) -> Due {
-        let _ = (s, u);
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.unlinked(&mut (), u),
+        }
     }
 
     pub fn renamed(&self, s: &mut TriggerState, r: &Renamed<'_>) -> Due {
-        let _ = (s, r);
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.renamed(&mut (), r),
+        }
     }
 
     pub fn forking(&self, s: &mut TriggerState) -> Due {
-        let _ = s;
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.forking(&mut ()),
+        }
     }
 
     pub fn stopping(&self, s: &mut TriggerState) -> Due {
-        let _ = s;
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.stopping(&mut ()),
+        }
     }
 
     pub fn recovering(&self, s: &mut TriggerState) -> Due {
-        let _ = s;
-        unimplemented!("slice R1")
+        match s {
+            TriggerState::Close => self.close.recovering(&mut ()),
+        }
     }
 }
 
 /// Where a name of this form is served between steps: the one mapping, which
 /// the session calls ([`When::Close`]: [`Serving::Journal`]).
-///
-/// Skeleton: filled by slice R1.
 pub fn serving(form: &Form) -> Serving {
-    let _ = form;
-    unimplemented!("slice R1")
+    match form.when {
+        When::Close => Serving::Journal,
+    }
 }

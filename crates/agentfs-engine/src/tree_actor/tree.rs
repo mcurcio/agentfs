@@ -15,6 +15,7 @@ use super::journal::{Change, SaveOutcome, TakeRecord, TreeLocals};
 use super::meta::Times;
 use super::recording::FileMap;
 use super::{Error, Result};
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::parent_of;
 use agentfs_referee::{EventNumber, Lines, MergeFileIdentity, NameHistory, queue};
@@ -400,13 +401,15 @@ impl Identity {
 }
 
 /// One object's state: its metadata, times, whether its name is fresh (made
-/// by this tree's own create, never moved since) and its merge identity.
+/// by this tree's own create, never moved since), its merge identity and
+/// its form, Rules' answer when it was named, which it keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ObjectState {
     pub(super) meta: Meta,
     pub(super) times: Times,
     pub(super) fresh: bool,
     pub(super) identity: Identity,
+    pub(super) form: Form,
 }
 
 /// A tree's objects' states by object number: persistent, and an overlay, as
@@ -682,16 +685,18 @@ impl Shape {
     /// Adds an object that has no name.
     pub(super) fn add_anonymous(&mut self, object: u64, meta: Meta, at_ns: u64) {
         self.anonymous.insert(object);
-        self.add_object(object, meta, at_ns, UNSEALED);
+        // Lines until its first name is placed (`Change::Link`).
+        self.add_object(object, meta, Form::LINES, at_ns, UNSEALED);
     }
 
-    /// A new object's state: its own identity, a fresh name.
-    fn add_object(&mut self, object: u64, meta: Meta, at_ns: u64, step: EventNumber) {
+    /// A new object's state: its own identity, a fresh name, `form`.
+    fn add_object(&mut self, object: u64, meta: Meta, form: Form, at_ns: u64, step: EventNumber) {
         let state = ObjectState {
             meta,
             times: Times::at(at_ns),
             fresh: true,
             identity: Identity::Own,
+            form,
         };
         self.objects.insert(object, state, step);
     }
@@ -719,6 +724,11 @@ impl Shape {
             .iter()
             .filter(|(_, state)| state.fresh)
             .map(|(object, _)| *object)
+    }
+
+    /// `object`'s form: Rules' answer when it was named, kept for its life.
+    pub(super) fn form_of(&self, object: u64) -> Option<Form> {
+        self.object(object).map(|state| state.form)
     }
 
     /// `object`'s metadata: the read the call path and the journal use, so
@@ -789,6 +799,7 @@ impl Shape {
             times: Times::default(),
             fresh: false,
             identity: Identity::of(object, id),
+            form: Form::LINES,
         };
         self.objects.insert(object, state, UNSEALED);
     }
@@ -880,7 +891,7 @@ impl Shape {
 
     /// Every entry under directory `dir`: its files' and links' paths with
     /// their objects, and its directories' paths, in path order.
-    fn descendants(&self, dir: &str) -> (Vec<(String, u64)>, Vec<String>) {
+    pub(super) fn descendants(&self, dir: &str) -> (Vec<(String, u64)>, Vec<String>) {
         let prefix = under(dir);
         let files = self
             .names
@@ -1053,9 +1064,16 @@ impl Shape {
     }
 
     /// Adds a file or link object at `path`, new at `at_ns`.
-    fn add_named(&mut self, path: &str, object: u64, meta: Meta, at_ns: u64, step: EventNumber) {
+    fn add_named(
+        &mut self,
+        path: &str,
+        object: u64,
+        (meta, form): (Meta, Form),
+        at_ns: u64,
+        step: EventNumber,
+    ) {
         self.names.insert(path.into(), object, step);
-        self.add_object(object, meta, at_ns, step);
+        self.add_object(object, meta, form, at_ns, step);
         self.dir_modified(parent_of(path), at_ns, step);
     }
 
@@ -1109,9 +1127,16 @@ impl Shape {
         self.check(change)?;
         let mut keys = BTreeSet::new();
         match change {
-            Change::Create { path, meta, .. } | Change::Symlink { path, meta, .. } => {
+            Change::Create {
+                path, meta, form, ..
+            } => {
                 let object = step.object();
-                self.add_named(path, object, *meta, at_ns, step);
+                self.add_named(path, object, (*meta, *form), at_ns, step);
+                self.keys_of(object, &mut keys);
+            }
+            Change::Symlink { path, meta, .. } => {
+                let object = step.object();
+                self.add_named(path, object, (*meta, Form::LINES), at_ns, step);
                 self.keys_of(object, &mut keys);
             }
             Change::Mkdir { path, meta, .. } => {
@@ -1122,8 +1147,13 @@ impl Shape {
                 self.remove_dir(path, at_ns, step);
                 keys.insert(queue::Key::Name(path.clone()));
             }
-            Change::Link { object, path, .. } => {
+            Change::Link {
+                object, path, form, ..
+            } => {
                 self.anonymous.remove(object);
+                if let Some(state) = self.objects.get_mut(*object, step) {
+                    state.form = *form;
+                }
                 self.names.insert(path.as_str().into(), *object, step);
                 self.object_changed(*object, at_ns, step);
                 self.dir_modified(parent_of(path), at_ns, step);
@@ -1220,7 +1250,9 @@ impl Shape {
             Change::Take { take, .. } => self.take(take, step, at_ns, &mut keys)?,
             // A save of the file there, with its new metadata; for a new
             // path, a create and then a save.
-            Change::Replace { path, meta, .. } => {
+            Change::Replace {
+                path, meta, form, ..
+            } => {
                 let object = match self.names.get(path.as_str()).copied() {
                     Some(object) => {
                         if let Some(state) = self.objects.get_mut(object, step) {
@@ -1230,7 +1262,7 @@ impl Shape {
                     }
                     None => {
                         let object = step.object();
-                        self.add_named(path, object, *meta, at_ns, step);
+                        self.add_named(path, object, (*meta, *form), at_ns, step);
                         object
                     }
                 };
@@ -1339,6 +1371,7 @@ impl Shape {
                 .or_insert_with(|| (*object, path.to_string(), self.is_fresh(*object)));
         }
         let before: BTreeSet<PathName> = self.names.keys().cloned().collect();
+        let forms: BTreeMap<MergeFileIdentity, Form> = take.forms.iter().copied().collect();
         for (id, file) in &take.files {
             keys.insert(queue::Key::File(*id));
             if let Some((_, path, _)) = files.get(id) {
@@ -1357,8 +1390,12 @@ impl Shape {
                         times: Times::at(at_ns),
                         fresh: false,
                         identity: Identity::None,
+                        form: Form::LINES,
                     });
                     state.meta = file.meta;
+                    if let Some(form) = forms.get(id) {
+                        state.form = *form;
+                    }
                     state.times.modified(at_ns);
                     self.objects.insert(file.object, state, step);
                 }
@@ -1459,11 +1496,20 @@ impl Shape {
                 .chain(self.anonymous.iter())
                 .filter_map(|object| Some((self.identity_of(*object)?.0, *self.times_of(*object)?)))
                 .collect(),
+            forms: self
+                .names
+                .values()
+                .chain(self.anonymous.iter())
+                .filter_map(|object| {
+                    let form = self.form_of(*object).filter(|form| !form.is_lines())?;
+                    Some((self.identity_of(*object)?.0, form))
+                })
+                .collect(),
         }
     }
 
     /// Restores what [`Shape::locals`] kept, on a shape read from history:
-    /// each directory's number and times, each file's times.
+    /// each directory's number and times, each file's times and form.
     /// [`Error::Format`] for a directory `locals` lacks.
     pub(super) fn restore_locals(&mut self, locals: &TreeLocals) -> Result<()> {
         let dirs: Vec<(PathName, DirState)> = self
@@ -1494,6 +1540,9 @@ impl Shape {
                 && let Some(state) = self.objects.get_mut(object, UNSEALED)
             {
                 state.times = *times;
+            }
+            if let Some(state) = self.objects.get_mut(object, UNSEALED) {
+                state.form = locals.forms.get(&id.0).copied().unwrap_or(Form::LINES);
             }
         }
         Ok(())
@@ -1673,11 +1722,13 @@ impl Tree {
                 .times_of(file.object)
                 .copied()
                 .unwrap_or_default();
+            let form = self.shape.form_of(file.object).unwrap_or(Form::LINES);
             let state = ObjectState {
                 meta: file.meta,
                 times,
                 fresh,
                 identity: Identity::of(file.object, id),
+                form,
             };
             self.shape.objects.insert(file.object, state, UNSEALED);
         }
@@ -1770,6 +1821,7 @@ mod tests {
                 times,
                 fresh: false,
                 identity: state,
+                form: Form::LINES,
             };
             shape.objects.insert(object, state, UNSEALED);
             assert_eq!(shape.identity_of(object), entry, "{identity:?}");
@@ -1786,6 +1838,7 @@ mod tests {
             times: Times::default(),
             fresh: false,
             identity: Identity::None,
+            form: Form::LINES,
         };
         shape.objects.insert(9, state, UNSEALED);
         assert_eq!(shape.identity_of(9), None);
@@ -1899,6 +1952,7 @@ mod tests {
                 tree,
                 path: path(rng),
                 meta: super::super::meta::TEST_FILE,
+                form: Form::LINES,
             },
             2 => Change::Symlink {
                 tree,
@@ -1954,6 +2008,7 @@ mod tests {
                 tree,
                 object: *rng.pick(&anonymous)?,
                 path: path(rng),
+                form: Form::LINES,
             },
             11 => return Some(Op::Save(rng.pick(&files)?.1)),
             12 => {

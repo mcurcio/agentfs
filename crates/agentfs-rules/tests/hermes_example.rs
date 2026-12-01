@@ -25,7 +25,10 @@ fn place_new(rules: &RuleSet, path: &str) -> Placement {
             parent_untracked,
             inside_repository: false,
         };
-        parent_untracked = rules.place(&dir, NewKind::Dir, facts) != Placement::Tracked;
+        parent_untracked = !matches!(
+            rules.place(&dir, NewKind::Dir, facts),
+            Placement::Tracked(_)
+        );
     }
     let facts = PathFacts {
         parent_untracked,
@@ -66,7 +69,10 @@ fn the_agents_definitions_are_recorded() {
         "profiles/p/config.yaml",
         "profiles/p/skills/s/x",
     ] {
-        assert_eq!(place_new(&rules, path), Placement::Tracked, "{path}");
+        assert!(
+            matches!(place_new(&rules, path), Placement::Tracked(_)),
+            "{path}"
+        );
     }
 }
 

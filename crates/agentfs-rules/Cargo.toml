@@ -11,6 +11,8 @@ description = "The Rules domain of agentfs's tree views: which new names a tree 
 rank = "domain"
 
 [dependencies]
+# Rules' answer for a tracked name is its form (`Form`).
+agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 bstr = "1.13.1"
 gix-attributes = "0.37.0"
 gix-ignore = "0.24.0"

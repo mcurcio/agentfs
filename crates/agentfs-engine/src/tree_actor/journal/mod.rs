@@ -56,13 +56,14 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::pod::WriterAt;
 use serde::{Deserialize, Serialize};
 
 use super::meta::{SetTime, Times};
 use super::recording::{Call, FileMap};
 use super::stages::{self, Timer, Which};
-use super::{Error, Result};
+use super::{Error, RecordError, Result};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::Meta;
 use agentfs_referee::{MergeFileIdentity, NameHistory};
@@ -246,6 +247,10 @@ pub(super) enum Change {
         tree: String,
         path: String,
         meta: Meta,
+        /// Its form, Rules' answer for its name; skipped where it is
+        /// [`Form::LINES`], so a lines file's record keeps its bytes.
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
     },
     /// A directory; its number is this record's.
     Mkdir {
@@ -285,6 +290,10 @@ pub(super) enum Change {
         tree: String,
         object: u64,
         path: String,
+        /// Its form, Rules' answer for its name; skipped where it is
+        /// [`Form::LINES`], so a lines file's record keeps its bytes.
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
     },
     /// A write-open's close: its own calls (every `Call` record of `handle`)
     /// with these page-write pieces, and the outcome the actor decided.
@@ -334,6 +343,10 @@ pub(super) enum Change {
         meta: Meta,
         len: u64,
         chunks: u64,
+        /// Its form, Rules' answer for its name; skipped where it is
+        /// [`Form::LINES`], so a lines file's record keeps its bytes.
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
     },
 }
 
@@ -428,6 +441,11 @@ pub(super) struct TakeRecord {
     /// How many [`Entry::Bytes`] records just before it hold those files'
     /// bytes, in order.
     pub chunks: u64,
+    /// The form of each file it adds or moves whose form is not
+    /// [`Form::LINES`]; skipped when empty, so a take of lines files keeps
+    /// its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<(MergeFileIdentity, Form)>,
 }
 
 impl TakeRecord {
@@ -565,11 +583,15 @@ pub(super) struct OpenRecord {
 
 /// What a checkpoint keeps of one tree that history never holds: each
 /// directory's number and times by path (`""` the root), and each file's
-/// times by identity.
+/// times and form by identity.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct TreeLocals {
     pub dirs: BTreeMap<String, (u64, Times)>,
     pub files: BTreeMap<u64, Times>,
+    /// Each file's form by identity, where it is not [`Form::LINES`]:
+    /// history's leaves do not hold it. Skipped when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forms: BTreeMap<u64, Form>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1110,14 +1132,18 @@ impl Journal {
     ///
     /// A failed write whose rollback worked: the error, file as before. A
     /// failed rollback: the error, and [`Journal::unknown`] turns true.
-    pub fn append(&mut self, record: &Record, tail: &[u8]) -> Result<FramePos> {
+    pub fn append(
+        &mut self,
+        record: &Record,
+        tail: &[u8],
+    ) -> std::result::Result<FramePos, RecordError> {
         if self.unknown {
-            return Err(Error::Stopped);
+            return Err(RecordError::Stopped);
         }
         let _timer = Timer::start(Which::JournalAppend);
-        let head = record.head()?;
+        let head = record.head().map_err(io::Error::from)?;
         let bytes = frame_bytes(self.salt, record.seq, self.durability.mark(), &head, tail)
-            .ok_or(Error::TooLarge)?;
+            .ok_or(RecordError::TooLarge)?;
         stages::copied(tail.len() as u64);
         self.roll(record.seq, bytes.len() as u64)?;
         let segment = Arc::clone(&self.current);
@@ -1430,7 +1456,7 @@ mod tests {
         let record = call(1, 1, b"").0;
         assert!(matches!(
             journal.append(&record, &huge),
-            Err(Error::TooLarge)
+            Err(RecordError::TooLarge)
         ));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(!journal.unknown());
@@ -1493,7 +1519,10 @@ mod tests {
         let second = call(2, 1, b"two");
         journal.append(&second.0, &second.1).unwrap();
         if durable {
-            journal.durability().make_durable(RecordNo::new(2)).unwrap();
+            journal
+                .durability()
+                .make_durable(durable::Recorded::new(RecordNo::new(2)))
+                .unwrap();
         }
         let third = call(3, 1, b"three");
         journal.append(&third.0, &third.1).unwrap();
@@ -1830,7 +1859,7 @@ mod tests {
         v.durability().make_all_durable().unwrap();
         let (appended, mark) = (v.durability().appended(), v.durability().mark());
         assert_eq!(mark, appended);
-        drop(v.close_begin(h).unwrap());
+        drop(v.release(h).unwrap());
         assert_eq!(v.durability().appended(), appended.next());
         assert_eq!(v.durability().mark(), mark, "an fsync at the close's start");
         drop(v);

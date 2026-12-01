@@ -215,6 +215,7 @@ dependencies = [
  "agentfs-contracts",
  "agentfs-engine",
  "agentfs-failpoints",
+ "agentfs-forms",
  "agentfs-git",
  "agentfs-lines",
  "agentfs-os",
@@ -357,6 +358,7 @@ name = "agentfs-rules"
 version = "0.1.0"
 dependencies = [
  "agentfs-align",
+ "agentfs-contracts",
  "bstr",
  "gix-attributes",
  "gix-ignore",

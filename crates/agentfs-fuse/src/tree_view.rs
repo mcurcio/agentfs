@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::stale::{self, MountState};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::clients::{Access, Binding, FileOwner};
+use agentfs_contracts::forms::Serving;
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::parent_of;
 use agentfs_contracts::views::{MountOptions, MountPoint, ViewError, ViewId, Views};
@@ -42,7 +43,7 @@ use agentfs_engine::tree_actor::{
     Closing, Error, FileMap, Node, PathStep, Progress, Recording, RenameMode, SavePending, Saved,
     SetTime,
 };
-use agentfs_rules::{NewKind, PathFacts, Placement};
+use agentfs_rules::{NewKind, PathFacts};
 use fuser::*;
 use save_worker::SaveWorker;
 use untracked::{Untracked, is_untracked};
@@ -912,19 +913,21 @@ impl View {
         parent_untracked: bool,
         kind: NewKind,
     ) -> Result<Half> {
-        if !parent_untracked && v.node(path).is_ok() {
-            return Ok(Half::Tracked);
-        }
-        if parent_untracked || self.untracked.exists(path)? {
+        if parent_untracked {
             return Ok(Half::Untracked);
         }
+        let tracked = v.node(path).is_ok();
+        if !tracked && self.untracked.exists(path)? {
+            return Ok(Half::Untracked);
+        }
+        // The rules read these only for a new name.
         let facts = PathFacts {
             parent_untracked,
-            inside_repository: self.untracked.inside_repository(path)?,
+            inside_repository: !tracked && self.untracked.inside_repository(path)?,
         };
-        Ok(match self.session.rules().place(path, kind, facts) {
-            Placement::Tracked => Half::Tracked,
-            Placement::Untracked(_) => Half::Untracked,
+        Ok(match v.serving(path, kind, facts) {
+            Serving::Journal => Half::Tracked,
+            Serving::Untracked => Half::Untracked,
         })
     }
     /// A call that makes the name `name` in `parent` as a `kind`: run by

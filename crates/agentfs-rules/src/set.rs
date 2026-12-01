@@ -9,6 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use agentfs_contracts::forms::Form;
+
 use crate::operator::{AttrState, OperatorRules};
 
 /// The operator's rule files as read: `info/exclude` and `info/attributes`.
@@ -51,8 +53,10 @@ pub struct PathFacts {
 /// Where a new name lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
-    /// In the tree: recorded.
-    Tracked,
+    /// In the tree: recorded, with this form. Every tracked name is
+    /// [`Form::LINES`] until database groups; directories and links always
+    /// are.
+    Tracked(Form),
     /// In the tree's untracked area, for this reason.
     Untracked(Untracked),
 }
@@ -138,7 +142,7 @@ impl RuleSet {
     /// Where a new name lives. Judged in this order, first match wins: an
     /// untracked parent; a `.git` component; a FIFO or socket; `-agentfs`;
     /// inside a nested repository with [`Nested::Exclude`]; `info/exclude`;
-    /// else tracked. Pure and total.
+    /// else tracked, as [`Form::LINES`]. Pure and total.
     pub fn place(&self, path: &str, kind: NewKind, facts: PathFacts) -> Placement {
         let untracked = if facts.parent_untracked {
             Untracked::UnderUntrackedDir
@@ -153,7 +157,7 @@ impl RuleSet {
         } else if let Some(pattern) = self.operator.ignored(path, kind == NewKind::Dir) {
             Untracked::Ignored { pattern }
         } else {
-            return Placement::Tracked;
+            return Placement::Tracked(Form::LINES);
         };
         Placement::Untracked(untracked)
     }
@@ -289,10 +293,13 @@ mod tests {
                 pattern: "logs/".into()
             })
         );
-        assert_eq!(rules.place("logs", NewKind::File, NONE), Placement::Tracked);
+        assert_eq!(
+            rules.place("logs", NewKind::File, NONE),
+            Placement::Tracked(Form::LINES)
+        );
         assert_eq!(
             rules.place("notes.md", NewKind::File, NONE),
-            Placement::Tracked
+            Placement::Tracked(Form::LINES)
         );
     }
 
@@ -309,7 +316,7 @@ mod tests {
         for path in [".gitignore", "a/.github/x", "x.git", "git"] {
             assert_eq!(
                 rules.place(path, NewKind::File, NONE),
-                Placement::Tracked,
+                Placement::Tracked(Form::LINES),
                 "{path}"
             );
         }
@@ -328,7 +335,7 @@ mod tests {
         let working = RuleSet::build(&RuleTexts::default(), Nested::WorkingTree).unwrap();
         assert_eq!(
             working.place("repo/x", NewKind::File, inside),
-            Placement::Tracked
+            Placement::Tracked(Form::LINES)
         );
         assert_eq!(
             working.place("repo/.git", NewKind::Dir, inside),
@@ -353,9 +360,12 @@ mod tests {
         let rules = set("*.LOG\n", ".ENV -agentfs\n");
         assert_eq!(
             rules.place("a.log", NewKind::File, NONE),
-            Placement::Tracked
+            Placement::Tracked(Form::LINES)
         );
-        assert_eq!(rules.place(".env", NewKind::File, NONE), Placement::Tracked);
+        assert_eq!(
+            rules.place(".env", NewKind::File, NONE),
+            Placement::Tracked(Form::LINES)
+        );
         assert_eq!(
             rules.place(".ENV", NewKind::File, NONE),
             untracked(Untracked::NeverRecord)
@@ -419,7 +429,7 @@ mod tests {
         let rules = set("", "");
         assert_eq!(
             rules.place("a/b.log", NewKind::File, NONE),
-            Placement::Tracked
+            Placement::Tracked(Form::LINES)
         );
         assert!(!rules.never_records("a"));
     }

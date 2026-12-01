@@ -193,10 +193,16 @@ fn placed(rules: &agentfs_rules::RuleSet, layout: &[&str]) -> BTreeMap<String, b
                 inside_repository,
             };
             let tracked = if is_file {
-                rules.place(&name, NewKind::File, facts) == Placement::Tracked
+                matches!(
+                    rules.place(&name, NewKind::File, facts),
+                    Placement::Tracked(_)
+                )
             } else {
                 *dirs.entry(name.clone()).or_insert_with(|| {
-                    rules.place(&name, NewKind::Dir, facts) == Placement::Tracked
+                    matches!(
+                        rules.place(&name, NewKind::Dir, facts),
+                        Placement::Tracked(_)
+                    )
                 })
             };
             if is_file {

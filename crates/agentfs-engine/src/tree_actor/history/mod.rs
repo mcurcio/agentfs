@@ -23,6 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentfs_contracts::forms::Form;
 use agentfs_os::inherited_lock::InheritedLock;
 use git2::Oid;
 
@@ -95,6 +96,11 @@ pub(in crate::tree_actor) struct TreeMoved {
     /// Each identity whose file times the batch set, `None` for one it
     /// dropped.
     pub files: Vec<(u64, Option<super::Times>)>,
+    /// Each identity whose form the batch set, `None` for one now
+    /// [`Form::LINES`] or dropped. Skipped when empty, so a batch of lines
+    /// files keeps its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<(u64, Option<Form>)>,
 }
 
 impl TreeMoved {
@@ -130,6 +136,11 @@ impl TreeMoved {
                     .files
                     .into_iter()
                     .map(|(id, times)| (id, Some(times)))
+                    .collect();
+                moved.forms = locals
+                    .forms
+                    .into_iter()
+                    .map(|(id, form)| (id, Some(form)))
                     .collect();
             }
             (Some((was, was_objects)), Some((shape, objects))) => {
@@ -207,6 +218,13 @@ impl TreeMoved {
             if old != new {
                 self.files.push((id, new));
             }
+            let (old, new) = (
+                file_form(was, was_objects, id),
+                file_form(shape, objects, id),
+            );
+            if old != new {
+                self.forms.push((id, new));
+            }
         }
         Ok(())
     }
@@ -260,6 +278,12 @@ impl TreeMoved {
                 None => tree_locals.files.remove(id),
             };
         }
+        for (id, form) in &self.forms {
+            match form {
+                Some(form) => tree_locals.forms.insert(*id, *form),
+                None => tree_locals.forms.remove(id),
+            };
+        }
         Ok(())
     }
 }
@@ -288,6 +312,15 @@ fn file_times(
         .get(&id)
         .copied()
         .or_else(|| shape.times_of(*objects.get(&id)?).copied())
+}
+
+/// The form [`Shape::locals`] keeps for identity `id`: its named file's,
+/// where it is not [`Form::LINES`] (an object with no name is lines until
+/// its first name).
+fn file_form(shape: &Shape, objects: &Objects, id: u64) -> Option<Form> {
+    shape
+        .form_of(*objects.get(&id)?)
+        .filter(|form| !form.is_lines())
 }
 
 // What is lost of any pointer's commit, tree and blobs refuses to serve. The

@@ -349,8 +349,9 @@ bytes of `info/exclude` and `info/attributes` and refuses a rule tree volumes do
 not build (`RulesError::NotBuilt` for an `agentfs.<name>` attribute or
 `filter=lfs`, `RulesError::BadValue` for `agentfs=<value>`, each with its line).
 `place(path, kind, PathFacts { parent_untracked, inside_repository })` answers
-`Placement::Tracked` or `Placement::Untracked(reason)` for a new name, the
-built-ins first; `never_records(path)` says whether `-agentfs` marks it.
+`Placement::Tracked(form)` or `Placement::Untracked(reason)` for a new name,
+the built-ins first (every tracked name, directories and links included, is
+`Form::LINES` today: [forms](forms.md)); `never_records(path)` says whether `-agentfs` marks it.
 `OperatorRules` is the operator layer alone: `ignored(path, is_dir)` gives the
 `info/exclude` pattern that excludes a new path and `attributes(path)` what
 `info/attributes` sets ([trees](../trees.md#rules-and-the-untracked-area)).
@@ -363,7 +364,14 @@ that makes a name (`write_open` with a create, `mkdir`, `symlink`,
 `first_link`, and `rename` onto a name with no entry) refuses one the rules
 place untracked with `Error::Untracked { path, reason }` (`EXDEV`), before
 anything is journaled; a name that is not git-safe is refused first, as
-`Error::Name`. Rules decide only for new names: a path with an entry stays
+`Error::Name`. A name the rules track keeps the form they answered for its
+life: the shape holds it per object, a create, a first link and a replace
+record it (skipped where it is `Form::LINES`, so their bytes are today's),
+and the checkpoint and built log keep each file's that is not. A view never
+sees a form: `SessionGuard::serving(path, kind, facts)` answers where a
+name's bytes are served (`Serving::Journal` for a tracked entry or a name the
+rules track, `Serving::Untracked` for one they place in the untracked area),
+and the FUSE view routes each call by that alone. Rules decide only for new names: a path with an entry stays
 recorded, except that an open moves each tracked file or link `-agentfs` now
 marks into its tree's untracked area and records its unlink as writer `agentfs`
 (placed first, so a crash between the two places it again at the next open).
@@ -417,10 +425,21 @@ once a journal fsync has failed, never that fsync's own error. `durable_all`
 blocks the caller until every record so far is durable: what a view waits for
 before a change outside the journal destroys bytes a record carries.
 
+Every wait for the disk takes a receipt, `tree_actor::Recorded`: proof the
+journal appended through a record, minted only by the journal (an append,
+`Durability::last()`, its readers). `Durability::make_durable(through)` and
+the deferred waits take one; `TreeActor::durable_through(open)`, which an
+FSYNC, an `msync(MS_SYNC)` and an `O_SYNC` write wait on, asks the triggers
+and gives the receipt of every record appended so far, so a chmod or a
+`futimens` of the file is covered; FSYNCDIR and a read-only descriptor's
+fsync wait on `Durability::last()` ([forms](forms.md#the-receipt)).
+
 A RELEASE goes in two halves ([pending saves](../trees.md#pending-saves)).
 `TreeSession::start_close(handle)` begins the close under the lock and gives a
 `tree_actor::Closing`: `Saved(saved)` when it saved at once, or
-`Decide(SaveToDecide)`, a pending save. `SaveToDecide::finish()` decides it with
+`Decide(SaveToDecide)`, a pending save. Every close (`close`, `close_with`,
+`start_close_with`, recovery's) begins by asking the file's trigger and
+recording what it answers ([forms](forms.md#the-one-asker)). `SaveToDecide::finish()` decides it with
 the lock released and lands it under the lock, after any earlier-begun save of
 the same file; dropped unfinished, a panic included, it stays pending as a failed
 close (counted in `failed_saves`). `close(handle)` and `Recording::close_with` are

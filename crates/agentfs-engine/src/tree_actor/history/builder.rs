@@ -770,7 +770,9 @@ impl BuildState {
                 let id = tree.parse::<TreeId>()?;
                 self.tree_mut(id)?.shape.apply(change, event, at_ns)?;
             }
-            Change::Link { tree, object, path } => {
+            Change::Link {
+                tree, object, path, ..
+            } => {
                 let id = tree.parse::<TreeId>()?;
                 let t = self.tree_mut(id)?;
                 let keys = t.shape.apply(change, event, at_ns)?;
@@ -1512,11 +1514,12 @@ impl Builder {
             let keep = self.built_log.entries_after(checkpointed)?;
             self.built_log.rewrite(&keep)?;
         }
-        let through = self.durability.appended();
+        let last = self.durability.last();
+        let through = last.record();
         #[cfg(test)]
         self.history.batch_read(Some(through));
         self.durability
-            .make_durable(through)
+            .make_durable(last)
             .map_err(|e| BuildError::Io(e.errno()))?;
         let (frames, offset) = self
             .reader

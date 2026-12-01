@@ -11,8 +11,8 @@
 //!
 //! See docs/target-architecture/future/storage-forms.md.
 //!
-//! Skeleton: each body marked `unimplemented!` names the slice that fills it
-//! (`.claude/handoff/forms-pages.md`).
+//! Skeleton: each body still marked `unimplemented!` names the slice that
+//! fills it (`.claude/handoff/forms-pages.md`).
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
