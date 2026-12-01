@@ -485,6 +485,9 @@ pub struct TreeActor {
     /// Each key's last touching step, kept while its tree's queue holds an
     /// entry ([`takes`]).
     touched: takes::Touched,
+    /// Each tree's shape and objects as its last take classified them: what
+    /// the next take's classification moves forward from ([`takes`]).
+    take_objects: takes::TakeObjects,
     /// The operator's rules, read once at open: where each new name lives.
     rules: Arc<agentfs_rules::RuleSet>,
     /// Each tree's untracked area and its hold.
@@ -1192,6 +1195,7 @@ impl TreeActor {
             changed: Vec::new(),
             heads: BTreeMap::new(),
             touched: BTreeMap::new(),
+            take_objects: BTreeMap::new(),
             rules,
             areas: untracked::Areas::new(&root),
             verification,
@@ -1924,7 +1928,7 @@ impl TreeActor {
     /// let go at that build even if no step follows (docs/trees.md, "History
     /// trails the files").
     fn rebuild(&mut self) {
-        let Some((through, built)) = self.history.built_trees(self.rebuilt) else {
+        let Some((through, built, objects)) = self.history.built_trees(self.rebuilt) else {
             return;
         };
         let _kind = stages::section(stages::Hold::CatchUp);
@@ -1940,6 +1944,7 @@ impl TreeActor {
             left |= saved.overlay_bytes() > 0;
         }
         self.history.defer_drops(retired);
+        takes::rebase_take_objects(&mut self.take_objects, &self.trees, &built, &objects);
         self.rebuilt = through;
         if left && last.get() > through.get() {
             self.history.want_through(RecordNo::new(last.get()));

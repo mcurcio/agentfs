@@ -252,3 +252,33 @@ fn a_failed_take_is_counted_named_and_cleared() {
         assert_eq!(counts(&v), (0, 2, 0, 2), "{point}");
     }
 }
+
+/// A failing sync's entry stops failing when a later take of it lands only
+/// its prefix (cut short by an open file, the entry still queued): the
+/// failure is the entry's, and a take of it clears it.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_sync_is_cleared_by_a_take_cut_short() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    put(&mut v, ROOT, "a", b"a0\n");
+    put(&mut v, ROOT, "b", b"b0\n");
+    let fork = rowless_fork(&mut v);
+    let held = v.write_open(fork, "a", &writer("holder"), None).unwrap();
+    put(&mut v, ROOT, "b", b"b1\n");
+    put(&mut v, ROOT, "a", b"a1\n");
+    v.settle().unwrap();
+    let guard = agentfs_failpoints::configure("tree.take_decide=error@*").unwrap();
+    assert!(v.take_next(fork).is_err());
+    assert_eq!(counts(&v), (1, 1, 1, 1));
+    drop(guard);
+    assert_eq!(v.take_next(fork).unwrap(), Took::Taken);
+    assert_eq!(v.read(fork, "b").unwrap(), b"b1\n");
+    assert_eq!(v.read(fork, "a").unwrap(), b"a0\n");
+    assert!(v.queued().contains(&fork), "cut short: the entry stays");
+    assert_eq!(counts(&v), (0, 1, 0, 1));
+    v.close(held).unwrap();
+    drain(&mut v);
+    assert_eq!(v.read(fork, "a").unwrap(), b"a1\n");
+    assert_eq!(counts(&v), (0, 1, 0, 1));
+}

@@ -44,11 +44,21 @@ pub(in crate::tree_actor) type Objects = imbl::OrdMap<u64, u64>;
 
 /// The object each named file of `shape` is on, by identity.
 pub(in crate::tree_actor) fn objects_of(shape: &Shape) -> Result<Objects> {
+    #[cfg(test)]
+    VISITS.with(|visits| visits.set(visits.get() + 1));
     shape
         .names
         .values()
         .map(|object| Ok((shape.identity_of(*object).ok_or(Error::Format)?.0, *object)))
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread visited a whole tree's names
+    /// ([`objects_of`]): the unit tests' check that a take costs its own
+    /// changes.
+    pub(in crate::tree_actor) static VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`objects_of`] `after`, from `objects`, those of `before`, which `after`

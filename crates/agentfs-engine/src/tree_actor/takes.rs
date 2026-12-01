@@ -555,7 +555,7 @@ impl TreeActor {
         let whole = take.whole;
         // Each file the tree lacks on this step's own numbers, in the record:
         // the actor, its replay and the builder read one number.
-        let held = history::objects_of(&self.tree(tree)?.shape)?;
+        let held = self.held_objects(tree)?;
         let change = Change::Take {
             tree: tree.to_string(),
             take: Box::new(take.numbered(event, &held)?),
@@ -614,6 +614,64 @@ impl TreeActor {
         }
         self.after_step();
         Ok(event)
+    }
+}
+
+impl TreeActor {
+    /// The object each named file of `tree` is on now, by identity: the
+    /// tree's shape under the lock is the one judge
+    /// ([`TakeRecord::numbered`]). Moved forward
+    /// ([`history::objects_after`]) from the builder's at the built point the
+    /// actor's shape rests on, or from the shape the tree's last take
+    /// classified against since, so a take costs what its tree changed since,
+    /// never every name; a tree no batch has moved since open visits its
+    /// names once.
+    fn held_objects(&mut self, tree: TreeId) -> Result<history::Objects> {
+        let shape = self.tree(tree)?.shape.clone();
+        let objects = match self.take_objects.get(&tree) {
+            Some((before, objects)) => history::objects_after(before, objects, &shape)?,
+            None => history::objects_of(&shape)?,
+        };
+        // The unit tests' check, at every take: moved forward, the map is
+        // the shape's.
+        #[cfg(test)]
+        {
+            let visits = history::VISITS.with(std::cell::Cell::get);
+            assert!(
+                history::objects_of(&shape).is_ok_and(|all| all == objects),
+                "{tree}: the objects moved forward disagree with its tree's"
+            );
+            history::VISITS.with(|v| v.set(visits));
+        }
+        let trees = &self.trees;
+        self.take_objects.retain(|t, _| trees.contains_key(t));
+        self.take_objects.insert(tree, (shape, objects.clone()));
+        Ok(objects)
+    }
+}
+
+/// Each tree's shape as its last take classified against, and the object of
+/// each named file there, by identity: where [`TreeActor::held_objects`]
+/// moves forward from. Exact for any pair of shapes, and O(changes) between
+/// two that share their maps' nodes, as a tree's shapes do.
+pub(in crate::tree_actor) type TakeObjects =
+    BTreeMap<TreeId, (super::tree::Shape, history::Objects)>;
+
+/// At a new built point, each saved tree's take objects become the
+/// builder's there, which its shape now rests on ([`TakeObjects`]): its
+/// trees and their object numbers, published together. A tree without
+/// published numbers, or no longer saved, has none.
+pub(in crate::tree_actor) fn rebase_take_objects(
+    take_objects: &mut TakeObjects,
+    trees: &BTreeMap<TreeId, super::tree::SavedTree>,
+    built: &imbl::OrdMap<TreeId, super::tree::Tree>,
+    objects: &history::built::BuiltObjects,
+) {
+    take_objects.clear();
+    for tree in trees.keys() {
+        if let (Some(t), Some(objects)) = (built.get(tree), objects.get(tree)) {
+            take_objects.insert(*tree, (t.shape.clone(), objects.clone()));
+        }
     }
 }
 
@@ -741,6 +799,35 @@ mod tests {
             .map(|c| format!("{c:?}"))
             .collect();
         (commit.tree, collisions)
+    }
+
+    /// A take classifies its files against the receiving tree's objects
+    /// moved forward from the built point, never by visiting every name of
+    /// the tree under the lock: a landing in a large root costs its own size.
+    #[test]
+    fn a_landing_never_visits_every_name_of_its_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        for i in 0..64 {
+            put(&mut v, ROOT, &format!("f{i}"), b"x\n");
+        }
+        let fork = rowless_fork(&mut v);
+        put(&mut v, fork, "f3", b"fork\n");
+        put(&mut v, fork, "new", b"new\n");
+        v.settle().unwrap();
+        // Saves since the built point: the overlay the classification moves over.
+        put(&mut v, ROOT, "f9", b"root\n");
+        history::VISITS.with(|visits| visits.set(0));
+        // Each of the fork's saves lands as its own take.
+        let mut taken = 0;
+        while v.take_next(ROOT).unwrap() == Took::Taken {
+            taken += 1;
+            assert_eq!(history::VISITS.with(std::cell::Cell::get), 0);
+        }
+        assert!(taken >= 2, "{taken}");
+        assert_eq!(v.read(ROOT, "f3").unwrap(), b"fork\n");
+        assert_eq!(v.read(ROOT, "new").unwrap(), b"new\n");
+        assert_eq!(v.read(ROOT, "f9").unwrap(), b"root\n");
     }
 
     #[test]

@@ -1237,15 +1237,16 @@ impl History {
         }
     }
 
-    /// The builder's trees at the built point, with the point, once the
-    /// built point is past `since`: shared, O(1).
+    /// The builder's trees at the built point, with the point and each
+    /// tree's object numbers there (a tree no batch has moved since open has
+    /// none), once the built point is past `since`: shared, O(1).
     pub(in crate::tree_actor) fn built_trees(
         &self,
         since: RecordNo,
-    ) -> Option<(RecordNo, imbl::OrdMap<TreeId, Tree>)> {
+    ) -> Option<(RecordNo, imbl::OrdMap<TreeId, Tree>, BuiltObjects)> {
         let state = self.state();
         let trees = state.trees.as_ref().filter(|_| state.built > since)?;
-        Some((state.built, trees.clone()))
+        Some((state.built, trees.clone(), state.objects.clone()))
     }
 
     /// Each tree's lag, the oldest unbuilt step's age and the builder's health.
