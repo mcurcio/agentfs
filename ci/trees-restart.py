@@ -4,9 +4,11 @@
 Usage: trees-restart.py AGENTFS_BIN STATE MOUNT. Plain FUSE ends the connection
 with its server, so an old handle's later writes fail, the file holds what
 returned before the kill, saved once, and a file replaced through the new mount
-stays unchanged. Each wait is on the host's pid or the mount it makes.
+stays unchanged. Each wait is on the host's pid, the mount it makes or the
+state area's lease.
 """
 import errno
+import fcntl
 import mmap
 import os
 from pathlib import Path
@@ -36,6 +38,21 @@ def mount(binary, state, root, log):
             raise SystemExit(f"the view host exited {host.returncode} before mounting")
         time.sleep(0.1)
     raise SystemExit("the mount did not appear")
+
+
+def killed(host, state):
+    """Kills the view host with SIGKILL, as a crash does, and returns once it
+    is over: reaped, and the lease of its state area free. A killed host's git
+    children hold the lease until their parent-death signal ends them, so a
+    mount before that exits 75. Taking the lease, blocking, is the event that
+    every holder is gone; it is let go at once (docs/library/engine.md;
+    TreeStateArea::wait_for_lease is the library's same wait,
+    ci/tree-git-test-lib.sh's tree_lease_free the shell's)."""
+    host.send_signal(signal.SIGKILL)
+    check("the view host's exit after SIGKILL", host.wait(), -signal.SIGKILL)
+    with open(state / "actor.lock", "rb") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        fcntl.flock(lease, fcntl.LOCK_UN)
 
 
 def check(name, observed, expected):
@@ -98,8 +115,7 @@ def main():
     (root / "replaced-before.new").write_bytes(b"replacement before the kill")
     os.rename(root / "replaced-before.new", replaced)
 
-    host.send_signal(signal.SIGKILL)
-    host.wait()
+    killed(host, state)
     write_fails("the old handle's write after the kill", fd)
     subprocess.check_call(["fusermount3", "-uz", str(root)])
     host = mount(binary, state, root, log)

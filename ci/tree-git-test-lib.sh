@@ -108,23 +108,23 @@ tree_wait_exit() {
   return 124
 }
 
-# tree_kill_mount PID LOG MOUNTPOINT...: kills PID, an agentfs mount and a
-# child of this shell, with SIGKILL, as a crash does, and unmounts what it
-# left. Before the kill it fails loudly, printing LOG and /proc/self/mounts,
-# unless PID is alive (not a zombie) and every MOUNTPOINT is still mounted: a
-# mount that ended by itself is a product bug to find, not a step to skip.
-# The exit must then be the kill's (137): one that takes the bound is a
-# failure too. Then tree_unmount_dead.
+# tree_kill_mount PID LOG STATE MOUNTPOINT...: kills PID, an agentfs mount
+# of the state area STATE and a child of this shell, with SIGKILL, as a crash
+# does, then tree_killed. Before the kill it fails loudly, printing LOG and
+# /proc/self/mounts, unless PID is alive (not a zombie) and every MOUNTPOINT is
+# still mounted: a mount that ended by itself is a product bug to find, not a
+# step to skip.
 tree_kill_mount() {
-  local pid=$1 log=$2 state status=0 m
+  [ $# -ge 4 ] || { echo 'usage: tree_kill_mount PID LOG STATE MOUNTPOINT...' >&2; return 2; }
+  local pid=$1 log=$2 stat m
   shift 2
-  state=$(ps -o stat= -p "$pid" 2>/dev/null || true)
-  if [ -z "$state" ] || [[ $state == Z* ]]; then
-    echo "agentfs $pid ended before its kill (state '$state')" >&2
+  stat=$(ps -o stat= -p "$pid" 2>/dev/null || true)
+  if [ -z "$stat" ] || [[ $stat == Z* ]]; then
+    echo "agentfs $pid ended before its kill (state '$stat')" >&2
     cat "$log" /proc/self/mounts >&2
     return 1
   fi
-  for m in "$@"; do
+  for m in "${@:2}"; do
     if ! mountpoint -q "$m"; then
       echo "$m was no longer mounted before agentfs $pid's kill" >&2
       cat "$log" /proc/self/mounts >&2
@@ -132,13 +132,57 @@ tree_kill_mount() {
     fi
   done
   kill -KILL "$pid"
+  tree_killed "$pid" "$log" "$@"
+}
+
+# tree_killed PID LOG STATE [MOUNTPOINT...]: returns once an agentfs killed
+# with SIGKILL is over, by tree_kill_mount or by its own failpoint (`=kill`):
+# PID, a child of this shell, exited with the kill's status (137), its
+# MOUNTPOINTs are unmounted (tree_unmount_dead) and the lease of its state area
+# STATE is free (tree_lease_free). Else it fails loudly, printing LOG: an exit
+# that takes the bound, or any other status, is a failure. The one way a
+# script ends a kill: a restart before the lease is free exits 75, and
+# crates/agentfs-repo's ci checks keep 137 and the lease out of every other
+# ci script.
+tree_killed() {
+  [ $# -ge 3 ] || { echo 'usage: tree_killed PID LOG STATE [MOUNTPOINT...]' >&2; return 2; }
+  local pid=$1 log=$2 state=$3 status=0
+  shift 3
   tree_wait_exit "$pid" 60 || status=$?
   if [ "$status" != 137 ]; then
-    echo "agentfs $pid exited with status $status after SIGKILL, not 137" >&2
+    echo "agentfs $pid exited with status $status, not SIGKILL's 137" >&2
     cat "$log" >&2
     return 1
   fi
-  tree_unmount_dead "$@"
+  tree_unmount_dead "$@" || return 1
+  tree_lease_free "$state"
+}
+
+# tree_lease_free STATE: returns once no process holds the lease of the state
+# area STATE, its actor.lock. Taking it, blocking, is the event that every
+# holder is gone: a killed agentfs's git children hold it until their
+# parent-death signal ends them, which an uninterruptible fsync delays
+# (docs/library/engine.md; TreeStateArea::wait_for_lease is the library's same
+# wait, which the CSI driver's supervisor makes). The bound (120 s) only ends a
+# hang: past it this fails, naming every process that holds the lease.
+tree_lease_free() {
+  local lock fd pid seen=' ' status=0
+  lock=$(realpath "$1")/actor.lock || return 1
+  flock -E 124 -w 120 "$lock" true || status=$?
+  [ "$status" != 0 ] || return 0
+  if [ "$status" != 124 ]; then
+    echo "flock of $lock failed with status $status" >&2
+    return 1
+  fi
+  echo "the lease $lock is still held after 120s, by:" >&2
+  for fd in /proc/[0-9]*/fd/*; do
+    [ "$(readlink "$fd" 2>/dev/null)" = "$lock" ] || continue
+    pid=${fd#/proc/}; pid=${pid%%/*}
+    [[ $seen == *" $pid "* ]] && continue
+    seen+="$pid "
+    echo "  pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null)), state $(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)" >&2
+  done
+  return 1
 }
 
 # tree_unmount_dead MOUNTPOINT...: after a mount's agentfs died, unmounts each

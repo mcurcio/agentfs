@@ -169,6 +169,8 @@ for _ in $(seq 1 200); do
 done
 test -f "$work/ack"
 # A database written when the view host dies: the next fork copies it as left.
+# The log exists before the job, so the wait below never greps a missing file.
+: >"$work/writer.log"
 python3 ci/trees-untracked.py writer "$work/main/busy.db" >"$work/writer.log" 2>&1 &
 writer=$!
 for _ in $(seq 1 200); do
@@ -177,7 +179,7 @@ for _ in $(seq 1 200); do
     sleep 0.1
 done
 grep -q writing "$work/writer.log"
-tree_kill_mount "$pid" "$work/mount.log" "$work/main" "$work/fork"
+tree_kill_mount "$pid" "$work/mount.log" "$work/state" "$work/main" "$work/fork"
 pid=
 kill "$client"
 wait "$client" 2>/dev/null || true
@@ -196,7 +198,7 @@ start
 # touch and touch -d set a file's times and build no commit: after a kill and
 # the next init's build, the head has not moved, and the times survive.
 "${as_root[@]}" python3 ci/trees-posix.py touch "$work/main"
-tree_kill_mount "$pid" "$work/mount.log" "$work/main" "$work/fork"
+tree_kill_mount "$pid" "$work/mount.log" "$work/state" "$work/main" "$work/fork"
 pid=
 "$bin" --state "$work/state" init --volume t
 test "$(git --git-dir="$work/state/history.git" rev-parse root)" = "$head"

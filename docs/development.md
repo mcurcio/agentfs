@@ -691,3 +691,17 @@ evidence. CI scripts judge the build:
   when the daemon ended before the kill, exits other than by the kill, or
   left no mount entry, and `tree_wait_exit`'s message and status are never
   hidden.
+- **A killed agentfs is over only when its lease is free.** Its git children
+  hold the state area's lease until their parent-death signal ends them,
+  which an uninterruptible fsync delays, so a restart as soon as the killed
+  process is reaped can exit 75 (the [engine](library/engine.md)). A script
+  ends every kill with `tree_kill_mount PID LOG STATE MOUNTPOINT...`, or
+  `tree_killed PID LOG STATE [MOUNTPOINT...]` after a failpoint's own kill:
+  both wait for the exit (137), unmount, and block on the lease
+  (`tree_lease_free`, the shell's `TreeStateArea::wait_for_lease`), naming
+  each process that still holds it when its bound runs out. A test
+  (`ci_kills_end_with_the_lease_free`) refuses a status compared with 137,
+  the lease named, or a SIGKILL sent by hand outside
+  `ci/tree-git-test-lib.sh`, but for the targets it lists that are no
+  agentfs the script restarts; a Python script that sends SIGKILL waits on
+  the lease itself, as `ci/trees-restart.py` does.
