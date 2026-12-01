@@ -878,8 +878,8 @@ the retry, which locks with `TreeSession::lock_retrying` and the first refusal, 
 it waits only for the saves begun before that refusal; a setattr retries only what it has not done, so its metadata step is
 not made twice. A move out whose unlink is refused after it placed its copy is
 retried whole, replacing that copy.
-A thread joins each view's session, drains its save worker, then sends
-`HostEvent::ViewEnded`; `Landed` follows each landed take,
+A thread joins each view's session, drains its save worker, waits for every
+member call the view queued, then sends `HostEvent::ViewEnded`; `Landed` follows each landed take,
 after its pages were dropped. `close` is a lazy unmount (`stale::detach`),
 idempotent. `wait`, after every view ended, joins the workers and fails when
 the actor stopped.
@@ -944,6 +944,35 @@ call to one half in `tree_view`, with the untracked half in
   directory with untracked entries is not empty (`ENOTEMPTY`), and its `rmdir`
   removes its empty container. `fsyncdir` makes the area's directory durable
   as well.
+- **Members** (`tree_view/members.rs`; [trees](../trees.md#members-and-points)).
+  A name `SessionGuard::is_member` answers for is a member's, present or
+  free, before the tracked half and the area are asked; a group-form name it
+  does not answer for (a group not adoptable) is untracked. A member is the
+  area's file and has an area inode. Every call that changes a member or may
+  make its point is queued with `TreeSession::member_then` on its group's
+  `tree-group` worker and answered from the job: `create` and a regular
+  file's `mknod` (`MemberCall::create`; a taken name without `O_EXCL` opened
+  instead), a write-open (`opened`, then the area's descriptor; `O_TRUNC`
+  reported as `truncating(0)`, `ftruncate`, `truncated(0)`), `write`
+  (`writing`, `pwrite`, and for an `O_SYNC` or `O_DSYNC` open `fdatasync`
+  and `synced`), a setattr with a size (`truncating`, the area's setattr,
+  `truncated`; a path truncate opens and closes its own), `fsync` (the
+  descriptor's `fsync` or `fdatasync`, `synced`), `release` (`closed`),
+  `unlink` (`MemberCall::unlink`) and a rename of a member onto a member's
+  name (`MemberCall::rename`, `RENAME_NOREPLACE` judged with both groups
+  held). None stands behind the lag gate: the call holds its group's lag.
+  A call that reports `synced` drops its call before it asks
+  `TreeSession::durable_all_then`, which answers. A refused `member_then`
+  is answered on the view's thread (`EINVAL` for a name of no group or of a
+  group not adoptable, `EIO` once stopped). Reads, `getattr`, `lookup`,
+  `readdir`, a read-only open, FLUSH and a setattr without a size stay on
+  the view's thread. A member's open is queued by its inode's current path,
+  else, once an unlink left it none, by the name it was opened at. A rename
+  of a member onto any other name or of another file onto a member's name,
+  and a hard link of or onto a member, answer `EXDEV`; a directory, a link,
+  a FIFO or a socket at a member's name `EINVAL`. In a job the lock order is
+  the group's gates, the actor, then the view's handles: no member call's
+  report is made under the view's handles.
 
 The views use zero entry and attribute TTLs and direct I/O. Read-only
 descriptors keep saved bytes; writable ones read their own calls and the

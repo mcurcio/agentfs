@@ -15,8 +15,11 @@
 //! is merged into each directory, overlayfs-style: a tracked entry wins its
 //! name, and a new name goes where the operator's rules place it. The
 //! untracked half is plain passthrough on real files (`untracked`); this
-//! module routes each call to one half or the other.
+//! module routes each call to one half or the other. A database group's
+//! members are files of the area whose changing calls run on their group's
+//! worker (`members`; docs/trees.md, "Members and points").
 
+mod members;
 mod save_worker;
 mod untracked;
 
@@ -45,6 +48,7 @@ use agentfs_engine::tree_actor::{
 };
 use agentfs_rules::{NewKind, PathFacts};
 use fuser::*;
+use members::MemberJobs;
 use save_worker::SaveWorker;
 use untracked::{Untracked, is_untracked};
 
@@ -345,8 +349,10 @@ impl Views for ViewHost {
             .map_err(|e| ViewError::MountFailed(e.errno()))?;
         let give = crate::privileges::Privileges::current().can_chown_new();
         let saves = Arc::new(SaveWorker::start(tree).map_err(errno)?);
+        let members = Arc::new(MemberJobs::default());
         let view = View {
             saves: Arc::clone(&saves),
+            members: Arc::clone(&members),
             session,
             handles: Arc::new(Mutex::new(Handles {
                 next: 1,
@@ -395,9 +401,7 @@ impl Views for ViewHost {
                 if let Err(e) = mounted.join() {
                     eprintln!("tree ViewFailed: tree={tree}: {e}");
                 }
-                // Every RELEASE was begun; their saves land before the
-                // client's end, which `ViewEnded` leads to.
-                saves.drain();
+                drain_view(&saves, &members);
                 if stacked {
                     // The stale layers this view was stacked over.
                     match stale::detach_stale_layers(&at, stale::STALE_LAYERS) {
@@ -471,6 +475,14 @@ fn take_worker(
         }
         epoch = recording.wait_for_work(epoch);
     }
+}
+
+/// What a view's thread waits for once its session ended: every RELEASE
+/// was begun, and their saves land and every member call it queued runs
+/// before the client's end, which `HostEvent::ViewEnded` leads to.
+fn drain_view(saves: &SaveWorker, members: &MemberJobs) {
+    saves.drain();
+    members.wait();
 }
 
 /// Each file carries `seq`, one more than the last: a reader that saw `n`
@@ -581,6 +593,9 @@ struct View {
     /// The view's save worker: it decides and lands the saves its RELEASEs
     /// began, so this view's request thread never waits for a save.
     saves: Arc<SaveWorker>,
+    /// The member calls this view queued on their groups' workers: its end
+    /// waits for them.
+    members: Arc<MemberJobs>,
     handles: Arc<Mutex<Handles>>,
     /// The tree's untracked half.
     untracked: Arc<Untracked>,
@@ -612,6 +627,20 @@ enum Open {
     /// An open of an untracked file: its descriptor in the area, read and
     /// written with no lock held.
     Untracked(AreaOpen),
+    /// A write-open of a database group's member: its descriptor in the
+    /// area, read here and written on its group's worker, and the
+    /// engine's handle its calls report through (docs/trees.md, "Members
+    /// and points").
+    Member {
+        area: AreaOpen,
+        handle: u64,
+        /// `O_SYNC` or `O_DSYNC`: each write is synced and reported, and
+        /// answered once durable.
+        sync: bool,
+        /// The name it was opened at: its calls' group once an unlink
+        /// while open has left its inode no path.
+        name: String,
+    },
 }
 
 /// An open of an untracked file.
@@ -628,7 +657,7 @@ struct AreaOpen {
 fn open_handle(open: &Open) -> Option<u64> {
     match open {
         Open::Write { handle, .. } => Some(*handle),
-        Open::Read(_) | Open::Untracked(_) => None,
+        Open::Read(_) | Open::Untracked(_) | Open::Member { .. } => None,
     }
 }
 
@@ -685,6 +714,19 @@ fn area_kind(kind: FileType) -> NewKind {
 enum Half {
     Tracked,
     Untracked,
+    /// A name of a database group's member, present or free
+    /// (`SessionGuard::is_member`): its calls run on the group's worker.
+    Member,
+}
+
+/// Where a new name goes ([`View::untracked_new`]).
+enum New<T> {
+    /// Made in the untracked half: its answer.
+    Made(Result<T>),
+    /// The tracked half's: the caller's gated call.
+    Tracked,
+    /// A member's name, as a tree path: the caller's member call.
+    Member(String),
 }
 
 /// What a rename did.
@@ -698,6 +740,11 @@ enum Moved {
     /// name was then refused for a save begun meanwhile: the whole rename
     /// is retried once it has landed, replacing the area's copy.
     Replaced(SavePending),
+    /// A retry found a member's move: made by the group's call.
+    Member {
+        from: String,
+        to: String,
+    },
 }
 
 /// What a rename does (docs/trees.md, "Moves across the halves").
@@ -715,6 +762,9 @@ enum Move {
     ImportLink,
     /// Within the area.
     Untracked,
+    /// A member onto a member's name: the group's call
+    /// (`MemberCall::rename`).
+    Member,
 }
 
 /// `dir`'s entry `name` as a tree path (`dir` `""` for the root).
@@ -793,6 +843,36 @@ fn sync_flags(flags: i32) -> bool {
     flags & (libc::O_SYNC | libc::O_DSYNC) != 0
 }
 
+/// A CREATE's answer from whichever thread the call ends on.
+fn answer_created(reply: ReplyCreate) -> impl FnOnce(Result<(u64, FileAttr)>) + Send + 'static {
+    move |result| match result {
+        Ok((fh, attr)) => reply.created(
+            &TTL,
+            &attr,
+            Generation(0),
+            FileHandle(fh),
+            FopenFlags::FOPEN_DIRECT_IO,
+        ),
+        Err(e) => reply.error(e),
+    }
+}
+
+/// An entry's answer (MKNOD) from whichever thread the call ends on.
+fn answer_entry(reply: ReplyEntry) -> impl FnOnce(Result<FileAttr>) + Send + 'static {
+    move |result| match result {
+        Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+        Err(e) => reply.error(e),
+    }
+}
+
+/// An empty reply's answer from whichever thread the call ends on.
+fn answer_unit(reply: ReplyEmpty) -> impl FnOnce(Result<()>) + Send + 'static {
+    move |result| match result {
+        Ok(()) => reply.ok(),
+        Err(e) => reply.error(e),
+    }
+}
+
 /// An FSYNC, FSYNCDIR or `O_SYNC` write answered once its records are durable, from
 /// whichever thread the durability wait ends on.
 fn answer_empty(reply: ReplyEmpty) -> agentfs_engine::tree_actor::Then {
@@ -843,12 +923,18 @@ impl View {
     /// whichever thread that wait ends on.
     fn write_then(
         &self,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         data: &[u8],
         write_flags: WriteFlags,
         then: Box<dyn FnOnce(Result<u32>) + Send>,
     ) {
+        match self.member_fd(fh.0) {
+            Ok(Some(_)) => return self.member_write(ino, fh.0, offset, data, write_flags, then),
+            Ok(None) => {}
+            Err(e) => return then(Err(e)),
+        }
         match self.untracked_fd(fh) {
             Ok(Some(open)) => {
                 if open.moved {
@@ -915,9 +1001,10 @@ impl View {
             Ok((self.path(v, ino)?, false))
         }
     }
-    /// Where `path`, in a directory untracked or not, lives: a tracked entry
-    /// wins its name, then an entry of the area; a new name goes where the
-    /// rules place it as a `kind`.
+    /// Where `path`, in a directory untracked or not, lives: a member's
+    /// name is a member's, present or free; then a tracked entry wins its
+    /// name, then an entry of the area; a new name goes where the rules
+    /// place it as a `kind`.
     fn half(
         &self,
         v: &SessionGuard<'_>,
@@ -927,6 +1014,9 @@ impl View {
     ) -> Result<Half> {
         if parent_untracked {
             return Ok(Half::Untracked);
+        }
+        if v.is_member(path) {
+            return Ok(Half::Member);
         }
         let tracked = v.node(path).is_ok();
         if !tracked && self.untracked.exists(path)? {
@@ -939,22 +1029,22 @@ impl View {
         };
         Ok(match v.serving(path, kind, facts) {
             Serving::Journal => Half::Tracked,
-            Serving::Untracked => Half::Untracked,
-            // A member's reported calls are not built, and Rules place no
-            // member yet.
-            Serving::Reported => return Err(Errno::EINVAL),
+            // A name of a group that is not adoptable: an untracked file.
+            Serving::Untracked | Serving::Reported => Half::Untracked,
         })
     }
     /// A call that makes the name `name` in `parent` as a `kind`: run by
     /// `make` under the actor's lock when it is untracked (never gated);
-    /// `None` when it is tracked, for the caller's gated call.
+    /// [`New::Tracked`] for the caller's gated call; [`New::Member`] for a
+    /// member's name, which only a regular file may take (`EINVAL` for any
+    /// other kind).
     fn untracked_new<T>(
         &self,
         parent: INodeNo,
         name: &OsStr,
         kind: NewKind,
         make: impl FnOnce(&SessionGuard<'_>, &str) -> Result<T>,
-    ) -> Option<Result<T>> {
+    ) -> New<T> {
         let decided = (|| {
             let v = self.actor()?;
             let (dir, up) = self.dir_of(&v, parent)?;
@@ -962,11 +1052,24 @@ impl View {
             Ok((self.half(&v, &path, up, kind)?, v, path))
         })();
         match decided {
-            Err(e) => Some(Err(e)),
-            Ok((Half::Tracked, _, _)) => None,
-            Ok((Half::Untracked, v, _)) if !v.writable() => Some(Err(Errno::EROFS)),
-            Ok((Half::Untracked, v, path)) => Some(make(&v, &path)),
+            Err(e) => New::Made(Err(e)),
+            Ok((Half::Tracked, _, _)) => New::Tracked,
+            Ok((_, v, _)) if !v.writable() => New::Made(Err(Errno::EROFS)),
+            Ok((Half::Member, _, path)) if kind == NewKind::File => New::Member(path),
+            Ok((Half::Member, _, _)) => New::Made(Err(Errno::EINVAL)),
+            Ok((Half::Untracked, v, path)) => New::Made(make(&v, &path)),
         }
+    }
+    /// The area descriptor of an untracked open or a member's write-open,
+    /// for what the view's thread does with it (a read, an fstat); `None`
+    /// for a tracked open.
+    fn area_fd(&self, fh: FileHandle) -> Result<Option<AreaOpen>> {
+        Ok(
+            match self.handles()?.entries.get(&fh.0).ok_or(Errno::EBADF)? {
+                Open::Untracked(open) | Open::Member { area: open, .. } => Some(open.clone()),
+                _ => None,
+            },
+        )
     }
     /// An untracked open's descriptor and append flag; `None` for any other
     /// handle.
@@ -1043,7 +1146,7 @@ impl View {
             match handles.entries.get(&fh.0).ok_or(Errno::EBADF)? {
                 Open::Read(bytes) => bytes.len(),
                 Open::Write { handle, .. } => v.read_open(*handle).map_err(errno)?.len(),
-                Open::Untracked(_) => return Err(Errno::EBADF),
+                Open::Untracked(_) | Open::Member { .. } => return Err(Errno::EBADF),
             }
         } else if v.is_anonymous(ino.0 - 2).map_err(errno)? {
             let handles = self.handles()?;
@@ -1337,6 +1440,8 @@ impl View {
     }
     /// What a rename of `from` to `to` does, by the source's half and kind
     /// and the target's class ([`View::half`] of `to` as the source's kind).
+    /// A member moves only onto a member's name, and only a member moves
+    /// there: across forms, `EXDEV`.
     fn plan_move(
         &self,
         v: &SessionGuard<'_>,
@@ -1357,10 +1462,15 @@ impl View {
                 // `mv` copies a directory across, as across filesystems.
                 (Kind::Dir, Half::Untracked) => Err(Errno::EXDEV),
                 (_, Half::Untracked) => Ok(Move::Export),
+                (_, Half::Member) => Err(Errno::EXDEV),
             };
         }
         let kind = self.untracked.lookup(from)?.ok_or(Errno::ENOENT)?.kind;
+        let member = !from_up && v.is_member(from);
         Ok(match self.half(v, to, to_up, area_kind(kind))? {
+            Half::Member if member && kind == FileType::RegularFile => Move::Member,
+            _ if member => return Err(Errno::EXDEV),
+            Half::Member => return Err(Errno::EXDEV),
             Half::Untracked => Move::Untracked,
             Half::Tracked => match kind {
                 FileType::RegularFile => Move::Import,
@@ -1385,6 +1495,7 @@ impl View {
         let (from, from_up, to, to_up) = self.rename_paths(&v, parent, name, newparent, newname)?;
         let no_replace = mode == RenameMode::NoReplace;
         match self.plan_move(&v, &from, from_up, &to, to_up)? {
+            Move::Member => Ok(Moved::Member { from, to }),
             Move::Untracked => {
                 let meta_of = &mut |dir: &str| v.node(dir).ok().map(|n| n.meta);
                 self.untracked
@@ -1503,6 +1614,9 @@ impl View {
     ) {
         match self.run_move(parent, &names.0, newparent, &names.1, mode, refused) {
             Ok(Moved::Done) => reply.ok(),
+            Ok(Moved::Member { from, to }) => {
+                self.member_rename(from, to, mode == RenameMode::NoReplace, answer_unit(reply));
+            }
             Ok(Moved::Again(pending)) => {
                 let view = self.clone();
                 self.when_saved(pending, move |saved| match saved {
@@ -1597,6 +1711,45 @@ impl View {
         }
         Ok(())
     }
+    /// A LINK decided, and made when it is the untracked half's: its
+    /// entry; `None` for an anonymous tracked file's first name, the
+    /// caller's gated call. A member is one name of its group: never linked,
+    /// and no link is made at a member's name (`EXDEV`); a named tracked file
+    /// `EPERM`; across the halves `EXDEV`.
+    fn link_here(&self, ino: INodeNo, parent: INodeNo, name: &OsStr) -> Result<Option<FileAttr>> {
+        let v = self.actor()?;
+        if !v.writable() {
+            return Err(Errno::EROFS);
+        }
+        let (dir, up) = self.dir_of(&v, parent)?;
+        let path = child_path(&dir, name)?;
+        if is_untracked(ino) {
+            let from = self.untracked.path(ino)?;
+            let kind = self.untracked.lookup(&from)?.ok_or(Errno::ENOENT)?.kind;
+            if kind == FileType::Directory {
+                return Err(Errno::EPERM);
+            }
+            if v.is_member(&from) {
+                return Err(Errno::EXDEV);
+            }
+            return match self.half(&v, &path, up, area_kind(kind))? {
+                Half::Untracked => {
+                    let meta_of = &mut |dir: &str| v.node(dir).ok().map(|n| n.meta);
+                    self.untracked.link(&from, &path, meta_of).map(Some)
+                }
+                Half::Tracked | Half::Member => Err(Errno::EXDEV),
+            };
+        }
+        let object = ino.0.checked_sub(2).ok_or(Errno::EPERM)?;
+        // Existing named-object hard links retain fuser's default EPERM.
+        if !v.is_anonymous(object).map_err(errno)? {
+            return Err(Errno::EPERM);
+        }
+        match self.half(&v, &path, up, NewKind::File)? {
+            Half::Tracked => Ok(None),
+            Half::Untracked | Half::Member => Err(Errno::EXDEV),
+        }
+    }
     /// Runs `retry` once `pending`'s save has landed or failed: on this
     /// thread when it already has, else on the thread that lands it.
     fn when_saved(&self, pending: SavePending, retry: impl FnOnce(Result<()>) + Send + 'static) {
@@ -1644,14 +1797,11 @@ impl Filesystem for View {
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let _request = measured::request(measured::Op::Getattr);
         if is_untracked(ino) {
-            let result = fh
-                .map(|fh| self.untracked_fd(fh))
-                .transpose()
-                .and_then(|fd| {
-                    let open = fd.flatten();
-                    self.untracked
-                        .getattr(ino, open.as_ref().map(|open| open.fd.as_ref()))
-                });
+            let result = fh.map(|fh| self.area_fd(fh)).transpose().and_then(|fd| {
+                let open = fd.flatten();
+                self.untracked
+                    .getattr(ino, open.as_ref().map(|open| open.fd.as_ref()))
+            });
             return match result {
                 Ok(attr) => reply.attr(&TTL, &attr),
                 Err(e) => reply.error(e),
@@ -1667,16 +1817,28 @@ impl Filesystem for View {
         if is_untracked(ino) {
             let changes =
                 flags.0 & libc::O_ACCMODE != libc::O_RDONLY || flags.0 & libc::O_TRUNC != 0;
-            let result = (|| {
-                if changes && !self.actor()?.writable() {
-                    return Err(Errno::EROFS);
-                }
-                let fd = self.untracked.open(&self.untracked.path(ino)?, flags.0)?;
-                self.keep_untracked(fd, flags.0)
-            })();
-            return match result {
+            let opened = |result: Result<u64>| match result {
                 Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO),
                 Err(e) => reply.error(e),
+            };
+            // A member's write-open is its group's call; its read open is
+            // the area's, here.
+            let member = (|| {
+                let path = self.untracked.path(ino)?;
+                let v = self.actor()?;
+                if changes && !v.writable() {
+                    return Err(Errno::EROFS);
+                }
+                Ok((changes && v.is_member(&path), path))
+            })();
+            return match member {
+                Err(e) => opened(Err(e)),
+                Ok((true, path)) => self.member_open(path, flags.0, opened),
+                Ok((false, path)) => opened(
+                    self.untracked
+                        .open(&path, flags.0)
+                        .and_then(|fd| self.keep_untracked(fd, flags.0)),
+                ),
             };
         }
         let open = move |view: &View, admitted: Result<()>| {
@@ -1715,17 +1877,16 @@ impl Filesystem for View {
             let (fd, attr) = self.untracked.create(path, flags, mode, owner, meta_of)?;
             Ok((self.keep_untracked(fd, flags)?, attr))
         });
-        if let Some(result) = untracked {
-            return match result {
-                Ok((fh, attr)) => reply.created(
-                    &TTL,
-                    &attr,
-                    Generation(0),
-                    FileHandle(fh),
-                    FopenFlags::FOPEN_DIRECT_IO,
-                ),
-                Err(e) => reply.error(e),
-            };
+        match untracked {
+            New::Made(result) => return answer_created(reply)(result),
+            New::Member(path) => {
+                let owner = FileOwner {
+                    uid: owner.0,
+                    gid: owner.1,
+                };
+                return self.member_create(path, flags, mode, owner, answer_created(reply));
+            }
+            New::Tracked => {}
         }
         let name = name.to_owned();
         let attrs = create_attrs(req, mode);
@@ -1826,7 +1987,7 @@ impl Filesystem for View {
     ) {
         let _request = measured::request(measured::Op::Read);
         let result = (|| {
-            if let Some(open) = self.untracked_fd(fh)? {
+            if let Some(open) = self.area_fd(fh)? {
                 return untracked::read(&open.fd, offset, size);
             }
             // The map is cloned under the locks and read after them: a read
@@ -1850,7 +2011,9 @@ impl Filesystem for View {
                         readable: true,
                         ..
                     } => v.read_open(*handle).map_err(errno)?.clone(),
-                    Open::Write { .. } | Open::Untracked(_) => return Err(Errno::EBADF),
+                    Open::Write { .. } | Open::Untracked(_) | Open::Member { .. } => {
+                        return Err(Errno::EBADF);
+                    }
                 }
             };
             let wanted = u64::from(size).min(map.len().saturating_sub(offset));
@@ -1869,7 +2032,7 @@ impl Filesystem for View {
     fn write(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         data: &[u8],
@@ -1880,6 +2043,7 @@ impl Filesystem for View {
     ) {
         let _request = measured::request(measured::Op::Write);
         self.write_then(
+            ino,
             fh,
             offset,
             data,
@@ -1918,11 +2082,35 @@ impl Filesystem for View {
             mtime,
         };
         if is_untracked(ino) {
-            let result = (|| {
-                if !self.actor()?.writable() {
+            // A member's cut is its group's call, the rest of the setattr
+            // with it; without a size it stays here.
+            let member = (|| {
+                let v = self.actor()?;
+                if !v.writable() {
                     return Err(Errno::EROFS);
                 }
-                let open = fh.map(|fh| self.untracked_fd(fh)).transpose()?.flatten();
+                if changes.size.is_none() {
+                    return Ok(false);
+                }
+                Ok(match fh {
+                    Some(fh) => self.member_fd(fh.0)?.is_some(),
+                    None => v.is_member(&self.untracked.path(ino)?),
+                })
+            })();
+            match member {
+                Ok(true) => {
+                    return self.member_setattr(ino, fh.map(|fh| fh.0), changes, move |attr| {
+                        match attr {
+                            Ok(attr) => reply.attr(&TTL, &attr),
+                            Err(e) => reply.error(e),
+                        }
+                    });
+                }
+                Ok(false) => {}
+                Err(e) => return reply.error(e),
+            }
+            let result = (|| {
+                let open = fh.map(|fh| self.area_fd(fh)).transpose()?.flatten();
                 if changes.size.is_some() && open.as_ref().is_some_and(|open| open.moved) {
                     return Err(Errno::ESTALE);
                 }
@@ -1972,12 +2160,17 @@ impl Filesystem for View {
     fn fsync(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         datasync: bool,
         reply: ReplyEmpty,
     ) {
         let _request = measured::request(measured::Op::Other);
+        match self.member_fd(fh.0) {
+            Ok(Some(_)) => return self.member_fsync(ino, fh.0, datasync, answer_unit(reply)),
+            Ok(None) => {}
+            Err(e) => return reply.error(e),
+        }
         match self.untracked_fd(fh) {
             Ok(Some(open)) => {
                 let synced = if datasync {
@@ -2030,7 +2223,7 @@ impl Filesystem for View {
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
         _owner: Option<LockOwner>,
@@ -2038,6 +2231,20 @@ impl Filesystem for View {
         reply: ReplyEmpty,
     ) {
         let _request = measured::request(measured::Op::Release);
+        match self.member_fd(fh.0) {
+            Ok(Some(_)) => {
+                let tree = self.session.tree();
+                return self.member_release(ino, fh.0, move |closed| match closed {
+                    Ok(()) => reply.ok(),
+                    Err(e) => {
+                        eprintln!("tree PointFailed: tree={tree} errno={e:?}: a member's close");
+                        reply.error(e);
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(e) => return reply.error(e),
+        }
         match self.finish(fh) {
             Ok(()) => reply.ok(),
             Err(e) => {
@@ -2054,37 +2261,7 @@ impl Filesystem for View {
     /// the halves `EXDEV`.
     fn link(&self, _req: &Request, ino: INodeNo, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let _request = measured::request(measured::Op::Other);
-        let untracked = (|| {
-            let v = self.actor()?;
-            if !v.writable() {
-                return Err(Errno::EROFS);
-            }
-            let (dir, up) = self.dir_of(&v, parent)?;
-            let path = child_path(&dir, name)?;
-            if is_untracked(ino) {
-                let from = self.untracked.path(ino)?;
-                let kind = self.untracked.lookup(&from)?.ok_or(Errno::ENOENT)?.kind;
-                if kind == FileType::Directory {
-                    return Err(Errno::EPERM);
-                }
-                return match self.half(&v, &path, up, area_kind(kind))? {
-                    Half::Untracked => {
-                        let meta_of = &mut |dir: &str| v.node(dir).ok().map(|n| n.meta);
-                        self.untracked.link(&from, &path, meta_of).map(Some)
-                    }
-                    Half::Tracked => Err(Errno::EXDEV),
-                };
-            }
-            let object = ino.0.checked_sub(2).ok_or(Errno::EPERM)?;
-            // Existing named-object hard links retain fuser's default EPERM.
-            if !v.is_anonymous(object).map_err(errno)? {
-                return Err(Errno::EPERM);
-            }
-            match self.half(&v, &path, up, NewKind::File)? {
-                Half::Tracked => Ok(None),
-                Half::Untracked => Err(Errno::EXDEV),
-            }
-        })();
+        let untracked = self.link_here(ino, parent, name);
         match untracked {
             Ok(None) => {}
             Ok(Some(attr)) => return reply.entry(&TTL, &attr, Generation(0)),
@@ -2117,16 +2294,20 @@ impl Filesystem for View {
             let (dir, up) = self.dir_of(&v, parent)?;
             let path = child_path(&dir, name)?;
             if !up && v.node(&path).is_ok() {
-                return Ok(None);
+                return Ok(New::Tracked);
             }
             if !v.writable() {
                 return Err(Errno::EROFS);
             }
-            self.untracked.unlink(&path).map(Some)
+            if !up && v.is_member(&path) {
+                return Ok(New::Member(path));
+            }
+            Ok(New::Made(self.untracked.unlink(&path)))
         })();
         match untracked {
-            Ok(None) => {}
-            Ok(Some(())) => return reply.ok(),
+            Ok(New::Tracked) => {}
+            Ok(New::Made(result)) => return answer_unit(reply)(result),
+            Ok(New::Member(path)) => return self.member_unlink(path, answer_unit(reply)),
             Err(e) => return reply.error(e),
         }
         let name = name.to_owned();
@@ -2149,11 +2330,11 @@ impl Filesystem for View {
             self.untracked
                 .symlink(path, target, (req.uid(), req.gid()), meta_of)
         });
-        if let Some(result) = untracked {
-            return match result {
-                Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
-                Err(e) => reply.error(e),
-            };
+        match untracked {
+            New::Made(Ok(attr)) => return reply.entry(&TTL, &attr, Generation(0)),
+            New::Made(Err(e)) => return reply.error(e),
+            New::Member(_) => return reply.error(Errno::EINVAL),
+            New::Tracked => {}
         }
         let (name, target) = (link_name.to_owned(), target.to_owned());
         let owner = FileOwner {
@@ -2217,10 +2398,11 @@ impl Filesystem for View {
                     .mknod(path, mode, (req.uid(), req.gid()), meta_of)
             });
             return match made {
-                Some(Ok(attr)) => reply.entry(&TTL, &attr, Generation(0)),
-                Some(Err(e)) => reply.error(e),
+                New::Made(Ok(attr)) => reply.entry(&TTL, &attr, Generation(0)),
+                New::Made(Err(e)) => reply.error(e),
                 // A tracked entry holds the name.
-                None => reply.error(Errno::EEXIST),
+                New::Tracked => reply.error(Errno::EEXIST),
+                New::Member(_) => reply.error(Errno::EINVAL),
             };
         }
         let untracked = self.untracked_new(parent, name, NewKind::File, |v, path| {
@@ -2231,11 +2413,16 @@ impl Filesystem for View {
                     .create(path, flags, mode, (req.uid(), req.gid()), meta_of)?;
             Ok(attr)
         });
-        if let Some(result) = untracked {
-            return match result {
-                Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
-                Err(e) => reply.error(e),
-            };
+        match untracked {
+            New::Made(result) => return answer_entry(reply)(result),
+            New::Member(path) => {
+                let owner = FileOwner {
+                    uid: req.uid(),
+                    gid: req.gid(),
+                };
+                return self.member_mknod(path, mode, owner, answer_entry(reply));
+            }
+            New::Tracked => {}
         }
         let name = name.to_owned();
         let attrs = create_attrs(req, mode);
@@ -2274,11 +2461,11 @@ impl Filesystem for View {
             self.untracked
                 .mkdir(path, mode, (req.uid(), req.gid()), meta_of)
         });
-        if let Some(result) = untracked {
-            return match result {
-                Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
-                Err(e) => reply.error(e),
-            };
+        match untracked {
+            New::Made(Ok(attr)) => return reply.entry(&TTL, &attr, Generation(0)),
+            New::Made(Err(e)) => return reply.error(e),
+            New::Member(_) => return reply.error(Errno::EINVAL),
+            New::Tracked => {}
         }
         let name = name.to_owned();
         let attrs = create_attrs(req, mode);
@@ -2366,11 +2553,17 @@ impl Filesystem for View {
             let v = self.actor()?;
             let (from, from_up, to, to_up) =
                 self.rename_paths(&v, parent, name, newparent, newname)?;
-            self.plan_move(&v, &from, from_up, &to, to_up)
+            Ok((self.plan_move(&v, &from, from_up, &to, to_up)?, from, to))
         })();
         match planned {
             Err(e) => reply.error(e),
-            Ok(Move::Untracked) => self.rename_then(parent, names, newparent, mode, reply, None),
+            // Not gated: the group's call waits for its group's lag alone.
+            Ok((Move::Member, from, to)) => {
+                self.member_rename(from, to, mode == RenameMode::NoReplace, answer_unit(reply))
+            }
+            Ok((Move::Untracked, ..)) => {
+                self.rename_then(parent, names, newparent, mode, reply, None);
+            }
             Ok(_) => self.gated(move |view, admitted| match admitted {
                 Ok(()) => view.rename_then(parent, names, newparent, mode, reply, None),
                 Err(e) => reply.error(e),
@@ -2413,6 +2606,7 @@ mod tests {
     use agentfs_contracts::pod::{PodContext, WriterAt};
     use agentfs_contracts::ports::{SessionAuthority, SessionBinder};
     use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
+    use agentfs_engine::session::MemberAt;
     use agentfs_engine::tree_actor::SaveToDecide;
 
     fn new_actor(dir: &Path) -> Arc<Recording> {
@@ -2474,6 +2668,7 @@ mod tests {
         let area = session.untracked_area().unwrap();
         View {
             saves: Arc::new(SaveWorker::start(session.tree()).unwrap()),
+            members: Arc::default(),
             session,
             handles: Arc::new(Mutex::new(Handles {
                 next: 1,
@@ -3062,6 +3257,7 @@ mod tests {
             let (answered, answer) = std::sync::mpsc::channel();
             let mark = Arc::clone(&durability);
             view.write_then(
+                INodeNo(0),
                 fh,
                 0,
                 b"bytes",
@@ -3312,6 +3508,399 @@ mod tests {
             volume.anonymous_open(ATTRS).map_err(errno),
             Err(Errno::EROFS)
         );
+    }
+
+    /// The rules of the member tests: SQLite groups, and `*.log`
+    /// untracked.
+    const GROUPS: &str = "*.db* agentfs.commit=fsync agentfs.group=sqlite\n";
+    /// A bound on a hang: the tests wait on channels.
+    const HANG: Duration = Duration::from_secs(10);
+
+    /// A volume at `dir` with [`GROUPS`] in its rules, opened.
+    fn groups_volume(dir: &Path) -> Arc<Recording> {
+        drop(new_actor(dir));
+        let info = dir.join("history.git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("exclude"), "*.log\n").unwrap();
+        std::fs::write(info.join("attributes"), GROUPS).unwrap();
+        Recording::open(dir, &PodContext::default()).unwrap()
+    }
+
+    /// An answer a view gives from whichever thread its call ends on: the
+    /// answer and that thread's name, on a channel.
+    #[allow(clippy::type_complexity, reason = "a test's channel")]
+    fn answered<T: Send + 'static>() -> (
+        impl FnOnce(Result<T>) + Send + 'static,
+        std::sync::mpsc::Receiver<(Result<T>, Option<String>)>,
+    ) {
+        let (tell, heard) = std::sync::mpsc::channel();
+        let then = move |result| {
+            let thread = std::thread::current().name().map(str::to_owned);
+            let _ = tell.send((result, thread));
+        };
+        (then, heard)
+    }
+
+    /// Member `path` made through the view's CREATE: its handle and inode.
+    fn made(view: &View, path: &str) -> (u64, INodeNo) {
+        let (then, answer) = answered();
+        view.member_create(
+            path.to_owned(),
+            libc::O_RDWR | libc::O_CREAT,
+            0o644,
+            OWNER,
+            then,
+        );
+        let (fh, attr) = answer.recv_timeout(HANG).unwrap().0.unwrap();
+        (fh, attr.ino)
+    }
+
+    /// `bytes` written at `at` through member open `fh`.
+    fn member_wrote(view: &View, ino: INodeNo, fh: u64, at: u64, bytes: &[u8]) -> Result<u32> {
+        let (then, answer) = answered();
+        view.write_then(
+            ino,
+            FileHandle(fh),
+            at,
+            bytes,
+            WriteFlags::empty(),
+            Box::new(then),
+        );
+        answer.recv_timeout(HANG).unwrap().0
+    }
+
+    fn member_synced(view: &View, ino: INodeNo, fh: u64) -> Result<()> {
+        let (then, answer) = answered();
+        view.member_fsync(ino, fh, false, then);
+        answer.recv_timeout(HANG).unwrap().0
+    }
+
+    fn member_released(view: &View, ino: INodeNo, fh: u64) -> Result<()> {
+        let (then, answer) = answered();
+        view.member_release(ino, fh, then);
+        answer.recv_timeout(HANG).unwrap().0
+    }
+
+    /// The root's points once every record is built, newest first.
+    fn points(recording: &Recording, dir: &Path) -> Vec<String> {
+        recording.settle().unwrap();
+        let out = std::process::Command::new("git")
+            .env("GIT_DIR", dir.join("history.git"))
+            .args(["log", "--format=%H %s", "root"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| line[41..].starts_with("Point by "))
+            .map(|line| line[..40].to_owned())
+            .collect()
+    }
+
+    /// Every piece blob `commit` holds, in path order.
+    fn pieces(dir: &Path, commit: &str) -> Vec<Vec<u8>> {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_DIR", dir.join("history.git"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            out.stdout
+        };
+        String::from_utf8(git(&["ls-tree", "-r", commit, "pieces/"]))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let oid = line.split_whitespace().nth(2).unwrap().to_owned();
+                git(&["cat-file", "blob", &oid])
+            })
+            .collect()
+    }
+
+    /// (9) A member call is queued on its group's worker: while the group
+    /// is held, the view's CREATE returns unanswered and the view's other
+    /// calls go on; once it is free the call is answered from `tree-group`.
+    #[test]
+    fn a_member_call_waits_on_its_group_not_on_the_views_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sessions = Sessions::new(groups_volume(tmp.path()));
+        let view = view(writing(&mut sessions, "client"));
+        let held = view.session.member(MemberAt::Name("s.db")).unwrap();
+        let (then, answer) = answered();
+        let (returned, came_back) = std::sync::mpsc::channel();
+        let caller = view.clone();
+        std::thread::spawn(move || {
+            caller.member_create(
+                "s.db".to_owned(),
+                libc::O_RDWR | libc::O_CREAT,
+                0o644,
+                OWNER,
+                then,
+            );
+            returned.send(()).unwrap();
+        });
+        came_back
+            .recv_timeout(HANG)
+            .expect("the view's CREATE returned while its group was held");
+        assert!(answer.try_recv().is_err(), "not answered while held");
+        // The view's other calls go on meanwhile.
+        let mut v = view.actor().unwrap();
+        let (fh, _) = view
+            .open_file(
+                &mut v,
+                "notes.md",
+                libc::O_WRONLY | libc::O_CREAT,
+                Some(ATTRS),
+            )
+            .unwrap();
+        drop(v);
+        view.finish(FileHandle(fh)).unwrap();
+        drop(held);
+        let (made, thread) = answer.recv_timeout(HANG).unwrap();
+        assert!(made.is_ok(), "{made:?}");
+        assert_eq!(thread.as_deref(), Some("tree-group"));
+    }
+
+    /// (10) A member is the untracked area's file, served through its
+    /// descriptor and listed from the area, no tracked entry; its fsync is
+    /// a point that holds its bytes.
+    #[test]
+    fn a_member_is_served_from_the_area_and_recorded_at_its_points() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recording = groups_volume(tmp.path());
+        let mut sessions = Sessions::new(Arc::clone(&recording));
+        let view = view(writing(&mut sessions, "client"));
+        {
+            let v = view.actor().unwrap();
+            assert_eq!(
+                view.half(&v, "s.db", false, NewKind::File),
+                Ok(Half::Member)
+            );
+            assert_eq!(
+                view.half(&v, "s.db-wal", false, NewKind::File),
+                Ok(Half::Member)
+            );
+            assert_eq!(
+                view.half(&v, "s.db-shm", false, NewKind::File),
+                Ok(Half::Untracked)
+            );
+        }
+        let (fh, ino) = made(&view, "s.db");
+        assert!(is_untracked(ino), "an area inode");
+        assert_eq!(member_wrote(&view, ino, fh, 0, b"hello"), Ok(5));
+        assert_eq!(member_synced(&view, ino, fh), Ok(()));
+        let synced = points(&recording, tmp.path());
+        assert_eq!(synced.len(), 1, "the fsync is a point");
+        assert_eq!(pieces(tmp.path(), &synced[0]), [b"hello".to_vec()]);
+        let area = view.area_fd(FileHandle(fh)).unwrap().expect("the area's");
+        assert_eq!(untracked::read(&area.fd, 0, 64).unwrap(), b"hello");
+        let area_dir = view.session.untracked_area().unwrap();
+        assert_eq!(
+            std::fs::read(area_dir.path().join("s.db")).unwrap(),
+            b"hello"
+        );
+        assert!(
+            view.actor().unwrap().node("s.db").is_err(),
+            "no tracked entry"
+        );
+        let listed: Vec<(String, INodeNo)> = view
+            .listing(INodeNo(1), 0)
+            .unwrap()
+            .into_iter()
+            .map(|(ino, _, _, name)| (name, ino))
+            .filter(|(name, _)| name != "." && name != "..")
+            .collect();
+        assert_eq!(listed, [("s.db".to_owned(), ino)]);
+        assert_eq!(member_released(&view, ino, fh), Ok(()));
+        let made = points(&recording, tmp.path());
+        assert_eq!(pieces(tmp.path(), &made[0]), [b"hello".to_vec()]);
+    }
+
+    /// (11) A member moves only onto a member's name, and only a member
+    /// moves there; no member is linked, and no link lands on a member's
+    /// name: `EXDEV`, nothing changed. A name of a group that is not
+    /// adoptable is untracked, so it is across forms too.
+    #[test]
+    fn renames_and_links_across_forms_fail_with_exdev() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sessions = Sessions::new(groups_volume(tmp.path()));
+        let view = view(writing(&mut sessions, "client"));
+        let area = view.session.untracked_area().unwrap().path().to_owned();
+        let mut v = view.actor().unwrap();
+        let (fh, _) = view
+            .open_file(&mut v, "a.txt", libc::O_WRONLY | libc::O_CREAT, Some(ATTRS))
+            .unwrap();
+        drop(v);
+        view.finish(FileHandle(fh)).unwrap();
+        std::fs::write(area.join("x.log"), b"log").unwrap();
+        // As `*.db -agentfs` once left it: its group is not adoptable.
+        std::fs::write(area.join("u.db"), b"untracked").unwrap();
+        let (fh, db) = made(&view, "s.db");
+        assert_eq!(member_released(&view, db, fh), Ok(()));
+        let rename = |from: &str, to: &str| {
+            view.run_move(
+                INodeNo(1),
+                OsStr::new(from),
+                INodeNo(1),
+                OsStr::new(to),
+                RenameMode::Replace,
+                None,
+            )
+        };
+        for (from, to) in [
+            ("a.txt", "t.db"),
+            ("s.db", "b.txt"),
+            ("x.log", "t.db"),
+            ("s.db", "y.log"),
+            ("s.db", "u.db-journal"),
+            ("u.db", "t.db"),
+        ] {
+            assert_eq!(rename(from, to), Err(Errno::EXDEV), "{from} -> {to}");
+        }
+        let log = view.untracked.lookup("x.log").unwrap().unwrap().ino;
+        assert_eq!(
+            view.link_here(db, INodeNo(1), OsStr::new("l")),
+            Err(Errno::EXDEV)
+        );
+        assert_eq!(
+            view.link_here(log, INodeNo(1), OsStr::new("w.db")),
+            Err(Errno::EXDEV)
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&area)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["s.db", "u.db", "x.log"], "nothing changed");
+        assert!(view.actor().unwrap().node("a.txt").is_ok());
+        // A member onto a member's name is the group's own rename.
+        assert_eq!(
+            rename("s.db", "t.db"),
+            Ok(Moved::Member {
+                from: "s.db".into(),
+                to: "t.db".into()
+            })
+        );
+        let (then, answer) = answered();
+        view.member_rename("s.db".into(), "t.db".into(), false, then);
+        assert_eq!(answer.recv_timeout(HANG).unwrap().0, Ok(()));
+        assert!(area.join("t.db").exists() && !area.join("s.db").exists());
+    }
+
+    /// Set in [`member_kill_worker`]'s process: the volume's state area.
+    const MEMBER_WORKER: &str = "AGENTFS_TREE_VIEW_MEMBER_WORKER";
+
+    /// In a worker: makes member `s.db` through a view, writes it with no
+    /// point, says `ACK`, and waits to be killed. Outside one: nothing.
+    #[test]
+    fn member_kill_worker() {
+        let Ok(state) = std::env::var(MEMBER_WORKER) else {
+            return;
+        };
+        let recording = Recording::open(Path::new(&state), &PodContext::default()).unwrap();
+        let mut sessions = Sessions::new(recording);
+        let view = view(writing(&mut sessions, "worker"));
+        let (fh, ino) = made(&view, "s.db");
+        assert_eq!(member_wrote(&view, ino, fh, 0, b"before the kill"), Ok(15));
+        println!("ACK");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// (12) A member made through a view and killed before any point is a
+    /// member at the next open: routed as one, and in its recovery point.
+    #[test]
+    fn a_member_made_then_killed_is_reported_after_reopen() {
+        use std::io::BufRead as _;
+        let tmp = tempfile::tempdir().unwrap();
+        drop(groups_volume(tmp.path()));
+        let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tree_view::tests::member_kill_worker",
+                "--nocapture",
+            ])
+            .env(MEMBER_WORKER, tmp.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(worker.stdout.take().unwrap());
+        let acked = out
+            .lines()
+            .map_while(io::Result::ok)
+            .any(|line| line.trim() == "ACK");
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+        assert!(acked, "the worker never made its member");
+        agentfs_engine::state_area::TreeStateArea::at(tmp.path())
+            .wait_for_lease()
+            .unwrap();
+        let recording = Recording::open(tmp.path(), &PodContext::default()).unwrap();
+        let mut sessions = Sessions::new(Arc::clone(&recording));
+        let view = view(writing(&mut sessions, "client"));
+        {
+            let v = view.actor().unwrap();
+            assert_eq!(
+                view.half(&v, "s.db", false, NewKind::File),
+                Ok(Half::Member)
+            );
+            assert_eq!(
+                view.half(&v, "s.db-journal", false, NewKind::File),
+                Ok(Half::Member)
+            );
+        }
+        let made = points(&recording, tmp.path());
+        assert_eq!(made.len(), 1, "the recovery point");
+        assert_eq!(pieces(tmp.path(), &made[0]), [b"before the kill".to_vec()]);
+        assert!(recording.actor().unwrap().unadopted().unwrap().is_empty());
+    }
+
+    /// (13) A view's end waits for every member call it queued: with the
+    /// group held, the drain blocks on the call, and returns once the call
+    /// has answered.
+    #[test]
+    fn a_views_end_waits_for_its_member_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sessions = Sessions::new(groups_volume(tmp.path()));
+        let view = view(writing(&mut sessions, "client"));
+        let (blocks, blocked) = std::sync::mpsc::channel();
+        *view.members.blocking.lock().unwrap() = Some(blocks);
+        let held = view.session.member(MemberAt::Name("s.db")).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let log = Arc::clone(&log);
+            view.member_create(
+                "s.db".to_owned(),
+                libc::O_RDWR | libc::O_CREAT,
+                0o644,
+                OWNER,
+                move |made: Result<(u64, FileAttr)>| {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("answered {}", made.is_ok()));
+                },
+            );
+        }
+        let drained = {
+            let (log, view) = (Arc::clone(&log), view.clone());
+            std::thread::spawn(move || {
+                drain_view(&view.saves, &view.members);
+                log.lock().unwrap().push("drained".to_owned());
+            })
+        };
+        assert_eq!(
+            blocked.recv_timeout(HANG),
+            Ok(1),
+            "the drain waits for the queued call"
+        );
+        assert!(log.lock().unwrap().is_empty());
+        drop(held);
+        drained.join().unwrap();
+        assert_eq!(*log.lock().unwrap(), ["answered true", "drained"]);
     }
 
     /// Set in a worker process: `<state>\n<mount point>`.

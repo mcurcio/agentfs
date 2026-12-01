@@ -302,6 +302,19 @@ What a power cut can lose in a tree view:
 - **One program's `fsync` pays for every view's unsynced writes.** An fsync
   makes the whole journal durable, so it waits for bytes other programs wrote
   and did not sync.
+- **A database is recorded at its commits.** The files of a database group
+  (`agentfs.commit=fsync agentfs.group=sqlite`) are recorded at points, not
+  at their closes ([members and points](trees.md#members-and-points)). The
+  call that commits a transaction (a `-journal`'s unlink, a `-wal`'s
+  `fsync`) returns only once its point is in the journal, and an `fsync` of
+  a member is answered once that point is durable. After a kill the next open
+  records a recovery point of the files as the database left them, so a hot
+  `-journal` is kept beside its database. A database's calls wait for its
+  group alone, but its creates, renames and unlinks hold their directory's
+  lock while they do. Tests: `crates/agentfs-engine/tests/it/tree_groups.rs`
+  (points, recovery after a kill, adoption, the groups' workers) and the
+  member tests in `crates/agentfs-fuse/src/tree_view.rs`. **Not tested yet:**
+  SQLite itself through a mount, killed or cut off from power.
 
 Its git history is built
 behind the calls: a save is visible to its own client at its release, to the views once

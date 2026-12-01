@@ -855,10 +855,37 @@ member call before its own points. The lag gate counts a group's points as the
 group's own: no other file waits for them, and a member's call waits only for
 its group's.
 
-The views do not serve members yet: a call that makes a member's name, or
-reaches one a point recorded, is refused with EINVAL; the library's member
-calls above are the way in. Forks and landings of a tree with a member are
-not built either, and a fork with a member write-open is not dropped
+**Through a view.** A view serves a member from the untracked area: a
+lookup, a listing, a read, `getattr`, a read-only open, FLUSH and a setattr
+without a size are the area's, on the view's own thread. Every call that
+changes a member or may make its point is queued on its group's worker and
+answered from there: a create or a regular file's `mknod` (made by the
+group's call, after the group's record when it adopts the group), a
+write-open (an `O_TRUNC` one reports its cut), a write (an `O_SYNC` or
+`O_DSYNC` one synced and reported), a setattr with a size, an `fsync`, a
+RELEASE, an unlink and a rename of a member onto a member's name. The view's
+thread goes on meanwhile, so a held group holds only its own calls. An
+`fsync` is answered once every record is durable. A rename of a member onto
+any other name, of any other file onto a member's name, and a hard link of
+or onto a member answer `EXDEV` with nothing changed (`mv` then copies, as
+across filesystems); a name of a group that is not adoptable is untracked,
+so it is across too. A directory, a link, a FIFO or a socket at a member's
+name answers `EINVAL`. A view's end waits for every member call it queued.
+
+**The directory wait.** Linux holds a directory's lock through a create,
+`mknod`, unlink or rename in it, and shared through a lookup of a name it has
+not cached (a view caches none). A member's such call holds it while it is
+queued and while it makes a point, and a rollback transaction's point is made
+inside its `-journal`'s unlink. Meanwhile other files' creates, renames,
+unlinks and first lookups in that directory wait too, for one point's copy
+(the pieces written since the group's last point; every member whole at its
+first point and after a failed copy). Reads, writes and opens of names
+already looked up do not wait. Answering the commit before its point would
+remove the wait and break [recording before return](guarantees.md#tree-views),
+so it stays. Keep a database in a directory of its own.
+
+Forks and landings of a tree with a member are not built, and a fork with a
+member write-open is not dropped
 ([database groups](target-architecture/future/database-groups.md)).
 
 ## The journal

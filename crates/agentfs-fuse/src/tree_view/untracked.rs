@@ -616,9 +616,18 @@ impl Untracked {
         }
     }
 
+    /// A rename the engine made in the area (a member's): the inode at
+    /// `from` is now at `to`, and one `to` replaced is gone.
+    pub(super) fn renamed(&self, from: &str, to: &str) {
+        if from != to {
+            self.forget(to);
+        }
+        self.moved(from, to);
+    }
+
     /// The entry at `path` is gone: no inode has that path, and one left
     /// with none is forgotten.
-    fn forget(&self, path: &str) {
+    pub(super) fn forget(&self, path: &str) {
         let mut inodes = self.inodes();
         let mut gone = Vec::new();
         for (n, (file, paths)) in &mut inodes.entries {
