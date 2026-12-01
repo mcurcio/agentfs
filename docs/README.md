@@ -40,6 +40,7 @@ are under [Future designs](#future-designs).
 | [The library: `agentfs-core`](library/core.md) | The recording engine: recording, history, pushing, restore, patches, forks and the history service, for building another front end or tooling |
 | [The library: `agentfs-engine`](library/engine.md) | The tree engine: git-backed tree views, their sessions, the domains' rows and the state area, for building another front end over tree views or tooling |
 | [The library: `agentfs-transport`](library/transport.md) | Git remotes for both engines: binding a remote, the push with its claim judged in the negotiation, credentials and host keys, failure kinds and the push stop |
+| [The tree engine's storage forms: `agentfs-forms`](library/forms.md) | When a tracked file is recorded and where its bytes are served: the forms, the triggers every call asks, the receipt every durability wait takes, and lines as built |
 | [The tree engine's landing rules: `agentfs-referee`](library/referee.md) | The tree views' landing rules, pure: how a fork's change lands in its upstream and what a sync shows, the queue's order and locks, and how their purity is checked |
 | [The filesystem: `agentfs-fuse` and `agentfs-cli`](library/filesystem.md) | The FUSE operations, the `agentfs` binary's commands, exit codes and control socket |
 | [The Kubernetes adapter: `agentfs-csi`](library/kubernetes.md) | The CSI driver as the adapter layer, and how to build on it |

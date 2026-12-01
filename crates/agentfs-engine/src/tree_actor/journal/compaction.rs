@@ -55,7 +55,7 @@ use std::sync::{Mutex, PoisonError, mpsc};
 
 use serde::{Deserialize, Serialize};
 
-use super::durable::{Durability, DurableError, RecordNo};
+use super::durable::{Durability, DurableError, RecordNo, Recorded};
 use super::fold::{Folded, fold};
 use super::segment::{FramePos, Segment, carry_name};
 use super::{
@@ -643,7 +643,8 @@ impl JournalCompaction {
         &self,
         through: RecordNo,
     ) -> std::result::Result<Durable, DurableError> {
-        self.durability.make_durable(through)?;
+        // The compactor's built point: records an earlier batch read back.
+        self.durability.make_durable(Recorded::new(through))?;
         Ok(Durable { through })
     }
 

@@ -23,8 +23,9 @@ use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::volume::VolumeIdentity;
 
+use super::due::Answered;
 use super::history::built::History;
-use super::journal::durable::{Durability, RecordNo};
+use super::journal::durable::{Durability, RecordNo, Recorded};
 use super::recording::{CloseStart, CloseWork};
 use super::stages::{self, Held};
 use super::takes::{self, Lands};
@@ -619,7 +620,7 @@ impl Recording {
         }
     }
 
-    /// RELEASE's first half: `check` and [`TreeActor::close_begin`] under one
+    /// RELEASE's first half: `check` and [`TreeActor::release`] under one
     /// hold, O(1) plus the file's page writes; no decision runs here. Never
     /// saved ahead of an earlier-begun save of the same file in flight: such
     /// a close is a [`Closing::Decide`] that snapshots at its turn.
@@ -638,10 +639,12 @@ impl Recording {
         let mut actor = self.actor()?;
         check(&actor)?;
         let file = (actor.open_by(handle)?.0, actor.open_object(handle)?);
-        let work = match actor.close_begin(handle)? {
-            CloseStart::Done(saved) => return Ok(Closing::Saved(saved)),
-            CloseStart::Decide(work) => Some(Box::new(work)),
-            CloseStart::Queued => None,
+        let work = match TreeActor::release(&mut actor, handle)? {
+            Answered::Closing(CloseStart::Done(saved)) => return Ok(Closing::Saved(saved)),
+            Answered::Closing(CloseStart::Decide(work)) => Some(Box::new(work)),
+            Answered::Closing(CloseStart::Queued) => None,
+            // No save was due at this release: nothing of the file changes.
+            Answered::Nothing(_) => return Ok(Closing::Saved(Saved::Unchanged)),
         };
         Ok(Closing::Decide(SaveToDecide {
             recording: Arc::clone(self),
@@ -804,7 +807,7 @@ impl Recording {
 
     /// The last record an fsync of `open` must cover, read under the lock
     /// ([`TreeActor::durable_through`]).
-    fn durable_through(&self, open: u64) -> Result<RecordNo, Error> {
+    fn durable_through(&self, open: u64) -> Result<Recorded, Error> {
         self.actor()?.durable_through(open)
     }
 
@@ -855,7 +858,7 @@ impl Recording {
 
     /// [`Recording::durable_all`] without blocking the caller.
     pub fn durable_all_then(&self, then: Then) {
-        self.durability.then(self.durability.appended(), then);
+        self.durability.then(self.durability.last(), then);
     }
 
     /// FSYNCDIR and a read-only descriptor's fsync: every record appended so far.
@@ -1073,7 +1076,7 @@ mod tests {
             .write_open(TreeId::Root, "a", &writer("w"), Some(ATTRS))
             .unwrap();
         rec.actor().unwrap().write(h, 0, b"x", false).unwrap();
-        let through = rec.actor().unwrap().durable_through(h).unwrap();
+        let through = rec.actor().unwrap().durable_through(h).unwrap().record();
         assert_eq!(through, rec.durability.appended());
         let (answered, answer) = mpsc::channel();
         rec.durable_then(h, Box::new(move |r| answered.send(r.is_ok()).unwrap()));
@@ -1215,7 +1218,10 @@ mod tests {
             .set_times(TreeId::Root, "a", Some(SetTime::Now), None, &writer("w"))
             .unwrap();
         assert!(actor.durable_through(h).unwrap() > chmod);
-        assert_eq!(actor.durable_through(h).unwrap(), rec.durability.appended());
+        assert_eq!(
+            actor.durable_through(h).unwrap().record(),
+            rec.durability.appended()
+        );
     }
 
     #[test]

@@ -280,6 +280,7 @@ mod tests {
                 unnamed: vec![7],
                 dirs: vec![("a".into(), Some((12, times))), ("b".into(), None)],
                 files: vec![(4, Some(times)), (7, None)],
+                forms: Vec::new(),
             },
             TreeMoved {
                 tree: "fork/3".into(),

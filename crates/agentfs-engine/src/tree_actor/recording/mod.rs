@@ -20,9 +20,11 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use agentfs_contracts::clients::FileOwner;
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::name::WriterLabel;
 use agentfs_contracts::pod::WriterAt;
 
+use super::due::Answered;
 pub(in crate::tree_actor) use super::journal::CallHead as Call;
 use super::journal::durable::RecordNo;
 use super::journal::readback::CallReader;
@@ -38,6 +40,7 @@ use super::{Error, Result, SavePending, Saved, TreeActor};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::RepoPath;
+use agentfs_forms::when::Written;
 use agentfs_referee::EventNumber;
 use agentfs_referee::queue::Key;
 pub use file_map::FileMap;
@@ -418,7 +421,7 @@ pub(crate) enum WriteOpenStart {
     Fold { handle: u64, fold: PendingFold },
 }
 
-/// How a close goes on after [`TreeActor::close_begin`]: saved under the
+/// How a close goes on after its release began it (`TreeActor::release`): saved under the
 /// lock already, to be decided with it released, or queued behind an
 /// earlier-begun save of its file, its snapshot taken at its turn
 /// ([`TreeActor::close_resume`]).
@@ -639,9 +642,11 @@ impl TreeActor {
         create: Option<Attrs>,
     ) -> Result<WriteOpenStart> {
         name(path)?;
-        if create.is_some() && self.tree(tree)?.kind_at(path).is_none() {
-            self.recorded_name(path, Kind::File)?;
-        }
+        let form = if create.is_some() && self.tree(tree)?.kind_at(path).is_none() {
+            self.recorded_name(path, Kind::File)?
+        } else {
+            Form::LINES
+        };
         let t = self.tree(tree)?;
         match t.kind_at(path) {
             Some(Kind::Dir) => return Err(Error::IsADirectory),
@@ -653,14 +658,14 @@ impl TreeActor {
                 return Err(Error::NotFound);
             };
             return self
-                .create_step(tree, path, by, attrs)
+                .create_step(tree, path, by, attrs, form)
                 .map(WriteOpenStart::Ready);
         };
         // The writer's own pending saves are its view's start, taken in the
         // hold that records the open: such a view has no base, so its close
         // replays its calls on the saved head and never saves the view.
         let pending = self.pending_content(tree, object, by)?;
-        let (handle, _) = self.journal_record(
+        let (open, _) = self.journal_record(
             Entry::Open {
                 tree: tree.to_string(),
                 path: path.to_owned(),
@@ -669,6 +674,7 @@ impl TreeActor {
             },
             &[],
         )?;
+        let handle = open.record().get();
         let saved = self
             .tree(tree)?
             .bytes
@@ -819,6 +825,22 @@ impl TreeActor {
     /// # Errors
     ///
     /// [`Error::NotFound`] for no such entry.
+    /// The form of the tracked entry at `path`: a file's own, kept since
+    /// it was named; a directory's or a link's [`Form::LINES`]. `None`
+    /// where the tree has no entry.
+    pub fn form_at(&self, tree: TreeId, path: &str) -> Option<Form> {
+        let t = self.tree(tree).ok()?;
+        match t.kind_at(path)? {
+            Kind::File => Some(
+                t.names
+                    .get(path)
+                    .and_then(|object| t.form_of(*object))
+                    .unwrap_or(Form::LINES),
+            ),
+            Kind::Dir | Kind::Symlink => Some(Form::LINES),
+        }
+    }
+
     pub fn node(&self, tree: TreeId, path: &str) -> Result<Node> {
         let t = self.tree(tree)?;
         if let Some(state) = t.dirs.get(path) {
@@ -1192,7 +1214,7 @@ impl TreeActor {
     pub fn anonymous_open(&mut self, tree: TreeId, by: &WriterAt, attrs: Attrs) -> Result<u64> {
         self.tree(tree)?;
         let meta = Meta::new(Kind::File, attrs);
-        let (handle, _) = self.journal_record(
+        let (open, _) = self.journal_record(
             Entry::AnonymousOpen {
                 tree: tree.to_string(),
                 by: by.clone(),
@@ -1200,6 +1222,7 @@ impl TreeActor {
             },
             &[],
         )?;
+        let handle = open.record().get();
         let at_ns = self.last_at_ns;
         self.trees
             .get_mut(&tree)
@@ -1223,13 +1246,16 @@ impl TreeActor {
         by: &WriterAt,
     ) -> Result<()> {
         name(path)?;
-        if self.tree(tree)?.kind_at(path).is_none() {
-            self.recorded_name(path, Kind::File)?;
-        }
+        let form = if self.tree(tree)?.kind_at(path).is_none() {
+            self.recorded_name(path, Kind::File)?
+        } else {
+            Form::LINES
+        };
         let change = Change::Link {
             tree: tree.to_string(),
             object,
             path: path.to_owned(),
+            form,
         };
         self.tree(tree)?.check(&change)?;
         self.run_pending_closes(tree, None)?;
@@ -1363,7 +1389,8 @@ impl TreeActor {
             .get(&handle)
             .filter(|h| !h.closing)
             .ok_or(Error::NotFound)?;
-        call.len_after(h.bytes.len())?;
+        let len = h.bytes.len();
+        call.len_after(len)?;
         let lengths = h.lengths.then(&call)?;
         let saved = self
             .tree(h.tree)?
@@ -1371,6 +1398,12 @@ impl TreeActor {
             .get(&h.object)
             .map_or(0, FileMap::len);
         lengths.on(saved)?;
+        let what = match call {
+            Call::Write { offset, len } => Written::Range(offset..offset.saturating_add(len)),
+            Call::Append { len: n } => Written::Range(len..len.saturating_add(n)),
+            Call::Truncate(to) => Written::Truncate { to },
+        };
+        self.on_writing(handle, what)?;
         let (_, pos) = self.journal_record(
             Entry::Call {
                 handle,
@@ -1384,6 +1417,9 @@ impl TreeActor {
         h.call_count += 1;
         let (tree, object) = (h.tree, h.object);
         self.pages_note_call(tree, object, &call, &pos);
+        if let Call::Truncate(to) = call {
+            self.on_truncated(handle, to)?;
+        }
         Ok(())
     }
 
@@ -1406,20 +1442,21 @@ impl TreeActor {
             tail.extend_from_slice(&run.bytes);
             tail
         });
-        self.journal_record(
+        let (recorded, pos) = self.journal_record(
             Entry::PageWrite {
                 tree: tree.to_string(),
                 object,
                 runs: heads,
             },
             &tail,
-        )
+        )?;
+        Ok((recorded.record().get(), pos))
     }
 
     /// RELEASE publishes calls against this tree's head, never the stale open
     /// base. A failed save changes nothing and answers its errno: the close
     /// stays pending, its handle still counting as open, and saves first at the
-    /// next step in its tree and at restart. [`TreeActor::close_begin`],
+    /// next step in its tree and at restart. [`TreeActor::release`],
     /// [`CloseWork::decide`] and [`TreeActor::close_finish`] in one hold of
     /// the lock: `Recording::close_with` releases it for the decision.
     /// A close of a file whose earlier-begun save is in flight cannot wait
@@ -1427,65 +1464,25 @@ impl TreeActor {
     /// after that save. A session reaches this only for a file with none.
     pub fn close(&mut self, handle: u64) -> Result<Saved> {
         let _kind = section(Hold::Close);
-        match self.close_begin(handle)? {
-            CloseStart::Done(saved) => Ok(saved),
-            CloseStart::Decide(work) => match work.decide() {
+        match self.release(handle)? {
+            Answered::Closing(CloseStart::Done(saved)) => Ok(saved),
+            Answered::Closing(CloseStart::Decide(work)) => match work.decide() {
                 Ok(decision) => self.close_finish(decision),
                 Err(e) => Err(self.close_failed(handle, e)),
             },
-            CloseStart::Queued => Err(self.close_failed(handle, Error::Busy)),
+            Answered::Closing(CloseStart::Queued) => Err(self.close_failed(handle, Error::Busy)),
+            // No save was due at this release: nothing of the file changes.
+            Answered::Nothing(_) => Ok(Saved::Unchanged),
         }
-    }
-
-    /// A close's first half, under the lock, O(1) plus the file's page
-    /// writes. First its close record ([`TreeActor::record_close_begun`]):
-    /// a failed append is a failed close, pending and counted, its record
-    /// appended first by the next close record appended, so it keeps its
-    /// client's order. Saved here: an anonymous or orphaned file's, any close in a
-    /// tree with failed closes pending (after them, in order), an open with
-    /// no call and no page write (unchanged), and an open whose saved map
-    /// has not moved, whose file has no page writes and whose length changed,
-    /// with few pieces: its view is the save. Else the snapshots for
-    /// [`CloseWork::decide`], the handle marked closing. First of all, a
-    /// close of a file with an earlier-begun save in flight is marked
-    /// closing with no snapshot ([`CloseStart::Queued`]): it is never saved
-    /// ahead of that save.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Stopped`], [`Error::NotFound`] (no such open, or one being
-    /// closed); a failed close-record append or save, which stays pending.
-    pub(in crate::tree_actor) fn close_begin(&mut self, handle: u64) -> Result<CloseStart> {
-        let _kind = section(Hold::Close);
-        if self.is_stopped() {
-            return Err(Error::Stopped);
-        }
-        let h = self.handles.get(&handle).ok_or(Error::NotFound)?;
-        if h.closing {
-            return Err(Error::NotFound);
-        }
-        let (tree, object) = (h.tree, h.object);
-        if let Err(e) = self.record_close_begun(handle) {
-            return Err(self.close_failed(handle, e));
-        }
-        let queued = self.save_in_flight(tree, object, None);
-        if let Some(h) = self.handles.get_mut(&handle) {
-            h.pending_since.get_or_insert_with(std::time::Instant::now);
-            if queued {
-                h.closing = true;
-                return Ok(CloseStart::Queued);
-            }
-        }
-        self.close_start(handle)
     }
 
     /// A queued close's turn, under the lock: still [`CloseStart::Queued`]
     /// while an earlier-begun save of its file is in flight, else its close
-    /// as [`TreeActor::close_begin`] goes on past that check.
+    /// as `TreeActor::close_begin` goes on past that check.
     ///
     /// # Errors
     ///
-    /// As [`TreeActor::close_begin`]; [`Error::NotFound`] for an open not
+    /// As [`TreeActor::release`]; [`Error::NotFound`] for an open not
     /// queued.
     pub(in crate::tree_actor) fn close_resume(&mut self, handle: u64) -> Result<CloseStart> {
         let _kind = section(Hold::Close);
@@ -1506,8 +1503,8 @@ impl TreeActor {
         self.close_start(handle)
     }
 
-    /// [`TreeActor::close_begin`] past its same-file check.
-    fn close_start(&mut self, handle: u64) -> Result<CloseStart> {
+    /// `TreeActor::close_begin` past its same-file check.
+    pub(in crate::tree_actor) fn close_start(&mut self, handle: u64) -> Result<CloseStart> {
         let h = self.handles.get(&handle).ok_or(Error::NotFound)?;
         let (tree, object) = (h.tree, h.object);
         let t = self.tree(tree)?;
@@ -1637,7 +1634,7 @@ impl TreeActor {
     /// `close_order`. One `write(2)` of about 100 bytes: in the kernel when
     /// the close is answered, so it survives a kill, and durable at the
     /// next fsync, FSYNCDIR, `O_SYNC` write or builder batch. Called by
-    /// [`TreeActor::close_begin`] before anything else it does, by
+    /// `TreeActor::close_begin` before anything else it does, by
     /// [`TreeActor::close_writer`] for each open it closes (all appended
     /// before any save), by recovery through [`TreeActor::close`], and by
     /// the one writer of a save for a close that has none yet.
@@ -1654,7 +1651,7 @@ impl TreeActor {
     ///
     /// [`Error::NotFound`] for no such open; a failed append, with the
     /// open unchanged (an earlier close given its record keeps it).
-    fn record_close_begun(&mut self, handle: u64) -> Result<RecordNo> {
+    pub(in crate::tree_actor) fn record_close_begun(&mut self, handle: u64) -> Result<RecordNo> {
         let h = self.handles.get(&handle).ok_or(Error::NotFound)?;
         if let Some(order) = h.close_order {
             return Ok(order);
@@ -1667,13 +1664,13 @@ impl TreeActor {
             .filter(|p| self.handles.get(p).is_some_and(|o| o.close_order.is_none()))
             .collect();
         for p in earlier {
-            let (seq, _) = self.journal_record(Entry::CloseBegun { handle: p }, &[])?;
+            let (begun, _) = self.journal_record(Entry::CloseBegun { handle: p }, &[])?;
             if let Some(o) = self.handles.get_mut(&p) {
-                o.close_order = Some(RecordNo::new(seq));
+                o.close_order = Some(begun.record());
             }
         }
-        let (seq, _) = self.journal_record(Entry::CloseBegun { handle }, &[])?;
-        let order = RecordNo::new(seq);
+        let (begun, _) = self.journal_record(Entry::CloseBegun { handle }, &[])?;
+        let order = begun.record();
         if let Some(h) = self.handles.get_mut(&handle) {
             h.close_order = Some(order);
         }
@@ -1716,8 +1713,22 @@ impl TreeActor {
             return Err(Error::Exists);
         }
         if from != to {
+            // Each file the rename moves (a directory's, every file under
+            // it), and the file it replaces.
+            let t = self.tree(tree)?;
+            let moved: Vec<u64> = match t.names.get(from) {
+                Some(object) => vec![*object],
+                None => t.descendants(from).0.into_iter().map(|(_, o)| o).collect(),
+            };
+            let replaced = t.names.get(to).copied().filter(|r| !moved.contains(r));
             self.run_pending_closes(tree, None)?;
             self.named_step(tree, by, change, (true, &[]))?;
+            for object in moved {
+                self.on_renamed(object, by)?;
+            }
+            if let Some(object) = replaced {
+                self.on_unlinked(object, by)?;
+            }
         }
         Ok(())
     }
@@ -1734,9 +1745,15 @@ impl TreeActor {
             tree: tree.to_string(),
             path: path.to_owned(),
         };
-        self.tree(tree)?.check(&change)?;
+        let t = self.tree(tree)?;
+        t.check(&change)?;
+        let object = t.names.get(path).copied();
         self.run_pending_closes(tree, None)?;
-        self.named_step(tree, by, change, (true, &[])).map(drop)
+        self.named_step(tree, by, change, (true, &[]))?;
+        if let Some(object) = object {
+            self.on_unlinked(object, by)?;
+        }
+        Ok(())
     }
 
     /// One step: afterwards `path` holds exactly the `len` bytes of `src`,
@@ -1781,13 +1798,19 @@ impl TreeActor {
             .get(path)
             .copied()
             .filter(|_| t.kind_at(path) == Some(Kind::File));
-        if t.kind_at(path).is_none() {
-            self.recorded_name(path, Kind::File)?;
-        }
+        let placed = if t.kind_at(path).is_none() {
+            self.recorded_name(path, Kind::File)?
+        } else {
+            Form::LINES
+        };
         let t = self.tree(tree)?;
-        let meta = match existing {
-            Some(_) => Meta::new(Kind::File, attrs),
-            None => t.new_meta(path, Kind::File, attrs),
+        // A file there keeps its own form; a new one takes Rules' answer.
+        let (meta, form) = match existing {
+            Some(object) => (
+                Meta::new(Kind::File, attrs),
+                t.form_of(object).unwrap_or(Form::LINES),
+            ),
+            None => (t.new_meta(path, Kind::File, attrs), placed),
         };
         let change = Change::Replace {
             tree: tree.to_string(),
@@ -1795,6 +1818,7 @@ impl TreeActor {
             meta,
             len,
             chunks: TakeRecord::chunks_for(len),
+            form,
         };
         t.check(&change)?;
         self.run_pending_closes(tree, None)?;
@@ -1861,7 +1885,7 @@ impl TreeActor {
     /// area"). Rules decide only for new names: callers ask only when no
     /// entry is at `path`. A name that is not git-safe (a `.git` component
     /// among them) is refused first, as [`Error::Name`].
-    fn recorded_name(&self, path: &str, kind: Kind) -> Result<()> {
+    fn recorded_name(&self, path: &str, kind: Kind) -> Result<Form> {
         let kind = match kind {
             Kind::File => agentfs_rules::NewKind::File,
             Kind::Dir => agentfs_rules::NewKind::Dir,
@@ -1871,7 +1895,7 @@ impl TreeActor {
             .rules
             .place(path, kind, agentfs_rules::PathFacts::default())
         {
-            agentfs_rules::Placement::Tracked => Ok(()),
+            agentfs_rules::Placement::Tracked(form) => Ok(form),
             agentfs_rules::Placement::Untracked(reason) => Err(Error::Untracked {
                 path: path.to_owned(),
                 reason,
@@ -1928,12 +1952,14 @@ impl TreeActor {
         path: &str,
         by: &WriterAt,
         attrs: Attrs,
+        form: Form,
     ) -> Result<u64> {
         let meta = self.tree(tree)?.new_meta(path, Kind::File, attrs);
         let change = Change::Create {
             tree: tree.to_string(),
             path: path.to_owned(),
             meta,
+            form,
         };
         self.tree(tree)?.check(&change)?;
         self.run_pending_closes(tree, None)?;
@@ -2127,6 +2153,7 @@ impl TreeActor {
         self.touch(tree, seq, keys);
         self.pending_closes.retain(|pending| *pending != handle);
         self.handles.remove(&handle);
+        self.asking.ended(handle);
         let at_ns = self.last_at_ns;
         let t = self.trees.get_mut(&tree).ok_or(Error::NotFound)?;
         t.shape.save(object, outcome, at_ns);

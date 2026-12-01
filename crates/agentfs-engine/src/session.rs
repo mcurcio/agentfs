@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentfs_contracts::clients::{FileOwner, SessionId};
+use agentfs_contracts::forms::Serving;
 use agentfs_contracts::pod::WriterAt;
 use agentfs_contracts::ports::{SessionAuthority, SessionBinder};
 
@@ -23,6 +24,7 @@ use crate::tree_actor::{
 };
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::Attrs;
+use agentfs_rules::{NewKind, PathFacts, Placement};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -325,6 +327,22 @@ impl SessionGuard<'_> {
 
     pub fn node(&self, path: &str) -> Result<Node> {
         self.actor.node(self.tree, path)
+    }
+
+    /// Where `path`'s bytes are served: its tracked entry's form when the
+    /// tree has one, else Rules' placement of a new `kind` (`Tracked(f)`:
+    /// `agentfs_forms::serving(&f)`; `Untracked(_)`: [`Serving::Untracked`]).
+    /// The views route a call by this answer alone: they never ask Rules
+    /// or see a form (docs/library/forms.md).
+    pub fn serving(&self, path: &str, kind: NewKind, facts: PathFacts) -> Serving {
+        let form = match self.actor.form_at(self.tree, path) {
+            Some(form) => form,
+            None => match self.actor.rules().place(path, kind, facts) {
+                Placement::Tracked(form) => form,
+                Placement::Untracked(_) => return Serving::Untracked,
+            },
+        };
+        agentfs_forms::serving(&form)
     }
 
     pub fn node_at(&self, number: u64) -> Result<(&str, Node)> {

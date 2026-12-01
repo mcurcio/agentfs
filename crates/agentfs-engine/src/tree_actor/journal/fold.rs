@@ -675,7 +675,7 @@ mod close_records {
         let tmp = tempfile::tempdir().unwrap();
         let mut v = new_actor_with(tmp.path(), never_due());
         let h = written(&mut v, b"AAAA");
-        drop(v.close_begin(h).unwrap());
+        drop(v.release(h).unwrap());
         let mut frames = frames(v, tmp.path());
         let folded = fold(&frames).unwrap();
         assert!(folded.opens[&h].open.close_begun.is_some());
@@ -712,8 +712,8 @@ mod close_records {
         let mut v = new_actor_with(tmp.path(), never_due());
         let h1 = written(&mut v, b"AAAA");
         let h2 = written(&mut v, b"BBBB");
-        drop(v.close_begin(h2).unwrap());
-        drop(v.close_begin(h1).unwrap());
+        drop(v.release(h2).unwrap());
+        drop(v.release(h1).unwrap());
         let frames = frames(v, tmp.path());
         let first = frames
             .iter()
@@ -834,7 +834,7 @@ mod tests {
         let mut v = new_actor(tmp.path());
         let (h1, h2) = two_opens(&mut v);
         // h2's close begun, h1's never: recovery saves h2, then h1.
-        drop(v.close_begin(h2).unwrap());
+        drop(v.release(h2).unwrap());
         drop(v);
         {
             let _second_save = agentfs_failpoints::configure("tree.before_step=error@2").unwrap();
@@ -871,7 +871,7 @@ mod tests {
         let w = writer("w");
         {
             let _append = agentfs_failpoints::configure("tree.wal_before_header=error").unwrap();
-            assert!(v.close_begin(h1).is_err());
+            assert!(v.release(h1).is_err());
         }
         let metrics = v.metrics();
         assert_eq!((metrics.failed_saves, metrics.pending_saves), (1, 1));
@@ -902,7 +902,7 @@ mod tests {
         let (h1, h2) = two_opens(&mut v);
         {
             let _append = agentfs_failpoints::configure("tree.wal_before_header=error").unwrap();
-            assert!(v.close_begin(h1).is_err());
+            assert!(v.release(h1).is_err());
         }
         v.close(h2).unwrap();
         let live = v.read(TreeId::Root, "f").unwrap();
@@ -956,8 +956,8 @@ mod tests {
         let (h1, h2) = two_opens(&mut v);
         {
             let _append = agentfs_failpoints::configure("tree.wal_before_header=error@*").unwrap();
-            assert!(v.close_begin(h2).is_err());
-            assert!(v.close_begin(h1).is_err());
+            assert!(v.release(h2).is_err());
+            assert!(v.release(h1).is_err());
         }
         assert_eq!(v.metrics().pending_saves, 2);
         v.mkdir(TreeId::Root, "d", ATTRS, &writer("w")).unwrap();

@@ -3,9 +3,8 @@
 //! name's bytes are served between steps, the views' only answer
 //! (docs/target-architecture/future/storage-forms.md).
 //!
-//! Skeleton: the bodies marked `unimplemented!` are filled by slice R1
-//! (`.claude/handoff/forms-pages.md`). Database groups add `When::Points`,
-//! `Keep::Pieces` and `Serving::Reported` in slice DB2, with every match.
+//! Database groups add `When::Points`, `Keep::Pieces` and
+//! `Serving::Reported` in slice DB2, with every match.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,17 +30,13 @@ impl Form {
     };
 
     /// [`Form::LINES`], for serde's `default`.
-    ///
-    /// Skeleton: filled by slice R1.
     pub fn lines() -> Self {
-        unimplemented!("slice R1")
+        Self::LINES
     }
 
     /// Whether this is [`Form::LINES`], for serde's `skip_serializing_if`.
-    ///
-    /// Skeleton: filled by slice R1.
     pub fn is_lines(&self) -> bool {
-        unimplemented!("slice R1")
+        *self == Self::LINES
     }
 }
 

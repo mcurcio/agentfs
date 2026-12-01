@@ -1605,7 +1605,7 @@ fn two_opens_of_f(v: &mut TreeActor) -> (u64, u64) {
 
 /// A close begun, not finished: its open is left closing.
 fn begin_close(v: &mut TreeActor, handle: u64) {
-    drop(v.close_begin(handle).unwrap());
+    drop(v.release(handle).unwrap());
 }
 
 /// A step after what came before, built and compacted past: the built

@@ -11,43 +11,42 @@ pub struct AtClose;
 
 impl Sealed for AtClose {}
 
-/// Skeleton: every method is filled by slice R1.
 impl Trigger for AtClose {
     type State = ();
 
     fn writing(&self, _: &mut (), _: &Write<'_>) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 
     fn truncated(&self, _: &mut (), _: &Truncated<'_>) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 
     fn synced(&self, _: &mut (), _: &Synced<'_>) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 
     fn closed(&self, _: &mut (), _: &Closed<'_>) -> Due {
-        unimplemented!("slice R1")
+        Due::Save
     }
 
     fn unlinked(&self, _: &mut (), _: &Unlinked<'_>) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 
     fn renamed(&self, _: &mut (), _: &Renamed<'_>) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 
     fn forking(&self, _: &mut ()) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 
     fn stopping(&self, _: &mut ()) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 
     fn recovering(&self, _: &mut ()) -> Due {
-        unimplemented!("slice R1")
+        Due::Nothing
     }
 }

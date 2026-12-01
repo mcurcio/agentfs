@@ -177,6 +177,9 @@ pub(in crate::tree_actor) fn decide(
             dirs,
             lens,
             chunks,
+            // History's leaves do not name a file's store yet: every file
+            // a take leaves is lines (`Form::LINES`, never listed).
+            forms: Vec::new(),
         },
         bytes,
         started,

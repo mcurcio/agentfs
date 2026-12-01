@@ -13,6 +13,7 @@
 #[cfg(any(test, feature = "test-util"))]
 pub mod baseline;
 mod call_path;
+mod due;
 mod history;
 mod journal;
 mod meta;
@@ -72,7 +73,7 @@ pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
 use journal::compaction::{Checkpoint, JournalCompaction, Published};
-pub use journal::durable::{Durability, DurableError, RecordNo};
+pub use journal::durable::{Durability, DurableError, RecordNo, Recorded};
 use journal::segment::SEGMENT_BYTES;
 use journal::{
     Change, Entry, Journal, PointerChange, Replay, RowRecord, SaveOutcome, Target, fold,
@@ -235,6 +236,29 @@ pub enum Error {
     /// volume refuses to open, before anything is written.
     #[error("operator rules: {0}")]
     Rules(#[from] agentfs_rules::RulesError),
+}
+
+/// Why a record was not appended: the journal's append, apart from every
+/// other failure a call can meet, so an append's caller handles exactly
+/// these. ENOSPC is an [`RecordError::Io`] as any write's errno.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::tree_actor) enum RecordError {
+    #[error("actor stopped after a recording failure")]
+    Stopped,
+    #[error("journal record too large")]
+    TooLarge,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl From<RecordError> for Error {
+    fn from(e: RecordError) -> Self {
+        match e {
+            RecordError::Stopped => Self::Stopped,
+            RecordError::TooLarge => Self::TooLarge,
+            RecordError::Io(e) => Self::Io(e),
+        }
+    }
 }
 
 impl From<NotATree> for Error {
@@ -414,6 +438,9 @@ pub struct TreeActor {
     /// The tree each queue entry came from: the step's tree that queued it.
     sources: BTreeMap<String, TreeId>,
     handles: BTreeMap<u64, Handle>,
+    /// The triggers and each write-open's state: every call asks them
+    /// (`due`).
+    asking: due::Asking,
     /// Closes that could not save, in arrival order; a step saves them in
     /// close order (`recording::close_rank`). Their handles count as open
     /// until a later step in their tree saves them, or a restart does.
@@ -759,6 +786,7 @@ impl TreeActor {
                             .into_iter()
                             .collect(),
                         files: BTreeMap::new(),
+                        forms: BTreeMap::new(),
                     },
                 )]
                 .into_iter()
@@ -1125,6 +1153,7 @@ impl TreeActor {
             rows,
             sources,
             handles: BTreeMap::new(),
+            asking: due::Asking::default(),
             pending_closes: Vec::new(),
             // Never a built record's: a journal that ends before the built
             // log is corrupt (`Journal::open`).
@@ -1158,6 +1187,7 @@ impl TreeActor {
             lock,
         )?);
         volume.areas.sweep(&volume.trees())?;
+        let recovering = !folded.opens.is_empty();
         for (handle, open) in folded.opens {
             let (tree, object) = (open.open.tree, open.open.object);
             volume.handles.insert(handle, Handle::recovered(open));
@@ -1181,6 +1211,10 @@ impl TreeActor {
             .map(|(handle, h)| recording::close_rank(*handle, h, &volume.pending_closes))
             .collect();
         abandoned.sort_unstable();
+        // Write-opens the journal left: the stop before was not clean.
+        if recovering {
+            volume.on_recovering()?;
+        }
         for (_, _, _, handle) in abandoned {
             volume.close(handle)?;
         }
@@ -1312,20 +1346,6 @@ impl TreeActor {
         Ok(self.history.wait_built(self.durability().appended())?)
     }
 
-    /// The last record an FSYNC of `open` must cover: every record
-    /// appended so far. The open's own records (its open, calls and page
-    /// writes) are not enough: a chmod, chown or `futimens` of its file is a
-    /// step of its own, and `fsync(2)` covers a file's metadata. Group commit
-    /// makes the rest the same one fsync.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NotFound`] for no such open.
-    pub fn durable_through(&self, open: u64) -> Result<RecordNo> {
-        self.handles.get(&open).ok_or(Error::NotFound)?;
-        Ok(self.durability().appended())
-    }
-
     /// The tree's head as built, once every record appended so far is built.
     ///
     /// # Errors
@@ -1363,6 +1383,7 @@ impl TreeActor {
             return Err(Error::NotFound);
         }
         self.run_pending_closes(upstream, None)?;
+        self.on_forking(upstream)?;
         let seq = self.next;
         let fork = TreeId::Fork(seq);
         let rows = rows(fork, RecordNo::new(seq))?;
@@ -1743,7 +1764,7 @@ impl TreeActor {
                     len: chunk.len() as u64,
                 });
             }
-            let (seq, pos) = self.append_record(
+            let (step, pos) = self.append_record(
                 Entry::Step {
                     by,
                     change,
@@ -1752,7 +1773,7 @@ impl TreeActor {
                 },
                 tail,
             )?;
-            Ok((seq, tails, pos, sources))
+            Ok((step.record().get(), tails, pos, sources))
         })();
         let (seq, tails, pos, sources) = match recorded {
             Ok(recorded) => recorded,
@@ -1899,6 +1920,13 @@ impl TreeActor {
     /// leaves history built through the last record. Once only; what a drop
     /// runs.
     pub(in crate::tree_actor) fn shut_down(&mut self) {
+        // The triggers' last word, before the stop's last step: a failure
+        // is said, and the stop goes on (what is appended is recovered).
+        if !self.is_stopped()
+            && let Err(e) = self.on_stopping()
+        {
+            eprintln!("tree StopFailed: {e}");
+        }
         // Stopped first: from here the actor answers `Stopped`, so nothing
         // is applied to it after its builder has gone.
         self.stopped = true;

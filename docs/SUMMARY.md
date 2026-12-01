@@ -23,6 +23,7 @@
 - [The library: agentfs-core](library/core.md)
 - [The library: agentfs-engine](library/engine.md)
 - [The library: agentfs-transport](library/transport.md)
+- [The tree engine's storage forms: agentfs-forms](library/forms.md)
 - [The tree engine's landing rules: agentfs-referee](library/referee.md)
 - [The filesystem: agentfs-fuse and agentfs-cli](library/filesystem.md)
 - [The Kubernetes adapter: agentfs-csi](library/kubernetes.md)

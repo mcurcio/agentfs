@@ -614,6 +614,82 @@ fn rust_comments(source: &str) -> String {
         .join("\n")
 }
 
+/// `source` with its comments emptied, line numbers kept: the other half of
+/// [`rust_comments`], the code the source checks match (crates.rs). A `//`
+/// outside a string literal ends the line's code; a `/* */` comment, nested
+/// or across lines, is emptied too. A string's text is kept as code.
+pub(crate) fn rust_code(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let (mut block, mut string, mut line_comment) = (0usize, false, false);
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            line_comment = false;
+            out.push(c);
+            continue;
+        }
+        if line_comment {
+            continue;
+        }
+        if block > 0 {
+            match (c, chars.peek()) {
+                ('*', Some('/')) => {
+                    chars.next();
+                    block -= 1;
+                }
+                ('/', Some('*')) => {
+                    chars.next();
+                    block += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if string {
+            out.push(c);
+            match c {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                }
+                '"' => string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('/', Some('/')) => line_comment = true,
+            ('/', Some('*')) => {
+                chars.next();
+                block = 1;
+            }
+            ('"', _) => {
+                string = true;
+                out.push(c);
+            }
+            // A char literal of a quote (`'"'`) starts no string.
+            ('\'', Some('"')) => {
+                out.push(c);
+                if let Some(quote) = chars.next() {
+                    out.push(quote);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[test]
+fn rust_code_keeps_code_and_strings_and_empties_comments() {
+    let source = "use a::B; // B named\n/// doc B\n  //! inner\nlet s = \"// kept\"; /* gone\nstill */ x\nlet q = '\"'; // gone\n";
+    assert_eq!(
+        rust_code(source),
+        "use a::B; \n\n  \nlet s = \"// kept\"; \n x\nlet q = '\"'; \n"
+    );
+}
+
 /// Records of past work, which name paths as they were then: excluded
 /// from [`referring_files`]. A prefix ends in `/`; `.patch` files (the
 /// conformance regressions, each against the code it was cut from) are

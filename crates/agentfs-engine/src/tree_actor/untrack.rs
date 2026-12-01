@@ -119,7 +119,10 @@ impl TreeActor {
                 parent_untracked: false,
                 inside_repository,
             };
-            if self.rules.place(&path, kind, facts) == agentfs_rules::Placement::Tracked {
+            if matches!(
+                self.rules.place(&path, kind, facts),
+                agentfs_rules::Placement::Tracked(_)
+            ) {
                 found.push((tree, path));
             }
         }
