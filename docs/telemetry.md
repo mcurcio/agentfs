@@ -49,7 +49,7 @@ agentfs run
 agentfs exports these signals through the OpenTelemetry API only. The
 recording engine's go through `agentfs_core::telemetry`; the tree volumes'
 figures (`agentfs.not_built`, the latency figures, the journal's
-checkpoints and `agentfs.history.unverified`) through
+checkpoints, `agentfs.history.unverified` and the failed takes) through
 `agentfs_engine::telemetry`, on the binary's meter. The binary picks the
 SDK and the exporter.
 
@@ -82,6 +82,8 @@ SDK and the exporter.
 | `agentfs.front.round_trip` | histogram, by request | A front's round trip to the history service (`record`, `tracked`, `ping`), in seconds |
 | `agentfs.front.service_failures` | counter, by stage | A front's failed requests to the history service: `connect`, `timeout`, `request` (connection lost or malformed reply), `refused`, `service` |
 | `agentfs.history.unverified` | gauge, by `verdict` | A tree volume's saves history flagged because the builder's replay did not match the save's record: `unresolved` (no verdict yet, or a verdict note that does not parse) and `mismatch_confirmed` (a later release's check still differs), both always observed, zero included; read from history at each start ([trees](trees.md#when-history-cannot-check-a-save)). Alert `AgentfsHistoryUnverified` |
+| `agentfs.takes.failing` | gauge (`{tree}`) | A tree volume's trees with a queue entry whose last take failed and that is still queued: every later change of that tree waits behind it, and the volume's stop cannot drain. Always observed, zero included ([trees](trees.md#takes)). Alert `AgentfsTakeFailing` |
+| `agentfs.takes.failed` | counter (`{take}`) | A tree volume's takes whose decision or land failed since it opened, each attempt counted. Always observed, zero included ([trees](trees.md#takes)) |
 | `agentfs.history_service.fronts` | gauge | Fronts connected to this history service |
 | `agentfs.history_service.superseded` | counter | Front writes the history service skipped because a newer state of the path was already journaled (freeze stamps) |
 | `agentfs.history_service.resyncs` | counter | Paths the history service recorded again as the backing tree has them, after a front's change it could not order (identical stamps from two slots, a late removal or symlink) |
@@ -196,6 +198,16 @@ keys for them, beside `history`:
 | `pending_saves` | Saves begun and not landed: being decided, queued behind an earlier save of the same file, or failed and awaiting a retry |
 | `oldest_pending_save_ns` | The age of the oldest of them, in nanoseconds; 0 with none. A save worker that hangs shows here, since no timer fails a slow save |
 | `failed_saves` | Saves whose decision or land failed, or that were dropped unfinished, since the volume opened. Each also writes `tree SaveFailed` to stderr |
+
+### Failed takes
+
+A queue take that fails stays queued and is tried again at each built event
+([trees](trees.md#takes)). The `--metrics-output` file has two keys for them:
+
+| Key | What |
+|---|---|
+| `failed_takes` | Takes whose decision or land failed since the volume opened, each attempt counted |
+| `failing_takes` | Trees with a queue entry whose last take failed and that is still queued; `tree TakeFailed` on stderr names the entry |
 
 ## Spans
 

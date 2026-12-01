@@ -36,6 +36,7 @@ kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- agentfs --state "$STAT
 | `agentfs mount` exits 75 or 1 at start, or does not exit after SIGTERM | the mount's stderr | [7](#7-a-tree-mount-that-will-not-start-or-stop) |
 | `tree HistoryUnverified: step=<n> ...`, `tree HistoryEvidenceNotWritten`, `tree HistoryNotesUnreadable` or `tree HistoryVerifyFailed`; gauge `agentfs.history.unverified` above 0; alert `AgentfsHistoryUnverified` | a tree actor's stderr; telemetry | [8](#8-a-save-history-could-not-check) |
 | `tree SaveFailed: tree=<t> ... it stays pending`, or a tree view's metrics with `failed_saves` rising or `pending_saves` above 0 and `oldest_pending_save_ns` growing | a tree actor's stderr; `--metrics-output` | [9](#9-a-tree-views-save-has-not-landed) |
+| `tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued`; gauge `agentfs.takes.failing` above 0 or the metrics file's `failing_takes`; alert `AgentfsTakeFailing`; a stop whose drain never ends | a tree actor's stderr; telemetry; `--metrics-output` | [10](#10-a-tree-views-take-keeps-failing) |
 
 The `<error>` says what failed: `No space left on device` (`ENOSPC`),
 `Disk quota exceeded`, `Read-only file system` (`EROFS`), `Permission
@@ -417,10 +418,45 @@ print(m["pending_saves"], m["oldest_pending_save_ns"] / 1e9, m["failed_saves"])'
   closes every open it finds there, a pending save's included. `ci/e2e-tree-pending-saves.sh` checks a failed, a
   panicked and a killed decision on a failpoints build.
 
+## 10. A tree view's take keeps failing
+
+A fork's changes reach its upstream, and the upstream's reach the fork, by
+queue takes ([trees](../trees.md#takes)). A take that fails leaves its entry
+queued and is tried again at each built event. Every later entry of that tree
+waits behind it, so later changes of the fork do not land, and the volume's
+stop cannot drain its queues: the mount ends when its grace period ends.
+Recording is not affected: every save is still on record in the fork.
+
+stderr names the entry once, when it starts failing:
+`tree TakeFailed: tree=<t> entry=refs/queue/<t>/<n>: <error>; its entry stays
+queued`. The metrics file and the telemetry count it:
+
+```sh
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1]))
+print(m["failing_takes"], m["failed_takes"], m["queued"])' "$METRICS"
+```
+
+`failing_takes` is the trees with a failing entry; `failed_takes` rises at every
+attempt. A take that later lands, or an entry that leaves its queue (its fork
+dropped), clears it.
+
+1. Read the error. A full or failing state area is
+   [1](#1-the-state-area-is-full-or-unwritable); fix that and the next built
+   event takes the entry.
+2. Any other error is a bug of the release (`take of <ref> does not apply to
+   its tree`, `not a tree state area (or unsupported format)`): keep the state
+   area as it is (`cp -a "$STATE" "$STATE.saved"`), stderr and the metrics
+   file, and report them.
+3. Restart the mount with a release that fixes it. A restart decides the
+   entry again from history; nothing of the failed attempts was recorded.
+   Never remove a queue entry or edit the journal by hand: the entry is the
+   fork's change, and history holds it either way.
+
 ## Verify
 
 - `RecordFailed`, `CommitFailed` and `RepackFailed` alarms have stopped,
   and the alerts resolved.
+- A tree view's `failing_takes` is 0 and `queued` drains to 0.
 - `agentfs status` shows the backlog draining, and `head:` moves.
 - `git log` shows the paths named by the alarms.
 - A tree view's metrics show `pending_saves` 0, and history has the file

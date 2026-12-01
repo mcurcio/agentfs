@@ -40,9 +40,11 @@ what they do today, and where they stop.
   keeps no empty directory; a directory record keeps one.
 - An entry's **node number** says which file or directory a view's inode is: a
   file's or link's object number, a directory's number (the record that made
-  it). A directory a take adds gets a new number from the take's step, never
-  the source tree's, and a take may add at most 1,048,576 (2^20) directories.
-  Like object numbers, node numbers are the journal's, never history's.
+  it). A directory or file a take adds gets a new number from the take's step,
+  never the source tree's: a file new to the tree, or back after the tree ended
+  it, is on such a number, and a file the tree holds keeps its object. A take
+  may add at most 1,048,576 (2^20) directories and as many files. Like object
+  numbers, node numbers are the journal's, never history's.
 - **Tree-local times** are an entry's access, modification and change times.
   Each tree keeps its own, in its journal and checkpoints; history never holds
   them, as git records no file times.
@@ -1161,6 +1163,22 @@ the library describes ([landing directories, metadata and
 links](library/engine.md#landing-directories-metadata-and-links)); a landing that
 fast-forwards takes the fork's commit, directories and all. A take never leaves
 an entry without its directory.
+
+A take reads other trees' commits with no tree's object numbers: the files it
+adds get the receiving tree's own numbers when its step is recorded, and the
+record holds them, so its replay, the builder and a checkpoint read the same.
+
+A take that fails (its decision or its land errs; a sync that waits for its
+upstream to decide, `Unruled`, is not a failure) leaves its entry queued and is
+tried again at each built event. Every later entry of that tree waits behind it,
+and a volume's stop cannot drain its queues. The take writes
+`tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued` to
+stderr when the entry starts failing or fails otherwise, and counts every
+attempt: the metrics file's `failed_takes` and `failing_takes`, and
+`agentfs.takes.failed` and `agentfs.takes.failing`
+([telemetry](telemetry.md)). An entry stops failing when it is taken or leaves
+its queue (a landing, or its fork dropped). The runbook is [recording
+failures](runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing).
 
 A landed take read nothing of its tree that changed after its decision, so it decides
 what a take made in one step at its land would. A sync reads its upstream's head as
