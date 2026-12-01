@@ -885,8 +885,14 @@ Two CI jobs (the push's and the pull request's `image` runs of one commit, a rel
 WAL misses two bars in both jobs. Bar 3: its p50 is 4.3 ms, but about one `COMMIT` in a hundred takes over 100 ms.
 Bar 4: the repack's resident memory is about 550 MiB. `auto_vacuum=FULL` (no bar): 1.0 points a transaction; 78,844
 and 73,708 bytes a point as built; `COMMIT` p50 / p99 11.1 / 20.0 ms and 10.9 / 19.2 ms; a VACUUM's points
-30,551,329 and 30,551,335 bytes against 45,177,425 and 45,177,428 compressed. No CI job has reported the 1 GiB
-figures yet; a local debug build took 8.5 minutes for that run, 47.9 s of it to fill.
+30,551,329 and 30,551,335 bytes against 45,177,425 and 45,177,428 compressed.
+
+A third job, of a later commit, ran on a faster runner. `delete`: `COMMIT` p50 / p99 4.1 / 8.7 ms, repack 9.4 s and
+415 MiB. WAL: `COMMIT` 2.0 / 55.2 ms, bar 3 missed again; repack 19.8 s and 403 MiB, bar 4 met. So bar 4's WAL miss
+depends on the runner; bar 3's showed in all three jobs. Its 1 GiB run (100 transactions, `delete`): filled in 13.2 s; 1.0
+points a transaction; 127,025 bytes a point as built for 77,824 changed piece bytes; `COMMIT` p50 / p99 6.3 / 9.7 ms;
+20 of 20 sampled moments byte-identical; a member's 4 KiB write 0.040 / 0.057 ms, with its `fsync` 0.47 / 8.6 ms.
+The 1 GiB run took about 3.3 minutes of the job.
 
 ## Performance budget
 
