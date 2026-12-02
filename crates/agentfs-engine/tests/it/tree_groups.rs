@@ -1492,3 +1492,68 @@ fn a_settle_waits_for_the_member_calls_queued_before_it() {
     assert_eq!(member_at(tmp.path(), &made[0], "q.db").unwrap(), page(4));
     assert_eq!(member_at(tmp.path(), &made[0], "q.db-journal"), None);
 }
+
+/// The volume's root head's commit, and fork `fork`'s branch.
+fn head_of(dir: &Path, branch: &str) -> String {
+    text(dir, &["rev-parse", branch]).trim().to_owned()
+}
+
+fn new_fork(run: &Run) -> agentfs_contracts::tree::ForkId {
+    use agentfs_contracts::ports::ForkStore;
+    use agentfs_contracts::trees::{ForkSettings, Landing};
+    let mut store = run.store.clone();
+    let name = agentfs_contracts::name::LauncherId::parse("cli").unwrap();
+    store
+        .create(
+            ROOT,
+            None,
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+            &name,
+            &PodContext::default(),
+        )
+        .unwrap()
+        .value
+        .fork
+}
+
+/// R16.4: a fork starts from a point taken at its step: the root's member
+/// written since its last point, with no journal in use, is a point on the
+/// root's head that the fork's branch starts from, and the fork's area
+/// holds the same bytes. A journal in use makes none: the fork starts from
+/// the last point.
+#[test]
+fn a_fork_starts_from_a_point_taken_at_its_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    run.sync("s.db", db);
+    run.write("s.db", db, 0, &page(2));
+    assert_eq!(run.points(tmp.path()).len(), 1);
+    let fork = new_fork(&run);
+    let points = run.points(tmp.path());
+    assert_eq!(points.len(), 2, "the fork's step made a point");
+    assert_eq!(
+        member_at(tmp.path(), &points[0], "s.db").unwrap(),
+        page(2),
+        "the point holds the bytes at the fork's step"
+    );
+    let branch = format!("refs/heads/{}", agentfs_contracts::TreeId::from(fork));
+    let fork_head = head_of(tmp.path(), &branch);
+    assert_eq!(member_at(tmp.path(), &fork_head, "s.db").unwrap(), page(2));
+
+    // In use: no point; the next fork starts from the last one.
+    let journal = run.open_member("s.db-journal");
+    run.write("s.db-journal", journal, 0, &page(9));
+    run.write("s.db", db, 0, &page(3));
+    let second = new_fork(&run);
+    assert_eq!(run.points(tmp.path()).len(), 2, "none while in use");
+    let branch = format!("refs/heads/{}", agentfs_contracts::TreeId::from(second));
+    assert_eq!(
+        member_at(tmp.path(), &head_of(tmp.path(), &branch), "s.db").unwrap(),
+        page(2)
+    );
+}

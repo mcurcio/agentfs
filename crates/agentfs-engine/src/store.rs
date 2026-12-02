@@ -71,6 +71,24 @@ impl TreeStore {
         Ok(written)
     }
 
+    /// [`TreeStore::write`] with the gate of every group of `tree` held
+    /// before the actor's lock: a fork of `tree`, whose point copies them.
+    fn write_holding<R>(
+        &self,
+        tree: TreeId,
+        step: impl FnOnce(&mut TreeActor, UnixNanos) -> Result<R, tree_actor::Error>,
+    ) -> Result<R, StoreError> {
+        let written = {
+            let (_gates, mut actor) = self
+                .recording
+                .actor_holding_groups(tree)
+                .map_err(|e| store_error(&e))?;
+            step(&mut actor, now()).map_err(|e| store_error(&e))?
+        };
+        self.recording.durable_all().map_err(|e| store_error(&e))?;
+        Ok(written)
+    }
+
     /// One step of one row alone on `chain`, stamped over its current row.
     fn write_row<T: Serialize + DeserializeOwned>(
         &self,
@@ -262,7 +280,7 @@ impl ForkStore for TreeStore {
         at: &PodContext,
     ) -> Result<Audited<ForkFacts>, StoreError> {
         let by = Principal::Launcher(created_by.clone());
-        self.write(|actor, now| {
+        self.write_holding(upstream, |actor, now| {
             let mut created = None;
             #[expect(clippy::disallowed_methods, reason = "the store's own fork step")]
             actor.fork_with(upstream, |fork, _| {

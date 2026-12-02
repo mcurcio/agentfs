@@ -461,16 +461,19 @@ impl TreeActor {
     }
 
     /// At a fork of `tree`, before its base is recorded: every state of
-    /// `tree`'s files asked (lines: all `Nothing`).
+    /// `tree`'s files asked (lines: all `Nothing`), then each of its groups
+    /// (a point of what changed, none while in use: R16.4).
     ///
     /// # Errors
     ///
     /// A due step's failure.
     pub(in crate::tree_actor) fn on_forking(&mut self, tree: TreeId) -> Result<Vec<Answered>> {
-        self.ask_each(
+        let mut answers = self.ask_each(
             |of, _| of == tree,
             |triggers, state, _, _| triggers.forking(state),
-        )
+        )?;
+        answers.extend(self.ask_groups(Some(tree), |triggers, state| triggers.forking(state))?);
+        Ok(answers)
     }
 
     /// At the volume's stop, before its last step: every state asked.

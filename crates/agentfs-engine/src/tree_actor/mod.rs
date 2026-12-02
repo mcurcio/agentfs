@@ -1460,6 +1460,10 @@ impl TreeActor {
     /// its upstream's, taken while the upstream's untracked changes are held
     /// (docs/trees.md, "Rules and the untracked area"): a fork on record has
     /// its whole copy, and a copy no fork owns is removed at the next open.
+    /// Before both, each group of the upstream with a change since its last
+    /// point, and no `-journal` in use, makes its point (R16.4), copied here:
+    /// the caller holds every group's gate of the upstream
+    /// ([`Recording::actor_holding_groups`]), so no member call runs.
     ///
     /// # Errors
     ///
@@ -1477,7 +1481,11 @@ impl TreeActor {
             return Err(Error::NotFound);
         }
         self.run_pending_closes(upstream, None)?;
-        self.on_forking(upstream)?;
+        for answered in self.on_forking(upstream)? {
+            if let due::Answered::Point(start) = answered {
+                self.point_here(start)?;
+            }
+        }
         let seq = self.next;
         let fork = TreeId::Fork(seq);
         let rows = rows(fork, RecordNo::new(seq))?;
@@ -2059,6 +2067,19 @@ impl TreeActor {
 }
 
 impl TreeActor {
+    /// The keys of the groups `tree` holds ([`TreeActor::held_groups`]), in
+    /// [`agentfs_forms::when::GroupKey`] order.
+    pub(in crate::tree_actor) fn groups_of(
+        &self,
+        tree: TreeId,
+    ) -> std::collections::BTreeSet<agentfs_forms::when::GroupKey> {
+        self.held_groups()
+            .into_iter()
+            .filter(|(of, ..)| *of == tree)
+            .map(|(_, key, _)| key)
+            .collect()
+    }
+
     /// The groups the trees hold, each by its tree, key and group: those
     /// the shapes' members name and those adopted and not yet pointed.
     fn held_groups(

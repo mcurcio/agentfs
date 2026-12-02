@@ -921,8 +921,12 @@ directory p50 0.06 to 0.19 ms, p99 2.0 to 3.4 ms and at most 9 to 29 ms. A
 thousand calls each; sixteen points are fewer than 1% of them, so a wait
 shows only in the maximum.
 
-Forks and landings of a tree with a member are not built, and a fork with a
-member write-open is not dropped
+A fork holds the gate of every group of its upstream, the shape's and the
+adopted ones, each taken in its main path's order before the actor's lock (a
+group adopted meanwhile sends it round again), and makes each group's point
+before its step, so it starts from its groups at one instant. Landings of a
+tree with a member are not built, and a fork with a member write-open is not
+dropped
 ([database groups](target-architecture/future/database-groups.md)).
 
 ## The journal

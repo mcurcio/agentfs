@@ -648,6 +648,31 @@ impl Recording {
         Ok(guard)
     }
 
+    /// The actor, locked, with the gate of every group `tree` holds (its
+    /// shape's members' and those adopted and not yet pointed), each taken
+    /// in [`GroupKey`] order before the lock: what a fork of `tree` holds
+    /// while its point is copied, so the point is its groups at one instant.
+    /// Under the lock the set is checked again; a group adopted meanwhile
+    /// sends it round again, after the adoption's record.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::actor`].
+    pub(crate) fn actor_holding_groups(
+        &self,
+        tree: TreeId,
+    ) -> Result<(Vec<GroupHeld<'_>>, ActorGuard<'_>), Error> {
+        loop {
+            let keys = self.actor()?.groups_of(tree);
+            let gates: Vec<GroupHeld<'_>> =
+                keys.iter().map(|key| self.groups.hold(tree, key)).collect();
+            let actor = self.actor()?;
+            if actor.groups_of(tree) == keys {
+                return Ok((gates, actor));
+            }
+        }
+    }
+
     /// RELEASE on the caller's thread, for the CLI, tests and recovery:
     /// [`Recording::start_close_with`], then [`SaveToDecide::finish`]. Other
     /// calls of the volume run while the save is decided. The save is
