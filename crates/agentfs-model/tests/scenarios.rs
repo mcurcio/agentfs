@@ -5092,6 +5092,30 @@ fn r16_2_a_sync_keeps_the_forks_undecided_point() {
     assert_eq!(held(&w, f, DB), pairs(&[(DB, "MM")]));
 }
 
+/// R16.2 for a removal: the fork unlinks its database, a point with no member
+/// (the group unadopted there), the upstream changes it, and a sync keeps the
+/// fork's undecided removal: the fork still holds no member of it. The
+/// upstream's queue then decides it (here the removal loses).
+#[test]
+fn r16_2_a_sync_keeps_the_forks_undecided_removal() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    let f = w.create_fork(TreeId::ROOT);
+    w.unlink_member(&Client::Fork(f), DB);
+    ok(&mut w);
+    assert_eq!(point(&w, f, DB), None, "the fork's removal");
+    closed_database(&mut w, &m1(), DB, b"MM");
+    next(&mut w, f);
+    assert_eq!(
+        point(&w, f, DB),
+        None,
+        "the sync kept the undecided removal"
+    );
+    assert_eq!(w.member_bytes(f, DB), None);
+    drain(&mut w);
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "MM")]));
+}
+
 /// R16.2 for any group, `r.db` here: both trees changed it, the upstream's
 /// version wins whole and the fork's point stays under its collision ref.
 #[test]

@@ -71,6 +71,7 @@ sync_delivers_past_an_open_file	P2	64	caught	assert
 sync_never_delivers_a_prefix	P2	64	caught	assert
 sync_overwrites	R16.2	64	caught	group_sync_keeps_undecided
 sync_overwrites_r	R16.2	64	caught	group_sync_keeps_undecided
+sync_overwrites_removal	R16.2	64	caught	group_sync_keeps_undecided
 tracked_rename_no_exdev	R16	64	caught	g2_no_part_of_a_group
 transaction_close_saves_at_once	R5.3	64	caught	assert
 transaction_close_wakes_nothing	R9.18	64	caught	locks

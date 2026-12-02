@@ -786,7 +786,8 @@ impl Oracle {
 
     /// G6, R16.2 at each sync into a fork, read from git: a group whose version
     /// in the fork before the sync no commit of the upstream's history holds (the
-    /// upstream has not decided it) keeps that version.
+    /// upstream has not decided it) keeps that version. A removal (a point with no
+    /// member: no version) is a version too: undecided, the group stays absent.
     fn syncs_keep_undecided(&mut self, w: &World) -> Found {
         for (x, up, new, _) in &w.syncs[self.syncs..] {
             let Some(ours) = w
@@ -802,7 +803,7 @@ impl Oracle {
             let upr = self.raw(w, up);
             for g in GROUPS {
                 let v = groups::version(&mine, g);
-                if v.is_none() || v == groups::version(&upr, g) {
+                if v == groups::version(&upr, g) {
                     continue;
                 }
                 if self.decided(w, &ours, up, g, v.as_deref())? {

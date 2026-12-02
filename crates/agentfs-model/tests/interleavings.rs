@@ -170,8 +170,11 @@ struct Tally {
     /// at each call that ends a rollback transaction (the journal's unlink, its
     /// cut, its header zeroed), at more than `POINT_AFTER` bytes, at a last
     /// close, at a rename (and those holding two groups); rollback transactions
-    /// completed in each journal mode, WAL commits and checkpoints; crashes and
-    /// forks made while a journal was in use; groups that lost whole; queue
+    /// in each journal mode whose journal left use at the call that should end
+    /// it, with a point there; WAL commits (fsync points of a `-wal`) and
+    /// checkpoints (fsync points of a database whose point holds its `-wal`);
+    /// recovery points holding a `-journal`, and forks made while a journal was
+    /// in use; groups that lost whole; queue
     /// steps that waited for a group's open member, and for that key alone;
     /// renames and links that failed with `EXDEV`.
     points: usize,
@@ -2081,6 +2084,11 @@ fn groups(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
     gitledger::enable(true);
     gitledger::observe(w).map_err(|e| (0, e))?;
     let mut k = Calls::new(seed);
+    // Each rollback transaction's call that should end its journal's use, by
+    // its mode: the tally counts it only if that call is a leaving call and
+    // made a point.
+    let mut leaving: Vec<(Txn, usize)> = Vec::new();
+    let last_call = |w: &Checked| w.group_calls().len() - 1;
     k.o.reload(w);
     for step in 0..STEPS {
         let e = |e| (step, e);
@@ -2199,7 +2207,6 @@ fn groups(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
                 header(w, &mut k).map_err(e)?;
                 if mode == 5 || cut == 0 {
                     tally.crashes += 1;
-                    tally.crashes_in_use += 1;
                     crash_checked(w, &mut k.o, None).map_err(e)?;
                     if mode == 5 {
                         // The next open finds the journal hot: SQLite plays it
@@ -2211,9 +2218,9 @@ fn groups(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
                         }
                         w.member_fsync(db);
                         w.unlink_member(&c, &jn);
+                        leaving.push((Txn::Delete, last_call(w)));
                         checkg(w, &mut k.o).map_err(e)?;
                         w.close_member(db);
-                        tally.rollback_txns_delete += 1;
                     }
                 } else {
                     if cut == 1 && live_clients(w).len() < 4 {
@@ -2226,30 +2233,31 @@ fn groups(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
                     match mode {
                         1 => {
                             w.member_truncate(j, 0);
+                            leaving.push((Txn::Truncate, last_call(w)));
                             w.close_member(j);
-                            tally.rollback_txns_truncate += 1;
                         }
                         2 => {
                             w.member_write(j, 0, b"\0");
+                            leaving.push((Txn::Persist, last_call(w)));
                             w.close_member(j);
-                            tally.rollback_txns_persist += 1;
                         }
                         3 => {
                             // EXCLUSIVE locking: the journal kept, its header
                             // zeroed at each commit, deleted at the close.
                             w.member_write(j, 0, b"\0");
+                            leaving.push((Txn::Exclusive, last_call(w)));
                             checkg(w, &mut k.o).map_err(e)?;
                             header(w, &mut k).map_err(e)?;
                             w.member_write(j, 0, b"\0");
+                            leaving.push((Txn::Exclusive, last_call(w)));
                             checkg(w, &mut k.o).map_err(e)?;
                             w.close_member(j);
                             w.unlink_member(&c, &jn);
-                            tally.rollback_txns_exclusive += 1;
                         }
                         _ => {
                             w.close_member(j);
                             w.unlink_member(&c, &jn);
-                            tally.rollback_txns_delete += 1;
+                            leaving.push((Txn::Delete, last_call(w)));
                         }
                     }
                     checkg(w, &mut k.o).map_err(e)?;
@@ -2269,13 +2277,11 @@ fn groups(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
                 w.member_write(wal, at, frame.as_bytes());
                 w.member_fsync(wal);
                 checkg(w, &mut k.o).map_err(e)?;
-                tally.wal_commits += 1;
                 if k.rng.below(2) == 0 {
                     let page = k.rng.raw(3);
                     w.member_write(db, 0, page.as_bytes());
                     w.member_fsync(db);
                     checkg(w, &mut k.o).map_err(e)?;
-                    tally.wal_checkpoints += 1;
                 }
                 w.close_member(wal);
                 if k.rng.below(2) == 0 {
@@ -2345,12 +2351,24 @@ fn groups(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
             ),
         ));
     }
-    tally_groups(w, tally);
+    tally_groups(w, &leaving, tally);
     Ok(())
 }
 
+/// A rollback transaction's journal mode, as the groups generator made it.
+#[derive(Clone, Copy, Debug)]
+enum Txn {
+    Delete,
+    Truncate,
+    Persist,
+    Exclusive,
+}
+
 /// What a finished groups run met, read from git and the calls as made.
-fn tally_groups(w: &World, tally: &mut Tally) {
+/// `leaving`: each rollback transaction's call that should end its journal's
+/// use, counted by its mode only where it did (an unlink of the `-journal`, a
+/// cut to nothing, or a write leaving its first byte zero) and made a point.
+fn tally_groups(w: &World, leaving: &[(Txn, usize)], tally: &mut Tally) {
     use agentfs_model::groups::{self, Call};
     let point = |c: &str| {
         let cause = git(
@@ -2397,11 +2415,26 @@ fn tally_groups(w: &World, tally: &mut Tally) {
                 .map(|c| w.group_raw(c))
                 .unwrap_or_default();
             let gs = groups::changed(&before, &w.group_raw(&m.to)).len();
+            let after = w.group_raw(&m.to);
+            let holds = |suffix: &str| {
+                groups::changed(&before, &after).iter().any(|g| {
+                    groups::Point::read(&after, g)
+                        .is_some_and(|p| p.members.contains_key(&format!("{g}{suffix}")))
+                })
+            };
             match &made.call {
                 Call::Recover { tree } => {
                     tally.recovery_points += 1;
                     tally.fork_recovery_points += usize::from(*tree != TreeId::ROOT);
+                    tally.crashes_in_use += usize::from(holds("-journal"));
                 }
+                Call::Fsync { id } if !other => match opened(id).map(|o| o.1) {
+                    Some(p) if p.ends_with("-wal") => tally.wal_commits += 1,
+                    Some(p) if groups::of(&p).is_some_and(|(g, _)| g == p) && holds("-wal") => {
+                        tally.wal_checkpoints += 1;
+                    }
+                    _ => {}
+                },
                 Call::Fork { .. } => tally.fork_points += 1,
                 Call::Unlink { path, .. } if !other && path.ends_with("-journal") => {
                     tally.unlink_points += 1;
@@ -2418,6 +2451,31 @@ fn tally_groups(w: &World, tally: &mut Tally) {
                 }
                 _ => {}
             }
+        }
+    }
+    let pointed = |made: &groups::Made| {
+        w.moves()[made.moves.0..made.moves.1]
+            .iter()
+            .any(|m| point(&m.to))
+    };
+    for (txn, i) in leaving {
+        let made = &w.group_calls()[*i];
+        let left = match (txn, &made.call) {
+            (Txn::Delete, Call::Unlink { path, .. }) => path.ends_with("-journal"),
+            (Txn::Truncate, Call::Truncate { len: 0, .. }) => true,
+            (Txn::Persist | Txn::Exclusive, Call::Write { at: 0, bytes, .. }) => {
+                bytes.first() == Some(&0)
+            }
+            _ => false,
+        };
+        if !left || !pointed(made) {
+            continue;
+        }
+        match txn {
+            Txn::Delete => tally.rollback_txns_delete += 1,
+            Txn::Truncate => tally.rollback_txns_truncate += 1,
+            Txn::Persist => tally.rollback_txns_persist += 1,
+            Txn::Exclusive => tally.rollback_txns_exclusive += 1,
         }
     }
     tally.group_collisions += w.collisions.iter().filter(|c| c.by == By::Group).count();

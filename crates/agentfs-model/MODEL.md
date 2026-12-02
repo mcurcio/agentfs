@@ -203,7 +203,7 @@ nothing about what the model leaves out (below).
 | G3 (rule 16): every trigger the oracle finds due (by its own byte count, writers, opens and journal use) is covered by a point at its moment: before the call, another writer's change or bytes past `POINT_AFTER` not in use; after it, the journal leaving use, an fsync not in use, the last close (a close, or a path call leaving none open), a rename (both groups in one commit across two, else not in use), a fork's step not in use, a recovery (every group): when the call returns, its tree's head holds the group's members as the oracle has them. | `g3_every_trigger_covered` |
 | G4 (rule 16): a point names one writer: every change of its group in its tree since the group's last point, by the oracle's record of who made each call, is its writer's; a recovery point names the volume (`agentfs`), which made it. | `g4_point_one_writer` |
 | G5 (rule 16, R16.2), read from git: at each landing, each group the change made a point of lands iff the upstream before the take held the version the change's first parent held (its writer saw it) or the change's own; else a `group` collision names the change's version lost and the upstream's won, and the result keeps the upstream's. No group collision without that cause. | `group_upstream_wins` |
-| G6 (rule 16, R16.2), read from git: at each sync into a fork, a group whose version in the fork is one the upstream has not decided (no commit of the upstream's history holds it from the fork's lineage) keeps it. | `group_sync_keeps_undecided` |
+| G6 (rule 16, R16.2), read from git: at each sync into a fork, a group whose version in the fork is one the upstream has not decided (no commit of the upstream's history holds it from the fork's lineage) keeps it; a removal (a point with no member, no version) is such a version, so an undecided removal keeps the group absent. | `group_sync_keeps_undecided` |
 | G7 (rule 16; principle 1, R16.1 "none dropped"): after every step, in every live tree, each group none of whose members is open there is recorded: its members as the oracle has them (names and bytes) equal its head's point. | `group_recorded` |
 | G8 (rule 16; R16.1, "A makes sense"): no point of a group while its `-journal` is in use (by the oracle's own reading), except before another writer's change and at a rename across two groups; at most one point of a group after one call; no point with nothing changed since the last, but a recovery's. | `group_one_point_per_transaction` |
 | G2 widened and rule 3e for groups: no commit holds a tracked file at a group's name; a change holding points of two groups lands or loses whole with every group and line it holds. | `g2_no_part_of_a_group`, `changes_whole` |
@@ -249,8 +249,9 @@ crashes, each followed, before any call, by every tree's recovery point (`World:
 `random_interleavings_groups`. Its floors, counted from the calls as made and git once a schedule completed, assert
 points before another writer's change, at restarts (in a fork too), at forks' steps, at each call that ends a
 rollback transaction (unlink, cut, header zeroed), past `POINT_AFTER`, at last closes and renames (one holding two
-groups among them); rollback transactions completed in each journal mode, WAL commits and checkpoints; crashes and
-forks' steps while a journal was in use; groups lost whole; takes that waited for a group, and for its key alone;
+groups among them); rollback transactions in each journal mode whose journal left use at the call that should end
+it, with a point there; WAL commits (fsync points of a `-wal`) and checkpoints (fsync points of a database whose point
+holds its `-wal`); recovery points holding a `-journal`, and forks' steps while a journal was in use; groups lost whole; takes that waited for a group, and for its key alone;
 and renames and links that failed with `EXDEV`. It makes no transaction: a member joins none.
 
 ## Coherence findings

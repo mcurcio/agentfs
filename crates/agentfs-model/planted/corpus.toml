@@ -864,6 +864,15 @@ replace = '''
         if false && !decided(g) {'''
 
 [[bug]]
+id = "sync_overwrites_removal"
+rule = "R16.2"
+seeds = 64
+find = '''
+        if !decided(g) {'''
+replace = '''
+        if !decided(g) && version(ours, g).is_some() {'''
+
+[[bug]]
 id = "sync_overwrites_r"
 rule = "R16.2"
 seeds = 64
