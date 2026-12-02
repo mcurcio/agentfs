@@ -132,7 +132,7 @@ Each trigger makes a point of its group in its tree, at the moment named (0.3 of
 | a restart after a crash (`World::recover`, before any call): every group whose members differ from its head's point, named by the volume | after | the last state |
 | a change by another writer than the group's change since its last point (in use or not) | before | none: a point names one writer |
 | a fork made of the tree (`World::create_fork`); none while the `-journal` is in use | before the fork's base | the fork's base (R16.4) |
-| a write that takes the bytes written since the last point past `groups::POINT_AFTER` (24 bytes, the model's scale of database-groups.md's 64 MiB placeholder); none while in use | before (`writing`) | commits that never sync (`synchronous=OFF`; WAL at `NORMAL`) |
+| a write that takes the bytes written since the last point past `groups::POINT_AFTER` (24 bytes, the model's scale of the engine's 64 MiB, docs/library/forms.md); none while in use | before (`writing`) | commits that never sync (`synchronous=OFF`; WAL at `NORMAL`) |
 | a rename into or out of a group's names (`World::rename_member`); within one group none while in use | after; across two groups one commit holding both | the new membership |
 
 The model has no clean stop: a stop's point is the library's (DB2). Points per transaction at `synchronous=FULL`,

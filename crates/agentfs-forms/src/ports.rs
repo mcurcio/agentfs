@@ -1,7 +1,7 @@
 //! The ports a store works through, which the tree engine implements: the
 //! alignment's diff, a commit's entries being laid out, a commit read back
 //! and a private checkout. Each but the diff fails with [`PortError`], the
-//! engine's own error boxed (docs/target-architecture/future/storage-forms.md).
+//! engine's own error boxed (docs/library/forms.md).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

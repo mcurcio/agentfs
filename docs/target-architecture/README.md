@@ -48,8 +48,6 @@ Smaller slices, one page each:
 | Telemetry export from the tree views | [Tree-view telemetry](future/tree-view-telemetry.md) |
 | Landing approvals and timing on trees | [Landing approvals](future/landing-approvals.md) |
 | Integrator patches, restore and revert on trees | [Integrator patches](future/integrator-patches.md) |
-| Database groups on tree volumes: a database and its journal files recorded at fsync as one point, landed and synced whole | [Database groups](future/database-groups.md) |
-| The recording layer's interfaces: when a tracked file is recorded and how history stores it, with lines and pieces as implementations | [Storage forms](future/storage-forms.md) |
 | Large and binary files on trees | [Large and binary files](future/large-and-binary-files.md) |
 | Space limits and history truncation | [Space limits](future/space-limits.md) |
 | Where the line map lives; two renames to one path | [Line map and renames](future/line-map-and-renames.md) |

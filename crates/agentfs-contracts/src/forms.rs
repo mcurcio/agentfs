@@ -1,11 +1,11 @@
 //! A tracked file's form, Rules' answer for its name: when it is recorded
 //! (the trigger half) and how history keeps it (the store half); and where a
 //! name's bytes are served between steps, the views' only answer
-//! (docs/target-architecture/future/storage-forms.md).
+//! (docs/library/forms.md).
 //!
 //! A database group's members are [`When::Points`] and [`Keep::Pieces`],
 //! served as [`Serving::Reported`]: ordinary files of the tree's untracked
-//! area whose calls the views report (docs/target-architecture/future/database-groups.md).
+//! area whose calls the views report (docs/trees.md, "Members and points").
 
 use serde::{Deserialize, Serialize};
 

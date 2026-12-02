@@ -49,7 +49,7 @@ under --receipts (`<label>.<phase>.log`):
     group's first point (the kill before any first point);
   - each point names one writer: its subject's and its one `Agentfs-Writer`.
 
-`bars` measures database-groups.md's bars on one database of 4 KiB pages
+`bars` measures the database groups' bars (docs/performance.md) on one database of 4 KiB pages
 at FULL, `--size` bytes (default 100 MiB) filled in 4 MiB transactions, then
 `--points` (default 1,000) transactions of about 20 changed pages each, at
 the database's PATH in a mounted view and NAME in its tree, with history in

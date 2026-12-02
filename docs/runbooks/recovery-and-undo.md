@@ -7,7 +7,7 @@ them by mistake. Safety promise: [guarantees](../guarantees.md).
 ([moving.md](moving.md) moves the CSI volumes an older driver made). Its "Under CSI" steps apply to no volume today: the CSI driver runs tree volumes. On a tree volume (the sidecar, the Docker examples, `agentfs mount` and the CSI driver)
 they are not built yet and refuse; its history is still plain git in
 `<state>/history.git` (section 5's plain-git steps read it,
-[trees](../trees.md)).
+[trees](../trees.md)), and section 8 reads and puts back a database.
 
 Use it when a file or directory in a volume holds the wrong content, or
 a whole change (one commit) must be undone. For content that must leave
@@ -268,3 +268,78 @@ the result is one restore commit.
 
 The next open replays the restored `-wal` (or rolls back the `-journal`)
 as after a crash.
+
+## 8. Restoring a database on a tree volume
+
+On a tree volume a database recorded as a group
+([members and points](../trees.md#members-and-points)) is in history at
+each of its points: every member of the group (the database and its
+`-wal`, `-journal` and `-mj*` files) at one instant, in one commit. Section
+7's `restore` is not built on tree volumes: read a point out with git and
+put it back through the mount.
+
+1. **Find the point.** Every point writes each member of its group, so the
+   database's own entry changes at each one (`Point by <writer>`; a point
+   after a kill is `Point by agentfs`):
+
+   ```sh
+   H="$STATE/history.git"
+   DB=state.db                 # the database's path in the tree
+   p=$(printf %s "$DB" | git hash-object --stdin)
+   git --git-dir "$H" log --format='%H %ad %s' --date=iso root -- "lines/${p:0:2}/${p:2:2}/$DB"
+   ```
+
+2. **Read every member of the group at that point**, in one command, into
+   an empty directory, then check it on a copy:
+
+   ```sh
+   C=<commit>; OUT=$(mktemp -d)
+   git --git-dir "$H" ls-tree -r --name-only "$C" pieces/ |
+     sed -nE 's#^pieces/[0-9a-f]{2}/[0-9a-f]{2}/(.*)/00/00/00/00$#\1#p' |
+     while read -r m; do
+       case "$m" in "$DB" | "$DB-wal" | "$DB-journal" | "$DB-mj"*) ;; *) continue ;; esac
+       q=$(printf %s "$m" | git hash-object --stdin)
+       git --git-dir "$H" archive "$C" "pieces/${q:0:2}/${q:2:2}/$m" | tar -xO > "$OUT/${m##*/}"
+     done
+   ls -l "$OUT"; sqlite3 "$OUT/${DB##*/}" 'PRAGMA integrity_check'
+   ```
+
+   Each member's pieces come out in index order, the last holding what
+   remains, so each file is the member's bytes exactly. A member with no
+   bytes has no pieces and is not written; SQLite reads a missing `-wal` or
+   `-journal` as an empty one. The first open replays a `-wal` or rolls
+   back a hot `-journal`, as after a crash: open a copy, never the only
+   one. The Hermes checks run this reader on every run
+   (`tree_git_restore_group` in `ci/tree-git-test-lib.sh`).
+
+3. **Put it back.** Stop the program that uses the database. Through the
+   mount, remove the database's files, then copy the point's in, its
+   journals before the database, so no point between the copies holds the
+   database without its journal:
+
+   ```sh
+   D="$MOUNT/$(dirname "$DB")"; B=${DB##*/}
+   rm -f "$D/$B" "$D/$B-wal" "$D/$B-journal" "$D/$B-shm"
+   for f in "$OUT/$B"-*; do [ -e "$f" ] && cp "$f" "$D/"; done
+   cp "$OUT/$B" "$D/"
+   ```
+
+   Each copy's close makes the group's point, so the last records the
+   restored database whole. Start the program again. This step is not run
+   by a test.
+
+**Adopting a database.** A database the volume holds but never recorded
+(a rule such as `*.db -agentfs` once left it untracked) stays unrecorded
+after its rules change: each open says `tree Unadopted`. Stop the program,
+move every file of the group out of the mount and back in, and start it
+again ([recording failures](recording-failures.md#11-a-database-groups-point-or-adoption)).
+
+**Two attached databases are two groups.** Each database is its own group,
+pointed on its own. A transaction across databases attached to one
+connection (`ATTACH`) is two points, and a kill in the middle of its commit
+may leave a point that restores torn: SQLite commits it by deleting a
+super-journal (`<db>-mj…`) that each database's `-journal` names by full
+path, and a point holds one database's files, never the other's. Restored
+at another path, the named super-journal is never found
+([guarantees](../guarantees.md#tree-views)). Restore each database from
+its own point, and check each with `integrity_check`.

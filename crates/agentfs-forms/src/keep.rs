@@ -4,7 +4,7 @@
 //! saved wins over a rebuild), lays out its entries, checks it out and reads
 //! it back, all over the engine's [`crate::ports`]. It never reads the
 //! journal, writes a commit or starts a process
-//! (docs/target-architecture/future/storage-forms.md).
+//! (docs/library/forms.md).
 
 pub mod leaf;
 mod lines;

@@ -946,6 +946,28 @@ take's record carries each member's form (`forms`) and its length (`kept`).
 A program that holds its database open for life stalls the landings of its
 group until it exits.
 
+**Reading a member back.** `git checkout` and a plain clone do not show a
+member: its bytes are pieces under `pieces/`, read back in index order
+([what a commit holds](#what-a-commit-holds)), and restored with every
+member of its group in one command
+([runbook](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume)).
+A plain `git merge` of two branches that both changed a member corrupts it:
+no git attribute makes git take a folder whole, so merge a volume's branches
+only through its landings.
+
+**Costs.** A point adds to history about 0.9 times the bytes of the pieces
+it changed; a commit in WAL mode changes about 1.8 times the pieces one in
+`delete` mode does ([performance](performance.md#database-groups-bars) has
+the figures). A group's first point,
+a recovery's and each `VACUUM`'s hold the whole database; so does more of
+each point with `auto_vacuum=FULL`, pages smaller than 4 KiB, or a `-wal`
+that grows without `journal_size_limit`. Nothing prunes history. A point of
+a member costs a commit of 16 to 100 objects, and pieces stay 4 KiB whatever
+the database's page size (there is no setting). A member's file in a
+volume holds every write at once, but history holds only its points: what
+the program wrote since the last point is in the file only, as on any
+disk until the program commits.
+
 ## The journal
 
 Every step (a create, a link, a close that saves, a mkdir, an rmdir, a symlink,

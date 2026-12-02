@@ -1,5 +1,5 @@
 //! The storage forms' baseline on the conformance traces
-//! (`docs/target-architecture/future/storage-forms.md`): every trace under
+//! (`docs/library/forms.md`): every trace under
 //! `tests/rules/` and `tests/regressions/`, replayed on the library as
 //! `rules.rs` replays it, settled after every call, then the volume's history
 //! and journal as `tree_actor::baseline::text` writes them. Each trace's text

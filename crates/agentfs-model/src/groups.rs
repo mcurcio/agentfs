@@ -35,7 +35,7 @@ use crate::entries::{Raw, Writes};
 pub const GROUPS: [&str; 2] = ["q.db", "r.db"];
 
 /// Bytes written to a group since its last point that make a point on their own:
-/// the model's scaled stand-in for database-groups.md's placeholder of 64 MiB, so
+/// the model's scaled stand-in for the engine's 64 MiB (docs/library/forms.md), so
 /// the random runs reach it (a design choice, not the owner's).
 pub const POINT_AFTER: usize = 24;
 

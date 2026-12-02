@@ -580,7 +580,10 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   the image workflow): a fork claim of a source claim in use, served in the
   source's volume (its own directory holds only `csi.json`); the fork pod's
   write landing in the source with the fork pod's trailer, seen by the source's
-  pod; the class admission policy; `link: unlinked` and `landing: approval`
+  pod; a SQLite database the fork pod writes landing whole (a database
+  group: the source's pod reads the fork's bytes, and the database restored
+  from the source's history passes `integrity_check`); the class admission
+  policy; `link: unlinked` and `landing: approval`
   refused; the git server holding the source volume's prefix root at its
   root commit; deleting the fork claim ending the fork while the source keeps
   its files.

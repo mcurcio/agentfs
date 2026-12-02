@@ -18,4 +18,4 @@ change loses the whole file. Its content lives in a large-file store, with a poi
 
 - The size and the content test that make a file opaque.
 - Whether the large-file store is git-lfs as the existing engine uses it, or one for trees alone.
-- For a large file changed in place, fixed 4 KiB pieces in history ([database groups](database-groups.md), measured for databases on 2026-11-30) are the first candidate against git-lfs; a file whose bytes shift would need content-defined chunking, not measured.
+- For a large file changed in place, fixed 4 KiB pieces in history ([members and points](../../trees.md#members-and-points), measured for databases on 2026-11-30) are the first candidate against git-lfs; a file whose bytes shift would need content-defined chunking, not measured.

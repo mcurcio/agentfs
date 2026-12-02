@@ -65,8 +65,8 @@ pub enum Visibility {
 | profiles | name, base, hide patterns | `everything`, `recordable` |
 
 A group is recorded, shown and hidden whole: a save that would record a member without the rest is refused
-(`GroupMemberSkipped`). How a tree volume records, lands and syncs a group is proposed in
-[database groups](../future/database-groups.md).
+(`GroupMemberSkipped`). How a tree volume records, lands and syncs a group is built:
+[members and points](../../trees.md#members-and-points).
 
 ## 3. Rule-set versions, tree rule files, bare repositories
 

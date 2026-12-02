@@ -179,7 +179,6 @@ is built, the behaviour in the right column stands.
 |---|---|
 | [Landing approvals and timing on trees](future/landing-approvals.md) | every landing is accepted when its queue takes it |
 | [Integrator patches, restore and revert on trees](future/integrator-patches.md) | no source other than a fork's commits and syncs enters a queue |
-| [Database groups](future/database-groups.md) | a file held open saves nothing until its close and holds back the incoming changes to it |
 | [Large and binary files on trees](future/large-and-binary-files.md) | binary files beyond NUL bytes are not modelled |
 | [Space limits and history truncation](future/space-limits.md) | not modelled; [trees](domains/trees.md) §4 proposes a per-tree quota |
 

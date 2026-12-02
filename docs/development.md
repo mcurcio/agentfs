@@ -448,7 +448,8 @@ tests the container image on every push:
 - **e2e fork claims** ([`ci/e2e-csi-forks.sh`](../ci/e2e-csi-forks.sh)):
   fork claims on the CSI driver in kind: a fork claim of a claim in use,
   served in its source's volume, its pod's write landing in the source
-  and seen by the source's pod, the admission policy, `link: unlinked`
+  and seen by the source's pod, a database group landing whole, the
+  admission policy, `link: unlinked`
   and `landing: approval` refused, and deleting the fork claim ending the
   fork ([csi.md](csi.md#14-forks)).
 - **publish** (main only, after the three kind tests): pushes the tested image to

@@ -14,10 +14,10 @@ close of a write-open (`When::Close`) and kept as lines, a blob and a line map
 (`Keep::Lines`). A database group's member has a second, recorded at its
 group's points (`When::Points`) and kept as pieces (`Keep::Pieces`): Rules
 place it for `agentfs.commit=fsync` and `agentfs.group`, and the engine
-records its points ([members and points](../trees.md#members-and-points));
-the views refuse `Serving::Reported` (`EINVAL`) until they report a member's
-calls ([database groups](../target-architecture/future/database-groups.md)).
-History keeps lines files as [trees](../trees.md) describes.
+records its points, and the views serve a member from the tree's untracked
+area and report its calls to the engine
+([members and points](../trees.md#members-and-points)). History keeps both
+as [trees](../trees.md#what-a-commit-holds) describes.
 
 ## Rules' answer: the form
 
@@ -233,9 +233,11 @@ value's store's `assemble`; R6.1 asks `Value::shows_the_same`. A check in
 `.histogram(`, `align_bytes_with`, `agentfs_lines::pieces` or `Versions::of`
 in its code; any that names the identifier `When`, `Keep` or `Kept` (an
 alias's `use` included); and any that writes `Value::Lines`, `LINES.keep`
-or `no_lines`. A take does not yet ask Rules for the form of a name it adds
-or moves (`TakeRecord.forms` stays empty): with lines the only form, every
-answer is lines. A lines file runs the
+or `no_lines`. A take records the form of each member it adds or moves,
+Rules' answer for its new name (`TakeRecord.forms`), and the store's record
+of each member it leaves (`TakeRecord.kept`), from which the builder
+installs a taken member; both are skipped when empty, so a take of lines
+files keeps its bytes. A lines file runs the
 alignments it ran before the stores (`forms_stores`, by
 `tree_actor::alignments`, a count of test builds), and its history keeps the
 bytes of the golden texts above.
@@ -244,3 +246,23 @@ bytes of the golden texts above.
 
 `Ranges` is one file's byte ranges, sorted, disjoint and non-empty, adjacent
 ranges joined, so two sets of the same bytes are equal: what a step changed.
+
+## A third form
+
+The forms are a closed set, compiled in: every reader of history must know
+every store, so a form is never a plug-in. A new form is a new `When` or
+`Keep` arm and a module, and the compiler lists every match that must answer
+it. What else it costs depends on what it is:
+
+| If the new form is | Edits beyond its own module |
+|---|---|
+| chosen by a path attribute, kept as pieces at close | none: Rules answer `Form { when: Close, keep: Pieces }` |
+| chosen by a path attribute, with a new store inside the commit | none: one `Keep` arm and one `Store` module |
+| chosen by a file's size or content | Rules placing a name again as it grows, and an actor step moving a file between forms |
+| kept outside the commit (git-lfs) | a port for objects pushed beside the commit, in Replication and the transport |
+| a trigger that needs a new kind of step | a new `Due` arm, in the actor, the journal, history's check and the commit message |
+
+A form never changes for a file once placed: a change of the attributes
+applies to new names only, and a rename across forms is refused (`EXDEV`),
+as across the untracked area. Every store's leaf keeps the name `lines/`.
+

@@ -6,7 +6,7 @@
 # restored from history afterwards.
 #
 #   ci/e2e-trees-groups.sh            steps 1 to 6 below
-#   ci/e2e-trees-groups.sh bars       database-groups.md's bars (below)
+#   ci/e2e-trees-groups.sh bars       the database groups' bars (performance.md)
 #   ci/e2e-trees-groups.sh diagnose   the agentfs container's log and history
 #
 # 1. A volume on a fresh ext4 loop filesystem, its rules in
@@ -181,7 +181,7 @@ if [ "$MODE" = bars ]; then
       --metrics "$DATA/metrics.json" --output "$BARS/$1.json" --seed "$1" "${@:2}" | tee "$BARS/$1.out"; then
       fail "the $1 bars did not run, or a point differs from the view"
     fi
-    # A missed bar is a warning, not a failure (database-groups.md).
+    # A missed bar is a warning, not a failure (performance.md).
     grep ' MISS$' "$BARS/$1.out" | sed 's/^/::warning::trees-groups bars ('"$1"'): /' || true
   }
   step 'bars: delete at FULL'

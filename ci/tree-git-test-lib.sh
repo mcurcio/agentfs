@@ -31,8 +31,8 @@ tree_git_file() {
 # (a function that runs git on a tree volume's history) into directory
 # <dir>: the database and its -wal, -journal and -mj* files,
 # each its pieces in index order (docs/runbooks/recovery-and-undo.md,
-# "Restoring a database"). A member with no bytes has no pieces and is
-# left out. Fails if <db> is not a member at <rev>.
+# "Restoring a database on a tree volume"). A member with no bytes has no
+# pieces and is left out. Fails if <db> is not a member at <rev>.
 tree_git_restore_group() { # git-fn rev db dir
   local git=$1 rev=$2 db=$3 dir=$4 member leaf
   # Captured first: grep -q closing a pipe would fail it (pipefail).

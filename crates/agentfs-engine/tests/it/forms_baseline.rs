@@ -1,4 +1,4 @@
-//! The storage forms' baseline (`docs/target-architecture/future/storage-forms.md`):
+//! The storage forms' baseline (`docs/library/forms.md`):
 //! one volume's history and journal, as `tree_actor::baseline::text` writes
 //! them, after a script that makes every kind of step a tracked lines file
 //! takes. The golden, `forms_baseline.txt`, is what today's recording writes;

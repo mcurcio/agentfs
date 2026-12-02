@@ -1,6 +1,6 @@
 //! A volume's history and journal as one text, for the golden files that pin
 //! what the recording writes (the storage forms' baseline,
-//! `docs/target-architecture/future/storage-forms.md`). Test builds only.
+//! `docs/library/forms.md`). Test builds only.
 //!
 //! The text is a function of content alone: commits are numbered by
 //! generation, tree and message, never by date, and every commit id the

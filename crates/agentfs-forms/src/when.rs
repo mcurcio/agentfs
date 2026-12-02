@@ -3,7 +3,7 @@
 //! event, and records what they answer with its `record_due`, the one
 //! consumer of a [`Due`]. Pure and total, so no error union: a trigger never
 //! appends, copies, fsyncs, reads bytes or locks
-//! (docs/target-architecture/future/storage-forms.md).
+//! (docs/library/forms.md).
 //!
 //! Each event is asked at a fixed moment of its call, stated on its method:
 //! before the call changes the file ([`Trigger::writing`]) or after its

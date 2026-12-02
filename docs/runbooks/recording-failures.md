@@ -487,14 +487,15 @@ use of it, move every file of the group out of the mount and back in (with
 `mv` across the mount's boundary, which copies), then restart the workload.
 
 ```sh
-mkdir /tmp/x && mv /mount/dir/x.db* /tmp/x/ && mv /tmp/x/x.db* /mount/dir/
+mkdir /tmp/x && mv /mount/dir/x.db* /tmp/x/ && rm -f /tmp/x/x.db-shm
+for f in /tmp/x/x.db-*; do [ -e "$f" ] && mv "$f" /mount/dir/; done
+mv /tmp/x/x.db /mount/dir/
 ```
 
 The first file moved back in adopts the group; the next open says nothing
-for it, and its first point holds every member. Until the views serve members
-([members and points](../trees.md#members-and-points)) they refuse a
-member's name with `EINVAL`, so the move back in is the library's
-(`MemberCall::create`) only.
+for it, and its first point holds every member. Move the database's
+journals back before the database itself when a `-journal` or `-wal` is
+among them, so no point between the moves holds the database without it.
 
 **A `tree-group` worker that does not answer.** Each group's member calls run
 on one thread, `tree-group`, in order. A workload's SQLite call that hangs
