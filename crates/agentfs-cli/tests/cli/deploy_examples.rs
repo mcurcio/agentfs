@@ -275,14 +275,10 @@ fn the_sidecar_settings_mirror_origin() {
     assert_mirrored(&not_built("deploy/sidecar/config/config"));
 }
 
-/// Hermes' rules record its definitions and its SQLite databases, each
-/// database a group with its journals (docs/trees.md, "Members and
-/// points"), and never its secrets, a database's `-shm`, sessions, logs or
-/// checkpoints.
 #[test]
-fn the_hermes_rules_record_definitions_and_databases() {
+fn the_hermes_rules_record_only_definitions() {
     let rules = tree_rules("deploy/examples/hermes");
-    let definitions = [
+    let kept = [
         "SOUL.md",
         "config.yaml",
         "skills/a/SKILL.md",
@@ -292,64 +288,39 @@ fn the_hermes_rules_record_definitions_and_databases() {
         "profiles/p/profile.yaml",
         "profiles/p/skills/x.md",
     ];
-    let databases = [
-        "state.db",
-        "state.db-wal",
-        "state.db-journal",
-        "response_store.db",
-        "profiles/p/memory.db",
-        "profiles/p/memory.db-journal",
-    ];
     let dropped = [
         ".env",
         "auth.json",
+        "state.db",
+        "state.db-wal",
         "state.db-shm",
+        "response_store.db",
         "sessions/s.json",
         "logs/x.log",
         "checkpoints/c",
         "memories/MEMORY.md",
         "cron/jobs.json",
         "sandboxes/docker/home/agentfs-home.txt",
+        "profiles/p/memory.db",
         "profiles/p/.env",
         "profiles/p/auth.json",
         "profiles/p/sessions/s.json",
         "profiles/p/logs/x.log",
         // Under an allowed directory, the attributes still stop secrets,
-        // other SQLite files, sessions, logs and checkpoints.
+        // databases, sessions, logs and checkpoints.
         "skills/a/.env",
         "skills/a/auth.json",
         "skills/a/cache.sqlite3",
         "skills/a/logs/run.log",
         "skills/a/sessions/s.json",
-        "skills/a/sessions/s.db",
         "profiles/p/skills/checkpoints/c",
         // A nested repository: a skill cloned with git.
         "skills/cloned/.git/HEAD",
         "skills/cloned/SKILL.md",
     ];
-    let placed = placed(
-        &rules,
-        &[&definitions[..], &databases[..], &dropped[..]].concat(),
-    );
-    assert_eq!(
-        recorded(&placed, true),
-        set(&[&definitions[..], &databases[..]].concat())
-    );
+    let placed = placed(&rules, &[&kept[..], &dropped[..]].concat());
+    assert_eq!(recorded(&placed, true), set(&kept));
     assert_eq!(recorded(&placed, false), set(&dropped));
-    let facts = agentfs_rules::PathFacts::default();
-    for path in databases {
-        let agentfs_rules::Placement::Tracked(form) =
-            rules.place(path, agentfs_rules::NewKind::File, facts)
-        else {
-            panic!("{path} is not recorded");
-        };
-        assert_eq!(
-            form.group().map(|group| group.kind),
-            Some(agentfs_contracts::forms::GroupKind::Sqlite),
-            "{path} must be a member of its database's group"
-        );
-        assert_eq!(form.keep, agentfs_contracts::forms::Keep::Pieces, "{path}");
-    }
 }
 
 #[test]

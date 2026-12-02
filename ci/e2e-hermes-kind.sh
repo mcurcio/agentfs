@@ -2,9 +2,7 @@
 # End-to-end tests of upstream Hermes (NousResearch/hermes-agent, design) on agentfs in a kind cluster, one configuration per run, with the
 # checks of the Compose suite (ci/hermes/lib.sh): Hermes' root start-up
 # on the mount (1), a skill Hermes writes with its own tool recorded (2),
-# secrets, sessions and logs never recorded and its SQLite databases
-# recorded whole, each restored from history passing integrity_check (3),
-# and a tool
+# secrets, sessions, logs and databases never recorded (3), and a tool
 # container's edit through Hermes' terminal tool recorded (5). The model is
 # the scripted stand-in (ci/hermes/model); tool containers run on a
 # docker-in-docker sidecar in Hermes' pod.
@@ -14,9 +12,8 @@
 #             through subPath and the liveness probe; first Hermes on the
 #             plain volume (ci/hermes/k8s/before), then the migration Job
 #             of §10 as written there (the import records Hermes' files
-#             with their owners and adopts each database whole; .env, the
-#             logs and a nested repository are in the volume, not in
-#             history), then
+#             with their owners; .env, the databases, the logs and a
+#             nested repository are in the volume, not in history), then
 #             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
 #             source (not built) logged (4); then a clean exit of only the
 #             sidecar under
@@ -33,12 +30,10 @@
 #             driver (ci/hermes/k8s/csi-driver, ci/hermes/k8s/csi), on the
 #             tree engine: the volume's `agentfs host` in the node plugin;
 #             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
-#             source (not built) logged (4); then a restart onto a new
-#             host: Hermes scaled to zero, its database files in the
-#             volume are those of its group's last point in history,
-#             which passes integrity_check; scaled back, the plugin starts
-#             a new host, which logs the not built lines again, Hermes
-#             reads the SOUL.md it had, and a new skill is recorded.
+#             source (not built) logged (4); then a pod restart: the plugin
+#             starts a new host,
+#             which logs the not built lines again, Hermes reads the
+#             SOUL.md it had, and a new skill is recorded.
 #
 #   ci/e2e-hermes-kind.sh <sidecar|fence|csi>
 #   ci/e2e-hermes-kind.sh diagnose <mode>     after a failure
@@ -213,38 +208,6 @@ pins_agree() {
   pass "the kind scenarios pin the images the Compose suite does"
 }
 
-# With no host serving the CSI volume: database <db>'s files in the
-# volume's untracked area on the node are the members of its group at
-# history's root, its last point, which passes integrity_check.
-database_at_its_last_point() { # db
-  local db=$1 dir area member said deadline=$((SECONDS + 120))
-  dir=$(mktemp -d)
-  area=$BASE/$PV/state/untracked/root
-  # The host's stop drains, so its last point is built once the pod is
-  # gone; the loop only absorbs the unpublish's end.
-  until said=$(group_differs "$db" "$dir" "$area") && [ -z "$said" ]; do
-    [ $SECONDS -lt $deadline ] || fail "the volume's $db is not its last point in history: ${said:-no point}"
-    sleep 2
-  done
-  pass "the volume's $db and its journals are its group's last point in history"
-  assert_eq ok "$(sqlite_integrity "$dir/$db")" "$db at its last point passes integrity_check"
-  rm -rf "$dir"
-}
-# Prints each member of <db>'s group whose bytes in <area> differ from the
-# root's point restored into <dir>; fails if the root holds no point of it.
-group_differs() { # db dir area
-  local member want got
-  tree_git_restore_group history root "$1" "$2" || return 1
-  for member in "$1" "$1-wal" "$1-journal"; do
-    want=absent got=absent
-    [ ! -s "$2/$member" ] || want=$(sha256sum <"$2/$member" | cut -d' ' -f1)
-    if in_plugin test -s "$3/$member"; then
-      got=$(in_plugin sha256sum "$3/$member" | cut -d' ' -f1)
-    fi
-    [ "$want" = "$got" ] || echo "$member: history $want, volume $got"
-  done
-}
-
 step "cluster"
 pins_agree
 kubectl get nodes -o wide
@@ -350,15 +313,13 @@ EOF
     history cat-file -e "$(file_rev "$path")" || fail "the history lacks $path"
   done
   pass "the history has SOUL.md and config.yaml"
-  never_recorded history "$NEVER_RECORDED|^skills/agentfs-cloned/" \
-    "a secret, log or nested repository of the existing data"
-  for path in state.db response_store.db; do
-    recorded_database history "$path"
-  done
+  never_recorded history \
+    '(^|/)(\.env|auth\.json)$|\.(db|db-wal|db-shm|db-journal)$|(^|/)(sessions|logs)/|^skills/agentfs-cloned/' \
+    "a secret, database, log or nested repository of the existing data"
   for path in "${KEPT_EXISTING[@]}"; do
     in_hermes "test -e $HERMES_DIR/$path" || fail "$path did not reach the volume"
   done
-  pass "the existing files are in the volume: ${KEPT_EXISTING[*]}"
+  pass "excluded files and the nested repository are in the volume: ${KEPT_EXISTING[*]}"
   hermes_check_startup
 elif [ "$MODE" = fence ]; then
   wait_ready
@@ -420,16 +381,7 @@ else
   step "a pod restart: not built is logged again, and Hermes' files stay"
   soul=$(in_hermes "cat $HERMES_DIR/SOUL.md")
   OLD=$POD
-  if [ "$MODE" = csi ]; then
-    # Scaled to zero, no host serves the volume: what it holds stays put
-    # until the new host's start.
-    k scale deployment/hermes --replicas=0
-    wait_gone "$APP"
-    database_at_its_last_point state.db
-    k scale deployment/hermes --replicas=1
-  else
-    k delete pod "$POD" --wait --timeout=180s
-  fi
+  k delete pod "$POD" --wait --timeout=180s
   wait_ready
   [ "$POD" != "$OLD" ] || fail "the pod was not replaced"
   if [ "$MODE" = csi ]; then
