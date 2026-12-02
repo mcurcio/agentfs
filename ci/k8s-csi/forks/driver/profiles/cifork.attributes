@@ -1,0 +1,6 @@
+# CI: SQLite databases are database groups (docs/trees.md, "Members and
+# points"), so ci/e2e-csi-forks.sh lands a fork's database in its source.
+*.db agentfs.commit=fsync agentfs.group=sqlite
+*.db-wal agentfs.commit=fsync agentfs.group=sqlite
+*.db-journal agentfs.commit=fsync agentfs.group=sqlite
+*.db-mj* agentfs.commit=fsync agentfs.group=sqlite

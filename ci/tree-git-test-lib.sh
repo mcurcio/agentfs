@@ -27,6 +27,35 @@ tree_git_file() {
   git --git-dir="$gitdir" show "$commit:$path"
 }
 
+# Writes the members of database <db>'s group at <rev> of git function $1
+# (a function that runs git on a tree volume's history) into directory
+# <dir>: the database and its -wal, -journal and -mj* files,
+# each its pieces in index order (docs/runbooks/recovery-and-undo.md,
+# "Restoring a database"). A member with no bytes has no pieces and is
+# left out. Fails if <db> is not a member at <rev>.
+tree_git_restore_group() { # git-fn rev db dir
+  local git=$1 rev=$2 db=$3 dir=$4 member leaf
+  # Captured first: grep -q closing a pipe would fail it (pipefail).
+  leaf=$("$git" show "$rev:lines/$(tree_git_fanned "$db")" 2>/dev/null) || return 1
+  grep -q '"pieces"' <<<"$leaf" || return 1
+  rm -rf "$dir" && mkdir -p "$dir" || return 1
+  # Every member with bytes has its first piece, 00/00/00/00.
+  for member in $("$git" ls-tree -r --name-only "$rev" pieces/ |
+    sed -nE 's#^pieces/[0-9a-f]{2}/[0-9a-f]{2}/(.*)/00/00/00/00$#\1#p'); do
+    case "$member" in
+    "$db" | "$db-wal" | "$db-journal" | "$db-mj"*) ;;
+    *) continue ;;
+    esac
+    "$git" archive "$rev" "pieces/$(tree_git_fanned "$member")" | tar -xO >"$dir/${member##*/}" || return 1
+  done
+  [ -s "$dir/${db##*/}" ]
+}
+
+# SQLite's integrity_check of the database file <path>: "ok" when sound.
+sqlite_integrity() { # path
+  python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])' "$1"
+}
+
 tree_git_no_duplicate_opens() {
   local duplicates
   duplicates=$(git --git-dir="$1" log root --format='%(trailers:key=Agentfs-Open,valueonly)' | sed '/^$/d' | sort | uniq -d) || return 1

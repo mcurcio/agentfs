@@ -1,14 +1,18 @@
-# Hermes: never record secrets, databases, sessions, logs or
-# checkpoints, even if a path was tracked or the exclude allowlist changes.
-# Defence in depth behind ./exclude.
+# Hermes: its SQLite databases are recorded as database groups: each
+# database with its -wal, -journal and -mj* files, at its commits, whole
+# (docs/trees.md, "Members and points"). ./exclude lets them through.
+*.db agentfs.commit=fsync agentfs.group=sqlite
+*.db-wal agentfs.commit=fsync agentfs.group=sqlite
+*.db-journal agentfs.commit=fsync agentfs.group=sqlite
+*.db-mj* agentfs.commit=fsync agentfs.group=sqlite
+# Never record secrets, a database's -shm, other SQLite files, sessions,
+# logs or checkpoints, even if a path was tracked or the exclude allowlist
+# changes. Defence in depth behind ./exclude.
 .env -agentfs
 **/.env -agentfs
 auth.json -agentfs
 **/auth.json -agentfs
-*.db -agentfs
-*.db-wal -agentfs
 *.db-shm -agentfs
-*.db-journal -agentfs
 *.sqlite* -agentfs
 checkpoints/** -agentfs
 **/checkpoints/** -agentfs

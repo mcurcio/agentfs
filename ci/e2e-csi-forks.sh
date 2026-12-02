@@ -12,6 +12,11 @@
 #   2. the fork pod writes f.txt: it lands in the source automatically, so
 #      the writer's own mount shows it, and the source's root history has
 #      it with the fork pod's Agentfs-Pod trailer;
+#   2b. the fork pod writes a SQLite database (the profile's `*.db` are
+#      database groups): its point lands whole in the source, so the
+#      writer's mount shows the fork's bytes, and the source's root history
+#      holds the database as a member whose pieces restore those bytes,
+#      passing integrity_check;
 #   3. the class admission policy denies a fork class with reclaim policy
 #      Retain, and admits the shipped agentfs-fork class;
 #   4. fork claims on a `link: unlinked` class and on a `landing: approval`
@@ -233,6 +238,29 @@ until_ok 120 "the source's root history has f.txt" history_file_is f.txt "from t
 msg=$(history_message f.txt)
 echo "$msg"
 assert_contains "$msg" "Agentfs-Pod: fork" "the landed commit names the fork pod (Agentfs-Pod trailer)"
+
+step "(2b) the fork's database lands in the source whole"
+DBDIR=$(mktemp -d)
+python3 - "$DBDIR/g.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table t (n integer primary key, v text)")
+with db:
+    db.executemany("insert into t (v) values (?)", [("row %d " % i * 20,) for i in range(400)])
+db.close()
+PY
+GDB_SUM=$(sha256sum <"$DBDIR/g.db" | cut -d' ' -f1)
+ka exec -i fork -- sh -c 'cat > /data/g.db' <"$DBDIR/g.db"
+pod_sum_is() { [ "$(in_pod "$1" "sha256sum < /data/$2" 2>/dev/null | cut -d' ' -f1)" = "$3" ]; } # pod path sum
+# Through the writer's own mount: only a landing puts it there.
+until_ok 120 "the writer's mount shows the fork's g.db" pod_sum_is writer g.db "$GDB_SUM"
+history_db_is() { # sum
+  tree_git_restore_group hgit root g.db "$DBDIR/landed" &&
+    [ "$(sha256sum <"$DBDIR/landed/g.db" | cut -d' ' -f1)" = "$1" ]
+}
+until_ok 120 "the source's root history holds g.db whole, as the fork wrote it" history_db_is "$GDB_SUM"
+assert_eq ok "$(sqlite_integrity "$DBDIR/landed/g.db")" "g.db restored from the source's history passes integrity_check"
+rm -rf "$DBDIR"
 
 step "(3) admission: every class, a fork class too, must be reclaim Delete"
 denied=

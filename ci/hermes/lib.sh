@@ -22,6 +22,9 @@ HERMES_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SCENARIOS=$HERMES_LIB/model/scenarios.json
 HERMES_CONFIG=$HERMES_LIB/hermes/config.yaml
 HERMES_API_KEY=agentfs-ci-not-a-secret
+# What the Hermes rules (deploy/examples/hermes) never record: secrets, a
+# database's -shm, other SQLite files, sessions, logs and checkpoints.
+NEVER_RECORDED='(^|/)(\.env|auth\.json)$|\.db-shm$|\.sqlite|(^|/)(sessions|logs|checkpoints)/'
 
 in_hermes() { hermes_exec sh -c "$1"; }
 
@@ -107,10 +110,11 @@ assert_written_by() { # uid path what
   assert_eq "$1" "$(owner_uid "$2")" "$3"
 }
 
-# Every path git function $1 ever recorded: the paths under
-# files/<aa>/<bb>/.
+# Every path git function $1 ever recorded: the paths of the entries
+# lines/<aa>/<bb>/<path>, which every recorded file, link and database
+# member has (docs/trees.md, "What a commit holds").
 recorded_paths() { # git-fn
-  "$1" log --all --format= --name-only | sed -nE 's#^files/[0-9a-f]{2}/[0-9a-f]{2}/##p' | sort -u
+  "$1" log --all --format= --name-only | sed -nE 's#^lines/[0-9a-f]{2}/[0-9a-f]{2}/##p' | sort -u
 }
 
 # Fails if git function $1 ever recorded a path matching the regex <re>.
@@ -122,6 +126,21 @@ never_recorded() { # git-fn regex what
     fail "$1 recorded $3: $found"
   fi
   pass "$1 never recorded $3"
+}
+
+# Database <db> is recorded as a database group: git function $1's root
+# holds it as a member, and its group restored from that point passes
+# SQLite's integrity_check. Waits for history, which is built behind the
+# calls.
+recorded_database() { # git-fn db [seconds]
+  local deadline=$((SECONDS + ${3:-120})) dir result=
+  dir=$(mktemp -d)
+  until tree_git_restore_group "$1" root "$2" "$dir" 2>/dev/null && result=$(sqlite_integrity "$dir/${2##*/}" 2>&1) && [ "$result" = ok ]; do
+    [ $SECONDS -lt $deadline ] || fail "$1 never held $2 as a database that passes integrity_check (${result:-not a member at root})"
+    sleep 2
+  done
+  pass "$1 holds $2 whole at its last point, and it passes integrity_check ($(ls "$dir" | tr '\n' ' '))"
+  rm -rf "$dir"
 }
 
 # 1. Hermes' root start-up on the mount; files keep their owners.
@@ -189,24 +208,26 @@ hermes_check_tool_edit() {
   assert_written_by 0 skills/agentfs-sandbox/SKILL.md "the tool container's file is recorded as root's"
 }
 
-# 3. Secrets, sessions, logs and databases written during the run, by
-# Hermes and by the tool container, are in the tree but never in the
-# history. Run after 5.
+# 3. Secrets, sessions and logs written during the run, by Hermes and by
+# the tool container, are in the tree but never in the history; Hermes'
+# databases are recorded whole, each restorable from history. Run after 5.
 hermes_check_exclusions() {
-  local path excluded
-  step "3. secrets, sessions, logs and databases are never recorded"
+  local path excluded databases
+  step "3. secrets, sessions and logs are never recorded; the databases are, whole"
+  excluded=(.env logs/agent.log skills/agentfs-sandbox/auth.json skills/agentfs-sandbox/logs/run.log)
   # Hermes keeps its sessions in state.db (upstream docker.md, v0.22.5).
-  excluded=(.env state.db response_store.db logs/agent.log skills/agentfs-sandbox/auth.json skills/agentfs-sandbox/logs/run.log)
-  for path in "${excluded[@]}"; do
+  databases=(state.db response_store.db)
+  for path in "${excluded[@]}" "${databases[@]}"; do
     in_hermes "test -e $HERMES_DIR/$path" || fail "$path was never written, so this check proves nothing"
   done
-  pass "written during the run: ${excluded[*]}"
+  pass "written during the run: ${excluded[*]} ${databases[*]}"
   # Everything Hermes wrote before this is in the history: history is
   # built behind the calls, and the skill of 5 was written after them.
   wait_content history skills/agentfs-sandbox/SKILL.md "$(in_hermes "cat $HERMES_DIR/skills/agentfs-sandbox/SKILL.md")"
-  never_recorded history \
-    '(^|/)(\.env|auth\.json)$|\.(db|db-wal|db-shm|db-journal)$|\.sqlite|(^|/)(sessions|logs|checkpoints)/' \
-    "a secret, session, log or database"
+  never_recorded history "$NEVER_RECORDED" "a secret, a -shm, a session or a log"
+  for path in "${databases[@]}"; do
+    recorded_database history "$path"
+  done
 }
 
 # On the tree engine the patch queue is not built and push failures are
