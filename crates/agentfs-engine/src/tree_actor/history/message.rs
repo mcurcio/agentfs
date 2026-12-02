@@ -29,6 +29,8 @@ const COLLISIONS: &str = "Agentfs-Collisions: ";
 const UNVERIFIED: &str = "Agentfs-Unverified: ";
 /// The cause a direct save's commit carries, written by `render` and read by `direct_event`.
 const DIRECT: &str = "Direct";
+/// A group's point's cause (git-model §3, "The point step").
+const POINT: &str = "Point";
 const ENVELOPE: &str = "Agentfs-Format: envelope-2";
 /// The format of a commit whose tree holds a member's pieces.
 const PIECES: &str = "Agentfs-Format: envelope-3";
@@ -151,7 +153,11 @@ impl Message<'_> {
                 format!("{} by {}", action.word(), by.writer),
                 &by.writer,
                 &by.at,
-                DIRECT,
+                if *action == Action::Point {
+                    POINT
+                } else {
+                    DIRECT
+                },
                 *tree,
                 Some(*event),
             ),
@@ -304,14 +310,14 @@ pub(in crate::tree_actor) fn writer_at(message: &[u8]) -> Result<Option<WriterAt
     }))
 }
 
-/// The event of an `Agentfs-Cause: Direct` commit (its first `Agentfs-Event`); None for any
-/// other, or when that event is no number.
+/// The event of an `Agentfs-Cause: Direct` or `Point` commit, a step's own (its first
+/// `Agentfs-Event`); None for any other, or when that event is no number.
 pub(in crate::tree_actor) fn direct_event(message: &[u8]) -> Option<EventNumber> {
     let mut all = lines(message)?;
-    if !all
-        .clone()
-        .any(|line| line.strip_prefix(CAUSE) == Some(DIRECT))
-    {
+    if !all.clone().any(|line| {
+        line.strip_prefix(CAUSE)
+            .is_some_and(|cause| cause == DIRECT || cause == POINT)
+    }) {
         return None;
     }
     all.find_map(|line| line.strip_prefix(EVENT))

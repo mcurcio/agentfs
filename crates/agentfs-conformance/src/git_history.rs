@@ -64,6 +64,8 @@ pub(crate) struct Commit {
 pub(crate) struct Member {
     pub(crate) leaf: String,
     pub(crate) bytes: Vec<u8>,
+    /// Its identity and its opaque value's version: the point that wrote it.
+    pub(crate) version: (u64, u64),
 }
 
 /// A member's piece: 4 KiB (docs/trees.md, "What a commit holds").
@@ -107,6 +109,10 @@ impl Commit {
                 Some(dir) => self.dirs.contains_key(dir),
                 None => self.files.contains_key(path),
             },
+            Version::Opaque { file, version } => self
+                .members
+                .values()
+                .any(|m| m.version == (*file, *version)),
         }
     }
 }
@@ -126,6 +132,12 @@ pub(crate) enum Version {
     Entry {
         path: String,
     },
+    /// A group member's point, won or lost whole (R16.2): the member's
+    /// identity and the point's event.
+    Opaque {
+        file: u64,
+        version: u64,
+    },
 }
 
 impl Version {
@@ -144,6 +156,11 @@ impl Version {
                 file: number(&name["file"])?,
                 version: number(&name["version"])?,
             })
+        } else if let Some(opaque) = v.get("Opaque") {
+            Ok(Self::Opaque {
+                file: number(&opaque["file"])?,
+                version: number(&opaque["version"])?,
+            })
         } else if let Some(entry) = v.get("Entry") {
             Ok(Self::Entry {
                 path: entry["path"]
@@ -159,7 +176,9 @@ impl Version {
     /// The file a line or name version is of; none for an entry.
     pub(crate) fn file(&self) -> Option<u64> {
         match self {
-            Self::Line { file, .. } | Self::Name { file, .. } => Some(*file),
+            Self::Line { file, .. } | Self::Name { file, .. } | Self::Opaque { file, .. } => {
+                Some(*file)
+            }
             Self::Entry { .. } => None,
         }
     }
@@ -429,7 +448,11 @@ impl Git {
                 if commit.files.contains_key(&path) {
                     return Err(format!("{oid:.7}: member {path} has a files/ entry"));
                 }
-                lengths.insert(path, (blob, length));
+                let version = (entry[0].as_u64(), entry[1]["version"].as_u64());
+                let (Some(identity), Some(version)) = version else {
+                    return Err(format!("{oid:.7}: member {path}'s leaf names no version"));
+                };
+                lengths.insert(path, (blob, length, (identity, version)));
                 continue;
             }
             let bytes = commit
@@ -463,11 +486,11 @@ impl Git {
     fn members(
         &mut self,
         oid: &str,
-        lengths: BTreeMap<String, (String, u64)>,
+        lengths: BTreeMap<String, (String, u64, (u64, u64))>,
     ) -> Result<BTreeMap<String, Member>, String> {
         let mut pieces = self.pieces(oid)?;
         let mut out = BTreeMap::new();
-        for (path, (leaf, length)) in lengths {
+        for (path, (leaf, length, version)) in lengths {
             let held = pieces.remove(&path).unwrap_or_default();
             let want = length.div_ceil(PIECE);
             let indexes: Vec<u64> = held.keys().copied().collect();
@@ -487,7 +510,14 @@ impl Git {
                 ));
             }
             bytes.truncate(length as usize);
-            out.insert(path, Member { leaf, bytes });
+            out.insert(
+                path,
+                Member {
+                    leaf,
+                    bytes,
+                    version,
+                },
+            );
         }
         if let Some(path) = pieces.keys().next() {
             return Err(format!("{oid:.7}: pieces of {path}, no member's"));
@@ -870,7 +900,8 @@ impl EngineHistory {
                     .and_then(|l| l.2.clone())
                     .into_iter()
                     .collect(),
-                Version::Name { .. } | Version::Entry { .. } => Vec::new(),
+                // A member's loss is the group's, which shows no bytes.
+                Version::Name { .. } | Version::Entry { .. } | Version::Opaque { .. } => Vec::new(),
             };
             self.lost.push(ShownCollision {
                 tree,

@@ -636,12 +636,14 @@ impl TreeActor {
         if let Change::Take { take, .. } = &change {
             // The view drops each taken file's pages: a take that left one
             // as it was costs a page fill, never a byte compare. A member's
-            // map keeps its length only: its bytes are the area's.
+            // map keeps its length only: its bytes are the area's, placed
+            // by a rename onto its name (`place_members`), so its view's
+            // next lookup finds the new file and no page of it is old.
             for (object, map) in take.maps(&chunks, RecordNo::new(seq))? {
-                self.changed.push((tree, object));
                 let map = if after.is_member(object) {
                     super::recording::FileMap::as_before(map.len())
                 } else {
+                    self.changed.push((tree, object));
                     map
                 };
                 after.bytes.insert(object, map);

@@ -874,8 +874,8 @@ choices marked in the rules table:
   its record (`member.<path>`, beside `group.<db>`, a choice like rule 13's layout); the 4 KiB pieces of git-model.md
   §6 are the library's storage, not a rule. Groups run only under the per-line policy (git's merge of a group's
   records stops loudly). The recorded traces carry a group's calls (`RecordedCall::Group`), which the library
-  replays (at the model's `POINT_AFTER`, a test parameter of the library's byte trigger); a fork's step with groups
-  (`group-fork`) is marked out of scope.
+  replays (at the model's `POINT_AFTER`, a test parameter of the library's byte trigger), forks, landings and syncs
+  of groups included.
 - Binary files (the alignment diffs as text, so a NUL byte cannot hide a change, but no binary rule is
   designed; the model's bytes are ASCII); approvals and when landings run; integrator patches; restarts beyond the crash's journal replay (rule 12)
   and power loss; space limits; history truncation.

@@ -475,8 +475,8 @@ What a replay decides, each reported rather than hidden:
   the leaf's length). The library replays them through a bound session's member calls, with the untracked area's
   file operations between their reports as a view makes them, under `*.db* agentfs.commit=fsync
   agentfs.group=sqlite`. A failed `unlink`, `rename` or `link` is recorded with the errno a program reads (`ENOENT`,
-  `EEXIST` from the kernel, then the view's `EXDEV`). One reason keeps a group trace out: `group-fork`, groups and
-  forks together, whose points the tree library does not fork, land or sync yet. The library and the mounts replay
+  `EEXIST` from the kernel, then the view's `EXDEV`). Group traces with forks, landings and syncs are in scope;
+  rule 16's two transaction scenarios stay out with every transaction trace. The library and the mounts replay
   the model's scaled byte trigger (24 bytes) as theirs (`Upkeep::point_after`; a mount's `AGENTFS_POINT_AFTER`).
   Every `groups` seed ends its forks (`drop`), so no seed of that generator is in scope; the root scenarios of rule
   16 are.

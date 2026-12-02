@@ -90,14 +90,9 @@ impl World {
         }
     }
 
-    /// Logs `call` before the model acts on it. A group call once a fork was
-    /// made is out of phase 1's scope: the tree library does not fork, land or
-    /// sync a group yet.
+    /// Logs `call` before the model acts on it.
     fn group_call(&mut self, call: Call) -> usize {
         self.note(format!("group call {call:?}"));
-        if self.next_fork > 1 {
-            self.trace_call(out_of_scope("group-fork"));
-        }
         let from = self.moves.len();
         self.groups.log(call, from)
     }
@@ -475,7 +470,6 @@ impl World {
         if !self.groups.used {
             return None;
         }
-        self.trace_call(out_of_scope("group-fork"));
         let i = self.group_call(Call::Fork { upstream, fork });
         for g in self.groups.dirty(upstream) {
             let due = self.due_unless_in_use(upstream, g);

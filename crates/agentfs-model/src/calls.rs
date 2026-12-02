@@ -466,10 +466,9 @@ pub enum Scope {
 }
 
 /// A trace is out of phase 1 if it used transactions, `Client::Outside`,
-/// nested forks, `Step::Drop` or a policy other than the default; or (rule 16)
-/// groups and forks together, whose points the tree library does not fork, land
-/// or sync yet (`group-fork`). The library replays the model's scaled byte
-/// trigger, [`crate::groups::POINT_AFTER`], as its own.
+/// nested forks, `Step::Drop` or a policy other than the default. Groups are
+/// in, with their forks, landings and syncs (rule 16). The library replays the
+/// model's scaled byte trigger, [`crate::groups::POINT_AFTER`], as its own.
 pub fn scope_of(trace: &[Recorded]) -> Scope {
     trace
         .iter()
@@ -480,14 +479,7 @@ pub fn scope_of(trace: &[Recorded]) -> Scope {
         .unwrap_or(Scope::Phase1)
 }
 
-const REASONS: [&str; 6] = [
-    "transaction",
-    "outside",
-    "nested-fork",
-    "drop",
-    "policy",
-    "group-fork",
-];
+const REASONS: [&str; 5] = ["transaction", "outside", "nested-fork", "drop", "policy"];
 
 /// The reason a world marks its trace out of scope: one of the list [`parse`]
 /// reads back.
@@ -1668,10 +1660,7 @@ mod tests {
         assert!(parse_call("g-rename t0 x x x 2").is_err());
         assert!(parse_call("g-nothing").is_err());
         assert_eq!(scope_of(&trace), Scope::Phase1);
-        assert_eq!(
-            parse_call("out group-fork").unwrap(),
-            out_of_scope("group-fork")
-        );
+        assert!(parse_call("out group-fork").is_err());
     }
 
     #[test]

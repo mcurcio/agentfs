@@ -250,7 +250,7 @@ Every commit names its volume, its writer and where the writer ran, in this orde
 <subject>
 
 Agentfs-Writer: <writer>
-Agentfs-Cause: <Root | Direct | Landing | Sync>
+Agentfs-Cause: <Root | Direct | Point | Landing | Sync>
 Agentfs-Tree: <root | fork/<n>>
 Agentfs-Event: <step number, 0 for the Root>
 Agentfs-Volume: <volume name>
@@ -795,7 +795,8 @@ other than `sqlite`, refuses the volume
 
 A member is an ordinary file of its tree's untracked area, written in place
 by every open; only a point records it, never its own close. A point is every
-member's bytes at one instant, one step and one commit, `Point by <writer>`:
+member's bytes at one instant, one step and one commit, `Point by <writer>`
+(`Agentfs-Cause: Point`):
 
 | Trigger | The commit it catches |
 |---|---|
