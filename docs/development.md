@@ -705,4 +705,10 @@ evidence. CI scripts judge the build:
   the lease named, or a SIGKILL sent by hand outside
   `ci/tree-git-test-lib.sh`, but for the targets it lists that are no
   agentfs the script restarts; a Python script that sends SIGKILL waits on
-  the lease itself, as `ci/trees-restart.py` does.
+  the lease itself, as `ci/trees-restart.py` does. A Rust test that kills a
+  process serving a tree volume reaps it and waits on
+  `TreeStateArea::wait_for_lease` before it opens the volume again: the
+  engine tests through `trees::reopen_after_kill`, the FUSE unit tests
+  through `kill_worker`, `launcher_mount` through `Volume::kill`. No
+  repository test checks this in Rust, because the text of a kill does not
+  show whether its target serves a volume.

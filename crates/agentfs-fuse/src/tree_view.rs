@@ -3845,12 +3845,8 @@ mod tests {
             .lines()
             .map_while(io::Result::ok)
             .any(|line| line.trim() == "ACK");
-        worker.kill().unwrap();
-        worker.wait().unwrap();
+        kill_worker(&mut worker, tmp.path());
         assert!(acked, "the worker never made its member");
-        agentfs_engine::state_area::TreeStateArea::at(tmp.path())
-            .wait_for_lease()
-            .unwrap();
         let recording = Recording::open(tmp.path(), &PodContext::default()).unwrap();
         let mut sessions = Sessions::new(Arc::clone(&recording));
         let view = view(writing(&mut sessions, "client"));
@@ -3869,6 +3865,21 @@ mod tests {
         assert_eq!(made.len(), 1, "the recovery point");
         assert_eq!(pieces(tmp.path(), &made[0]), [b"before the kill".to_vec()]);
         assert!(recording.actor().unwrap().unadopted().unwrap().is_empty());
+    }
+
+    /// Kills `worker`, a process serving the volume at `state`, reaps it,
+    /// and returns once the state area's lease is free. Its tree Git
+    /// children share the lease and die of their parent-death signal after
+    /// it (`agentfs_os::inherited_lock`), so the lease can outlive the
+    /// reaped worker: taking it, blocking, is the event that every holder
+    /// is gone (`TreeStateArea::wait_for_lease`). Every test here that
+    /// kills a worker ends it through this.
+    fn kill_worker(worker: &mut std::process::Child, state: &Path) {
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+        agentfs_engine::state_area::TreeStateArea::at(state)
+            .wait_for_lease()
+            .unwrap();
     }
 
     /// (13) A view's end waits for every member call it queued: with the
@@ -3951,7 +3962,8 @@ mod tests {
     }
 
     /// Leaves a stale view of the volume at `state` on `at`: a worker
-    /// process serves it, and is killed once it said it wrote.
+    /// process serves it, and is killed once it said it wrote. Returns once
+    /// the volume's lease is free ([`kill_worker`]).
     fn leave_stale_view(test: &str, state: &Path, at: &Path) {
         use std::io::BufRead as _;
         let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
@@ -3974,8 +3986,7 @@ mod tests {
             .lines()
             .map_while(io::Result::ok)
             .any(|l| l.contains(STALE_READY));
-        worker.kill().unwrap();
-        worker.wait().unwrap();
+        kill_worker(&mut worker, state);
         assert!(ready, "the worker never served its view");
         assert!(
             matches!(stale::mount_state(at).unwrap(), MountState::Stale { .. }),

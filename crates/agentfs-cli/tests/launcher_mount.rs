@@ -123,14 +123,28 @@ impl Volume {
         out.status.success().then(|| text(&out.stdout))
     }
 
+    /// SIGKILL to `mount`, reaped, and returns once the volume's lease is
+    /// free: the mount's tree Git children share the lease and die of their
+    /// parent-death signal after it (`agentfs_os::inherited_lock`), so a
+    /// restart as soon as it is reaped could find the lease held. Taking
+    /// it, blocking, is the event that every holder is gone
+    /// (`TreeStateArea::wait_for_lease`). Every kill of a mount here ends
+    /// through this.
+    fn kill(&self, mount: &mut Running) {
+        mount.child.kill().unwrap();
+        mount.child.wait().unwrap();
+        agentfs_engine::state_area::TreeStateArea::at(&self.p("state"))
+            .wait_for_lease()
+            .unwrap();
+    }
+
     /// A stale mount at the root: a mount killed with SIGKILL after it
     /// saved `before`.
     fn stale(&self) {
         let mut mount = self.spawn(&[]);
         mount.wait_for("mounted volume t");
         std::fs::write(self.root().join("before"), "kept\n").unwrap();
-        mount.child.kill().unwrap();
-        mount.child.wait().unwrap();
+        self.kill(&mut mount);
         assert_eq!(self.probe(&["--allow-stale"]), Some(0), "stale is allowed");
         assert_eq!(self.probe(&[]), Some(1), "a stale mount is not live");
     }
@@ -413,8 +427,7 @@ fn recover_never_stacks_a_new_fork_over_a_crashed_one() {
     let fork_arg = fork.to_str().unwrap();
     let mut mount = v.spawn(&["--fork-mount", fork_arg]);
     mount.wait_for("mounted volume t");
-    mount.child.kill().unwrap();
-    mount.child.wait().unwrap();
+    v.kill(&mut mount);
     let out = v.mount(&["--fork-mount", fork_arg, "--on-stale-mount", "recover"]);
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
