@@ -46,6 +46,7 @@ secret's bytes.
 | `connection::check(&spec)` | The transport's rules for one remote, their one home, for both engines: an SSH remote needs `agentfsKnownHosts` and exactly one of `agentfsSshKey` and `agentfsSshAgent`, a passphrase only with a key, and no `agentfsCredentials`; any other remote takes no SSH key. `ConnectionError` names the key to change |
 | `GitRemote::bind(store, scratch, &spec)` | One remote pushing from the bare repository `store`: `check`, then nothing else refuses. `scratch` is where an owner read fetches a foreign commit (`<scratch>/<remote>.git`, made and removed by each call) |
 | `GitRemote::stop_handle()` | The `PushStop` a shutdown cancels this remote's calls through |
+| `GitRemote::clear_stale_locks(&prefix)` | On a path or `file://` remote, removes every `*.lock` under the prefix's `refs/agentfs/<volume>/v0/` and `refs/notes/agentfs/<volume>/v0/`: the ref locks a push killed inside libgit2's local ref update leaves. Answers `StaleLocks`, each lock removed (named under the remote's git directory) and each `LockNotRemoved`. Never touches another prefix, a branch or `packed-refs.lock`; a network remote, or a local one that does not open, has none. Safe only before the volume's first push in its process, as a mirror calls it ([remotes](../remotes.md#when-a-tree-volume-pushes)) |
 
 ## What a push does
 

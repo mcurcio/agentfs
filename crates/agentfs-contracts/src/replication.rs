@@ -134,13 +134,14 @@ impl Prefix {
         RemoteRef(format!("{under}diverged/{}/{found}", of.path()))
     }
 
-    /// `refs/agentfs/<volume>/v<MAJOR>/`.
-    fn refs(&self) -> String {
+    /// `refs/agentfs/<volume>/v<MAJOR>/`: where the prefix's refs live.
+    pub fn refs(&self) -> String {
         format!("refs/agentfs/{}/v{MAJOR}/", self.volume)
     }
 
-    /// `refs/notes/agentfs/<volume>/v<MAJOR>/`.
-    fn notes(&self) -> String {
+    /// `refs/notes/agentfs/<volume>/v<MAJOR>/`: where the prefix's notes
+    /// refs live.
+    pub fn notes(&self) -> String {
         format!("refs/notes/agentfs/{}/v{MAJOR}/", self.volume)
     }
 }

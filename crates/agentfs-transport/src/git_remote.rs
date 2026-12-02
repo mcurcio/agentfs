@@ -5,7 +5,9 @@
 //! the recording engine's do ([`RemoteAuth`]): `agentfsCredentials` for the
 //! push URL's host only, the SSH key or agent after the host key is checked,
 //! and the remote's proxy. [`check`] is the transport's one verdict on
-//! whether a configured remote can be bound.
+//! whether a configured remote can be bound. On a path or `file://` remote,
+//! [`GitRemote::clear_stale_locks`] removes the ref locks a killed push of
+//! the volume left under its own prefix (docs/remotes.md).
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -13,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentfs_contracts::replication::{
-    Applied, CommitId, PushFailureKind, PushReport, RefPush, Remote, RemoteError, RemoteRef,
-    RemoteSpec, Rule, TipOwner,
+    Applied, CommitId, Prefix, PushFailureKind, PushReport, RefPush, Remote, RemoteError,
+    RemoteRef, RemoteSpec, Rule, TipOwner,
 };
 use agentfs_contracts::volume::{VOLUME_ID_TRAILER, VolumeId};
 use git2::{Error as GitError, FetchOptions, Oid, PushOptions, Repository};
@@ -77,6 +79,28 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), BindError> {
     Ok(())
 }
 
+/// Why a stale ref lock on a local remote was not removed.
+#[derive(Debug, thiserror::Error)]
+pub enum LockNotRemoved {
+    /// Listing a directory of the prefix, or removing a lock in it, failed.
+    #[error("{}: {source}", .path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// What [`GitRemote::clear_stale_locks`] did.
+#[derive(Debug, Default)]
+pub struct StaleLocks {
+    /// Each lock removed, named under the remote's git directory
+    /// (`refs/agentfs/<volume>/v0/root.lock`).
+    pub removed: Vec<String>,
+    /// Each lock, or directory of the prefix, that could not be handled.
+    pub not_removed: Vec<LockNotRemoved>,
+}
+
 /// One remote over libgit2, pushing from one volume's store.
 pub struct GitRemote {
     /// The volume's bare repository, opened read-only at each call.
@@ -125,6 +149,44 @@ impl GitRemote {
         remote_url::transport(&self.spec.push_url) == Transport::Local
     }
 
+    /// A path or `file://` remote's path; none for a network remote.
+    fn local_path(&self) -> Option<&str> {
+        let url = &self.spec.push_url;
+        self.local()
+            .then(|| url.strip_prefix("file://").unwrap_or(url))
+    }
+
+    /// Removes every ref lock (`*.lock`) under `prefix`'s refs and notes
+    /// refs (`refs/agentfs/<volume>/v<MAJOR>/`,
+    /// `refs/notes/agentfs/<volume>/v<MAJOR>/`) in a path or `file://`
+    /// remote. libgit2's local transport takes such a lock to move each ref,
+    /// and a process killed inside that step leaves it, refusing every later
+    /// push of the ref ([`crate::stop`]). Only the volume writes its prefix
+    /// (another volume's push there is held) and its state lock admits one
+    /// process, so a lock found there before this process's first push is
+    /// stale. Other volumes' prefixes, the published branch and
+    /// `packed-refs.lock` are never touched: other writers share them.
+    ///
+    /// A network remote has none: its server updates refs whole. A local
+    /// remote libgit2 cannot open has none either; its first push says why.
+    /// Call it only before the mirror's first push.
+    pub fn clear_stale_locks(&self, prefix: &Prefix) -> StaleLocks {
+        let mut found = StaleLocks::default();
+        let Some(path) = self.local_path() else {
+            return found;
+        };
+        crate::init();
+        let Ok(remote) = Repository::open(path) else {
+            return found;
+        };
+        let git_dir = remote.path().to_path_buf();
+        drop(remote);
+        for under in [prefix.refs(), prefix.notes()] {
+            sweep_locks(&git_dir, &git_dir.join(under), &mut found);
+        }
+        found
+    }
+
     /// `message` as a failure of `kind`, scrubbed of the URL's userinfo. An
     /// SSH URL's userinfo is only a user name ([`check`] refuses a
     /// password), kept: scrubbing `git` from `ssh://git@host/r.git` would
@@ -158,6 +220,48 @@ impl GitRemote {
     fn open_store(&self) -> Result<Repository, RemoteError> {
         Repository::open_bare(&self.store)
             .map_err(|e| self.failed(PushFailureKind::Local, e.message()))
+    }
+}
+
+/// Removes each `*.lock` file under `dir`, recursively, never following a
+/// symbolic link; each named in `found` under `git_dir`. An absent `dir` has
+/// none.
+fn sweep_locks(git_dir: &Path, dir: &Path, found: &mut StaleLocks) {
+    let io = |path: &Path, source| LockNotRemoved::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => return found.not_removed.push(io(dir, e)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                found.not_removed.push(io(dir, e));
+                continue;
+            }
+        };
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => sweep_locks(git_dir, &path, found),
+            Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "lock") => {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => found.removed.push(
+                        path.strip_prefix(git_dir)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => found.not_removed.push(io(&path, e)),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => found.not_removed.push(io(&path, e)),
+        }
     }
 }
 
@@ -314,12 +418,7 @@ impl Remote for GitRemote {
             return Ok(owner_in(commit.message_bytes()));
         }
         drop(store);
-        if self.local() {
-            let path = self
-                .spec
-                .push_url
-                .strip_prefix("file://")
-                .unwrap_or(&self.spec.push_url);
+        if let Some(path) = self.local_path() {
             let remote = Repository::open_bare(path)
                 .map_err(|e| self.failed(PushFailureKind::Unreachable, e.message()))?;
             let commit = remote

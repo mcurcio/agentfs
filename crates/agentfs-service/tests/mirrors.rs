@@ -1103,3 +1103,74 @@ fn notes_are_pushed_per_volume() {
     assert_ne!(tips[0].1, tips[1].1);
     assert!(!on_remote.contains_key("refs/notes/agentfs-verify"));
 }
+
+/// A ref lock in `remote` for `name`, as libgit2's local transport leaves
+/// one when its process is killed inside the ref update.
+fn plant_lock(remote: &Path, name: &str) -> PathBuf {
+    let lock = remote.join(format!("{name}.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "0000000000000000000000000000000000000000\n").unwrap();
+    lock
+}
+
+/// A volume pushed once to a bare remote, then stopped.
+fn pushed_once(root: &Path, remote: &Path) -> Volume {
+    let volume = Volume::create(root, "v", "vol-a", &origin(remote.to_str().unwrap(), None));
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    drop(staged);
+    volume
+}
+
+#[test]
+fn a_stale_lock_under_the_prefix_is_removed_at_the_mirrors_start() {
+    let name = "a_stale_lock_under_the_prefix_is_removed_at_the_mirrors_start";
+    let Some(stderr) = in_child(name) else {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = bare(&dir.path().join("remote.git"));
+        let volume = pushed_once(dir.path(), &remote);
+        let root = plant_lock(&remote, &prefixed("vol-a", "root"));
+        let verify = plant_lock(&remote, &notes("vol-a", "verify"));
+        let mut staged = volume.stage(QUICK);
+        staged.save("a.txt", b"2\n");
+        assert_eq!(staged.outcome(), clean(), "the root was pushed again");
+        staged.unstage();
+        staged.domains.stop_mirrors(Duration::from_secs(5));
+        let head = staged.head();
+        drop(staged);
+        assert_eq!(refs(&remote)[&prefixed("vol-a", "root")], head);
+        assert!(!root.exists(), "{root:?}");
+        assert!(!verify.exists(), "{verify:?}");
+        return;
+    };
+    for name in [prefixed("vol-a", "root"), notes("vol-a", "verify")] {
+        let line = format!("tree RefLockRemoved: origin: {name}.lock");
+        assert!(
+            stderr.lines().any(|l| l.starts_with(&line)),
+            "{line}: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("tree PushRefused"), "{stderr}");
+}
+
+#[test]
+fn only_the_volumes_own_locks_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = pushed_once(dir.path(), &remote);
+    let others = [
+        plant_lock(&remote, &prefixed("vol-b", "root")),
+        plant_lock(&remote, &notes("vol-b", "verify")),
+        plant_lock(&remote, "refs/heads/main"),
+        plant_lock(&remote, "packed-refs"),
+    ];
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"2\n");
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(refs(&remote)[&prefixed("vol-a", "root")], staged.head());
+    drop(staged);
+    for lock in &others {
+        assert!(lock.exists(), "{lock:?} is not this volume's");
+    }
+}

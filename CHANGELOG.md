@@ -12,6 +12,15 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A killed push no longer stops a local remote's pushes for good.** A
+  tree volume's process killed inside libgit2's ref update on a path or
+  `file://` remote left `<ref>.lock`, and every later push of that ref was
+  refused (`tree PushRefused: <remote>: <ref>: failed to lock file`). A
+  mirror now removes the ref locks under the volume's own prefix when it
+  starts, before its first push, with a `tree RefLockRemoved` line each.
+  Locks on the published branch and `packed-refs.lock` stay for an operator
+  (docs/runbooks/stuck-pushes.md).
+
 - **A fork's change could stop landing in its root for good.** When a fork
   replaced a new file with another by rename while its root's landings lagged,
   the root gave two files one object, refused the landing, retried it forever,

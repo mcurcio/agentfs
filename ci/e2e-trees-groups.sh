@@ -260,8 +260,16 @@ pass 'a clean stop after the resumed loads'
 
 step '6. pushed, and every point restored from what the git server received'
 root=$(sudo git --git-dir "$STATE_GIT" rev-parse root)
-assert_eq "$root" "$(git --git-dir "$REMOTE" rev-parse refs/agentfs/t/v0/root)" 'the git server holds the root'
-assert_eq "$root" "$(sudo git --git-dir "$DATA/remote.git" rev-parse refs/agentfs/t/v0/root)" 'the bare remote holds the root'
+served=$(git --git-dir "$REMOTE" rev-parse refs/agentfs/t/v0/root || true)
+bare_root=$(sudo git --git-dir "$DATA/remote.git" rev-parse refs/agentfs/t/v0/root || true)
+if [ "$served" != "$root" ] || [ "$bare_root" != "$root" ]; then
+  # What each run's mirrors said: a refused ref (a stale ref lock), a
+  # failure, or a final push that never ran.
+  echo 'the push lines of each agentfs log:' >&2
+  grep -H -e 'final push:' -e 'tree Push' -e 'tree RefLock' "$RECEIPTS"/agentfs-*.out >&2 || true
+fi
+assert_eq "$root" "$served" 'the git server holds the root'
+assert_eq "$root" "$bare_root" 'the bare remote holds the root'
 check() { python3 "$PY" check --git-dir "$REMOTE" --rev refs/agentfs/t/v0/root --receipts "$RECEIPTS" "${DBS[@]}" \
   --recovered "1=$recovered1" --recovered "3=$recovered3" "$@"; }
 check || fail 'a point did not restore, or a logged commit is not recorded'

@@ -86,7 +86,10 @@ scratch directory `<state>/replication/`. Zero remotes start none. Each
 thread only waits as its Replication `Mirror` asks and offers it what is
 built, read from History's built pointers
 (`agentfs_engine::built_refs::BuiltRefs`), never the store's refs; every
-decision is the domain's ([domains](domains.md#replication)). Mirrors read
+decision is the domain's ([domains](domains.md#replication)). Before its
+first offer the thread removes the ref locks a killed push left under the
+volume's prefix on a local remote (`GitRemote::clear_stale_locks`), a
+`tree RefLockRemoved` line each. Mirrors read
 only built values, so a remote never delays a save. When an attempt's
 result changes what an operator sees, the thread prints a `tree Push...`
 line ([remotes](../remotes.md#the-log-lines)).

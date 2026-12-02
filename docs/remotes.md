@@ -129,6 +129,17 @@ Each mirrored remote has one thread (`tree-mirror-<remote>`), which waits
 on the volume's built events: it reads only what history has built, so a
 remote never delays a save, a landing or another remote.
 
+- **At its start**, before its first attempt, a mirror on a path or
+  `file://` remote removes every ref lock (`*.lock`) under the volume's own
+  prefix, `refs/agentfs/<volume>/v0/` and `refs/notes/agentfs/<volume>/v0/`.
+  Only a push killed inside its ref update leaves one there
+  ([At a tree volume's stop](#at-a-tree-volumes-stop)), because only this
+  volume writes its prefix and its state lock admits one process. Each
+  removal is a `tree RefLockRemoved` line. Locks on the published branch,
+  under another volume's prefix and `packed-refs.lock` are other writers'
+  too, and stay for an operator
+  ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)).
+  A network remote's server updates its refs whole and leaves none.
 - **An attempt is due** as soon as the volume starts, with whatever is
   built, and then whenever the root or the collision refs changed since the last
   attempt. The rows and notes go with the next attempt, and with the stop's
@@ -220,7 +231,8 @@ then each remote not settled through it gets one last attempt, all within
 `--push-grace` (default 5 s; `0s` skips it), never retried. At the deadline
 every attempt is cancelled: one still negotiating sends nothing, and a push
 to a local path or `file://` remote already updating it is waited for up to
-10 s more, because exiting inside it leaves a ref lock
+10 s more, because exiting inside it leaves a ref lock: one under the
+volume's prefix is removed at the next start, any other stays for an operator
 ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)).
 A network attempt still sending is left on its thread, which touches nothing
 of the volume. Each remote's result is printed:
@@ -245,7 +257,7 @@ exceed it.
 Until alarms are built for tree volumes, each mirror prints a stderr line
 when an attempt's result differs from the last one's in what an operator
 sees (another outcome, a new divergence, refusal or holder), never at every
-attempt:
+attempt, and one for each stale lock it handles at its start:
 
 | Line | Means |
 |---|---|
@@ -254,6 +266,8 @@ attempt:
 | `tree PushRefused: <remote>: <ref>: <message>` | The remote refused that ref: a hook, a protected branch |
 | `tree PushHeldBy: <remote>: <ref> holds volume <uuid>'s history; nothing is pushed there` | [Held by another volume](#held-by-another-volume) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again, after any of the others |
+| `tree RefLockRemoved: <remote>: <lock>: left by a push that was killed; removed` | At the mirror's start, a ref lock under the volume's prefix on a path or `file://` remote was removed (`<lock>` under the remote's git directory, such as `refs/agentfs/<volume>/v0/root.lock`) |
+| `tree RefLockNotRemoved: <remote>: <path>: <error>` | That removal, or listing the prefix's directories, failed; the ref's pushes stay refused ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)) |
 
 ### What tree volumes' pushes do not do
 

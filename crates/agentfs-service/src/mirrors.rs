@@ -2,8 +2,10 @@
 //! remote the operator settings mirror (`OperatorSettings::remotes`), named
 //! `tree-mirror-<remote>`, that only waits for what its domain object asks
 //! (`agentfs_replication::Mirror::wait`) and offers what is built; every
-//! decision is the domain's. Mirrors read only built values, so a remote
-//! never delays a save. The stop reuses the recording engine's shutdown: the
+//! decision is the domain's. Before its first push a mirror removes the ref
+//! locks a killed push left under the volume's prefix on a local remote
+//! (`GitRemote::clear_stale_locks`). Mirrors read only built values, so a
+//! remote never delays a save. The stop reuses the recording engine's shutdown: the
 //! records appended are built, each mirror not settled through them gets
 //! one last attempt within the grace, then every attempt is cancelled; a
 //! local update past its negotiation is waited for at most
@@ -24,7 +26,7 @@ use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::tree_actor::Recording;
 use agentfs_replication::{Mirror, Offered, Wait, Woke};
-use agentfs_transport::git_remote::GitRemote;
+use agentfs_transport::git_remote::{GitRemote, StaleLocks};
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
 use crate::domains::Domains;
@@ -128,24 +130,31 @@ impl Mirrors {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
             });
-            let mirror = Mirror::new(
-                spec.name.clone(),
-                spec.published.clone(),
-                identity.clone(),
-                retry,
-                remote,
-            );
-            let driver = Driver {
-                mirror,
-                source: Arc::clone(&source),
-                stop: Arc::clone(&stop),
-                shared: Arc::clone(&shared),
-                prefix: Prefix::of(&identity.name),
-                retry,
+            let driver = {
+                let (source, stop, shared) =
+                    (Arc::clone(&source), Arc::clone(&stop), Arc::clone(&shared));
+                let (name, published) = (spec.name.clone(), spec.published.clone());
+                let identity = identity.clone();
+                let prefix = Prefix::of(&identity.name);
+                move || {
+                    // Before the first push, on the mirror's thread: a
+                    // remote's disk never delays a stage.
+                    report_stale_locks(&name, &remote.clear_stale_locks(&prefix));
+                    let mirror = Mirror::new(name, published, identity, retry, remote);
+                    Driver {
+                        mirror,
+                        source,
+                        stop,
+                        shared,
+                        prefix,
+                        retry,
+                    }
+                    .run();
+                }
             };
             let thread = std::thread::Builder::new()
                 .name(format!("tree-mirror-{}", spec.name))
-                .spawn(move || driver.run())
+                .spawn(driver)
                 .map_err(ServiceError::MirrorThread)?;
             mirrors.running.push(Running {
                 remote: spec.name.clone(),
@@ -387,6 +396,17 @@ fn resolved(path: &Path) -> PathBuf {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => resolved(parent).join(name),
         _ => path.to_path_buf(),
+    }
+}
+
+/// A line for each ref lock a killed push left under the volume's prefix on
+/// a local remote, removed at the mirror's start, and for each not removed.
+fn report_stale_locks(remote: &RemoteName, locks: &StaleLocks) {
+    for lock in &locks.removed {
+        eprintln!("tree RefLockRemoved: {remote}: {lock}: left by a push that was killed; removed");
+    }
+    for failed in &locks.not_removed {
+        eprintln!("tree RefLockNotRemoved: {remote}: {failed}");
     }
 }
 
