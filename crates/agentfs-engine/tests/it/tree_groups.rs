@@ -965,10 +965,74 @@ fn a_held_group_holds_only_its_own_worker() {
     assert_eq!(member_at(tmp.path(), &made[0], "b.db").unwrap(), b"other");
 }
 
-/// (6) A member renamed from one group into another makes a point in each:
-/// the group it left without it, the group it joined with it.
+/// The identity (the leaf's first element) of `name` at `commit`.
+fn identity_at(dir: &Path, commit: &str, name: &str) -> serde_json::Value {
+    let leaf = git(
+        dir,
+        &[
+            "cat-file",
+            "-p",
+            &format!("{commit}:lines/{}", fanned(name)),
+        ],
+    );
+    serde_json::from_slice::<serde_json::Value>(&leaf).unwrap()[0].clone()
+}
+
+/// (6) A member renamed from one group into another makes one point
+/// holding both groups, one commit, so the change lands or loses whole
+/// (rule 3e): the group it left without it, the group it joined with it,
+/// the file keeping its identity. A failed step records neither group.
 #[test]
-fn a_rename_between_two_groups_makes_a_point_in_each() {
+fn a_rename_between_two_groups_makes_one_point_of_both() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let a = run.open_member("a.db");
+    run.write("a.db", a, 0, &page(1));
+    let wal = run.open_member("a.db-wal");
+    run.write("a.db-wal", wal, 0, &page(2));
+    run.sync("a.db-wal", wal);
+    run.close("a.db-wal", wal);
+    run.close("a.db", a);
+    let b = run.open_member("b.db");
+    run.write("b.db", b, 0, &page(3));
+    run.sync("b.db", b);
+    run.close("b.db", b);
+    let before = run.points(tmp.path());
+    run.rename("a.db-wal", "b.db-wal");
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), before.len() + 1, "one point of both groups");
+    let point = &made[0];
+    assert_eq!(member_at(tmp.path(), point, "a.db").unwrap(), page(1));
+    assert_eq!(member_at(tmp.path(), point, "a.db-wal"), None);
+    assert_eq!(member_at(tmp.path(), point, "b.db").unwrap(), page(3));
+    assert_eq!(member_at(tmp.path(), point, "b.db-wal").unwrap(), page(2));
+    let wal_point = before
+        .iter()
+        .find(|c| member_at(tmp.path(), c, "a.db-wal").is_some())
+        .unwrap();
+    assert_eq!(
+        identity_at(tmp.path(), point, "b.db-wal"),
+        identity_at(tmp.path(), wal_point, "a.db-wal"),
+        "the file moved, its identity kept"
+    );
+    // Both groups' next points stand on it.
+    let b = run.open_member("b.db");
+    run.write("b.db", b, 0, &page(4));
+    run.sync("b.db", b);
+    let made = run.points(tmp.path());
+    assert_eq!(
+        member_at(tmp.path(), &made[0], "b.db-wal").unwrap(),
+        page(2)
+    );
+    assert_eq!(member_at(tmp.path(), &made[0], "b.db").unwrap(), page(4));
+}
+
+/// (6b) A rename between two groups whose step fails records neither
+/// group's point: the call fails, and each group's next point copies all.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_rename_between_two_groups_records_neither() {
     let tmp = tempfile::tempdir().unwrap();
     volume(tmp.path());
     let run = open(tmp.path());
@@ -984,14 +1048,31 @@ fn a_rename_between_two_groups_makes_a_point_in_each() {
     run.sync("b.db", b);
     run.close("b.db", b);
     let before = run.points(tmp.path()).len();
-    run.rename("a.db-wal", "b.db-wal");
+    let failing = agentfs_failpoints::configure("tree.point_before_step=error").unwrap();
+    let renamed = run
+        .session
+        .member(MemberAt::Rename {
+            from: "a.db-wal",
+            to: "b.db-wal",
+        })
+        .unwrap()
+        .rename();
+    drop(failing);
+    assert!(renamed.is_err(), "the step failed");
+    assert_eq!(
+        run.points(tmp.path()).len(),
+        before,
+        "neither group's point"
+    );
+    let b = run.open_member("b.db");
+    run.write("b.db", b, 0, &page(4));
+    run.sync("b.db", b);
     let made = run.points(tmp.path());
-    assert_eq!(made.len(), before + 2, "a point in each group");
-    let (joined, left) = (&made[0], &made[1]);
-    assert_eq!(member_at(tmp.path(), left, "a.db").unwrap(), page(1));
-    assert_eq!(member_at(tmp.path(), left, "a.db-wal"), None);
-    assert_eq!(member_at(tmp.path(), joined, "b.db").unwrap(), page(3));
-    assert_eq!(member_at(tmp.path(), joined, "b.db-wal").unwrap(), page(2));
+    assert_eq!(made.len(), before + 1);
+    assert_eq!(
+        member_at(tmp.path(), &made[0], "b.db-wal").unwrap(),
+        page(2)
+    );
 }
 
 /// (7) A client's end closes its member write-opens, on their group's

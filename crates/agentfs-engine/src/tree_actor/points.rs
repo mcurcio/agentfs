@@ -20,7 +20,7 @@ use agentfs_forms::when::{GroupKey, PointReason};
 use rustix::fs::FileType;
 
 use super::history::ports::{Blobs, GitCommit};
-use super::journal::{Change, Entry, PointMember};
+use super::journal::{Change, Entry, PointGroup, PointMember};
 use super::recording::FileMap;
 use super::untracked::UntrackedArea;
 use super::{Error, RecordNo, Result, TreeActor};
@@ -292,47 +292,62 @@ impl TreeActor {
         Ok(())
     }
 
-    /// Point `start`'s step, from what its copy found: each member's object
-    /// (a new number for a file no call reported), the step appended, the
-    /// saved tree moved. Failpoint `tree.point_before_step`.
+    /// The step of points `parts`, each begun and copied: one group's, or
+    /// two of one tree for a rename between them, recorded as one step so
+    /// the change lands or loses whole (rule 3e). From what each copy
+    /// found: each member's object (a new number for a file no call
+    /// reported), the step appended, the saved tree moved. Its writer and
+    /// reason are the first part's. Failpoint `tree.point_before_step`.
     ///
     /// # Errors
     ///
-    /// [`Error::Stopped`]; a point that does not apply to the tree; the
-    /// step's append.
+    /// [`Error::Stopped`]; [`Error::Invalid`] for no part or parts of two
+    /// trees; a point that does not apply to the tree; the step's append.
     pub(in crate::tree_actor) fn point_finish(
         &mut self,
-        start: PointStart,
-        copied: Vec<Copied>,
+        parts: Vec<(PointStart, Vec<Copied>)>,
     ) -> Result<RecordNo> {
         agentfs_failpoints::hit("tree.point_before_step")?;
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
-        let mut members = Vec::with_capacity(copied.len());
-        for found in copied {
-            let object = match found.object {
-                Some(object) => object,
-                None => self.member_object(start.tree, &found.path)?,
-            };
-            members.push(PointMember {
-                object,
-                path: found.path,
-                meta: found.meta,
-                len: found.len,
-                ranges: found.ranges,
+        let Some((first, _)) = parts.first() else {
+            return Err(Error::Invalid);
+        };
+        let (tree, reason, by) = (first.tree, first.reason, first.by.clone());
+        if parts.iter().any(|(start, _)| start.tree != tree) {
+            return Err(Error::Invalid);
+        }
+        let mut groups = Vec::with_capacity(parts.len());
+        for (start, copied) in parts {
+            let mut members = Vec::with_capacity(copied.len());
+            for found in copied {
+                let object = match found.object {
+                    Some(object) => object,
+                    None => self.member_object(tree, &found.path)?,
+                };
+                members.push(PointMember {
+                    object,
+                    path: found.path,
+                    meta: found.meta,
+                    len: found.len,
+                    ranges: found.ranges,
+                });
+            }
+            groups.push(PointGroup {
+                group: start.group.0,
+                form: start.form,
+                members,
+                point: start.point,
             });
         }
         let change = Change::Point {
-            tree: start.tree.to_string(),
-            group: start.group.0.clone(),
-            form: start.form,
-            members,
-            reason: start.reason,
-            point: start.point,
+            tree: tree.to_string(),
+            groups,
+            reason,
             dropped: self.asking.take_lost(),
         };
-        if let Err(e) = self.tree(start.tree)?.check(&change) {
+        if let Err(e) = self.tree(tree)?.check(&change) {
             if let Change::Point { dropped, .. } = change {
                 self.asking.lost_at_open(dropped);
             }
@@ -340,37 +355,35 @@ impl TreeActor {
         }
         let started = std::time::Instant::now();
         let seq = self.next;
-        let pointers = self.publish(start.tree, seq);
-        let (recorded, _) = match self.record_step(
-            start.by.clone(),
-            change.clone(),
-            pointers,
-            &mut std::iter::empty(),
-        ) {
-            Ok(recorded) => recorded,
-            Err(e) => {
-                if let Change::Point { dropped, .. } = change {
-                    self.asking.lost_at_open(dropped);
+        let pointers = self.publish(tree, seq);
+        let (recorded, _) =
+            match self.record_step(by, change.clone(), pointers, &mut std::iter::empty()) {
+                Ok(recorded) => recorded,
+                Err(e) => {
+                    if let Change::Point { dropped, .. } = change {
+                        self.asking.lost_at_open(dropped);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         let at_ns = self.last_at_ns;
-        let t = self.trees.get_mut(&start.tree).ok_or(Error::NotFound)?;
+        let t = self.trees.get_mut(&tree).ok_or(Error::NotFound)?;
         let keys = Self::apply_shape(&mut self.stopped, t, &change, recorded, at_ns);
-        let Change::Point { members, .. } = &change else {
+        let Change::Point { groups, .. } = &change else {
             return Err(Error::Format);
         };
-        for member in members {
+        for member in change.point_members() {
             t.bytes
                 .insert(member.object, FileMap::as_before(member.len));
         }
-        self.asking.pointed(
-            start.tree,
-            &start.group,
-            members.iter().map(|m| (m.path.clone(), m.object)),
-        );
-        self.touch(start.tree, recorded, keys);
+        for g in groups {
+            self.asking.pointed(
+                tree,
+                &GroupKey(g.group.clone()),
+                g.members.iter().map(|m| (m.path.clone(), m.object)),
+            );
+        }
+        self.touch(tree, recorded, keys);
         self.count_save(started);
         self.after_step();
         Ok(RecordNo::new(recorded))
@@ -443,7 +456,7 @@ impl TreeActor {
         let (tree, group, point) = (start.tree, start.group.clone(), start.point);
         let done = (|| {
             let copied = start.copy(|batch| self.point_bytes(&start, batch))?;
-            self.point_finish(start, copied)
+            self.point_finish(vec![(start, copied)])
         })();
         if done.is_err() {
             self.point_lost(tree, &group, point);

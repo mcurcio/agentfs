@@ -168,15 +168,16 @@ impl Folded {
             // it the tree's shape says whether its group is adopted.
             Change::Point {
                 tree,
-                group,
-                point,
+                groups,
                 dropped,
                 ..
             } => {
-                self.points
-                    .retain(|(of, _, _)| of != point && !dropped.contains(of));
-                self.groups
-                    .remove(&(tree.parse::<TreeId>()?, GroupKey(group.clone())));
+                let tree = tree.parse::<TreeId>()?;
+                for g in groups {
+                    self.points
+                        .retain(|(of, _, _)| *of != g.point && !dropped.contains(of));
+                    self.groups.remove(&(tree, GroupKey(g.group.clone())));
+                }
             }
             Change::Rename { .. }
             | Change::Unlink { .. }
@@ -328,10 +329,10 @@ impl Replay {
             }
             // A member's bytes are its file's, in the untracked area: the
             // saved map holds its length only.
-            Change::Point { tree, members, .. } => {
+            Change::Point { tree, .. } => {
                 let (_, t) = self.tree(tree)?;
                 t.shape.apply(change, event, at_ns)?;
-                for member in members {
+                for member in change.point_members() {
                     t.bytes
                         .insert(member.object, FileMap::as_before(member.len));
                 }

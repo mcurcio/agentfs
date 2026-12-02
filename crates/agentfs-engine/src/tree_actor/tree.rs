@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use git2::Oid;
 
 use super::history::retired::Retired;
-use super::journal::{Change, PointMember, SaveOutcome, TakeRecord, TreeLocals};
+use super::journal::{Change, PointGroup, PointMember, SaveOutcome, TakeRecord, TreeLocals};
 use super::meta::Times;
 use super::recording::FileMap;
 use super::{Error, Result};
@@ -1049,8 +1049,8 @@ impl Shape {
                 Some(Kind::Symlink) => Err(Error::Invalid),
                 None => self.check_parent(path),
             },
-            Change::Point { members, .. } => {
-                for member in members {
+            Change::Point { .. } => {
+                for member in change.point_members() {
                     match self.names.get(member.path.as_str()) {
                         Some(object) if *object == member.object => {}
                         Some(object) if self.is_member(*object) => {}
@@ -1391,12 +1391,7 @@ impl Shape {
                 }
                 self.keys_of(object, &mut keys);
             }
-            Change::Point {
-                group,
-                members,
-                form,
-                ..
-            } => self.point(group, members, *form, (step, at_ns), &mut keys),
+            Change::Point { groups, .. } => self.point(groups, (step, at_ns), &mut keys),
             Change::Save { .. } | Change::Fork { .. } | Change::Rows | Change::Drop { .. } => {}
         }
         Ok(keys)
@@ -1408,26 +1403,46 @@ impl Shape {
     /// Each listed member's metadata is its own at the point.
     fn point(
         &mut self,
-        group: &str,
-        members: &[PointMember],
-        form: Form,
+        groups: &[PointGroup],
         (step, at_ns): (EventNumber, u64),
         keys: &mut BTreeSet<queue::Key>,
     ) {
-        let listed: BTreeMap<u64, &PointMember> = members.iter().map(|m| (m.object, m)).collect();
-        for (path, object) in self.group_members(group) {
-            let stays = listed.get(&object).is_some_and(|m| m.path == path);
-            if stays {
-                continue;
-            }
-            self.keys_of(object, keys);
-            self.names.remove(&path, step);
-            self.dir_modified(parent_of(&path), at_ns, step);
-            if !listed.contains_key(&object) {
-                self.objects.remove(object, step);
+        let listed: BTreeMap<u64, &PointMember> = groups
+            .iter()
+            .flat_map(|g| g.members.iter())
+            .map(|m| (m.object, m))
+            .collect();
+        for g in groups {
+            for (path, object) in self.group_members(&g.group) {
+                let stays = listed.get(&object).is_some_and(|m| m.path == path);
+                if stays {
+                    continue;
+                }
+                self.keys_of(object, keys);
+                self.names.remove(&path, step);
+                self.dir_modified(parent_of(&path), at_ns, step);
+                if !listed.contains_key(&object) {
+                    self.objects.remove(object, step);
+                }
             }
         }
-        for member in members {
+        for g in groups {
+            self.point_members(g, (step, at_ns), keys);
+        }
+    }
+
+    /// A point's members of group `g` named as it lists them: each its
+    /// metadata at the point; one that moved here from another name (of
+    /// this group or another the point holds) keeps its object, now of
+    /// `g`'s form; one the shape lacks is new.
+    fn point_members(
+        &mut self,
+        g: &PointGroup,
+        (step, at_ns): (EventNumber, u64),
+        keys: &mut BTreeSet<queue::Key>,
+    ) {
+        let form = g.form;
+        for member in &g.members {
             if self.names.get(member.path.as_str()) == Some(&member.object) {
                 if let Some(state) = self.objects.get_mut(member.object, step) {
                     state.meta = member.meta;
@@ -1435,6 +1450,7 @@ impl Shape {
                 }
             } else if let Some(state) = self.objects.get_mut(member.object, step) {
                 state.meta = member.meta;
+                state.form = form;
                 state.fresh = false;
                 state.times.changed(at_ns);
                 self.names

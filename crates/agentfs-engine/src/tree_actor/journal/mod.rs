@@ -356,20 +356,16 @@ pub(super) enum Change {
         tree: String,
         take: Box<TakeRecord>,
     },
-    /// A point of the group whose main path is `group`: every member of
-    /// the group at one instant (`members`, each with its object, path,
-    /// length and the ranges the copy holds, in the [`Entry::PointBytes`]
-    /// records of `point`), recorded as one step. A member of the group the
-    /// tree held and `members` lacks is gone. `dropped` names earlier
-    /// points of the group whose batches no step reads.
+    /// A point: every member of each group in `groups` at one instant,
+    /// recorded as one step. One group, or two for a rename that moved a
+    /// member from one group into another, so the change lands or loses
+    /// whole (rule 3e). A member of a listed group the tree held and no
+    /// group lists is gone; one listed at another path moved there.
+    /// `dropped` names earlier points whose batches no step reads.
     Point {
         tree: String,
-        group: String,
-        /// The group's members' form, which a new member takes.
-        form: Form,
-        members: Vec<PointMember>,
+        groups: Vec<PointGroup>,
         reason: agentfs_forms::when::PointReason,
-        point: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dropped: Vec<u64>,
     },
@@ -398,6 +394,29 @@ pub(in crate::tree_actor) struct AdoptedGroup {
     pub tree: String,
     pub group: String,
     pub form: Form,
+}
+
+/// One group of a point: the group whose main path is `group`, its
+/// members' form (which a new member takes), and its members (each with
+/// its object, path, length and the ranges the copy holds, in the
+/// [`Entry::PointBytes`] records of `point`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PointGroup {
+    pub group: String,
+    pub form: Form,
+    pub members: Vec<PointMember>,
+    pub point: u64,
+}
+
+impl Change {
+    /// Every member a point holds, of every group; none for another step.
+    pub(super) fn point_members(&self) -> impl Iterator<Item = &PointMember> {
+        let groups: &[PointGroup] = match self {
+            Self::Point { groups, .. } => groups,
+            _ => &[],
+        };
+        groups.iter().flat_map(|g| g.members.iter())
+    }
 }
 
 /// One member of a point: its object, its path in the tree, its length at
@@ -452,9 +471,7 @@ impl Change {
             | Self::Rename { tree, .. }
             | Self::Unlink { tree, .. } => (tree, 0),
             Self::Take { tree, take } => (tree, take.lens.iter().sum()),
-            Self::Point { tree, members, .. } => {
-                (tree, members.iter().map(PointMember::copied).sum())
-            }
+            Self::Point { tree, .. } => (tree, self.point_members().map(PointMember::copied).sum()),
             Self::Replace { tree, len, .. } => (tree, *len),
             Self::Save { tree, outcome, .. } => match outcome {
                 SaveOutcome::Saved { len, .. } => (tree, *len),
@@ -466,10 +483,12 @@ impl Change {
         Ok(Some((tree, bytes.saturating_add(STEP_LISTINGS))))
     }
 
-    /// The group a point is of: its lag is the group's own.
+    /// The group a point is of: its lag is the group's own. Of a point of
+    /// two groups (a rename between them), the group the member joined, the
+    /// last: the step counts in that group's lag alone.
     pub fn group(&self) -> Option<&str> {
         match self {
-            Self::Point { group, .. } => Some(group),
+            Self::Point { groups, .. } => groups.last().map(|g| g.group.as_str()),
             _ => None,
         }
     }

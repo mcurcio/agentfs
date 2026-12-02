@@ -598,6 +598,29 @@ fn an_unchanged_group_at_recovery_commits_nothing() {
     passes(&w);
 }
 
+/// Rule 3e on a group: a member renamed from one group into another, on
+/// the model and on the library, each group compared after every call.
+/// The compare reads what each tree shows, which two commits would show
+/// too; that the library makes one step of both is
+/// `a_rename_between_two_groups_makes_one_point_of_both`'s
+/// (crates/agentfs-engine/tests/it/tree_groups.rs).
+#[test]
+fn a_rename_across_two_groups_is_one_point_on_the_library() {
+    let mut w = world();
+    let q = w.open_member(&m1(), "q.db");
+    w.member_write(q, 0, b"q");
+    let wal = w.open_member(&m1(), "q.db-wal");
+    w.member_write(wal, 0, b"frame");
+    w.member_fsync(wal);
+    w.close_member(wal);
+    w.close_member(q);
+    let r = w.open_member(&m1(), "r.db");
+    w.member_write(r, 0, b"r");
+    w.close_member(r);
+    w.rename_member(&m1(), "q.db-wal", "r.db-wal").unwrap();
+    passes(&w);
+}
+
 /// A group trace replays on a mount only when each tree's group calls are
 /// one writer's: a view writes as its one client, so the model's point before
 /// another writer's change has no counterpart there. The one writer is what a

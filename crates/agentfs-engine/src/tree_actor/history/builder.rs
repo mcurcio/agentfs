@@ -1162,37 +1162,43 @@ impl BuildState {
             }
             Change::Point {
                 tree,
-                group,
-                members,
-                point,
+                groups,
                 dropped,
                 ..
             } => {
                 let id = tree.parse::<TreeId>()?;
-                let batches: Vec<Tail> = self
-                    .points
-                    .remove(point)
-                    .map(|tails| tails.into_iter().collect())
-                    .unwrap_or_default();
+                // Each group's members' images, from its own batches, in the
+                // order the point lists them.
+                let mut images = Vec::new();
+                for g in groups {
+                    let batches: Vec<Tail> = self
+                        .points
+                        .remove(&g.point)
+                        .map(|tails| tails.into_iter().collect())
+                        .unwrap_or_default();
+                    images.extend(point_images(&g.members, &batches).map_err(|e| unlaid(e, seq))?);
+                }
                 for gone in dropped {
                     self.points.remove(gone);
                 }
-                let images = point_images(members, &batches).map_err(|e| unlaid(e, seq))?;
+                let members: Vec<&PointMember> = change.point_members().collect();
                 let t = self.tree_mut(id)?;
                 let listed: BTreeMap<u64, &str> = members
                     .iter()
                     .map(|m| (m.object, m.path.as_str()))
                     .collect();
                 let mut gone = Vec::new();
-                for (path, object) in t.shape.group_members(group) {
-                    let identity = t.identity_of(object).ok_or(Error::Format)?;
-                    let history = t.namespace.get_mut(&identity).ok_or(Error::Format)?;
-                    match listed.get(&object) {
-                        Some(to) if *to == path => {}
-                        Some(to) => history.advance(event, Some((*to).to_owned()), None),
-                        None => {
-                            history.advance(event, None, None);
-                            gone.push(object);
+                for g in groups {
+                    for (path, object) in t.shape.group_members(&g.group) {
+                        let identity = t.identity_of(object).ok_or(Error::Format)?;
+                        let history = t.namespace.get_mut(&identity).ok_or(Error::Format)?;
+                        match listed.get(&object) {
+                            Some(to) if *to == path => {}
+                            Some(to) => history.advance(event, Some((*to).to_owned()), None),
+                            None => {
+                                history.advance(event, None, None);
+                                gone.push(object);
+                            }
                         }
                     }
                 }
@@ -1234,7 +1240,7 @@ impl BuildState {
                 // Laid out: a member's bytes are its pieces now, and its map
                 // keeps its length only, never a frame.
                 let t = self.tree_mut(id)?;
-                for member in members {
+                for member in change.point_members() {
                     if let Some(file) = t.files.get(&member.object) {
                         let laid = TreeFile {
                             bytes: FileMap::as_before(member.len).into(),

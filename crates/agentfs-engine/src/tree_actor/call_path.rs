@@ -1316,30 +1316,62 @@ impl Recording {
         held: &GroupHeld<'_>,
         start: PointStart,
     ) -> Result<RecordNo, Error> {
-        if *held.key() != (start.tree, start.group.clone()) {
-            return Err(Error::Invalid);
-        }
-        let (tree, group, point) = (start.tree, start.group.clone(), start.point);
-        let copied = start.copy(|batch| {
-            self.actor()?.point_bytes(&start, batch)?;
-            #[cfg(test)]
-            {
-                let hook = self
-                    .in_copy
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
-            Ok(())
+        self.copy_points(std::slice::from_ref(held), vec![start])
+    }
+
+    /// [`Recording::copy_point`] of every point of `starts`, each with its
+    /// group's gate among `held`, copied in order and recorded as one step:
+    /// two groups' points of a rename between them. A failure loses every
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::copy_point`].
+    pub(in crate::tree_actor) fn copy_points(
+        &self,
+        held: &[GroupHeld<'_>],
+        starts: Vec<PointStart>,
+    ) -> Result<RecordNo, Error> {
+        let lost: Vec<(TreeId, GroupKey, u64)> = starts
+            .iter()
+            .map(|start| (start.tree, start.group.clone(), start.point))
+            .collect();
+        let gated = starts.iter().all(|start| {
+            held.iter()
+                .any(|gate| *gate.key() == (start.tree, start.group.clone()))
         });
+        let copied: Result<Vec<_>, Error> = if gated {
+            starts
+                .into_iter()
+                .map(|start| {
+                    let copied = start.copy(|batch| {
+                        self.actor()?.point_bytes(&start, batch)?;
+                        #[cfg(test)]
+                        {
+                            let hook = self
+                                .in_copy
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .clone();
+                            if let Some(hook) = hook {
+                                hook();
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    Ok((start, copied))
+                })
+                .collect()
+        } else {
+            Err(Error::Invalid)
+        };
         let mut actor = self.actor()?;
-        let done = copied.and_then(|copied| actor.point_finish(start, copied));
+        let done = copied.and_then(|parts| actor.point_finish(parts));
         if let Err(e) = &done {
-            eprintln!("tree PointFailed: tree={tree} group={}: {e}", group.0);
-            actor.point_lost(tree, &group, point);
+            for (tree, group, point) in &lost {
+                eprintln!("tree PointFailed: tree={tree} group={}: {e}", group.0);
+                actor.point_lost(*tree, group, *point);
+            }
         }
         done
     }
@@ -1594,7 +1626,8 @@ impl Recording {
 
     /// Member `from` of `tree` renamed to `to` by `by`: `to`'s group
     /// adopted first, durably, when this adopts it; the area's rename; then
-    /// its report, a point in each group it leaves or joins.
+    /// its report: a point of the group, or, between two groups, one point
+    /// holding both.
     ///
     /// # Errors
     ///
@@ -1635,6 +1668,24 @@ impl Recording {
         for (_, left, joined) in &renames.moved {
             self.groups.open_ended(tree, left);
             self.groups.open_began(tree, joined);
+        }
+        // Across two groups both answer a point: one step holding both, so
+        // the change lands or loses whole (rule 3e).
+        if renames.answers.len() > 1
+            && renames
+                .answers
+                .iter()
+                .all(|a| matches!(a, Answered::Point(_)))
+        {
+            let starts = renames
+                .answers
+                .into_iter()
+                .filter_map(|a| match a {
+                    Answered::Point(start) => Some(start),
+                    _ => None,
+                })
+                .collect();
+            return self.copy_points(held, starts).map(drop);
         }
         let mut done = Ok(());
         for answered in renames.answers {

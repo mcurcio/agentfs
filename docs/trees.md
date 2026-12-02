@@ -804,7 +804,7 @@ member's bytes at one instant, one step and one commit, `Point by <writer>`:
 | the group's last write-open closed, or an unlink that leaves none; the volume's stop | the last state |
 | a change (a write, an unlink, a rename) by another writer than the writer of the group's change since its last point | none: a point names one writer; made before the change, even inside a transaction |
 | 64 MiB written since the last point, the `-journal` not in use | commits that never sync |
-| a rename into or out of the group's names | the new membership: across two groups always, within one not while the `-journal` is in use |
+| a rename into or out of the group's names | the new membership: within one group not while the `-journal` is in use; across two groups always, one point holding both groups, one commit, the file keeping its identity, so the change lands or loses whole |
 | a fork of the tree, the `-journal` not in use | the fork's start; in use, the fork starts from the last point |
 | the open after a stop that was not clean | everything a kill left, named by the volume (`Point by agentfs`): member writes are not journaled, so no one knows who wrote them |
 
@@ -1415,6 +1415,16 @@ a queue or a remote.
 the volume opens, before anything is written; a missing file is empty, and a
 change takes a remount. Files in the tree, `.gitignore` and `.gitattributes`
 among them, are ordinary content and decide nothing.
+
+**Make the rule files durable before the mount.** A volume reads them and
+never writes them. A file written and not synced can be lost or empty after a
+power cut, and the next open then reads other rules: with no `agentfs.group`
+line, a database's files are untracked names, said as `tree Unadopted`, and
+its `-shm` a name the rules record. Write each file and sync it and its
+directory before the first mount (`sync <state>/history.git/info/attributes
+<state>/history.git/info`); whatever writes them, an init container or a
+script, must do the same. The CSI driver installs a profile's rule files this
+way ([csi](csi.md)).
 
 ```text
 # history.git/info/exclude

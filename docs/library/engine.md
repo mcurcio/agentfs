@@ -456,7 +456,7 @@ names stay untracked. The tracked half never presents a member: `node`,
 | `synced(handle)` | After the view's `fsync(2)`: a point due is appended. No wait for the disk: the view answers the FSYNC through `durable_all_then` |
 | `closed(handle)` | RELEASE: `closed` of the object the open was made on, never looked up by its path; the group's last write-open makes a point |
 | `unlink()` | Another writer's change pointed first, the area's unlink of the call's name, then its report |
-| `rename()` | A `Rename` call: the joined group adopted first, durably, when this adopts it; another writer's change of either group pointed first; the area's rename; then its report in each group it leaves or joins (a point in each, today one step per group) |
+| `rename()` | A `Rename` call: the joined group adopted first, durably, when this adopts it; another writer's change of either group pointed first; the area's rename; then its report in each group it leaves or joins: within one group its point; between two, one step holding both groups' points (`Change::Point` lists each group), the moved file keeping its object |
 
 Every report through a handle names the object fixed at its open. A report
 that makes a point copies and records it before it returns; a copy's failure
