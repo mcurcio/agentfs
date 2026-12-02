@@ -312,6 +312,7 @@ mod tests {
     const DB: u64 = 1;
     const JOURNAL: u64 = 2;
     const WAL: u64 = 3;
+    const SUPER: u64 = 4;
 
     fn writer(name: &str) -> WriterAt {
         WriterAt {
@@ -324,6 +325,7 @@ mod tests {
         let (path, role) = match object {
             DB => ("s.db", Role::Main),
             JOURNAL => ("s.db-journal", Role::Journal),
+            SUPER => ("s.db-mj01AB23CD", Role::SuperJournal),
             _ => ("s.db-wal", Role::Wal),
         };
         Member {
@@ -774,6 +776,27 @@ mod tests {
         assert_eq!(c.unlink(WAL), Due::Nothing);
         let point = plan(c.close(DB, true));
         assert_eq!(point.written, Some(vec![(WAL, Ranges::new())]));
+    }
+
+    /// A super-journal (`-mj*`) is a recorded member, not the journal:
+    /// its writes, fsyncs and unlink inside a transaction are changes the
+    /// transaction's one point holds, never a commit of their own.
+    #[test]
+    fn a_super_journal_is_a_member_whose_unlink_is_no_commit() {
+        let mut c = Calls::new();
+        assert_eq!(c.write(JOURNAL, 0..512), Due::Nothing);
+        assert_eq!(c.write(SUPER, 0..64), Due::Nothing);
+        assert_eq!(c.sync(SUPER), Due::Nothing, "in use");
+        assert_eq!(c.write(DB, 0..4096), Due::Nothing);
+        assert_eq!(c.unlink(SUPER), Due::Nothing, "no commit");
+        let point = plan(c.unlink(JOURNAL));
+        assert_eq!(point.reason, PointReason::JournalGone);
+        // Outside a transaction its unlink waits for the next point.
+        assert_eq!(c.write(SUPER, 0..1), Due::Nothing);
+        assert_eq!(reason(&c.sync(SUPER)), Some(PointReason::Synced));
+        assert_eq!(c.unlink(SUPER), Due::Nothing);
+        let next = plan(c.close(DB, true));
+        assert_eq!(next.written, Some(vec![(SUPER, Ranges::new())]));
     }
 
     /// A fork and a stop: a point of what changed, none when nothing did.

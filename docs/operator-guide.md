@@ -184,7 +184,7 @@ settings are its own ([tree views](trees.md#operator-settings)). Every key, incl
 | `agentfs.nested` | `exclude` | Nested git repositories: `exclude` records nothing in them, `working-tree` records their working files ([recording](recording.md)) |
 | `agentfs.respectTreeRules` | `false` | Whether `.gitignore` and `.gitattributes` in the tree take part in rules |
 | `$GIT_DIR/info/exclude` | | Paths never recorded when new (git ignore syntax) |
-| `$GIT_DIR/info/attributes` | | `-agentfs` and the other `agentfs.*` attributes ([recording](recording.md)) |
+| `$GIT_DIR/info/attributes` | | `-agentfs` and the other `agentfs.*` attributes ([recording](recording.md)); for a tree volume, sync the file and its directory before the mount ([trees](trees.md#rules-and-the-untracked-area)) |
 
 ## 6. Permissions
 
