@@ -31,7 +31,7 @@ hole_is_not_nul	R8	64	caught	assert
 incoming_insert_before_the_upstreams	R10.7	64	caught	placed_and_unlinked
 inverted_hot_test	R16.1	64	caught	g3_every_trigger_covered
 judge_skips_one_of_a_takes_changes	R3e	64	caught	no_silent_loss
-landing_drops_a_members_removal	R16.2	64	caught	g2_no_part_of_a_group
+landing_drops_a_members_removal	R16.2	64	caught	group_sync_keeps_undecided
 landing_locks_only_what_it_writes	R9.1	64	caught	step_checked
 line_follows_the_upstreams_unfinished_last_line	R10.4	64	caught	placed_and_unlinked
 lineage_landing_drops_the_fork_commit	R7	64	caught	upstream_wins
