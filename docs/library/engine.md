@@ -447,13 +447,14 @@ names stay untracked. The tracked half never presents a member: `node`,
 | `MemberCall` | Does |
 |---|---|
 | `create(mode, owner)` | A free name, in this order: the group's record (`Entry::Group`) appended and made durable when this file adopts the group; a write of `0..0` asked; the area's file made (`O_CREAT \| O_EXCL \| O_RDWR`); the open's descriptor and its handle. `Exists` for a taken name, `Invalid` for a group not adoptable |
-| `opened()` | A write-open of an existing member: its handle |
+| `opened()` | A write-open of an existing member: its handle. The group's first write-open reads the `-journal`'s first byte in the area (SQLite's hot journal test) for the trigger |
 | `writing(handle, range)`, `truncating(handle, to)` | Before the view's write or cut through its descriptor: a point due before it is copied first |
+| `wrote(handle, zeroes_first)` | After the view's write, every write: `zeroes_first` when it began at offset 0 with a zero byte; a `-journal`'s header zeroed while in use is its transaction's commit, a point after the write |
 | `truncated(handle, to)` | After the cut |
 | `synced(handle)` | After the view's `fsync(2)`: a point due is appended. No wait for the disk: the view answers the FSYNC through `durable_all_then` |
 | `closed(handle)` | RELEASE: `closed` of the object the open was made on, never looked up by its path; the group's last write-open makes a point |
-| `unlink()` | The area's unlink of the call's name, then its report |
-| `rename()` | A `Rename` call: the joined group adopted first, durably, when this adopts it; the area's rename; then a point in each group it leaves or joins |
+| `unlink()` | Another writer's change pointed first, the area's unlink of the call's name, then its report |
+| `rename()` | A `Rename` call: the joined group adopted first, durably, when this adopts it; another writer's change of either group pointed first; the area's rename; then its report in each group it leaves or joins (a point in each, today one step per group) |
 
 Every report through a handle names the object fixed at its open. A report
 that makes a point copies and records it before it returns; a copy's failure
@@ -624,7 +625,8 @@ its build would (`ok   library features`). With it:
   `Recording::{create_with, open_with}`, `TreeGit::{open_with_lease,
   init_with_lease}`, and `tree_actor::CompactGate`.
 - Present only with it: `TreeActor::{create, open}`, `Recording::{create,
-  open}`, `TreeGit::{open, init}`,
+  open, kill}` (`kill`: every call answers `Stopped` and the drop makes no
+  stop's point and no clean stop's mark, as a kill leaves a volume), `TreeGit::{open, init}`,
   `Upkeep::gated`, `tree_actor::COMPACT_GATE_VAR`, `ChannelGate` and
   `Gap`, `TreeGit::head`, and `tree_git::run_git_from(dir)`, which points
   every git the engine starts as a lease holder at `dir` (its `PATH` and

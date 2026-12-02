@@ -47,8 +47,8 @@ pub(in crate::tree_actor) struct PointStart {
     /// Each member by path: its object, as the tree or a call's report
     /// named it.
     known: BTreeMap<String, u64>,
-    /// Each member's length at the group's last point, by object.
-    before: BTreeMap<u64, u64>,
+    /// Each member's path and length at the group's last point, by object.
+    before: BTreeMap<u64, (String, u64)>,
 }
 
 /// One member as its copy found it: its path, object (`None` for a file no
@@ -112,7 +112,7 @@ impl PointStart {
                 gid: st.st_gid,
             };
             let object = self.known.get(&path).copied();
-            let ranges = self.ranges(&stores, object, len);
+            let ranges = self.ranges(&stores, (&path, object), len);
             let file = std::fs::File::from(fd);
             for (start, end) in &ranges {
                 let mut at = *start;
@@ -150,16 +150,27 @@ impl PointStart {
         Ok(copied)
     }
 
-    /// What the copy of a member of `len` bytes holds: the pieces its calls
-    /// wrote, those it grew into since the last point and the last after a
-    /// cut, each whole; every byte of a member the last point lacks, or of
-    /// a point that copies all.
-    fn ranges(&self, stores: &Stores, object: Option<u64>, len: u64) -> Vec<(u64, u64)> {
+    /// What the copy of member `path` of `len` bytes holds: the pieces its
+    /// calls wrote, those it grew into since the last point and the last
+    /// after a cut, each whole; every byte of a member the last point lacks
+    /// or held at another path (its pieces are kept by path), or of a point
+    /// that copies all.
+    fn ranges(
+        &self,
+        stores: &Stores,
+        (path, object): (&str, Option<u64>),
+        len: u64,
+    ) -> Vec<(u64, u64)> {
         let whole = if len == 0 { vec![] } else { vec![(0, len)] };
         let (Some(object), Some(written)) = (object, &self.written) else {
             return whole;
         };
-        let Some(before) = self.before.get(&object).copied() else {
+        let Some(before) = self
+            .before
+            .get(&object)
+            .filter(|(at, _)| at == path)
+            .map(|(_, len)| *len)
+        else {
             return whole;
         };
         let mut changed = written.get(&object).cloned().unwrap_or_default();
@@ -211,7 +222,7 @@ impl TreeActor {
         let before = t
             .group_members(&group.0)
             .into_iter()
-            .filter_map(|(_, object)| Some((object, t.bytes.get(&object)?.len())))
+            .filter_map(|(path, object)| Some((object, (path, t.bytes.get(&object)?.len()))))
             .collect();
         let by = by.unwrap_or_else(|| self.agentfs());
         let point = self.next;
@@ -416,6 +427,7 @@ mod tests {
                         other.member_create(&held, ROOT, "b.db", w_b.clone(), (0o644, owner))?;
                     other.member_writing(&held, h, 0..5)?;
                     std::fs::File::from(fd).write_all_at(b"other", 0)?;
+                    other.member_wrote(&held, h, false)?;
                     other.member_synced(&held, h)?;
                     other.member_closed(&held, h)?;
                     drop(held);
@@ -443,6 +455,7 @@ mod tests {
             .member_writing(&held, h, 0..big.len() as u64)
             .unwrap();
         std::fs::File::from(fd).write_all_at(&big, 0).unwrap();
+        recording.member_wrote(&held, h, false).unwrap();
         recording.member_synced(&held, h).unwrap();
         drop(held);
         assert_eq!(*seen.lock().unwrap(), vec![Ok(())]);

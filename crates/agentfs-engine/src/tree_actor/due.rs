@@ -11,8 +11,8 @@ use agentfs_contracts::TreeId;
 use agentfs_contracts::forms::{Form, Group, GroupKind, Role};
 use agentfs_contracts::pod::WriterAt;
 use agentfs_forms::when::{
-    Closed, Due, GroupKey, Member, Renamed, Synced, TriggerState, Triggers, Truncated, Unlinked,
-    Write, Written,
+    Closed, Due, GroupKey, Member, Opened, Renamed, Synced, TriggerState, Triggers, Truncated,
+    Unlinked, Write, Written, Wrote,
 };
 
 use super::journal::Entry;
@@ -195,14 +195,18 @@ pub(in crate::tree_actor) struct Renames {
     pub(in crate::tree_actor) moved: Vec<(u64, GroupKey, GroupKey)>,
 }
 
-/// `renamed` asked for a rename by `by`.
-fn renamed_by(by: &WriterAt) -> impl Fn(&Triggers, &mut TriggerState, u64, Member<'_>) -> Due + '_ {
+/// `renamed` asked for a rename by `by`, `across` two groups or not.
+fn renamed_by(
+    by: &WriterAt,
+    across: bool,
+) -> impl Fn(&Triggers, &mut TriggerState, u64, Member<'_>) -> Due + '_ {
     move |triggers, state, object, member| {
         triggers.renamed(
             state,
             &Renamed {
                 object,
                 by,
+                across,
                 member: Some(member),
             },
         )
@@ -410,6 +414,7 @@ impl TreeActor {
                     &Unlinked {
                         object,
                         by,
+                        last: false,
                         member: None,
                     },
                 )
@@ -437,6 +442,7 @@ impl TreeActor {
                     &Renamed {
                         object,
                         by,
+                        across: false,
                         member: None,
                     },
                 )
@@ -955,6 +961,7 @@ impl TreeActor {
         let (key, group, ..) = self.member_of(tree, path)?;
         let object = self.member_object(tree, path)?;
         self.asking.members.insert((tree, path.to_owned()), None);
+        let last = !self.member_group_open(tree, &key);
         self.ask_group(
             tree,
             (&key, group),
@@ -965,11 +972,104 @@ impl TreeActor {
                     &Unlinked {
                         object,
                         by,
+                        last,
                         member: Some(member),
                     },
                 )
             },
         )
+    }
+
+    /// Whether a write-open of a member of group `key` of `tree` is left.
+    pub(in crate::tree_actor) fn member_group_open(&self, tree: TreeId, key: &GroupKey) -> bool {
+        self.asking
+            .member_opens
+            .values()
+            .any(|o| o.tree == tree && o.group == *key)
+    }
+
+    /// Before an unlink or a rename by `by` changes the group of member
+    /// name `path` of `tree`, the call's file being member `of`: asked as a
+    /// write of `0..0`, so another writer's change makes its point first,
+    /// holding the group as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name of no group; a due point's begin.
+    pub(in crate::tree_actor) fn on_member_changing(
+        &mut self,
+        tree: TreeId,
+        (path, of): (&str, &str),
+        by: &WriterAt,
+    ) -> Result<Answered> {
+        let (key, group, ..) = self.member_of(tree, path)?;
+        let object = self.member_object(tree, of)?;
+        self.ask_group(
+            tree,
+            (&key, group),
+            (path, object),
+            |triggers, state, object, member| {
+                triggers.writing(
+                    state,
+                    &Write {
+                        object,
+                        by,
+                        what: Written::Range(0..0),
+                        member: Some(member),
+                    },
+                )
+            },
+        )
+    }
+
+    /// After a write's bytes through member write-open `handle` took
+    /// effect, `zeroes_first` when it began at 0 with a zero byte.
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeActor::on_member_writing`].
+    pub(in crate::tree_actor) fn on_member_wrote(
+        &mut self,
+        handle: u64,
+        zeroes_first: bool,
+    ) -> Result<Answered> {
+        self.ask_open_member(handle, |triggers, state, object, member, by| {
+            triggers.wrote(
+                state,
+                &Wrote {
+                    object,
+                    by,
+                    zeroes_first,
+                    member: Some(member),
+                },
+            )
+        })
+    }
+
+    /// After member write-open `handle` was made: `first` when no other
+    /// write-open of its group was left, `journal_hot` what the caller read
+    /// of the group's `-journal` then.
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeActor::on_member_writing`].
+    pub(in crate::tree_actor) fn on_member_opened(
+        &mut self,
+        handle: u64,
+        (first, journal_hot): (bool, bool),
+    ) -> Result<Answered> {
+        self.ask_open_member(handle, |triggers, state, object, member, by| {
+            triggers.opened(
+                state,
+                &Opened {
+                    object,
+                    by,
+                    first,
+                    journal_hot,
+                    member: Some(member),
+                },
+            )
+        })
     }
 
     /// After member `from` of `tree` was renamed to `to`, a member name of
@@ -1006,9 +1106,10 @@ impl TreeActor {
                 }
             }
         }
-        let renamed = renamed_by(by);
+        let across = from_key != to_key;
+        let renamed = renamed_by(by, across);
         let mut answers = Vec::new();
-        if from_key != to_key {
+        if across {
             let answer = self.ask_group(tree, (&from_key, from_group), (from, object), &renamed)?;
             answers.push(answer);
         }

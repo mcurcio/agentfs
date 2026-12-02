@@ -127,21 +127,28 @@ below, are in [storage forms](storage-forms.md).
 
 | Trigger | The commit it catches |
 |---|---|
-| the unlink of `-journal`, or its truncation to zero | a rollback-journal commit (`delete`, `truncate`), at once |
-| an `fsync`, `fdatasync` or `O_SYNC` write of a member; none while the group's `-journal` is hot (there, not empty) | a WAL commit at `FULL`; a checkpoint; a database fsynced with no transaction open |
-| the group's last close; a stop; a recovery after a kill | the last state |
-| a write by another writer than the last point's | none: a commit names one writer |
-| a fork made of the tree | the fork's base |
-| 64 MiB written since the last point (a placeholder constant) | commits that never sync (`synchronous=OFF`; WAL at `NORMAL`) |
-| a rename into or out of a group's names | the new membership |
+| the `-journal` leaves use: its unlink, its cut to nothing, or a write that leaves its first byte zero, after the call | a rollback-journal commit (`delete`, `truncate`, `persist`, EXCLUSIVE locking), at once |
+| an `fsync`, `fdatasync` or `O_SYNC` write of a member; none while the group's `-journal` is in use | a WAL commit at `FULL`; a checkpoint; a database fsynced with no transaction open |
+| the group's last close (or a member's unlink or rename that leaves none open); a stop | the last state |
+| a recovery after a kill, named by the volume (`Point by agentfs`) | everything the kill left: member writes are not journaled, so no one knows who wrote them |
+| a change by another writer than the writer of the group's change since its last point, before it, even while in use | none: a commit names one writer |
+| a fork made of the tree; none while in use (the fork starts from the last point) | the fork's base |
+| 64 MiB written since the last point (a placeholder constant), before the write; none while in use | commits that never sync (`synchronous=OFF`; WAL at `NORMAL`) |
+| a rename into or out of a group's names; across two groups one commit holding both, even while in use; within one none while in use | the new membership |
 
-In rollback-journal mode SQLite fsyncs the `-journal` and the database inside a transaction; the journal's unlink or
-its cut to nothing is the commit, so a rollback transaction makes one point, there (the owner, 2026-12-01: "A makes
-sense"; the model's rule 16, R16.1). G3 holds outside a hot journal. The other triggers still fire while the journal
-is hot, and such a point holds the hot journal beside its database, which SQLite rolls back on open.
-`journal_mode=persist` commits by zeroing the journal's header and keeps its bytes, so its `-journal` is never empty:
-under this rule its commits are caught only by the other triggers (another writer, the last close, 64 MiB, a fork, a
-stop). Whether a zeroed header reads as not hot, and its model run, are DB2's to decide before its `AtPoints`.
+**In use** (design rule D, from SQLite's own rules; MODEL.md rule 16). A rollback transaction is in flight while the
+`-journal` is in use, as SQLite judges it. agentfs sees opens, not locks: with no member of the group open in the
+tree the journal is not in use. At the group's first open with none open it is in use when the journal is not empty
+and its first byte is not zero (`hasHotJournal`'s byte test; a restart, after a take or a fork's start). Then it
+enters use at a write to it (at `synchronous=FULL` SQLite writes a new header with its magic zeroed: that write
+enters use, it is no commit) and leaves use at its unlink, its cut to nothing, or a write that leaves its first byte
+zero while in use (atomiccommit §3.11, §7.6; `pager_end_transaction` under EXCLUSIVE locking). That leaving is the
+commit, one point after the call (the owner, 2026-12-01: "A makes sense"; R16.1). While in use no point of any kind
+is made, with two exceptions, each a call SQLite's locks never make inside a transaction: another writer's change
+points first (R16.1, "one commit naming one writer"), and a rename across two groups points both in one commit (rule
+3e, "Whole seems best"). So a transaction is one point in `delete`, `truncate`, `persist` and EXCLUSIVE locking, at
+every `synchronous` level, and a hot rollback at open is one point. A recovery commits a point of a group only if its
+members differ from the head's (R8.2's save of nothing).
 
 `agentfs.commit=fsync` alone makes a group of one: a held-open log is recorded at each fsync, 64 MiB and its
 close. `agentfs.group` alone refuses the volume. When points outrun the builder, the group's own calls wait, never
@@ -236,7 +243,7 @@ This changes save semantics, so it follows [VERIFYING.md](../../../crates/agentf
 | Where | What it gains |
 |---|---|
 | Rules ledger | R16 to R16.4 (Q1); R1.1 and the model's rule 12 scoped to the tracked half |
-| `MODEL.md` | rule 16; group kinds, `fsync`, the triggers; **G1** a point equals the byte oracle's members at one call; **G2** no commit holds part of a group or a `-shm`; **G3** a member's fsync outside a hot `-journal`, or the `-journal`'s unlink or cut, is covered by a point before it returns; **G4** a point names one writer |
+| `MODEL.md` | rule 16; group kinds, `fsync`, the triggers; **G1** a point equals the byte oracle's members at one call; **G2** no commit holds part of a group or a `-shm`; **G3** each trigger row due (an fsync while the `-journal` is not in use, its leaving use, a last close, a recovery, another writer, a fork, 64 MiB, a rename) is covered by a point at its moment; **G4** a point names one writer, a recovery point the volume; **G5** to **G8** (MODEL.md, "What must always hold") |
 | `git-model.md` | §3 the point step; §6 members and pieces; §7 a group as one version; §8 its sync; §12 recovery's point; §15 G1–G4; §16 costs |
 
 Once at the end: `r16_*` scenarios, a second random generator, the sweep and digests green, group bugs in the

@@ -799,13 +799,23 @@ member's bytes at one instant, one step and one commit, `Point by <writer>`:
 
 | Trigger | The commit it catches |
 |---|---|
-| the `-journal` unlinked or cut to zero | a rollback-journal transaction: one point per transaction |
-| an fsync of a member while the `-journal` is not hot | a WAL commit at `FULL`; a checkpoint |
-| the group's last write-open closed; the volume's stop | the last state |
-| a write by another writer than the last point's | none: a point names one writer |
-| 64 MiB written since the last point | commits that never sync |
-| a rename into or out of the group's names | the new membership |
-| the open after a stop that was not clean | everything a kill left |
+| the `-journal` leaves use: unlinked, cut to zero, or its first byte zeroed | a rollback-journal transaction (`delete`, `truncate`, `persist`, EXCLUSIVE locking): one point per transaction, after the call |
+| an fsync of a member while the `-journal` is not in use | a WAL commit at `FULL`; a checkpoint |
+| the group's last write-open closed, or an unlink that leaves none; the volume's stop | the last state |
+| a change (a write, an unlink, a rename) by another writer than the writer of the group's change since its last point | none: a point names one writer; made before the change, even inside a transaction |
+| 64 MiB written since the last point, the `-journal` not in use | commits that never sync |
+| a rename into or out of the group's names | the new membership: across two groups always, within one not while the `-journal` is in use |
+| a fork of the tree, the `-journal` not in use | the fork's start; in use, the fork starts from the last point |
+| the open after a stop that was not clean | everything a kill left, named by the volume (`Point by agentfs`): member writes are not journaled, so no one knows who wrote them |
+
+**In use.** The `-journal` is in use while a rollback transaction is in
+flight, as SQLite judges it: at the group's first write-open (none other
+left) when it is not empty and its first byte is not zero (SQLite's hot
+journal test, which agentfs reads in the untracked area); then from a write
+to it until its unlink, its cut to nothing or a write that leaves its first
+byte zero (the commit); never with no write-open of the group left. While it
+is in use no point is made but before another writer's change and at a rename
+across two groups.
 
 **A group is adopted whole.** Adoption is a group's, never a name's. A tree's
 group is adopted while the tree holds a member of it, or while its record

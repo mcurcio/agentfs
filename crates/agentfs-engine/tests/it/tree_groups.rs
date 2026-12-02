@@ -157,6 +157,8 @@ impl Run {
             .open(self.area().join(path))
             .unwrap();
         file.write_all_at(bytes, at).unwrap();
+        call.wrote(handle, at == 0 && bytes.first() == Some(&0))
+            .unwrap();
     }
 
     /// A write-open of member `path`: made by the call when it is free,
@@ -489,6 +491,73 @@ fn an_open_after_a_stop_that_was_not_clean_makes_a_recovery_point() {
     assert!(subject.starts_with("Point by agentfs"), "{subject}");
 }
 
+/// `journal_mode=persist` and EXCLUSIVE locking keep the `-journal` and
+/// zero its header: the write that leaves its first byte zero while in use
+/// is the transaction's commit, one point after it, holding the database
+/// and the journal with its header zeroed; no point at the fsyncs before.
+#[test]
+fn a_header_zeroed_while_in_use_is_one_point_after_the_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    run.sync("s.db", db);
+    assert_eq!(run.points(tmp.path()).len(), 1);
+    let journal = run.open_member("s.db-journal");
+    for (n, seed) in [(2, 2), (3, 4)] {
+        run.write("s.db-journal", journal, 0, &page(9));
+        run.sync("s.db-journal", journal);
+        run.write("s.db", db, 0, &page(seed));
+        run.sync("s.db", db);
+        assert_eq!(run.points(tmp.path()).len(), n - 1, "none while in use");
+        run.write("s.db-journal", journal, 0, &[0]);
+        let made = run.points(tmp.path());
+        assert_eq!(made.len(), n, "the zeroed header is the commit");
+        let mut zeroed = page(9);
+        zeroed[0] = 0;
+        assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(seed));
+        assert_eq!(
+            member_at(tmp.path(), &made[0], "s.db-journal").unwrap(),
+            zeroed
+        );
+    }
+    run.close("s.db-journal", journal);
+    run.close("s.db", db);
+    assert_eq!(run.points(tmp.path()).len(), 3, "nothing changed since");
+}
+
+/// A kill inside a rollback transaction leaves a hot `-journal`. After the
+/// recovery point, the group's first open finds it hot, as SQLite does:
+/// the rollback's writes and fsyncs make no point; its unlink makes one.
+#[test]
+fn a_hot_journal_at_the_first_open_is_one_point_at_its_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    run.sync("s.db", db);
+    let journal = run.open_member("s.db-journal");
+    run.write("s.db-journal", journal, 0, &page(9));
+    run.sync("s.db-journal", journal);
+    run.write("s.db", db, 0, &page(2));
+    run.recording.kill();
+    drop(run);
+    let run = open(tmp.path());
+    let recovered = run.points(tmp.path());
+    assert_eq!(recovered.len(), 2, "the recovery point");
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1));
+    run.sync("s.db", db);
+    assert_eq!(run.points(tmp.path()).len(), 2, "the rollback is in use");
+    run.unlink("s.db-journal");
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 3, "the journal's unlink is the commit");
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(1));
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db-journal"), None);
+}
+
 /// A point's copy that fails leaves no point and its batches unread; the
 /// group's next point copies every member whole.
 #[cfg(feature = "failpoints")]
@@ -790,6 +859,7 @@ fn a_held_group_holds_only_its_own_worker() {
                     let (fd, h) = call.create(0o644, owner())?;
                     call.writing(h, 0..5)?;
                     std::fs::File::from(fd).write_all_at(b"other", 0)?;
+                    call.wrote(h, false)?;
                     call.synced(h)?;
                     call.closed(h)?;
                     Ok(())
@@ -1021,6 +1091,7 @@ fn the_stops_point_follows_every_member_call() {
                     .unwrap()
                     .write_all_at(&page(2), 0)
                     .unwrap();
+                call.wrote(db, false).unwrap();
             }),
         )
         .unwrap();

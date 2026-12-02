@@ -296,6 +296,8 @@ impl View {
                 let writing = view.untracked.writing();
                 untracked::write(&writing, &area.fd, at, &data, false)?;
             }
+            call.wrote(handle, at == 0 && data.first() == Some(&0))
+                .map_err(errno)?;
             if !sync {
                 return Ok(Answer::Now(written));
             }

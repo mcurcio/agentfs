@@ -53,12 +53,14 @@ itself is its own).
 
 | Method | Asked |
 |---|---|
-| `writing` | before a write or a truncate changes the file's bytes or length |
+| `writing` | before a write or a truncate changes the file's bytes or length; of a member, also before an unlink or a rename, as a write of `0..0` |
+| `wrote` | after a write's bytes took effect, before the call returns (`zeroes_first`: it began at offset 0 with a zero byte) |
+| `opened` | after a write-open was made (`first`: no other write-open of the file, of a member of its group, was left; `journal_hot`: what the caller read of the group's `-journal`) |
 | `truncated` | after a truncate took effect, before the call returns |
 | `synced` | after an FSYNC, an `msync(MS_SYNC)` or an `O_SYNC` write, before the call returns |
 | `closed` | at a write-open's release (`last`: no other write-open of the file is left) |
-| `unlinked` | after a name of the file is gone: an unlink, or a rename over it |
-| `renamed` | after a rename of the file's name took effect (a directory's rename asks for every file under it) |
+| `unlinked` | after a name of the file is gone: an unlink, or a rename over it (`last`: of a member, no write-open of its group is left) |
+| `renamed` | after a rename of the file's name took effect (a directory's rename asks for every file under it; `across`: a member's name moved between two groups) |
 | `forking` | at a fork of the file's tree, before the fork's step is recorded |
 | `stopping` | at the volume's stop, before its last step |
 | `recovering` | at open, when the journal left write-opens, before any call is served |
@@ -77,24 +79,32 @@ file.
 
 `AtPoints`, the trigger of `When::Points`, keeps one `GroupState` per group:
 whether a member changed since the last point, the written ranges by object,
-the bytes written, the writer and the `-journal`'s length as the calls left it
-(hot while not zero). Its table:
+the bytes written, the writer, and whether the `-journal` is in use, a
+rollback transaction in flight as SQLite judges it. At the group's first
+write-open it is in use when the journal is not empty and its first byte is
+not zero (SQLite's hot journal test; the engine reads that byte in the
+untracked area and hands it over as `journal_hot`, so the trigger reads no
+bytes). Then it enters use at a write to the journal, and leaves use at its
+unlink, its cut to nothing, or a write that leaves its first byte zero: that
+is the transaction's commit in `delete`, `truncate` and `persist` mode and
+under EXCLUSIVE locking. With no write-open of the group left it is not in
+use. Its table:
 
 | Event | Point |
 |---|---|
-| `truncated` of the `-journal` to zero, `unlinked` of the `-journal` | always (`JournalGone`): a rollback commit, after it took effect |
-| `synced` of any member | if a member changed, unless the `-journal` is hot (`Synced`): a rollback transaction makes one point, at its journal's end |
-| `closed` with `last` (no write-open of any member left) | if a member changed (`LastClose`) |
-| `writing` by another writer than the last point's | if a member changed, before the write (`OtherWriter`) |
-| `writing` past `POINT_AFTER` (64 MiB) since the last point | if a member changed, before the write (`Bytes`) |
-| `renamed` into or out of the group's names | always (`Renamed`) |
-| `forking`, `stopping` | if a member changed (`Fork`, `Stop`) |
-| `recovering` | always, every member whole (`Recovery`) |
+| `truncated` of the `-journal` to zero, `unlinked` of the `-journal`, `wrote` of its first byte zero, while in use | always (`JournalGone`): a rollback commit, after it took effect |
+| `synced` of any member | if a member changed, unless the `-journal` is in use (`Synced`): a rollback transaction makes one point, when its journal leaves use |
+| `closed` with `last`, `unlinked` with `last` | if a member changed (`LastClose`) |
+| `writing` by another writer than the writer of the group's change since its last point | if a member changed, before the write, the unlink or the rename, even while in use (`OtherWriter`) |
+| `writing` past `POINT_AFTER` (64 MiB) since the last point | if a member changed and the `-journal` is not in use, before the write (`Bytes`) |
+| `renamed` into or out of the group's names | across two groups always; within one unless the `-journal` is in use (`Renamed`) |
+| `forking` | if a member changed and the `-journal` is not in use (`Fork`): the fork starts from the last point, what SQLite recovers to |
+| `stopping` | if a member changed (`Stop`) |
+| `recovering` | always, every member whole (`Recovery`), named by the volume |
 
 The first point after an open, and the next after `Triggers::point_lost`
-(a copy that failed), copies every member whole. The state reads no bytes:
-`journal_mode=persist` zeroes the journal's header and keeps its length, so
-its journal stays hot and its commits are caught by the other rows.
+(a copy that failed), copies every member whole, and so does a point of a
+member renamed since the last point (its pieces are kept by path).
 The trait is sealed: a new form is a new `When` or `Keep` arm and a module, and
 the compiler lists every match that must answer it.
 

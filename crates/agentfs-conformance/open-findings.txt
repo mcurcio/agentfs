@@ -1,2 +1,4 @@
-# Traces that fail for an open finding (MODEL.md), which replay requires to keep
-# failing: `<finding> <trace file>`. Take a line off when its finding closes.
+# Traces that fail for an open finding (MODEL.md) or an engine change an
+# entry of .claude/errata.md names, which replay requires to keep failing:
+# `<finding> <trace file>`. Take a line off when its finding closes.
+rule16-8c r16_a_recovery_point_holds_every_group_whole_named_by_the_volume.trace

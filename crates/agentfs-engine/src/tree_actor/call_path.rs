@@ -596,6 +596,18 @@ impl Recording {
         self.lease.end_children()
     }
 
+    /// Stops the volume as a kill would, for a test of the restart: from
+    /// here every call answers [`Error::Stopped`], and the drop that follows
+    /// makes no stop's point and leaves no clean stop's mark, so the next
+    /// open recovers every group (docs/trees.md, "Members and points"). What
+    /// is appended stays, as a kill leaves it in the page cache.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn kill(&self) {
+        if let Ok(mut actor) = self.actor.lock() {
+            actor.kill();
+        }
+    }
+
     /// The operator's rules, read when the volume opened: where each new
     /// name of a tree lives (docs/trees.md, "Rules and the untracked area").
     pub fn rules(&self) -> &Arc<agentfs_rules::RuleSet> {
@@ -1063,6 +1075,33 @@ impl Recording {
     }
 }
 
+/// Whether group `main`'s `-journal` in `area` is hot as SQLite reads it at
+/// an open with none open (`hasHotJournal`'s byte test): not empty, and its
+/// first byte not zero. A group with no `-journal` has none.
+///
+/// # Errors
+///
+/// The area's open or read of the journal.
+fn journal_hot(
+    area: &super::UntrackedArea,
+    kind: agentfs_contracts::forms::GroupKind,
+    main: &str,
+) -> Result<bool, Error> {
+    use std::os::unix::fs::FileExt;
+    let journal = format!("{main}-journal");
+    if kind.role(main, &journal) != Some(agentfs_contracts::forms::Role::Journal) {
+        return Ok(false);
+    }
+    let file = match area.open_file(&journal) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) if agentfs_os::confined::is_gone(&e) => return Ok(false),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut first = [0_u8; 1];
+    let read = file.read_at(&mut first, 0)?;
+    Ok(read == 1 && first[0] != 0)
+}
+
 /// An area call's failure as the call's error: the errno a view answers.
 fn area_error(e: std::io::Error) -> Error {
     match e.raw_os_error() {
@@ -1306,23 +1345,40 @@ impl Recording {
     }
 
     /// A member's write-open in `tree` by `by`: its handle. Its group's
-    /// worker stays while it lives.
+    /// worker stays while it lives. The group's first write-open (none
+    /// other left) reads the `-journal`'s first byte in the area, as SQLite
+    /// judges a hot journal at an open, and hands the trigger what it found.
     ///
     /// # Errors
     ///
-    /// As [`TreeActor::member_open`].
+    /// As [`TreeActor::member_open`]; the area's read of the journal.
     pub(crate) fn member_open(
         &self,
-        _: &[GroupHeld<'_>],
+        held: &[GroupHeld<'_>],
         tree: TreeId,
         path: &str,
         by: WriterAt,
     ) -> Result<u64, Error> {
+        let (key, group) = {
+            let actor = self.actor()?;
+            let (key, group, ..) = actor.member_of(tree, path)?;
+            let first = !actor.member_group_open(tree, &key);
+            (key, first.then_some(group))
+        };
+        let hot = match group {
+            Some(group) => journal_hot(&self.untracked_area(tree)?, group.kind, &key.0)?,
+            None => false,
+        };
         let mut actor = self.actor()?;
         let handle = actor.member_open(tree, path, by)?;
+        let opened = actor.on_member_opened(handle, (group.is_some(), hot));
         let group = actor.member_open_of(handle)?.group.clone();
         drop(actor);
         self.groups.open_began(tree, &group);
+        if let Err(e) = opened.and_then(|answered| self.member_answered(held, answered)) {
+            self.member_open_dropped(handle);
+            return Err(e);
+        }
         Ok(handle)
     }
 
@@ -1436,6 +1492,24 @@ impl Recording {
         self.member_answered(held, answered).map(drop)
     }
 
+    /// After a write's bytes through member open `handle` took effect,
+    /// `zeroes_first` when it began at offset 0 with a zero byte: a point
+    /// due after it (a `-journal`'s header zeroed, the commit) is copied
+    /// and recorded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Recording::member_writing`].
+    pub(crate) fn member_wrote(
+        &self,
+        held: &[GroupHeld<'_>],
+        handle: u64,
+        zeroes_first: bool,
+    ) -> Result<(), Error> {
+        let answered = self.actor()?.on_member_wrote(handle, zeroes_first)?;
+        self.member_answered(held, answered).map(drop)
+    }
+
     /// Before member open `handle`'s file is cut or extended to `to`.
     ///
     /// # Errors
@@ -1509,6 +1583,10 @@ impl Recording {
         by: &WriterAt,
     ) -> Result<(), Error> {
         let area = self.untracked_area(tree)?;
+        if area.stat(path)?.is_some() {
+            let answered = self.actor()?.on_member_changing(tree, (path, path), by)?;
+            self.member_answered(held, answered)?;
+        }
         area.writing().unlink_file(path).map_err(area_error)?;
         let answered = self.actor()?.on_member_unlinked(tree, path, by)?;
         self.member_answered(held, answered).map(drop)
@@ -1544,6 +1622,12 @@ impl Recording {
                     self.durable_all()?;
                 }
                 Adoption::Adopted(_) => {}
+            }
+        }
+        if area.stat(from)?.is_some() {
+            for path in [from, to] {
+                let answered = self.actor()?.on_member_changing(tree, (path, from), by)?;
+                self.member_answered(held, answered)?;
             }
         }
         area.writing().rename(from, to).map_err(area_error)?;

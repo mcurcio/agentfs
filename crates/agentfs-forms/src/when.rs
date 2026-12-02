@@ -9,8 +9,8 @@
 //! before the call changes the file ([`Trigger::writing`]) or after its
 //! effect and before it returns (every other event). A point is the group's
 //! bytes at the moment it is asked, so the moment is part of the contract: a
-//! `-journal` cut to zero or unlinked is a rollback commit only once it is
-//! gone.
+//! `-journal` cut to zero, unlinked or its first byte zeroed is a rollback
+//! commit only once that took effect.
 
 mod at_close;
 pub mod at_points;
@@ -37,8 +37,16 @@ pub trait Trigger: Sealed {
     type State: Default;
     /// Before a write or a truncate changes the file's bytes or length: a
     /// step due here holds the file as it was (another writer's first write,
-    /// the bytes past the byte trigger).
+    /// the bytes past the byte trigger). Also before an unlink or a rename
+    /// of a member, as a write of `0..0`: another writer's change points
+    /// first.
     fn writing(&self, s: &mut Self::State, w: &Write<'_>) -> Due;
+    /// After a write's bytes took effect, before the call returns (a
+    /// `-journal`'s first byte left zero is a rollback commit).
+    fn wrote(&self, s: &mut Self::State, w: &Wrote<'_>) -> Due;
+    /// After a write-open was made, before the call returns: `first` when
+    /// no other write-open of the file (of a member, of its group) is left.
+    fn opened(&self, s: &mut Self::State, o: &Opened<'_>) -> Due;
     /// After a truncate took effect, before the call returns (a `-journal`
     /// cut to zero is a rollback commit).
     fn truncated(&self, s: &mut Self::State, t: &Truncated<'_>) -> Due;
@@ -99,13 +107,15 @@ pub struct GroupKey(pub String);
 /// (docs/library/forms.md). Stored by its name in the point's record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PointReason {
-    /// The `-journal` unlinked or cut to zero: a rollback commit.
+    /// The `-journal` left use (unlinked, cut to zero, or its first byte
+    /// zeroed): a rollback commit.
     JournalGone,
-    /// A member synced outside a hot `-journal`.
+    /// A member synced while the `-journal` is not in use.
     Synced,
     /// The group's last write-open closed.
     LastClose,
-    /// Another writer than the last point's is about to write.
+    /// Another writer than the writer of the group's change since its last
+    /// point is about to change it.
     OtherWriter,
     /// A fork made of the tree.
     Fork,
@@ -147,6 +157,30 @@ pub struct Write<'a> {
     pub member: Option<Member<'a>>,
 }
 
+/// A write of an object whose bytes took effect: `zeroes_first` when it
+/// began at offset 0 and its first byte is zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wrote<'a> {
+    pub object: u64,
+    pub by: &'a WriterAt,
+    pub zeroes_first: bool,
+    pub member: Option<Member<'a>>,
+}
+
+/// A write-open of an object that was made. `first`: no other write-open of
+/// the object, of a member, of any member of its group, was left.
+/// `journal_hot`: of a member opened first, whether its group's `-journal`
+/// was then not empty and its first byte not zero, as SQLite reads a hot
+/// journal (the caller reads it: a trigger reads no bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened<'a> {
+    pub object: u64,
+    pub by: &'a WriterAt,
+    pub first: bool,
+    pub journal_hot: bool,
+    pub member: Option<Member<'a>>,
+}
+
 /// A truncate of an object that took effect: its length is now `to`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Truncated<'a> {
@@ -174,20 +208,24 @@ pub struct Closed<'a> {
     pub member: Option<Member<'a>>,
 }
 
-/// An unlink of an object's name.
+/// An unlink of an object's name. `last`: of a member, no write-open of
+/// any member of its group is left, so the unlink is its last close too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unlinked<'a> {
     pub object: u64,
     pub by: &'a WriterAt,
+    pub last: bool,
     pub member: Option<Member<'a>>,
 }
 
 /// A rename of an object's name. Of a group, asked for a rename into or
-/// out of its names; `member` is the name's facts on the group's side.
+/// out of its names; `member` is the name's facts on the group's side;
+/// `across`: the rename moved the name between two groups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Renamed<'a> {
     pub object: u64,
     pub by: &'a WriterAt,
+    pub across: bool,
     pub member: Option<Member<'a>>,
 }
 
@@ -248,6 +286,20 @@ impl Triggers {
         match s {
             TriggerState::Close => self.close.writing(&mut (), w),
             TriggerState::Points(g) => self.points.writing(g, w),
+        }
+    }
+
+    pub fn wrote(&self, s: &mut TriggerState, w: &Wrote<'_>) -> Due {
+        match s {
+            TriggerState::Close => self.close.wrote(&mut (), w),
+            TriggerState::Points(g) => self.points.wrote(g, w),
+        }
+    }
+
+    pub fn opened(&self, s: &mut TriggerState, o: &Opened<'_>) -> Due {
+        match s {
+            TriggerState::Close => self.close.opened(&mut (), o),
+            TriggerState::Points(g) => self.points.opened(g, o),
         }
     }
 

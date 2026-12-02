@@ -1399,6 +1399,13 @@ impl TreeActor {
         self.stopped || self.journal.unknown() || self.journal.durability().has_failed()
     }
 
+    /// [`Recording::kill`]: stopped, so the shutdown asks no trigger and
+    /// marks no clean stop.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(in crate::tree_actor) fn kill(&mut self) {
+        self.stopped = true;
+    }
+
     /// The journal's group commit: what [`Recording`] waits on, outside the
     /// actor's lock. Waiting on it with the actor locked holds every call.
     pub fn durability(&self) -> &Arc<Durability> {

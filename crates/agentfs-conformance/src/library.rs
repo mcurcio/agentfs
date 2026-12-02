@@ -565,9 +565,13 @@ impl TreeCalls for Library {
         })
     }
 
-    /// Drop the volume and open it again: recovery closes every open once,
-    /// and every member open ends with its descriptor.
+    /// Kill the volume and open it again: no stop's point is made, so the
+    /// open recovers every group (named by the volume); recovery closes
+    /// every open once, and every member open ends with its descriptor.
     fn crash(&mut self) -> Result<(), CallError> {
+        if let Some(volume) = &self.volume {
+            volume.kill();
+        }
         self.turns.end();
         self.bound.clear();
         self.readers.borrow_mut().clear();
@@ -726,14 +730,21 @@ impl TreeCalls for Library {
     fn member_write(&mut self, h: u64, at: u64, bytes: &[u8]) -> Result<(), CallError> {
         let session = self.session(&self.member(h)?.caller.clone())?;
         let area = Self::area(&session)?;
-        self.member_call(h, |call, file| {
-            if let Some((call, handle)) = call {
-                call.writing(handle, at..at + bytes.len() as u64)
+        self.member_call(h, |mut call, file| {
+            if let Some((call, handle)) = call.as_mut() {
+                call.writing(*handle, at..at + bytes.len() as u64)
                     .map_err(fail)?;
             }
-            let _writing = area.writing();
-            file.write_all_at(bytes, at)
-                .map_err(|e| io_fail("pwrite", &e))
+            {
+                let _writing = area.writing();
+                file.write_all_at(bytes, at)
+                    .map_err(|e| io_fail("pwrite", &e))?;
+            }
+            if let Some((call, handle)) = call {
+                call.wrote(handle, at == 0 && bytes.first() == Some(&0))
+                    .map_err(fail)?;
+            }
+            Ok(())
         })
     }
 

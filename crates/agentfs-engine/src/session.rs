@@ -406,6 +406,19 @@ impl MemberCall<'_> {
         self.recording().member_writing(&self.held, handle, range)
     }
 
+    /// After the bytes of a write through `handle` took effect:
+    /// `zeroes_first` when it began at offset 0 and its first byte is zero
+    /// (a `-journal`'s header zeroed while in use is its transaction's
+    /// commit, a point after the write). Every write reports it.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn wrote(&mut self, handle: u64, zeroes_first: bool) -> Result<()> {
+        self.recording()
+            .member_wrote(&self.held, handle, zeroes_first)
+    }
+
     /// Before a cut or extension of the member to `to` through `handle`.
     ///
     /// # Errors

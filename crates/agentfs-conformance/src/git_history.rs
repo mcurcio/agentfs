@@ -726,9 +726,6 @@ pub struct EngineHistory {
     viewed: BTreeMap<TreeId, String>,
 }
 
-/// The writer agentfs names its own points by: a restart's recovery point.
-const AGENTFS: &str = "agentfs";
-
 /// Whether `writer` is a view's client (`<label>#<n>@<launcher>/<tree>`).
 fn a_views_client(writer: &str) -> bool {
     writer
@@ -753,11 +750,11 @@ impl EngineHistory {
     }
 
     /// Read through a mount, whose calls are one view's client in each tree
-    /// (`agentfs_conformance::group_writers`): a point named by a view's client,
-    /// or by agentfs (a restart's recovery point, which the model names by the
-    /// group's last writer), reads as `writers`' writer of its tree. Any other
-    /// writer reads as it is, so a point of the trace's writer, or of none,
-    /// still differs.
+    /// (`agentfs_conformance::group_writers`): a point named by a view's client
+    /// reads as `writers`' writer of its tree. Any other writer reads as it
+    /// is, agentfs's own (a restart's recovery point, which the model names by
+    /// the volume too) among them, so a point of the trace's writer, or of
+    /// none, still differs.
     #[must_use]
     pub fn viewed(mut self, writers: BTreeMap<TreeId, String>) -> Self {
         self.viewed = writers;
@@ -767,7 +764,7 @@ impl EngineHistory {
     /// The writer the trace names for a point `writer` made in tree `t`.
     fn traced_writer(&self, t: TreeId, writer: String) -> String {
         match self.viewed.get(&t) {
-            Some(traced) if writer == AGENTFS || a_views_client(&writer) => traced.clone(),
+            Some(traced) if a_views_client(&writer) => traced.clone(),
             _ => writer,
         }
     }
@@ -784,12 +781,16 @@ impl EngineHistory {
     /// Group `group` as tree `t`'s head holds it (rule 16): its members
     /// there, and the writer of the point that recorded them, the newest
     /// `Point by` commit on the head's first parents whose members of the
-    /// group differ from its parent's. None before any point.
+    /// group differ from its parent's. None before any point, and once a
+    /// point found no member: the group is unadopted.
     pub fn group_at(&mut self, t: TreeId, group: &str) -> Result<Option<GroupShown>, String> {
         self.refresh()?;
         let branch = self.names.branch(t).map_err(|e| e.to_string())?;
         let head = self.git.run(&["rev-parse", &branch])?.trim().to_owned();
         let at_head = self.read(&head)?;
+        if group_members(&at_head, group).is_empty() {
+            return Ok(None);
+        }
         let mut oid = head;
         loop {
             let c = self.read(&oid)?;

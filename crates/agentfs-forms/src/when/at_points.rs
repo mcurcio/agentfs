@@ -1,14 +1,18 @@
 //! A group's trigger: a point at each row of the trigger table
 //! (docs/library/forms.md, "When a point is made"), one state per group
 //! shared by every member's calls. In rollback-journal mode a transaction
-//! makes one point, at the `-journal`'s unlink or cut to zero: an fsync while
-//! the journal is hot makes none (the owner, 2026-12-01: "A makes sense").
+//! makes one point, when its `-journal` leaves use: no point of any kind
+//! while it is in use, but before another writer's change and at a rename
+//! across two groups (the owner, 2026-12-01: "A makes sense"; "in use" as
+//! SQLite judges it, MODEL.md rule 16).
 //!
-//! The state knows the `-journal`'s length only from the calls it is asked
-//! about, never from its bytes: `journal_mode=persist` zeroes the journal's
-//! header and keeps its length, so its journal stays hot here and its commits
-//! are caught by the other rows (another writer, the last close, the byte
-//! trigger, a fork, a stop).
+//! In use, as the calls show it: at the group's first write-open (none
+//! other left) the journal is in use when it is not empty and its first
+//! byte is not zero, which the caller reads ([`Opened::journal_hot`]); then
+//! it enters use at a write to it, and leaves use at its unlink, its cut to
+//! nothing, or a write that leaves its first byte zero (`delete`,
+//! `truncate`, `persist` and EXCLUSIVE locking). With no write-open of the
+//! group left it is not in use.
 
 use alloc::collections::BTreeMap;
 
@@ -16,8 +20,8 @@ use agentfs_contracts::forms::{Group, Role};
 use agentfs_contracts::pod::WriterAt;
 
 use super::{
-    Closed, Due, GroupKey, Member, PointPlan, PointReason, Renamed, Synced, Trigger, Truncated,
-    Unlinked, Write, Written,
+    Closed, Due, GroupKey, Member, Opened, PointPlan, PointReason, Renamed, Synced, Trigger,
+    Truncated, Unlinked, Write, Written, Wrote,
 };
 use crate::Ranges;
 use crate::sealed::Sealed;
@@ -51,8 +55,8 @@ pub struct GroupState {
     bytes: u64,
     /// The writer of every call since the last point, or the last point's.
     writer: Option<WriterAt>,
-    /// The `-journal`'s length as the calls left it: hot while not zero.
-    journal: u64,
+    /// The `-journal` is in use: a rollback transaction is in flight.
+    in_use: bool,
 }
 
 impl GroupState {
@@ -104,6 +108,26 @@ impl GroupState {
         }
     }
 
+    /// The point due now if a member changed since the last and the
+    /// `-journal` is not in use.
+    fn point_unless_in_use(&mut self, reason: PointReason) -> Due {
+        if self.in_use {
+            Due::Nothing
+        } else {
+            self.point_if_dirty(reason)
+        }
+    }
+
+    /// The `-journal` leaves use, if it is in use: the commit, a point.
+    fn leaves_use(&mut self) -> Due {
+        if self.in_use {
+            self.in_use = false;
+            self.point(PointReason::JournalGone)
+        } else {
+            Due::Nothing
+        }
+    }
+
     /// A call of `by` changed `object`: written ranges, if any.
     fn changed(&mut self, object: u64, by: &WriterAt, range: Option<core::ops::Range<u64>>) {
         self.dirty = true;
@@ -117,10 +141,6 @@ impl GroupState {
             }
         }
     }
-
-    fn hot(&self) -> bool {
-        self.journal > 0
-    }
 }
 
 fn role(member: Option<&Member<'_>>) -> Option<Role> {
@@ -130,9 +150,11 @@ fn role(member: Option<&Member<'_>>) -> Option<Role> {
 impl Trigger for AtPoints {
     type State = GroupState;
 
-    /// Another writer than the last point's, with changes since it: a point
-    /// of them first. Else [`POINT_AFTER`] bytes written since the last
-    /// point: a point of them first. Then the write is the state's.
+    /// Another writer than the writer of the group's change since its last
+    /// point: a point of that change first, even while the `-journal` is in
+    /// use (a point names one writer). Else, with the `-journal` not in use,
+    /// [`POINT_AFTER`] bytes written since the last point: a point of them
+    /// first. Then the write is the state's.
     fn writing(&self, s: &mut GroupState, w: &Write<'_>) -> Due {
         let len = match &w.what {
             Written::Range(r) => r.end.saturating_sub(r.start),
@@ -140,18 +162,13 @@ impl Trigger for AtPoints {
         };
         let due = if s.dirty && s.writer.as_ref().is_some_and(|last| last != w.by) {
             s.point(PointReason::OtherWriter)
-        } else if s.dirty && s.bytes.saturating_add(len) > POINT_AFTER {
+        } else if !s.in_use && s.dirty && s.bytes.saturating_add(len) > POINT_AFTER {
             s.point(PointReason::Bytes)
         } else {
             Due::Nothing
         };
         let range = match &w.what {
-            Written::Range(r) => {
-                if role(w.member.as_ref()) == Some(Role::Journal) {
-                    s.journal = s.journal.max(r.end);
-                }
-                Some(r.clone())
-            }
+            Written::Range(r) => Some(r.clone()),
             Written::Truncate { .. } => None,
         };
         s.bytes = s.bytes.saturating_add(len);
@@ -159,62 +176,92 @@ impl Trigger for AtPoints {
         due
     }
 
-    /// The `-journal` cut to zero: a rollback commit, a point.
-    fn truncated(&self, s: &mut GroupState, t: &Truncated<'_>) -> Due {
-        s.changed(t.object, t.by, None);
-        if role(t.member.as_ref()) == Some(Role::Journal) {
-            s.journal = t.to;
-            if t.to == 0 {
-                return s.point(PointReason::JournalGone);
-            }
+    /// A write to the `-journal`: it enters use when not in use; in use, a
+    /// write that leaves its first byte zero is the commit, a point after
+    /// it.
+    fn wrote(&self, s: &mut GroupState, w: &Wrote<'_>) -> Due {
+        if role(w.member.as_ref()) != Some(Role::Journal) {
+            return Due::Nothing;
+        }
+        if !s.in_use {
+            s.in_use = true;
+            Due::Nothing
+        } else if w.zeroes_first {
+            s.leaves_use()
+        } else {
+            Due::Nothing
+        }
+    }
+
+    /// The group's first write-open: the `-journal` is in use when the
+    /// caller found it hot.
+    fn opened(&self, s: &mut GroupState, o: &Opened<'_>) -> Due {
+        if o.first {
+            s.in_use = o.journal_hot;
         }
         Due::Nothing
     }
 
-    /// A point of what changed, unless the `-journal` is hot: inside a
-    /// rollback transaction its unlink or cut is the commit.
-    fn synced(&self, s: &mut GroupState, _: &Synced<'_>) -> Due {
-        if s.hot() {
-            Due::Nothing
+    /// The `-journal` cut to nothing while in use: the commit, a point.
+    fn truncated(&self, s: &mut GroupState, t: &Truncated<'_>) -> Due {
+        s.changed(t.object, t.by, None);
+        if role(t.member.as_ref()) == Some(Role::Journal) && t.to == 0 {
+            s.leaves_use()
         } else {
-            s.point_if_dirty(PointReason::Synced)
+            Due::Nothing
         }
     }
 
-    /// The group's last write-open: a point of what changed.
+    /// A point of what changed, unless the `-journal` is in use: inside a
+    /// rollback transaction its leaving use is the commit.
+    fn synced(&self, s: &mut GroupState, _: &Synced<'_>) -> Due {
+        s.point_unless_in_use(PointReason::Synced)
+    }
+
+    /// The group's last write-open: a point of what changed; the
+    /// `-journal` is no longer in use.
     fn closed(&self, s: &mut GroupState, c: &Closed<'_>) -> Due {
         if c.last {
+            s.in_use = false;
             s.point_if_dirty(PointReason::LastClose)
         } else {
             Due::Nothing
         }
     }
 
-    /// The `-journal`'s unlink: a rollback commit, a point. Any other
-    /// member's name gone is a change the next point holds.
+    /// The `-journal`'s unlink while in use: the commit, a point. Any
+    /// other member's name gone is a change the next point holds, or the
+    /// last close's when no write-open of the group is left.
     fn unlinked(&self, s: &mut GroupState, u: &Unlinked<'_>) -> Due {
         s.changed(u.object, u.by, None);
-        if role(u.member.as_ref()) == Some(Role::Journal) {
-            s.journal = 0;
-            return s.point(PointReason::JournalGone);
+        if role(u.member.as_ref()) == Some(Role::Journal) && s.in_use {
+            return s.leaves_use();
+        }
+        if u.last {
+            s.in_use = false;
+            return s.point_if_dirty(PointReason::LastClose);
         }
         Due::Nothing
     }
 
-    /// A rename into or out of the group's names: the new membership, a
-    /// point.
+    /// A rename into or out of the group's names: a point of the new
+    /// membership, after it; across two groups always (the change lands
+    /// or loses whole, rule 3e), within one none while the `-journal` is
+    /// in use.
     fn renamed(&self, s: &mut GroupState, r: &Renamed<'_>) -> Due {
         s.changed(r.object, r.by, None);
-        if role(r.member.as_ref()) == Some(Role::Journal) {
-            // The journal's name is gone or new: its length is the calls'.
-            s.journal = 0;
+        if r.across {
+            s.point(PointReason::Renamed)
+        } else {
+            s.point_unless_in_use(PointReason::Renamed)
         }
-        s.point(PointReason::Renamed)
     }
 
-    /// The fork's base: a point of what changed.
+    /// The fork's base: a point of what changed, none while the
+    /// `-journal` is in use (the fork starts from the last point, what
+    /// SQLite recovers to there).
     fn forking(&self, s: &mut GroupState) -> Due {
-        s.point_if_dirty(PointReason::Fork)
+        s.point_unless_in_use(PointReason::Fork)
     }
 
     /// The stop's last step: a point of what changed.
@@ -226,6 +273,7 @@ impl Trigger for AtPoints {
     /// a point of every member whole.
     fn recovering(&self, s: &mut GroupState) -> Due {
         s.written = None;
+        s.in_use = false;
         s.point(PointReason::Recovery)
     }
 }
@@ -288,13 +336,52 @@ mod tests {
             }
         }
 
+        /// A write whose first byte is not zero: `writing`'s answer, before
+        /// it; `wrote`, after it, answers nothing.
         fn write(&mut self, object: u64, range: core::ops::Range<u64>) -> Due {
-            self.triggers.writing(
+            let (before, after) = self.write_first(object, range, false);
+            assert_eq!(after, Due::Nothing, "a write that zeroes no first byte");
+            before
+        }
+
+        /// A write, `zeroes_first` when it begins at 0 with a zero byte:
+        /// `writing`'s answer and `wrote`'s.
+        fn write_first(
+            &mut self,
+            object: u64,
+            range: core::ops::Range<u64>,
+            zeroes_first: bool,
+        ) -> (Due, Due) {
+            let before = self.triggers.writing(
                 &mut self.state,
                 &Write {
                     object,
                     by: &self.by,
                     what: Written::Range(range),
+                    member: Some(member(object)),
+                },
+            );
+            let after = self.triggers.wrote(
+                &mut self.state,
+                &Wrote {
+                    object,
+                    by: &self.by,
+                    zeroes_first,
+                    member: Some(member(object)),
+                },
+            );
+            (before, after)
+        }
+
+        /// The group's first write-open, its journal found hot or not.
+        fn open_first(&mut self, object: u64, journal_hot: bool) -> Due {
+            self.triggers.opened(
+                &mut self.state,
+                &Opened {
+                    object,
+                    by: &self.by,
+                    first: true,
+                    journal_hot,
                     member: Some(member(object)),
                 },
             )
@@ -345,23 +432,35 @@ mod tests {
             )
         }
 
+        /// An unlink with a write-open of the group left.
         fn unlink(&mut self, object: u64) -> Due {
+            self.unlink_last(object, false)
+        }
+
+        fn unlink_last(&mut self, object: u64, last: bool) -> Due {
             self.triggers.unlinked(
                 &mut self.state,
                 &Unlinked {
                     object,
                     by: &self.by,
+                    last,
                     member: Some(member(object)),
                 },
             )
         }
 
+        /// A rename within the group.
         fn rename(&mut self, object: u64) -> Due {
+            self.rename_across(object, false)
+        }
+
+        fn rename_across(&mut self, object: u64, across: bool) -> Due {
             self.triggers.renamed(
                 &mut self.state,
                 &Renamed {
                     object,
                     by: &self.by,
+                    across,
                     member: Some(member(object)),
                 },
             )
@@ -410,9 +509,9 @@ mod tests {
         );
         assert_eq!(c.write(JOURNAL, 0..512), Due::Nothing);
         assert_eq!(c.write(JOURNAL, 512..4608), Due::Nothing);
-        assert_eq!(c.sync(JOURNAL), Due::Nothing, "the journal is hot");
+        assert_eq!(c.sync(JOURNAL), Due::Nothing, "the journal is in use");
         assert_eq!(c.write(DB, 8192..12288), Due::Nothing);
-        assert_eq!(c.sync(DB), Due::Nothing, "the journal is hot");
+        assert_eq!(c.sync(DB), Due::Nothing, "the journal is in use");
         let point = plan(c.unlink(JOURNAL));
         assert_eq!(point.reason, PointReason::JournalGone);
         assert_eq!(
@@ -423,7 +522,7 @@ mod tests {
             ])
         );
         // The commit is recorded: the next sync with nothing written is not
-        // a point, and the journal is not hot.
+        // a point, and the journal is not in use.
         assert_eq!(c.sync(DB), Due::Nothing);
         assert_eq!(c.write(DB, 0..10), Due::Nothing);
         assert_eq!(reason(&c.sync(DB)), Some(PointReason::Synced));
@@ -444,7 +543,133 @@ mod tests {
         // A cut to a length that is not zero is no commit.
         assert_eq!(c.write(JOURNAL, 0..512), Due::Nothing);
         assert_eq!(c.truncate(JOURNAL, 100).1, Due::Nothing);
-        assert_eq!(c.sync(DB), Due::Nothing, "the journal is still hot");
+        assert_eq!(c.sync(DB), Due::Nothing, "the journal is still in use");
+    }
+
+    /// A journal cut to zero while not in use is no commit: a change the
+    /// next point holds.
+    #[test]
+    fn a_cut_of_a_journal_not_in_use_is_no_point() {
+        let mut c = Calls::new();
+        assert_eq!(c.truncate(JOURNAL, 0), (Due::Nothing, Due::Nothing));
+        assert_eq!(reason(&c.sync(DB)), Some(PointReason::Synced));
+    }
+
+    /// `journal_mode=persist` and EXCLUSIVE locking keep the journal and
+    /// zero its header: each transaction is one point, after the write
+    /// that leaves its first byte zero; the next write to it begins the
+    /// next transaction.
+    #[test]
+    fn a_header_zeroed_while_in_use_is_one_point_after_the_write() {
+        let mut c = Calls::new();
+        assert_eq!(c.open_first(DB, false), Due::Nothing);
+        assert_eq!(c.write(DB, 0..4096), Due::Nothing);
+        assert_eq!(reason(&c.sync(DB)), Some(PointReason::Synced));
+        for _ in 0..2 {
+            assert_eq!(c.write(JOURNAL, 0..4608), Due::Nothing);
+            assert_eq!(c.sync(JOURNAL), Due::Nothing, "in use");
+            assert_eq!(c.write(DB, 0..4096), Due::Nothing);
+            assert_eq!(c.sync(DB), Due::Nothing, "in use");
+            let (before, after) = c.write_first(JOURNAL, 0..28, true);
+            assert_eq!(before, Due::Nothing, "asked before the write: no point yet");
+            let point = plan(after);
+            assert_eq!(point.reason, PointReason::JournalGone);
+            assert_eq!(c.sync(JOURNAL), Due::Nothing, "nothing changed since");
+        }
+    }
+
+    /// At `synchronous=FULL` SQLite writes a new journal's header with its
+    /// magic zeroed and the magic only after the first journal fsync: the
+    /// zeroed first write enters use, it is no commit; the transaction is
+    /// one point, at the journal's unlink.
+    #[test]
+    fn a_full_transactions_zeroed_header_enters_use() {
+        let mut c = Calls::new();
+        assert_eq!(
+            c.write_first(JOURNAL, 0..512, true),
+            (Due::Nothing, Due::Nothing)
+        );
+        assert_eq!(
+            c.sync(JOURNAL),
+            Due::Nothing,
+            "in use from the zeroed header"
+        );
+        assert_eq!(c.write(JOURNAL, 0..8), Due::Nothing, "the magic");
+        assert_eq!(c.sync(JOURNAL), Due::Nothing);
+        assert_eq!(c.write(DB, 0..4096), Due::Nothing);
+        assert_eq!(c.sync(DB), Due::Nothing);
+        assert_eq!(reason(&c.unlink(JOURNAL)), Some(PointReason::JournalGone));
+    }
+
+    /// A hot journal found at the group's first open: in use, so the
+    /// rollback's writes and fsyncs make no point; its unlink makes one.
+    #[test]
+    fn a_hot_journal_at_the_first_open_is_in_use() {
+        let mut c = Calls::new();
+        assert_eq!(c.open_first(DB, true), Due::Nothing);
+        assert_eq!(c.write(DB, 0..4096), Due::Nothing);
+        assert_eq!(c.sync(DB), Due::Nothing, "the rollback is in use");
+        assert_eq!(reason(&c.unlink(JOURNAL)), Some(PointReason::JournalGone));
+        // A first open that finds the journal not hot: not in use.
+        assert_eq!(c.open_first(DB, false), Due::Nothing);
+        assert_eq!(c.write(DB, 0..1), Due::Nothing);
+        assert_eq!(reason(&c.sync(DB)), Some(PointReason::Synced));
+    }
+
+    /// No point of any kind while in use: not a fork's, not the byte
+    /// trigger's, not a rename's within the group; another writer's change
+    /// points first, and a rename across two groups points.
+    #[test]
+    fn in_use_only_another_writer_and_a_rename_across_point() {
+        let mut c = Calls::new();
+        let t = Triggers::new();
+        assert_eq!(c.write(JOURNAL, 0..512), Due::Nothing);
+        assert_eq!(c.write(DB, 0..POINT_AFTER), Due::Nothing);
+        assert_eq!(c.write(DB, 0..1), Due::Nothing, "no byte trigger in use");
+        assert_eq!(
+            t.forking(&mut c.state),
+            Due::Nothing,
+            "no fork's point in use"
+        );
+        assert_eq!(c.rename(WAL), Due::Nothing, "no rename's within in use");
+        assert_eq!(
+            reason(&c.rename_across(WAL, true)),
+            Some(PointReason::Renamed)
+        );
+        assert_eq!(c.write(DB, 0..1), Due::Nothing);
+        c.by = writer("b");
+        let point = plan(c.write(DB, 0..1));
+        assert_eq!(
+            (point.reason, point.by),
+            (PointReason::OtherWriter, Some(writer("a")))
+        );
+    }
+
+    /// The last close ends use; so does an unlink that leaves no
+    /// write-open, which is the last close too.
+    #[test]
+    fn the_last_close_and_an_unlink_with_none_open_end_use() {
+        let mut c = Calls::new();
+        assert_eq!(c.write(JOURNAL, 0..512), Due::Nothing);
+        assert_eq!(
+            reason(&c.close(JOURNAL, true)),
+            Some(PointReason::LastClose)
+        );
+        assert_eq!(c.write(DB, 0..1), Due::Nothing);
+        assert_eq!(reason(&c.sync(DB)), Some(PointReason::Synced), "not in use");
+        assert_eq!(
+            reason(&c.unlink_last(DB, true)),
+            Some(PointReason::LastClose)
+        );
+        assert_eq!(c.unlink_last(WAL, true).clone(), {
+            // Another name gone: a change, pointed as the last close.
+            Due::Point(PointPlan {
+                group: GroupKey("s.db".into()),
+                written: Some(vec![(WAL, Ranges::new())]),
+                reason: PointReason::LastClose,
+                by: Some(writer("a")),
+            })
+        });
     }
 
     /// WAL at `FULL`: each commit is the `-wal`'s fsync, a point after it.
