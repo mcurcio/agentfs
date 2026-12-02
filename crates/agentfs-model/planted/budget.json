@@ -1,9 +1,10 @@
 {
   "corpus": {
     "jobs": 4,
-    "pass_seconds": 650,
-    "slowest_bug": "crash_relinks_a_dead_open",
-    "slowest_bug_seconds": 165
+    "note": "the sum of each bug's seconds over 4 jobs, measured in five --only passes run directly (no docker), not one pass",
+    "pass_seconds": 1423,
+    "slowest_bug": "lose_only_over_a_held_version",
+    "slowest_bug_seconds": 307
   },
   "digest": {
     "full_seconds": 3227,

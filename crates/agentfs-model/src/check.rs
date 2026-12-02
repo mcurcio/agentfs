@@ -212,8 +212,12 @@ impl Checker {
             return match check {
                 points::Check::G1 => named("g1_point_is_one_instant", e),
                 points::Check::G2 => named("g2_no_part_of_a_group", e),
-                points::Check::G3 => named("g3_fsync_is_covered", e),
+                points::Check::G3 => named("g3_every_trigger_covered", e),
                 points::Check::G4 => named("g4_point_one_writer", e),
+                points::Check::G5 => named("group_upstream_wins", e),
+                points::Check::G6 => named("group_sync_keeps_undecided", e),
+                points::Check::G7 => named("group_recorded", e),
+                points::Check::G8 => named("group_one_point_per_transaction", e),
                 points::Check::Locks => named("group_locks", e),
             };
         }
@@ -273,32 +277,6 @@ impl Checker {
         }
         self.read.entry_landings = w.landings.len();
         Ok(())
-    }
-}
-
-/// R16.2, read from git: collision `c`, a group's loss, has its cause there. The
-/// losing change made a point of the group (its version differs from its first
-/// parent's), the upstream held another version than both, which the change's
-/// writer never saw, and the result keeps the upstream's.
-fn group_lost(w: &World, c: &Collision) -> Result<(), String> {
-    let (Some(base), [lost], [won]) = (
-        commit_parents(w.repo(), &c.loser).first().cloned(),
-        &c.lost[..],
-        &c.won[..],
-    ) else {
-        return Err(format!("{c:?}: not one lost and one won version"));
-    };
-    let v = |at: &str| {
-        let raw = entries::read_raw_where(w.repo(), at, groups::is_record);
-        groups::version(&raw, &c.path).unwrap_or_else(|| "-".to_string())
-    };
-    let (b, t, o, r) = (v(&base), v(&c.loser), v(&c.winner), v(&c.result));
-    if b != t && t == *lost && o == *won && o != b && o != t && r == o {
-        Ok(())
-    } else {
-        Err(format!(
-            "{c:?}: git shows no group collision there (base {b}, change {t}, upstream {o}, result {r})"
-        ))
     }
 }
 
@@ -1090,7 +1068,7 @@ impl Checker {
                 continue;
             }
             if c.by == By::Group {
-                group_lost(w, c)?;
+                // R16.2's cause is judged from git by `group_upstream_wins`.
                 Self::recorded(w, c)?;
                 continue;
             }
@@ -1120,7 +1098,9 @@ impl Checker {
                 // excuse: R3e a line lost with its change needs a real collision of that change
                 By::Whole => self.really_collided(w, c),
                 By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone | By::Group => {
-                    unreachable!("a loss by rule 13, 14 or 16 is read by entry_lost or group_lost")
+                    unreachable!(
+                        "a loss by rule 13, 14 or 16 is read by entry_lost or group_upstream_wins"
+                    )
                 }
             };
             if !real {
@@ -1192,6 +1172,25 @@ impl Checker {
                     "{u:.7} into {:?}: judged lost {lost}, among the winners {}",
                     l.tree, !lost
                 ));
+            }
+            // Rule 3e for groups (R16.2), read from git: each group the change
+            // made a point of is the change's in the result if it won, the
+            // tree's own if it lost, with every group and line it holds.
+            if !w.group_calls().is_empty() {
+                let raw = |at: &str| entries::read_raw_where(w.repo(), at, groups::is_record);
+                let (b, c, before, r) = (raw(&l.base), raw(u), raw(&l.before), raw(&l.result));
+                for g in groups::changed(&b, &c) {
+                    let want = if lost { &before } else { &c };
+                    if groups::version(&r, g) != groups::version(want, g) {
+                        return Err(format!(
+                            "{u:.7} {} in {:?}, but {g} is {:?} in {:.7}: a partial change",
+                            if lost { "lost" } else { "won" },
+                            l.tree,
+                            groups::version(&r, g),
+                            l.result
+                        ));
+                    }
+                }
             }
             for e in w.edits(&l.base, u) {
                 let (r, b) = (w.file(&l.result, &e.path), w.file(&l.before, &e.path));
@@ -1347,7 +1346,8 @@ fn remote_entry_lost(remote: &Path, c: &Decision) -> Result<(), String> {
         "directory-gone" => !e.at(lost).is_empty(),
         "group" => {
             let raw = entries::read_raw_where(remote, r, groups::is_record);
-            groups::version(&raw, &c.path).as_deref() == Some(lost)
+            // `-`: no version, an unadopted group (`groups::land`'s text).
+            groups::version(&raw, &c.path).as_deref().unwrap_or("-") == lost
         }
         _ => true,
     };

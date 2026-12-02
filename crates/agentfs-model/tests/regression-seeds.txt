@@ -18,4 +18,4 @@
 # every corpus bug of rule 16 is caught by a scenario, so no seed is kept for one.
 random 1 3 9 12 24 32 36 45 63
 rounds 1 3 6 9 11 12
-groups 2 3 13
+groups 2 4 12

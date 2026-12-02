@@ -19,7 +19,7 @@
 //! | 13. Metadata | [`World::set_meta`] writes a record ([`entries`]); `resolve` asks `entries::land` before the referee, and a loss there loses the change whole; `adopt` keeps the fork's undecided records (`entries::sync`) |
 //! | 14. Directories | [`World::mkdir`], [`World::rmdir`], and [`World::rename`] of a directory (one commit moving every entry under it); judged and synced as rule 13 |
 //! | 15. Links | [`World::symlink`]: a file whose bytes are its target, made by one commit |
-//! | 16. Database groups | `points` (this module's own): a member's calls ([`World::open_member`], [`World::member_write`], [`World::member_fsync`], ...) and the points they make, each a commit on the tree's head before the call returns; `resolve` asks [`groups::land`] and `adopt` [`groups::sync`], a group one version; [`World::write_open`] and the take's keys hold a group's one lock key; [`World::create_fork`] makes the upstream's point first; [`World::recover`] the restart's |
+//! | 16. Database groups | `points` (this module's own): a member's calls ([`World::open_member`], [`World::member_write`], [`World::member_fsync`], ...) and the points they make, each a commit on the tree's head before the call returns; `resolve` asks [`groups::land`] and `adopt` [`groups::sync`], a group one version; [`World::write_open`] and the take's keys hold a group's one lock key; [`World::create_fork`] makes the upstream's point first, unless its `-journal` is in use; [`World::recover`] the restart's, every group whole, named by the volume; [`World::rename`] onto a member's name fails with `EXDEV` |
 //!
 //! No clock: commits carry a fixed date (`git.rs`) and order comes only
 //! from the queues and from git history.
@@ -1755,7 +1755,14 @@ impl World {
     /// rename-over: the same save unlinks that file (its name line deleted,
     /// naming the file that replaced it). Done at once, as [`World::unlink`].
     /// The file keeps its identity, so its opens and lines follow it.
+    ///
+    /// A rename onto a database group's name is across storage forms: it fails
+    /// with `EXDEV` and changes nothing ([`World::rename_member`]).
     pub fn rename(&mut self, c: &Client, from: &str, to: &str) {
+        if groups::form(to) != groups::Form::Lines {
+            let _ = self.rename_member(c, from, to);
+            return;
+        }
         let at = self.target_head(self.target_of(c));
         if self.entries_used {
             let e = self.entries(&at);
@@ -3260,6 +3267,12 @@ impl TreeCalls for World {
         let client = client_of(c);
         if self.client_lookup(&client, from).is_none() && !self.client_dir(&client, from) {
             return Err(no_such("rename", from));
+        }
+        if groups::form(to) != groups::Form::Lines {
+            return Err(CallError {
+                errno: Some(points::EXDEV),
+                message: format!("rename of {from} to {to}: across storage forms"),
+            });
         }
         World::rename(self, &client, from, to);
         Ok(())

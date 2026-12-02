@@ -4,25 +4,27 @@
 //!
 //! | Trigger (MODEL.md rule 16) | Here |
 //! |---|---|
-//! | the unlink of `-journal`, or its truncation to nothing | [`World::unlink_member`], [`World::member_truncate`], after the call's effect |
-//! | an `fsync` of a member, none while the group's `-journal` is hot | [`World::member_fsync`] |
-//! | the group's last close; a recovery after a crash | [`World::close_member`] (and a member's unlink that leaves none open); [`World::recover`] |
-//! | a change by another writer than the group's last change's | every call that changes a member, before its effect |
-//! | a fork made of the tree | `World::create_fork`, before the fork's base is recorded |
-//! | [`groups::POINT_AFTER`] bytes written since the last point | [`World::member_write`], after the write |
-//! | a rename into or out of a group's names | [`World::rename_member`], each group, after the rename |
+//! | the `-journal` leaves use: its unlink, its cut to nothing, a write leaving its first byte zero | [`World::unlink_member`], [`World::member_truncate`], [`World::member_write`], after the call's effect |
+//! | an `fsync` of a member, none while the `-journal` is in use | [`World::member_fsync`] |
+//! | the group's last close; a recovery after a crash | [`World::close_member`] (and a member's unlink or rename that leaves none open); [`World::recover`] |
+//! | a change by another writer than the group's change since its last point's | every call that changes a member, before its effect |
+//! | a fork made of the tree, none while the `-journal` is in use | `World::create_fork`, before the fork's base is recorded |
+//! | more than [`groups::POINT_AFTER`] bytes written since the last point, none while in use | [`World::member_write`], before the write |
+//! | a rename into or out of a group's names | [`World::rename_member`], after the rename: one commit holding both groups when it crosses two, else none while in use |
 //!
 //! A trigger with no change since the group's last point makes no point: that
 //! point already holds the instant (as a save that changes nothing commits nothing,
 //! R8.2). A member path call that leaves no member of its group open is the group's
-//! last close too, so no change waits unrecorded with nothing open.
+//! last close too, so no change waits unrecorded with nothing open. While the
+//! `-journal` is in use ([`groups::Groups::in_use`]) no point is made but before
+//! another writer's change and at a rename across two groups.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{EEXIST, World, libc_enoent};
 use crate::calls::{Client, RecordedCall, TreeId, out_of_scope};
 use crate::entries::{self, Raw};
-use crate::groups::{self, Call, Due, Form, Made, Open, Point, Role};
+use crate::groups::{self, Call, Due, Form, Made, Open, Point};
 
 /// A rename or a link refused with `EXDEV`: its two names are of different storage
 /// forms (a tracked file and a member, or a member and a `-shm`), as across the
@@ -169,35 +171,57 @@ impl World {
     /// Makes the point `due` (none if nothing changed since the group's last).
     fn point_if(&mut self, due: Option<Due>) {
         if let Some(due) = due {
-            self.point(&due);
+            self.point(&[due]);
         }
     }
 
-    /// One point of `due.group` in `due.tree`: every recorded member's bytes at
-    /// this instant, one commit (`Point by <writer>`) on the tree's head, moving it
-    /// and queueing the move both ways, before the call that made it returns.
-    fn point(&mut self, due: &Due) {
-        let head = self.head(due.tree);
-        let point = self.groups.point(due);
-        let writes = point.records(due.group, &self.group_raw(&head));
+    /// The point due now of `g` in `t`, unless its `-journal` is in use.
+    fn due_unless_in_use(&mut self, t: TreeId, g: &'static str) -> Option<Due> {
+        if self.groups.in_use(t, g) {
+            None
+        } else {
+            self.groups.due(t, g)
+        }
+    }
+
+    /// One point of each of `dues`' groups, all in one tree and naming one writer:
+    /// every recorded member's bytes at this instant, one commit (`Point by
+    /// <writer>`) on the tree's head, moving it and queueing the move both ways,
+    /// before the call that made it returns. Two groups share a commit only at a
+    /// rename across them, which lands or loses whole (rule 3e).
+    fn point(&mut self, dues: &[Due]) {
+        let Some(first) = dues.first() else {
+            return;
+        };
+        let (t, writer) = (first.tree, first.writer.clone());
+        let head = self.head(t);
+        let before = self.group_raw(&head);
+        let mut writes = entries::Writes::new();
+        let mut made = Vec::new();
+        for due in dues {
+            let point = self.groups.point(due);
+            writes.extend(point.records(due.group, &before));
+            made.push((due.group, point));
+        }
         let tree = self.tree_writing(Some(&head), &BTreeMap::new(), &writes);
-        let c = self.commit(
-            &[&head],
-            &tree,
-            &due.writer,
-            "Point",
-            &self.names.name(due.tree),
-        );
-        self.groups.recorded(due.tree, due.group, &point.version);
-        self.note(format!(
-            "point {} of {} in {:?}: {:?}",
-            point.version,
-            due.group,
-            due.tree,
-            point.members.keys().collect::<Vec<_>>()
-        ));
-        self.set_head(due.tree, &c, Vec::new());
-        self.moved(due.tree, true);
+        if tree == self.tree_of(&head) {
+            // A group with no member and no record: nothing to record (R8.2).
+            for (g, point) in made {
+                self.groups.recorded(t, g, &point);
+            }
+            return;
+        }
+        let c = self.commit(&[&head], &tree, &writer, "Point", &self.names.name(t));
+        for (g, point) in made {
+            self.groups.recorded(t, g, &point);
+            self.note(format!(
+                "point {} of {g} in {t:?}: {:?}",
+                point.version,
+                point.members.keys().collect::<Vec<_>>()
+            ));
+        }
+        self.set_head(t, &c, Vec::new());
+        self.moved(t, true);
     }
 
     /// A take (or a new fork's first head) moved `t`'s head: each group whose
@@ -210,10 +234,6 @@ impl World {
             if p.as_ref().map(|p| &p.version) == self.groups.live_version(t, g).as_ref() {
                 continue;
             }
-            assert!(
-                !self.groups.group_open(t, g),
-                "{g} written in {t:?} while a member is open: the take did not lock its group"
-            );
             self.groups.follow(t, g, p.as_ref());
         }
     }
@@ -245,8 +265,11 @@ impl World {
     }
 
     /// Rule 16: one write at offset `at` through member open `id`, in the file at
-    /// once. A write by another writer than the group's last change's makes a point
-    /// first; [`groups::POINT_AFTER`] bytes since the last point make one after.
+    /// once. A write by another writer than the group's change since its last
+    /// point makes a point first; so does one that takes the bytes written since
+    /// the last point past [`groups::POINT_AFTER`] (none while the `-journal` is in
+    /// use). A write leaving the `-journal`'s first byte zero while in use is the
+    /// transaction's commit: a point after it.
     pub fn member_write(&mut self, id: u32, at: usize, bytes: &[u8]) {
         let i = self.group_call(Call::Write {
             id,
@@ -257,21 +280,27 @@ impl World {
         let named = self.groups.named(id).filter(|(_, _, r)| r.recorded());
         if let Some((_, g, _)) = &named {
             let due = self.groups.before_change(o.tree, g, &o.writer);
-            self.point_if(due);
-        }
-        self.groups.write(id, at, bytes);
-        if let Some((_, g, _)) = named {
-            let due = self.groups.written_enough(o.tree, g);
             if due.is_some() {
-                self.trace_call(out_of_scope("point-after"));
+                self.point_if(due);
+            } else {
+                let due = self.groups.bytes_due(o.tree, g, bytes.len());
+                if due.is_some() {
+                    self.trace_call(out_of_scope("point-after"));
+                }
+                self.point_if(due);
             }
+        }
+        if self.groups.write(id, at, bytes)
+            && let Some((_, g, _)) = named
+        {
+            let due = self.groups.due(o.tree, g);
             self.point_if(due);
         }
         self.group_call_done(i, None);
     }
 
     /// Rule 16: `ftruncate` through member open `id`. The `-journal` cut to
-    /// nothing is a rollback transaction's commit: a point after it.
+    /// nothing while in use is a rollback transaction's commit: a point after it.
     pub fn member_truncate(&mut self, id: u32, len: usize) {
         let i = self.group_call(Call::Truncate { id, len });
         let o = self.groups.open(id).clone();
@@ -280,10 +309,8 @@ impl World {
             let due = self.groups.before_change(o.tree, g, &o.writer);
             self.point_if(due);
         }
-        self.groups.truncate(id, len);
-        if let Some((_, g, r)) = named
-            && r == Role::Journal
-            && len == 0
+        if self.groups.truncate(id, len)
+            && let Some((_, g, _)) = named
         {
             let due = self.groups.due(o.tree, g);
             self.point_if(due);
@@ -293,16 +320,13 @@ impl World {
 
     /// Rule 16: `fsync` (or `fdatasync`, or an `O_SYNC` write's sync) of member
     /// open `id`: a point before it returns, none while the group's `-journal` is
-    /// hot (there, not empty): a rollback transaction's commit is the journal's
-    /// unlink or its cut to nothing, one point per transaction (the owner,
-    /// 2026-12-01: "A makes sense").
+    /// in use: a rollback transaction's commit is the journal leaving use, one
+    /// point per transaction (the owner, 2026-12-01: "A makes sense").
     pub fn member_fsync(&mut self, id: u32) {
         let i = self.group_call(Call::Fsync { id });
         let t = self.groups.open(id).tree;
-        if let Some((_, g, _)) = self.groups.named(id).filter(|(_, _, r)| r.recorded())
-            && !self.groups.journal_hot(t, g)
-        {
-            let due = self.groups.due(t, g);
+        if let Some((_, g, _)) = self.groups.named(id).filter(|(_, _, r)| r.recorded()) {
+            let due = self.due_unless_in_use(t, g);
             self.point_if(due);
         }
         self.group_call_done(i, None);
@@ -330,8 +354,9 @@ impl World {
     }
 
     /// Rule 16: unlinks member `p` in the client's tree (or a `-shm`). The
-    /// `-journal`'s unlink is a rollback transaction's commit: a point after it;
-    /// so is any member's, when it leaves none of its group open (the last close).
+    /// `-journal`'s unlink while in use is a rollback transaction's commit: a
+    /// point after it; so is any member's, when it leaves none of its group open
+    /// (the last close).
     pub fn unlink_member(&mut self, c: &Client, p: &str) {
         let t = Self::member_tree(c);
         let writer = self.who(c).0;
@@ -347,8 +372,9 @@ impl World {
             let due = self.groups.before_change(t, g, &writer);
             self.point_if(due);
         }
-        if self.groups.unlink(t, &writer, p) && r.recorded() {
-            if r == Role::Journal {
+        let (gone, leaving) = self.groups.unlink(t, &writer, p);
+        if gone && r.recorded() {
+            if leaving {
                 let due = self.groups.due(t, g);
                 self.point_if(due);
             } else {
@@ -362,7 +388,9 @@ impl World {
     /// Rule 16: renames `from` to `to` in the client's tree, a member's name on
     /// at least one side. Between two forms it fails with `EXDEV` and changes
     /// nothing (0.3 of the slice pages); between two members' names it moves the
-    /// member, a point after it in each group it leaves or joins.
+    /// member, a point after it: across two groups one commit holding both (it
+    /// lands or loses whole, rule 3e), even while a `-journal` is in use; within
+    /// one group none while its `-journal` is in use, unless it leaves none open.
     pub fn rename_member(&mut self, c: &Client, from: &str, to: &str) -> Result<(), Exdev> {
         let (ff, ft) = (groups::form(from), groups::form(to));
         assert!(
@@ -401,10 +429,18 @@ impl World {
                     self.point_if(due);
                 }
                 self.groups.rename(t, &writer, from, to);
-                for g in touched {
-                    let due = self.groups.due(t, g);
-                    self.point_if(due);
-                }
+                let dues: Vec<Due> = if touched.len() > 1 {
+                    touched
+                        .iter()
+                        .filter_map(|g| self.groups.due(t, g))
+                        .collect()
+                } else {
+                    touched
+                        .iter()
+                        .filter_map(|g| self.due_unless_in_use(t, g))
+                        .collect()
+                };
+                self.point(&dues);
             }
             self.wake(t);
             Ok(())
@@ -434,8 +470,10 @@ impl World {
     }
 
     /// R16.4, at a fork's step before its base is recorded: a point of every
-    /// group of `upstream` with a change since its last. Returns the call's log
-    /// entry, for [`World::forked`].
+    /// group of `upstream` with a change since its last, none while its
+    /// `-journal` is in use (the fork then starts from the group's last point,
+    /// what SQLite recovers to). Returns the call's log entry, for
+    /// [`World::forked`].
     pub(super) fn forking(&mut self, upstream: TreeId, fork: TreeId) -> Option<usize> {
         if !self.groups.used {
             return None;
@@ -443,7 +481,7 @@ impl World {
         self.trace_call(out_of_scope("group-fork"));
         let i = self.group_call(Call::Fork { upstream, fork });
         for g in self.groups.dirty(upstream) {
-            let due = self.groups.due(upstream, g);
+            let due = self.due_unless_in_use(upstream, g);
             self.point_if(due);
         }
         Some(i)
@@ -467,18 +505,28 @@ impl World {
         self.group_call_done(i, None);
     }
 
-    /// The restart after a crash, in tree `t`, before any call: each group with
-    /// a change since its last point gets one (the recovery point; a clean stop's
-    /// point is its last step, so only a crash makes one). [`World::crash`] makes
-    /// them in every live tree; a harness that restarts by parts calls it per tree.
+    /// The restart after a crash, in tree `t`, before any call: a point of
+    /// every group whole (the recovery point; a clean stop's point is its last
+    /// step, so only a crash makes one), named by the volume: member writes are
+    /// not journaled, so no one knows what changed or who changed it. A group
+    /// whose members equal its last point's commits nothing (R8.2's save of
+    /// nothing). [`World::crash`] makes them in every live tree; a harness that
+    /// restarts by parts calls it per tree.
     pub fn recover(&mut self, t: TreeId) {
         if !self.groups.used {
             return;
         }
         let i = self.group_call(Call::Recover { tree: t });
-        for g in self.groups.dirty(t) {
-            let due = self.groups.due(t, g);
-            self.point_if(due);
+        let raw = self.group_raw(&self.head(t));
+        for g in groups::GROUPS {
+            let held = Point::read(&raw, g).map(|p| p.members).unwrap_or_default();
+            if self.groups.members(t, g) != held {
+                self.point_if(Some(Due {
+                    tree: t,
+                    group: g,
+                    writer: groups::VOLUME.to_string(),
+                }));
+            }
         }
         self.group_call_done(i, None);
         // The trace's crash shows its restart's recovery points.

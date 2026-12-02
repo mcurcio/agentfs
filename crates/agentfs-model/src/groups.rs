@@ -5,9 +5,11 @@
 //! every open, with no close-to-open (R16; R1.1 and rule 12 govern the tracked
 //! half only). History records a group only at a point: every recorded member's
 //! bytes at one instant, one commit, naming one writer, made before the call
-//! that triggered it returns (R16.1). The triggers, each at the moment
-//! [`Moment`] names, are in [`World`](crate::world::World)'s group calls; what
-//! they decide is here, pure.
+//! that triggered it returns (R16.1). The triggers, each at its moment (before
+//! the call's bytes, or after its effect), are in [`World`](crate::world::World)'s
+//! group calls; what they decide is here, pure. Whether a group's `-journal` is
+//! in use (a rollback transaction in flight) is judged as SQLite judges it: at a
+//! first open from the journal's header, then by the calls ([`Groups::in_use`]).
 //!
 //! The model's layout, beside the files' blobs (a choice, like rule 13's): a
 //! group's record `group.<main>` holds the point's version and the members it
@@ -38,27 +40,35 @@ pub const GROUPS: [&str; 2] = ["q.db", "r.db"];
 pub const POINT_AFTER: usize = 24;
 
 /// A member's role in its group, the `sqlite` group kind: the database, its
-/// write-ahead log and its rollback journal are recorded; its shared-memory index
-/// (`-shm`) is rebuilt by SQLite and never recorded. Super-journals (`-mj*`) are
-/// left out (MODEL.md, "Left out").
+/// write-ahead log, its rollback journal and a super-journal (`-mj*`, one name in
+/// the model: `-mj1`) are recorded; its shared-memory index (`-shm`) is rebuilt by
+/// SQLite and never recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Main,
     Wal,
     Journal,
+    SuperJournal,
     Shm,
 }
 
 impl Role {
     /// The roles a point records, in order.
-    pub const RECORDED: [Role; 3] = [Role::Main, Role::Wal, Role::Journal];
-    const ALL: [Role; 4] = [Role::Main, Role::Wal, Role::Journal, Role::Shm];
+    pub const RECORDED: [Role; 4] = [Role::Main, Role::Wal, Role::Journal, Role::SuperJournal];
+    const ALL: [Role; 5] = [
+        Role::Main,
+        Role::Wal,
+        Role::Journal,
+        Role::SuperJournal,
+        Role::Shm,
+    ];
 
     pub fn suffix(self) -> &'static str {
         match self {
             Role::Main => "",
             Role::Wal => "-wal",
             Role::Journal => "-journal",
+            Role::SuperJournal => "-mj1",
             Role::Shm => "-shm",
         }
     }
@@ -104,13 +114,15 @@ pub fn form(p: &str) -> Form {
     }
 }
 
-/// The moment a trigger's point is made (0.3, "Event moments"): before the
-/// call's bytes change (`writing`: a write by another writer than the group's
-/// last), or after the call's effect and before it returns (every other call).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Moment {
-    Before,
-    After,
+/// Who names a recovery point: the volume, which made it. Member writes are not
+/// journaled, so after a kill no one knows who wrote them (MODEL.md rule 16).
+pub const VOLUME: &str = "agentfs";
+
+/// Whether a `-journal`'s bytes make it hot as SQLite reads it at an open with
+/// none open (atomiccommit §4.2, `hasHotJournal`'s byte test): not empty, and its
+/// first byte not zero.
+pub fn header_hot(journal: Option<&[u8]>) -> bool {
+    journal.is_some_and(|b| b.first().is_some_and(|x| *x != 0))
 }
 
 /// The lock key of `group` (R16.3): one for every member.
@@ -159,7 +171,8 @@ pub struct Point {
 impl Point {
     /// The records a commit holding this point of `group` writes over its parent
     /// `before`: the group's record, each member's, and every member record of
-    /// `group` that `before` holds and this point does not, removed.
+    /// `group` that `before` holds and this point does not, removed. A point that
+    /// finds no member removes the group's record too: the group is unadopted.
     pub fn records(&self, group: &str, before: &Raw) -> Writes {
         // Each text as git reads it back (`crate::git::git` trims its end), so a
         // record copied from one commit to another is the same blob.
@@ -176,7 +189,10 @@ impl Point {
                 ),
             );
         }
-        out.insert(group_record(group), Some(text));
+        out.insert(
+            group_record(group),
+            (!self.members.is_empty()).then_some(text),
+        );
         for name in before.keys() {
             if let Some(p) = name.strip_prefix(MEMBER)
                 && of(p).is_some_and(|(g, _)| g == group)
@@ -373,12 +389,14 @@ pub struct Open {
 
 /// One group in one tree: the version its members are now (its last point's, or
 /// the one a take wrote), the writer of every change since (a point is due before
-/// another writer's), and the bytes written since.
+/// another writer's), the bytes written since, and whether its `-journal` is in
+/// use while a member is open ([`Groups::in_use`]).
 #[derive(Clone, Debug, Default)]
 struct State {
     version: Option<String>,
     dirty: Option<String>,
     written: usize,
+    in_use: bool,
 }
 
 /// One tree's members: each name to its object, and each group's [`State`].
@@ -389,7 +407,7 @@ struct Live {
 }
 
 /// One group call as made, before the model acts on it: the checks' own oracle
-/// replays these (G1 to G4), never the model's live bytes.
+/// replays these (G1 to G8), never the model's live bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
     /// An open (`O_CREAT|O_RDWR`): it makes the member if its name is free.
@@ -588,21 +606,32 @@ impl Groups {
         s.written += bytes;
     }
 
-    /// The point a group's own writes make on their own ([`POINT_AFTER`]).
-    pub(crate) fn written_enough(&mut self, t: TreeId, g: &'static str) -> Option<Due> {
-        (self.state(t, g).written >= POINT_AFTER)
+    /// The point due before a write of `len` bytes to `group` ([`POINT_AFTER`],
+    /// `writing`'s moment, as the engine): the group changed since its last point
+    /// and those bytes and these pass the limit. None while the journal is in use.
+    pub(crate) fn bytes_due(&mut self, t: TreeId, g: &'static str, len: usize) -> Option<Due> {
+        let s = self.state(t, g).clone();
+        (s.written + len > POINT_AFTER && !self.in_use(t, g))
             .then(|| self.due(t, g))
             .flatten()
     }
 
-    /// Whether `group`'s rollback journal is hot in `t`: there, and not empty. An
-    /// fsync then makes no point: the journal's unlink, or its truncation to
-    /// nothing, is the transaction's commit, one point per transaction (the owner,
-    /// 2026-12-01, owner question a of the storage-forms slice pages: "A makes
-    /// sense").
-    pub fn journal_hot(&self, t: TreeId, g: &str) -> bool {
-        self.bytes(t, &member(g, Role::Journal))
-            .is_some_and(|b| !b.is_empty())
+    /// Whether `group`'s `-journal` is in use in `t`: a rollback transaction is in
+    /// flight, as SQLite judges it (MODEL.md rule 16, "in use"). With no member of
+    /// the group open it is not; at an open with none open it is when the journal
+    /// is not empty and its first byte is not zero ([`header_hot`]); then it enters
+    /// use at a write to it, and leaves use at its unlink, its cut to nothing, or a
+    /// write that leaves its first byte zero: that is the transaction's commit. No
+    /// point of any kind is made while it is in use, but before another writer's
+    /// change and at a rename across two groups (R16.1; the owner, 2026-12-01: "A
+    /// makes sense"; in use as decided, A1').
+    pub fn in_use(&self, t: TreeId, g: &str) -> bool {
+        self.group_open(t, g)
+            && self
+                .trees
+                .get(&t)
+                .and_then(|l| l.groups.get(g))
+                .is_some_and(|s| s.in_use)
     }
 
     /// The point `due` records: every recorded member's bytes now, a new version.
@@ -624,18 +653,31 @@ impl Groups {
         }
     }
 
-    /// `point` is recorded in its tree: the group's change is covered.
-    pub(crate) fn recorded(&mut self, t: TreeId, g: &'static str, version: &str) {
+    /// `point` is recorded in its tree: the group's change is covered. A point
+    /// with no member leaves the group with no version (unadopted).
+    pub(crate) fn recorded(&mut self, t: TreeId, g: &'static str, point: &Point) {
         let s = self.state(t, g);
-        s.version = Some(version.to_string());
+        s.version = (!point.members.is_empty()).then(|| point.version.clone());
         s.dirty = None;
         s.written = 0;
+    }
+
+    /// `group`'s recorded members in `t` now, by name.
+    pub(crate) fn members(&self, t: TreeId, g: &str) -> BTreeMap<String, Vec<u8>> {
+        Role::RECORDED
+            .into_iter()
+            .filter_map(|r| {
+                let p = member(g, r);
+                Some((p.clone(), self.bytes(t, &p)?.to_vec()))
+            })
+            .collect()
     }
 
     /// Opens member `p` in `t` for `client` (`O_CREAT`): a free name makes an empty
     /// member, a change by `writer`.
     pub(crate) fn open_member(&mut self, t: TreeId, client: &Client, writer: &str, p: &str) -> u32 {
         let (g, _) = of(p).expect("a group's name");
+        let first = form(p) == Form::Points && !self.group_open(t, g);
         let ob = match self.trees.get(&t).and_then(|l| l.names.get(p)) {
             Some(ob) => *ob,
             None => {
@@ -663,6 +705,10 @@ impl Groups {
                 object: ob,
             },
         );
+        if first {
+            let hot = header_hot(self.bytes(t, &member(g, Role::Journal)));
+            self.state(t, g).in_use = hot;
+        }
         id
     }
 
@@ -673,49 +719,88 @@ impl Groups {
     }
 
     /// The bytes an open's call changes: its object's; a change of its group when
-    /// its object is a recorded member there.
-    pub(crate) fn write(&mut self, id: u32, at: usize, bytes: &[u8]) {
+    /// its object is a recorded member there. Returns whether the write was the
+    /// journal's leaving use (its first byte left zero while in use, the commit);
+    /// a write to a journal not in use enters use.
+    pub(crate) fn write(&mut self, id: u32, at: usize, bytes: &[u8]) -> bool {
         let o = self.opens[&id].clone();
         let b = self.objects.get_mut(&o.object).expect("an object");
         if b.len() < at + bytes.len() {
             b.resize(at + bytes.len(), 0);
         }
         b[at..at + bytes.len()].copy_from_slice(bytes);
-        if let Some((_, g, r)) = self.named(id)
-            && r.recorded()
-        {
-            self.changed_by(o.tree, g, &o.writer, bytes.len());
+        let zero = at == 0 && !bytes.is_empty() && b[0] == 0;
+        let Some((_, g, r)) = self.named(id).filter(|(_, _, r)| r.recorded()) else {
+            return false;
+        };
+        self.changed_by(o.tree, g, &o.writer, bytes.len());
+        if r != Role::Journal {
+            return false;
+        }
+        if !self.in_use(o.tree, g) {
+            self.state(o.tree, g).in_use = true;
+            false
+        } else if zero {
+            self.state(o.tree, g).in_use = false;
+            true
+        } else {
+            false
         }
     }
 
-    pub(crate) fn truncate(&mut self, id: u32, len: usize) {
+    /// `ftruncate` through open `id`; whether it was the journal's leaving use
+    /// (cut to nothing while in use, the commit).
+    pub(crate) fn truncate(&mut self, id: u32, len: usize) -> bool {
         let o = self.opens[&id].clone();
         self.objects
             .get_mut(&o.object)
             .expect("an object")
             .resize(len, 0);
-        if let Some((_, g, r)) = self.named(id)
-            && r.recorded()
-        {
-            self.changed_by(o.tree, g, &o.writer, 0);
+        let Some((_, g, r)) = self.named(id).filter(|(_, _, r)| r.recorded()) else {
+            return false;
+        };
+        self.changed_by(o.tree, g, &o.writer, 0);
+        self.leaves(o.tree, g, r == Role::Journal && len == 0)
+    }
+
+    /// The journal of `g` in `t` leaves use, if `now` and it is in use.
+    fn leaves(&mut self, t: TreeId, g: &'static str, now: bool) -> bool {
+        if now && self.in_use(t, g) {
+            self.state(t, g).in_use = false;
+            true
+        } else {
+            false
         }
     }
 
     pub(crate) fn close(&mut self, id: u32) -> Open {
-        self.opens.remove(&id).expect("an open member")
+        let g = self.named(id).map(|(_, g, _)| g);
+        let o = self.opens.remove(&id).expect("an open member");
+        if let Some(g) = g
+            && !self.group_open(o.tree, g)
+        {
+            self.state(o.tree, g).in_use = false;
+        }
+        o
     }
 
-    /// Unlinks member `p` in `t`; whether it was there.
-    pub(crate) fn unlink(&mut self, t: TreeId, writer: &str, p: &str) -> bool {
+    /// Unlinks member `p` in `t`: whether it was there, and whether the unlink
+    /// was the journal's leaving use (the commit).
+    pub(crate) fn unlink(&mut self, t: TreeId, writer: &str, p: &str) -> (bool, bool) {
+        let leaving = of(p).is_some_and(|(g, r)| r == Role::Journal && self.in_use(t, g));
         let gone = self
             .trees
             .get_mut(&t)
             .and_then(|l| l.names.remove(p))
             .is_some();
         if gone && form(p) == Form::Points {
-            self.changed_by(t, of(p).expect("a member").0, writer, 0);
+            let g = of(p).expect("a member").0;
+            self.changed_by(t, g, writer, 0);
+            if leaving {
+                self.state(t, g).in_use = false;
+            }
         }
-        gone
+        (gone, gone && leaving)
     }
 
     /// Renames member `from` to `to` in `t` (both a group's, one form); whether
@@ -738,11 +823,6 @@ impl Groups {
     /// its members' names are new objects with the point's bytes; none, if none.
     /// Its `-shm` stays.
     pub(crate) fn follow(&mut self, t: TreeId, g: &'static str, point: Option<&Point>) {
-        let s = self.state(t, g).clone();
-        assert!(
-            s.dirty.is_none(),
-            "a take writes {g} in {t:?}, whose change since its last point is unrecorded"
-        );
         let names: Vec<String> = Role::RECORDED.iter().map(|r| member(g, *r)).collect();
         let live = self.trees.entry(t).or_default();
         for n in &names {
@@ -778,9 +858,18 @@ impl Groups {
         })
     }
 
-    /// A crash: every member open ends with its process.
+    /// A crash: every member open ends with its process, and what was known of
+    /// the changes since each point (who wrote them, how many bytes) with it:
+    /// member writes are not journaled.
     pub(crate) fn end_opens(&mut self) {
         self.opens.clear();
+        for live in self.trees.values_mut() {
+            for s in live.groups.values_mut() {
+                s.dirty = None;
+                s.written = 0;
+                s.in_use = false;
+            }
+        }
     }
 
     /// A dropped fork's members go with it.

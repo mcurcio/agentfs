@@ -10,7 +10,7 @@ that waited, crashes in a transaction, rename-overs, ...) and, for the two phase
 generators, its trace. The `random` line is a greedy set cover of every (generator,
 counter) pair any seed of the sweep reached in random_interleavings_full_lineage,
 _adjacent_lines and _phase1_scope, plus the seeds --must names (a planted bug only a seed
-catches, from planted/run.py's log of that bug), plus a cover of the counters the mountable
+catches, from planted/run.py's log of that bug; --must-groups for the `groups` line), plus a cover of the counters the mountable
 seeds of _phase1_scope reach (lib.rs's `mountable`: one fork before any call, no open that
 both appends and writes at an offset), so that real mounts replay seeds too. The `rounds`
 line is the same over random_interleavings_rounds and _rounds_phase1_scope, and the `groups`
@@ -92,6 +92,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True, type=pathlib.Path)
     ap.add_argument("--must", default="", help="random seeds to keep, comma separated")
+    ap.add_argument("--must-groups", default="", help="groups seeds to keep, comma separated")
     ap.add_argument("--seeds", type=int, default=64)
     ap.add_argument("--rounds", type=int, default=16)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
@@ -124,7 +125,8 @@ def main():
     for kind, chosen, _, _ in lines:
         print(f"{kind} " + " ".join(map(str, sorted(chosen))))
     if "groups" in only:
-        groups = cover(runs, GROUPS, range(1, args.seeds + 1), set())
+        groups = cover(runs, GROUPS, range(1, args.seeds + 1),
+                       {int(s) for s in args.must_groups.split(",") if s})
         print("groups " + " ".join(map(str, sorted(groups))))
 
 
