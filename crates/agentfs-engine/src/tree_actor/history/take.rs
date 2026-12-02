@@ -131,6 +131,8 @@ pub(in crate::tree_actor) struct Decided {
 pub(in crate::tree_actor) struct TakeBytes {
     images: Vec<Box<dyn Image + Send + Sync>>,
     files: Vec<Vec<Part>>,
+    /// Each member's record (its length), by identity.
+    kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
 }
 
 impl std::fmt::Debug for TakeBytes {
@@ -143,6 +145,24 @@ impl std::fmt::Debug for TakeBytes {
 }
 
 impl TakeBytes {
+    /// Each member's record (its length), by identity: `TakeRecord.kept`.
+    pub(in crate::tree_actor) fn kept(
+        &self,
+    ) -> Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)> {
+        self.kept.clone()
+    }
+
+    /// The `index`th file's bytes, in order: what a take places in the
+    /// untracked area for a member.
+    pub(in crate::tree_actor) fn reader(&self, index: usize) -> impl io::Read + '_ {
+        PartsReader {
+            images: &self.images,
+            parts: self.files.get(index).map_or(&[][..], Vec::as_slice),
+            at: 0,
+            done: 0,
+        }
+    }
+
     /// Each file's length, in order.
     pub(in crate::tree_actor) fn lens(&self) -> Vec<u64> {
         self.files
@@ -187,6 +207,37 @@ impl TakeBytes {
             }
             (!buf.is_empty()).then_some(Ok(buf))
         })
+    }
+}
+
+/// One file's parts read in order.
+struct PartsReader<'a> {
+    images: &'a [Box<dyn Image + Send + Sync>],
+    parts: &'a [Part],
+    /// The part being read, and how much of it is read.
+    at: usize,
+    done: u64,
+}
+
+impl io::Read for PartsReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(part) = self.parts.get(self.at) {
+            if self.done == part.len {
+                self.at += 1;
+                self.done = 0;
+                continue;
+            }
+            let n = usize::try_from(part.len - self.done)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let got = self.images[part.source].read_at(&mut buf[..n], part.offset + self.done)?;
+            if got == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.done += got as u64;
+            return Ok(got);
+        }
+        Ok(0)
     }
 }
 
@@ -247,6 +298,7 @@ pub(in crate::tree_actor) fn take_bytes(
     let mut images: Vec<Box<dyn Image + Send + Sync>> = Vec::new();
     let stores = Stores::new();
     let mut out = Vec::new();
+    let mut kept = Vec::new();
     for (identity, file) in files {
         let Some(file) = file else {
             continue;
@@ -264,9 +316,12 @@ pub(in crate::tree_actor) fn take_bytes(
             .collect();
         // The decided value's kind names its store, whether or not a source
         // holds the file.
-        let (_, parts) = stores
+        let (value, parts) = stores
             .of_value(&file.value)
             .assemble(&file.value, &sources)?;
+        if value.length().is_some() {
+            kept.push((*identity, value.kept().clone()));
+        }
         out.push(
             parts
                 .into_iter()
@@ -277,7 +332,11 @@ pub(in crate::tree_actor) fn take_bytes(
                 .collect(),
         );
     }
-    Ok(TakeBytes { images, files: out })
+    Ok(TakeBytes {
+        images,
+        files: out,
+        kept,
+    })
 }
 
 /// Whether two snapshots show the same: the same files, each showing the same

@@ -20,8 +20,9 @@ use super::journal::{Change, DecidedFile, TakeHead, TakeRecord, Target};
 use super::stages::{Hold, Timer, Which, section};
 use super::{Error, Result, Took, TreeActor};
 use agentfs_contracts::TreeId;
-use agentfs_referee::EventNumber;
+use agentfs_forms::when::GroupKey;
 use agentfs_referee::queue::{self, Key};
+use agentfs_referee::{EventNumber, MergeFileIdentity, Value};
 
 /// What a decision needs from the actor, read under its lock.
 #[derive(Clone, Debug)]
@@ -181,9 +182,10 @@ pub(in crate::tree_actor) fn decide(
             dirs,
             lens,
             chunks,
-            // History's leaves do not name a file's store yet: every file
-            // a take leaves is lines (`Form::LINES`, never listed).
+            // Each member's form is Rules' answer for its name, given when
+            // the take lands ([`TreeActor::record_take`]).
             forms: Vec::new(),
+            kept: bytes.kept(),
         },
         bytes,
         started,
@@ -199,12 +201,37 @@ pub(in crate::tree_actor) trait Lands {
     /// [`Error::Stopped`] when the actor stopped; `f`'s.
     fn with<R>(&mut self, f: impl FnOnce(&mut TreeActor) -> Result<R>) -> Result<R>;
 
+    /// Runs `f` on the actor, locked, with the gate of each of `tree`'s
+    /// `groups` held, each taken once its group is idle (no member
+    /// write-open, no member call queued or running), in [`GroupKey`]
+    /// order, before the lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`Lands::with`].
+    fn with_groups<R>(
+        &mut self,
+        tree: TreeId,
+        groups: &BTreeSet<GroupKey>,
+        f: impl FnOnce(&mut TreeActor) -> Result<R>,
+    ) -> Result<R>;
+
     /// The volume's failed takes, reached without the lock.
     fn failures(&self) -> &TakeFailures;
 }
 
 impl Lands for &mut TreeActor {
     fn with<R>(&mut self, f: impl FnOnce(&mut TreeActor) -> Result<R>) -> Result<R> {
+        f(self)
+    }
+
+    /// The actor alone runs no member call: nothing to wait for.
+    fn with_groups<R>(
+        &mut self,
+        _: TreeId,
+        _: &BTreeSet<GroupKey>,
+        f: impl FnOnce(&mut TreeActor) -> Result<R>,
+    ) -> Result<R> {
         f(self)
     }
 
@@ -296,7 +323,10 @@ fn attempt(
             return Ok(Took::Waiting);
         };
         *deciding = Some(decision.entry.clone());
-        match actor.with(|a| a.land(decision))? {
+        // A take writing a member waits until its group is idle, then holds
+        // its gate, before the actor's lock (R16.3).
+        let groups = actor.with(|a| a.take_groups(&decision))?;
+        match actor.with_groups(tree, &groups, |a| a.land(decision))? {
             Ok(_) => return Ok(Took::Taken),
             Err(refused) => {
                 eprintln!("tree TakeRefused: tree={tree} {refused:?}");
@@ -402,11 +432,17 @@ impl TreeActor {
     pub(in crate::tree_actor) fn take_inputs(&self, tree: TreeId) -> Result<TakeInputs> {
         let _kind = section(Hold::Take);
         let t = self.tree(tree)?;
-        let held = t.held(
+        let mut held = t.held(
             self.handles
                 .values()
                 .filter(|h| h.tree == tree)
                 .map(|h| h.object),
+        );
+        // A member's write-open holds its group (R16.3).
+        held.extend(
+            self.member_open_groups(tree)
+                .iter()
+                .map(|key| queue::group(&key.0)),
         );
         Ok(TakeInputs {
             tree,
@@ -565,12 +601,16 @@ impl TreeActor {
         }
         let whole = take.whole;
         // Each file the tree lacks on this step's own numbers, in the record:
-        // the actor, its replay and the builder read one number.
+        // the actor, its replay and the builder read one number; a member's
+        // in the members' range, with its form, Rules' answer for its name.
         let held = self.held_objects(tree)?;
+        let mut take = take;
+        take.forms = self.take_forms(tree, &take, &held)?;
         let change = Change::Take {
             tree: tree.to_string(),
-            take: Box::new(take.numbered(event, &held)?),
+            take: Box::new(take.numbered(event, &held, &mut || self.mint_member())?),
         };
+        let before = self.tree(tree)?.clone();
         // The shape's transition, tried before the record: a take that would
         // put two files on one object or leave an entry without its
         // directory fails here (finding 39, D1).
@@ -595,13 +635,22 @@ impl TreeActor {
         self.touch(tree, seq, keys);
         if let Change::Take { take, .. } = &change {
             // The view drops each taken file's pages: a take that left one
-            // as it was costs a page fill, never a byte compare.
+            // as it was costs a page fill, never a byte compare. A member's
+            // map keeps its length only: its bytes are the area's.
             for (object, map) in take.maps(&chunks, RecordNo::new(seq))? {
                 self.changed.push((tree, object));
+                let map = if after.is_member(object) {
+                    super::recording::FileMap::as_before(map.len())
+                } else {
+                    map
+                };
                 after.bytes.insert(object, map);
             }
         }
         self.trees.insert(tree, after);
+        if let Change::Take { take, .. } = &change {
+            self.place_members(tree, (&before, &held), take, &bytes);
+        }
         if let Some(since) = self.waiting_since.remove(&entry) {
             let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.metrics.wait_nanos = self.metrics.wait_nanos.saturating_add(nanos);
@@ -629,6 +678,172 @@ impl TreeActor {
 }
 
 impl TreeActor {
+    /// The groups of `tree` a decision writes a member of, by the names
+    /// each such member has before and after it: what a take waits on
+    /// and holds before it lands.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such tree.
+    pub(in crate::tree_actor) fn take_groups(
+        &mut self,
+        decision: &Decision,
+    ) -> Result<BTreeSet<GroupKey>> {
+        let held = self.held_objects(decision.tree)?;
+        let t = self.tree(decision.tree)?;
+        let mut groups = BTreeSet::new();
+        let mut paths: Vec<String> = Vec::new();
+        for (id, file) in &decision.take.files {
+            let object = held.get(&id.0).copied();
+            let member = match file {
+                Some(file) => matches!(file.value, Value::Opaque(_)),
+                None => object.is_some_and(|object| t.is_member(object)),
+            };
+            if !member {
+                continue;
+            }
+            if let Some(object) = object {
+                paths.extend(t.paths_of(object).map(str::to_owned));
+            }
+            if let Some((_, Some(history))) = decision.take.names.iter().find(|(of, _)| of == id)
+                && let Ok(Some(path)) = history.path()
+            {
+                paths.push(path.to_owned());
+            }
+        }
+        for path in paths {
+            if let Ok((key, ..)) = self.member_of(decision.tree, &path) {
+                groups.insert(key);
+            }
+        }
+        Ok(groups)
+    }
+
+    /// The form of each member the take adds or moves: Rules' answer for
+    /// its new name (`TakeRecord.forms`).
+    fn take_forms(
+        &self,
+        tree: TreeId,
+        take: &TakeRecord<DecidedFile>,
+        held: &history::Objects,
+    ) -> Result<Vec<(MergeFileIdentity, agentfs_contracts::forms::Form)>> {
+        let t = self.tree(tree)?;
+        let mut forms = Vec::new();
+        for (id, file) in &take.files {
+            let Some(file) = file else { continue };
+            if !matches!(file.value, Value::Opaque(_)) {
+                continue;
+            }
+            let moved = take.names.iter().find(|(of, _)| of == id);
+            let path = match moved {
+                Some((_, Some(history))) => history.path()?.map(str::to_owned),
+                _ => held
+                    .get(&id.0)
+                    .and_then(|object| t.paths_of(*object).next().map(str::to_owned)),
+            };
+            let path = path.ok_or(Error::Format)?;
+            if moved.is_some() || !held.contains_key(&id.0) {
+                let (.., form) = self.member_of(tree, &path)?;
+                forms.push((*id, form));
+            }
+        }
+        Ok(forms)
+    }
+
+    /// After a take recorded in `tree`: each member it leaves placed in the
+    /// tree's untracked area from its bytes, whole and atomically, at its
+    /// name; each member it moved or ended gone from its old name. Its
+    /// group's trigger starts over from the take (its next point copies
+    /// every member). Run with the groups' gates held and none of their
+    /// members open, so no call sees a member half placed. A failure is
+    /// said, never the take's: the take is recorded, and the group's next
+    /// point records what the area holds.
+    fn place_members(
+        &mut self,
+        tree: TreeId,
+        (before, held): (&super::tree::SavedTree, &history::Objects),
+        take: &super::journal::TakeRecord,
+        bytes: &super::history::take::TakeBytes,
+    ) {
+        let Ok(after) = self.tree(tree).cloned() else {
+            return;
+        };
+        let mut groups = BTreeSet::new();
+        let mut placed = BTreeSet::new();
+        let mut index = 0;
+        // Each name: gone (`None`), or placed from the `n`th file's bytes
+        // with its metadata.
+        let mut work: Vec<(String, Option<(usize, agentfs_contracts::meta::Meta)>)> = Vec::new();
+        for (id, file) in &take.files {
+            let old: Vec<String> = held
+                .get(&id.0)
+                .copied()
+                .filter(|object| before.is_member(*object))
+                .map(|object| before.paths_of(object).map(str::to_owned).collect())
+                .unwrap_or_default();
+            let at = index;
+            if file.is_some() {
+                index += 1;
+            }
+            let new = match file {
+                Some(file) if after.is_member(file.object) => after
+                    .paths_of(file.object)
+                    .next()
+                    .map(|path| (path.to_owned(), (at, file.meta))),
+                _ => None,
+            };
+            for path in old {
+                if new.as_ref().is_none_or(|(to, _)| *to != path) {
+                    work.push((path, None));
+                }
+            }
+            if let Some((path, place)) = new {
+                placed.insert(path.clone());
+                work.push((path, Some(place)));
+            }
+        }
+        // A rename leaves the old name first.
+        work.sort_by_key(|(path, place)| (place.is_some(), path.clone()));
+        let area = match self.areas.open(tree) {
+            Ok(area) => area,
+            Err(e) => {
+                eprintln!("tree TakeAreaFailed: tree={tree}: {e}");
+                return;
+            }
+        };
+        let dirs: BTreeMap<String, agentfs_contracts::meta::Meta> = after
+            .dirs
+            .iter()
+            .map(|(path, state)| (path.to_string(), state.meta))
+            .collect();
+        for (path, place) in work {
+            if let Ok((key, ..)) = self.member_of(tree, &path) {
+                groups.insert(key);
+            }
+            let writing = area.writing();
+            let done = match place {
+                None if placed.contains(&path) => Ok(()),
+                None => match writing.unlink_file(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
+                Some((at, meta)) => {
+                    let len = take.lens.get(at).copied().unwrap_or(0);
+                    writing
+                        .containers(&path, &mut |dir| dirs.get(dir).copied())
+                        .and_then(|()| writing.place(&path, &mut bytes.reader(at), len, meta))
+                }
+            };
+            if let Err(e) = done {
+                eprintln!("tree TakeAreaFailed: tree={tree} path={path}: {e}");
+            }
+        }
+        for key in groups {
+            let members = after.group_members(&key.0);
+            self.group_taken(tree, &key, members);
+        }
+    }
+
     /// The object each named file of `tree` is on now, by identity: the
     /// tree's shape under the lock is the one judge
     /// ([`TakeRecord::numbered`]). Moved forward

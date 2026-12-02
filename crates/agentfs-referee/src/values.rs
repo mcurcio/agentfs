@@ -120,8 +120,40 @@ impl<'de> Deserialize<'de> for OpaqueHistory {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> core::result::Result<Self, D::Error> {
-        let map = BTreeMap::<EventNumber, Option<EventNumber>>::deserialize(deserializer)?;
-        Ok(Self(map.into_iter().collect()))
+        let map = BTreeMap::<HistoryKey, Option<EventNumber>>::deserialize(deserializer)?;
+        Ok(Self(map.into_iter().map(|(k, v)| (k.0, v)).collect()))
+    }
+}
+
+/// A history's key as JSON holds it: a number written as an object key, a
+/// string, which a buffered read (a flattened [`crate::File`] in a journal
+/// record) hands over as a string rather than a number.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct HistoryKey(EventNumber);
+
+impl<'de> Deserialize<'de> for HistoryKey {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Self, D::Error> {
+        struct Visit;
+        impl serde::de::Visitor<'_> for Visit {
+            type Value = HistoryKey;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("an event number")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> core::result::Result<HistoryKey, E> {
+                Ok(HistoryKey(EventNumber::new(v)))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> core::result::Result<HistoryKey, E> {
+                v.parse()
+                    .map(|v| HistoryKey(EventNumber::new(v)))
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Str(v), &self))
+            }
+        }
+        deserializer.deserialize_any(Visit)
     }
 }
 
@@ -271,6 +303,22 @@ mod tests {
 
     /// R6.1: two values show the same when their runs of versions are the
     /// same, whatever their ancestry holds.
+    /// An opaque file's history reads back from a flattened file, whose
+    /// buffered read hands its keys over as strings (a take's record).
+    #[test]
+    fn an_opaque_files_history_reads_back_flattened() {
+        let file = crate::File::<Lines> {
+            object: 7,
+            value: Value::Opaque(
+                Opaque::first(EventNumber::new(5)).written_over(EventNumber::new(11)),
+            ),
+            meta: crate::TEST_FILE,
+        };
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(text.contains(r#""history":{"5":null,"11":5}"#), "{text}");
+        assert_eq!(serde_json::from_str::<crate::File>(&text).unwrap(), file);
+    }
+
     #[test]
     fn a_value_shows_the_same_as_its_runs_whatever_its_ancestry() {
         let a = crate::test_bytes::save(&Lines::default(), b"a\nb\n", 1);

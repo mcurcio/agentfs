@@ -737,17 +737,54 @@ impl TreeActor {
                 }
             }
         }
+        let object = self.mint_member()?;
+        self.asking
+            .members
+            .insert((tree, path.to_owned()), Some(object));
+        Ok(object)
+    }
+
+    /// A new member number ([`Taken::Member`]): the next record's number
+    /// and an index past every one minted at it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] past the numbers' fields.
+    pub(in crate::tree_actor) fn mint_member(&mut self) -> Result<u64> {
         let step = self.next;
         let index = match self.asking.minted {
             (at, index) if at == step => index + 1,
             _ => 0,
         };
         self.asking.minted = (step, index);
-        let object = taken_number(Taken::Member, EventNumber::new(step), index)?;
+        taken_number(Taken::Member, EventNumber::new(step), index)
+    }
+
+    /// The groups of `tree` with a member write-open: each holds its
+    /// group's lock key (R16.3).
+    pub(in crate::tree_actor) fn member_open_groups(
+        &self,
+        tree: TreeId,
+    ) -> std::collections::BTreeSet<GroupKey> {
         self.asking
-            .members
-            .insert((tree, path.to_owned()), Some(object));
-        Ok(object)
+            .member_opens
+            .values()
+            .filter(|open| open.tree == tree)
+            .map(|open| open.group.clone())
+            .collect()
+    }
+
+    /// A take wrote group `key` of `tree`, whose members are now `members`
+    /// (path, object): the group's trigger starts over, so its next point
+    /// copies every member whole.
+    pub(in crate::tree_actor) fn group_taken(
+        &mut self,
+        tree: TreeId,
+        key: &GroupKey,
+        members: impl IntoIterator<Item = (String, u64)>,
+    ) {
+        self.asking.groups.remove(&(tree, key.clone()));
+        self.asking.pointed(tree, key, members);
     }
 
     /// A member's write-open by `by`: its handle, for its calls' reports.

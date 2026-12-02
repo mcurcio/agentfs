@@ -1557,3 +1557,146 @@ fn a_fork_starts_from_a_point_taken_at_its_step() {
         page(2)
     );
 }
+
+/// A root run with a member `s.db` at a first point, and a writer's run on a
+/// new fork of it (whose step makes no point: nothing changed since).
+fn root_and_fork(dir: &Path) -> (Run, Run, TreeId) {
+    volume(dir);
+    let root = open(dir);
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &[page(1), page(2)].concat());
+    root.close("s.db", db);
+    root.settle();
+    let fork: TreeId = new_fork(&root).into();
+    let on_fork = attach(Arc::clone(&root.recording), |_| fork);
+    (root, on_fork, fork)
+}
+
+/// The bytes of member `name` in `run`'s untracked area.
+fn area_bytes(run: &Run, name: &str) -> Vec<u8> {
+    fs::read(run.area().join(name)).unwrap()
+}
+
+/// R16.2: a fork's point lands whole in an upstream whose group is the one
+/// it was written over: the root's head holds the fork's members, a new
+/// `-wal` among them, and the root's area is written from its pieces.
+#[test]
+fn a_forks_point_lands_whole_over_an_unchanged_group() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, fork_id) = root_and_fork(tmp.path());
+    let db = fork.open_member("s.db");
+    fork.write("s.db", db, PIECE as u64, &page(7));
+    let wal = fork.open_member("s.db-wal");
+    fork.write("s.db-wal", wal, 0, &page(8));
+    fork.close("s.db-wal", wal);
+    fork.close("s.db", db);
+    fork.settle();
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+    root.settle();
+    let head = head_of(tmp.path(), "refs/heads/root");
+    assert_eq!(
+        member_at(tmp.path(), &head, "s.db").unwrap(),
+        [page(1), page(7)].concat()
+    );
+    assert_eq!(member_at(tmp.path(), &head, "s.db-wal").unwrap(), page(8));
+    assert_eq!(area_bytes(&root, "s.db"), [page(1), page(7)].concat());
+    assert_eq!(area_bytes(&root, "s.db-wal"), page(8));
+    assert!(
+        text(tmp.path(), &["for-each-ref", "refs/collisions"]).is_empty(),
+        "no collision"
+    );
+    // The landed group is the root's: its next point copies it whole.
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(3));
+    root.close("s.db", db);
+    let point = &root.points(tmp.path())[0];
+    assert_eq!(
+        member_at(tmp.path(), point, "s.db").unwrap(),
+        [page(3), page(7)].concat()
+    );
+    assert_eq!(member_at(tmp.path(), point, "s.db-wal").unwrap(), page(8));
+    let _ = fork_id;
+}
+
+/// R16.2: both changed the group without seeing each other: the upstream's
+/// wins whole, the fork's point stays in history under its collision ref,
+/// and the root's area is left as it was.
+#[test]
+fn both_changed_the_upstreams_group_wins_whole() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, _) = root_and_fork(tmp.path());
+    let db = fork.open_member("s.db");
+    fork.write("s.db", db, 0, &page(7));
+    fork.close("s.db", db);
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(5));
+    root.close("s.db", db);
+    root.settle();
+    let before = head_of(tmp.path(), "refs/heads/root");
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+    root.settle();
+    let head = head_of(tmp.path(), "refs/heads/root");
+    assert_ne!(head, before, "the landing's commit");
+    assert_eq!(
+        member_at(tmp.path(), &head, "s.db").unwrap(),
+        [page(5), page(2)].concat(),
+        "the upstream's version won whole"
+    );
+    assert_eq!(area_bytes(&root, "s.db"), [page(5), page(2)].concat());
+    let message = text(tmp.path(), &["log", "-1", "--format=%B", &head]);
+    assert!(message.contains("\"kind\":\"Opaque\""), "{message}");
+    let refs = text(
+        tmp.path(),
+        &["for-each-ref", "--format=%(objectname)", "refs/collisions"],
+    );
+    let lost = refs.lines().next().expect("a collision ref");
+    assert_eq!(
+        member_at(tmp.path(), lost, "s.db").unwrap(),
+        [page(7), page(2)].concat(),
+        "the fork's point stays in history"
+    );
+}
+
+/// R16.3: a landing writing a member waits while a member of its group is
+/// open in the upstream (one lock key for the group: another member's open
+/// holds it too), and lands once the last one closes.
+#[test]
+fn a_landing_of_a_group_waits_for_its_last_member_to_close() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, _) = root_and_fork(tmp.path());
+    let db = fork.open_member("s.db-wal");
+    fork.write("s.db-wal", db, 0, &page(7));
+    fork.close("s.db-wal", db);
+    fork.settle();
+    let open = root.open_member("s.db");
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Waiting);
+    root.close("s.db", open);
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+    root.settle();
+    assert_eq!(area_bytes(&root, "s.db-wal"), page(7));
+}
+
+/// R16.2 at a sync: the root's later point reaches the fork through a sync
+/// that writes the fork's member from its pieces, while the fork's own
+/// undecided point keeps its group as the fork holds it.
+#[test]
+fn a_sync_writes_a_forks_member_from_its_pieces() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, fork_id) = root_and_fork(tmp.path());
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(5));
+    root.close("s.db", db);
+    root.settle();
+    assert_eq!(root.recording.take_next(fork_id).unwrap(), Took::Taken);
+    fork.settle();
+    assert_eq!(area_bytes(&fork, "s.db"), [page(5), page(2)].concat());
+    let branch = format!("refs/heads/{fork_id}");
+    assert_eq!(
+        member_at(tmp.path(), &head_of(tmp.path(), &branch), "s.db").unwrap(),
+        [page(5), page(2)].concat()
+    );
+}

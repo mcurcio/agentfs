@@ -800,6 +800,16 @@ mod tests {
             .lay_out("s.db", &value, &new_bytes, &mut tree)
             .unwrap();
         assert_eq!(tree.pieces("s.db").len(), 3, "laid out whole");
+        // The record a take's journal record carries, and the value back.
+        let text = serde_json::to_string(value.kept()).unwrap();
+        assert_eq!(text, r#"{"pieces":{"piece":4096,"length":9100}}"#);
+        let kept: super::super::Kept = serde_json::from_str(&text).unwrap();
+        let back = FileValue::taken_kept(value.landing().clone(), kept.clone()).unwrap();
+        assert_eq!(back.length(), Some(9100));
+        assert!(matches!(
+            FileValue::taken_kept(super::super::Lines.empty().landing().clone(), kept),
+            Err(StoreError::OtherStore)
+        ));
         let unknown = Value::Opaque(Opaque::first(EventNumber::new(99)));
         assert!(matches!(
             Pieces.assemble(&unknown, &sources),

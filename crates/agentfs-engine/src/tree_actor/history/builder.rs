@@ -1377,9 +1377,22 @@ impl BuildState {
             .into_iter()
             .collect();
         let mut taken = Vec::new();
-        // A member the take leaves as it was keeps its value: its record
-        // (its length) is not in the snapshot.
-        let kept = |_, object| current.files.get(&object).map(|file| file.value.clone());
+        // A member the take leaves keeps the record the take carries (its
+        // length), or its own when the take left it as it was: the record
+        // is not in the snapshot.
+        let records: BTreeMap<MergeFileIdentity, &agentfs_forms::keep::Kept> =
+            take.kept.iter().map(|(id, kept)| (*id, kept)).collect();
+        let decided: BTreeMap<MergeFileIdentity, &agentfs_referee::Value> = take
+            .files
+            .iter()
+            .filter_map(|(id, file)| Some((*id, &file.as_ref()?.value)))
+            .collect();
+        let kept = |id, object| match (records.get(&id), decided.get(&id)) {
+            (Some(kept), Some(value)) => {
+                FileValue::taken_kept((*value).clone(), (*kept).clone()).ok()
+            }
+            _ => current.files.get(&object).map(|file| file.value.clone()),
+        };
         t.install(snapshot, kept, |_, object, _| match maps.remove(&object) {
             Some(map) => {
                 taken.push(object);
@@ -1390,6 +1403,24 @@ impl BuildState {
                 .map(|bytes| bytes.with_map((**bytes).clone()))
                 .ok_or_else(|| disagrees(seq)),
         })?;
+        // A member the take leaves is laid out from the take's bytes, whole:
+        // install kept its length alone.
+        for (id, file) in &take.files {
+            if let (Some(file), true) = (file, records.contains_key(id))
+                && let Some(map) = maps.remove(&file.object)
+                && let Some(member) = t.files.get(&file.object)
+            {
+                let value = member.value.clone();
+                t.files.insert(
+                    file.object,
+                    Arc::new(TreeFile {
+                        bytes: map.into(),
+                        value,
+                    }),
+                );
+                taken.push(file.object);
+            }
+        }
         batch
             .files
             .extend(taken.into_iter().map(|object| (id, object)));
@@ -1472,6 +1503,22 @@ impl BuildState {
                 )?)
             }
         };
+        // Laid out: a member's bytes are its pieces now, and its map keeps
+        // its length only, never a frame.
+        let t = self.tree_mut(id)?;
+        for (id, file) in &take.files {
+            if let Some(file) = file
+                && take.kept.iter().any(|(of, _)| of == id)
+                && let Some(member) = t.files.get(&file.object)
+                && let Some(len) = member.value.length()
+            {
+                let laid = TreeFile {
+                    bytes: FileMap::as_before(len).into(),
+                    value: member.value.clone(),
+                };
+                t.files.insert(file.object, Arc::new(laid));
+            }
+        }
         Ok(head)
     }
 

@@ -2353,10 +2353,13 @@ const STORES_ONLY: [&str; 5] = [
 ];
 
 /// The identifiers no engine source names, an alias's `use` included: a
-/// form's halves and a store's own record, which only the forms' dispatch
-/// matches or makes (`Triggers`, `Stores`). The engine passes a `Form`
-/// and asks a value's `keep()`, never naming what it holds.
-const DISPATCH_ONLY: [&str; 3] = ["When", "Keep", "Kept"];
+/// form's halves, which only the forms' dispatch matches (`Triggers`,
+/// `Stores`). The engine passes a `Form` and asks a value's `keep()`, never
+/// naming what it holds. A store's own record (`Kept`) is not listed: its
+/// field is private and it has no constructor outside the forms crate, so
+/// the compiler keeps the engine from making or matching one, and a take's
+/// record carries it whole (`TakeRecord.kept`).
+const DISPATCH_ONLY: [&str; 2] = ["When", "Keep"];
 
 /// What no engine source writes: one store's value built, or one store
 /// picked by name, where the store of a file or a form decides.
@@ -2437,7 +2440,6 @@ fn a_file_value_derived_outside_the_stores_is_found() {
         // An alias is found at its `use`.
         "use agentfs_contracts::forms::Keep as K;",
         "fn empty(keep: Keep) -> Self { todo!() }",
-        "let kept = Kept::default();",
         "let v = Value::Lines(Lines::default());",
         "let removed = stores.store(Form::LINES.keep);",
         "let gone = tree::no_lines();",

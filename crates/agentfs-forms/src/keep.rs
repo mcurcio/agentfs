@@ -257,6 +257,33 @@ impl FileValue {
         })
     }
 
+    /// The store's own record of the value: what a take carries beside a
+    /// member's decided value (`TakeRecord.kept`).
+    pub fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
+    /// A take's file with the record `kept` its source held: a member's
+    /// decided value and its length.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OtherStore`] for a record of another store than the
+    /// value's kind.
+    pub fn taken_kept(value: Value, kept: Kept) -> Result<Self, StoreError> {
+        let matches = matches!(
+            (&value, &kept.0),
+            (Value::Lines(_), KeptBy::Lines) | (Value::Opaque(_), KeptBy::Pieces(_))
+        );
+        if !matches {
+            return Err(StoreError::OtherStore);
+        }
+        Ok(Self {
+            landing: value,
+            kept,
+        })
+    }
+
     /// A lines value: its line map and lines' record.
     pub(crate) fn lines(map: agentfs_referee::Lines) -> Self {
         Self {
@@ -287,6 +314,43 @@ impl KeptBy {
             Value::Lines(_) => Some(Self::Lines),
             Value::Opaque(_) => None,
         }
+    }
+}
+
+/// A record as a take's journal record holds it: lines' as `"lines"`, pieces'
+/// as the leaf's fourth element (`{"pieces": {"piece": 4096, "length": n}}`).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredKept {
+    Lines(LinesKept),
+    Pieces(pieces::Stored),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LinesKept {
+    Lines,
+}
+
+impl serde::Serialize for Kept {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            KeptBy::Lines => StoredKept::Lines(LinesKept::Lines),
+            KeptBy::Pieces(record) => StoredKept::Pieces(record.stored()),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Kept {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(match StoredKept::deserialize(deserializer)? {
+            StoredKept::Lines(LinesKept::Lines) => KeptBy::Lines,
+            StoredKept::Pieces(stored) => KeptBy::Pieces(
+                pieces::Record::read(stored)
+                    .map_err(|_| serde::de::Error::custom("another piece size"))?,
+            ),
+        }))
     }
 }
 

@@ -143,6 +143,22 @@ impl Groups {
         GroupHeld { groups: self, key }
     }
 
+    /// Waits until `group` of `tree` is idle: no member write-open, no job
+    /// queued or running, its worker ended (the event that ends it). A
+    /// take writing a member waits here, then holds the gate. Never called
+    /// with the actor locked.
+    pub(in crate::tree_actor) fn wait_idle(&self, tree: TreeId, group: &GroupKey) {
+        let key = (tree, group.clone());
+        let mut work = self.work();
+        while work.queues.get(&key).is_some_and(|queue| !queue.idle()) {
+            work = self
+                .inner
+                .moved
+                .wait(work)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     fn work(&self) -> MutexGuard<'_, Work> {
         self.inner
             .work

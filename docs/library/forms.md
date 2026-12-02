@@ -208,7 +208,9 @@ A `FileValue` is a file's value: the landing value the rules judge
 (`Kept`: none for lines, the length for pieces), both private inside; only
 the forms crate makes a `Kept`. `FileValue::taken` makes one from a take's
 decided value, kept by the store of the value's kind; an opaque value is
-refused (`OtherStore`), as its record holds the length the value does not.
+refused (`OtherStore`), as its record holds the length the value does not:
+`FileValue::taken_kept(value, kept)` takes the record a take carries
+(`FileValue::kept`, serialized as the leaf's fourth element).
 `keep::leaf` is the one codec of a file's `lines/` leaf for every store:
 `[identity, line map, meta]` for lines, today's bytes; a member's is
 `[identity, opaque value, meta, {"pieces": {"piece": 4096, "length": n}}]`,

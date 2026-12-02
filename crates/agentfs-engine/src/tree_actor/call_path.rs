@@ -469,6 +469,21 @@ impl Lands for &Recording {
         f(&mut actor)
     }
 
+    fn with_groups<R>(
+        &mut self,
+        tree: TreeId,
+        groups: &std::collections::BTreeSet<GroupKey>,
+        f: impl FnOnce(&mut TreeActor) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let mut gates = Vec::with_capacity(groups.len());
+        for group in groups {
+            self.groups.wait_idle(tree, group);
+            gates.push(self.groups.hold(tree, group));
+        }
+        let mut actor = self.actor()?;
+        f(&mut actor)
+    }
+
     fn failures(&self) -> &takes::TakeFailures {
         &self.take_failures
     }

@@ -924,10 +924,25 @@ shows only in the maximum.
 A fork holds the gate of every group of its upstream, the shape's and the
 adopted ones, each taken in its main path's order before the actor's lock (a
 group adopted meanwhile sends it round again), and makes each group's point
-before its step, so it starts from its groups at one instant. Landings of a
-tree with a member are not built, and a fork with a member write-open is not
-dropped
-([database groups](target-architecture/future/database-groups.md)).
+before its step, so it starts from its groups at one instant. A fork with a
+member write-open is not dropped.
+
+**Landings and syncs.** After its point a group is one unit
+([referee](library/referee.md)): one lock key, its main path; a member's
+write-open holds it, so a take that writes a member waits in the queue while
+any member of its group is open in the receiving tree (P1). A fork's point
+lands whole when the upstream's group is the one it was written over; when
+both changed it, the upstream's wins whole and the fork's point stays in
+history under its collision ref (`Opaque`). A sync shows a group the fork
+holds an undecided point of as the fork holds it. A take that writes a member
+waits for its group to go idle (no write-open, no member call queued or
+running), holds its gate, then lands under the actor's lock: it records the
+step, then places each member it leaves in the tree's untracked area from the
+take's bytes, whole, written aside and renamed into place, and removes each
+member it moved or ended; the group's next point copies every member. The
+take's record carries each member's form (`forms`) and its length (`kept`).
+A program that holds its database open for life stalls the landings of its
+group until it exits.
 
 ## The journal
 

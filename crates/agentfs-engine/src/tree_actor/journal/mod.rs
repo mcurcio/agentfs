@@ -554,6 +554,10 @@ pub(super) struct TakeRecord<F = agentfs_referee::File> {
     /// its bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forms: Vec<(MergeFileIdentity, Form)>,
+    /// The store's record of each member it leaves (its length), which its
+    /// opaque value does not hold; skipped when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
 }
 
 /// A file a take leaves, as decided: its value and metadata, on no object.
@@ -571,15 +575,18 @@ impl TakeRecord<DecidedFile> {
     /// take is recorded): a file the tree holds stays on its object; the
     /// `i`th file it lacks, in `files` order, is on
     /// `taken_number(Taken::File, step, i)`, new or back after the tree
-    /// ended it (docs/trees.md, "Takes").
+    /// ended it (docs/trees.md, "Takes"); a member it lacks is on the
+    /// number `member` mints, in the members' range.
     ///
     /// # Errors
     ///
-    /// [`Error::TooLarge`] past `TAKEN_INDEX` new files or `TAKEN_STEPS`.
+    /// [`Error::TooLarge`] past `TAKEN_INDEX` new files or `TAKEN_STEPS`;
+    /// `member`'s.
     pub fn numbered(
         self,
         step: agentfs_referee::EventNumber,
         held: &Objects,
+        member: &mut dyn FnMut() -> Result<u64>,
     ) -> Result<TakeRecord> {
         let mut added = 0;
         let mut files = Vec::with_capacity(self.files.len());
@@ -588,6 +595,7 @@ impl TakeRecord<DecidedFile> {
                 Some(DecidedFile { value, meta }) => {
                     let object = match held.get(&id.0) {
                         Some(object) => *object,
+                        None if matches!(value, agentfs_referee::Value::Opaque(_)) => member()?,
                         None => {
                             added += 1;
                             taken_number(Taken::File, step, added - 1)?
@@ -615,6 +623,7 @@ impl TakeRecord<DecidedFile> {
             lens: self.lens,
             chunks: self.chunks,
             forms: self.forms,
+            kept: self.kept,
         })
     }
 }
@@ -1406,12 +1415,15 @@ mod tests {
             lens: vec![0, 0, 0],
             chunks: 0,
             forms: Vec::new(),
+            kept: Vec::new(),
         };
         // The tree holds identity 9 on its own object 12; 57 and 69 are new
         // to it, whatever objects their writer's tree has them on.
         let held: Objects = [(9_u64, 12_u64)].into_iter().collect();
         let step = agentfs_referee::EventNumber::new(40);
-        let numbered = decided.numbered(step, &held).unwrap();
+        let numbered = decided
+            .numbered(step, &held, &mut || unreachable!("no member"))
+            .unwrap();
         let objects: Vec<Option<u64>> = numbered
             .files
             .iter()
