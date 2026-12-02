@@ -257,7 +257,10 @@ planted corpus. Power loss is the tracer's.
 - **A member is a folder of pieces**, 16–100 objects a point; a mirror needs the reader. A plain `git merge` of
   branches that both changed one corrupts it; no git attribute makes git take a folder whole.
 - **A full state area stops recording for the volume**; an uncopied point fails its fsync loudly. Two attached
-  databases are two groups: a transaction across them is two points.
+  databases are two groups: a transaction across them is two points, and a kill in the middle of its commit may leave
+  a point that restores torn, because SQLite commits it by deleting a super-journal (`<db>-mj…`) that each
+  database's journal names by full path; a fork or a restore at another path can never find it. Stated in
+  guarantees.md and trees.md; nothing detects or refuses it.
 - Not measured: this layout's trees, over 100 MiB, `auto_vacuum`, other page sizes, 64-way folders, libgit2's push,
   a smart-HTTP server, the engine's point time. Not planned: reading SQLite's format.
 

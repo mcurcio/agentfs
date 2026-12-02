@@ -865,6 +865,15 @@ file's mode, owner, length and bytes), makes no recovery point: a save of
 nothing commits nothing. A member made and unlinked
 before the kill is not in it. One group's failed recovery point is said
 (`tree PointFailed`) and left to the group's next point; the open goes on.
+One database per transaction is safe after a kill. A transaction across
+attached databases is not: SQLite commits it by deleting a super-journal
+(`<db>-mj…`) whose full path each database's `-journal` names, and each
+database is its own group, pointed one at a time, so a kill in the middle of
+that commit may leave a point that restores torn (a database half written
+beside a `-journal` whose super-journal the point lacks, which SQLite does
+not roll back). A fork, or a restore at another path, can never find the
+named super-journal. Nothing detects or refuses such a transaction
+([guarantees](guarantees.md#tree-views)).
 Each member call runs on its group's worker, a thread named `tree-group`, in
 arrival order; a worker ends once its queue is empty and its group has no
 write-open. A client's end closes its member write-opens there, and the

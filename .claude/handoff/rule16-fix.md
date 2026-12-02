@@ -157,7 +157,7 @@ Counted by the harness from the oracle's record when the schedule **completed**,
 | F11 trace label `policy` | already gone at f718ea6 (2d90b56 traces `RecordedCall::Group`); nothing to do | none |
 | F13 restart order | M9 | model |
 | F14 shared target hazard | each planted copy builds in its own target (`run.py` does); a reviewer's last build is a clean one; added to the model-runs skill | `.claude/skills/model-runs` |
-| F unproven `-mj*` torn restore | M3 records them; the residual is §9, **asked, not built** | owner |
+| F unproven `-mj*` torn restore | M3 records them; the residual is §9, **answered A (2026-12-02): a stated cost, not built** | owner |
 | C unproven directory rename | §6, engine test (CI) | engine |
 
 ## 8. Order, commands, what can be seen here
@@ -174,6 +174,10 @@ Counted by the harness from the oracle's record when the schedule **completed**,
 5. Docs: database-groups.md's trigger table and persist paragraph, trees.md's table, docs/library/forms.md; errata entry.
 
 ## 9. Not obvious: one question for the owner, nothing of it built
+
+**Answered, 2026-12-02: A** (the owner: "1 a, 2a"; this question was his 2). The cost is stated in
+docs/guarantees.md ("Tree views") and docs/trees.md ("Members and points"), and database-groups.md's costs; nothing
+is built. The question as asked:
 
 **Transactions across two attached databases.** SQLite commits one by deleting a super-journal (`<db>-mj…`), whose
 full path every database's journal names; a journal naming a missing super-journal is not rolled back (atomiccommit

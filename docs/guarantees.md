@@ -331,6 +331,17 @@ What a power cut can lose in a tree view:
   once a commit of that database had returned; the reopened volume's head
   and a writer's point hold every row committed before the cut (at `delete`
   and `FULL`, every one before the last).
+- **One database per transaction is safe after a kill; a transaction across
+  attached databases is not.** SQLite commits a transaction that writes two
+  or more attached databases (`ATTACH`) by deleting a super-journal
+  (`<db>-mj…`) whose full path each database's `-journal` names, and agentfs
+  makes a point of one database (group) at a time. A kill in the middle of
+  that commit may leave a point that restores torn: one database half
+  written beside a `-journal` whose super-journal the point lacks, which
+  SQLite then does not roll back. A fork, or a restore at another path, can
+  never find the named super-journal at all. Nothing detects such a
+  transaction or prevents it: keep a transaction to one database where it
+  must be whole after a kill ([trees.md](trees.md#members-and-points)).
 
 Its git history is built
 behind the calls: a save is visible to its own client at its release, to the views once
