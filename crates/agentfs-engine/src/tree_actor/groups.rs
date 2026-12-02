@@ -143,14 +143,21 @@ impl Groups {
         GroupHeld { groups: self, key }
     }
 
-    /// Waits until `group` of `tree` is idle: no member write-open, no job
-    /// queued or running, its worker ended (the event that ends it). A
-    /// take writing a member waits here, then holds the gate. Never called
-    /// with the actor locked.
+    /// Waits until no member call of `group` in `tree` is queued (each job
+    /// run, on the event of its end). A take writing a member waits here,
+    /// then holds the gate, which no running call holds then. A write-open
+    /// is not waited for here: it holds the group's lock key, so the take
+    /// is refused under the actor's lock and waits in its queue (P1), and
+    /// no thread waits on a program that holds its database open. Never
+    /// called with the actor locked.
     pub(in crate::tree_actor) fn wait_idle(&self, tree: TreeId, group: &GroupKey) {
         let key = (tree, group.clone());
         let mut work = self.work();
-        while work.queues.get(&key).is_some_and(|queue| !queue.idle()) {
+        while work
+            .queues
+            .get(&key)
+            .is_some_and(|queue| !queue.jobs.is_empty())
+        {
             work = self
                 .inner
                 .moved
@@ -491,6 +498,43 @@ mod tests {
             .expect("a.db's job has not run: the wait waits");
         release.send(()).unwrap();
         waiter.join().unwrap();
+        groups.close(None);
+    }
+
+    /// A take waits for a group's queued calls, never for its write-opens:
+    /// an open is the queue's wait (its lock key), not a thread's.
+    #[test]
+    fn a_takes_wait_is_for_queued_calls_not_opens() {
+        let groups = Arc::new(Groups::default());
+        let db = key("a.db");
+        groups.open_began(TreeId::Root, &db);
+        groups.wait_idle(TreeId::Root, &db);
+        let (release, held) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel();
+        let submitted = groups.submit(
+            TreeId::Root,
+            &db,
+            Box::new(move || {
+                started.send(()).unwrap();
+                held.recv().unwrap();
+            }),
+        );
+        assert!(submitted.is_ok());
+        running.recv_timeout(HANG).unwrap();
+        let (done, waited) = mpsc::channel();
+        let waiter = {
+            let groups = Arc::clone(&groups);
+            let db = db.clone();
+            std::thread::spawn(move || {
+                groups.wait_idle(TreeId::Root, &db);
+                done.send(()).unwrap();
+            })
+        };
+        // The job left the queue to run: no queued call is left.
+        waited.recv_timeout(HANG).unwrap();
+        release.send(()).unwrap();
+        waiter.join().unwrap();
+        groups.open_ended(TreeId::Root, &db);
         groups.close(None);
     }
 }

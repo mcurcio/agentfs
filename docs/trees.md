@@ -936,8 +936,9 @@ lands whole when the upstream's group is the one it was written over; when
 both changed it, the upstream's wins whole and the fork's point stays in
 history under its collision ref (`Opaque`). A sync shows a group the fork
 holds an undecided point of as the fork holds it. A take that writes a member
-waits for its group to go idle (no write-open, no member call queued or
-running), holds its gate, then lands under the actor's lock: it records the
+waits for its group's queued member calls, holds its gate, then lands under the
+actor's lock, refused while a member of the group is open (it waits in the
+queue again, never on a thread): it records the
 step, then places each member it leaves in the tree's untracked area from the
 take's bytes, whole, written aside and renamed into place, and removes each
 member it moved or ended; the group's next point copies every member. The

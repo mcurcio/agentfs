@@ -202,9 +202,9 @@ pub(in crate::tree_actor) trait Lands {
     fn with<R>(&mut self, f: impl FnOnce(&mut TreeActor) -> Result<R>) -> Result<R>;
 
     /// Runs `f` on the actor, locked, with the gate of each of `tree`'s
-    /// `groups` held, each taken once its group is idle (no member
-    /// write-open, no member call queued or running), in [`GroupKey`]
-    /// order, before the lock.
+    /// `groups` held, each taken once no member call of its group is
+    /// queued, in [`GroupKey`] order, before the lock. A member write-open
+    /// refuses the land there (its group's key is held).
     ///
     /// # Errors
     ///
@@ -323,8 +323,8 @@ fn attempt(
             return Ok(Took::Waiting);
         };
         *deciding = Some(decision.entry.clone());
-        // A take writing a member waits until its group is idle, then holds
-        // its gate, before the actor's lock (R16.3).
+        // A take writing a member waits for its group's queued calls, then
+        // holds its gate, before the actor's lock (R16.3).
         let groups = actor.with(|a| a.take_groups(&decision))?;
         match actor.with_groups(tree, &groups, |a| a.land(decision))? {
             Ok(_) => return Ok(Took::Taken),
