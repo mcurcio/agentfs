@@ -263,18 +263,22 @@ impl Groups {
     }
 
     /// A member write-open of the group ended: with none left and its queue
-    /// empty, its worker ends.
-    pub(in crate::tree_actor) fn open_ended(&self, tree: TreeId, group: &GroupKey) {
+    /// empty, its worker ends. Whether it was the group's last write-open:
+    /// the group's lock key is free from here on.
+    pub(in crate::tree_actor) fn open_ended(&self, tree: TreeId, group: &GroupKey) -> bool {
         let key = (tree, group.clone());
         let mut work = self.work();
+        let mut last = true;
         if let Some(queue) = work.queues.get_mut(&key) {
             queue.opens = queue.opens.saturating_sub(1);
+            last = queue.opens == 0;
             if queue.idle() {
                 work.queues.remove(&key);
             }
         }
         drop(work);
         self.inner.moved.notify_all();
+        last
     }
 
     /// No more jobs for `tree`'s groups (`None`: every tree's): each worker

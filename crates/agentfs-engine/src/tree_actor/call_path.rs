@@ -424,6 +424,10 @@ pub struct Recording {
     /// from here on answers that wait).
     #[cfg(any(test, feature = "test-util"))]
     in_settle_wait: Mutex<Option<SettleHook>>,
+    /// Tests: runs as a take, decided, begins to land, before its groups'
+    /// gates and the actor's lock, neither held.
+    #[cfg(any(test, feature = "test-util"))]
+    in_take_decided: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Each file's [`Recording::when_saved_then`] callbacks, each with the
     /// record its refusal waits below, run once no save of the file begun
     /// before that record is in flight. Locked only under the actor's lock.
@@ -475,6 +479,14 @@ impl Lands for &Recording {
         groups: &std::collections::BTreeSet<GroupKey>,
         f: impl FnOnce(&mut TreeActor) -> Result<R, Error>,
     ) -> Result<R, Error> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(hook) = &*self
+            .in_take_decided
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            hook();
+        }
         let mut gates = Vec::with_capacity(groups.len());
         for group in groups {
             self.groups.wait_idle(tree, group);
@@ -523,6 +535,8 @@ impl Recording {
             in_unlocked: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             in_settle_wait: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            in_take_decided: Mutex::new(None),
             waiters: Mutex::default(),
             epoch: Mutex::new(0),
             epoch_moved: Condvar::new(),
@@ -873,6 +887,17 @@ impl Recording {
     pub(crate) fn on_settle_wait_with(&self, hook: impl Fn(Option<RecordNo>) + Send + 'static) {
         *self
             .in_settle_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Tests: `hook` runs as each decided take begins to land, before its
+    /// groups' gates and the actor's lock, neither held.
+    #[cfg_attr(feature = "test-util", visibility::make(pub))]
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn on_take_decided_with(&self, hook: impl Fn() + Send + 'static) {
+        *self
+            .in_take_decided
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }
@@ -1566,7 +1591,17 @@ impl Recording {
             .ok()
             .and_then(|mut actor| actor.member_open_dropped(handle));
         if let Some((tree, group)) = dropped {
-            self.groups.open_ended(tree, &group);
+            self.member_open_ended(tree, &group);
+        }
+    }
+
+    /// A member write-open of `tree`'s `group` ended (closed, dropped or
+    /// moved to another group). The group's last one ending frees its lock
+    /// key, which a queued take may wait on: an event for the take worker
+    /// ([`Recording::wait_for_work`]), though it appends no record.
+    fn member_open_ended(&self, tree: TreeId, group: &GroupKey) {
+        if self.groups.open_ended(tree, group) {
+            self.history.wake_waiters();
         }
     }
 
@@ -1652,7 +1687,7 @@ impl Recording {
     }
 
     /// RELEASE of member open `handle`: `closed` of the object it opened,
-    /// then its group's count of write-opens.
+    /// then its group's count of write-opens ([`Recording::member_open_ended`]).
     ///
     /// # Errors
     ///
@@ -1661,7 +1696,7 @@ impl Recording {
         let tree = self.actor()?.member_open_of(handle)?.tree;
         let (group, answered) = self.actor()?.on_member_closed(handle)?;
         let done = self.member_answered(held, answered).map(drop);
-        self.groups.open_ended(tree, &group);
+        self.member_open_ended(tree, &group);
         done
     }
 
@@ -1730,8 +1765,8 @@ impl Recording {
         area.writing().rename(from, to).map_err(area_error)?;
         let renames = self.actor()?.on_member_renamed(tree, (from, to), by)?;
         for (_, left, joined) in &renames.moved {
-            self.groups.open_ended(tree, left);
             self.groups.open_began(tree, joined);
+            self.member_open_ended(tree, left);
         }
         // Across two groups both answer a point: one step holding both, so
         // the change lands or loses whole (rule 3e).

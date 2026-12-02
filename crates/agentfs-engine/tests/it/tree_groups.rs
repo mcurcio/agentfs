@@ -18,7 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use agentfs_clients::ClientsService;
@@ -1499,9 +1499,13 @@ fn head_of(dir: &Path, branch: &str) -> String {
 }
 
 fn new_fork(run: &Run) -> agentfs_contracts::tree::ForkId {
+    fork_on(run.store.clone())
+}
+
+/// A new fork of the root, made through `store` (any thread).
+fn fork_on(mut store: TreeStore) -> agentfs_contracts::tree::ForkId {
     use agentfs_contracts::ports::ForkStore;
     use agentfs_contracts::trees::{ForkSettings, Landing};
-    let mut store = run.store.clone();
     let name = agentfs_contracts::name::LauncherId::parse("cli").unwrap();
     store
         .create(
@@ -1699,4 +1703,248 @@ fn a_sync_writes_a_forks_member_from_its_pieces() {
         member_at(tmp.path(), &head_of(tmp.path(), &branch), "s.db").unwrap(),
         [page(5), page(2)].concat()
     );
+}
+
+/// A bound a call that must wait is given to show it waits: only a call
+/// that should have waited and did not can end within it.
+const WAITS: Duration = Duration::from_millis(500);
+
+/// `on`'s next decided take, paused before its groups' gates until the
+/// returned sender sends (or drops); the receiver hears the pause. Later
+/// takes pass.
+fn pause_next_take(on: &Recording) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (decided, paused) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let once = Mutex::new(Some((decided, resumed)));
+    on.on_take_decided_with(move || {
+        let first = once.lock().unwrap().take();
+        if let Some((decided, resumed)) = first {
+            decided.send(()).unwrap();
+            let _ = resumed.recv_timeout(HANG);
+        }
+    });
+    (resume, paused)
+}
+
+/// A take of `tree`'s next entry on its own thread, its result sent.
+fn take_on_thread(
+    recording: &Arc<Recording>,
+    tree: TreeId,
+) -> mpsc::Receiver<Result<agentfs_engine::tree_actor::Took, agentfs_engine::tree_actor::Error>> {
+    let (took, taken) = mpsc::channel();
+    let recording = Arc::clone(recording);
+    std::thread::spawn(move || took.send(recording.take_next(tree)).unwrap());
+    taken
+}
+
+/// R16.2, R16.3: a point the upstream makes while a landing of the same
+/// group is being decided refuses that decision (the point touches the
+/// group's lock key), so the landing is decided again: both changed the
+/// group, the upstream's wins whole and nothing it wrote is lost.
+#[test]
+fn a_point_made_while_a_landing_is_decided_is_not_lost() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, _) = root_and_fork(tmp.path());
+    let db = fork.open_member("s.db");
+    fork.write("s.db", db, PIECE as u64, &page(7));
+    fork.close("s.db", db);
+    fork.settle();
+    // Another group's point moves the root's head: no fast-forward.
+    let t = root.open_member("t.db");
+    root.write("t.db", t, 0, &page(3));
+    root.close("t.db", t);
+    root.settle();
+    let (resume, paused) = pause_next_take(&root.recording);
+    let taken = take_on_thread(&root.recording, ROOT);
+    paused.recv_timeout(HANG).expect("the landing was decided");
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(5));
+    root.close("s.db", db);
+    resume.send(()).unwrap();
+    assert_eq!(taken.recv_timeout(HANG).unwrap().unwrap(), Took::Taken);
+    root.settle();
+    let head = head_of(tmp.path(), "refs/heads/root");
+    assert_eq!(
+        member_at(tmp.path(), &head, "s.db").unwrap(),
+        [page(5), page(2)].concat(),
+        "the upstream's point is not overwritten"
+    );
+    assert_eq!(area_bytes(&root, "s.db"), [page(5), page(2)].concat());
+    assert!(
+        !text(tmp.path(), &["for-each-ref", "refs/collisions"]).is_empty(),
+        "the fork's point stays in history under its collision"
+    );
+}
+
+/// The sync twin: a point the fork makes while a sync into it is being
+/// decided refuses that decision, so the fork's own undecided point keeps
+/// its group as the fork wrote it.
+#[test]
+fn a_point_made_while_a_sync_is_decided_is_not_lost() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, fork_id) = root_and_fork(tmp.path());
+    // Another group's point moves the fork's head: no fast-forward.
+    let t = fork.open_member("t.db");
+    fork.write("t.db", t, 0, &page(3));
+    fork.close("t.db", t);
+    fork.settle();
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(5));
+    root.close("s.db", db);
+    root.settle();
+    let (resume, paused) = pause_next_take(&root.recording);
+    let taken = take_on_thread(&root.recording, fork_id);
+    paused.recv_timeout(HANG).expect("the sync was decided");
+    let db = fork.open_member("s.db");
+    fork.write("s.db", db, PIECE as u64, &page(7));
+    fork.close("s.db", db);
+    resume.send(()).unwrap();
+    assert_eq!(taken.recv_timeout(HANG).unwrap().unwrap(), Took::Taken);
+    fork.settle();
+    assert_eq!(
+        area_bytes(&fork, "s.db"),
+        [page(1), page(7)].concat(),
+        "the fork's point is not overwritten"
+    );
+    let branch = format!("refs/heads/{fork_id}");
+    assert_eq!(
+        member_at(tmp.path(), &head_of(tmp.path(), &branch), "s.db").unwrap(),
+        [page(1), page(7)].concat()
+    );
+}
+
+/// R16.3: a take writing a member waits for its group's member call in
+/// progress (one with no write-open, so no lock key refuses the take) and
+/// for those queued behind it, holding the group's gate before it lands
+/// and places the member.
+#[test]
+fn a_take_waits_for_its_groups_member_calls() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, _) = root_and_fork(tmp.path());
+    let wal = fork.open_member("s.db-wal");
+    fork.write("s.db-wal", wal, 0, &page(7));
+    fork.close("s.db-wal", wal);
+    fork.settle();
+    let (inside, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (seen, placed) = mpsc::channel();
+    let area = root.area();
+    root.session
+        .member_then(
+            MemberAt::Name("s.db"),
+            job(move |call| {
+                let _call = call.unwrap();
+                inside.send(()).unwrap();
+                let _ = released.recv_timeout(HANG);
+                seen.send(area.join("s.db-wal").exists()).unwrap();
+            }),
+        )
+        .unwrap();
+    entered.recv_timeout(HANG).unwrap();
+    let (ran, queued) = mpsc::channel();
+    root.session
+        .member_then(
+            MemberAt::Name("s.db-wal"),
+            job(move |call| ran.send(call.is_ok()).unwrap()),
+        )
+        .unwrap();
+    let taken = take_on_thread(&root.recording, ROOT);
+    assert!(
+        taken.recv_timeout(WAITS).is_err(),
+        "the take waits for its group's calls"
+    );
+    assert!(!root.area().join("s.db-wal").exists());
+    release.send(()).unwrap();
+    assert!(
+        !placed.recv_timeout(HANG).unwrap(),
+        "no member placed while its group's call runs"
+    );
+    assert_eq!(taken.recv_timeout(HANG).unwrap().unwrap(), Took::Taken);
+    assert!(
+        queued.try_recv().unwrap(),
+        "the queued call ran before the take"
+    );
+    root.settle();
+    assert_eq!(area_bytes(&root, "s.db-wal"), page(7));
+}
+
+/// R16.4: a fork's step holds every group gate of its upstream while its
+/// point is copied: a member call writing the upstream's area holds the
+/// fork back, and the fork's point holds the bytes after the write, never
+/// half of it.
+#[test]
+fn a_forks_step_waits_for_its_upstreams_member_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let root = open(tmp.path());
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(1));
+    root.close("s.db", db);
+    root.settle();
+    let db = root.open_member("s.db");
+    let (inside, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let path = root.area().join("s.db");
+    root.session
+        .member_then(
+            MemberAt::Name("s.db"),
+            job(move |call| {
+                let mut call = call.unwrap();
+                let bytes = page(2);
+                call.writing(db, 0..PIECE as u64).unwrap();
+                let file = OpenOptions::new().write(true).open(&path).unwrap();
+                file.write_all_at(&bytes[..PIECE / 2], 0).unwrap();
+                inside.send(()).unwrap();
+                let _ = released.recv_timeout(HANG);
+                file.write_all_at(&bytes[PIECE / 2..], (PIECE / 2) as u64)
+                    .unwrap();
+                call.wrote(db, false).unwrap();
+            }),
+        )
+        .unwrap();
+    entered.recv_timeout(HANG).unwrap();
+    let (made, forked) = mpsc::channel();
+    let store = root.store.clone();
+    std::thread::spawn(move || made.send(fork_on(store)).unwrap());
+    assert!(
+        forked.recv_timeout(WAITS).is_err(),
+        "the fork's step waits for the member call"
+    );
+    release.send(()).unwrap();
+    let fork = forked.recv_timeout(HANG).unwrap();
+    root.settle();
+    let branch = format!("refs/heads/{}", TreeId::from(fork));
+    assert_eq!(
+        member_at(tmp.path(), &head_of(tmp.path(), &branch), "s.db").unwrap(),
+        page(2),
+        "the fork's point holds the write whole"
+    );
+    root.close("s.db", db);
+}
+
+/// R16.3: a landing refused because a member was open for writing is
+/// taken by the take worker once that member's last write-open closes,
+/// though the close changed nothing and appended no record: the close
+/// is an event the worker wakes on.
+#[test]
+fn a_members_last_close_wakes_the_take_worker() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, _) = root_and_fork(tmp.path());
+    let wal = fork.open_member("s.db-wal");
+    fork.write("s.db-wal", wal, 0, &page(7));
+    fork.close("s.db-wal", wal);
+    fork.settle();
+    let open = root.open_member("s.db");
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Waiting);
+    root.settle();
+    // What the worker read before its take: the epoch it then waits past.
+    let seen = root.recording.wait_for_event_or(0, Duration::ZERO);
+    root.close("s.db", open);
+    let after = root.recording.wait_for_event_or(seen, HANG);
+    assert!(after > seen, "the close woke the take worker");
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
 }

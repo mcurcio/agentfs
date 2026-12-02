@@ -1159,15 +1159,25 @@ impl Shape {
         keys
     }
 
-    /// The keys a change to `object` touches: its identity and every path naming it.
+    /// The keys a change to `object` touches: its identity and every path naming it, and a
+    /// member's group at each ([`Shape::name_keys`]).
     fn keys_of(&self, object: u64, keys: &mut BTreeSet<queue::Key>) {
         if let Some(id) = self.identity_of(object) {
             keys.insert(queue::Key::File(id));
         }
-        keys.extend(
-            self.paths_of(object)
-                .map(|p| queue::Key::Name(p.to_owned())),
-        );
+        for path in self.paths_of(object) {
+            self.name_keys(object, path, keys);
+        }
+    }
+
+    /// The keys `object` at `path` touches: the name's, and a member's group's too (R16.3): a
+    /// group is one lock, so every step that changes a member touches the key a decision on
+    /// that group reads ([`agentfs_referee::touches`]).
+    fn name_keys(&self, object: u64, path: &str, keys: &mut BTreeSet<queue::Key>) {
+        keys.insert(queue::Key::Name(path.to_owned()));
+        if self.is_member(object) {
+            keys.insert(queue::group(path));
+        }
     }
 
     /// Directory `dir`'s entries changed at `at_ns`: its mtime and ctime move.
@@ -1310,7 +1320,7 @@ impl Shape {
                 self.names.insert(to.as_str().into(), object, step);
                 self.dir_modified(parent_of(from), at_ns, step);
                 self.dir_modified(parent_of(to), at_ns, step);
-                keys.insert(queue::Key::Name(to.clone()));
+                self.name_keys(object, to, &mut keys);
             }
             Change::Unlink { path, .. } => {
                 let object = self
@@ -1515,7 +1525,7 @@ impl Shape {
             self.keys_of(object, keys);
             self.names.remove(&path, step);
             let new = moved(&path, from, to);
-            keys.insert(queue::Key::Name(new.clone()));
+            self.name_keys(object, &new, keys);
             self.names.insert(new.into(), object, step);
             if let Some(state) = self.objects.get_mut(object, step) {
                 state.fresh = false;
@@ -1574,8 +1584,8 @@ impl Shape {
         let forms: BTreeMap<MergeFileIdentity, Form> = take.forms.iter().copied().collect();
         for (id, file) in &take.files {
             keys.insert(queue::Key::File(*id));
-            if let Some((_, path, _)) = files.get(id) {
-                keys.insert(queue::Key::Name(path.clone()));
+            if let Some((object, path, _)) = files.get(id) {
+                self.name_keys(*object, path, keys);
             }
             match file {
                 Some(file) => {
@@ -1610,7 +1620,7 @@ impl Shape {
                 continue;
             };
             let history = history.as_ref().ok_or(Error::Format)?;
-            keys.insert(queue::Key::Name(entry.1.clone()));
+            self.name_keys(entry.0, &entry.1, keys);
             entry.1 = history.path()?.ok_or(Error::Format)?.to_owned();
             entry.2 = history.head_version()?.over.is_none();
         }
@@ -1622,7 +1632,7 @@ impl Shape {
             if !objects.insert(object) || path.is_empty() {
                 return Err(Error::Format);
             }
-            keys.insert(queue::Key::Name(path.clone()));
+            self.name_keys(object, &path, keys);
             self.names.insert(path.into(), object, step);
             let state = self.objects.get_mut(object, step).ok_or(Error::Format)?;
             state.identity = Identity::of(object, id);
