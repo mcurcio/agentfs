@@ -51,15 +51,16 @@ impl State {
         groups::of(p)
     }
 
-    /// `g`'s recorded members in `t`, by name.
+    /// `g`'s recorded members in `t`, by name: every name of the group there but
+    /// its `-shm`, read by this module from the names, never from the model's
+    /// list of what a point records.
     fn members(&self, t: TreeId, g: &str) -> BTreeMap<String, Vec<u8>> {
-        let names = self.names.get(&t).cloned().unwrap_or_default();
-        Role::RECORDED
-            .iter()
-            .filter_map(|r| {
-                let p = groups::member(g, *r);
-                Some((p.clone(), self.objects[names.get(&p)?].clone()))
-            })
+        self.names
+            .get(&t)
+            .into_iter()
+            .flatten()
+            .filter(|(p, _)| ours(p, g))
+            .map(|(p, ob)| (p.clone(), self.objects[ob].clone()))
             .collect()
     }
 
@@ -303,10 +304,7 @@ impl State {
 
     /// A take wrote `g` in `t` as git holds it at `at`.
     fn reload(&mut self, t: TreeId, g: &'static str, raw: &Raw) {
-        let names = self.names.entry(t).or_default();
-        for r in Role::RECORDED {
-            names.remove(&groups::member(g, r));
-        }
+        self.names.entry(t).or_default().retain(|p, _| !ours(p, g));
         if let Some(p) = Point::read(raw, g) {
             for (n, b) in p.members {
                 let ob = self.object(b);
@@ -315,6 +313,12 @@ impl State {
         }
         self.pointed(t, g);
     }
+}
+
+/// Whether `p` is a recorded member's name of group `g`: any of its names but
+/// its `-shm`.
+fn ours(p: &str, g: &str) -> bool {
+    groups::of(p).is_some_and(|(h, r)| h == g && r != Role::Shm)
 }
 
 /// The checks' member oracle, and how far it has read the world.
@@ -862,6 +866,16 @@ impl Oracle {
             let r = self.raw(w, &m.to);
             groups::strict(&r)
                 .map_err(|e| (Check::G2, format!("{:.7} in {:?}: {e}", m.to, m.tree)))?;
+            // A point that finds no member removes the group's record: a record
+            // with no member is part of no group (the group is unadopted).
+            for g in GROUPS {
+                if Point::read(&r, g).is_some_and(|p| p.members.is_empty()) {
+                    return Err((
+                        Check::G2,
+                        format!("{:.7} in {:?}: {g}'s record with no member", m.to, m.tree),
+                    ));
+                }
+            }
             for f in PATHS {
                 if let Some(p) = w.file(&m.to, f).path()
                     && groups::of(p).is_some()

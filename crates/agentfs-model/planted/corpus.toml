@@ -932,3 +932,15 @@ find = '''
     pub const RECORDED: [Role; 4] = [Role::Main, Role::Wal, Role::Journal, Role::SuperJournal];'''
 replace = '''
     pub const RECORDED: [Role; 3] = [Role::Main, Role::Wal, Role::Journal];'''
+
+[[bug]]
+id = "no_recovery"
+rule = "R16.1"
+seeds = 64
+find = '''
+        let i = self.group_call(Call::Recover { tree: t });'''
+replace = '''
+        if t == t {
+            return;
+        }
+        let i = self.group_call(Call::Recover { tree: t });'''
