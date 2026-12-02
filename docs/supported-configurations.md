@@ -168,7 +168,8 @@ alerts on it ([operator settings](trees.md#operator-settings),
 | Patches (`agentfs.patch*`, `[agentfsPusher]`), `patch`, `serve-git` and patch notices | **not built**: queued patches are not applied | `not built: agentfs.patchremote (patches): queued patches are not applied`; `capability="patches"`; the commands refuse |
 | `restore` and `revert` | **not built** | the commands refuse; the history is plain git in `<state>/history.git` |
 | Git LFS (`agentfs.lfsThreshold`, `lfs.*`, `filter=lfs`) | **not built** | `capability="lfs"`; a `filter=lfs` rule refuses the volume, naming its line; `lfs` refuses |
-| Database groups (`agentfs.commit=fsync`, `agentfs.group`) and every other `agentfs.*` attribute | **not built** | the volume is refused at open, naming the line |
+| Database groups (`agentfs.commit=fsync`, with `agentfs.group=sqlite` for a SQLite database and its journals) | **built** ([trees](trees.md#members-and-points)) | |
+| Every other `agentfs.*` attribute (`agentfs.coalesce`, `agentfs.maxSize`, another `agentfs.group` kind, `agentfs.commit=close`) | **not built** | the volume is refused at open, naming the line ([configuration](configuration.md)) |
 | The sandbox overlay | **not built** | no launcher flag offers it |
 | Forked volumes, fork delivery, unlinked forks, hidden fork history | **not built**; a tree volume's own forks are built (section 1.2) | `fork create`, `fork deliver` and the other `fork` commands except `fork end` refuse; `agentfs.forkRefs` is logged as `push` |
 | Recording without a mount (`run`, `record`, `flush`) and checkpoints | **not built** | the commands refuse |

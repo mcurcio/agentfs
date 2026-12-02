@@ -348,6 +348,7 @@ name = "agentfs-repo"
 version = "0.0.0"
 dependencies = [
  "agentfs-failpoints",
+ "agentfs-rules",
  "serde",
  "serde_json",
  "tempfile",

@@ -88,9 +88,13 @@ On every launcher:
 
 On tree volumes (every launcher):
 
-- **Untracked files that work.** Secrets, SQLite databases, sessions and
-  logs the rules leave out are ordinary Linux files in the tree's
+- **Untracked files that work.** Secrets, sessions, logs and anything
+  else the rules leave out are ordinary Linux files in the tree's
   untracked area, never in history.
+- **Databases recorded whole.** A SQLite database the rules make a
+  database group is recorded at its commits, the database with its
+  journals, and lands whole from a fork
+  ([members and points](docs/trees.md#members-and-points)).
 - **Forks.** A fork mount whose saves land in the root as they save,
   with every collision decided by written rules
   ([tree views](docs/trees.md#forks-keys-end-and-the-drop)).
@@ -268,7 +272,8 @@ passes its tests, and the Helm charts as `<version>-main.<run>`.
 | Area | State |
 |---|---|
 | Tree views behind the sidecar, the Docker examples, the CLI and the CSI driver (`init`, `mount`, `host`, `fork end`): recording, directories, links, owners and modes, operator rules and the untracked area, forks, restart after a crash, the not-built alarm | Built, tested end to end in CI including a kind cluster and upstream Hermes |
-| On tree volumes: push, the patch queue, `restore` and `revert`, telemetry beyond the not-built gauge, LFS, database groups, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
+| On tree volumes: database groups (`agentfs.commit=fsync`, `agentfs.group=sqlite`): a SQLite database recorded whole at its commits, its forks landing it whole ([members and points](docs/trees.md#members-and-points)) | Built, tested in CI including a fork claim landing a database in its source on kind |
+| On tree volumes: push, the patch queue, `restore` and `revert`, telemetry beyond the not-built gauge, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
 | The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes | Built, tested in CI on kind (with upstream Hermes) and csi-sanity |
 | Under the CSI driver: deleting a volume, several pods on one claim, moving a volume, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
 | The recording engine (`serve-history`, `front`, `run` and the one-shot commands): push to any remote, the patch queue, recovery, Git LFS, databases, forked volumes | Built, on recording state areas; no launcher runs it. A recording-format CSI volume is never served ([moving](docs/runbooks/moving.md)) |
