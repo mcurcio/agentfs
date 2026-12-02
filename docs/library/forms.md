@@ -198,8 +198,9 @@ new length, and an empty member has no folder. A step of unknown change (no
 prior, a recovery, a value read back) replaces the folder whole. It reads no
 piece it does not write and never diffs. `bytes` reads every piece in index
 order; `check_out` writes nothing (a member is a file of the untracked area);
-`assemble` refuses (`OtherStore`), as the landing rules decide no opaque
-value yet. The edits of one layout apply in order: the folder's deletion
+`assemble` gives the decided version as the one source that holds it, its
+bytes whole in one part and its length as its record (a member is won or lost
+whole, never merged inside); a version no source holds is `Format`. The edits of one layout apply in order: the folder's deletion
 before its pieces.
 
 A `FileValue` is a file's value: the landing value the rules judge

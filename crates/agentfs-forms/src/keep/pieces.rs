@@ -404,15 +404,51 @@ impl Store for Pieces {
         Ok(true)
     }
 
-    /// [`StoreError::OtherStore`]: the landing rules decide no opaque value
-    /// yet (they refuse a snapshot that holds one), so no take assembles a
-    /// member.
+    /// A member is won or lost whole (R16.2): the decided value is one
+    /// source's version, and the member is that source's bytes, one part.
+    /// [`StoreError::Format`] where no source holds the version;
+    /// [`StoreError::OtherStore`] for a decided value of lines. Its record
+    /// is the source's length, laid out whole at its take.
     fn assemble(
         &self,
-        _: &Value,
-        _: &[(&FileValue, &dyn Image)],
+        decided: &Value,
+        sources: &[(&FileValue, &dyn Image)],
     ) -> Result<(FileValue, Vec<Part>), StoreError> {
-        Err(StoreError::OtherStore)
+        let Value::Opaque(decided) = decided else {
+            return Err(StoreError::OtherStore);
+        };
+        let (source, record, image) = sources
+            .iter()
+            .enumerate()
+            .find_map(|(at, (value, image))| match record_of(value) {
+                Ok((opaque, record)) if opaque.version == decided.version => {
+                    Some((at, record, *image))
+                }
+                _ => None,
+            })
+            .ok_or(StoreError::Format)?;
+        if image.len() != record.length {
+            return Err(StoreError::Format);
+        }
+        let parts = if record.length == 0 {
+            Vec::new()
+        } else {
+            vec![Part {
+                source,
+                offset: 0,
+                len: record.length,
+            }]
+        };
+        Ok((
+            value(
+                decided.clone(),
+                Record {
+                    length: record.length,
+                    step: Step::All,
+                },
+            ),
+            parts,
+        ))
     }
 }
 
@@ -732,6 +768,53 @@ mod tests {
         m.step(&bytes(5 * PIECE as usize, 5), None);
         m.step(&bytes(2 * PIECE as usize, 6), None);
         m.check();
+    }
+
+    /// A take writes a member whole from the one source holding its
+    /// decided version: one part of its bytes, never a merge inside it; a
+    /// version no source holds, or lines, is refused.
+    #[test]
+    fn a_decided_member_is_one_sources_bytes_whole() {
+        let mut old = Member::new();
+        old.step(&bytes(5000, 3), None);
+        let mut new = Member::new();
+        new.step(&bytes(9000, 7), None);
+        new.step(&bytes(9100, 9), Some(&[8192..9100]));
+        let (old_value, new_value) = (old.value.clone().unwrap(), new.value.clone().unwrap());
+        let (old_bytes, new_bytes) = (&old.bytes[..], &new.bytes[..]);
+        let sources: [(&FileValue, &dyn Image); 2] =
+            [(&old_value, &old_bytes), (&new_value, &new_bytes)];
+        let (value, parts) = Pieces.assemble(new_value.landing(), &sources).unwrap();
+        assert_eq!(value.landing(), new_value.landing());
+        assert_eq!(value.length(), Some(9100));
+        assert_eq!(
+            parts,
+            vec![Part {
+                source: 1,
+                offset: 0,
+                len: 9100
+            }]
+        );
+        let mut tree = Tree::default();
+        Pieces
+            .lay_out("s.db", &value, &new_bytes, &mut tree)
+            .unwrap();
+        assert_eq!(tree.pieces("s.db").len(), 3, "laid out whole");
+        let unknown = Value::Opaque(Opaque::first(EventNumber::new(99)));
+        assert!(matches!(
+            Pieces.assemble(&unknown, &sources),
+            Err(StoreError::Format)
+        ));
+        assert!(matches!(
+            Pieces.assemble(super::super::Lines.empty().landing(), &sources),
+            Err(StoreError::OtherStore)
+        ));
+        let empty = Pieces.empty();
+        let none: &[u8] = b"";
+        let (_, parts) = Pieces
+            .assemble(empty.landing(), &[(&empty, &none as &dyn Image)])
+            .unwrap();
+        assert!(parts.is_empty());
     }
 
     /// Each step a version written over the last; the leaf's record holds
