@@ -614,13 +614,27 @@ impl TreeActor {
         // The shape's transition, tried before the record: a take that would
         // put two files on one object or leave an entry without its
         // directory fails here (finding 39, D1).
+        let mut trial = before.clone();
         agentfs_failpoints::hit("tree.take_apply")
             .map_err(Error::from)
-            .and_then(|()| self.tree(tree)?.shape.clone().apply(&change, event, 0))
+            .and_then(|()| trial.shape.apply(&change, event, 0))
             .map_err(|source| Error::TakeDoesNotApply {
                 entry: entry.clone(),
                 source: Box::new(source),
             })?;
+        // The members it places, noted durably before its record: a stop
+        // before they are placed leaves the note, and the next open lays
+        // the groups out from history (`relay_placings`).
+        let placement = match &change {
+            Change::Take { take, .. } => self.placement(tree, (&before, &held), take, &trial),
+            _ => Placement::default(),
+        };
+        if !placement.groups.is_empty() {
+            self.areas.note_placing(
+                tree,
+                placement.groups.iter().map(|key| key.0.clone()).collect(),
+            )?;
+        }
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.
@@ -651,7 +665,7 @@ impl TreeActor {
         }
         self.trees.insert(tree, after);
         if let Change::Take { take, .. } = &change {
-            self.place_members(tree, (&before, &held), take, &bytes);
+            self.place_members(tree, placement, take, &bytes);
         }
         if let Some(since) = self.waiting_since.remove(&entry) {
             let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -752,30 +766,20 @@ impl TreeActor {
         Ok(forms)
     }
 
-    /// After a take recorded in `tree`: each member it leaves placed in the
-    /// tree's untracked area from its bytes, whole and atomically, at its
-    /// name; each member it moved or ended gone from its old name. Its
-    /// group's trigger starts over from the take (its next point copies
-    /// every member). Run with the groups' gates held and none of their
-    /// members open, so no call sees a member half placed. A failure is
-    /// said, never the take's: the take is recorded, and the group's next
-    /// point records what the area holds.
-    fn place_members(
-        &mut self,
+    /// Where a take's members go in `tree`'s untracked area, from the tree
+    /// `before` it and `after` it: each member it leaves at its name, from
+    /// the `n`th file's bytes with its metadata; each member it moved or
+    /// ended gone from its old name (a rename leaves the old name first);
+    /// and the groups they are of.
+    fn placement(
+        &self,
         tree: TreeId,
         (before, held): (&super::tree::SavedTree, &history::Objects),
         take: &super::journal::TakeRecord,
-        bytes: &super::history::take::TakeBytes,
-    ) {
-        let Ok(after) = self.tree(tree).cloned() else {
-            return;
-        };
-        let mut groups = BTreeSet::new();
-        let mut placed = BTreeSet::new();
+        after: &super::tree::SavedTree,
+    ) -> Placement {
+        let mut placement = Placement::default();
         let mut index = 0;
-        // Each name: gone (`None`), or placed from the `n`th file's bytes
-        // with its metadata.
-        let mut work: Vec<(String, Option<(usize, agentfs_contracts::meta::Meta)>)> = Vec::new();
         for (id, file) in &take.files {
             let old: Vec<String> = held
                 .get(&id.0)
@@ -796,53 +800,92 @@ impl TreeActor {
             };
             for path in old {
                 if new.as_ref().is_none_or(|(to, _)| *to != path) {
-                    work.push((path, None));
+                    placement.work.push((path, None));
                 }
             }
             if let Some((path, place)) = new {
-                placed.insert(path.clone());
-                work.push((path, Some(place)));
+                placement.placed.insert(path.clone());
+                placement.work.push((path, Some(place)));
             }
         }
-        // A rename leaves the old name first.
-        work.sort_by_key(|(path, place)| (place.is_some(), path.clone()));
-        let area = match self.areas.open(tree) {
-            Ok(area) => area,
-            Err(e) => {
-                eprintln!("tree TakeAreaFailed: tree={tree}: {e}");
-                return;
+        placement
+            .work
+            .sort_by_key(|(path, place)| (place.is_some(), path.clone()));
+        for (path, _) in &placement.work {
+            if let Ok((key, ..)) = self.member_of(tree, path) {
+                placement.groups.insert(key);
             }
+        }
+        placement
+    }
+
+    /// After a take recorded in `tree`: its [`Placement`] made in the
+    /// tree's untracked area, each member placed from its bytes whole and
+    /// atomically. Its groups' triggers start over from the take (their
+    /// next point copies every member). Run with the groups' gates held and
+    /// none of their members open, so no call sees a member half placed.
+    /// Then the take's note goes. A failure is said, never the take's: the
+    /// take is recorded, and the group's next point records what the area
+    /// holds. A stop before the end leaves the note, and the next open lays
+    /// the groups out from history ([`TreeActor::relay_placings`]).
+    fn place_members(
+        &mut self,
+        tree: TreeId,
+        placement: Placement,
+        take: &super::journal::TakeRecord,
+        bytes: &super::history::take::TakeBytes,
+    ) {
+        let Placement {
+            work,
+            placed,
+            groups,
+        } = placement;
+        if work.is_empty() {
+            return;
+        }
+        let Ok(after) = self.tree(tree).cloned() else {
+            return;
         };
         let dirs: BTreeMap<String, agentfs_contracts::meta::Meta> = after
             .dirs
             .iter()
             .map(|(path, state)| (path.to_string(), state.meta))
             .collect();
-        for (path, place) in work {
-            if let Ok((key, ..)) = self.member_of(tree, &path) {
-                groups.insert(key);
-            }
-            let writing = area.writing();
-            let done = match place {
-                None if placed.contains(&path) => Ok(()),
-                None => match writing.unlink_file(&path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    other => other,
-                },
-                Some((at, meta)) => {
-                    let len = take.lens.get(at).copied().unwrap_or(0);
-                    writing
-                        .containers(&path, &mut |dir| dirs.get(dir).copied())
-                        .and_then(|()| writing.place(&path, &mut bytes.reader(at), len, meta))
+        match self.areas.open(tree) {
+            Ok(area) => {
+                for (path, place) in work {
+                    let writing = area.writing();
+                    let done =
+                        agentfs_failpoints::hit("tree.take_place").and_then(|()| match place {
+                            None if placed.contains(&path) => Ok(()),
+                            None => match writing.unlink_file(&path) {
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                other => other,
+                            },
+                            Some((at, meta)) => {
+                                let len = take.lens.get(at).copied().unwrap_or(0);
+                                writing
+                                    .containers(&path, &mut |dir| dirs.get(dir).copied())
+                                    .and_then(|()| {
+                                        writing.place(&path, &mut bytes.reader(at), len, meta)
+                                    })
+                            }
+                        });
+                    if let Err(e) = done {
+                        eprintln!("tree TakeAreaFailed: tree={tree} path={path}: {e}");
+                    }
                 }
-            };
-            if let Err(e) = done {
-                eprintln!("tree TakeAreaFailed: tree={tree} path={path}: {e}");
             }
+            Err(e) => eprintln!("tree TakeAreaFailed: tree={tree}: {e}"),
         }
         for key in groups {
             let members = after.group_members(&key.0);
             self.group_taken(tree, &key, members);
+        }
+        if let Err(e) = self.areas.placed(tree) {
+            eprintln!(
+                "tree TakeAreaFailed: tree={tree}: its note stays, so the next open lays its groups out from history: {e}"
+            );
         }
     }
 
@@ -876,6 +919,16 @@ impl TreeActor {
         self.take_objects.insert(tree, (shape, objects.clone()));
         Ok(objects)
     }
+}
+
+/// Where a take's members go ([`TreeActor::placement`]): each name, gone
+/// (`None`) or placed from the `n`th file's bytes with its metadata, in
+/// order; the names placed; the groups they are of.
+#[derive(Debug, Default)]
+pub(in crate::tree_actor) struct Placement {
+    work: Vec<(String, Option<(usize, agentfs_contracts::meta::Meta)>)>,
+    placed: BTreeSet<String>,
+    groups: BTreeSet<GroupKey>,
 }
 
 /// Each tree's shape as its last take classified against, and the object of

@@ -192,6 +192,20 @@ fn area_members(area: &UntrackedArea, form: &Form, group: &GroupKey) -> Result<V
     Ok(members)
 }
 
+/// A history image read in order, as a placement reads its bytes.
+struct ImageReader<'a> {
+    image: &'a (dyn agentfs_lines::Image + Send + Sync),
+    at: u64,
+}
+
+impl io::Read for ImageReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.image.read_at(buf, self.at)?;
+        self.at += read as u64;
+        Ok(read)
+    }
+}
+
 /// A file of the untracked area as an image a store compares.
 struct AreaFile(std::fs::File, u64);
 
@@ -443,6 +457,90 @@ impl TreeActor {
             }
         }
         Ok(true)
+    }
+
+    /// At open, before any close or recovery point: each take's note a stop
+    /// left between the note and its members placed has its groups laid
+    /// out in the tree's untracked area as history's built head holds them,
+    /// each member placed whole from history, every other file of the group
+    /// gone. The head holds the take when its record reached the journal,
+    /// else the groups as they were before it: either way the area then
+    /// holds what history records, so no recovery point records an unplaced
+    /// or part-placed take as a revert. A dropped fork's note goes.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of history or write of the area: the open fails and
+    /// the note stays, for the next open.
+    pub(in crate::tree_actor) fn relay_placings(&mut self) -> Result<()> {
+        let placings = self.areas.placings()?;
+        if placings.is_empty() {
+            return Ok(());
+        }
+        self.history.wait_built(self.durability().appended())?;
+        for placing in placings {
+            if self.trees.contains_key(&placing.tree) {
+                for group in &placing.groups {
+                    self.relay_group(placing.tree, &GroupKey(group.clone()))?;
+                    eprintln!(
+                        "tree TakeRelaid: tree={} group={group}: a take's members laid out from history at open",
+                        placing.tree
+                    );
+                }
+            }
+            self.areas.placed(placing.tree)?;
+        }
+        Ok(())
+    }
+
+    /// `group` of `tree` laid out in its untracked area as history's built
+    /// head holds it ([`TreeActor::relay_placings`]).
+    fn relay_group(&self, tree: TreeId, group: &GroupKey) -> Result<()> {
+        let form = self.member_of(tree, &group.0)?.3;
+        let area = self.untracked_area(tree)?;
+        let t = self.tree(tree)?;
+        let members = t.group_members(&group.0);
+        for path in area_members(&area, &form, group)? {
+            if !members.iter().any(|(member, _)| *member == path) {
+                match area.writing().unlink_file(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    other => other?,
+                }
+            }
+        }
+        if members.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.history.snapshot();
+        let head = snapshot.head(tree).ok_or(Error::NotFound)?;
+        let blobs = Blobs::default();
+        let commit = GitCommit::new(snapshot.repo(), head, &blobs)?;
+        let stores = Stores::new();
+        let dirs: BTreeMap<String, Meta> = t
+            .dirs
+            .iter()
+            .map(|(path, state)| (path.to_string(), state.meta))
+            .collect();
+        for (path, object) in members {
+            let id = t.identity_of(object).ok_or(Error::Format)?;
+            let (value, name) =
+                super::history::format::file_of(snapshot.repo(), head, id)?.ok_or(Error::Format)?;
+            let meta = *t.meta_of(object).ok_or(Error::Format)?;
+            let image = stores.store(value.keep()).bytes(&value, &name, &commit)?;
+            let len = image.len();
+            let writing = area.writing();
+            writing.containers(&path, &mut |dir| dirs.get(dir).copied())?;
+            writing.place(
+                &path,
+                &mut ImageReader {
+                    image: &*image,
+                    at: 0,
+                },
+                len,
+                meta,
+            )?;
+        }
+        Ok(())
     }
 
     /// Point `start` copied and recorded with the actor's lock held: a

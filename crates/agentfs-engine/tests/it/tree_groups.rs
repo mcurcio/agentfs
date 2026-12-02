@@ -794,6 +794,28 @@ fn kill_worker() {
             keep.push(Box::new(failing));
             keep.push(Box::new(run));
         }
+        // A fork's point of `s.db` (a new `-wal` among its members) taken
+        // into the root, killed by the failpoint the parent sets while its
+        // members are placed.
+        #[cfg(feature = "failpoints")]
+        "take" => {
+            let root = open(&dir);
+            let db = root.open_member("s.db");
+            root.write("s.db", db, 0, &[page(1), page(2)].concat());
+            root.close("s.db", db);
+            root.settle();
+            let fork: TreeId = new_fork(&root).into();
+            let on_fork = attach(Arc::clone(&root.recording), |_| fork);
+            let db = on_fork.open_member("s.db");
+            on_fork.write("s.db", db, PIECE as u64, &page(7));
+            let wal = on_fork.open_member("s.db-wal");
+            on_fork.write("s.db-wal", wal, 0, &page(8));
+            on_fork.close("s.db-wal", wal);
+            on_fork.close("s.db", db);
+            on_fork.settle();
+            let _ = root.recording.take_next(ROOT);
+            panic!("the take's placement was not killed");
+        }
         other => panic!("no scenario {other}"),
     }
     println!("ACK");
@@ -1947,4 +1969,62 @@ fn a_members_last_close_wakes_the_take_worker() {
     let after = root.recording.wait_for_event_or(seen, HANG);
     assert!(after > seen, "the close woke the take worker");
     assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+}
+
+/// [`kill_worker`]'s `scenario` in a child process that failpoint `spec`
+/// kills; returns once the state area's lease is free.
+#[cfg(feature = "failpoints")]
+fn run_until_killed(dir: &Path, scenario: &str, spec: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name!("kill_worker").as_str(), "--nocapture"])
+        .env(WORKER, dir)
+        .env(SCENARIO, scenario)
+        .env(agentfs_failpoints::ENV_VAR, spec)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "{spec} did not kill the worker: {output:?}"
+    );
+    trees::wait_for_lease(dir);
+}
+
+/// A kill after a take's record and before its members are all placed
+/// (none placed, or the database placed and its `-wal` not): the next open
+/// lays the group out from history, so the area holds the taken group
+/// whole, no recovery point records the old or torn bytes as a revert, and
+/// no collision is made.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_take_killed_while_its_members_are_placed_is_laid_out_at_open() {
+    for spec in ["tree.take_place=kill@1", "tree.take_place=kill@2"] {
+        let tmp = tempfile::tempdir().unwrap();
+        volume(tmp.path());
+        run_until_killed(tmp.path(), "take", spec);
+        let root = open(tmp.path());
+        root.settle();
+        let head = head_of(tmp.path(), "refs/heads/root");
+        assert_eq!(
+            member_at(tmp.path(), &head, "s.db").unwrap(),
+            [page(1), page(7)].concat(),
+            "{spec}: the take is recorded"
+        );
+        assert_eq!(member_at(tmp.path(), &head, "s.db-wal").unwrap(), page(8));
+        assert_eq!(
+            area_bytes(&root, "s.db"),
+            [page(1), page(7)].concat(),
+            "{spec}: the area holds the taken database"
+        );
+        assert_eq!(area_bytes(&root, "s.db-wal"), page(8), "{spec}");
+        assert!(
+            text(tmp.path(), &["for-each-ref", "refs/collisions"]).is_empty(),
+            "{spec}: no collision"
+        );
+        assert!(
+            !tmp.path().join("untracked/.placing/root.json").exists(),
+            "{spec}: the note is gone"
+        );
+    }
 }

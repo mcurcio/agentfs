@@ -1287,6 +1287,9 @@ impl TreeActor {
             .map(|(handle, h)| recording::close_rank(*handle, h, &volume.pending_closes))
             .collect();
         abandoned.sort_unstable();
+        // A take's members a stop left unplaced: laid out from history
+        // first, so no close or recovery point records them as they were.
+        volume.relay_placings()?;
         // Write-opens the journal left: the stop before was not clean.
         if recovering {
             volume.on_recovering()?;

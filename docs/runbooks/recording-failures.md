@@ -459,7 +459,7 @@ dropped), clears it.
 
 A database group ([members and points](../trees.md#members-and-points)) is
 recorded at its points: each copies the group's members from the untracked
-area into the journal, then its step. Four things can go wrong.
+area into the journal, then its step. These things can go wrong.
 
 **`tree PointFailed: tree=<t> group=<g>: <error>`.** A point's copy or step
 failed: the call that made it failed with `EIO`, no step was recorded, its
@@ -496,6 +496,16 @@ The first file moved back in adopts the group; the next open says nothing
 for it, and its first point holds every member. Move the database's
 journals back before the database itself when a `-journal` or `-wal` is
 among them, so no point between the moves holds the database without it.
+
+**`tree TakeAreaFailed: tree=<t> path=<p>: <error>`.** A take recorded a
+group's landing or sync but could not place a member in the untracked area
+(a full or unwritable state area is [1](#1-the-state-area-is-full-or-unwritable)).
+The take is in history; the area holds what it held, and the group's next
+point records that. To put the taken group in place, restore it from the
+take's commit ([runbook](recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume)).
+**`tree TakeRelaid: tree=<t> group=<g>`** at an open is not a failure: the
+stop came while a take placed the group's members, and the open laid the
+group out from history before serving anything.
 
 **A `tree-group` worker that does not answer.** Each group's member calls run
 on one thread, `tree-group`, in order. A workload's SQLite call that hangs

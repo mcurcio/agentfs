@@ -931,7 +931,10 @@ member write-open is not dropped.
 **Landings and syncs.** After its point a group is one unit
 ([referee](library/referee.md)): one lock key, its main path; a member's
 write-open holds it, so a take that writes a member waits in the queue while
-any member of its group is open in the receiving tree (P1). A fork's point
+any member of its group is open in the receiving tree (P1), and every step
+that changes a member (a point, an unlink, a rename, a take) touches that key,
+so a take decided before it is decided again. The last write-open of a group
+to close wakes the takes waiting on it. A fork's point
 lands whole when the upstream's group is the one it was written over; when
 both changed it, the upstream's wins whole and the fork's point stays in
 history under its collision ref (`Opaque`). A sync shows a group the fork
@@ -941,7 +944,15 @@ actor's lock, refused while a member of the group is open (it waits in the
 queue again, never on a thread): it records the
 step, then places each member it leaves in the tree's untracked area from the
 take's bytes, whole, written aside and renamed into place, and removes each
-member it moved or ended; the group's next point copies every member. The
+member it moved or ended; the group's next point copies every member. Before
+its record the take notes its groups durably under
+`<state>/untracked/.placing/`, and drops the note once they are placed. A
+stop in between leaves the note: the next open lays each noted group out in
+the area as history holds it (`tree TakeRelaid`) before anything else, so
+the area holds the take, or the group as it was when the take's record did
+not reach the journal, and no recovery point records an unplaced take as a
+revert. A placement that fails while the volume runs is said
+(`tree TakeAreaFailed`); the group's next point records what the area holds. The
 take's record carries each member's form (`forms`) and its length (`kept`).
 A program that holds its database open for life stalls the landings of its
 group until it exits.

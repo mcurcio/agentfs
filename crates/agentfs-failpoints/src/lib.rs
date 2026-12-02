@@ -64,6 +64,7 @@ pub const POINTS: &[&str] = &[
     // before a take's record.
     "tree.take_decide",
     "tree.take_apply",
+    "tree.take_place",
     // The tree builder, behind the call path (docs/trees.md).
     "tree.build_before_batch",
     "tree.build_replay_skew",

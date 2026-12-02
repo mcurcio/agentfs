@@ -36,6 +36,19 @@ pub(in crate::tree_actor) const UNTRACKED: &str = "untracked";
 /// a fork's copy is made before it is published.
 const STAGING: &str = ".staging";
 
+/// Where a take notes, durably, the groups whose members it places in a
+/// tree's area, until they are placed ([`Areas::note_placing`]).
+const PLACING: &str = ".placing";
+
+/// A take's note: the groups of `tree` whose members it places from its
+/// record. Present at an open, the area may hold them part placed or not at
+/// all; the open lays each out again from history ([`Areas::placings`]).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::tree_actor) struct Placing {
+    pub(in crate::tree_actor) tree: TreeId,
+    pub(in crate::tree_actor) groups: Vec<String>,
+}
+
 /// A tree's untracked area, `<state>/untracked/<tree>/` (mode 0700, made on
 /// first use): the tree's files the rules leave out, reached only beneath it
 /// (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
@@ -501,6 +514,67 @@ impl Areas {
     /// Removes `tree`'s area, if it has one.
     pub(in crate::tree_actor) fn remove(&self, tree: TreeId) -> io::Result<()> {
         remove_all(&self.path(tree))
+    }
+
+    fn placing_path(&self, tree: TreeId) -> PathBuf {
+        self.root
+            .join(PLACING)
+            .join(format!("{}.json", tree.to_string().replace('/', "-")))
+    }
+
+    /// Notes, durably, before a take's record, that it places `groups`'
+    /// members in `tree`'s area.
+    ///
+    /// # Errors
+    ///
+    /// A failed write or fsync: the take is not recorded.
+    pub(in crate::tree_actor) fn note_placing(
+        &self,
+        tree: TreeId,
+        groups: Vec<String>,
+    ) -> io::Result<()> {
+        create_dir_durably(&self.root.join(PLACING))?;
+        fsutil::write_json_atomic(&self.placing_path(tree), &Placing { tree, groups })
+    }
+
+    /// `tree`'s take has placed its members, or said why it could not: its
+    /// note goes, durably, before any call may change them again.
+    ///
+    /// # Errors
+    ///
+    /// A failed remove or fsync.
+    pub(in crate::tree_actor) fn placed(&self, tree: TreeId) -> io::Result<()> {
+        match std::fs::remove_file(self.placing_path(tree)) {
+            Ok(()) => sync_dir(&self.root.join(PLACING)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// At open: every take's note left (the stop came between a take's note
+    /// and its members placed); a note's unfinished write is removed.
+    ///
+    /// # Errors
+    ///
+    /// A failed read; a note that does not parse.
+    pub(in crate::tree_actor) fn placings(&self) -> io::Result<Vec<Placing>> {
+        let dir = self.root.join(PLACING);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut placings = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension() != Some(OsStr::new("json")) {
+                std::fs::remove_file(&path)?;
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            placings.push(serde_json::from_slice(&bytes).map_err(io::Error::other)?);
+        }
+        Ok(placings)
     }
 
     /// At open: removes every copy a crash cut short, and every fork's area
