@@ -532,10 +532,12 @@ file itself goes first. `pending_save(path)` names the file's pending save, if
 any, for a caller that reads the file to put it elsewhere (a move out of the
 tree). Once the actor stops, a `finish` queued behind another save of its file
 and a `settle` wake and answer `Error::Stopped`. `Recording::settle` waits until
+every member call queued before it on a group's worker has run (a RELEASE's
+`closed`, which may make the group's point, among them), then until
 no save begun before it is pending (a close whose close record is below the
 journal's next record when it starts; one begun after it, of any file, does not
 hold it), then until history is built through every record by then; it is never called from a
-thread that finishes saves. `TreeActor::metrics()` counts them in
+thread that finishes saves or a group's worker. `TreeActor::metrics()` counts them in
 `pending_saves`, `oldest_pending_save_ns` and `failed_saves`
 ([telemetry](../telemetry.md#pending-saves)).
 

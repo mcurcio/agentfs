@@ -417,9 +417,11 @@ pub struct Recording {
     /// Tests: runs inside every [`ActorGuard::unlocked`], lock released.
     #[cfg(test)]
     in_unlocked: Mutex<Option<Box<dyn Fn() + Send>>>,
-    /// Tests: runs as a settle begins to wait: `Some(through)` for the
-    /// builder, after it has asked for its records through `through` (a
-    /// built or failed event from here on answers that wait).
+    /// Tests: runs as a settle begins to wait: `None` for the member calls
+    /// queued before it, with the queues locked (a job's end from here on
+    /// answers that wait); `Some(through)` for the builder, after it has
+    /// asked for its records through `through` (a built or failed event
+    /// from here on answers that wait).
     #[cfg(any(test, feature = "test-util"))]
     in_settle_wait: Mutex<Option<SettleHook>>,
     /// Each file's [`Recording::when_saved_then`] callbacks, each with the
@@ -1049,13 +1051,16 @@ impl Recording {
         self.history.wait_epoch_for(seen, at_most)
     }
 
-    /// Waits until no save begun before it is in flight (being decided or
-    /// queued; a failed one waits for a step): those whose close record is
-    /// below the journal's next record at its first hold. A close begun
-    /// after it, of any file, does not hold it. Then waits until every
-    /// record appended by then is built: what a test, the CLI or a replay
-    /// calls before it reads history. Never called from a save worker or
-    /// with a [`SaveToDecide`] held: it would wait for itself.
+    /// Waits until every member call queued before it on a group's worker
+    /// has run (a RELEASE's `closed` among them, which may make the
+    /// group's point), then until no save begun before it is in flight
+    /// (being decided or queued; a failed one waits for a step): those
+    /// whose close record is below the journal's next record at its first
+    /// hold. A close begun after it, of any file, does not hold it. Then
+    /// waits until every record appended by then is built: what a test,
+    /// the CLI or a replay calls before it reads history. Never called
+    /// from a save worker or a group's worker, or with a [`SaveToDecide`]
+    /// or a group's gate held: it would wait for itself.
     ///
     /// # Errors
     ///
@@ -1063,6 +1068,12 @@ impl Recording {
     /// stop finds it: the stop is the one answer, whatever the builder
     /// said of it. Else as [`History::wait_built`], as an [`Error`].
     pub fn settle(&self) -> Result<RecordNo, Error> {
+        let queued = self.groups.queued();
+        drop(self.actor()?);
+        self.groups.wait_run(queued, || {
+            #[cfg(any(test, feature = "test-util"))]
+            self.settle_waits(None);
+        });
         let mut before = None;
         let through = loop {
             let actor = self.actor()?;

@@ -339,11 +339,13 @@ impl Mounted {
 
     /// `RELEASE` is a background request, sent in order before `close` returns.
     /// This mount's one serving thread answers in order, so a synchronous request
-    /// answered means the release was begun: its close is under way, its save
-    /// pending on the view's save worker. The stat only orders that start before
-    /// the gate's next line; `settle` then waits for the save itself
-    /// (`Recording::settle` waits for every close begun before it, this one
-    /// included; a failed save is not waited for). Events only: no poll.
+    /// answered means the release was begun: a tree file's close is under way,
+    /// its save pending on the view's save worker; a group member's `closed` is
+    /// queued on its group's worker. The stat only orders that start before the
+    /// gate's next line; `settle` then waits for the close itself
+    /// (`Recording::settle` waits for every member call queued before it, then
+    /// for every save begun before it, this one included; a failed save is not
+    /// waited for). Events only: no poll.
     fn released(&self) -> Result<(), CallError> {
         for root in self.mountpoints() {
             std::fs::metadata(&root).map_err(|e| io_fail("stat", &e))?;

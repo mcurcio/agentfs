@@ -13,6 +13,10 @@
 //! group's gate or for its copy holds only its group. A submit with no
 //! worker running starts one; it ends once its queue is empty and its group
 //! has no write-open. Threads are bounded by the groups with a member open.
+//!
+//! The volume numbers its jobs as they are queued and keeps those not yet
+//! run, so a settle waits for every member call queued before it
+//! ([`Groups::wait_run`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -43,7 +47,8 @@ struct Inner {
     held: Mutex<BTreeSet<Key>>,
     opened: Condvar,
     work: Mutex<Work>,
-    /// A job queued, a write-open ended, a close, a worker ended.
+    /// A job queued, a job run, a write-open ended, a close, a worker
+    /// ended.
     moved: Condvar,
 }
 
@@ -54,6 +59,13 @@ struct Work {
     all_closed: bool,
     /// The trees whose queues refuse jobs (a dropped fork).
     closed: BTreeSet<TreeId>,
+    /// The number of the last job queued, of any group: each job's is one
+    /// more than the job queued before it.
+    queued: u64,
+    /// The numbers of the jobs queued and not yet run to their end (a
+    /// panic is an end). Groups run in parallel, so these need not be the
+    /// last ones queued.
+    unrun: BTreeSet<u64>,
 }
 
 impl Work {
@@ -64,7 +76,8 @@ impl Work {
 
 #[derive(Default)]
 struct Queue {
-    jobs: VecDeque<GroupJob>,
+    /// Each job with its number.
+    jobs: VecDeque<(u64, GroupJob)>,
     /// The group's member write-opens: its worker waits for them.
     opens: usize,
     /// Its worker runs.
@@ -152,8 +165,11 @@ impl Groups {
         if work.is_closed(tree) {
             return Err(job);
         }
+        work.queued += 1;
+        let number = work.queued;
+        work.unrun.insert(number);
         let queue = work.queues.entry(key.clone()).or_default();
-        queue.jobs.push_back(job);
+        queue.jobs.push_back((number, job));
         if queue.running {
             drop(work);
             self.inner.moved.notify_all();
@@ -180,9 +196,36 @@ impl Groups {
                 if queue.idle() {
                     work.queues.remove(&key);
                 }
+                // Given back unrun: no settle waits for it.
+                work.unrun.remove(&number);
                 // The job pushed above is the last.
-                job.map_or(Ok(()), Err)
+                job.map_or(Ok(()), |(_, job)| Err(job))
             }
+        }
+    }
+
+    /// The number of the last job queued so far, of any group: what a
+    /// settle waits to see run ([`Groups::wait_run`]).
+    pub(in crate::tree_actor) fn queued(&self) -> u64 {
+        self.work().queued
+    }
+
+    /// Waits until every job numbered `queued` or below has run (a closed
+    /// queue runs what it holds), on each job's end, never a timer.
+    /// `waiting` runs once, with the queues locked, if it must wait. Never
+    /// called from a worker: it would wait for itself.
+    pub(in crate::tree_actor) fn wait_run(&self, queued: u64, waiting: impl FnOnce()) {
+        let behind = |work: &Work| work.unrun.first().is_some_and(|n| *n <= queued);
+        let mut work = self.work();
+        if behind(&work) {
+            waiting();
+        }
+        while behind(&work) {
+            work = self
+                .inner
+                .moved
+                .wait(work)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -286,13 +329,15 @@ fn serve(inner: &Inner, key: &Key) {
         let Some(queue) = work.queues.get_mut(key) else {
             break;
         };
-        if let Some(job) = queue.jobs.pop_front() {
+        if let Some((number, job)) = queue.jobs.pop_front() {
             drop(work);
             // A job's panic ends neither the worker nor its queue.
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
                 eprintln!("tree GroupJobPanicked: tree={} group={}", key.0, key.1.0);
             }
             work = inner.work.lock().unwrap_or_else(PoisonError::into_inner);
+            work.unrun.remove(&number);
+            inner.moved.notify_all();
             continue;
         }
         if queue.opens == 0 || closed {
@@ -390,5 +435,46 @@ mod tests {
             .unwrap();
         groups.close(None);
         assert!(groups.running().is_empty());
+    }
+
+    /// A wait for the jobs queued so far waits for each of them, though a
+    /// job queued after them, on another group, has run first.
+    #[test]
+    fn a_wait_for_the_jobs_queued_waits_for_each() {
+        let groups = Arc::new(Groups::default());
+        let (release, released) = mpsc::channel::<()>();
+        groups
+            .submit(
+                TreeId::Root,
+                &key("a.db"),
+                Box::new(move || {
+                    let _ = released.recv_timeout(HANG);
+                }),
+            )
+            .map_err(|_| ())
+            .unwrap();
+        let queued = groups.queued();
+        let (ran, later) = mpsc::channel();
+        groups
+            .submit(
+                TreeId::Root,
+                &key("b.db"),
+                Box::new(move || ran.send(()).unwrap()),
+            )
+            .map_err(|_| ())
+            .unwrap();
+        later.recv_timeout(HANG).unwrap();
+        groups.wait_ended(TreeId::Root, &key("b.db"));
+        let (waits, waiting) = mpsc::channel();
+        let waiter = {
+            let groups = Arc::clone(&groups);
+            std::thread::spawn(move || groups.wait_run(queued, || waits.send(()).unwrap()))
+        };
+        waiting
+            .recv_timeout(HANG)
+            .expect("a.db's job has not run: the wait waits");
+        release.send(()).unwrap();
+        waiter.join().unwrap();
+        groups.close(None);
     }
 }
