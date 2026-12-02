@@ -48,6 +48,7 @@ no_group_lock	R16.3	64	caught	step_checked
 no_header_zero_point	R16.1	64	caught	g3_every_trigger_covered
 no_last_close	R16.1	64	caught	g3_every_trigger_covered
 no_point_after	R16.1	64	caught	g3_every_trigger_covered
+no_recovery	R16.1	64	caught	group_recorded
 no_rename_point	R16.1	64	caught	g3_every_trigger_covered
 open_member_holds_no_key	R16.3	64	caught	group_locks
 p43a_hide_after_any_own_line	R10.9	64	caught	syncs_deliver
@@ -64,7 +65,7 @@ r_never_loses	R16.2	64	caught	group_upstream_wins
 recover_only_dirty	R16.1	64	caught	g3_every_trigger_covered
 rename_point_per_group	R3e	64	caught	g3_every_trigger_covered
 rollback_drops_deferred_calls	R5.3	64	caught	locks
-super_journal_not_recorded	R16	64	caught	assert
+super_journal_not_recorded	R16	64	caught	g1_point_is_one_instant
 sync_decides_the_collision	R3	64	caught	no_silent_loss
 sync_delivers_past_an_open_file	P2	64	caught	assert
 sync_never_delivers_a_prefix	P2	64	caught	assert
@@ -78,7 +79,7 @@ transaction_commit_keeps_the_raw_index	R5.5	64	caught	one_writer
 transaction_open_holds_nothing	R9.18	64	caught	assert
 transaction_save_commits	R5.5	64	caught	one_writer
 transaction_that_changes_nothing_commits	R5.5	64	caught	assert
-unadopted_keeps_its_record	R16	64	caught	assert
+unadopted_keeps_its_record	R16	64	caught	g2_no_part_of_a_group
 unfinished_line_lands_before_a_kept_line	R10.8	64	caught	no_joined_lines
 unlink_no_point_first	R16.1	64	caught	g1_point_is_one_instant
 waiting_take_records_only_open_files	R9	64	caught	locks
