@@ -465,22 +465,36 @@ pub fn mount(state: &Path, args: MountArgs, minter: Minter) -> Result<ExitCode> 
 /// event, parked at each gap until the gate's holder answers
 /// (docs/configuration.md, "Test builds only"). A gate that cannot open
 /// aborts, as the take gate's does: a test must not pass with the compactor
-/// running by itself. Any other build, or no variable: the defaults.
+/// running by itself. `AGENTFS_POINT_AFTER` in such a build sets the
+/// groups' byte trigger, in bytes; a value that is not a positive number
+/// aborts too. Any other build, or no variable: the defaults.
 pub(crate) fn upkeep() -> Upkeep {
     #[cfg(feature = "failpoints")]
     {
-        use agentfs_engine::tree_actor::COMPACT_GATE_VAR;
+        use agentfs_engine::tree_actor::{COMPACT_GATE_VAR, POINT_AFTER_VAR};
         use agentfs_failpoints::FifoGate;
+        let mut upkeep = Upkeep::default();
         if let Some(dir) = std::env::var_os(COMPACT_GATE_VAR) {
             match FifoGate::open(Path::new(&dir)) {
-                Ok(gate) => return Upkeep::gated(std::sync::Arc::new(gate)),
+                Ok(gate) => upkeep = Upkeep::gated(std::sync::Arc::new(gate)),
                 Err(e) => {
                     eprintln!("{COMPACT_GATE_VAR}: {e}");
                     std::process::abort();
                 }
             }
         }
+        if let Some(bytes) = std::env::var_os(POINT_AFTER_VAR) {
+            match bytes.to_str().and_then(|b| b.parse::<u64>().ok()) {
+                Some(bytes) if bytes > 0 => upkeep.point_after = bytes,
+                _ => {
+                    eprintln!("{POINT_AFTER_VAR}: {bytes:?} is not a positive number of bytes");
+                    std::process::abort();
+                }
+            }
+        }
+        upkeep
     }
+    #[cfg(not(feature = "failpoints"))]
     Upkeep::default()
 }
 

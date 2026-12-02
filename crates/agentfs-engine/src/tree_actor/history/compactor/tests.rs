@@ -310,6 +310,7 @@ fn a_save_after_a_fruitless_compaction_is_due() {
             segment_bytes: 1,
             compact_from: 4096,
             gate: None,
+            ..Upkeep::default()
         },
     );
     let history = v.history().clone();
@@ -390,6 +391,7 @@ fn a_baseline_holds_no_byte_after_the_built_point() {
             segment_bytes: 1 << 30,
             compact_from: u64::MAX,
             gate: None,
+            ..Upkeep::default()
         },
     );
     let history = v.history().clone();
@@ -454,6 +456,7 @@ fn bytes_appended_after_a_compactions_built_point_go_with_their_save() {
             segment_bytes: 1,
             compact_from: 4096,
             gate: None,
+            ..Upkeep::default()
         },
     );
     let history = v.history().clone();
@@ -517,6 +520,7 @@ fn built_events_under_a_held_open_do_not_each_compact() {
             segment_bytes: 1,
             compact_from: 4096,
             gate: None,
+            ..Upkeep::default()
         },
     );
     let history = v.history().clone();
@@ -808,6 +812,7 @@ fn creates_go_on_while_history_trails() {
         segment_bytes: 1024,
         compact_from: from,
         gate: None,
+        ..Upkeep::default()
     };
     let mut v = new_actor_with(tmp.path(), upkeep);
     v.settle().unwrap();
@@ -987,6 +992,7 @@ fn carrying() -> Upkeep {
         segment_bytes: 64 << 10,
         compact_from: u64::MAX,
         gate: None,
+        ..Upkeep::default()
     }
 }
 

@@ -259,6 +259,11 @@ impl Mounted {
                 agentfs_engine::tree_actor::COMPACT_GATE_VAR,
                 &self.compact_gate,
             )
+            // The model's group byte trigger, as the library replays it.
+            .env(
+                agentfs_engine::tree_actor::POINT_AFTER_VAR,
+                agentfs_model::groups::POINT_AFTER.to_string(),
+            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| io_fail("mount log", &e))?)
             .stderr(log);

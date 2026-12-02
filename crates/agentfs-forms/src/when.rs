@@ -282,6 +282,15 @@ impl Triggers {
         Self::default()
     }
 
+    /// The dispatch whose group trigger's byte trigger is `bytes`, not
+    /// [`at_points::POINT_AFTER`]: a test's parameter.
+    pub fn with_point_after(bytes: u64) -> Self {
+        Self {
+            points: AtPoints::with_point_after(bytes),
+            ..Self::default()
+        }
+    }
+
     pub fn writing(&self, s: &mut TriggerState, w: &Write<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.writing(&mut (), w),

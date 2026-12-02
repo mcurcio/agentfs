@@ -31,9 +31,27 @@ use crate::sealed::Sealed;
 /// commits that never sync (`synchronous=OFF`, WAL at `NORMAL`).
 pub const POINT_AFTER: u64 = 64 << 20;
 
-/// [`agentfs_contracts::forms::When::Points`]'s trigger.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AtPoints;
+/// [`agentfs_contracts::forms::When::Points`]'s trigger, with its byte
+/// trigger: [`POINT_AFTER`] by default, another only as a test's parameter
+/// ([`AtPoints::with_point_after`]), so a model's replay can reach it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtPoints {
+    point_after: u64,
+}
+
+impl Default for AtPoints {
+    fn default() -> Self {
+        Self::with_point_after(POINT_AFTER)
+    }
+}
+
+impl AtPoints {
+    /// The trigger whose byte trigger is `bytes` written since the last
+    /// point.
+    pub const fn with_point_after(bytes: u64) -> Self {
+        Self { point_after: bytes }
+    }
+}
 
 impl Sealed for AtPoints {}
 
@@ -153,8 +171,8 @@ impl Trigger for AtPoints {
     /// Another writer than the writer of the group's change since its last
     /// point: a point of that change first, even while the `-journal` is in
     /// use (a point names one writer). Else, with the `-journal` not in use,
-    /// [`POINT_AFTER`] bytes written since the last point: a point of them
-    /// first. Then the write is the state's.
+    /// more than the byte trigger's bytes ([`POINT_AFTER`]) written since
+    /// the last point: a point of them first. Then the write is the state's.
     fn writing(&self, s: &mut GroupState, w: &Write<'_>) -> Due {
         let len = match &w.what {
             Written::Range(r) => r.end.saturating_sub(r.start),
@@ -162,7 +180,7 @@ impl Trigger for AtPoints {
         };
         let due = if s.dirty && s.writer.as_ref().is_some_and(|last| last != w.by) {
             s.point(PointReason::OtherWriter)
-        } else if !s.in_use && s.dirty && s.bytes.saturating_add(len) > POINT_AFTER {
+        } else if !s.in_use && s.dirty && s.bytes.saturating_add(len) > self.point_after {
             s.point(PointReason::Bytes)
         } else {
             Due::Nothing
@@ -724,6 +742,19 @@ mod tests {
         let point = plan(c.write(DB, POINT_AFTER..POINT_AFTER + 1));
         assert_eq!(point.reason, PointReason::Bytes);
         assert_eq!(c.write(DB, 0..POINT_AFTER - 1), Due::Nothing);
+    }
+
+    /// A test's byte trigger (the model's replay): a point before the write
+    /// that crosses it, none at it.
+    #[test]
+    fn a_tests_byte_trigger_is_its_own() {
+        let mut c = Calls::new();
+        c.triggers = Triggers::with_point_after(24);
+        assert_eq!(c.write(DB, 0..24), Due::Nothing);
+        let point = plan(c.write(DB, 24..25));
+        assert_eq!(point.reason, PointReason::Bytes);
+        assert_eq!(point.written, None, "the group's first point copies all");
+        assert_eq!(c.write(DB, 0..23), Due::Nothing);
     }
 
     /// A rename into or out of the group: always a point, after it.

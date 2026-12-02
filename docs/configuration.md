@@ -1193,6 +1193,11 @@ compaction gate on the fifos `at` and `go` in that directory: one journal frame 
 segment, a compaction at every built event, and the compactor parked at each of its
 five gaps until a test answers `go` or `fail`; an empty line ends the gate
 (`agentfs_failpoints::FifoGate`, [trees](trees.md#recording-and-durability)).
+`AGENTFS_POINT_AFTER`, a number of bytes, sets the same volumes' database
+groups' byte trigger in place of 64 MiB: a point before the write that takes a group past
+that many bytes written since its last point
+([forms](library/forms.md)). The model's replay on mounts sets the model's
+own; a value that is not a positive number aborts the binary.
 
 **Tests only.** `AGENTFS_TEST_VOLUMES` is read by the test programs, never
 by a binary: it picks the slow tree tests' volume sizes

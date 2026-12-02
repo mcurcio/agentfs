@@ -284,9 +284,6 @@ impl World {
                 self.point_if(due);
             } else {
                 let due = self.groups.bytes_due(o.tree, g, bytes.len());
-                if due.is_some() {
-                    self.trace_call(out_of_scope("point-after"));
-                }
                 self.point_if(due);
             }
         }

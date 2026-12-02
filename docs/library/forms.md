@@ -96,7 +96,7 @@ use. Its table:
 | `synced` of any member | if a member changed, unless the `-journal` is in use (`Synced`): a rollback transaction makes one point, when its journal leaves use |
 | `closed` with `last`, `unlinked` with `last` | if a member changed (`LastClose`) |
 | `writing` by another writer than the writer of the group's change since its last point | if a member changed, before the write, the unlink or the rename, even while in use (`OtherWriter`) |
-| `writing` past `POINT_AFTER` (64 MiB) since the last point | if a member changed and the `-journal` is not in use, before the write (`Bytes`) |
+| `writing` past `POINT_AFTER` (64 MiB; a test's own through `Triggers::with_point_after`) since the last point | if a member changed and the `-journal` is not in use, before the write (`Bytes`) |
 | `renamed` into or out of the group's names | across two groups always; within one unless the `-journal` is in use (`Renamed`) |
 | `forking` | if a member changed and the `-journal` is not in use (`Fork`): the fork starts from the last point, what SQLite recovers to |
 | `stopping` | if a member changed (`Stop`) |

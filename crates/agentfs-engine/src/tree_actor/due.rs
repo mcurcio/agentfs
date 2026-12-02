@@ -98,6 +98,15 @@ pub(in crate::tree_actor) struct MemberOpen {
 }
 
 impl Asking {
+    /// No state yet, the triggers' group byte trigger `point_after`
+    /// ([`Upkeep::point_after`](super::Upkeep)).
+    pub(in crate::tree_actor) fn with_point_after(point_after: u64) -> Self {
+        Self {
+            triggers: Triggers::with_point_after(point_after),
+            ..Self::default()
+        }
+    }
+
     /// Write-open `handle` has ended: its state goes with it.
     pub(in crate::tree_actor) fn ended(&mut self, handle: u64) {
         self.opens.remove(&handle);

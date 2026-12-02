@@ -162,6 +162,7 @@ impl Compaction {
             segment_bytes: SEGMENT_BYTES,
             compact_from: COMPACT_FROM,
             gate: Some(gate),
+            point_after: agentfs_forms::when::at_points::POINT_AFTER,
         }
     }
 

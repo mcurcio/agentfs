@@ -87,6 +87,15 @@ pub fn create(dir: &Path, upkeep: Upkeep) -> Result<TreeActor, Error> {
     TreeActor::create_with(dir, &identity(), None, &PodContext::default(), upkeep)
 }
 
+/// A replay's upkeep: compacted through `turns`, and the model's group
+/// byte trigger ([`agentfs_model::groups::POINT_AFTER`]) in place of the
+/// engine's 64 MiB, so a trace whose writes reach it replays.
+fn upkeep(turns: &Arc<Turns>) -> Upkeep {
+    let mut upkeep = Upkeep::gated(turns.clone());
+    upkeep.point_after = agentfs_model::groups::POINT_AFTER as u64;
+    upkeep
+}
+
 /// The operator's rules of a replay whose trace makes group calls: the model's
 /// groups (`q.db`, `r.db`) are SQLite groups, each `-shm` untracked.
 pub const GROUP_RULES: &str = "*.db* agentfs.commit=fsync agentfs.group=sqlite\n";
@@ -209,7 +218,7 @@ impl Library {
             &identity(),
             root_owner,
             &PodContext::default(),
-            Upkeep::gated(turns.clone()),
+            upkeep(&turns),
         )
         .map_err(fail)?;
         seed(
@@ -228,8 +237,7 @@ impl Library {
                 .map_err(|e| CallError::new(format!("the group rules: {e}")))?;
             turns = Turns::new();
             volume =
-                Recording::open_with(dir, &PodContext::default(), Upkeep::gated(turns.clone()))
-                    .map_err(fail)?;
+                Recording::open_with(dir, &PodContext::default(), upkeep(&turns)).map_err(fail)?;
             volume.settle().map_err(fail)?;
         }
         Ok(Self {
@@ -580,7 +588,7 @@ impl TreeCalls for Library {
         self.volume = None;
         self.owners.clear();
         self.turns = Turns::new();
-        let upkeep = Upkeep::gated(self.turns.clone());
+        let upkeep = upkeep(&self.turns);
         let volume =
             Recording::open_with(&self.dir, &PodContext::default(), upkeep).map_err(fail)?;
         // Open never waits for history; the invariants read it after each call.

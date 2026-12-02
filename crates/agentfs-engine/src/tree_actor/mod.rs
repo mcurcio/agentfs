@@ -75,6 +75,12 @@ use history::{check_objects, clean_packs, read_trees, refs, remove_stale_locks, 
 pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
+
+/// The variable a `failpoints` build of the `agentfs` binary reads a
+/// volume's group byte trigger from ([`Upkeep::point_after`]), in bytes: the
+/// model's replay on mounts sets the model's. Release builds ignore it.
+#[cfg(any(test, feature = "test-util"))]
+pub const POINT_AFTER_VAR: &str = "AGENTFS_POINT_AFTER";
 use journal::compaction::{Checkpoint, JournalCompaction, Published};
 pub use journal::durable::{Durability, DurableError, RecordNo, Recorded};
 use journal::segment::SEGMENT_BYTES;
@@ -105,9 +111,9 @@ pub use untracked::{AreaWrite, UntrackedArea};
 
 const FORMAT: &str = "agentfs-trees-15\n";
 
-/// How one open volume keeps its journal (docs/library/engine.md, "Git-backed
-/// tree views"). Fixed for the life of the open; nothing of it is stored in
-/// the state area.
+/// How one open volume keeps its journal, and its groups' byte trigger
+/// (docs/library/engine.md, "Git-backed tree views"). Fixed for the life of
+/// the open; nothing of it is stored in the state area.
 #[derive(Clone)]
 pub struct Upkeep {
     /// The next frame starts a new segment once the current one has a record
@@ -122,6 +128,11 @@ pub struct Upkeep {
     /// Parks the compactor at each gap; with one, the compactor compacts at
     /// every built event. Default none.
     pub(crate) gate: Option<Arc<dyn CompactGate>>,
+    /// The bytes written to a group's members since its last point past
+    /// which the next write's point is due (`agentfs_forms`'s
+    /// `POINT_AFTER`, 64 MiB, by default). Another value is a test's
+    /// parameter: the model's replay sets its own, scaled down.
+    pub point_after: u64,
 }
 
 impl Default for Upkeep {
@@ -130,6 +141,7 @@ impl Default for Upkeep {
             segment_bytes: SEGMENT_BYTES,
             compact_from: COMPACT_FROM,
             gate: None,
+            point_after: agentfs_forms::when::at_points::POINT_AFTER,
         }
     }
 }
@@ -140,6 +152,7 @@ impl std::fmt::Debug for Upkeep {
             .field("segment_bytes", &self.segment_bytes)
             .field("compact_from", &self.compact_from)
             .field("gate", &self.gate.as_ref().map(|_| ".."))
+            .field("point_after", &self.point_after)
             .finish()
     }
 }
@@ -1198,7 +1211,7 @@ impl TreeActor {
             rows,
             sources,
             handles: BTreeMap::new(),
-            asking: due::Asking::default(),
+            asking: due::Asking::with_point_after(upkeep.point_after),
             pending_closes: Vec::new(),
             // Never a built record's: a journal that ends before the built
             // log is corrupt (`Journal::open`).
@@ -2200,6 +2213,7 @@ pub(crate) mod test_support {
             segment_bytes: 1,
             compact_from: u64::MAX,
             gate: None,
+            ..Upkeep::default()
         }
     }
 
