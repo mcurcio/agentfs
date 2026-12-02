@@ -244,18 +244,23 @@ The "when" of who changed what when is the commit's committer date, kept as its 
 
 ### The point step: a database group's commit (rule 16, R16 and R16.1)
 
-A database group's members (a database, its `-wal` and `-journal`; its `-shm` is never recorded) are ordinary files of
+A database group's members (a database, its `-wal`, `-journal` and super-journals `-mj*`; its `-shm` is never recorded) are ordinary files of
 the tree, written at once for every open: the journal above records no member write (R12 is the tracked half's). A
 member is recorded only by a **point**: one step, made before the call that triggered it returns, that copies every
 recorded member's bytes at one instant and commits them on the tree's branch, first parent the head, subject
 `Point by <writer>`, one writer (`Agentfs-Writer`), cause `Point`. The point's move queues a landing at the upstream
 and a sync in each child, as a save's does. What triggers a point and at which moment (before the call's bytes for
-another writer's change, after the call's effect for the rest) is MODEL.md's rule 16 table: a `-journal`'s unlink or
-cut to nothing, a member's fsync, the group's last close, a restart after a crash, another writer's change, a fork's
-step, enough bytes written, a rename into or out of the group. A trigger with nothing changed since the group's last
-point makes none. An fsync while the group's `-journal` is hot (there, not empty) makes none: in rollback-journal
-mode the journal's unlink or its cut to nothing is the transaction's commit, so a transaction makes one point (the
-owner, 2026-12-01: "A makes sense").
+another writer's change and for a write past the byte limit, after the call's effect for the rest) is MODEL.md's
+rule 16 table: the `-journal` leaving use (its unlink, its cut to nothing, a write that makes its first byte zero), a
+member's fsync, the group's last close, a restart after a crash, another writer's change, a fork's step, enough bytes
+written, a rename into or out of the group. A trigger with nothing changed since the group's last point makes none.
+While the group's `-journal` is in use no point of any kind is made, except before another writer's change and at a
+rename across two groups: in rollback-journal mode the journal leaving use is the transaction's commit, so a
+transaction makes one point (the owner, 2026-12-01: "A makes sense"). "In use" is read as SQLite reads it (A1', a
+design choice): never with no member open; at an open with none open, a journal not empty whose first byte is not
+zero; then entered at a write to it and left at its commit. A rename across two groups is one point holding both,
+which lands or loses whole. A recovery point names the volume (`agentfs`): member writes are not journaled, so after
+a kill no one knows who wrote them.
 
 ## 4. Refs: what lives where
 
@@ -694,8 +699,12 @@ A group has no lines to merge: its version is its last point's, unique in the vo
 change that made a point of a group lands it when the upstream still holds the version its writer saw (the change's
 first parent's) or the same version; otherwise the upstream's version wins whole, every member of it, the change
 loses whole (rule 3e), recorded as `group` with the two versions, and its point stays in history under its collision
-ref. Nothing merges inside a member. A point is a commit of its own, so a change holding a point holds no lines.
-A transaction stages no member (a member joins none), so a transaction's commit carries its begin's group.
+ref. Nothing merges inside a member. A point is a commit of its own, so a change holding a point holds no lines;
+a rename across two groups holds both groups' points, and loses whole if either loses. A loss needs its cause: the
+upstream holds a version the change's writer never saw. At a sync, a fork's group version the upstream has not
+decided stays, as an undecided line does. A transaction stages no member (a member joins none), so a transaction's
+commit changes no group; a point made while a transaction is open is on the fork's branch at once, and the
+transaction's rollback keeps it.
 
 ## 8. Sync: fetch, then fast-forward to the decided state
 
@@ -916,7 +925,7 @@ copy after the built-log entry is logged, and the next batch rebuilds the refs w
 | locks | none: held in memory by the actor | none survive: open files ended with their clients and are saved from the journal (row above); an unfinished take has no record, so its entry is still there and is taken again. In the model a take is one step, so none is unfinished at a crash |
 | object table | each tree's object per file identity, in the checkpoint as of its built point; the steps after it move them | rebuilt from the checkpoint and the steps' own transitions, never by file identity; an open whose object no path names is replayed as an orphan (saves nothing, `OrphanDropped`) |
 | objects | none: durable before a record names them | every pointer's commit, tree and blobs are checked (`rev-list --objects --no-walk --missing=print`): anything lost refuses to serve. Unreferenced objects: git's garbage collection |
-| a group's members (rule 16) | none: a member is an ordinary file, its writes in the file, recorded only by points | after an unclean stop, before any call, each group with a change since its last point gets one, the **recovery point**, of its members as the crash left them; their opens ended with the mount. A clean stop's last step is the stop's point, so it makes none. In the model a crash keeps every member's bytes (a process death) and `World::recover` makes the point in each tree |
+| a group's members (rule 16) | none: a member is an ordinary file, its writes in the file, recorded only by points | after an unclean stop, before any call, every group whose members differ from its head's point gets one, the **recovery point**, whole, of its members as the crash left them, named by the volume (nothing journals who wrote them); their opens ended with the mount. A clean stop's last step is the stop's point, so it makes none. In the model a crash keeps every member's bytes (a process death) and nothing else of them, and `World::recover` makes the point in each tree |
 
 ## 13. Where the virtual filesystem sits
 
@@ -1000,8 +1009,12 @@ policy of this revision included. Every check runs after every step, in every sc
 | A change's metadata and directory records land whole or not at all, and a loss by rule 13 or 14 has its cause in git (§7) | `entries_whole`, `upstream_wins`, `losers_pushed` | `r13_concurrent_chmods_the_upstream_wins_and_the_change_loses_whole`, `r14_removing_a_directory_the_upstream_filled_loses_whole`, `r14_moving_onto_a_path_the_upstream_filled_loses_whole` |
 | G1: a point is one instant: it holds exactly its group's recorded members at its moment, by the checks' own member oracle fed by the group calls as made (§3, rule 16) | `g1_point_is_one_instant` | `r16_a_write_by_another_writer_makes_a_point_first`, `r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`, `random_interleavings_groups` |
 | G2: no commit holds part of a group or a `-shm`, read from git (§6) | `g2_no_part_of_a_group` | `r16_a_shm_is_never_recorded`, `random_interleavings_groups` |
-| G3: a member's fsync outside a hot `-journal`, the `-journal`'s unlink or its cut to nothing is covered by a point before it returns (§3) | `g3_fsync_is_covered` | `r16_a_member_is_an_ordinary_file_recorded_only_at_points`, `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`, `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`, `r16_a_wal_commit_is_one_point_at_its_fsync`, `random_interleavings_groups` |
-| G4: a point names one writer, every change since the group's last point its own (§3) | `g4_point_one_writer` | `r16_a_write_by_another_writer_makes_a_point_first`, `random_interleavings_groups` |
+| G3: every trigger the checks' oracle finds due is covered by a point at its moment (§3) | `g3_every_trigger_covered` | `r16_a_member_is_an_ordinary_file_recorded_only_at_points`, `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`, `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`, `r16_a_wal_commit_is_one_point_at_its_fsync`, `random_interleavings_groups` |
+| G4: a point names one writer, every change since the group's last point its own; a recovery point names the volume (§3) | `g4_point_one_writer` | `r16_a_write_by_another_writer_makes_a_point_first`, `r16_a_recovery_point_holds_every_group_whole_named_by_the_volume`, `random_interleavings_groups` |
+| G5: at a landing a group's point loses exactly when the upstream holds a version its writer never saw, the upstream's kept and the loss recorded (R16.2, §7) | `group_upstream_wins` | `r16_2_r_db_the_upstream_wins_whole`, `r16_2_a_loss_needs_a_version_the_writer_never_saw`, `random_interleavings_groups` |
+| G6: a sync keeps a fork's group version the upstream has not decided (R16.2, §8) | `group_sync_keeps_undecided` | `r16_2_a_sync_keeps_the_forks_undecided_point`, `random_interleavings_groups` |
+| G7: in every tree, a group with no member open is recorded: its members are its head's point (principle 1, §3, §12) | `group_recorded` | `r16_a_first_file_then_a_kill_is_recorded_at_recovery`, `random_interleavings_groups` |
+| G8: no point while the `-journal` is in use but the two exceptions, one point after the call that ends a transaction (R16.1, §3) | `group_one_point_per_transaction` | `r16_1_no_point_of_any_kind_while_the_journal_is_in_use`, `r16_1_exclusive_locking_makes_one_point_per_transaction`, `random_interleavings_groups` |
 | A take writes no group with a member open in its tree (R16.3, §6); a group lands, syncs and loses whole, its loss's versions in git (R16.2, §7) | `group_locks`, `upstream_wins` | `r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close`, `r16_3_a_sync_of_a_group_waits_for_the_forks_member_to_close`, `r16_2_both_changed_the_upstreams_group_wins_whole` |
 | No clock decides anything | canonical text compare (`digest.rs`) | `r2_no_clock_commit_dates_decide_nothing`, `random_interleavings_commit_dates_decide_nothing` |
 
@@ -1093,8 +1106,10 @@ power loss, failed save or view-host restart.
 - **Database groups (rule 16).** A member's writes between points are in the file only, never journaled. A program
   that holds its database open for life holds back every landing and sync of that group into its tree until it exits
   (the landing stall, accepted: "it seems low risk for them to be indefinitely delayed", 2026-11-04). A rollback
-  transaction makes one point, at its commit; a point another trigger makes while the `-journal` is hot holds the
-  journal beside its database, which SQLite rolls back on open (MODEL.md, rule 16). A group that both
+  transaction makes one point, at its commit, and nothing records the group while its journal is in use; a recovery
+  point taken after a kill mid-transaction holds the journal beside its database, which SQLite rolls back on open
+  (MODEL.md, rule 16). A recovery point names the volume, not a writer. A rename across two groups loses whole if
+  either group loses. A group that both
   trees changed loses whole, every member. History grows by the pieces a point wrote, and a fork's losing point stays.
   A plain `git merge` of two branches that both changed a member corrupts it; only the referee merges groups.
 
@@ -1106,8 +1121,8 @@ moved between files, names that are not UTF-8, devices, FIFOs, sockets and exten
 and a sync that would put an upstream's entry under a directory the fork's undecided change removed (the model stops
 loudly); binary files beyond NUL bytes (the model's bytes are ASCII); approvals and landing timing;
 integrator patches; restarts beyond the crash's journal replay, and the actor (§3, §12); space limits; history truncation; views, rules, commit window;
-for database groups, pieces (the model keeps a member whole), super-journals, `journal_mode=persist`, a clean stop's point, reads of a member,
-groups in a transaction, and groups under git's own merge (rule 16 runs per line only).
+for database groups, pieces (the model keeps a member whole), reading a super-journal (one is recorded, never read), a clean stop's point, reads of a member,
+a Rules change mid-life (a group whose name another form holds), a kill inside a point, and groups under git's own merge (rule 16 runs per line only).
 
 ## 17. The older pages
 

@@ -494,24 +494,42 @@ and `agentfs.group` in `info/attributes`. Which calls make a point is MODEL.md's
   every open, and history records it only by points (R1.1 and R12 govern tracked files). Owner, 2026-11-30: "yes, im
   good with this proposal".
   Tests: `r16_a_member_is_an_ordinary_file_recorded_only_at_points`, `r16_a_shm_is_never_recorded`,
-  `r16_rename_and_link_across_forms_fail_with_exdev`
+  `r16_rename_and_link_across_forms_fail_with_exdev`, `r16_a_tracked_rename_onto_a_member_name_fails_with_exdev`,
+  `r16_a_super_journal_is_recorded`, `r16_a_point_with_no_member_leaves_the_group_unadopted`,
+  `r16_a_first_file_then_a_kill_is_recorded_at_recovery`,
+  `r16_a_recovery_point_holds_every_group_whole_named_by_the_volume`,
+  `r16_a_point_inside_a_transaction_commits_on_the_forks_branch_at_once`,
+  `r16_a_transactions_rollback_keeps_a_members_point`
 - **R16.1** · approved · A point is made at every trigger, none dropped or folded: every recorded member's bytes at
   one instant, one commit naming one writer, made before the call that triggered it returns. In rollback-journal
   mode an fsync while the `-journal` is in use makes no point; its deletion or truncation is the commit, one point
   per transaction. Owner, 2026-11-30: "yes, im good with this proposal"; 2026-12-01, asked whether a group makes
   no point while its `-journal` is in use and one when it is deleted or truncated, instead of a point at every
-  fsync: "A makes sense".
+  fsync: "A makes sense". *Design choice* (the agent's, revisable, not the owner's words: asked what "in use"
+  means, the owner, 2026-12-01: "i dont have enough context to answer this"; decided as A1', `OWNER-GUIDANCE.md`):
+  "in use" is read as SQLite reads it. With no member of the group open the journal is not in use; at an open with
+  none open it is in use when it is not empty and its first byte is not zero; it enters use at a write to it, and
+  leaves use at its unlink, its cut to nothing, or a write that makes its first byte zero, which is the commit, one
+  point after the call. While it is in use no point of any kind is made, except before another writer's change and
+  at a rename across two groups. *Design choice:* a trigger with nothing changed since the group's last point makes
+  none (that point holds the instant, as R8.2's save of nothing).
   Tests: `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`,
   `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`,
   `r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`,
   `r16_a_wal_commit_is_one_point_at_its_fsync`,
   `r16_a_write_by_another_writer_makes_a_point_first`, `r16_the_last_close_and_enough_bytes_make_points`,
-  `r16_a_crash_makes_a_recovery_point`
+  `r16_a_crash_makes_a_recovery_point`, `r16_1_no_point_of_any_kind_while_the_journal_is_in_use`,
+  `r16_1_a_full_transaction_is_in_use_from_its_zeroed_header`,
+  `r16_1_a_persist_transaction_makes_one_point_at_its_header_zeroed`,
+  `r16_1_exclusive_locking_makes_one_point_per_transaction`, `r16_1_a_hot_rollback_at_open_makes_one_point`,
+  `r16_1_another_writer_inside_a_transaction_points_first`
 - **R16.2** · approved · A group is one version that lands, syncs and loses whole, the upstream winning: a fork's
   point lands when the upstream still holds the version its writer saw; otherwise the upstream's version wins and
   the fork's stays in history. Owner, 2026-11-30: "yes, im good with this proposal".
   Tests: `r16_2_a_forks_point_lands_whole_over_an_unchanged_group`,
-  `r16_2_both_changed_the_upstreams_group_wins_whole`
+  `r16_2_both_changed_the_upstreams_group_wins_whole`, `r16_2_r_db_the_upstream_wins_whole`,
+  `r16_2_a_loss_needs_a_version_the_writer_never_saw`, `r16_2_a_sync_keeps_the_forks_undecided_point`,
+  `r16_a_rename_across_groups_lands_whole`, `r16_a_rename_across_groups_loses_whole`
 - **R16.3** · approved · A group is one lock key: a sync or landing writing any member waits until no member is open
   in that tree. Owner, 2026-11-30: "yes, im good with this proposal".
   Tests: `r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close`,
