@@ -6,6 +6,7 @@ use alloc::string::String;
 
 use crate::MergeFileIdentity;
 use agentfs_contracts::TreeId;
+use agentfs_contracts::forms::GroupKind;
 
 /// A file identity or a namespace slot involved in a change. Namespace slots
 /// are included because distinct files may compete for the same name.
@@ -15,7 +16,35 @@ pub enum Key {
     File(MergeFileIdentity),
     /// A name slot which may be claimed by another file.
     Name(String),
+    /// A group of members, by its main path ([`group`]): every member's
+    /// change and every member's write-open holds it, so a group is one
+    /// lock (R16.3).
+    Group(String),
 }
+
+/// The lock key of the group a member at `path` belongs to: its main path as
+/// the coarsest group kind names it. A member's leaf does not name its kind,
+/// so the rules take every kind's answer and keep the shortest main: a real
+/// group is never split, and two groups whose names one kind would join
+/// share one key, which only makes them wait for each other.
+pub fn group(path: &str) -> Key {
+    let mut main = path;
+    for kind in KINDS {
+        if let Some((of, _)) = kind.member(path)
+            && of.len() < main.len()
+        {
+            main = of;
+        }
+    }
+    Key::Group(main.into())
+}
+
+/// Every group kind. The match below fails to build when a kind is added
+/// without its entry here.
+const KINDS: [GroupKind; 2] = [GroupKind::Sqlite, GroupKind::One];
+const _: fn(GroupKind) = |kind| match kind {
+    GroupKind::Sqlite | GroupKind::One => {}
+};
 
 /// Files and source of a queue entry, in arrival order.
 #[derive(Clone, Debug)]
@@ -130,6 +159,18 @@ mod tests {
             source: TreeId::Fork(source),
             files: files.iter().copied().map(file).collect(),
         }
+    }
+
+    /// R16.3: every member of a group, whatever its kind, has its main's
+    /// key; a `-shm` is no member and keeps its own name.
+    #[test]
+    fn a_groups_members_share_its_main_paths_key() {
+        let key = Key::Group("d/x.db".into());
+        for path in ["d/x.db", "d/x.db-wal", "d/x.db-journal", "d/x.db-mj0A1B"] {
+            assert_eq!(group(path), key, "{path}");
+        }
+        assert_eq!(group("my-app.db"), Key::Group("my-app.db".into()));
+        assert_eq!(group("x.db-shm"), Key::Group("x.db-shm".into()));
     }
 
     #[test]

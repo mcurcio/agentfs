@@ -24,7 +24,8 @@ maps every module.
 | `undecided(fork, upstream, landed)` | The fork's versions and records the upstream has not decided (`Undecided`), asked of history through `landed` |
 | `sync(upstream, fork, undecided, last)` | A sync: the upstream's snapshot with the fork's undecided versions kept (`Synced`); `last` holds the upstream's last value of each file it ended that the fork keeps. It decides nothing. `Synced::unruled` names the first entry the rules do not decide, which the engine refuses to show (`Error::Unruled` there) |
 | `ended_files(upstream, undecided)` | The files the upstream ended that the fork keeps under an undecided name, whose last values the engine passes to `sync` |
-| `touches(before, after)` | A step's lock keys: every file whose name, value or metadata differ, each path it had or has, every directory that changed |
+| `touches(before, after)` | A step's lock keys: every file whose name, value or metadata differ, each path it had or has, every directory that changed; a member's change is its group's key alone (`queue::Key::Group`) |
+| `queue::group(path)` | The lock key of the group a member name belongs to: its main path as the coarsest group kind names it, since a member's leaf does not name its kind. A real group is never split; two groups one kind would join share a key and only wait for each other |
 | `consulted(base, incoming)` | The upstream's keys a landing reads beside its own (rule 14): a later step that touches one refuses the take |
 | `with_directories(keys)` | Those keys with the key of every directory above each name, the root left out |
 | `queue::eligible`, `queue::cut` | The queue's order (P1) and the `Cut` a prefix sync takes to, which stops at the first change an open file holds |
@@ -45,9 +46,23 @@ written over; `descends_from` walks it). It is stored flattened under its
 kind's key, so a lines file's JSON is `{"object":…,"lines":…,"meta":…}`, the
 bytes it had before values. `Value::shows_the_same` is R6.1's fast-forward
 test: the same runs of line versions, whatever each was written over; for an
-opaque value, the same version. `land`, `sync` and `undecided` do not decide
-an opaque value yet: a snapshot that holds one, on any side, is
-`Error::Format`. No tree holds one while Rules place no member.
+opaque value, the same version.
+
+**Members (R16.2, R16.3).** A point writes every member of its group, so a
+group's members in a snapshot share one version, and one change (a commit)
+holds at most one point. At a landing a member's opaque value lands when the
+upstream's is the one it was written over (at any remove), is dropped when
+the upstream holds it or one written over it, and otherwise loses to the
+upstream's, recorded as `CollisionKind::Opaque` naming both
+`Version::Opaque { file, version }`: the fork's point stays in history only.
+A member the upstream ended loses by name; the fork's removal of a member
+whose upstream value its writer never saw loses too. Any loss makes the whole
+change lose (rule 3e), so a group, and a change holding the points of two
+groups (a rename across them), lands or loses whole. `undecided` lists the
+fork's members whose point the upstream has not decided (`Undecided::opaque`);
+a sync shows such a group as the fork holds it, every member and only those
+(the upstream's other members of it hidden, and a removal kept), and every
+other member as the upstream holds it. No member is merged inside.
 
 ## Its port and its errors
 

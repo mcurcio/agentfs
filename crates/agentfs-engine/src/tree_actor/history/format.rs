@@ -265,6 +265,9 @@ pub(in crate::tree_actor) fn edits(
                     path: names_path(*id),
                 }),
             },
+            // A lock, no record: a member's step names each of its paths
+            // and identities too.
+            Key::Group(_) => {}
         }
     }
     Ok(edits)
