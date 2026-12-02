@@ -166,6 +166,11 @@ pub type Then = Box<dyn FnOnce(Result<(), Error>) + Send + 'static>;
 /// its refusal waits below.
 type Refused = (RecordNo, Then);
 
+/// Tests: what a settle tells its hook as it begins to wait
+/// (`Recording::on_settle_wait_with`).
+#[cfg(any(test, feature = "test-util"))]
+type SettleHook = Box<dyn Fn(Option<RecordNo>) + Send>;
+
 /// How a RELEASE goes on after its first half
 /// ([`Recording::start_close_with`]): saved already, under the one hold, or
 /// a pending save for the view's save worker to decide and land
@@ -412,11 +417,11 @@ pub struct Recording {
     /// Tests: runs inside every [`ActorGuard::unlocked`], lock released.
     #[cfg(test)]
     in_unlocked: Mutex<Option<Box<dyn Fn() + Send>>>,
-    /// Tests: runs as a settle begins to wait for the builder, after it
-    /// has asked for its records: a built or failed event from here on
-    /// answers that wait.
-    #[cfg(test)]
-    in_settle_build: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Tests: runs as a settle begins to wait: `Some(through)` for the
+    /// builder, after it has asked for its records through `through` (a
+    /// built or failed event from here on answers that wait).
+    #[cfg(any(test, feature = "test-util"))]
+    in_settle_wait: Mutex<Option<SettleHook>>,
     /// Each file's [`Recording::when_saved_then`] callbacks, each with the
     /// record its refusal waits below, run once no save of the file begun
     /// before that record is in flight. Locked only under the actor's lock.
@@ -499,8 +504,8 @@ impl Recording {
             in_wait: Mutex::new(None),
             #[cfg(test)]
             in_unlocked: Mutex::new(None),
-            #[cfg(test)]
-            in_settle_build: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            in_settle_wait: Mutex::new(None),
             waiters: Mutex::default(),
             epoch: Mutex::new(0),
             epoch_moved: Condvar::new(),
@@ -819,13 +824,27 @@ impl Recording {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
     }
 
-    /// Tests: `hook` runs as a settle begins to wait for the builder.
-    #[cfg(test)]
-    fn on_settle_build_with(&self, hook: impl Fn() + Send + 'static) {
+    /// Tests: `hook` runs as a settle begins to wait, with what it waits
+    /// for (`Recording::in_settle_wait`).
+    #[cfg_attr(feature = "test-util", visibility::make(pub))]
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn on_settle_wait_with(&self, hook: impl Fn(Option<RecordNo>) + Send + 'static) {
         *self
-            .in_settle_build
+            .in_settle_wait
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Tests: the settle hook, if set, told what the settle waits for.
+    #[cfg(any(test, feature = "test-util"))]
+    fn settle_waits(&self, through: Option<RecordNo>) {
+        if let Some(hook) = &*self
+            .in_settle_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            hook(through);
+        }
     }
 
     /// Tests: `hook` runs whenever a close or a settle begins to wait on
@@ -1057,14 +1076,8 @@ impl Recording {
             drop(actor);
             self.wait_epoch(seen);
         };
-        #[cfg(test)]
-        if let Some(hook) = &*self
-            .in_settle_build
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-        {
-            hook();
-        }
+        #[cfg(any(test, feature = "test-util"))]
+        self.settle_waits(Some(through));
         match self.history.wait_built(through) {
             Ok(built) => Ok(built),
             // A stop fails the builder too (a failed fsync): the stop
@@ -2332,7 +2345,7 @@ mod tests {
         }
         let (waiting, waits) = mpsc::channel::<()>();
         let waiting = Mutex::new(waiting);
-        rec.on_settle_build_with(move || {
+        rec.on_settle_wait_with(move |_| {
             let _ = waiting.lock().map(|w| w.send(()));
         });
         let settling = {

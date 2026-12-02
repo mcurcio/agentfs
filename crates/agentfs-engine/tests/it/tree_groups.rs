@@ -1412,3 +1412,83 @@ fn a_groups_worker_ends_with_its_last_open() {
     run.recording.wait_group_worker_ended(ROOT, "s.db");
     assert!(run.recording.group_workers().is_empty());
 }
+
+/// (22) A settle waits for every member call queued before it: a
+/// RELEASE's `closed` queued behind another job of its group, still
+/// waiting on the worker as the settle begins, is in the settle's answer.
+/// So a client that closes, then settles, reads the last close's point.
+#[test]
+fn a_settle_waits_for_the_member_calls_queued_before_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    // EXCLUSIVE locking with `journal_mode=persist`: two transactions,
+    // each one point at its zeroed header.
+    let db = run.open_member("q.db");
+    run.write("q.db", db, 0, &page(1));
+    run.sync("q.db", db);
+    let journal = run.open_member("q.db-journal");
+    for seed in [2, 4] {
+        run.write("q.db-journal", journal, 0, &page(9));
+        run.sync("q.db-journal", journal);
+        run.write("q.db", db, 0, &page(seed));
+        run.sync("q.db", db);
+        run.write("q.db-journal", journal, 0, &[0]);
+    }
+    run.close("q.db-journal", journal);
+    run.unlink("q.db-journal");
+    assert_eq!(run.points(tmp.path()).len(), 3);
+    let before = run.recording.actor().unwrap().durability().appended();
+
+    // A job holds the group's worker; the database's RELEASE queues
+    // behind it.
+    let (release, released) = mpsc::channel::<()>();
+    run.session
+        .member_then(
+            MemberAt::Name("q.db"),
+            job(move |_| {
+                let _ = released.recv_timeout(HANG);
+            }),
+        )
+        .unwrap();
+    let (closed, close_answer) = mpsc::channel();
+    run.session
+        .member_then(
+            MemberAt::Name("q.db"),
+            job(move |call| {
+                closed
+                    .send(call.and_then(|mut c| c.closed(db)).is_ok())
+                    .unwrap()
+            }),
+        )
+        .unwrap();
+
+    // The settle tells each wait it begins; the first lets the worker go.
+    let (waits, waited) = mpsc::channel();
+    let waits = std::sync::Mutex::new(waits);
+    run.recording.on_settle_wait_with(move |through| {
+        let _ = waits.lock().map(|w| w.send(through));
+    });
+    let settling = {
+        let recording = Arc::clone(&run.recording);
+        std::thread::spawn(move || recording.settle().map(drop))
+    };
+    let first = waited.recv_timeout(HANG).expect("the settle waits");
+    release.send(()).unwrap();
+    settling.join().unwrap().unwrap();
+    assert!(close_answer.recv_timeout(HANG).unwrap(), "the close");
+    // What the settle waited for the builder to build through.
+    let through = std::iter::once(first)
+        .chain(waited.try_iter())
+        .flatten()
+        .last();
+    assert!(
+        through.is_some_and(|through| through > before),
+        "the settle waited for the close's point: built through {through:?}, \
+         the third point at {before:?}"
+    );
+    let made = points(tmp.path());
+    assert_eq!(made.len(), 4, "the last close's point");
+    assert_eq!(member_at(tmp.path(), &made[0], "q.db").unwrap(), page(4));
+    assert_eq!(member_at(tmp.path(), &made[0], "q.db-journal"), None);
+}
