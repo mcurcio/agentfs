@@ -378,6 +378,32 @@ impl Store for Pieces {
         Ok(Box::new(bytes))
     }
 
+    /// Piece by piece, each read once: the record's length first, then
+    /// each piece against `file`'s bytes at its offset.
+    fn holds(
+        &self,
+        value: &FileValue,
+        name: &str,
+        at: &dyn Commit,
+        file: &dyn Image,
+    ) -> Result<bool, StoreError> {
+        let (_, record) = record_of(value)?;
+        if record.length != file.len() {
+            return Ok(false);
+        }
+        for index in 0..count(record.length) {
+            let within = index_name(index)?;
+            let piece = at
+                .blob(place(name, Some(&within)))?
+                .ok_or(StoreError::Format)?;
+            let want = PIECE.min(record.length - index * PIECE);
+            if piece.len() != want || !super::same(&*piece, 0, file, index * PIECE, want)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// [`StoreError::OtherStore`]: the landing rules decide no opaque value
     /// yet (they refuse a snapshot that holds one), so no take assembles a
     /// member.
@@ -658,6 +684,31 @@ mod tests {
             .map(|i| tree.entries[&format!("pieces/s.db/{}", index_name(i).unwrap())])
             .collect();
         assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
+    }
+
+    /// A member's pieces hold a file's bytes only when every piece and
+    /// the length match: one changed byte, one byte more or less, is not.
+    #[test]
+    fn the_pieces_hold_a_file_only_byte_for_byte() {
+        let mut m = Member::new();
+        let db = bytes(3 * PIECE as usize + 7, 8);
+        m.step(&db, None);
+        let value = m.value.clone().unwrap();
+        let holds = |file: &[u8]| Pieces.holds(&value, "s.db", &Read(&m.tree), &file).unwrap();
+        assert!(holds(&db));
+        let mut changed = db.clone();
+        changed[2 * PIECE as usize + 1] ^= 1;
+        assert!(!holds(&changed));
+        assert!(!holds(&db[..db.len() - 1]));
+        assert!(!holds(&[db.as_slice(), &[0]].concat()));
+        // An empty member holds no bytes, and no piece is read.
+        m.step(&[], Some(&[]));
+        let empty = m.value.clone().unwrap();
+        assert!(
+            Pieces
+                .holds(&empty, "s.db", &Read(&m.tree), &&[][..])
+                .unwrap()
+        );
     }
 
     /// An empty member has no folder; its value reads back as no bytes.

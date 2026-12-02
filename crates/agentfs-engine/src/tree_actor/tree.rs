@@ -493,6 +493,15 @@ impl Files {
         }
     }
 
+    /// `object`'s file at the built point, where no step since changed its
+    /// map: what history's built head holds of it.
+    pub(super) fn built_unchanged(&self, object: &u64) -> Option<&Arc<TreeFile>> {
+        if self.changed.contains_key(object) {
+            return None;
+        }
+        self.built.get(object)
+    }
+
     /// The map, to change: a built one is first copied into the changed
     /// layer (O(1): a map's pieces are shared).
     #[cfg_attr(

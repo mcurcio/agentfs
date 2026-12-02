@@ -859,7 +859,10 @@ read, and the group's next point copies every member. A clean stop leaves
 `clean-stop` in the state area; without it, the next open makes each group's
 recovery point before any call: each group the tree holds a member of, and
 each adopted by its record with no point yet, so a kill before a group's
-first point leaves it recorded at the next open. A member made and unlinked
+first point leaves it recorded at the next open. A group whose files are
+those of its last point, as built in history (the same names, and each
+file's mode, owner, length and bytes), makes no recovery point: a save of
+nothing commits nothing. A member made and unlinked
 before the kill is not in it. One group's failed recovery point is said
 (`tree PointFailed`) and left to the group's next point; the open goes on.
 Each member call runs on its group's worker, a thread named `tree-group`, in

@@ -491,6 +491,90 @@ fn an_open_after_a_stop_that_was_not_clean_makes_a_recovery_point() {
     assert!(subject.starts_with("Point by agentfs"), "{subject}");
 }
 
+/// A stop that was not clean, with every group as its last point holds
+/// it: the recovery commits nothing (a save of nothing, R8.2), and the
+/// group's next point copies every member whole. A member's mode, length
+/// or one byte changed, or a member no point holds, makes the recovery
+/// point.
+#[test]
+fn a_recovery_point_of_an_unchanged_group_commits_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &[page(1), page(2)].concat());
+    run.write("s.db", db, 2 * PIECE as u64, b"tail");
+    run.sync("s.db", db);
+    let wal = run.open_member("s.db-wal");
+    run.write("s.db-wal", wal, 0, &page(3));
+    run.sync("s.db-wal", wal);
+    let area = run.area();
+    assert_eq!(run.points(tmp.path()).len(), 2);
+    run.recording.kill();
+    drop(run);
+    let run = open(tmp.path());
+    assert_eq!(run.points(tmp.path()).len(), 2, "nothing changed: no point");
+    // The next point copies all: the state after the open knows nothing.
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(4));
+    run.sync("s.db", db);
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 3);
+    assert_eq!(
+        member_at(tmp.path(), &made[0], "s.db").unwrap(),
+        [page(4), page(2), b"tail".to_vec()].concat()
+    );
+    assert_eq!(
+        member_at(tmp.path(), &made[0], "s.db-wal").unwrap(),
+        page(3)
+    );
+    run.recording.kill();
+    drop(run);
+    type Edit<'a> = (&'a str, &'a dyn Fn(&Path));
+    let edits: [Edit<'_>; 4] = [
+        ("a byte", &|area| {
+            OpenOptions::new()
+                .write(true)
+                .open(area.join("s.db-wal"))
+                .unwrap()
+                .write_all_at(b"x", 100)
+                .unwrap();
+        }),
+        ("a length", &|area| {
+            OpenOptions::new()
+                .write(true)
+                .open(area.join("s.db"))
+                .unwrap()
+                .set_len(2 * PIECE as u64)
+                .unwrap();
+        }),
+        ("a mode", &|area| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(area.join("s.db"), fs::Permissions::from_mode(0o600)).unwrap();
+        }),
+        ("a member no point holds", &|area| {
+            fs::write(area.join("s.db-journal"), b"hot").unwrap();
+        }),
+    ];
+    let mut points = 3;
+    for (what, edit) in edits {
+        edit(&area);
+        let run = open(tmp.path());
+        points += 1;
+        assert_eq!(
+            run.points(tmp.path()).len(),
+            points,
+            "{what}: the recovery point"
+        );
+        run.recording.kill();
+        drop(run);
+        let run = open(tmp.path());
+        assert_eq!(run.points(tmp.path()).len(), points, "{what}: then none");
+        run.recording.kill();
+        drop(run);
+    }
+}
+
 /// `journal_mode=persist` and EXCLUSIVE locking keep the `-journal` and
 /// zero its header: the write that leaves its first byte zero while in use
 /// is the transaction's commit, one point after it, holding the database
@@ -599,8 +683,8 @@ fn a_copy_cut_short_leaves_no_point_and_the_next_copies_all() {
         run.settle();
         assert_eq!(
             run.points(tmp.path()).len(),
-            3,
-            "{place}: the recovery point"
+            2,
+            "{place}: no recovery point of a group its last point holds"
         );
     }
 }

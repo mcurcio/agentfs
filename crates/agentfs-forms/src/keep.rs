@@ -11,6 +11,7 @@ mod lines;
 pub mod pieces;
 
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use agentfs_contracts::forms::Keep;
@@ -95,6 +96,25 @@ pub trait Store: Sealed {
         at: &dyn Commit,
     ) -> Result<Box<dyn Image + Send + Sync>, StoreError>;
 
+    /// Whether commit `at` keeps exactly `file`'s bytes as the file of
+    /// value `value` at `name`: a recovery's check that a member is
+    /// unchanged since its group's last point, so a save of nothing commits
+    /// nothing (R8.2). Reads both a bounded part at a time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::bytes`]; `file`'s read.
+    fn holds(
+        &self,
+        value: &FileValue,
+        name: &str,
+        at: &dyn Commit,
+        file: &dyn Image,
+    ) -> Result<bool, StoreError> {
+        let kept = self.bytes(value, name, at)?;
+        same(&*kept, 0, file, 0, file.len()).map(|same| same && kept.len() == file.len())
+    }
+
     /// A value the landing rules decided, as a value of this store and the
     /// parts of its sources' bytes it is made of, in file order.
     ///
@@ -107,6 +127,48 @@ pub trait Store: Sealed {
         decided: &Value,
         sources: &[(&FileValue, &dyn Image)],
     ) -> Result<(FileValue, Vec<Part>), StoreError>;
+}
+
+/// The bytes a part to compare holds at once.
+const COMPARED: usize = 64 << 10;
+
+/// Whether `len` bytes of `a` at `a_at` equal those of `b` at `b_at`: false
+/// where either ends first.
+///
+/// # Errors
+///
+/// Either image's read.
+fn same(a: &dyn Image, a_at: u64, b: &dyn Image, b_at: u64, len: u64) -> Result<bool, StoreError> {
+    let mut left = vec![0_u8; COMPARED];
+    let mut right = vec![0_u8; COMPARED];
+    let mut done = 0;
+    while done < len {
+        let n =
+            usize::try_from((len - done).min(COMPARED as u64)).map_err(|_| StoreError::Format)?;
+        if !read_exact(a, &mut left[..n], a_at + done)?
+            || !read_exact(b, &mut right[..n], b_at + done)?
+            || left[..n] != right[..n]
+        {
+            return Ok(false);
+        }
+        done += n as u64;
+    }
+    Ok(true)
+}
+
+/// Fills `buf` from `image` at `at`: false where the image ends first.
+fn read_exact(image: &dyn Image, buf: &mut [u8], at: u64) -> Result<bool, StoreError> {
+    let mut done = 0;
+    while done < buf.len() {
+        let read = image
+            .read_at(&mut buf[done..], at + done as u64)
+            .map_err(agentfs_lines::Error::from)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        done += read;
+    }
+    Ok(true)
 }
 
 /// The value a step derives from.

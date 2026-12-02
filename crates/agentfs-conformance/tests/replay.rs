@@ -542,7 +542,7 @@ fn group_points_replay_the_same_on_the_library() {
     w.member_fsync(wal);
     assert!(w.rename_member(&m1(), "r.db-wal", "a").is_err(), "EXDEV");
     // Changed since its point, so the recovery records r.db too: a group
-    // unchanged at a recovery is `an_unchanged_group_at_recovery_...`'s.
+    // unchanged at a recovery is `an_unchanged_group_at_recovery_commits_nothing`'s.
     w.member_write(wal, 5, b"+");
     let j = w.open_member(&m1(), "q.db-journal");
     w.member_write(j, 0, b"hot");
@@ -579,28 +579,23 @@ fn an_unlink_or_a_rename_by_another_writer_points_first() {
     passes(&w);
 }
 
-/// Open divergence (`.claude/errata.md`, 2026-12-02, rule 16's 8c): a
-/// recovery commits a point of a group only if its members differ from the
-/// head's (R8.2), so a group unchanged since its last point keeps that
-/// point's writer in the model. The library commits a recovery point of
-/// every group whole, named by the volume. This test holds the divergence
-/// so it is never silent: it fails once the engine skips the unchanged
-/// point, and is then turned into a replay that `passes`.
+/// Rule 16's recovery (8c): a recovery commits a point of a group only if
+/// its members differ from what history holds of it (R8.2), so a group
+/// unchanged since its last point keeps that point and its writer; a group
+/// written since is recorded whole, named by the volume. Model and library
+/// compared after every call.
 #[test]
-fn an_unchanged_group_at_recovery_differs_on_the_library_until_8c() {
+fn an_unchanged_group_at_recovery_commits_nothing() {
     let mut w = world();
     let db = w.open_member(&m1(), "q.db");
     w.member_write(db, 0, b"one");
     w.member_fsync(db);
+    let r = w.open_member(&m1(), "r.db");
+    w.member_write(r, 0, b"two");
+    w.member_fsync(r);
+    w.member_write(r, 3, b"+");
     World::crash(&mut w);
-    let trace = parse(&render(w.trace())).unwrap();
-    let mut on_model = Recorder::default();
-    against_model(&trace, &mut on_model).unwrap();
-    let e = against_library(&trace, &mut Recorder::default()).unwrap_err();
-    assert!(
-        e.contains("(crash)") && e.contains("\"agentfs\"") && e.contains("\"m1\""),
-        "{e}"
-    );
+    passes(&w);
 }
 
 /// A group trace replays on a mount only when each tree's group calls are

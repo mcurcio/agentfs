@@ -19,6 +19,7 @@ use agentfs_forms::keep::Stores;
 use agentfs_forms::when::{GroupKey, PointReason};
 use rustix::fs::FileType;
 
+use super::history::ports::{Blobs, GitCommit};
 use super::journal::{Change, Entry, PointMember};
 use super::recording::FileMap;
 use super::untracked::UntrackedArea;
@@ -75,24 +76,7 @@ impl PointStart {
         &self,
         mut append: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<Vec<Copied>> {
-        let kind = self.form.group().ok_or(Error::Invalid)?.kind;
-        let (dir, _) = self.group.0.rsplit_once('/').unwrap_or(("", &self.group.0));
-        let mut members = Vec::new();
-        for (name, file) in self.area.entries(dir)? {
-            let path = if dir.is_empty() {
-                name
-            } else {
-                format!("{dir}/{name}")
-            };
-            if file != FileType::RegularFile
-                || kind
-                    .member(&path)
-                    .is_none_or(|(main, _)| main != self.group.0)
-            {
-                continue;
-            }
-            members.push(path);
-        }
+        let members = area_members(&self.area, &self.form, &self.group)?;
         let stores = Stores::new();
         let mut batch: Vec<u8> = Vec::new();
         let mut batches = 0_u64;
@@ -103,14 +87,7 @@ impl PointStart {
                 Err(e) if agentfs_os::confined::is_gone(&e) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-            let len = u64::try_from(st.st_size).map_err(|_| Error::Format)?;
-            let meta = Meta {
-                kind: Kind::File,
-                mode: Perm::from_mode(st.st_mode & 0o7777),
-                uid: st.st_uid,
-                gid: st.st_gid,
-            };
+            let (meta, len) = area_meta(&fd)?;
             let object = self.known.get(&path).copied();
             let ranges = self.ranges(&stores, (&path, object), len);
             let file = std::fs::File::from(fd);
@@ -187,6 +164,60 @@ impl PointStart {
             .map(|range| (range.start, range.end.min(len)))
             .collect()
     }
+}
+
+/// The member files of `group` (members of `form`) in `area`, in path
+/// order: every regular file at a name of the group.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a form of no group; the area's read.
+fn area_members(area: &UntrackedArea, form: &Form, group: &GroupKey) -> Result<Vec<String>> {
+    let kind = form.group().ok_or(Error::Invalid)?.kind;
+    let (dir, _) = group.0.rsplit_once('/').unwrap_or(("", &group.0));
+    let mut members = Vec::new();
+    for (name, file) in area.entries(dir)? {
+        let path = if dir.is_empty() {
+            name
+        } else {
+            format!("{dir}/{name}")
+        };
+        if file != FileType::RegularFile
+            || kind.member(&path).is_none_or(|(main, _)| main != group.0)
+        {
+            continue;
+        }
+        members.push(path);
+    }
+    Ok(members)
+}
+
+/// A file of the untracked area as an image a store compares.
+struct AreaFile(std::fs::File, u64);
+
+impl agentfs_lines::Image for AreaFile {
+    fn len(&self) -> u64 {
+        self.1
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let room = self.1.saturating_sub(offset);
+        let n = usize::try_from(room).map_or(buf.len(), |room| room.min(buf.len()));
+        self.0.read_at(&mut buf[..n], offset)
+    }
+}
+
+/// `file`'s metadata as a point records it, and its length.
+fn area_meta(fd: &rustix::fd::OwnedFd) -> Result<(Meta, u64)> {
+    let st = rustix::fs::fstat(fd).map_err(io::Error::from)?;
+    let len = u64::try_from(st.st_size).map_err(|_| Error::Format)?;
+    let meta = Meta {
+        kind: Kind::File,
+        mode: Perm::from_mode(st.st_mode & 0o7777),
+        uid: st.st_uid,
+        gid: st.st_gid,
+    };
+    Ok((meta, len))
 }
 
 /// `buf.len()` bytes of `file` at `at`: a file cut short meanwhile cannot
@@ -343,6 +374,62 @@ impl TreeActor {
         self.count_save(started);
         self.after_step();
         Ok(RecordNo::new(recorded))
+    }
+
+    /// Whether a recovery's point of `group` in `tree` would hold what
+    /// history already does, so it commits nothing (R8.2: a save of nothing
+    /// commits nothing): no step since the built point changed a member,
+    /// and the area holds exactly the built head's members, each with its
+    /// metadata, length and bytes, every piece compared. Any doubt answers
+    /// false, and the recovery point is made.
+    ///
+    /// # Errors
+    ///
+    /// The area's or history's read.
+    pub(in crate::tree_actor) fn group_unchanged(
+        &self,
+        tree: TreeId,
+        group: &GroupKey,
+    ) -> Result<bool> {
+        let form = self.member_of(tree, &group.0)?.3;
+        let area = self.untracked_area(tree)?;
+        let t = self.tree(tree)?;
+        let members = t.group_members(&group.0);
+        let found = area_members(&area, &form, group)?;
+        if !members.iter().map(|(path, _)| path).eq(found.iter()) {
+            return Ok(false);
+        }
+        if members.is_empty() {
+            return Ok(true);
+        }
+        let snapshot = self.history.snapshot();
+        let Some(head) = snapshot.head(tree) else {
+            return Ok(false);
+        };
+        let blobs = Blobs::default();
+        let commit = GitCommit::new(snapshot.repo(), head, &blobs)?;
+        let stores = Stores::new();
+        for (path, object) in members {
+            let (Some(built), Some(meta)) = (t.bytes.built_unchanged(&object), t.meta_of(object))
+            else {
+                return Ok(false);
+            };
+            let fd = match area.open_file(&path) {
+                Ok(fd) => fd,
+                Err(e) if agentfs_os::confined::is_gone(&e) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            let (found, len) = area_meta(&fd)?;
+            let file = AreaFile(std::fs::File::from(fd), len);
+            if found != *meta
+                || !stores
+                    .store(built.value.keep())
+                    .holds(&built.value, &path, &commit, &file)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Point `start` copied and recorded with the actor's lock held: a

@@ -309,7 +309,8 @@ What a power cut can lose in a tree view:
   `fsync`) returns only once its point is in the journal, and an `fsync` of
   a member is answered once that point is durable. After a kill the next open
   records a recovery point of the files as the database left them, so a hot
-  `-journal` is kept beside its database. A database's calls wait for its
+  `-journal` is kept beside its database; a database whose files are its
+  last point's makes none. A database's calls wait for its
   group alone, but its creates, renames and unlinks hold their directory's
   lock while they do. Tests: `crates/agentfs-engine/tests/it/tree_groups.rs`
   (points, recovery after a kill, adoption, the groups' workers), the

@@ -100,7 +100,14 @@ use. Its table:
 | `renamed` into or out of the group's names | across two groups always; within one unless the `-journal` is in use (`Renamed`) |
 | `forking` | if a member changed and the `-journal` is not in use (`Fork`): the fork starts from the last point, what SQLite recovers to |
 | `stopping` | if a member changed (`Stop`) |
-| `recovering` | always, every member whole (`Recovery`), named by the volume |
+| `recovering` | always, every member whole (`Recovery`), named by the volume; the engine asks it only of a group whose files differ from what history holds of it (below) |
+
+After a stop that was not clean the engine first compares each group's
+files in the tree's untracked area with its built head, where no step since
+the built point changed a member: the same member names, and each member's
+mode, owner, length and bytes (`Store::holds`). A group that matches makes no
+recovery point (a save of nothing commits nothing); any difference, or a
+group whose last point is not built yet, makes one.
 
 The first point after an open, and the next after `Triggers::point_lost`
 (a copy that failed), copies every member whole, and so does a point of a
@@ -168,6 +175,7 @@ answers for one file:
 | `remove(name, prior, entries)` | The entries of a name that is gone, whatever `prior` holds |
 | `check_out(to, checkout)` | The store's files of commit `to` in a tree's private checkout; the port owns what the checkout holds now and writes only what differs |
 | `bytes(value, name, commit)` | One file's bytes at a commit |
+| `holds(value, name, commit, file)` | Whether a commit keeps exactly `file`'s bytes for the file: a recovery's check that a member is unchanged since its group's last point. `Pieces` compares piece by piece, reading one at a time; `Lines` compares its blob |
 | `assemble(decided, sources)` | A value the landing rules decided, as the parts of its sources' bytes it is made of, in file order |
 | `extent(written)` | The bytes a point copies for these written ranges |
 
