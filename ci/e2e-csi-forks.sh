@@ -83,6 +83,28 @@ diagnose() {
   echo "---- git server"
   git --git-dir "${GIT_SERVER_REPOS:-/nonexistent}/history.git" for-each-ref 2>/dev/null
   tail -n 40 "${GIT_SERVER_DIR:-/nonexistent}"/logs/*.log 2>/dev/null
+  # The source volume's history in the node plugin, each tree's branch (root
+  # and the fork's): its last commits with their cause and format, and g.db's
+  # leaf (a member's names its pieces) and pieces at its head (agentfs-l7g).
+  local pv pod ref
+  pv=$(ka get pvc source -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+  pod=$(kd get pod -l "$PLUGIN_LABEL" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+  if [ -n "$pv" ] && [ -n "$pod" ]; then
+    dgit() { kd exec "$pod" -c agentfs-csi -- git --git-dir "$BASE/$pv/state/history.git" "$@"; }
+    echo "---- the source's history ($pv)"
+    dgit for-each-ref
+    for ref in $(dgit for-each-ref --format='%(refname)' refs/heads/); do
+      echo "---- $ref: last commits"
+      dgit log -n 30 --format='%h %s [%(trailers:key=Agentfs-Cause,valueonly,separator=%x2C) %(trailers:key=Agentfs-Format,valueonly,separator=%x2C)]' "$ref"
+      echo "---- $ref: commits that touched g.db"
+      dgit log -n 20 --format='%h %s' "$ref" -- "lines/$(tree_git_fanned g.db)" "files/$(tree_git_fanned g.db)" "pieces/$(tree_git_fanned g.db)"
+      echo "---- $ref: g.db's leaf"
+      dgit show "$ref:lines/$(tree_git_fanned g.db)"
+      echo
+      echo "---- $ref: g.db's pieces and files entry"
+      dgit ls-tree -r "$ref" -- "pieces/$(tree_git_fanned g.db)" "files/$(tree_git_fanned g.db)" | sed -n 1,40p
+    done
+  fi
   return 0
 }
 
