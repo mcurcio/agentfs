@@ -223,10 +223,25 @@ jobs:
           go-version: stable
           cache: false
       - run: ci/apt-install.sh fuse3
+      # csi-sanity from ci/install-csi-sanity.sh, the one home of its pin:
+      # the build is kept in the Actions cache under that pin, so Go's
+      # module proxy and checksum database are reached only on a miss.
+      - id: csi-sanity-key
+        run: echo "key=$(ci/install-csi-sanity.sh --cache-key)" >>"$GITHUB_OUTPUT"
+      - id: csi-sanity-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/csi-sanity/bin
+          key: ${{ steps.csi-sanity-key.outputs.key }}
       - name: install csi-sanity (pinned)
         run: |
-          GOBIN="$RUNNER_TEMP/bin" go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.6.0
-          echo "CSI_SANITY=$RUNNER_TEMP/bin/csi-sanity" >>"$GITHUB_ENV"
+          ci/install-csi-sanity.sh "$RUNNER_TEMP/csi-sanity"
+          echo "CSI_SANITY=$RUNNER_TEMP/csi-sanity/bin/csi-sanity" >>"$GITHUB_ENV"
+      - if: steps.csi-sanity-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/csi-sanity/bin
+          key: ${{ steps.csi-sanity-key.outputs.key }}
       - run: cargo build --locked --release -p agentfs-cli -p agentfs-csi
       - run: ci/csi-sanity.sh
       - name: driver logs

@@ -15,4 +15,4 @@ tonic client and server with `tonic-prost-build`.
 
 To update: fetch the new tag's `csi.proto` here, update the tag, commit and
 sha256 above, and check that `csi-sanity` in CI uses a matching
-`csi-test` release.
+`csi-test` release (its pin is in `ci/install-csi-sanity.sh`).

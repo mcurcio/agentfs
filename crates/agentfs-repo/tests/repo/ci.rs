@@ -262,6 +262,8 @@ const APT_HOME: &str = "ci/apt-install.sh";
 const KIND_HOME: &str = "ci/install-kind.sh";
 /// The one home of mdBook's download, its fallback build and its pins.
 const MDBOOK_HOME: &str = "ci/install-mdbook.sh";
+/// The one home of csi-sanity's build and its pin.
+const CSI_SANITY_HOME: &str = "ci/install-csi-sanity.sh";
 /// The one runner of [`KIND_HOME`] in a workflow, which caches what it
 /// verified.
 const KIND_ACTION: &str = ".github/actions/kind/action.yml";
@@ -316,8 +318,8 @@ fn heredoc_opened(name: &str, code: &str) -> Option<(String, bool)> {
 /// outside tool other than through its home: apt (`apt-get`, `apt`,
 /// `aptitude`) outside [`APT_HOME`] (a heredoc's lines, a container's
 /// build, are not the runner's, unless a shell reads them), a download of
-/// kind or kubectl outside [`KIND_HOME`] or of mdBook outside
-/// [`MDBOOK_HOME`], and a run of [`KIND_HOME`] in a
+/// kind or kubectl outside [`KIND_HOME`], of mdBook outside
+/// [`MDBOOK_HOME`] or of csi-sanity outside [`CSI_SANITY_HOME`], and a run of [`KIND_HOME`] in a
 /// workflow outside [`KIND_ACTION`]. A path filter naming a home is no run
 /// of it; comments are skipped. A heredoc that never ends is a problem too,
 /// as the scan cannot tell what follows it.
@@ -360,7 +362,7 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
                 "{at}: apt outside {APT_HOME}; run {APT_HOME} <packages>"
             ));
         }
-        let downloads: [(&str, &str, &[&str]); 2] = [
+        let downloads: [(&str, &str, &[&str]); 3] = [
             (
                 KIND_HOME,
                 "kind or kubectl",
@@ -375,6 +377,7 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
                 "mdBook",
                 &["rust-lang/mdBook/releases", "cargo install mdbook"],
             ),
+            (CSI_SANITY_HOME, "csi-sanity", &["kubernetes-csi/csi-test"]),
         ];
         for (home, tool, hosts) in downloads {
             if name != home && hosts.iter().any(|d| code.contains(d)) {
@@ -404,8 +407,8 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
 /// home each (docs/development.md, "Runners, images and runbooks"): Debian
 /// packages through `ci/apt-install.sh`, which reads only the Ubuntu
 /// archive, kind and kubectl through the kind action, which caches the
-/// binaries `ci/install-kind.sh` verified, and mdBook through
-/// `ci/install-mdbook.sh`.
+/// binaries `ci/install-kind.sh` verified, mdBook through
+/// `ci/install-mdbook.sh` and csi-sanity through `ci/install-csi-sanity.sh`.
 #[test]
 fn ci_installs_outside_tools_through_their_homes() {
     let root = root();
@@ -476,6 +479,10 @@ fn outside_tools_outside_their_homes_are_found() {
             "            \"https://github.com/rust-lang/mdBook/releases/download/$MDBOOK_VERSION/$tarball\"",
         ),
         ("ci/x.sh", "cargo install mdbook --version 0.5.4 --locked"),
+        (
+            workflow,
+            "          go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.6.0",
+        ),
     ] {
         assert!(
             !outside_tool_problems(name, bad).is_empty(),
@@ -499,6 +506,14 @@ fn outside_tools_outside_their_homes_are_found() {
         (
             workflow,
             "          ci/install-mdbook.sh \"$RUNNER_TEMP/mdbook\"",
+        ),
+        (
+            workflow,
+            "          ci/install-csi-sanity.sh \"$RUNNER_TEMP/csi-sanity\"",
+        ),
+        (
+            CSI_SANITY_HOME,
+            "CSI_TEST_MODULE=github.com/kubernetes-csi/csi-test/v5",
         ),
         (
             KIND_ACTION,

@@ -390,7 +390,8 @@ Every push runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
   front and `patch apply` at their failpoints. The `test (all)` job runs
   both as well.
 - **e2e csi-sanity** ([`ci/csi-sanity.sh`](../ci/csi-sanity.sh)): the
-  Kubernetes CSI conformance suite csi-test (`csi-sanity` v5.6.0, pinned)
+  Kubernetes CSI conformance suite csi-test (`csi-sanity`, pinned in
+  [`ci/install-csi-sanity.sh`](../ci/install-csi-sanity.sh))
   against `agentfs-csi` with real `agentfs init` and `agentfs host`
   children and FUSE views: every controller and node call, error codes,
   idempotency and cleanup, then no agentfs mount, published record or host
@@ -654,11 +655,20 @@ evidence. CI scripts judge the build:
   SHA-256, and raises a warning. That build takes minutes, not seconds,
   and is not cached, so it runs again on each refused cold-cache run.
   docs.yml's `book-fallback` job drills it on every run.
+  csi-sanity comes from
+  [`ci/install-csi-sanity.sh`](../ci/install-csi-sanity.sh), the one home
+  of its version. csi-test publishes no release binary, so the script
+  builds it with `go install` from Go's module proxy, checked against Go's
+  checksum database; ci.yml's csi-sanity job restores the build from the
+  Actions cache under a key made of the pin (`ci/install-csi-sanity.sh
+  --cache-key`), keeps it only when Go's build information names the
+  pinned version, and builds and saves it only on a miss.
   A test (`ci_installs_outside_tools_through_their_homes`)
   refuses `apt-get`, `apt` or `aptitude` outside `ci/apt-install.sh`
   (lines a shell reads from a heredoc included), a kind or kubectl
   download outside `ci/install-kind.sh`, an mdBook download or `cargo
-  install mdbook` outside `ci/install-mdbook.sh`, a workflow that runs the script
+  install mdbook` outside `ci/install-mdbook.sh`, a `go install` of csi-test outside
+  `ci/install-csi-sanity.sh`, a workflow that runs the script
   without the action, and a heredoc that never ends, which would hide the
   lines after it. Other outside hosts can still fail a job when they
   refuse, with no cache or fallback yet: dl.k8s.io for kubectl on a cache
@@ -667,7 +677,7 @@ evidence. CI scripts judge the build:
   `taiki-e/install-action` fetches; kernel.org for git on a cache miss of
   the pinned-git action; raw.githubusercontent.com in
   `ci/install-replay-log.sh`; proxy.golang.org and sum.golang.org for
-  csi-sanity and for kind's fallback itself; crates.io for mdBook's
+  csi-sanity on a cache miss and for kind's fallback itself; crates.io for mdBook's
   fallback; Docker Hub's mirror for
   images; and the Python packages of chart-testing. The next refusal
   among them extends this pattern to its host.
