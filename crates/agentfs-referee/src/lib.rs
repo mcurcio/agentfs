@@ -270,13 +270,15 @@ pub type PriorDecisions = BTreeMap<Version, Version>;
 
 /// Rule 3 at the upstream's queue: one change (`incoming`, made on `base`) into the upstream's
 /// head. Verdicts, names (R11.2), placing (R3e.1, R10.4, R10.8), whole (R3e). A transaction's
-/// commit and a landing alike.
+/// commit and a landing alike. What never crosses is taken out of the change first (R17.3,
+/// R17.4, [`crossing`]).
 pub fn land(
     upstream: &Snapshot,
     base: &Snapshot,
     incoming: &Snapshot,
     prior: &PriorDecisions,
 ) -> Result<Decision> {
+    let (base, incoming) = crossing::landing(base, incoming)?;
     let decision = land_by_line(
         &upstream.by_line()?,
         &base.by_line()?,
@@ -390,13 +392,15 @@ pub fn consulted(base: &Snapshot, incoming: &Snapshot) -> Result<BTreeSet<queue:
 /// fork keeps under an undecided name: until the upstream decides, that file reads as any other
 /// (R3a, R3d, finding 44). A member is not placed: a group the fork holds an undecided point of
 /// shows the fork's members, every one and only those (its names kept, the upstream's other
-/// members of it hidden); any other member shows the upstream's value (R16.2).
+/// members of it hidden); any other member shows the upstream's value (R16.2). The upstream's
+/// files that never cross are hidden and the fork's kept first (R17.3, R17.4, [`crossing`]).
 pub fn sync(
     upstream: &Snapshot,
     fork: &Snapshot,
     undecided: &Undecided,
     last: &BTreeMap<MergeFileIdentity, Value>,
 ) -> Result<Synced> {
+    let upstream = &crossing::syncing(upstream, fork)?;
     let kept = kept_groups(upstream, fork, undecided)?;
     let in_kept = |name: Option<&NameHistory>| -> Result<bool> {
         Ok(match name {
