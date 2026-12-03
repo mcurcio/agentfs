@@ -769,13 +769,16 @@ impl History {
     }
 
     /// The builder's wait for work: the record to build through, once one is
-    /// wanted past the built point and, after a failure, asked again since
-    /// `seen` requests. `None` when it should stop.
-    pub(in crate::tree_actor) fn next_work(&self, seen: &mut u64) -> Option<RecordNo> {
+    /// wanted past the built point and, after a failure or a batch that
+    /// stopped `short` of a rename whose file's earlier save is not
+    /// appended yet, asked again since `seen` requests (a step appended, a
+    /// want, a stop). `None` when it should stop: at a stop, such a builder
+    /// makes one more batch and exits without building through `wanted`.
+    pub(in crate::tree_actor) fn next_work(&self, seen: &mut u64, short: bool) -> Option<RecordNo> {
         let mut state = self.state();
         loop {
             if state.wanted > state.built {
-                if state.failed.is_none() || state.requests > *seen {
+                if (state.failed.is_none() && !short) || state.requests > *seen {
                     *seen = state.requests;
                     #[cfg(test)]
                     {

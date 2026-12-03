@@ -12,6 +12,13 @@
 //! recorded layout: when the builder's own replay of it does not match, the
 //! commit is flagged and building goes on ([`super::verify`]); only a layout
 //! that cannot be laid (`Disagrees`) stops building with the alarm.
+//!
+//! A rename comes after its file's earlier saves (docs/trees.md, "Pending
+//! saves"): each save of the file begun before the rename (a directory's,
+//! of every file under it) is built just ahead of it, at its own event and
+//! date and the file's old name, and passed over when its record is reached.
+//! A batch never ends between the two; one that meets such a rename before
+//! the save is durable ends just before it and waits for the next request.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -36,8 +43,9 @@ use crate::tree_actor::journal::durable::{Durability, RecordNo};
 use crate::tree_actor::journal::readback::CallReader;
 use crate::tree_actor::journal::segment::{FramePos, Relocations, Segment};
 use crate::tree_actor::journal::{
-    At, Change, Entry, Frame, PointMember, Record, RowRecord, SaveOutcome, Tail, TakeHead,
-    TakeRecord, Target, chunk_map, frame_at, link_map, runs_from_frame, take_chunks,
+    At, Change, Entry, Frame, PagePiece, PointMember, PointerChange, Record, RowRecord,
+    SaveOutcome, Tail, TakeHead, TakeRecord, Target, chunk_map, frame_at, link_map,
+    runs_from_frame, take_chunks,
 };
 use crate::tree_actor::pointers::Pointers;
 use crate::tree_actor::recording::file_map::{BaseFile, Source};
@@ -104,15 +112,18 @@ impl JournalReader {
         Ok(reader)
     }
 
-    /// Moves to the segment after the one read, if the journal has one.
-    fn next_segment(&mut self) -> bool {
-        let first = self.segment.first();
-        match self
-            .durability
+    /// The segment after `segment`, if the journal has one.
+    fn segment_after(&self, segment: &Segment) -> Option<Arc<Segment>> {
+        let first = segment.first();
+        self.durability
             .segments()
             .into_iter()
             .find(|s| s.first() > first)
-        {
+    }
+
+    /// Moves to the segment after the one read, if the journal has one.
+    fn next_segment(&mut self) -> bool {
+        match self.segment_after(&self.segment) {
             Some(next) => {
                 self.segment = next;
                 self.offset = 0;
@@ -122,42 +133,119 @@ impl JournalReader {
         }
     }
 
+    /// Each frame after the cursor from `from` on, through `through` and
+    /// never past the durable mark, handed to `each` until it answers
+    /// false; returns where the reading stopped. Moves nothing.
+    fn scan(
+        &self,
+        (mut segment, mut offset): ReadAt,
+        through: RecordNo,
+        mut each: impl FnMut(Frame) -> bool,
+    ) -> Result<ReadAt> {
+        // A record past the mark may yet be torn: nothing is built from it.
+        let through = through.min(self.durability.mark());
+        loop {
+            match frame_at(&segment, offset, self.salt, through)? {
+                At::Frame(frame, len) => {
+                    offset += len;
+                    if frame.0.seq > self.cursor && !each(*frame) {
+                        break;
+                    }
+                }
+                At::Later => break,
+                At::End => match self.segment_after(&segment) {
+                    Some(next) => {
+                        segment = next;
+                        offset = 0;
+                    }
+                    None => break,
+                },
+            }
+        }
+        Ok((segment, offset))
+    }
+
     /// Frames after the cursor through `through`, never past the durable
     /// mark, stopping after `max_steps` steps, and where they end. The cursor
     /// moves only at [`JournalReader::advance`].
     pub fn read(&mut self, through: RecordNo, max_steps: usize) -> Result<(Vec<Frame>, ReadAt)> {
-        // A record past the mark may yet be torn: nothing is built from it.
-        let through = through.min(self.durability.mark());
+        self.read_from((Arc::clone(&self.segment), self.offset), through, max_steps)
+    }
+
+    /// [`JournalReader::read`] from `from`, where an earlier read ended.
+    fn read_from(
+        &self,
+        from: ReadAt,
+        through: RecordNo,
+        max_steps: usize,
+    ) -> Result<(Vec<Frame>, ReadAt)> {
         let mut frames = Vec::new();
-        let mut steps = 0;
-        let (start, start_offset) = (Arc::clone(&self.segment), self.offset);
-        while steps < max_steps {
-            match frame_at(&self.segment, self.offset, self.salt, through)? {
-                At::Frame(frame, len) => {
-                    self.offset += len;
-                    if frame.0.seq > self.cursor {
-                        steps += usize::from(matches!(frame.0.entry, Entry::Step { .. }));
-                        frames.push(*frame);
-                    }
-                }
-                At::Later => break,
-                At::End => {
-                    if !self.next_segment() {
-                        break;
-                    }
-                }
-            }
+        if max_steps == 0 {
+            return Ok((frames, from));
         }
-        let end = (Arc::clone(&self.segment), self.offset);
-        // Nothing moves until the batch is built.
-        self.segment = start;
-        self.offset = start_offset;
+        let mut steps = 0;
+        let end = self.scan(from, through, |frame| {
+            steps += usize::from(matches!(frame.0.entry, Entry::Step { .. }));
+            frames.push(frame);
+            steps < max_steps
+        })?;
         Ok((frames, end))
+    }
+
+    /// The frames of each handle's save step and the `Entry::Bytes` records
+    /// just before it (`SaveOutcome::Saved { chunks }` of them), and every
+    /// `PageWrite` before the last of those steps, in record order: read
+    /// forward from the reader's position through `through` (never past the
+    /// durable mark), without moving the cursor. `Ok(None)` where any
+    /// handle's save step is not durable yet. What a rename's earlier saves
+    /// are built from ahead of it (docs/trees.md, "Pending saves").
+    fn saves_ahead(&self, handles: &[u64], through: RecordNo) -> Result<Option<Vec<Frame>>> {
+        let mut left: BTreeSet<u64> = handles.iter().copied().collect();
+        let mut found = Vec::new();
+        // The run of chunk records just read: a save's are right before it.
+        let mut chunks: Vec<Frame> = Vec::new();
+        self.scan((Arc::clone(&self.segment), self.offset), through, |frame| {
+            match &frame.0.entry {
+                Entry::Bytes => {
+                    chunks.push(frame);
+                    return true;
+                }
+                Entry::PageWrite { .. } => found.push(frame),
+                Entry::Step {
+                    change:
+                        Change::Save {
+                            handle, outcome, ..
+                        },
+                    ..
+                } if left.remove(handle) => {
+                    let n = match outcome {
+                        SaveOutcome::Saved { chunks, .. } => {
+                            usize::try_from(*chunks).unwrap_or(usize::MAX)
+                        }
+                        _ => 0,
+                    };
+                    let from = chunks.len().saturating_sub(n);
+                    found.extend(chunks.drain(from..));
+                    found.push(frame);
+                }
+                _ => {}
+            }
+            chunks.clear();
+            !left.is_empty()
+        })?;
+        Ok(left.is_empty().then_some(found))
     }
 
     /// The batch read up to `end`, through `through`, is built.
     pub fn advance(&mut self, end: ReadAt, through: RecordNo) {
         (self.segment, self.offset) = end;
+        self.cursor = self.cursor.max(through);
+    }
+
+    /// A batch that stopped short of a rename is built through `through`:
+    /// the cursor moves, the position stays, and the next read passes over
+    /// the frames at or below the cursor again.
+    fn advance_cursor(&mut self, through: RecordNo) {
         self.cursor = self.cursor.max(through);
     }
 }
@@ -201,6 +289,14 @@ pub(in crate::tree_actor) struct BuildState {
     points: imbl::OrdMap<u64, imbl::Vector<Tail>>,
     /// Files whose built map still reads journal frames: what rebase visits.
     framed: imbl::OrdSet<(TreeId, u64)>,
+    /// Closes begun whose save step is not applied yet, by file: the handles
+    /// in close order. A rename of the file builds their saves ahead of it.
+    begun: imbl::OrdMap<(TreeId, u64), imbl::Vector<u64>>,
+    /// Records already applied ahead of their place: a save step built ahead
+    /// of a rename, the `Entry::Bytes` records its layout reads and the
+    /// file's page writes before it. Passed over when reached in order;
+    /// empty at every built point.
+    ahead: imbl::OrdSet<RecordNo>,
 }
 
 /// A map for a file the builder's state just took: a save, a create, a take.
@@ -426,6 +522,23 @@ impl BuildState {
                     );
             }
         }
+        // Each open whose close has begun, in close order.
+        let mut closing: Vec<(RecordNo, u64, TreeId, u64)> = opens
+            .iter()
+            .filter_map(|(handle, folded)| {
+                let open = &folded.open;
+                Some((open.close_begun?, *handle, open.tree, open.object))
+            })
+            .collect();
+        closing.sort_unstable();
+        let begun = closing.into_iter().fold(
+            imbl::OrdMap::new(),
+            |mut begun: imbl::OrdMap<(TreeId, u64), imbl::Vector<u64>>,
+             (_, handle, tree, object)| {
+                begun.entry((tree, object)).or_default().push_back(handle);
+                begun
+            },
+        );
         let framed = trees
             .iter()
             .flat_map(|(id, tree)| {
@@ -476,6 +589,8 @@ impl BuildState {
                     points
                 }),
             framed,
+            begun,
+            ahead: imbl::OrdSet::new(),
         })
     }
 
@@ -558,6 +673,18 @@ impl BuildState {
         batch: &mut Batch<'_>,
     ) -> Result<()> {
         let seq = record.seq.get();
+        if self.ahead.remove(&record.seq).is_some() {
+            return match &record.entry {
+                Entry::Step {
+                    change,
+                    pointers,
+                    rows,
+                    ..
+                } => self.reached(record, change, rows, pointers, ctx, batch),
+                // Applied with the save built ahead.
+                _ => Ok(()),
+            };
+        }
         match &record.entry {
             Entry::Checkpoint { .. } => return Err(Error::Format),
             Entry::Open { tree, object, .. } => {
@@ -580,8 +707,16 @@ impl BuildState {
                     .calls
                     .push_back((seq, call.clone(), tail.pos.clone()));
             }
-            // A close's start builds nothing: its save step does.
-            Entry::CloseBegun { .. } => {}
+            // A close's start builds nothing: its save step does, ahead of
+            // a rename of its file.
+            Entry::CloseBegun { handle } => {
+                if let Some(open) = self.opens.get(handle) {
+                    self.begun
+                        .entry((open.tree, open.object))
+                        .or_default()
+                        .push_back(*handle);
+                }
+            }
             Entry::PageWrite { tree, object, runs } => self
                 .pages
                 .entry((tree.parse::<TreeId>()?, *object))
@@ -714,10 +849,6 @@ impl BuildState {
     /// One step, applied to the built trees in place: a failed batch drops
     /// the copy it built on.
     #[allow(
-        clippy::too_many_lines,
-        reason = "one arm per kind of step, as the record has"
-    )]
-    #[allow(
         clippy::too_many_arguments,
         reason = "the record's parts, passed through"
     )]
@@ -727,10 +858,191 @@ impl BuildState {
         tail: &Tail,
         by: &WriterAt,
         (change, rows): (&Change, &[RowRecord]),
-        changes: &[crate::tree_actor::journal::PointerChange],
+        changes: &[PointerChange],
         ctx: &Context<'_>,
         batch: &mut Batch<'_>,
     ) -> Result<()> {
+        let (head, owner) = self.change(record, tail, by, change, ctx, batch)?;
+        if let (Some(head), true) = (head, owner) {
+            self.own(EventNumber::new(record.seq.get()), head, batch);
+        }
+        self.finish_step(record, head, rows, changes, ctx, batch)
+    }
+
+    /// A save step built ahead of a rename, reached in order: no commit; its
+    /// head is the tree's head now, which holds the save, so its pointer
+    /// changes never move the branch back to the commit built ahead. Its
+    /// rows are committed here, in order.
+    fn reached(
+        &mut self,
+        record: &Record,
+        change: &Change,
+        rows: &[RowRecord],
+        changes: &[PointerChange],
+        ctx: &Context<'_>,
+        batch: &mut Batch<'_>,
+    ) -> Result<()> {
+        let Change::Save { tree, outcome, .. } = change else {
+            return Err(disagrees(record.seq.get()));
+        };
+        let head = match outcome {
+            SaveOutcome::Saved { .. } => {
+                // Its own chunk records were passed over; any before them
+                // are spent, as a save in order spends them.
+                self.bytes.clear();
+                Some(self.head(tree.parse::<TreeId>()?)?)
+            }
+            _ => None,
+        };
+        self.finish_step(record, head, rows, changes, ctx, batch)
+    }
+
+    /// `head` is the commit of direct step `event`: what a sync asks of it.
+    fn own(&mut self, event: EventNumber, head: Parent, batch: &mut Batch<'_>) {
+        match head {
+            Parent::Mark(mark) => {
+                batch.owners.insert(event, mark);
+            }
+            Parent::Built(oid) => {
+                self.owners.insert(event, oid);
+            }
+        }
+    }
+
+    /// The handles of every close begun and not yet saved of the files
+    /// `record` renames (a directory's: every file under it), when it is a
+    /// rename: whose saves are built ahead of it. Empty for any other record.
+    fn renamed_begun(&self, record: &Record) -> Result<Vec<u64>> {
+        let Entry::Step {
+            change: Change::Rename { tree, from, to },
+            ..
+        } = &record.entry
+        else {
+            return Ok(Vec::new());
+        };
+        if from == to || self.begun.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id = tree.parse::<TreeId>()?;
+        // A tree that is not there: the step itself says so.
+        let Some(t) = self.trees.get(&id) else {
+            return Ok(Vec::new());
+        };
+        let objects: Vec<u64> = match t.names.get(from.as_str()) {
+            Some(object) => vec![*object],
+            None => {
+                let prefix = format!("{from}/");
+                t.names
+                    .range::<_, str>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+                    .take_while(|(path, _)| path.starts_with(&prefix))
+                    .map(|(_, object)| *object)
+                    .collect()
+            }
+        };
+        Ok(objects
+            .into_iter()
+            .filter_map(|object| self.begun.get(&(id, object)))
+            .flat_map(|handles| handles.iter().copied())
+            .collect())
+    }
+
+    /// The saves of `handles`, begun before the rename at record `rename`,
+    /// built ahead of it from `frames` ([`JournalReader::saves_ahead`]), in
+    /// record order: each file's page writes recorded after the rename and
+    /// before its save, then the save with its chunk records. Each at its
+    /// own event and date, at its old name; each record noted in `ahead`.
+    fn build_ahead(
+        &mut self,
+        rename: RecordNo,
+        handles: &[u64],
+        frames: &[Frame],
+        ctx: &Context<'_>,
+        batch: &mut Batch<'_>,
+    ) -> Result<()> {
+        let files: BTreeSet<(TreeId, u64)> = handles
+            .iter()
+            .filter_map(|handle| self.opens.get(handle).map(|o| (o.tree, o.object)))
+            .collect();
+        let mut chunks: Vec<(u64, Tail)> = Vec::new();
+        for (record, tail) in frames {
+            let seq = record.seq.get();
+            match &record.entry {
+                // The file's page writes before its rename are held already.
+                Entry::PageWrite { tree, object, runs } => {
+                    let key = (tree.parse::<TreeId>()?, *object);
+                    if record.seq > rename && files.contains(&key) {
+                        let runs = runs_from_frame(runs, tail)?;
+                        self.pages
+                            .entry(key)
+                            .or_default()
+                            .extend(runs.into_iter().map(|r| (seq, r)));
+                        self.ahead.insert(record.seq);
+                    }
+                }
+                Entry::Bytes => chunks.push((seq, tail.clone())),
+                Entry::Step {
+                    by,
+                    change:
+                        Change::Save {
+                            tree,
+                            handle,
+                            pages: pieces,
+                            outcome,
+                        },
+                    ..
+                } => {
+                    let id = tree.parse::<TreeId>()?;
+                    let taken = match outcome {
+                        SaveOutcome::Saved { chunks: n, .. } => {
+                            // Checked: the `n` records right before the step.
+                            let taken = take_chunks(&mut chunks, seq, *n)?;
+                            for k in 1..=*n {
+                                self.ahead.insert(RecordNo::new(seq - k));
+                            }
+                            taken
+                        }
+                        _ => Vec::new(),
+                    };
+                    chunks.clear();
+                    let head = self.save(
+                        record,
+                        by,
+                        (id, *handle),
+                        (pieces, *outcome),
+                        taken,
+                        ctx,
+                        batch,
+                    )?;
+                    if let Some(head) = head {
+                        self.own(EventNumber::new(seq), head, batch);
+                        // The rename's commit goes over it. Its own pointer
+                        // changes wait for its record (`reached`).
+                        self.pointers.set(&refs::branch(id), Some(head));
+                    }
+                    self.ahead.insert(record.seq);
+                }
+                _ => return Err(Error::Format),
+            }
+        }
+        Ok(())
+    }
+
+    /// What one step changes: the commit it makes or moves its tree's head
+    /// to, if any, and whether that commit is the step's own (a direct
+    /// step's, which `owners` records).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per kind of step, as the record has"
+    )]
+    fn change(
+        &mut self,
+        record: &Record,
+        tail: &Tail,
+        by: &WriterAt,
+        change: &Change,
+        ctx: &Context<'_>,
+        batch: &mut Batch<'_>,
+    ) -> Result<(Option<Parent>, bool)> {
         let seq = record.seq.get();
         let event = EventNumber::new(seq);
         let direct = |action: Action, tree: TreeId, open: Option<u64>| {
@@ -858,138 +1170,20 @@ impl BuildState {
                 outcome,
             } => {
                 let id = tree.parse::<TreeId>()?;
-                let open = self.opens.remove(handle).ok_or_else(|| disagrees(seq))?;
-                if open.tree != id {
-                    return Err(disagrees(seq));
-                }
-                let t = self.trees.get_mut(&id).ok_or(Error::Format)?;
-                let keys = t.shape.save(open.object, *outcome, at_ns);
-                match outcome {
-                    SaveOutcome::AnonymousDropped => {
-                        t.files.remove(&open.object);
-                        self.framed.remove(&(id, open.object));
-                    }
-                    SaveOutcome::Unchanged | SaveOutcome::OrphanDropped => {}
-                    SaveOutcome::Saved { len, chunks } => {
-                        let chunks = self.take_chunks(seq, *chunks)?;
-                        // The record wins: a layout that cannot be read or
-                        // laid is the only disagreement that stops building.
-                        let recorded = Layout::read(*len, &chunks).map_err(|e| unlaid(e, seq))?;
-                        let writes: Vec<(u64, pages::Run)> = self
-                            .pages
-                            .get(&(id, open.object))
-                            .map(|runs| runs.iter().cloned().collect())
-                            .unwrap_or_default();
-                        let t = self.trees.get_mut(&id).ok_or(Error::Format)?;
-                        let saved = t.bytes_of(open.object).ok_or_else(|| disagrees(seq))?;
-                        // The open's calls are read where they are held.
-                        let replayed =
-                            Layout::replay(saved.len(), open.calls.iter(), &writes, pieces)?;
-                        // Each place from the calls and runs tracked here,
-                        // else from the journal by its record.
-                        let mut known = Positions::default();
-                        for (_, _, pos) in open.calls.iter() {
-                            known.add(pos);
-                        }
-                        for (_, run) in &writes {
-                            known.add(&run.at);
-                        }
-                        let mut journal: Option<CallReader> = None;
-                        let map = recorded
-                            .lay(saved, &mut |place| {
-                                if let Some(pos) = known.find(place) {
-                                    return Ok(Some(pos));
-                                }
-                                let reader = match &mut journal {
-                                    Some(reader) => reader,
-                                    empty => empty.insert(CallReader::of_segments(
-                                        ctx.durability.segments(),
-                                        ctx.salt,
-                                    )?),
-                                };
-                                Ok(reader
-                                    .record(place.record)?
-                                    .map(|(_, tail)| tail.pos.at(place.at)))
-                            })
-                            .map_err(|e| unlaid(e, seq))?;
-                        let old = t.files.get(&open.object).ok_or_else(|| disagrees(seq))?;
-                        let appended = recorded.only_extends(old.bytes.len());
-                        let before_len = old.bytes.len();
-                        let form = t.form(open.object);
-                        let changed = if appended {
-                            Changed::Appended
-                        } else {
-                            Changed::Unknown
-                        };
-                        let value =
-                            derive(ctx, form, event, prior(form, old, false), &map, changed)?;
-                        let map = saved_map(map, seq);
-                        t.files.insert(
-                            open.object,
-                            Arc::new(TreeFile {
-                                bytes: map.into(),
-                                value,
-                            }),
-                        );
-                        batch.files.insert((id, open.object));
-                        let flag = (replayed.as_ref() != Some(&recorded)).then(|| Flag {
-                            recorded: recorded.fingerprint(),
-                            replayed: replayed.as_ref().map(Layout::fingerprint),
-                            builder: verify::release_or_unknown(),
-                        });
-                        let message = Message::Direct {
-                            action: Action::Direct,
-                            by,
-                            tree: id,
-                            event,
-                            open: Some(*handle),
-                            unverified: flag.as_ref(),
-                        }
-                        .render(ctx.identity)?;
-                        let commit =
-                            self.commit_direct(id, &keys, &message, record.at_ns, batch)?;
-                        if let (Some(flag), Parent::Mark(mark)) = (flag, &commit) {
-                            let path = self
-                                .tree(id)?
-                                .names
-                                .of(open.object)
-                                .next()
-                                .unwrap_or_default()
-                                .to_owned();
-                            let evidence = Evidence::of(&Inputs {
-                                step: record.seq,
-                                handle: *handle,
-                                tree: id,
-                                object: open.object,
-                                path: &path,
-                                before_len,
-                                own: &open.calls,
-                                writes: &writes,
-                                pieces,
-                                recorded: &recorded,
-                                replayed: replayed.as_ref(),
-                            });
-                            batch.flags.push(Flagged {
-                                mark: *mark,
-                                step: record.seq,
-                                tree: id,
-                                path,
-                                flag,
-                                evidence,
-                                at_ns: record.at_ns,
-                            });
-                        }
-                        head = Some(commit);
-                        owner = true;
-                    }
-                }
-                if !self
-                    .opens
-                    .values()
-                    .any(|o| o.tree == id && o.object == open.object)
-                {
-                    self.pages.remove(&(id, open.object));
-                }
+                let chunks = match outcome {
+                    SaveOutcome::Saved { chunks, .. } => self.take_chunks(seq, *chunks)?,
+                    _ => Vec::new(),
+                };
+                head = self.save(
+                    record,
+                    by,
+                    (id, *handle),
+                    (pieces, *outcome),
+                    chunks,
+                    ctx,
+                    batch,
+                )?;
+                owner = head.is_some();
             }
             Change::Rename { tree, from, to } if dir_rename => {
                 // A directory's rename: each file under it gets a new name version.
@@ -1280,23 +1474,36 @@ impl BuildState {
                 for key in framed {
                     self.framed.remove(&key);
                 }
+                let begun: Vec<(TreeId, u64)> = self
+                    .begun
+                    .range((fork, 0)..=(fork, u64::MAX))
+                    .map(|(key, _)| *key)
+                    .collect();
+                for key in begun {
+                    self.begun.remove(&key);
+                }
                 batch.moved.remove(&fork);
                 batch.files.retain(|(tree, _)| *tree != fork);
                 batch.forked = true;
             }
         }
+        Ok((head, owner))
+    }
+
+    /// The rest of a step once its change is made: its head noted for a
+    /// later record naming it, its rows, its pointer changes.
+    fn finish_step(
+        &mut self,
+        record: &Record,
+        head: Option<Parent>,
+        rows: &[RowRecord],
+        changes: &[PointerChange],
+        ctx: &Context<'_>,
+        batch: &mut Batch<'_>,
+    ) -> Result<()> {
+        let seq = record.seq.get();
         if let Some(head) = head {
             self.heads.insert(record.seq, head);
-            if owner {
-                match head {
-                    Parent::Mark(mark) => {
-                        batch.owners.insert(event, mark);
-                    }
-                    Parent::Built(oid) => {
-                        self.owners.insert(event, oid);
-                    }
-                }
-            }
         }
         // After the change, its rows: a row chain's `Step(n)` is step `n`'s
         // last commit on that chain, never the step's head.
@@ -1330,6 +1537,174 @@ impl BuildState {
             self.pointers.set(&pointer.name, value);
         }
         Ok(())
+    }
+
+    /// A save step's change: the open's calls and page writes laid as its
+    /// recorded layout (from `chunks`, its `Entry::Bytes` records' tails)
+    /// over the file's saved bytes, and the commit it makes, if any. In
+    /// order, or ahead of a rename of its file (`BuildState::build_ahead`):
+    /// either way at its own event and date, at the name the file has now.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one save, as the record has it: laid, derived, verified, committed"
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the record's parts, passed through"
+    )]
+    fn save(
+        &mut self,
+        record: &Record,
+        by: &WriterAt,
+        (id, handle): (TreeId, u64),
+        (pieces, outcome): (&[PagePiece], SaveOutcome),
+        chunks: Vec<Tail>,
+        ctx: &Context<'_>,
+        batch: &mut Batch<'_>,
+    ) -> Result<Option<Parent>> {
+        let seq = record.seq.get();
+        let event = EventNumber::new(seq);
+        let at_ns = record.at_ns;
+        let mut head = None;
+        let open = self.opens.remove(&handle).ok_or_else(|| disagrees(seq))?;
+        if open.tree != id {
+            return Err(disagrees(seq));
+        }
+        let t = self.trees.get_mut(&id).ok_or(Error::Format)?;
+        let keys = t.shape.save(open.object, outcome, at_ns);
+        match outcome {
+            SaveOutcome::AnonymousDropped => {
+                t.files.remove(&open.object);
+                self.framed.remove(&(id, open.object));
+            }
+            SaveOutcome::Unchanged | SaveOutcome::OrphanDropped => {}
+            SaveOutcome::Saved { len, .. } => {
+                // The record wins: a layout that cannot be read or
+                // laid is the only disagreement that stops building.
+                let recorded = Layout::read(len, &chunks).map_err(|e| unlaid(e, seq))?;
+                let writes: Vec<(u64, pages::Run)> = self
+                    .pages
+                    .get(&(id, open.object))
+                    .map(|runs| runs.iter().cloned().collect())
+                    .unwrap_or_default();
+                let t = self.trees.get_mut(&id).ok_or(Error::Format)?;
+                let saved = t.bytes_of(open.object).ok_or_else(|| disagrees(seq))?;
+                // The open's calls are read where they are held.
+                let replayed = Layout::replay(saved.len(), open.calls.iter(), &writes, pieces)?;
+                // Each place from the calls and runs tracked here,
+                // else from the journal by its record.
+                let mut known = Positions::default();
+                for (_, _, pos) in open.calls.iter() {
+                    known.add(pos);
+                }
+                for (_, run) in &writes {
+                    known.add(&run.at);
+                }
+                let mut journal: Option<CallReader> = None;
+                let map = recorded
+                    .lay(saved, &mut |place| {
+                        if let Some(pos) = known.find(place) {
+                            return Ok(Some(pos));
+                        }
+                        let reader = match &mut journal {
+                            Some(reader) => reader,
+                            empty => empty.insert(CallReader::of_segments(
+                                ctx.durability.segments(),
+                                ctx.salt,
+                            )?),
+                        };
+                        Ok(reader
+                            .record(place.record)?
+                            .map(|(_, tail)| tail.pos.at(place.at)))
+                    })
+                    .map_err(|e| unlaid(e, seq))?;
+                let old = t.files.get(&open.object).ok_or_else(|| disagrees(seq))?;
+                let appended = recorded.only_extends(old.bytes.len());
+                let before_len = old.bytes.len();
+                let form = t.form(open.object);
+                let changed = if appended {
+                    Changed::Appended
+                } else {
+                    Changed::Unknown
+                };
+                let value = derive(ctx, form, event, prior(form, old, false), &map, changed)?;
+                let map = saved_map(map, seq);
+                t.files.insert(
+                    open.object,
+                    Arc::new(TreeFile {
+                        bytes: map.into(),
+                        value,
+                    }),
+                );
+                batch.files.insert((id, open.object));
+                let flag = (replayed.as_ref() != Some(&recorded)).then(|| Flag {
+                    recorded: recorded.fingerprint(),
+                    replayed: replayed.as_ref().map(Layout::fingerprint),
+                    builder: verify::release_or_unknown(),
+                });
+                let message = Message::Direct {
+                    action: Action::Direct,
+                    by,
+                    tree: id,
+                    event,
+                    open: Some(handle),
+                    unverified: flag.as_ref(),
+                }
+                .render(ctx.identity)?;
+                let commit = self.commit_direct(id, &keys, &message, record.at_ns, batch)?;
+                if let (Some(flag), Parent::Mark(mark)) = (flag, &commit) {
+                    let path = self
+                        .tree(id)?
+                        .names
+                        .of(open.object)
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let evidence = Evidence::of(&Inputs {
+                        step: record.seq,
+                        handle,
+                        tree: id,
+                        object: open.object,
+                        path: &path,
+                        before_len,
+                        own: &open.calls,
+                        writes: &writes,
+                        pieces,
+                        recorded: &recorded,
+                        replayed: replayed.as_ref(),
+                    });
+                    batch.flags.push(Flagged {
+                        mark: *mark,
+                        step: record.seq,
+                        tree: id,
+                        path,
+                        flag,
+                        evidence,
+                        at_ns: record.at_ns,
+                    });
+                }
+                head = Some(commit);
+            }
+        }
+        if !self
+            .opens
+            .values()
+            .any(|o| o.tree == id && o.object == open.object)
+        {
+            self.pages.remove(&(id, open.object));
+        }
+        self.close_ended(id, open.object, handle);
+        Ok(head)
+    }
+
+    /// `handle`'s close of `(tree, object)` has its save: it is no longer begun.
+    fn close_ended(&mut self, tree: TreeId, object: u64, handle: u64) {
+        if let Some(handles) = self.begun.get_mut(&(tree, object)) {
+            handles.retain(|h| *h != handle);
+            if handles.is_empty() {
+                self.begun.remove(&(tree, object));
+            }
+        }
     }
 
     /// A take: its decided files and names laid over the tree, and its head.
@@ -1720,6 +2095,16 @@ fn prior(form: Form, file: &TreeFile, replaced: bool) -> Prior<'_> {
     }
 }
 
+/// How one attempt at a batch ended ([`Builder::build`]).
+enum Built {
+    /// Built and installed, or nothing to install; `short` when it stopped
+    /// short of a rename whose file's earlier save is not durable yet.
+    Done { short: bool },
+    /// It met such a rename inside an earlier rename's saves built ahead:
+    /// try again, stopping short of that earlier rename, this record.
+    Redo(RecordNo),
+}
+
 /// The builder thread's own state.
 pub(in crate::tree_actor) struct Builder {
     pub state: BuildState,
@@ -1746,16 +2131,26 @@ impl Builder {
     /// the next request; returns once History asks it to stop.
     pub fn run(mut self) {
         let mut seen = 0;
-        while self.history.next_work(&mut seen).is_some() {
-            if let Err(e) = self.batch() {
-                self.history.failed_event(e, seen);
-            }
+        // The last batch stopped short of a rename whose earlier save is not
+        // appended yet: the next waits for a new request (the save's step,
+        // or a stop), never a timer.
+        let mut short = false;
+        while self.history.next_work(&mut seen, short).is_some() {
+            short = match self.batch() {
+                Ok(short) => short,
+                Err(e) => {
+                    self.history.failed_event(e, seen);
+                    false
+                }
+            };
         }
     }
 
     /// One batch: every durable record past the built point, built and
-    /// installed, or nothing reachable changed.
-    fn batch(&mut self) -> std::result::Result<(), BuildError> {
+    /// installed, or nothing reachable changed. True when it stopped short
+    /// of a rename whose file's earlier save is not durable yet
+    /// ([`JournalReader::saves_ahead`]).
+    fn batch(&mut self) -> std::result::Result<bool, BuildError> {
         agentfs_failpoints::hit("tree.build_before_batch")?;
         #[cfg(test)]
         self.history.batch_read(None);
@@ -1776,24 +2171,6 @@ impl Builder {
         self.durability
             .make_durable(last)
             .map_err(|e| BuildError::Io(e.errno()))?;
-        let (frames, offset) = self
-            .reader
-            .read(through, MAX_BATCH_STEPS)
-            .map_err(to_build_error)?;
-        // A batch cut at its step limit is built through its last record; the
-        // next batch follows at once, so built events (and the gate) keep coming.
-        let through = match frames.last() {
-            Some((record, _))
-                if frames
-                    .iter()
-                    .filter(|(r, _)| matches!(r.entry, Entry::Step { .. }))
-                    .count()
-                    >= MAX_BATCH_STEPS =>
-            {
-                record.seq
-            }
-            _ => through,
-        };
         // `checkpointed` never passes the record before the checkpoint's
         // oldest step head, so every head a record after it may still name
         // (a fork's target, a save's `old`, a switch record's step) stays.
@@ -1806,6 +2183,44 @@ impl Builder {
             self.state.heads = self.state.heads.split(&checkpointed).1;
         }
         self.state.relocate(self.durability.relocations());
+        let mut stop = None;
+        loop {
+            match self.build(through, stop, started)? {
+                Built::Done { short } => return Ok(short),
+                Built::Redo(at) => stop = Some(at),
+            }
+        }
+    }
+
+    /// One attempt at a batch through `through`, stopping short of record
+    /// `stop` when given. A batch that builds a save ahead of a rename ends
+    /// at or after that save's own record, past [`MAX_BATCH_STEPS`] if need
+    /// be: a built point between them would hand the actor a saved map that
+    /// already holds a save still pending live. One that meets a rename
+    /// whose file's earlier save is not durable ends before it; when that is
+    /// inside an earlier rename's saves built ahead, it is tried again
+    /// ending before that rename ([`Built::Redo`]).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one batch's build and install, in the order they must happen"
+    )]
+    fn build(
+        &mut self,
+        through: RecordNo,
+        stop: Option<RecordNo>,
+        started: std::time::Instant,
+    ) -> std::result::Result<Built, BuildError> {
+        let (mut frames, mut end) = self
+            .reader
+            .read(through, MAX_BATCH_STEPS)
+            .map_err(to_build_error)?;
+        // A batch cut at its step limit is built through its last record; the
+        // next batch follows at once, so built events (and the gate) keep coming.
+        let mut cut = frames
+            .iter()
+            .filter(|(r, _)| matches!(r.entry, Entry::Step { .. }))
+            .count()
+            >= MAX_BATCH_STEPS;
         let mut next = self.state.clone();
         let marks_path = self.root.join("build.marks");
         let repo = self.history.repo().clone();
@@ -1830,9 +2245,75 @@ impl Builder {
             files: BTreeSet::new(),
             flags: Vec::new(),
         };
-        for (record, tail) in &frames {
+        // Where the batch stops short: the rename it cannot build yet.
+        let mut short = None;
+        // The rename whose saves built ahead are not all reached yet.
+        let mut opened = None;
+        let mut at = 0;
+        loop {
+            if at == frames.len() {
+                // A save built ahead past the frames read: read on to it.
+                match (next.ahead.get_max(), frames.last()) {
+                    (Some(wanted), Some((last, _))) if last.seq < *wanted => {
+                        let (more, more_end) = self
+                            .reader
+                            .read_from(end.clone(), *wanted, usize::MAX)
+                            .map_err(to_build_error)?;
+                        if more.is_empty() {
+                            return Err(to_build_error(Error::Format));
+                        }
+                        frames.extend(more);
+                        end = more_end;
+                        cut = true;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            let (record, tail) = &frames[at];
+            at += 1;
+            if stop.is_some_and(|stop| record.seq >= stop) {
+                short = Some(record.seq);
+                break;
+            }
+            let handles = next.renamed_begun(record).map_err(to_build_error)?;
+            if !handles.is_empty() {
+                let Some(ahead) = self
+                    .reader
+                    .saves_ahead(&handles, through)
+                    .map_err(to_build_error)?
+                else {
+                    short = Some(record.seq);
+                    break;
+                };
+                if next.ahead.is_empty() {
+                    opened = Some(record.seq);
+                }
+                next.build_ahead(record.seq, &handles, &ahead, &ctx, &mut batch)
+                    .map_err(to_build_error)?;
+            }
             next.apply(record, tail, &ctx, &mut batch)
                 .map_err(to_build_error)?;
+            if next.ahead.is_empty() {
+                opened = None;
+            }
+        }
+        if !next.ahead.is_empty() {
+            // Stopped short between a rename and its saves built ahead.
+            return match (short, opened) {
+                (Some(_), Some(opened)) => Ok(Built::Redo(opened)),
+                _ => Err(to_build_error(Error::Format)),
+            };
+        }
+        let through = match (short, frames.last()) {
+            (Some(short), _) => RecordNo::new(short.get().saturating_sub(1)),
+            (None, Some((record, _))) if cut => record.seq,
+            (None, _) => through,
+        };
+        // Nothing past the built point before the rename: nothing to install,
+        // no built-log entry; the builder waits for the save's step.
+        if short.is_some() && through <= self.reader.cursor {
+            return Ok(Built::Done { short: true });
         }
         let marks = match batch.feed.take() {
             Some(feed) => {
@@ -1922,7 +2403,11 @@ impl Builder {
                 pending.flag.recorded,
             );
         }
-        self.reader.advance(offset, through);
+        if short.is_some() {
+            self.reader.advance_cursor(through);
+        } else {
+            self.reader.advance(end, through);
+        }
         let built = next.built_pointers().map_err(to_build_error)?;
         let owners = next.owners.clone();
         let scratch: Vec<(BuildRef, Oid)> = batch
@@ -1946,7 +2431,9 @@ impl Builder {
         let trees = self.state.trees.clone();
         self.history
             .built_event(through, built, (owners, objects, trees), started.elapsed());
-        Ok(())
+        Ok(Built::Done {
+            short: short.is_some(),
+        })
     }
 
     /// The files of each tree checked out through `through` that still read
