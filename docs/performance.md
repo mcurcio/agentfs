@@ -305,7 +305,7 @@ of its measured parts.
 
 ## Tree views, release build
 
-The `image` workflow runs four flat workloads through a tree view of the
+The `image` workflow runs seven flat workloads through a tree view of the
 built image, on its release build, with the state area on a fresh loop
 filesystem: once on ext4 and once on XFS (`ci/e2e-trees-tracer.sh
 --figures`, driving `ci/trees-figures.py`). Each figure is held to the
@@ -326,6 +326,7 @@ must exit 1, and the tracer runs it before the figures.
 | `write_1g` | The same run's last 64 writes, against 32 files of 1 MiB written in one write each | 300 s | Median within 1.5 times a 1 MiB file's write |
 | `close_frag` | Writes a 64 MiB file, then 200,000 64-byte writes at random offsets in one open, and closes it | 300 s | The longest hold of the volume's actor lock at most 50 ms (read alone, `--only close_frag`) |
 | `write_1m` | 1,000,000 sequential 64-byte appends in one open, then the close | 300 s | The view's peak through the save and its build at most 256 MiB over its memory before |
+| `atomic_save` | git's lock-then-rename 200 times: writes a 4 KiB `fig-atomic.lock`, closes it and renames it onto `fig-atomic`; each loop timed to the `stat` after its rename | 60 s | p50 7 ms and p99 20 ms a loop (twice `close_4k`'s), and `drain_s` within 60 s: history builds each rename after its file's save ([trees](trees.md#pending-saves)) |
 | `restart` | Stops the view and mounts it again on the state the run left (about 50,000 files) | | Mounted within 15 s, peak from start to mount under 256 MiB |
 | `long_history` | 2,000 more creates on the restarted view | 120 s | Mean ms a create within 1.2 times `create`'s first 2,000 |
 

@@ -358,7 +358,7 @@ w = {w["name"]: w for w in json.load(open(sys.argv[1]))["workloads"]}[sys.argv[2
 print(json.dumps(w.get(sys.argv[3], 0)))' "$report" "$1" "$2"
   }
   listed() { python3 -c 'import json, sys; print(*(w["name"] for w in json.load(open(sys.argv[1]))["workloads"]))' "$report"; }
-  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m" \
+  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m atomic_save" \
     "$(listed)" 'the report lists every workload'
   # A save each workload saw answered is in history once the built point reached
   # it (drain_s); a save the deadline caught may have landed after it, so history
@@ -388,6 +388,12 @@ print(json.dumps(w.get(sys.argv[3], 0)))' "$report" "$1" "$2"
   if closed write_1m && drained write_1m; then
     assert_eq 64000000 "$(in_history cat-file -s "root:files/$(tree_git_fanned fig-appends)")" 'the million appends are in history'
   fi
+  n=$(figure atomic_save count)
+  if [ "$n" -gt 0 ] && drained atomic_save; then
+    held=$(in_history show "root:files/$(tree_git_fanned fig-atomic)" | sed -n 1p)
+    [ "$held" -ge "$n" ] || fail "history holds atomic save $held, the workload saw $n answered"
+    pass "atomic save $n is in history"
+  fi
 
   step "5. restart: the view mounted again on the figures' state, then a long history"
   # A clean stop builds every record appended; the restart then reads it all.
@@ -414,7 +420,7 @@ PY
     --baseline "$report" --restart-mount-s "$mount_s" --restart-peak "$RESTART_PEAK" \
     --output "$report" || restarted=$?
   cat "$report"
-  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m restart long_history" \
+  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m atomic_save restart long_history" \
     "$(listed)" 'the report lists the restart and the long history'
   n=$(figure long_history count)
   if [ "$n" -gt 0 ] && drained long_history; then

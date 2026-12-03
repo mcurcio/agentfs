@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The tree views' release figures (docs/performance.md, "Tree views, release build").
 
-Runs six flat workloads through a mounted tree view, each against its own
+Runs seven flat workloads through a mounted tree view, each against its own
 deadline, compares each figure with its bar in ci/trees-budget.json, and
 writes the report as JSON. A figure that misses its bar sets `warn`. A gated
 one (`"gate": true` in the budget: the many-file `create`) prints an
@@ -458,6 +458,26 @@ def write_1m(view, run, _target):
     run.finished = True
 
 
+def atomic_save(view, run, target):
+    """git's lock-then-rename, `target` times: write a 4 KiB temporary file,
+    close it and rename it onto one target, then stat the target. Each
+    rename waits for the target's earlier save to land, and history builds
+    it after the temporary file's save (docs/trees.md, "Pending saves")."""
+    path = os.path.join(view, "fig-atomic")
+    temporary = path + ".lock"
+    for n in range(1, target + 1):
+        if not run.open():
+            return
+        data = page(n)
+        start = time.monotonic()
+        write_file(temporary, data)
+        os.rename(temporary, path)
+        os.stat(path)
+        if not run.done(start):
+            return
+    run.finished = True
+
+
 def long_history(view, run, target):
     """`create`'s files again, on the restarted view of a long history."""
     for n in range(1, target + 1):
@@ -497,7 +517,7 @@ def figures(name, run, budget):
     """The report's figure for one workload, from what it reached by its deadline."""
     samples = run.samples
     figure = {"deadline_s": budget["deadline_s"], "finished": run.finished, **run.extra}
-    if name == "close_4k":
+    if name in ("close_4k", "atomic_save"):
         figure.update(target=budget["count"], count=len(samples))
         if samples:
             figure.update(p50_ms=ms(statistics.median(samples)), p99_ms=ms(p99(samples)))
@@ -800,7 +820,7 @@ def abort_connection(dev):
 
 WORKLOADS = [("close_4k", close_4k), ("create", create), ("close_64m", close_64m),
              ("close_1g", close_1g), ("close_frag", close_frag), ("write_1m", write_1m),
-             ("long_history", long_history)]
+             ("atomic_save", atomic_save), ("long_history", long_history)]
 # Run only on a view restarted on the first run's state (--baseline).
 AFTER_RESTART = ("long_history",)
 # Workloads whose memory a PeakSampler reads: memory_create, memory_1g, write_1m.
