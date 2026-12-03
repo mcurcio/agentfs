@@ -80,6 +80,9 @@ struct Queue {
     jobs: VecDeque<(u64, GroupJob)>,
     /// The group's member write-opens: its worker waits for them.
     opens: usize,
+    /// The number of the job its worker runs now, from leaving the queue
+    /// to its end.
+    current: Option<u64>,
     /// Its worker runs.
     running: bool,
     /// Its worker, while no close has taken it to join.
@@ -89,6 +92,12 @@ struct Queue {
 impl Queue {
     fn idle(&self) -> bool {
         self.jobs.is_empty() && self.opens == 0 && !self.running
+    }
+
+    /// The number of the queue's last job not yet run to its end: the last
+    /// queued, or else the one running.
+    fn last(&self) -> Option<u64> {
+        self.jobs.back().map(|(number, _)| *number).or(self.current)
     }
 }
 
@@ -143,21 +152,25 @@ impl Groups {
         GroupHeld { groups: self, key }
     }
 
-    /// Waits until no member call of `group` in `tree` is queued (each job
-    /// run, on the event of its end). A take writing a member waits here,
-    /// then holds the gate, which no running call holds then. A write-open
-    /// is not waited for here: it holds the group's lock key, so the take
-    /// is refused under the actor's lock and waits in its queue (P1), and
-    /// no thread waits on a program that holds its database open. Never
-    /// called with the actor locked.
+    /// Waits until every member call of `group` in `tree` queued before
+    /// this wait has run to its end, on the event of that end (later calls
+    /// are not waited for, so a stream of them never starves the wait). A
+    /// take writing a member waits here, then holds the gate. A job that
+    /// has left its queue but not yet reached the gate is still waited for:
+    /// waiting only for an empty queue let the take reach the gate first.
+    /// A write-open is not waited for here: it holds the group's lock key,
+    /// so the take is refused under the actor's lock and waits in its queue
+    /// (P1), and no thread waits on a program that holds its database open.
+    /// Never called with the actor locked.
     pub(in crate::tree_actor) fn wait_idle(&self, tree: TreeId, group: &GroupKey) {
         let key = (tree, group.clone());
         let mut work = self.work();
-        while work
-            .queues
-            .get(&key)
-            .is_some_and(|queue| !queue.jobs.is_empty())
-        {
+        // A queue's jobs run in order, so its last job's end is the end of
+        // every job before it.
+        let Some(last) = work.queues.get(&key).and_then(Queue::last) else {
+            return;
+        };
+        while work.unrun.contains(&last) {
             work = self
                 .inner
                 .moved
@@ -357,6 +370,7 @@ fn serve(inner: &Inner, key: &Key) {
             break;
         };
         if let Some((number, job)) = queue.jobs.pop_front() {
+            queue.current = Some(number);
             drop(work);
             // A job's panic ends neither the worker nor its queue.
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
@@ -364,6 +378,9 @@ fn serve(inner: &Inner, key: &Key) {
             }
             work = inner.work.lock().unwrap_or_else(PoisonError::into_inner);
             work.unrun.remove(&number);
+            if let Some(queue) = work.queues.get_mut(key) {
+                queue.current = None;
+            }
             inner.moved.notify_all();
             continue;
         }
@@ -505,8 +522,9 @@ mod tests {
         groups.close(None);
     }
 
-    /// A take waits for a group's queued calls, never for its write-opens:
-    /// an open is the queue's wait (its lock key), not a thread's.
+    /// A take waits for a group's queued calls to end, the one running
+    /// included, never for its write-opens: an open is the queue's wait
+    /// (its lock key), not a thread's.
     #[test]
     fn a_takes_wait_is_for_queued_calls_not_opens() {
         let groups = Arc::new(Groups::default());
@@ -515,29 +533,32 @@ mod tests {
         groups.wait_idle(TreeId::Root, &db);
         let (release, held) = mpsc::channel::<()>();
         let (started, running) = mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let job_ended = Arc::clone(&ended);
         let submitted = groups.submit(
             TreeId::Root,
             &db,
             Box::new(move || {
                 started.send(()).unwrap();
                 held.recv().unwrap();
+                job_ended.store(true, Ordering::SeqCst);
             }),
         );
         assert!(submitted.is_ok());
         running.recv_timeout(HANG).unwrap();
-        let (done, waited) = mpsc::channel();
         let waiter = {
             let groups = Arc::clone(&groups);
             let db = db.clone();
             std::thread::spawn(move || {
                 groups.wait_idle(TreeId::Root, &db);
-                done.send(()).unwrap();
+                ended.load(Ordering::SeqCst)
             })
         };
-        // The job left the queue to run: no queued call is left.
-        waited.recv_timeout(HANG).unwrap();
+        // The job left the queue to run: the wait is for its end.
         release.send(()).unwrap();
-        waiter.join().unwrap();
+        assert!(waiter.join().unwrap(), "the wait ended after the job");
+        // The open stays; the wait does not wait for it.
+        groups.wait_idle(TreeId::Root, &db);
         groups.open_ended(TreeId::Root, &db);
         groups.close(None);
     }
