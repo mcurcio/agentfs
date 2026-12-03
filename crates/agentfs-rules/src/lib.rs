@@ -9,4 +9,4 @@ mod operator;
 mod set;
 
 pub use operator::{AttrState, OperatorRules};
-pub use set::{Nested, NewKind, PathFacts, Placement, RuleSet, RuleTexts, RulesError, Untracked};
+pub use set::{NewKind, PathFacts, Placement, RuleSet, RuleTexts, RulesError, Untracked};

@@ -307,28 +307,31 @@ fn a_rename_moves_a_files_entries_between_keyed_and_named() {
     fsck(v, tmp.path());
 }
 
-/// Acceptance 4: an exact `.git` is a tree name Rules place untracked;
-/// a path of another shape is no name.
+/// Acceptance 4: an exact `.git` is a tree name Rules record (docs/trees.md,
+/// "Nested repositories"): a gitfile and a nested repository's files
+/// keyed and whole, history passing git's fsck; a path of another shape is
+/// no name.
 #[test]
-fn an_exact_dotgit_is_untracked_and_a_bad_shape_is_no_name() {
+fn an_exact_dotgit_is_recorded_keyed_and_a_bad_shape_is_no_name() {
     let tmp = tempfile::tempdir().unwrap();
     let mut v = new_actor(tmp.path());
     v.mkdir(ROOT, "d", ATTRS, &writer("w")).unwrap();
-    for path in [".git", "d/.git"] {
-        assert!(
-            matches!(
-                v.write_open(ROOT, path, &writer("w"), Some(ATTRS)),
-                Err(Error::Untracked { .. })
-            ),
-            "{path}"
-        );
-        assert!(
-            matches!(
-                v.mkdir(ROOT, path, ATTRS, &writer("w")),
-                Err(Error::Untracked { .. })
-            ),
-            "{path}"
-        );
+    put(&mut v, ROOT, ".git", b"gitdir: elsewhere\n");
+    v.mkdir(ROOT, "d/.git", ATTRS, &writer("w")).unwrap();
+    put(&mut v, ROOT, "d/.git/HEAD", b"ref: refs/heads/main\n");
+    let head = v.head(ROOT).unwrap();
+    let repo = repo(tmp.path());
+    for (file, bytes) in [
+        (".git", &b"gitdir: elsewhere\n"[..]),
+        ("d/.git/HEAD", b"ref: refs/heads/main\n"),
+    ] {
+        let (blob, _) = entry_at(&repo, head, &keyed("files", file)).unwrap();
+        assert_eq!(repo.read_blob(blob).unwrap(), bytes, "{file}");
+        let (leaf, _) = entry_at(&repo, head, &keyed("lines", file)).unwrap();
+        let leaf: serde_json::Value =
+            serde_json::from_slice(&repo.read_blob(leaf).unwrap()).unwrap();
+        assert_eq!(leaf["path"], file, "{leaf}");
+        assert_eq!(leaf["leaf"][3], serde_json::json!({"whole": {}}), "{leaf}");
     }
     for path in ["../a", "a//b", ""] {
         assert!(
@@ -339,4 +342,5 @@ fn an_exact_dotgit_is_untracked_and_a_bad_shape_is_no_name() {
             "{path}"
         );
     }
+    fsck(v, tmp.path());
 }

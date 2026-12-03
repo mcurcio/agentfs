@@ -8,6 +8,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
 use agentfs_contracts::TreeId;
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::name::WriterLabel;
 use agentfs_contracts::pod::PodContext;
 use agentfs_engine::tree_actor::{
@@ -496,17 +497,23 @@ fn single_actor_and_invalid_names_fail_before_recording() {
             Err(Error::Name)
         ));
     }
-    // A `.git` is a tree name; Rules place it untracked (`.GiT` and
-    // `git~1` are recorded, keyed: tree_keyed.rs).
-    for path in [".git", "d/.git"] {
-        assert!(matches!(
-            v.write_open(ROOT, path, &writer("writer"), Some(ATTRS)),
-            Err(Error::Untracked { .. })
-        ));
-    }
     // A writer that would forge a trailer is no writer: refused before any call.
     assert!(WriterLabel::parse("w\nAgentfs-Writer: fake").is_err());
     assert_eq!(trees::journal_len(tmp.path()), journal);
+    // A `.git` is a tree name, recorded (keyed: tree_keyed.rs): a gitfile
+    // and a nested repository's files whole, its directory as any.
+    put(&mut v, ROOT, ".git", b"gitdir: elsewhere\n");
+    v.mkdir(ROOT, "d", ATTRS, &writer("writer")).unwrap();
+    v.mkdir(ROOT, "d/.git", ATTRS, &writer("writer")).unwrap();
+    put(&mut v, ROOT, "d/.git/HEAD", b"ref: refs/heads/main\n");
+    assert!(trees::journal_len(tmp.path()) > journal, "recorded");
+    assert_eq!(v.form_at(ROOT, ".git"), Some(Form::WHOLE));
+    assert_eq!(v.form_at(ROOT, "d/.git"), Some(Form::LINES));
+    assert_eq!(v.form_at(ROOT, "d/.git/HEAD"), Some(Form::WHOLE));
+    assert_eq!(
+        v.read(ROOT, "d/.git/HEAD").unwrap(),
+        b"ref: refs/heads/main\n"
+    );
 }
 
 #[test]

@@ -633,11 +633,7 @@ fn read_rules(root: &Path) -> Result<agentfs_rules::RuleSet> {
         exclude: read("exclude")?,
         attributes: read("attributes")?,
     };
-    // `agentfs.nested` is not read yet: nested repositories stay out.
-    Ok(agentfs_rules::RuleSet::build(
-        &texts,
-        agentfs_rules::Nested::Exclude,
-    )?)
+    Ok(agentfs_rules::RuleSet::build(&texts)?)
 }
 
 /// The state area's exclusive lock: [`Error::LeaseHeld`] while another holds it.

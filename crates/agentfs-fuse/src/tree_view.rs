@@ -1022,11 +1022,7 @@ impl View {
         if !tracked && self.untracked.exists(path)? {
             return Ok(Half::Untracked);
         }
-        // The rules read these only for a new name.
-        let facts = PathFacts {
-            parent_untracked,
-            inside_repository: !tracked && self.untracked.inside_repository(path)?,
-        };
+        let facts = PathFacts { parent_untracked };
         Ok(match v.serving(path, kind, facts) {
             Serving::Journal => Half::Tracked,
             // A name of a group that is not adoptable: an untracked file.
@@ -3481,12 +3477,16 @@ mod tests {
         let half = |path: &str, kind| view.half(&v, path, false, kind).unwrap();
         assert_eq!(half("a.log", NewKind::File), Half::Untracked);
         assert_eq!(half("s.db", NewKind::File), Half::Untracked);
-        assert_eq!(half(".git", NewKind::Dir), Half::Untracked);
         assert_eq!(half("notes.md", NewKind::File), Half::Tracked);
+        // A nested repository is recorded: its `.git` and its files.
+        assert_eq!(half(".git", NewKind::Dir), Half::Tracked);
         assert_eq!(half("repo", NewKind::Dir), Half::Tracked);
-        // Inside a nested repository: the area holds `repo/.git`.
-        std::fs::create_dir_all(area.path().join("repo/.git")).unwrap();
-        assert_eq!(half("repo/x", NewKind::File), Half::Untracked);
+        assert_eq!(half("repo/.git", NewKind::Dir), Half::Tracked);
+        assert_eq!(half("repo/.git/HEAD", NewKind::File), Half::Tracked);
+        assert_eq!(half("repo/x", NewKind::File), Half::Tracked);
+        // An entry the area already holds keeps its name there.
+        std::fs::create_dir_all(area.path().join("old/.git")).unwrap();
+        assert_eq!(half("old/.git", NewKind::Dir), Half::Untracked);
         assert_eq!(
             view.half(&v, "x", true, NewKind::File).unwrap(),
             Half::Untracked

@@ -865,7 +865,7 @@ fn built_attributes_called_not_built(text: &str) -> Vec<String> {
                 exclude: Vec::new(),
                 attributes: format!("x {span}\n").into_bytes(),
             };
-            if agentfs_rules::RuleSet::build(&texts, agentfs_rules::Nested::Exclude).is_ok() {
+            if agentfs_rules::RuleSet::build(&texts).is_ok() {
                 stale.push(format!("`{span}` in: {}", line.trim()));
             }
         }

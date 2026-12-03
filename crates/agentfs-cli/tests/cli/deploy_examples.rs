@@ -151,46 +151,36 @@ fn the_workload_mounts_the_emptydir_read_only() {
 }
 
 /// The tree engine's rule set from `deploy/<dir>`'s `exclude` and
-/// `attributes`, as a volume builds it when it opens (nested repositories
-/// excluded).
+/// `attributes`, as a volume builds it when it opens.
 fn tree_rules(dir: &str) -> agentfs_rules::RuleSet {
     rule_set(&repo_root().join(dir))
 }
 
 /// The tree engine's rule set from the `exclude` and `attributes` files in
-/// `dir` (nested repositories excluded).
+/// `dir`.
 fn rule_set(dir: &Path) -> agentfs_rules::RuleSet {
     let texts = agentfs_rules::RuleTexts {
         exclude: std::fs::read(dir.join("exclude")).unwrap(),
         attributes: std::fs::read(dir.join("attributes")).unwrap(),
     };
-    agentfs_rules::RuleSet::build(&texts, agentfs_rules::Nested::Exclude)
+    agentfs_rules::RuleSet::build(&texts)
         .unwrap_or_else(|e| panic!("{}: the tree engine refuses the rules: {e}", dir.display()))
 }
 
 /// Places every file of `layout` through `rules` as a workload makes it,
-/// each directory first (a directory holding a `.git` entry gets it before
-/// its other entries, as a clone makes it), and answers whether each file
-/// is recorded.
+/// each directory first, and answers whether each file is recorded.
 fn placed(rules: &agentfs_rules::RuleSet, layout: &[&str]) -> BTreeMap<String, bool> {
     use agentfs_rules::{NewKind, PathFacts, Placement};
-    let holds_git = |dir: &str| {
-        layout
-            .iter()
-            .any(|path| path.starts_with(&format!("{dir}/.git/")))
-    };
     let mut dirs: BTreeMap<String, bool> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for path in layout {
         let parts: Vec<&str> = path.split('/').collect();
         let mut untracked = false;
-        let mut inside_repository = false;
         for depth in 1..=parts.len() {
             let name = parts[..depth].join("/");
             let is_file = depth == parts.len();
             let facts = PathFacts {
                 parent_untracked: untracked,
-                inside_repository,
             };
             let tracked = if is_file {
                 matches!(
@@ -209,7 +199,6 @@ fn placed(rules: &agentfs_rules::RuleSet, layout: &[&str]) -> BTreeMap<String, b
                 out.insert((*path).to_owned(), tracked);
             } else {
                 untracked = !tracked;
-                inside_repository |= holds_git(&name);
             }
         }
     }
@@ -279,8 +268,9 @@ fn the_sidecar_settings_mirror_origin() {
 /// settings (its `.env` and `auth.json` among them), sessions, logs,
 /// checkpoints (a bare git store) and the tool containers' homes, and its
 /// SQLite databases, each database a group with its journals (docs/trees.md,
-/// "Members and points"). Only a database's `-shm`, which SQLite rebuilds,
-/// and a nested repository, which tree volumes keep out, are not recorded.
+/// "Members and points"), and a nested repository, such as a skill cloned
+/// with git. Only a database's `-shm`, which SQLite rebuilds, is not
+/// recorded.
 #[test]
 fn the_hermes_rules_record_everything_in_hermes_home() {
     let rules = tree_rules("deploy/examples/hermes");
@@ -311,6 +301,9 @@ fn the_hermes_rules_record_everything_in_hermes_home() {
         "memories/MEMORY.md",
         "cron/jobs.json",
         "sandboxes/docker/home/agentfs-home.txt",
+        // A nested repository: a skill cloned with git.
+        "skills/cloned/.git/HEAD",
+        "skills/cloned/SKILL.md",
     ];
     let databases = [
         "state.db",
@@ -324,13 +317,7 @@ fn the_hermes_rules_record_everything_in_hermes_home() {
         "skills/a/cache.sqlite3-wal",
         "kanban.sqlite",
     ];
-    let dropped = [
-        "state.db-shm",
-        "skills/a/cache.sqlite3-shm",
-        // A nested repository: a skill cloned with git.
-        "skills/cloned/.git/HEAD",
-        "skills/cloned/SKILL.md",
-    ];
+    let dropped = ["state.db-shm", "skills/a/cache.sqlite3-shm"];
     let placed = placed(
         &rules,
         &[&definitions[..], &databases[..], &dropped[..]].concat(),

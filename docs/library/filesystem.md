@@ -896,8 +896,8 @@ call to one half in `tree_view`, with the untracked half in
   whose inode would fall in `[1 << 62, 1 << 63)` answers `EOVERFLOW`.
 - **Names.** `lookup` finds the tracked entry first, then the area's. A new
   name (`create`, a regular file's `mknod`, `mkdir`, `symlink`) goes to the
-  half the rules place it in (`RuleSet::place`, judged under the actor's lock,
-  with `inside_repository` read from the area); an existing name stays in its
+  half the rules place it in (`RuleSet::place`, judged under the actor's
+  lock); an existing name stays in its
   half, and `O_EXCL` answers `EEXIST` for a name in either.
 - **Listings.** A tracked directory lists its tracked children at offsets 1
   on, then the area's entries at the same path that no tracked child hides, at

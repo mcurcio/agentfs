@@ -5,7 +5,7 @@
 //! its journals, and a `-shm` never.
 
 use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
-use agentfs_rules::{Nested, NewKind, PathFacts, Placement, RuleSet, RuleTexts, Untracked};
+use agentfs_rules::{NewKind, PathFacts, Placement, RuleSet, RuleTexts, Untracked};
 
 fn hermes() -> RuleSet {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/examples/hermes");
@@ -13,7 +13,7 @@ fn hermes() -> RuleSet {
         exclude: std::fs::read(dir.join("exclude")).unwrap(),
         attributes: std::fs::read(dir.join("attributes")).unwrap(),
     };
-    RuleSet::build(&texts, Nested::Exclude).unwrap()
+    RuleSet::build(&texts).unwrap()
 }
 
 /// Where `path` lands when each directory above it is made first, as a
@@ -24,20 +24,13 @@ fn place_new(rules: &RuleSet, path: &str) -> Placement {
     let parts: Vec<&str> = path.split('/').collect();
     for i in 1..parts.len() {
         let dir = parts[..i].join("/");
-        let facts = PathFacts {
-            parent_untracked,
-            inside_repository: false,
-        };
+        let facts = PathFacts { parent_untracked };
         parent_untracked = !matches!(
             rules.place(&dir, NewKind::Dir, facts),
             Placement::Tracked(_)
         );
     }
-    let facts = PathFacts {
-        parent_untracked,
-        inside_repository: false,
-    };
-    rules.place(path, NewKind::File, facts)
+    rules.place(path, NewKind::File, PathFacts { parent_untracked })
 }
 
 /// A SQLite database group's member: recorded at its group's points, kept
@@ -50,7 +43,7 @@ const MEMBER: Form = Form {
 };
 
 #[test]
-fn only_a_databases_shm_and_nested_repositories_stay_out() {
+fn only_a_databases_shm_stays_out() {
     let rules = hermes();
     for path in [
         "state.db-shm",
@@ -64,23 +57,32 @@ fn only_a_databases_shm_and_nested_repositories_stay_out() {
             "{path}: a database's -shm is rebuilt, never recorded"
         );
     }
-    // A nested repository's files: tree volumes build only
-    // `agentfs.nested = exclude` (docs/trees.md, "Limits").
-    let facts = PathFacts {
-        parent_untracked: false,
-        inside_repository: false,
-    };
+}
+
+/// A nested repository, such as a skill cloned with git, is recorded: its
+/// `.git` and the files in it whole, its working tree as lines
+/// (docs/trees.md, "Nested repositories").
+#[test]
+fn nested_repositories_are_recorded() {
+    let rules = hermes();
     assert_eq!(
-        rules.place("skills/cloned/.git", NewKind::Dir, facts),
-        Placement::Untracked(Untracked::GitDir)
+        rules.place("skills/cloned/.git", NewKind::Dir, PathFacts::default()),
+        Placement::Tracked(Form::LINES)
     );
-    let inside = PathFacts {
-        parent_untracked: false,
-        inside_repository: true,
-    };
+    for path in [
+        "skills/cloned/.git/HEAD",
+        "skills/cloned/.git/index",
+        "skills/cloned/.git/objects/ab/cdef0123",
+    ] {
+        assert_eq!(
+            place_new(&rules, path),
+            Placement::Tracked(Form::WHOLE),
+            "{path}"
+        );
+    }
     assert_eq!(
-        rules.place("skills/cloned/SKILL.md", NewKind::File, inside),
-        Placement::Untracked(Untracked::InsideRepository)
+        place_new(&rules, "skills/cloned/SKILL.md"),
+        Placement::Tracked(Form::LINES)
     );
 }
 

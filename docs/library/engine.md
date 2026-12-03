@@ -355,11 +355,11 @@ the decision refuses the take, which is decided again.
 ### Rules and the untracked area
 
 The Rules domain is its own pure crate, `agentfs-rules`: no I/O, built once.
-`RuleSet::build(&RuleTexts { exclude, attributes }, Nested::Exclude)` takes the
+`RuleSet::build(&RuleTexts { exclude, attributes })` takes the
 bytes of `info/exclude` and `info/attributes` and refuses a rule tree volumes do
 not build (`RulesError::NotBuilt` for an `agentfs.<name>` attribute or
 `filter=lfs`, `RulesError::BadValue` for `agentfs=<value>`, each with its line).
-`place(path, kind, PathFacts { parent_untracked, inside_repository })` answers
+`place(path, kind, PathFacts { parent_untracked })` answers
 `Placement::Tracked(form)` or `Placement::Untracked(reason)` for a new name,
 the built-ins first (every tracked name, directories and links included, is
 `Form::LINES` today: [forms](forms.md)); `never_records(path)` says whether `-agentfs` marks it.

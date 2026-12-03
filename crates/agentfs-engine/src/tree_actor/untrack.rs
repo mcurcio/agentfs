@@ -84,7 +84,7 @@ impl TreeActor {
             let Some(area) = self.areas.existing(tree)? else {
                 continue;
             };
-            self.unadopted_in(tree, &area, "", false, &mut found)?;
+            self.unadopted_in(tree, &area, "", &mut found)?;
         }
         Ok(found)
     }
@@ -94,7 +94,6 @@ impl TreeActor {
         tree: TreeId,
         area: &UntrackedArea,
         dir: &str,
-        inside_repository: bool,
         found: &mut Vec<(TreeId, String)>,
     ) -> Result<()> {
         let t = self.tree(tree)?;
@@ -106,8 +105,7 @@ impl TreeActor {
             };
             if let Some(tracked) = t.kind_at(&path) {
                 if tracked == Kind::Dir && kind == FileType::Directory {
-                    let inside = inside_repository || area.stat(&format!("{path}/.git"))?.is_some();
-                    self.unadopted_in(tree, area, &path, inside, found)?;
+                    self.unadopted_in(tree, area, &path, found)?;
                 }
                 continue;
             }
@@ -120,7 +118,6 @@ impl TreeActor {
             };
             let facts = agentfs_rules::PathFacts {
                 parent_untracked: false,
-                inside_repository,
             };
             if let agentfs_rules::Placement::Tracked(form) = self.rules.place(&path, kind, facts) {
                 let member = form.group().and_then(|group| {

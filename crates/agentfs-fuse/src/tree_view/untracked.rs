@@ -180,19 +180,6 @@ impl Untracked {
         Ok(self.area.stat(path).map_err(io)?.is_some())
     }
 
-    /// Whether a directory above `path`, other than the root, holds `.git`.
-    pub(super) fn inside_repository(&self, path: &str) -> Result<bool> {
-        let mut end = 0;
-        let parts: Vec<&str> = path.split('/').collect();
-        for (i, part) in parts.iter().enumerate().take(parts.len().saturating_sub(1)) {
-            end += part.len() + usize::from(i > 0);
-            if self.exists(&format!("{}/.git", &path[..end]))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// The attributes of an untracked inode: through its open descriptor
     /// when one is given (a file no name reaches has one), else by its path.
     pub(super) fn getattr(&self, ino: INodeNo, fd: Option<&OwnedFd>) -> Result<FileAttr> {

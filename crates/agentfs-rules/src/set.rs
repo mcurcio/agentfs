@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
+use agentfs_contracts::paths::within_git_dir;
 
 use crate::operator::{AttrState, OperatorRules};
 
@@ -20,15 +21,6 @@ use crate::operator::{AttrState, OperatorRules};
 pub struct RuleTexts {
     pub exclude: Vec<u8>,
     pub attributes: Vec<u8>,
-}
-
-/// What a nested repository's files are: never recorded (`Exclude`, the
-/// default), or the tree's like any other (`WorkingTree`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Nested {
-    #[default]
-    Exclude,
-    WorkingTree,
 }
 
 /// The kind of entry a call makes.
@@ -46,17 +38,13 @@ pub enum NewKind {
 pub struct PathFacts {
     /// The directory the name is made in is itself untracked.
     pub parent_untracked: bool,
-    /// A directory above the name, other than the tree's root, holds a
-    /// `.git` entry.
-    pub inside_repository: bool,
 }
 
 /// Where a new name lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
-    /// In the tree: recorded, with this form. Every tracked name is
-    /// [`Form::LINES`] until database groups; directories and links always
-    /// are.
+    /// In the tree: recorded, with this form. Directories and links are
+    /// always [`Form::LINES`].
     Tracked(Form),
     /// In the tree's untracked area, for this reason.
     Untracked(Untracked),
@@ -67,14 +55,10 @@ pub enum Placement {
 pub enum Untracked {
     /// Its directory is untracked.
     UnderUntrackedDir,
-    /// A `.git` component: a repository's own directory or file.
-    GitDir,
     /// A FIFO or a socket.
     Special,
     /// `-agentfs` in `info/attributes`.
     NeverRecord,
-    /// Inside a nested repository, with [`Nested::Exclude`].
-    InsideRepository,
     /// Excluded by `info/exclude`, by this pattern as written.
     Ignored { pattern: String },
     /// A group's `-shm`: SQLite rebuilds it, so it is never a member.
@@ -85,10 +69,8 @@ impl fmt::Display for Untracked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnderUntrackedDir => f.write_str("its directory is not recorded"),
-            Self::GitDir => f.write_str("a .git entry is never recorded"),
             Self::Special => f.write_str("FIFOs and sockets are never recorded"),
             Self::NeverRecord => f.write_str("marked -agentfs in info/attributes"),
-            Self::InsideRepository => f.write_str("inside a nested repository"),
             Self::Ignored { pattern } => write!(f, "ignored by info/exclude ({pattern})"),
             Self::Rebuilt => f.write_str("a database's -shm is rebuilt, never recorded"),
         }
@@ -130,7 +112,6 @@ const GROUP: &str = "agentfs.group";
 #[derive(Debug)]
 pub struct RuleSet {
     operator: OperatorRules,
-    nested: Nested,
 }
 
 impl RuleSet {
@@ -144,11 +125,10 @@ impl RuleSet {
     /// `agentfs.commit` that is not `fsync`; [`RulesError::Group`] for
     /// `agentfs.group` without `agentfs.commit=fsync` on its line, or a kind
     /// no group has. Other git attributes are accepted and unused.
-    pub fn build(texts: &RuleTexts, nested: Nested) -> Result<Self, RulesError> {
+    pub fn build(texts: &RuleTexts) -> Result<Self, RulesError> {
         check_attributes(&texts.attributes)?;
         Ok(Self {
             operator: OperatorRules::parse(&texts.exclude, &texts.attributes),
-            nested,
         })
     }
 
@@ -156,29 +136,27 @@ impl RuleSet {
     pub fn empty() -> Self {
         Self {
             operator: OperatorRules::parse(b"", b""),
-            nested: Nested::Exclude,
         }
     }
 
     /// Where a new name lives. Judged in this order, first match wins: an
-    /// untracked parent; a `.git` component; a FIFO or socket; `-agentfs`;
-    /// inside a nested repository with [`Nested::Exclude`]; `info/exclude`;
-    /// a group's `-shm` ([`Untracked::Rebuilt`]); else tracked: a file
+    /// untracked parent; a FIFO or socket (git's fsmonitor socket among
+    /// them); `-agentfs`; `info/exclude`; a group's `-shm`
+    /// ([`Untracked::Rebuilt`]); else tracked: a file
     /// `agentfs.commit=fsync` marks as a member of its group
-    /// ([`When::Points`], [`Keep::Pieces`]), a file `info/attributes` unsets
-    /// `merge` for (`-merge`, `binary`) as [`Form::WHOLE`], any other name
-    /// as [`Form::LINES`]. Pure and total.
+    /// ([`When::Points`], [`Keep::Pieces`]), a file within a git directory
+    /// ([`within_git_dir`]: a nested repository's `.git`, or a gitfile) or
+    /// one `info/attributes` unsets `merge` for (`-merge`, `binary`) as
+    /// [`Form::WHOLE`], any other name as [`Form::LINES`]. A nested
+    /// repository is recorded as written (docs/trees.md, "Nested
+    /// repositories"). Pure and total.
     pub fn place(&self, path: &str, kind: NewKind, facts: PathFacts) -> Placement {
         let untracked = if facts.parent_untracked {
             Untracked::UnderUntrackedDir
-        } else if path.split('/').any(|component| component == ".git") {
-            Untracked::GitDir
         } else if matches!(kind, NewKind::Fifo | NewKind::Socket) {
             Untracked::Special
         } else if self.never_records(path) {
             Untracked::NeverRecord
-        } else if facts.inside_repository && self.nested == Nested::Exclude {
-            Untracked::InsideRepository
         } else if let Some(pattern) = self.operator.ignored(path, kind == NewKind::Dir) {
             Untracked::Ignored { pattern }
         } else {
@@ -188,7 +166,9 @@ impl RuleSet {
                     when: When::Points(group),
                     keep: Keep::Pieces,
                 }),
-                None if kind == NewKind::File && self.kept_whole(path) => {
+                None if kind == NewKind::File
+                    && (within_git_dir(path).is_some() || self.kept_whole(path)) =>
+                {
                     Placement::Tracked(Form::WHOLE)
                 }
                 None => Placement::Tracked(Form::LINES),
@@ -344,13 +324,10 @@ mod tests {
     use super::*;
 
     fn set(exclude: &str, attributes: &str) -> RuleSet {
-        RuleSet::build(
-            &RuleTexts {
-                exclude: exclude.as_bytes().to_vec(),
-                attributes: attributes.as_bytes().to_vec(),
-            },
-            Nested::Exclude,
-        )
+        RuleSet::build(&RuleTexts {
+            exclude: exclude.as_bytes().to_vec(),
+            attributes: attributes.as_bytes().to_vec(),
+        })
         .unwrap()
     }
 
@@ -360,7 +337,6 @@ mod tests {
 
     const NONE: PathFacts = PathFacts {
         parent_untracked: false,
-        inside_repository: false,
     };
 
     #[test]
@@ -368,7 +344,6 @@ mod tests {
         let rules = set("*.db\nlogs/\n", "*.db -agentfs\n");
         let under = PathFacts {
             parent_untracked: true,
-            inside_repository: true,
         };
         assert_eq!(
             rules.place("a/.git", NewKind::Fifo, under),
@@ -376,23 +351,21 @@ mod tests {
         );
         assert_eq!(
             rules.place("a/.git", NewKind::Fifo, NONE),
-            untracked(Untracked::GitDir)
+            untracked(Untracked::Special)
         );
         assert_eq!(
             rules.place("s.db", NewKind::Socket, NONE),
             untracked(Untracked::Special)
         );
-        let inside = PathFacts {
-            inside_repository: true,
-            ..NONE
-        };
         assert_eq!(
-            rules.place("r/s.db", NewKind::File, inside),
+            rules.place("r/.git/s.db", NewKind::File, NONE),
             untracked(Untracked::NeverRecord)
         );
         assert_eq!(
-            rules.place("r/logs", NewKind::Dir, inside),
-            untracked(Untracked::InsideRepository)
+            rules.place("r/logs", NewKind::Dir, NONE),
+            untracked(Untracked::Ignored {
+                pattern: "logs/".into()
+            })
         );
         assert_eq!(
             rules.place("logs", NewKind::Dir, NONE),
@@ -449,44 +422,86 @@ mod tests {
         );
     }
 
+    /// A nested repository is recorded as written: its `.git` directory
+    /// and every file in it are tracked, files whole; its working tree's
+    /// files are lines; git's fsmonitor socket stays out as any socket.
     #[test]
-    fn a_git_component_at_any_depth_is_untracked() {
+    fn a_nested_repository_is_recorded_its_git_directory_whole() {
         let rules = RuleSet::empty();
-        for path in [".git", ".git/config", "a/b/.git", "a/.git/objects/x"] {
+        for path in ["r/.git", ".git", "a/b/.git"] {
             assert_eq!(
-                rules.place(path, NewKind::File, NONE),
-                untracked(Untracked::GitDir),
+                rules.place(path, NewKind::Dir, NONE),
+                Placement::Tracked(Form::LINES),
                 "{path}"
             );
         }
-        for path in [".gitignore", "a/.github/x", "x.git", "git"] {
+        for path in [
+            "r/.git/HEAD",
+            "r/.git/objects/ab/cdef",
+            "r/.git/index",
+            ".git/config",
+            "a/.git/m/.git/x",
+        ] {
+            assert_eq!(
+                rules.place(path, NewKind::File, NONE),
+                Placement::Tracked(Form::WHOLE),
+                "{path}"
+            );
+        }
+        // A link in a git directory is a link: lines.
+        assert_eq!(
+            rules.place("r/.git/l", NewKind::Symlink, NONE),
+            Placement::Tracked(Form::LINES)
+        );
+        // The clone's working tree, and names that are not `.git`.
+        for path in [
+            "r/src/main.rs",
+            ".gitignore",
+            "a/.github/x",
+            "x.git",
+            "r/.GIT/x",
+        ] {
             assert_eq!(
                 rules.place(path, NewKind::File, NONE),
                 Placement::Tracked(Form::LINES),
                 "{path}"
             );
         }
+        for kind in [NewKind::Fifo, NewKind::Socket] {
+            assert_eq!(
+                rules.place("r/.git/fsmonitor--daemon.ipc", kind, NONE),
+                untracked(Untracked::Special)
+            );
+        }
     }
 
+    /// A gitfile (`.git` as a file, as `git worktree` and submodules write
+    /// it) is tracked, whole.
     #[test]
-    fn nested_exclude_against_working_tree() {
-        let inside = PathFacts {
-            inside_repository: true,
-            ..NONE
-        };
+    fn a_gitfile_is_tracked_whole() {
         assert_eq!(
-            RuleSet::empty().place("repo/x", NewKind::File, inside),
-            untracked(Untracked::InsideRepository)
+            RuleSet::empty().place("r/.git", NewKind::File, NONE),
+            Placement::Tracked(Form::WHOLE)
         );
-        let working = RuleSet::build(&RuleTexts::default(), Nested::WorkingTree).unwrap();
+    }
+
+    /// `.git/` in `info/exclude` keeps every `.git` out, as git's own
+    /// ignore rules would, and the working tree in.
+    #[test]
+    fn info_exclude_keeps_git_directories_out() {
+        let rules = set(".git/\n", "");
+        for path in [".git", "r/.git", "a/b/.git"] {
+            assert_eq!(
+                rules.place(path, NewKind::Dir, NONE),
+                untracked(Untracked::Ignored {
+                    pattern: ".git/".into()
+                }),
+                "{path}"
+            );
+        }
         assert_eq!(
-            working.place("repo/x", NewKind::File, inside),
+            rules.place("r/src/main.rs", NewKind::File, NONE),
             Placement::Tracked(Form::LINES)
-        );
-        assert_eq!(
-            working.place("repo/.git", NewKind::Dir, inside),
-            untracked(Untracked::GitDir),
-            ".git stays out under WorkingTree"
         );
     }
 
@@ -521,13 +536,10 @@ mod tests {
     #[test]
     fn rules_not_built_are_refused_with_their_line() {
         let refuse = |attributes: &str| {
-            RuleSet::build(
-                &RuleTexts {
-                    exclude: Vec::new(),
-                    attributes: attributes.as_bytes().to_vec(),
-                },
-                Nested::Exclude,
-            )
+            RuleSet::build(&RuleTexts {
+                exclude: Vec::new(),
+                attributes: attributes.as_bytes().to_vec(),
+            })
             .unwrap_err()
         };
         assert_eq!(
@@ -627,13 +639,10 @@ mod tests {
     #[test]
     fn a_line_that_would_record_part_of_a_group_is_refused() {
         let refuse = |attributes: &str| {
-            RuleSet::build(
-                &RuleTexts {
-                    exclude: Vec::new(),
-                    attributes: attributes.as_bytes().to_vec(),
-                },
-                Nested::Exclude,
-            )
+            RuleSet::build(&RuleTexts {
+                exclude: Vec::new(),
+                attributes: attributes.as_bytes().to_vec(),
+            })
             .unwrap_err()
         };
         assert!(matches!(
