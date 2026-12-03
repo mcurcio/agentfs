@@ -8,7 +8,7 @@ this page and moves the behaviour into the library and operator docs.
 
 | # | Question (each general guidance) | Section |
 |---|---|---|
-| Q1 | Record each file of a `.git` as it is written, or the whole `.git` as one group at chosen instants? | [The shape](#the-shape) |
+| Q1 | Answered: each file as it is written ("Whatever delivers the fastest operations", OWNER-GUIDANCE.md, 2026-12-03) | [The shape](#the-shape) |
 | Q2 | Keep `agentfs.nested = exclude` as the one opt-out, or drop the key? | [Rules and the knob](#rules-and-the-knob) |
 | Q3 | Bring existing clones (today in the untracked area) into history at the first open? | [Existing volumes](#existing-volumes) |
 
@@ -75,7 +75,7 @@ files such as reflogs may land out of order between them.
 | Costs | ~3 history commits per loose object or lock (~20 per small `git commit`); history lags a rename by its save | a subtree group kind; a full scan after a kill |
 
 <details>
-<summary><b>Q1 (general guidance): record each file of a <code>.git</code> as it is written (recommended), or the whole <code>.git</code> as one group at chosen instants?</b></summary>
+<summary><b>Q1, answered: each file as it is written, the faster for the workload (OWNER-GUIDANCE.md, 2026-12-03)</b></summary>
 
 Files records each of git's calls as it happens; Group copies the whole `.git` at instants, as a database at its
 commits, but git marks no reliable "done" moment. The answer picks the shape.

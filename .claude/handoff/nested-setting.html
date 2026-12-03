@@ -1,0 +1,117 @@
+<title>The nested setting</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column; config files shown as terminal-style panes; one comparison table. */
+:root{
+  --bg:#f6f7f5; --surface:#ffffff; --fg:#1d2420; --muted:#5b665f; --line:#d9ded9;
+  --accent:#2f6f4f; --accent-soft:#e3efe8; --warn:#8a5a14; --warn-soft:#f6ecd9;
+  --code-bg:#1f2622; --code-fg:#e6ece8; --code-dim:#8fa197;
+  --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SFMono-Regular",Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#141917; --surface:#1b211e; --fg:#e4e9e5; --muted:#9aa69f; --line:#2c3531;
+  --accent:#7cc39c; --accent-soft:#1f3329; --warn:#e0b26a; --warn-soft:#352a17;
+  --code-bg:#0e1210; --code-fg:#e6ece8; --code-dim:#7d8e85; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#141917; --surface:#1b211e; --fg:#e4e9e5; --muted:#9aa69f; --line:#2c3531;
+  --accent:#7cc39c; --accent-soft:#1f3329; --warn:#e0b26a; --warn-soft:#352a17;
+  --code-bg:#0e1210; --code-fg:#e6ece8; --code-dim:#7d8e85; color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:16px;line-height:1.6}
+.wrap{max-width:46rem;margin:0 auto;padding-block:2.5rem 4rem;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));
+  display:flex;flex-direction:column;gap:2rem}
+h1{font-size:1.9rem;line-height:1.2;margin:0;font-weight:600;text-wrap:balance}
+h2{font-size:1.2rem;margin:0 0 .6rem;font-weight:600;text-wrap:balance}
+p{margin:0 0 .8rem;max-width:65ch}
+.lede{color:var(--muted);font-size:1.05rem}
+.label{font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:600}
+code{font-family:var(--mono);font-size:.88em;background:var(--accent-soft);padding:.05em .3em;border-radius:3px}
+.pane{background:var(--code-bg);color:var(--code-fg);border-radius:6px;overflow-x:auto;min-width:0}
+.pane .head{font-family:var(--mono);font-size:.75rem;color:var(--code-dim);padding:.55rem .9rem;border-bottom:1px solid #ffffff14}
+.pane pre{margin:0;padding:.8rem .9rem;font-family:var(--mono);font-size:.85rem;line-height:1.55}
+.pane .c{color:var(--code-dim)} .pane .k{color:#9fd4b4}
+.ask{border:1px solid var(--accent);background:var(--accent-soft);border-radius:6px;padding:1rem 1.1rem}
+.ask p:last-child{margin:0}
+.tbl{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:34rem;background:var(--surface);font-size:.92rem}
+th,td{text-align:left;vertical-align:top;padding:.6rem .7rem;border-bottom:1px solid var(--line)}
+th{font-size:.75rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600}
+.rec{display:inline-block;font-size:.72rem;font-weight:600;letter-spacing:.05em;text-transform:uppercase;
+  color:var(--accent);border:1px solid var(--accent);border-radius:999px;padding:0 .5rem;margin-left:.3rem}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+.two>*{min-width:0}
+@media (max-width:640px){.two{grid-template-columns:1fr}}
+.note{border-left:3px solid var(--warn);background:var(--warn-soft);padding:.7rem .9rem;border-radius:0 4px 4px 0}
+.note p:last-child{margin:0}
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="label">agentfs · nested git repositories · question 2</div>
+    <h1>The <code>agentfs.nested</code> setting</h1>
+    <p class="lede">What the setting does today, what changes once nested repositories are recorded, and the choice: keep it as an off switch, or delete it.</p>
+  </header>
+
+  <section>
+    <h2>Two places an operator steers recording</h2>
+    <p>Every agentfs volume has a git directory the workload never sees. iac writes two kinds of files there, both in git's own formats:</p>
+    <div class="two">
+      <div class="pane"><div class="head">config (settings)</div><pre><span class="k">[agentfs]</span>
+    nested = exclude
+    pushInterval = 60s
+
+<span class="k">[remote "origin"]</span>
+    url = https://git.example.com/…</pre></div>
+      <div class="pane"><div class="head">info/exclude · info/attributes (rules)</div><pre><span class="c"># info/exclude: never record these</span>
+tmp/
+
+<span class="c"># info/attributes: per path</span>
+*.db  agentfs.group=sqlite
+.env  -agentfs</pre></div>
+    </div>
+    <p style="margin-top:.8rem"><b>Settings</b> are switches for the whole volume. <b>Rules</b> name paths, written the way git's own <code>.gitignore</code> and <code>.gitattributes</code> are. <code>agentfs.nested</code> is a setting, so it applies to every nested repository at once.</p>
+  </section>
+
+  <section>
+    <h2>What the setting does today</h2>
+    <p>A nested repository is a folder inside the volume that has its own <code>.git</code>, for example a skill Hermes cloned with <code>git clone</code>. The setting has two values:</p>
+    <div class="tbl"><table>
+      <thead><tr><th>Value</th><th>Working files (the code)</th><th><code>.git</code> (its history, branches)</th><th>On tree volumes</th></tr></thead>
+      <tbody>
+        <tr><td><code>exclude</code> (default)</td><td>Not recorded</td><td>Not recorded</td><td>The only value built. The Hermes example sets it.</td></tr>
+        <tr><td><code>working-tree</code></td><td>Recorded</td><td>Not recorded</td><td>Not built: logged and ignored</td></tr>
+      </tbody>
+    </table></div>
+    <p style="margin-top:.8rem">So today a cloned skill is never in history at all, whichever way it is set.</p>
+  </section>
+
+  <section>
+    <h2>What changes</h2>
+    <p>You chose to record nested repositories by default, <code>.git</code> included. After that, the setting is no longer needed to turn recording <i>on</i>. The only thing left for it to do is turn recording <i>off</i> for every nested repository on the volume.</p>
+    <p>The rules files can already do that, more precisely, one repository or all of them:</p>
+    <div class="pane"><div class="head">info/exclude</div><pre><span class="c"># leave out one repository entirely</span>
+skills/big-model-repo/
+
+<span class="c"># leave out every repository's .git, keep their code</span>
+.git/</pre></div>
+  </section>
+
+  <section class="ask">
+    <div class="label">Question 2 · general guidance</div>
+    <h2>Keep the setting as an off switch, or delete it?</h2>
+    <div class="tbl"><table>
+      <thead><tr><th>Option</th><th>What an operator writes to record less</th><th>Cost</th></tr></thead>
+      <tbody>
+        <tr><td><b>Delete it</b><span class="rec">recommended</span></td><td>A line in <code>info/exclude</code> or <code>-agentfs</code> in <code>info/attributes</code>, as for any other path</td><td>A volume whose config still has <code>nested = …</code> refuses to mount and names the key, so nothing changes silently. The Hermes example's line is removed.</td></tr>
+        <tr><td><b>Keep <code>exclude</code> as the off switch</b></td><td>Either <code>nested = exclude</code> or the rules files</td><td>Two ways to say the same thing. The default flips from <code>exclude</code> to recording, so an old config that says <code>exclude</code> keeps leaving repositories out.</td></tr>
+      </tbody>
+    </table></div>
+    <p style="margin-top:.8rem">Recommendation: delete it. One way to leave something out, the same way as every other path, follows your "git idioms, not invented configuration" principle and "agentfs doesn't do any implicit exclusion".</p>
+  </section>
+
+  <section class="note">
+    <p><b>Either way</b>, the Hermes example records its nested repositories once this is built: its <code>nested = exclude</code> line goes.</p>
+  </section>
+</div>
