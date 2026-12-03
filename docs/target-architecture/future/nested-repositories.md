@@ -9,8 +9,8 @@ this page and moves the behaviour into the library and operator docs.
 | # | Question (each general guidance) | Section |
 |---|---|---|
 | Q1 | Answered: each file as it is written ("Whatever delivers the fastest operations", OWNER-GUIDANCE.md, 2026-12-03) | [The shape](#the-shape) |
-| Q2 | Keep `agentfs.nested = exclude` as the one opt-out, or drop the key? | [Rules and the knob](#rules-and-the-knob) |
-| Q3 | Bring existing clones (today in the untracked area) into history at the first open? | [Existing volumes](#existing-volumes) |
+| Q2 | Answered: drop the key ("Delete the setting", OWNER-GUIDANCE.md, 2026-12-03) | [Rules and the knob](#rules-and-the-knob) |
+| Q3 | Answered: no adoption; agentfs is prerelease (OWNER-GUIDANCE.md, 2026-12-03) | [Existing volumes](#existing-volumes) |
 
 ## Today
 
@@ -117,17 +117,9 @@ Placement order: untracked parent; FIFO or socket (git's fsmonitor socket stays 
 unsets `merge` (`-merge`, `binary`), which marks a bare repository; files already tracked stay line-merged. The fifth
 rule goes; `.git/` in `info/exclude` drops `.git` but keeps working files.
 
-<details>
-<summary><b>Q2 (general guidance): recording is the default; keep <code>nested = exclude</code> as the one opt-out, or drop the key?</b></summary>
-
-Tree volumes build only `nested = exclude` today ([configuration](../../configuration.md#agentfs)); the Hermes
-example sets it.
-
-| | What it gives | What it costs |
-|---|---|---|
-| **Drop it (recommended)** | one way to record less: git's rule files | a config setting it is refused until the line goes; a repository is left out by its path |
-| Keep `exclude` | every repository out without naming each | a second way, which git's files cannot express |
-</details>
+**`agentfs.nested` is dropped** (Q2, answered). A tree volume whose config sets it refuses to mount and names the
+key, so nothing starts recording or stops silently; the Hermes example's `nested = exclude` line goes. To record less,
+an operator names paths in `info/exclude` or marks them `-agentfs`, as for any other path.
 
 ## Where it shows
 
@@ -140,14 +132,9 @@ example sets it.
 
 ## Existing volumes
 
-<details>
-<summary><b>Q3 (general guidance): bring existing clones into history at the first open?</b></summary>
-
-| | What it gives | What it costs |
-|---|---|---|
-| **Yes (recommended)** | every clone recorded, as `agentfs`, before views serve | that open copies each clone into the journal under the volume's lock: estimated a few seconds per thousand files plus the bytes at disk speed, so a large clone delays the pod's start by minutes |
-| No | nothing waits | old clones stay node-only until moved out and back in |
-</details>
+**No adoption** (Q3, answered). Once nested repositories are recorded, a clone is recorded as it is written, so an
+unrecorded `.git` can only be one left in a volume's untracked area by an earlier agentfs. agentfs is prerelease and
+keeps no compatibility with such volumes: one is recreated, not upgraded.
 
 ## Costs and gaps
 
@@ -172,7 +159,7 @@ the remote's last pushed commit and several from mid-loop: `git fsck --full` is 
 
 **Units:** (1) keyed entries and the format trailer; (2) the builder's rename ordering, with an atomic-save release
 figure (write a temporary file, close, rename); (3) the rules, the kept-whole form, the crossing rules; (4) the model
-and the ledger; (5) adoption at first open, marking Hermes' `checkpoints/` `binary`, the runbook, the tracer in CI.
+and the ledger; (5) dropping `agentfs.nested`, marking Hermes' `checkpoints/` `binary`, the runbook, the tracer in CI.
 
 ## Reconcile with existing code
 
