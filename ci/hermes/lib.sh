@@ -22,10 +22,9 @@ HERMES_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SCENARIOS=$HERMES_LIB/model/scenarios.json
 HERMES_CONFIG=$HERMES_LIB/hermes/config.yaml
 HERMES_API_KEY=agentfs-ci-not-a-secret
-# What the Hermes rules (deploy/examples/hermes) never record: a database's
-# -shm, other SQLite files, sessions, logs and checkpoints. They record
-# .env and auth.json.
-NEVER_RECORDED='\.db-shm$|\.sqlite|(^|/)(sessions|logs|checkpoints)/'
+# What the Hermes rules (deploy/examples/hermes), which record every file
+# in Hermes' home, never record: a database's -shm, which SQLite rebuilds.
+NEVER_RECORDED='\.(db|sqlite|sqlite3)-shm$'
 
 in_hermes() { hermes_exec sh -c "$1"; }
 
@@ -129,6 +128,19 @@ never_recorded() { # git-fn regex what
   pass "$1 never recorded $3"
 }
 
+# History is built behind the calls: waits until git function $1 has
+# recorded <path>, in any form (a file Hermes keeps appending to, such as
+# its log, is checked recorded, not equal).
+wait_recorded() { # git-fn path [seconds]
+  local deadline=$((SECONDS + ${3:-120}))
+  # grep without -q reads all of its input, so pipefail sees no SIGPIPE.
+  until recorded_paths "$1" | grep -xF -- "$2" >/dev/null; do
+    [ $SECONDS -lt $deadline ] || fail "$1 never recorded $2"
+    sleep 1
+  done
+  pass "$1 recorded $2"
+}
+
 # Database <db> is recorded as a database group: git function $1's root
 # holds it as a member, and its group restored from that point passes
 # SQLite's integrity_check. Waits for history, which is built behind the
@@ -209,27 +221,33 @@ hermes_check_tool_edit() {
   assert_written_by 0 skills/agentfs-sandbox/SKILL.md "the tool container's file is recorded as root's"
 }
 
-# 3. Sessions and logs written during the run, by Hermes and by the tool
-# container, are in the tree but never in the history; .env and an
-# auth.json are recorded; Hermes' databases are recorded whole, each
-# restorable from history. Run after 5.
-hermes_check_exclusions() {
-  local path excluded settings databases
-  step "3. sessions and logs are never recorded; .env, auth.json and the databases are"
-  excluded=(logs/agent.log skills/agentfs-sandbox/logs/run.log)
-  settings=(.env skills/agentfs-sandbox/auth.json)
+# 3. Everything in Hermes' home is recorded: logs and session files
+# written during the run, by Hermes and by the tool container, .env and an
+# auth.json; Hermes' databases are recorded whole, each restorable from
+# history; a database's -shm never. Run after 5.
+hermes_check_recorded() {
+  local path settings databases written
+  step "3. Hermes' logs, sessions, .env, auth.json and databases are recorded; a -shm never"
+  settings=(.env skills/agentfs-sandbox/auth.json skills/agentfs-sandbox/logs/run.log)
   # Hermes keeps its sessions in state.db (upstream docker.md, v0.22.5).
   databases=(state.db response_store.db)
-  for path in "${excluded[@]}" "${settings[@]}" "${databases[@]}"; do
+  for path in logs/agent.log "${settings[@]}" "${databases[@]}"; do
     in_hermes "test -e $HERMES_DIR/$path" || fail "$path was never written, so this check proves nothing"
   done
-  pass "written during the run: ${excluded[*]} ${settings[*]} ${databases[*]}"
+  pass "written during the run: logs/agent.log ${settings[*]} ${databases[*]}"
   # Everything Hermes wrote before this is in the history: history is
   # built behind the calls, and the skill of 5 was written after them.
   wait_content history skills/agentfs-sandbox/SKILL.md "$(in_hermes "cat $HERMES_DIR/skills/agentfs-sandbox/SKILL.md")"
-  never_recorded history "$NEVER_RECORDED" "a -shm, a session or a log"
+  never_recorded history "$NEVER_RECORDED" "a database's -shm"
   for path in "${settings[@]}"; do
     wait_content history "$path" "$(in_hermes "cat $HERMES_DIR/$path")"
+  done
+  # Hermes' own logs and session files, whatever this version writes.
+  written=$(in_hermes "cd $HERMES_DIR && find logs sessions -type f \( -name '*.log' -o -name '*.json' -o -name '*.jsonl' \) 2>/dev/null" || true)
+  echo "Hermes' logs and session files: $(printf '%s\n' "$written" | tr '\n' ' ')"
+  printf '%s\n' "$written" | grep -x 'logs/agent.log' >/dev/null || fail "find did not list logs/agent.log: $written"
+  for path in $written; do
+    wait_recorded history "$path"
   done
   for path in "${databases[@]}"; do
     recorded_database history "$path"

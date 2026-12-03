@@ -2,8 +2,8 @@
 # End-to-end tests of upstream Hermes (NousResearch/hermes-agent, design) on agentfs in a kind cluster, one configuration per run, with the
 # checks of the Compose suite (ci/hermes/lib.sh): Hermes' root start-up
 # on the mount (1), a skill Hermes writes with its own tool recorded (2),
-# sessions and logs never recorded, .env and auth.json recorded, and its
-# SQLite databases recorded whole, each restored from history passing integrity_check (3),
+# everything in Hermes' home recorded (logs, session files, .env and
+# auth.json), a database's -shm never, and its SQLite databases recorded whole, each restored from history passing integrity_check (3),
 # and a tool
 # container's edit through Hermes' terminal tool recorded (5). The model is
 # the scripted stand-in (ci/hermes/model); tool containers run on a
@@ -15,8 +15,8 @@
 #             plain volume (ci/hermes/k8s/before), then the migration Job
 #             of §10 as written there (the import records Hermes' files
 #             with their owners, .env among them, and adopts each database
-#             whole; the logs and a nested repository are in the volume,
-#             not in history), then
+#             whole; its logs are recorded too, and a nested repository
+#             is in the volume, not in history), then
 #             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
 #             source (not built) logged (4); then a clean exit of only the
 #             sidecar under
@@ -284,7 +284,8 @@ if [ "$MODE" = sidecar ]; then
   wait_ready app.kubernetes.io/name=hermes-before
   hermes_ask before-skill >/dev/null
   BEFORE_SKILL=$(scenario_field before-skill 'a["operations"][0]["content"]')
-  # A nested repository: a skill cloned with git (agentfs.nested = exclude).
+  # A nested repository: a skill cloned with git. Tree volumes keep its
+  # files out of history (agentfs.nested = exclude, docs/trees.md "Limits").
   in_hermes "d=$HERMES_DIR/skills/agentfs-cloned && mkdir -p \$d && cd \$d && git init -q &&
     printf 'cloned\n' > SKILL.md && chown -R 10000:10000 \$d"
   KEPT_EXISTING=(.env state.db response_store.db logs/agent.log skills/agentfs-cloned/SKILL.md)
@@ -350,8 +351,9 @@ EOF
     history cat-file -e "$(file_rev "$path")" || fail "the history lacks $path"
   done
   pass "the history has SOUL.md, config.yaml and .env"
+  wait_recorded history logs/agent.log
   never_recorded history "$NEVER_RECORDED|^skills/agentfs-cloned/" \
-    "a log or nested repository of the existing data"
+    "a -shm or the nested repository of the existing data"
   for path in state.db response_store.db; do
     recorded_database history "$path"
   done
@@ -374,7 +376,7 @@ fi
 step "2. a skill Hermes creates with its own skill tool is recorded"
 hermes_check_skill create-skill
 hermes_check_tool_edit
-hermes_check_exclusions
+hermes_check_recorded
 
 step "4. the remote and the patch source are logged at boot"
 hermes_check_not_built 1

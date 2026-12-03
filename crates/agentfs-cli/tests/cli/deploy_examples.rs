@@ -275,12 +275,14 @@ fn the_sidecar_settings_mirror_origin() {
     assert_mirrored(&not_built("deploy/sidecar/config/config"));
 }
 
-/// Hermes' rules record its definitions, its settings (its `.env` and
-/// `auth.json` among them) and its SQLite databases, each database a group
-/// with its journals (docs/trees.md, "Members and points"), and never a
-/// database's `-shm`, sessions, logs or checkpoints.
+/// Hermes' rules record every file in its home: its definitions, its
+/// settings (its `.env` and `auth.json` among them), sessions, logs,
+/// checkpoints (a bare git store) and the tool containers' homes, and its
+/// SQLite databases, each database a group with its journals (docs/trees.md,
+/// "Members and points"). Only a database's `-shm`, which SQLite rebuilds,
+/// and a nested repository, which tree volumes keep out, are not recorded.
 #[test]
-fn the_hermes_rules_record_definitions_and_databases() {
+fn the_hermes_rules_record_everything_in_hermes_home() {
     let rules = tree_rules("deploy/examples/hermes");
     let definitions = [
         "SOUL.md",
@@ -291,12 +293,24 @@ fn the_hermes_rules_record_definitions_and_databases() {
         "skills/a/scripts/run.sh",
         "skills/a/.env",
         "skills/a/auth.json",
+        "skills/a/logs/run.log",
         "profiles/p/SOUL.md",
         "profiles/p/config.yaml",
         "profiles/p/profile.yaml",
         "profiles/p/.env",
         "profiles/p/auth.json",
         "profiles/p/skills/x.md",
+        "profiles/p/sessions/s.json",
+        "profiles/p/logs/x.log",
+        "sessions/s.json",
+        "logs/agent.log",
+        "logs/errors.log",
+        "checkpoints/store/HEAD",
+        "checkpoints/store/objects/ab/cdef0123",
+        "checkpoints/store/refs/hermes/0123456789abcdef",
+        "memories/MEMORY.md",
+        "cron/jobs.json",
+        "sandboxes/docker/home/agentfs-home.txt",
     ];
     let databases = [
         "state.db",
@@ -305,24 +319,14 @@ fn the_hermes_rules_record_definitions_and_databases() {
         "response_store.db",
         "profiles/p/memory.db",
         "profiles/p/memory.db-journal",
+        "sessions/s.db",
+        "skills/a/cache.sqlite3",
+        "skills/a/cache.sqlite3-wal",
+        "kanban.sqlite",
     ];
     let dropped = [
         "state.db-shm",
-        "sessions/s.json",
-        "logs/x.log",
-        "checkpoints/c",
-        "memories/MEMORY.md",
-        "cron/jobs.json",
-        "sandboxes/docker/home/agentfs-home.txt",
-        "profiles/p/sessions/s.json",
-        "profiles/p/logs/x.log",
-        // Under an allowed directory, the attributes still stop other
-        // SQLite files, sessions, logs and checkpoints.
-        "skills/a/cache.sqlite3",
-        "skills/a/logs/run.log",
-        "skills/a/sessions/s.json",
-        "skills/a/sessions/s.db",
-        "profiles/p/skills/checkpoints/c",
+        "skills/a/cache.sqlite3-shm",
         // A nested repository: a skill cloned with git.
         "skills/cloned/.git/HEAD",
         "skills/cloned/SKILL.md",

@@ -1,31 +1,7 @@
-# Hermes: record what the agent authors, its settings (.env and auth.json,
-# which hold its API keys and login tokens, included) and its databases.
-# An allowlist: everything at the top of HERMES_HOME is excluded when new,
-# then those are re-included. Tracked paths stay recorded whatever these
-# rules say; attributes (-agentfs) are the hard stop for what must never
-# be recorded.
-/*
-!/skills/
-!/SOUL.md
-!/config.yaml
-!/.env
-!/auth.json
-!/profiles/
-!/*.db
-!/*.db-wal
-!/*.db-journal
-!/*.db-mj*
-
-# In each profile, only its definition files, settings, skills and
-# databases.
-/profiles/*/*
-!/profiles/*/SOUL.md
-!/profiles/*/config.yaml
-!/profiles/*/profile.yaml
-!/profiles/*/.env
-!/profiles/*/auth.json
-!/profiles/*/skills/
-!/profiles/*/*.db
-!/profiles/*/*.db-wal
-!/profiles/*/*.db-journal
-!/profiles/*/*.db-mj*
+# Hermes: nothing is excluded. The example records every file in Hermes'
+# home (docs/deployment.md, "Hermes"). This file stays, empty of rules, so
+# that it replaces the sidecar's default exclude (deploy/sidecar/config),
+# whose *.log and tmp/ would leave Hermes' logs out.
+#
+# To leave something out, prefer -agentfs in ./attributes, which also takes
+# a tracked path out of history when the volume next opens.

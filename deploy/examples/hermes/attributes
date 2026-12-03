@@ -1,23 +1,22 @@
-# Hermes: its SQLite databases are recorded as database groups: each
+# Hermes: every file in Hermes' home is recorded (./exclude excludes
+# nothing). Its SQLite databases, under each name Hermes gives them
+# (*.db, *.sqlite, *.sqlite3), are recorded as database groups: each
 # database with its -wal, -journal and -mj* files, at its commits, whole
-# (docs/trees.md, "Members and points"). ./exclude lets them through.
+# (docs/trees.md, "Members and points"). A group's -shm is never recorded:
+# SQLite rebuilds it. The <name>-* lines put each database's -shm in its
+# group, so the product's own rule keeps it out.
 *.db agentfs.commit=fsync agentfs.group=sqlite
-*.db-wal agentfs.commit=fsync agentfs.group=sqlite
-*.db-journal agentfs.commit=fsync agentfs.group=sqlite
-*.db-mj* agentfs.commit=fsync agentfs.group=sqlite
-# Never record a database's -shm, other SQLite files, sessions, logs or
-# checkpoints, even if a path was tracked or the exclude allowlist changes.
-# Defence in depth behind ./exclude. Hermes' .env and auth.json (its API
-# keys and login tokens) are recorded; to keep them out, add here:
+*.db-* agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite-* agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite3 agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite3-* agentfs.commit=fsync agentfs.group=sqlite
+# To keep something out, mark it -agentfs here: a path already in history
+# leaves it when the volume next opens. For example, Hermes' .env and
+# auth.json (its API keys and login tokens), or its logs:
 #   .env -agentfs
 #   **/.env -agentfs
 #   auth.json -agentfs
 #   **/auth.json -agentfs
-*.db-shm -agentfs
-*.sqlite* -agentfs
-checkpoints/** -agentfs
-**/checkpoints/** -agentfs
-sessions/** -agentfs
-**/sessions/** -agentfs
-logs/** -agentfs
-**/logs/** -agentfs
+#   logs/** -agentfs
+#   **/logs/** -agentfs

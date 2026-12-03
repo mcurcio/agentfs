@@ -282,7 +282,7 @@ persona and profiles, whose configuration iac also changes.
 | Integration point | filesystem, as the sidecar (tree views) |
 | Sharing | several processes on one mount: Hermes and the docker-in-docker sidecar that runs its tool containers |
 | Remotes | one; it is the patch remote; iac is the patch producer: pushes built, patches **not built** on tree volumes |
-| Knobs | the Hermes rule files under `history.git/info`: an allowlist `exclude` that takes `.env` and `auth.json` too, the databases as database groups, `-agentfs` on a database's `-shm`, other SQLite files, sessions, logs and checkpoints |
+| Knobs | the Hermes rule files under `history.git/info`: an `exclude` that excludes nothing, and the SQLite databases (`*.db`, `*.sqlite`, `*.sqlite3`) as database groups; no `-agentfs` line |
 
 The files are in [`deploy/examples/hermes`](../deploy/examples/hermes),
 and the pod changes are in
@@ -290,9 +290,11 @@ and the pod changes are in
 
 - **The workload sees** `/opt/data` as before. Tool containers see the
   same files when Hermes' `terminal.docker_volumes` passes the mount in.
-- **History:** the agent's edits to recorded paths, as saves on the
-  branch `root` in the state area. Secrets, databases, sessions and logs
-  live in the tree's untracked area and never reach history
+- **History:** every file in Hermes' home, as saves on the branch `root`
+  in the state area: its definitions, settings (`.env` and `auth.json`
+  among them), sessions, logs and checkpoints, and its databases whole at
+  their points. Only a database's `-shm` and a nested repository's files
+  stay in the tree's untracked area
   ([trees](trees.md#rules-and-the-untracked-area)).
 - **Pushed** to the remote under the volume's prefix, and as the branch
   the example's `agentfsRootBranch` names ([remotes](remotes.md#tree-volumes)).
@@ -303,7 +305,7 @@ and the pod changes are in
   (section 1.5).
 - **Limits:** whether tool containers get the mount is the deployment's
   policy choice; with `terminal.docker_volumes` empty they still write
-  their home into the volume (never recorded). Check the profile layout
+  their home into the volume, where it is recorded. Check the profile layout
   against the Hermes version you run.
 
 ### Example 4: several pods on one CSI volume

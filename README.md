@@ -88,9 +88,9 @@ On every launcher:
 
 On tree volumes (every launcher):
 
-- **Untracked files that work.** Secrets, sessions, logs and anything
-  else the rules leave out are ordinary Linux files in the tree's
-  untracked area, never in history.
+- **Untracked files that work.** Anything the operator's rules leave
+  out is an ordinary Linux file in the tree's untracked area, never in
+  history.
 - **Databases recorded whole.** A SQLite database the rules make a
   database group is recorded at its commits, the database with its
   journals, and lands whole from a fork

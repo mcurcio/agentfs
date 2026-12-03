@@ -1,11 +1,11 @@
 //! The Hermes example's rules (deploy/examples/hermes) on a tree volume:
-//! sessions, logs and checkpoints stay out; the agent's definitions and
-//! settings, its `.env` and `auth.json` among them, are recorded; its
-//! SQLite databases are recorded as database groups, each database with
+//! every file in Hermes' home is recorded, sessions, logs, checkpoints,
+//! `.env` and `auth.json` among them; its SQLite databases, under each name
+//! Hermes gives them, are recorded as database groups, each database with
 //! its journals, and a `-shm` never.
 
 use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
-use agentfs_rules::{Nested, NewKind, PathFacts, Placement, RuleSet, RuleTexts};
+use agentfs_rules::{Nested, NewKind, PathFacts, Placement, RuleSet, RuleTexts, Untracked};
 
 fn hermes() -> RuleSet {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/examples/hermes");
@@ -50,23 +50,38 @@ const MEMBER: Form = Form {
 };
 
 #[test]
-fn sessions_logs_and_a_databases_shm_stay_out() {
+fn only_a_databases_shm_and_nested_repositories_stay_out() {
     let rules = hermes();
     for path in [
         "state.db-shm",
-        "sessions/x.json",
-        "sessions/x.db",
-        "logs/a.log",
-        "checkpoints/x",
-        "memories/MEMORY.md",
-        "cache.sqlite3",
-        "profiles/p/sessions/x",
+        "profiles/p/state.db-shm",
+        "cache.sqlite-shm",
+        "cache.sqlite3-shm",
     ] {
-        assert!(
-            matches!(place_new(&rules, path), Placement::Untracked(_)),
-            "{path} must not be recorded"
+        assert_eq!(
+            place_new(&rules, path),
+            Placement::Untracked(Untracked::Rebuilt),
+            "{path}: a database's -shm is rebuilt, never recorded"
         );
     }
+    // A nested repository's files: tree volumes build only
+    // `agentfs.nested = exclude` (docs/trees.md, "Limits").
+    let facts = PathFacts {
+        parent_untracked: false,
+        inside_repository: false,
+    };
+    assert_eq!(
+        rules.place("skills/cloned/.git", NewKind::Dir, facts),
+        Placement::Untracked(Untracked::GitDir)
+    );
+    let inside = PathFacts {
+        parent_untracked: false,
+        inside_repository: true,
+    };
+    assert_eq!(
+        rules.place("skills/cloned/SKILL.md", NewKind::File, inside),
+        Placement::Untracked(Untracked::InsideRepository)
+    );
 }
 
 #[test]
@@ -80,6 +95,12 @@ fn the_databases_and_their_journals_are_members_of_their_groups() {
         "response_store.db",
         "profiles/p/state.db",
         "profiles/p/state.db-journal",
+        "sessions/x.db",
+        "cache.sqlite",
+        "cache.sqlite-wal",
+        "cache.sqlite3",
+        "cache.sqlite3-journal",
+        "skills/s/data.sqlite3-mj01",
     ] {
         assert_eq!(
             place_new(&rules, path),
@@ -89,8 +110,13 @@ fn the_databases_and_their_journals_are_members_of_their_groups() {
     }
 }
 
+/// Everything else in Hermes' home is recorded as lines: its definitions
+/// and settings, sessions, logs, memories, cron jobs, the tool containers'
+/// homes, and its checkpoints, a bare git store (`GIT_DIR` at
+/// `checkpoints/store`, upstream `agent/checkpoints/manager.py`) with no
+/// `.git` component.
 #[test]
-fn the_agents_definitions_and_settings_are_recorded() {
+fn everything_else_is_recorded() {
     let rules = hermes();
     for path in [
         "SOUL.md",
@@ -105,6 +131,24 @@ fn the_agents_definitions_and_settings_are_recorded() {
         "profiles/p/.env",
         "profiles/p/auth.json",
         "profiles/p/skills/s/x",
+        "profiles/p/profile.yaml",
+        "sessions/sessions.json",
+        "sessions/x.jsonl",
+        "logs/agent.log",
+        "logs/errors.log",
+        "profiles/p/sessions/x",
+        "profiles/p/logs/agent.log",
+        "skills/s/logs/run.log",
+        "memories/MEMORY.md",
+        "cron/jobs.json",
+        "sandboxes/docker/home/agentfs-home.txt",
+        "checkpoints/store/HEAD",
+        "checkpoints/store/config",
+        "checkpoints/store/info/exclude",
+        "checkpoints/store/objects/ab/cdef0123",
+        "checkpoints/store/objects/pack/pack-1.pack",
+        "checkpoints/store/refs/hermes/0123456789abcdef",
+        "checkpoints/0123456789abcdef/HERMES_WORKDIR",
     ] {
         assert_eq!(
             place_new(&rules, path),
@@ -115,14 +159,14 @@ fn the_agents_definitions_and_settings_are_recorded() {
 }
 
 #[test]
-fn a_shm_and_sessions_are_marked_never_record_even_where_the_allowlist_would_take_them() {
+fn nothing_is_marked_never_record() {
     let rules = hermes();
-    for path in ["profiles/p/x.db-shm", "sessions/x.db"] {
-        assert!(rules.never_records(path), "{path}");
-    }
     for path in [
         "state.db",
-        "state.db-journal",
+        "state.db-shm",
+        "sessions/x.json",
+        "logs/agent.log",
+        "checkpoints/store/HEAD",
         "profiles/p/x.db",
         ".env",
         "skills/s/.env",

@@ -5,25 +5,30 @@ engine ([docs/trees.md](../../../docs/trees.md)):
 
 | File | Becomes | What it does |
 |---|---|---|
-| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: nested repositories kept out (built), a remote the volume pushes to (its root also as `main`), its failures logged, and a patch source, logged as not built at every boot until the patch queue is built |
-| [`exclude`](exclude) | `<state>/history.git/info/exclude` | an allowlist: only `skills/`, `SOUL.md`, `config.yaml`, `.env`, `auth.json`, the SQLite databases (`*.db` and their `-wal`, `-journal` and `-mj*` files) and each profile's `SOUL.md`, `config.yaml`, `profile.yaml`, `.env`, `auth.json`, `skills/` and databases are recorded when new |
-| [`attributes`](attributes) | `<state>/history.git/info/attributes` | `agentfs.commit=fsync agentfs.group=sqlite` on the databases: each is a [database group](../../../docs/trees.md#members-and-points), recorded whole at its commits; `-agentfs` on a database's `-shm`, other SQLite files (`*.sqlite*`), sessions, logs and checkpoints, even if tracked |
+| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: nested repositories kept out (the only setting tree volumes build for them), a remote the volume pushes to (its root also as `main`), its failures logged, and a patch source, logged as not built at every boot until the patch queue is built |
+| [`exclude`](exclude) | `<state>/history.git/info/exclude` | nothing: comments only, so that it replaces the sidecar's default `exclude`, whose `*.log` and `tmp/` would leave Hermes' logs out |
+| [`attributes`](attributes) | `<state>/history.git/info/attributes` | `agentfs.commit=fsync agentfs.group=sqlite` on the SQLite databases (`*.db`, `*.sqlite`, `*.sqlite3` and their `-wal`, `-journal`, `-mj*` and `-shm` files): each is a [database group](../../../docs/trees.md#members-and-points), recorded whole at its commits, and its `-shm`, which SQLite rebuilds, never |
 
-Hermes keeps its sessions (the conversations, tool output included) in
-`state.db` and its stored responses in `response_store.db`. These rules
-record both databases, so the sessions are in the volume's history and are
-pushed to every remote the volume pushes to.
+These rules record every file in Hermes' home and push it to every remote
+the volume pushes to: its skills, persona, profiles and settings, its
+`.env` and `auth.json` (its API keys and login tokens), its sessions (the
+conversations, tool output included, in `state.db`, and any session files),
+its stored responses (`response_store.db`), its logs, memories, cron jobs
+and checkpoints, and the tool containers' homes under `sandboxes/`. Two
+things stay in the volume's untracked area, never in history: a database's
+`-shm`, and a nested repository (a skill cloned with git), which tree
+volumes keep out ([trees](../../../docs/trees.md#limits)).
 
-These rules also record Hermes' `.env` and `auth.json` (at the top of its
-home, in each profile and under `skills/`). They hold its API keys and
-login tokens, which are pushed to every remote the volume pushes to. To
-keep them out, add these lines to `attributes`:
+To keep something out, mark it `-agentfs` in `attributes`; a path already
+in history leaves it when the volume next opens. For example:
 
 ```gitattributes
 .env -agentfs
 **/.env -agentfs
 auth.json -agentfs
 **/auth.json -agentfs
+logs/** -agentfs
+**/logs/** -agentfs
 ```
 
 To use them, replace the files in [`../../sidecar/config/`](../../sidecar/config)
@@ -31,8 +36,8 @@ To use them, replace the files in [`../../sidecar/config/`](../../sidecar/config
 Hermes, and the one-time migration Job that copies its existing data in
 through the mount (which adopts each database whole), are in
 [docs/deployment.md](../../../docs/deployment.md#10-hermes). A volume that
-ran older rules, which left the databases unrecorded, records them only once
-each is adopted: [adopting a database](../../../docs/runbooks/recording-failures.md#11-a-database-groups-point-or-adoption).
+ran older rules keeps what they left out in its untracked area until each
+such file is moved out of the mount and back in: the same section says how.
 
 `crates/agentfs-cli/tests/cli/deploy_examples.rs` and
 `crates/agentfs-rules/tests/hermes_example.rs` check these rules against a
