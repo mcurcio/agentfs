@@ -49,7 +49,7 @@ Smaller slices, one page each:
 | Landing approvals and timing on trees | [Landing approvals](future/landing-approvals.md) |
 | Integrator patches, restore and revert on trees | [Integrator patches](future/integrator-patches.md) |
 | Large and binary files on trees | [Large and binary files](future/large-and-binary-files.md) |
-| Recording nested git repositories whole: their `.git` under a stored name, at git's commit moments | [Nested repositories](future/nested-repositories.md) |
+| Recording nested git repositories: every file of a `.git` journaled and kept whole, stored by key | [Nested repositories](future/nested-repositories.md) |
 | Space limits and history truncation | [Space limits](future/space-limits.md) |
 | Where the line map lives; two renames to one path | [Line map and renames](future/line-map-and-renames.md) |
 | Refusing shared mappings | [Shared mappings](future/shared-mappings.md) |
