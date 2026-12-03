@@ -396,19 +396,19 @@ impl Commits {
             .collect()
     }
 
-    /// Every blob under `lines/` at each ref's tip.
+    /// Every blob under `lines/` and `keyed-lines/` at each ref's tip.
     fn leaf_lines(&self, repo: &TreeGit) -> Result<Vec<String>, Error> {
         let mut out = Vec::new();
         for (name, oid) in &self.refs {
             let tree = repo.read_commit(*oid)?.tree;
-            let Some(lines) = repo
+            let mut todo: Vec<(String, Oid)> = repo
                 .list_tree(tree)?
                 .into_iter()
-                .find(|e| e.name == b"lines" && e.mode == 0o40000)
-            else {
-                continue;
-            };
-            let mut todo = vec![("lines".to_owned(), lines.oid)];
+                .filter(|e| e.mode == 0o40000 && (e.name == b"lines" || e.name == b"keyed-lines"))
+                .map(|e| (String::from_utf8_lossy(&e.name).into_owned(), e.oid))
+                .collect();
+            // Popped last first: `lines/` before `keyed-lines/`.
+            todo.reverse();
             while let Some((path, tree)) = todo.pop() {
                 for entry in repo.list_tree(tree)? {
                     let path = format!("{path}/{}", String::from_utf8_lossy(&entry.name));

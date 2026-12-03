@@ -640,9 +640,9 @@ impl BuildState {
             BlobOf::File(file) => batch.blob(file),
             BlobOf::Bytes(bytes) => batch.blob_bytes(bytes),
         })?;
-        // A tree that holds a member's pieces is `envelope-3`'s.
-        let pieces = after.holds_pieces();
-        let message = &message::with_pieces(message, pieces);
+        // A tree that holds a keyed entry is `envelope-4`'s, one that holds
+        // a member's pieces `envelope-3`'s.
+        let message = &message::with_envelope(message, after.envelope());
         let mark = batch
             .feed()?
             .commit(&CommitSpec {
@@ -1732,8 +1732,8 @@ pub(in crate::tree_actor) struct Builder {
     pub service: PodContext,
     /// The pointers Git's refs hold.
     pub copied: Pointers,
-    /// The files tree each checkout holds.
-    pub checked_out: BTreeMap<TreeId, Oid>,
+    /// What each checkout holds.
+    pub checked_out: BTreeMap<TreeId, format::CheckedOut>,
     /// A copy failed: the next batch rebuilds refs, config and checkouts whole.
     pub stale: bool,
     /// The volume's flagged commits by state: each flag counted once its
@@ -2113,7 +2113,7 @@ pub(in crate::tree_actor) fn copy_all(
     root: &Path,
     pointers: &Pointers,
     upstreams: &Upstreams,
-) -> Result<BTreeMap<TreeId, Oid>> {
+) -> Result<BTreeMap<TreeId, format::CheckedOut>> {
     repo.write_config(&refs::head(), &upstreams.merges())?;
     repo.rebuild_refs(&pointers.creates())?;
     agentfs_failpoints::hit("tree.after_ref_rebuild")?;

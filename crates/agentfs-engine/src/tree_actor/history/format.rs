@@ -9,7 +9,15 @@
 //! names/<cc>/<dd>/<id>        JSON name history, one per file identity, ended ones included
 //! dirs/<aa>/<bb>/<key>       JSON {path, meta} of one directory
 //! dirs/root                   JSON {path: "", meta} of the root directory
+//! keyed-<top>/<aa>/<bb>/<key> a file's `files`, `lines` or `pieces` entry
+//!                             where git refuses its path (a `.git` spelling)
 //! ```
+//!
+//! A path git refuses (`agentfs_contracts::paths::stored_at`) is keyed as a
+//! directory's record is: its entries sit in top folders of their own,
+//! named by the path's whole blob id, and its `keyed-lines/` leaf is JSON
+//! `{"path": <path>, "leaf": <the leaf>}`, so history passes git's fsck.
+//! [`entry_path`] is the one placement of every file entry.
 //!
 //! `aa` and `bb` are hex digits 1-2 and 3-4 of the path's Git blob id
 //! (`git hash-object --stdin`), `cc` and `dd` the same of the identity in
@@ -27,6 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agentfs_contracts::meta::{Kind, Meta};
+use agentfs_contracts::paths::{StoredAt, TreeName, stored_at};
 use git2::Oid;
 
 use super::Objects;
@@ -46,6 +55,11 @@ use agentfs_referee::{MergeFileIdentity, NameHistory};
 /// An event commit's one blob: its chain's row, as the store wrote it.
 pub(in crate::tree_actor) const ROW_FILE: &str = "row.json";
 const LINES: &str = "lines";
+/// The prefix of a keyed entry's top folder: `keyed-files`, `keyed-lines`,
+/// `keyed-pieces`.
+const KEYED: &str = "keyed-";
+/// The keyed leaves' top folder.
+const KEYED_LINES: &str = "keyed-lines";
 const NAMES: &str = "names";
 const DIRS: &str = "dirs";
 /// The root directory's record, beside the fan-out folders of `dirs/`.
@@ -63,21 +77,92 @@ pub(in crate::tree_actor) fn fanout(name: &str) -> (String, String) {
 }
 
 /// `name` under `top`'s two fan-out folders: `<top>/<aa>/<bb>/<name>`.
-pub(in crate::tree_actor) fn hashed(top: &str, name: &str) -> String {
+fn hashed(top: &str, name: &str) -> String {
     let (aa, bb) = fanout(name);
     format!("{top}/{aa}/{bb}/{name}")
 }
 
-/// A lines file's bytes in a commit, `files/<aa>/<bb>/<name>`, for tests
-/// that plant or read one: the engine reads them through the store.
-#[cfg(test)]
-pub(in crate::tree_actor) fn file_path(name: &str) -> String {
-    hashed(Folder::Files.name(), name)
+/// Whether history keys tree name `name`'s entries: git refuses one of its
+/// components ([`stored_at`]).
+pub(in crate::tree_actor) fn keyed(name: &str) -> bool {
+    TreeName::new(name).is_ok_and(|name| matches!(stored_at(&name), StoredAt::Keyed(_)))
 }
 
-/// A file's line map in a commit: `lines/<aa>/<bb>/<name>`.
+/// Where a file's entry of top folder `top` (`files`, `lines`, `pieces`)
+/// lives for tree name `name`: `<top>/<aa>/<bb>/<name>` where git accepts
+/// `name`, `keyed-<top>/<aa>/<bb>/<key>` where it refuses it ([`keyed`]),
+/// `key` its [`dir_key`] and `aa`, `bb` its [`fanout`]. The one placement
+/// of every file entry; `names/` and `dirs/` have their own.
+pub(in crate::tree_actor) fn entry_path(top: &str, name: &str) -> String {
+    if !keyed(name) {
+        return hashed(top, name);
+    }
+    let key = dir_key(name);
+    format!("{KEYED}{top}/{}/{}/{key}", &key[..2], &key[2..4])
+}
+
+/// A lines file's bytes in a commit, `files/<aa>/<bb>/<name>` (or keyed),
+/// for tests that plant or read one: the engine reads them through the
+/// store.
+#[cfg(test)]
+pub(in crate::tree_actor) fn file_path(name: &str) -> String {
+    entry_path(Folder::Files.name(), name)
+}
+
+/// A file's leaf in a commit: `lines/<aa>/<bb>/<name>`, or keyed.
 pub(in crate::tree_actor) fn lines_path(name: &str) -> String {
-    hashed(LINES, name)
+    entry_path(LINES, name)
+}
+
+/// A keyed leaf's text before its path, and between its path and its leaf.
+const KEYED_PATH: &[u8] = br#"{"path":"#;
+const KEYED_LEAF: &[u8] = br#","leaf":"#;
+
+/// A keyed leaf's bytes: `{"path":<name>,"leaf":<leaf>}`, `leaf` verbatim.
+fn keyed_leaf(name: &str, leaf: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = KEYED_PATH.to_vec();
+    serde_json::to_writer(&mut bytes, name)?;
+    bytes.extend_from_slice(KEYED_LEAF);
+    bytes.extend_from_slice(leaf);
+    bytes.push(b'}');
+    Ok(bytes)
+}
+
+/// A keyed leaf read back: its tree name and the leaf's bytes, verbatim.
+/// [`Error::Format`] for a path history does not key, or bytes no builder
+/// wrote.
+fn read_keyed_leaf(bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+    let rest = bytes.strip_prefix(KEYED_PATH).ok_or(Error::Format)?;
+    let mut path = serde_json::Deserializer::from_slice(rest).into_iter::<String>();
+    let name = path
+        .next()
+        .ok_or(Error::Format)?
+        .map_err(|_| Error::Format)?;
+    let leaf = rest[path.byte_offset()..]
+        .strip_prefix(KEYED_LEAF)
+        .and_then(|rest| rest.strip_suffix(b"}"))
+        .ok_or(Error::Format)?;
+    if !keyed(&name) {
+        return Err(Error::Format);
+    }
+    Ok((name, leaf.to_vec()))
+}
+
+/// The leaf bytes a commit's tree `tree` holds for live file `name`: its
+/// `lines/` leaf, or its keyed leaf's inner one, whose path must be `name`.
+fn leaf_of(repo: &TreeGit, tree: Oid, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(blob) = lookup(repo, tree, &lines_path(name))? else {
+        return Ok(None);
+    };
+    let bytes = repo.read_blob(blob)?;
+    if !keyed(name) {
+        return Ok(Some(bytes));
+    }
+    let (path, leaf) = read_keyed_leaf(&bytes)?;
+    if path != name {
+        return Err(Error::Format);
+    }
+    Ok(Some(leaf))
 }
 
 /// A file identity's name history in a commit: `names/<cc>/<dd>/<id>`.
@@ -204,9 +289,15 @@ pub(in crate::tree_actor) fn edits(
         stores
             .store(file.value.keep())
             .lay_out(name, &file.value, &*file.bytes, &mut entries)?;
+        let bytes = leaf::encode(id, &file.value, meta)?;
+        let bytes = if keyed(name) {
+            keyed_leaf(name, &bytes)?
+        } else {
+            bytes
+        };
         edits.push(Edit::Inline {
             path: lines_path(name),
-            bytes: leaf::encode(id, &file.value, meta)?,
+            bytes,
         });
         Ok(())
     };
@@ -454,12 +545,27 @@ fn read_snapshot(
         names.insert(id, history);
     }
     let mut files = BTreeMap::new();
-    for (name, oid) in leaves(repo, entry(&entries, LINES), as_is)? {
+    // A named leaf at a path git refuses, or a keyed one at a path it
+    // accepts, cannot come from the builder: each path has one place.
+    let named = leaves(repo, entry(&entries, LINES), |name, blob| {
+        if keyed(name) {
+            return Err(Error::Format);
+        }
+        Ok((name.to_owned(), repo.read_blob(blob)?))
+    })?;
+    let keyed_leaves = leaves(repo, entry(&entries, KEYED_LINES), |key, blob| {
+        let (path, leaf) = read_keyed_leaf(&repo.read_blob(blob)?)?;
+        if dir_key(&path) != key {
+            return Err(Error::Format);
+        }
+        Ok((path, leaf))
+    })?;
+    for (name, bytes) in named.into_iter().chain(keyed_leaves) {
         let leaf::Leaf {
             identity: id,
             value,
             meta,
-        } = leaf::decode(&repo.read_blob(oid)?)?;
+        } = leaf::decode(&bytes)?;
         if meta.kind == Kind::Dir {
             return Err(Error::Format);
         }
@@ -524,10 +630,10 @@ pub(in crate::tree_actor) fn file_of(
     let Some(path) = history.path()? else {
         return Ok(None);
     };
-    let Some(lines) = lookup(repo, commit.tree, &lines_path(path))? else {
+    let Some(lines) = leaf_of(repo, commit.tree, path)? else {
         return Err(Error::Format);
     };
-    let leaf = leaf::decode(&repo.read_blob(lines)?)?;
+    let leaf = leaf::decode(&lines)?;
     if leaf.identity != identity {
         return Err(Error::Format);
     }
@@ -562,20 +668,128 @@ pub(in crate::tree_actor) fn meta_of(
             let Some(path) = history.path()? else {
                 return Ok(None);
             };
-            let lines = lookup(repo, tree, &lines_path(path))?.ok_or(Error::Format)?;
+            let lines = leaf_of(repo, tree, path)?.ok_or(Error::Format)?;
             let (_, _, meta): (MergeFileIdentity, serde::de::IgnoredAny, Meta) =
-                serde_json::from_slice(&repo.read_blob(lines)?)?;
+                serde_json::from_slice(&lines)?;
             Ok(Some(meta))
         }
     }
 }
 
-/// The files tree a commit's checkout holds: `files/`, or the empty tree
-/// (the Root commit's, and any commit's with no file: git keeps no empty
-/// tree).
-pub(in crate::tree_actor) fn files_tree(repo: &TreeGit, commit: Oid) -> Result<Oid> {
+/// What a private checkout holds: the `files/` tree and the `keyed-lines/`
+/// tree it was written from, each the empty tree where the commit has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tree_actor) struct CheckedOut {
+    pub files: Oid,
+    pub keyed_lines: Oid,
+}
+
+/// The checkout a commit's files make: its `files/` and `keyed-lines/`,
+/// each the empty tree where it has none (the Root commit, a commit with
+/// no file: git keeps no empty tree).
+pub(in crate::tree_actor) fn checked_out(repo: &TreeGit, commit: Oid) -> Result<CheckedOut> {
     let commit = repo.read_commit(commit)?;
-    Ok(entry(&repo.list_tree(commit.tree)?, Folder::Files.name()).unwrap_or_else(empty_tree))
+    let entries = repo.list_tree(commit.tree)?;
+    Ok(CheckedOut {
+        files: entry(&entries, Folder::Files.name()).unwrap_or_else(empty_tree),
+        keyed_lines: entry(&entries, KEYED_LINES).unwrap_or_else(empty_tree),
+    })
+}
+
+/// Each keyed file `old` and `new` (`keyed-lines/` trees) differ in, by
+/// key: its leaf in each, `None` where that tree lacks it. Only folders
+/// whose ids differ are read: a checkout costs the keyed files it changes.
+pub(in crate::tree_actor) fn keyed_changes(
+    repo: &TreeGit,
+    old: Oid,
+    new: Oid,
+) -> Result<Vec<KeyedChange>> {
+    fn walk(
+        repo: &TreeGit,
+        old: Option<Oid>,
+        new: Option<Oid>,
+        depth: usize,
+        prefix: &str,
+        out: &mut Vec<KeyedChange>,
+    ) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let list = |tree: Option<Oid>| -> Result<BTreeMap<Vec<u8>, Oid>> {
+            Ok(match tree {
+                Some(tree) => repo
+                    .list_tree(tree)?
+                    .into_iter()
+                    .map(|e| (e.name, e.oid))
+                    .collect(),
+                None => BTreeMap::new(),
+            })
+        };
+        let (was, now) = (list(old)?, list(new)?);
+        let names: BTreeSet<&Vec<u8>> = was.keys().chain(now.keys()).collect();
+        for name in names {
+            let text = std::str::from_utf8(name).map_err(|_| Error::Format)?;
+            let (a, b) = (was.get(name).copied(), now.get(name).copied());
+            if a == b {
+                continue;
+            }
+            if depth < 2 {
+                walk(repo, a, b, depth + 1, &format!("{prefix}{text}/"), out)?;
+            } else {
+                // A key under fan-out folders not its own is no builder's.
+                if text.len() < 4 || prefix != format!("{}/{}/", &text[..2], &text[2..4]) {
+                    return Err(Error::Format);
+                }
+                out.push(KeyedChange {
+                    old: a.map(|blob| read_keyed(repo, blob, text)).transpose()?,
+                    new: b.map(|blob| read_keyed(repo, blob, text)).transpose()?,
+                });
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(repo, Some(old), Some(new), 0, "", &mut out)?;
+    Ok(out)
+}
+
+/// One keyed file a checkout changes ([`keyed_changes`]).
+pub(in crate::tree_actor) struct KeyedChange {
+    /// Its path and leaf in the old tree, if it held one.
+    pub old: Option<(String, leaf::Leaf)>,
+    /// Its path and leaf in the new tree, if it holds one.
+    pub new: Option<(String, leaf::Leaf)>,
+}
+
+/// A keyed leaf at `key`: its path, which must be the key's, and its leaf.
+fn read_keyed(repo: &TreeGit, blob: Oid, key: &str) -> Result<(String, leaf::Leaf)> {
+    let (path, bytes) = read_keyed_leaf(&repo.read_blob(blob)?)?;
+    if dir_key(&path) != key {
+        return Err(Error::Format);
+    }
+    Ok((path, leaf::decode(&bytes)?))
+}
+
+/// The keyed `files/` entry of tree name `name` in commit `commit`: its
+/// blob and git mode, if any.
+pub(in crate::tree_actor) fn keyed_file(
+    repo: &TreeGit,
+    commit: Oid,
+    name: &str,
+) -> Result<Option<(Oid, u32)>> {
+    let tree = repo.read_commit(commit)?.tree;
+    let path = entry_path(Folder::Files.name(), name);
+    let Some((folder, leaf)) = path.rsplit_once('/') else {
+        return Ok(None);
+    };
+    let Some(folder) = lookup(repo, tree, folder)? else {
+        return Ok(None);
+    };
+    Ok(repo
+        .list_tree(folder)?
+        .into_iter()
+        .find(|e| e.name == leaf.as_bytes())
+        .map(|e| (e.oid, e.mode)))
 }
 
 /// The empty tree's id; written at create, so always stored.
@@ -623,6 +837,61 @@ mod tests {
         let key = Oid::hash_object(git2::ObjectType::Blob, b"a/b").unwrap();
         assert_eq!(dir_path("a/b"), format!("dirs/{aa}/{bb}/{key}"));
         assert_eq!(dir_path(""), "dirs/root");
+    }
+
+    /// A path git refuses is placed under its key in a `keyed-` folder; a
+    /// path it accepts where it always was.
+    #[test]
+    fn a_path_git_refuses_is_placed_by_its_key() {
+        for name in [".GIT", "r/.git/HEAD", "git~1/x", "a\\.git\\b"] {
+            let key = dir_key(name);
+            let (aa, bb) = fanout(name);
+            assert_eq!(
+                entry_path("files", name),
+                format!("keyed-files/{aa}/{bb}/{key}")
+            );
+            assert_eq!(lines_path(name), format!("keyed-lines/{aa}/{bb}/{key}"));
+            assert!(keyed(name), "{name}");
+        }
+        assert_eq!(entry_path("pieces", "a"), "pieces/2e/65/a");
+        assert!(!keyed(".gitignore"));
+    }
+
+    /// A keyed leaf holds its path and the leaf verbatim; bytes no builder
+    /// wrote, or a path history does not key, are no keyed leaf.
+    #[test]
+    fn a_keyed_leaf_round_trips_and_refuses_what_no_builder_wrote() {
+        let leaf = br#"[3,{"lines":{"lines":[],"ancestors":[]}},{"kind":"file"}]"#;
+        let bytes = keyed_leaf("r/.git/HEAD", leaf).unwrap();
+        assert_eq!(
+            bytes,
+            [
+                br#"{"path":"r/.git/HEAD","leaf":"#.as_slice(),
+                leaf.as_slice(),
+                b"}"
+            ]
+            .concat()
+        );
+        let (path, back) = read_keyed_leaf(&bytes).unwrap();
+        assert_eq!(
+            (path.as_str(), back.as_slice()),
+            ("r/.git/HEAD", leaf.as_slice())
+        );
+        let quoted = keyed_leaf("a\\.git\\\"b", b"[]").unwrap();
+        assert_eq!(read_keyed_leaf(&quoted).unwrap().0, "a\\.git\\\"b");
+        for bad in [
+            keyed_leaf("r/HEAD", leaf).unwrap(),
+            br#"{"leaf":[],"path":"r/.git/HEAD"}"#.to_vec(),
+            br#"{"path":"r/.git/HEAD","leaf":[]"#.to_vec(),
+            br#"{"path":7,"leaf":[]}"#.to_vec(),
+            b"[]".to_vec(),
+        ] {
+            assert!(
+                matches!(read_keyed_leaf(&bad), Err(Error::Format)),
+                "{}",
+                String::from_utf8_lossy(&bad)
+            );
+        }
     }
 
     /// A directory's leaf name is 40 hex digits however deep its path: a

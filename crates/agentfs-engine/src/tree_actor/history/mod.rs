@@ -469,31 +469,33 @@ pub(in crate::tree_actor) fn owners(
     Ok((owners, flagged))
 }
 
-/// Where `tree`'s checkout holds the file named `name`: its `files/` path
-/// under `trees/<tree>/` (`format::file_path`).
 /// The state area's directory of links to checked-out files as built
 /// (`recording::file_map::BaseFile`).
 pub(in crate::tree_actor) const BASES: &str = "bases";
 
+/// Where `tree`'s checkout holds the file named `name`: its `files/` path
+/// under `trees/<tree>/` (`format::entry_path`), a keyed file's under
+/// `trees/<tree>/keyed-files/`.
 pub(in crate::tree_actor) fn checkout_path(root: &Path, tree: TreeId, name: &str) -> PathBuf {
-    let (aa, bb) = format::fanout(name);
-    root.join("trees")
-        .join(tree.to_string())
-        .join(aa)
-        .join(bb)
-        .join(name)
+    // `files/<aa>/<bb>/<name>` at `<aa>/<bb>/<name>`; a keyed file's
+    // `keyed-files/<aa>/<bb>/<key>` as it is, a folder `files/`' checkout
+    // never names.
+    let at = format::entry_path(agentfs_forms::ports::Folder::Files.name(), name);
+    let at = at.strip_prefix("files/").unwrap_or(&at);
+    root.join("trees").join(tree.to_string()).join(at)
 }
 
 /// Makes `tree`'s checkout `head`'s files, rewriting only what differs from
-/// `previous`, the files tree the checkout holds now: the store's own
-/// checkout (lines: `files/` whole). Returns the files tree it holds after.
+/// `previous`, what the checkout holds now: the store's own checkout
+/// (lines: `files/` whole, then each keyed file changed). Returns what it
+/// holds after.
 pub(in crate::tree_actor) fn checkout(
     repo: &TreeGit,
     root: &Path,
     tree: TreeId,
     head: Oid,
-    previous: Option<Oid>,
-) -> Result<Oid> {
+    previous: Option<format::CheckedOut>,
+) -> Result<format::CheckedOut> {
     let _timer = Timer::start(Which::Checkout);
     let mut out = ports::PrivateCheckout::new(repo, root, tree, head, previous);
     let blobs = ports::Blobs::default();

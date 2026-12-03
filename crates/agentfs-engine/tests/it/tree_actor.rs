@@ -490,12 +490,18 @@ fn single_actor_and_invalid_names_fail_before_recording() {
         TreeActor::open(tmp.path(), &PodContext::default()),
         Err(Error::LeaseHeld)
     ));
-    for path in [
-        "../a", "a//b", "a/", ".git", "d/.git", ".GiT", "git~1", "", "/tmp",
-    ] {
+    for path in ["../a", "a//b", "a/", "", "/tmp"] {
         assert!(matches!(
             v.write_open(ROOT, path, &writer("writer"), Some(ATTRS)),
             Err(Error::Name)
+        ));
+    }
+    // A `.git` is a tree name; Rules place it untracked (`.GiT` and
+    // `git~1` are recorded, keyed: tree_keyed.rs).
+    for path in [".git", "d/.git"] {
+        assert!(matches!(
+            v.write_open(ROOT, path, &writer("writer"), Some(ATTRS)),
+            Err(Error::Untracked { .. })
         ));
     }
     // A writer that would forge a trailer is no writer: refused before any call.

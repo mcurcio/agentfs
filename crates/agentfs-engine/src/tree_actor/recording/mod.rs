@@ -39,7 +39,7 @@ use super::tree::{DirState, SavedTree};
 use super::{Error, Result, SavePending, Saved, TreeActor};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
-use agentfs_contracts::paths::RepoPath;
+use agentfs_contracts::paths::TreeName;
 use agentfs_forms::when::Written;
 use agentfs_referee::EventNumber;
 use agentfs_referee::queue::Key;
@@ -2230,10 +2230,14 @@ pub(in crate::tree_actor) fn changed(
     Ok(Some(map))
 }
 
-/// A path a tree may name: a git-safe relative path ([`RepoPath`]'s rules,
-/// `/` between components), each component at most 255 bytes.
+/// A path a tree may name: a tree name ([`TreeName`]'s rules: any `.git`
+/// spelling allowed, which history keys), each component at most 255 bytes.
+///
+/// # Errors
+///
+/// [`Error::Name`] for a path of another shape, [`Error::NameTooLong`].
 pub(in crate::tree_actor) fn name(path: &str) -> Result<()> {
-    RepoPath::new(path).map_err(|_| Error::Name)?;
+    TreeName::new(path).map_err(|_| Error::Name)?;
     if path.split('/').any(|component| component.len() > 255) {
         return Err(Error::NameTooLong);
     }

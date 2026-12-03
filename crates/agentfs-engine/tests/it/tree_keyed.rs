@@ -1,0 +1,342 @@
+//! Keyed entries: a tree records a path with a component git refuses (a
+//! `.git` spelling, docs/trees.md, "What a commit holds") under its path's
+//! key, through every history reader: a reopen, a take, a landing, a sync.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test reads the store History writes"
+)]
+use std::path::Path;
+
+use agentfs_contracts::TreeId;
+use agentfs_contracts::clients::FileOwner;
+use agentfs_contracts::meta::Kind;
+use agentfs_engine::tree_actor::{Error, RenameMode, Took, TreeActor};
+use agentfs_engine::tree_git::TreeGit;
+use git2::Oid;
+
+use crate::trees::{self, ATTRS, new_actor, reopen, rowless_fork, writer};
+
+const ROOT: TreeId = TreeId::Root;
+
+/// A file, a directory and a link under each spelling git refuses.
+const FILES: [&str; 3] = ["r/.GIT/config", "git~1/x", "a\\.git\\b"];
+const DIRS: [&str; 4] = ["r", "r/.GIT", "git~1", "a\\.git\\d"];
+const LINKS: [(&str, &str); 3] = [
+    ("r/.GIT/link", "config"),
+    ("git~1/l", "x"),
+    ("a\\.git\\l", "a\\.git\\b"),
+];
+
+fn repo(root: &Path) -> TreeGit {
+    TreeGit::open(root.join("history.git")).unwrap()
+}
+
+fn git(root: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(root.join("history.git"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A path's key: its bytes' whole blob id, as `git hash-object --stdin`.
+fn key(path: &str) -> String {
+    Oid::hash_object(git2::ObjectType::Blob, path.as_bytes())
+        .unwrap()
+        .to_string()
+}
+
+/// `keyed-<top>/<aa>/<bb>/<key>` of `path`.
+fn keyed(top: &str, path: &str) -> String {
+    let key = key(path);
+    format!("keyed-{top}/{}/{}/{key}", &key[..2], &key[2..4])
+}
+
+/// The entry at the slash-separated `path` of `commit`'s tree: its id and
+/// mode.
+fn entry_at(repo: &TreeGit, commit: Oid, path: &str) -> Option<(Oid, u32)> {
+    let mut at = (repo.read_commit(commit).unwrap().tree, 0o040000);
+    for part in path.split('/') {
+        at = repo
+            .list_tree(at.0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == part.as_bytes())
+            .map(|e| (e.oid, e.mode))?;
+    }
+    Some(at)
+}
+
+/// The commit's top folders.
+fn tops(repo: &TreeGit, commit: Oid) -> Vec<String> {
+    let tree = repo.read_commit(commit).unwrap().tree;
+    repo.list_tree(tree)
+        .unwrap()
+        .into_iter()
+        .map(|e| String::from_utf8(e.name).unwrap())
+        .collect()
+}
+
+fn format_of(repo: &TreeGit, commit: Oid) -> String {
+    let message = String::from_utf8(repo.read_commit(commit).unwrap().message).unwrap();
+    message
+        .lines()
+        .find_map(|line| line.strip_prefix("Agentfs-Format: "))
+        .unwrap()
+        .to_owned()
+}
+
+fn put(v: &mut TreeActor, tree: TreeId, path: &str, bytes: &[u8]) {
+    let h = v.write_open(tree, path, &writer("w"), Some(ATTRS)).unwrap();
+    v.truncate(h, 0).unwrap();
+    v.write(h, 0, bytes, false).unwrap();
+    v.close(h).unwrap();
+}
+
+const OWNER: FileOwner = FileOwner {
+    uid: 1000,
+    gid: 1000,
+};
+
+/// Every keyed file, directory and link of [`FILES`], [`DIRS`] and
+/// [`LINKS`] made in `tree`, each file holding its path and `tag`.
+fn make_all(v: &mut TreeActor, tree: TreeId, tag: &str) {
+    for dir in DIRS {
+        v.mkdir(tree, dir, ATTRS, &writer("w")).unwrap();
+    }
+    for file in FILES {
+        put(v, tree, file, format!("{file} {tag}\n").as_bytes());
+    }
+    for (link, target) in LINKS {
+        v.symlink(tree, link, target, OWNER, &writer("w")).unwrap();
+    }
+}
+
+/// `tree` reads back every file's bytes and mode, every link's target and
+/// every directory, under its tree name.
+fn reads_back(v: &TreeActor, tree: TreeId, tag: &str) {
+    for file in FILES {
+        assert_eq!(
+            v.read(tree, file).unwrap(),
+            format!("{file} {tag}\n").as_bytes(),
+            "{tree} {file}"
+        );
+        let node = v.node(tree, file).unwrap();
+        assert_eq!(node.meta.kind, Kind::File, "{file}");
+        assert_eq!(node.meta.mode, ATTRS.perm, "{file}");
+    }
+    for (link, target) in LINKS {
+        assert_eq!(v.readlink(tree, link).unwrap(), target.as_bytes(), "{link}");
+        assert_eq!(v.node(tree, link).unwrap().meta.kind, Kind::Symlink);
+    }
+    for dir in DIRS {
+        assert_eq!(v.node(tree, dir).unwrap().meta.kind, Kind::Dir, "{dir}");
+    }
+}
+
+/// Git's strictest check of the whole store, `v` closed first: no builder
+/// or child of its lease writes a pack while git reads them.
+fn fsck(v: TreeActor, root: &Path) {
+    drop(v);
+    trees::wait_for_lease(root);
+    let fsck = git(root, &["fsck", "--full", "--strict", "--no-progress"]);
+    assert!(fsck.status.success(), "{fsck:?}");
+}
+
+/// Acceptance 1: each path git refuses is recorded keyed, its leaf naming
+/// it, its link's target in `keyed-files/`; history passes git's fsck; the
+/// commit says `envelope-4`, and once the keyed names are gone `envelope-2`.
+#[test]
+fn a_path_git_refuses_is_recorded_keyed_and_passes_fsck() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    put(&mut v, ROOT, "plain", b"plain\n");
+    make_all(&mut v, ROOT, "one");
+    let head = v.head(ROOT).unwrap();
+    let repo = repo(tmp.path());
+    assert_eq!(format_of(&repo, head), "envelope-4");
+    fsck(v, tmp.path());
+    let mut v = reopen(tmp.path());
+    for file in FILES {
+        let (blob, mode) = entry_at(&repo, head, &keyed("files", file)).unwrap();
+        assert_eq!(
+            repo.read_blob(blob).unwrap(),
+            format!("{file} one\n").as_bytes()
+        );
+        assert_eq!(mode, 0o100644, "{file}");
+        let (leaf, _) = entry_at(&repo, head, &keyed("lines", file)).unwrap();
+        let leaf: serde_json::Value =
+            serde_json::from_slice(&repo.read_blob(leaf).unwrap()).unwrap();
+        assert_eq!(leaf["path"], *file, "{leaf}");
+        assert!(leaf["leaf"].is_array(), "{leaf}");
+    }
+    for (link, target) in LINKS {
+        let (blob, mode) = entry_at(&repo, head, &keyed("files", link)).unwrap();
+        assert_eq!(repo.read_blob(blob).unwrap(), target.as_bytes());
+        assert_eq!(mode, 0o120000, "{link}");
+        assert!(entry_at(&repo, head, &keyed("lines", link)).is_some());
+    }
+    // A named file stays where it was.
+    assert!(entry_at(&repo, head, &format!("lines/{}", trees::fanned("plain"))).is_some());
+    reads_back(&v, ROOT, "one");
+
+    for file in FILES {
+        v.unlink(ROOT, file, &writer("w")).unwrap();
+    }
+    for (link, _) in LINKS {
+        v.unlink(ROOT, link, &writer("w")).unwrap();
+    }
+    let head = v.head(ROOT).unwrap();
+    assert_eq!(format_of(&repo, head), "envelope-2");
+    let tops = tops(&repo, head);
+    assert!(!tops.iter().any(|t| t.starts_with("keyed-")), "{tops:?}");
+    fsck(v, tmp.path());
+}
+
+/// Acceptance 2: keyed files read back their bytes, mode and name after a
+/// reopen from history and from a checkpoint, in a fork's take, after a
+/// landing into the root and after a sync.
+#[test]
+fn keyed_files_read_back_through_every_history_reader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = trees::new_actor_with(tmp.path(), trees::compacting());
+    make_all(&mut v, ROOT, "one");
+    let settled = v.settle().unwrap();
+    trees::compacted_through(&v, settled);
+    drop(v);
+    // From the checkpoint, the journal compacted: trees read from history.
+    let mut v = reopen(tmp.path());
+    reads_back(&v, ROOT, "one");
+    for file in FILES {
+        // The private checkout holds each keyed file as built.
+        let at = tmp
+            .path()
+            .join("trees/root/keyed-files")
+            .join(&keyed("files", file)["keyed-files/".len()..]);
+        assert_eq!(
+            std::fs::read(at).unwrap(),
+            format!("{file} one\n").as_bytes()
+        );
+    }
+
+    // A fork's take of the root.
+    let fork = rowless_fork(&mut v);
+    while v.progress().unwrap() {}
+    reads_back(&v, fork, "one");
+    // A landing: the fork's saves into the root.
+    for file in FILES {
+        put(&mut v, fork, file, format!("{file} two\n").as_bytes());
+    }
+    assert_eq!(v.take_next(ROOT).unwrap(), Took::Taken);
+    while v.progress().unwrap() {}
+    reads_back(&v, ROOT, "two");
+    // A sync: the root's saves into the fork.
+    for file in FILES {
+        put(&mut v, ROOT, file, format!("{file} three\n").as_bytes());
+    }
+    while v.progress().unwrap() {}
+    reads_back(&v, fork, "three");
+    v.head(fork).unwrap();
+    drop(v);
+    // From history, the journal's records after the checkpoint replayed.
+    let v = reopen(tmp.path());
+    reads_back(&v, ROOT, "three");
+    reads_back(&v, fork, "three");
+    fsck(v, tmp.path());
+}
+
+/// Acceptance 3: a rename from a keyed name to a named one and back moves
+/// the entries between the folders, leaving none behind.
+#[test]
+fn a_rename_moves_a_files_entries_between_keyed_and_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    v.mkdir(ROOT, "r", ATTRS, &writer("w")).unwrap();
+    v.mkdir(ROOT, "r/.GIT", ATTRS, &writer("w")).unwrap();
+    put(&mut v, ROOT, "r/.GIT/HEAD", b"ref: refs/heads/main\n");
+    let repo = repo(tmp.path());
+    let named = |top: &str, path: &str| format!("{top}/{}", trees::fanned(path));
+
+    v.rename(
+        ROOT,
+        "r/.GIT/HEAD",
+        "r/HEAD",
+        RenameMode::Replace,
+        &writer("w"),
+    )
+    .unwrap();
+    let head = v.head(ROOT).unwrap();
+    assert_eq!(format_of(&repo, head), "envelope-2");
+    assert!(entry_at(&repo, head, &named("files", "r/HEAD")).is_some());
+    assert!(entry_at(&repo, head, &named("lines", "r/HEAD")).is_some());
+    let tops_now = tops(&repo, head);
+    assert!(
+        !tops_now.iter().any(|t| t.starts_with("keyed-")),
+        "{tops_now:?}"
+    );
+
+    v.rename(
+        ROOT,
+        "r/HEAD",
+        "r/.GIT/HEAD",
+        RenameMode::Replace,
+        &writer("w"),
+    )
+    .unwrap();
+    let head = v.head(ROOT).unwrap();
+    assert_eq!(format_of(&repo, head), "envelope-4");
+    assert!(entry_at(&repo, head, &keyed("files", "r/.GIT/HEAD")).is_some());
+    assert!(entry_at(&repo, head, &keyed("lines", "r/.GIT/HEAD")).is_some());
+    let tops_now = tops(&repo, head);
+    assert!(
+        !tops_now.iter().any(|t| t == "files" || t == "lines"),
+        "{tops_now:?}"
+    );
+    assert_eq!(
+        v.read(ROOT, "r/.GIT/HEAD").unwrap(),
+        b"ref: refs/heads/main\n"
+    );
+    drop(v);
+    let v = reopen(tmp.path());
+    assert_eq!(
+        v.read(ROOT, "r/.GIT/HEAD").unwrap(),
+        b"ref: refs/heads/main\n"
+    );
+    assert!(matches!(v.read(ROOT, "r/HEAD"), Err(Error::NotFound)));
+    fsck(v, tmp.path());
+}
+
+/// Acceptance 4: an exact `.git` is a tree name Rules place untracked;
+/// a path of another shape is no name.
+#[test]
+fn an_exact_dotgit_is_untracked_and_a_bad_shape_is_no_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    v.mkdir(ROOT, "d", ATTRS, &writer("w")).unwrap();
+    for path in [".git", "d/.git"] {
+        assert!(
+            matches!(
+                v.write_open(ROOT, path, &writer("w"), Some(ATTRS)),
+                Err(Error::Untracked { .. })
+            ),
+            "{path}"
+        );
+        assert!(
+            matches!(
+                v.mkdir(ROOT, path, ATTRS, &writer("w")),
+                Err(Error::Untracked { .. })
+            ),
+            "{path}"
+        );
+    }
+    for path in ["../a", "a//b", ""] {
+        assert!(
+            matches!(
+                v.write_open(ROOT, path, &writer("w"), Some(ATTRS)),
+                Err(Error::Name)
+            ),
+            "{path}"
+        );
+    }
+}

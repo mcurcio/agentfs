@@ -10,6 +10,8 @@ use std::sync::{Arc, OnceLock};
 
 use git2::Oid;
 
+use super::history::format::keyed;
+use super::history::message::Envelope;
 use super::history::retired::Retired;
 use super::journal::{Change, PointGroup, PointMember, SaveOutcome, TakeRecord, TreeLocals};
 use super::meta::Times;
@@ -191,6 +193,9 @@ pub(super) struct Names {
     /// One entry per (object, path), not a set per object: a set's node costs
     /// hundreds of bytes for the one path most objects have.
     by_object: imbl::OrdSet<(u64, PathName)>,
+    /// How many paths history keys ([`keyed`]): kept at each change, so a
+    /// commit's format is an O(1) look ([`Tree::envelope`]).
+    keyed: usize,
     changed: Changed<PathName>,
 }
 
@@ -201,19 +206,37 @@ impl Names {
     }
 
     pub(super) fn remove(&mut self, path: &str, step: EventNumber) -> Option<u64> {
-        let (path, object) = self.by_path.remove_with_key(path)?;
-        self.by_object.remove(&(object, path.clone()));
+        let (path, object) = self.take(path)?;
         self.changed.note(&path, step);
         Some(object)
     }
 
     fn put(&mut self, path: PathName, object: u64) -> Option<u64> {
         let replaced = self.by_path.insert(path.clone(), object);
-        if let Some(replaced) = replaced {
-            self.by_object.remove(&(replaced, path.clone()));
+        match replaced {
+            Some(replaced) => {
+                self.by_object.remove(&(replaced, path.clone()));
+            }
+            None if keyed(&path) => self.keyed += 1,
+            None => {}
         }
         self.by_object.insert((object, path));
         replaced
+    }
+
+    /// `path` removed from both maps and the count, unnoted.
+    fn take(&mut self, path: &str) -> Option<(PathName, u64)> {
+        let (path, object) = self.by_path.remove_with_key(path)?;
+        self.by_object.remove(&(object, path.clone()));
+        if keyed(&path) {
+            self.keyed -= 1;
+        }
+        Some((path, object))
+    }
+
+    /// Whether any path is keyed in history: O(1).
+    fn holds_keyed(&self) -> bool {
+        self.keyed > 0
     }
 
     fn clear(&mut self, step: EventNumber) {
@@ -225,6 +248,7 @@ impl Names {
         }
         self.by_path.clear();
         self.by_object.clear();
+        self.keyed = 0;
     }
 
     /// The paths naming `object`, in path order.
@@ -241,6 +265,7 @@ impl Names {
         let mut next = Self {
             by_path: built.by_path.clone(),
             by_object: built.by_object.clone(),
+            keyed: built.keyed,
             changed: Changed::tracking(),
         };
         for (path, step) in self.changed.after(through) {
@@ -249,9 +274,7 @@ impl Names {
                     next.put(path.clone(), *object);
                 }
                 None => {
-                    if let Some(object) = next.by_path.remove(path) {
-                        next.by_object.remove(&(object, path.clone()));
-                    }
+                    next.take(path);
                 }
             }
             next.changed.note(path, step);
@@ -1945,10 +1968,18 @@ impl Tree {
         self.shape.form_of(object).unwrap_or(Form::LINES)
     }
 
-    /// Whether the tree holds a member, whose pieces its commits hold: a
-    /// look at the members' numbers only ([`MEMBERS`]).
-    pub(super) fn holds_pieces(&self) -> bool {
-        self.files.range(MEMBERS..MEMBERS_END).next().is_some()
+    /// The format trailer the tree's commit needs (docs/trees.md, "What a
+    /// commit holds"): [`Envelope::Keyed`] where a name is keyed, else
+    /// [`Envelope::Pieces`] where it holds a member (a look at the members'
+    /// numbers only, [`MEMBERS`]), else [`Envelope::Lines`]. O(1).
+    pub(super) fn envelope(&self) -> Envelope {
+        if self.shape.names.holds_keyed() {
+            Envelope::Keyed
+        } else if self.files.range(MEMBERS..MEMBERS_END).next().is_some() {
+            Envelope::Pieces
+        } else {
+            Envelope::Lines
+        }
     }
 
     /// `object`'s bytes as built.
@@ -2508,5 +2539,35 @@ mod tests {
         assert_eq!(names.remove("b", step), Some(2));
         assert_eq!(names.of(2).count(), 0);
         assert_eq!(names.of(1).count(), 0);
+    }
+
+    /// The count of keyed names follows every insert, replace, remove,
+    /// clear and overlay rebuild, so a commit's format needs no scan.
+    #[test]
+    fn the_keyed_count_follows_every_change() {
+        let step = EventNumber::new(1);
+        let mut names = Names::default();
+        names.insert("a".into(), 1, step);
+        assert!(!names.holds_keyed());
+        names.insert("r/.GIT/HEAD".into(), 2, step);
+        names.insert("git~1/x".into(), 3, step);
+        // A replace keeps the count: the path was keyed already.
+        names.insert("git~1/x".into(), 4, step);
+        assert_eq!(names.keyed, 2);
+        names.remove("git~1/x", step);
+        assert_eq!(names.keyed, 1);
+        let built = names.clone();
+        let mut overlay = Names {
+            changed: Changed::tracking(),
+            ..built.clone()
+        };
+        let later = EventNumber::new(2);
+        overlay.remove("r/.GIT/HEAD", later);
+        overlay.insert("a\\.git\\b".into(), 5, later);
+        overlay.insert(".GIT".into(), 6, later);
+        let rebuilt = overlay.rebuilt(&built, step);
+        assert_eq!((rebuilt.keyed, overlay.keyed), (2, 2));
+        names.clear(step);
+        assert!(!names.holds_keyed());
     }
 }

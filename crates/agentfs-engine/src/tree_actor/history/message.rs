@@ -34,6 +34,9 @@ const POINT: &str = "Point";
 const ENVELOPE: &str = "Agentfs-Format: envelope-2";
 /// The format of a commit whose tree holds a member's pieces.
 const PIECES: &str = "Agentfs-Format: envelope-3";
+/// The format of a commit whose tree holds a keyed entry (and may hold
+/// pieces).
+const KEYED: &str = "Agentfs-Format: envelope-4";
 const KIND: &str = "Agentfs-Kind: ";
 const BY: &str = "Agentfs-By: ";
 /// An event commit's format: no file-commit reader takes one for a save.
@@ -368,24 +371,52 @@ pub(in crate::tree_actor) fn collisions(message: &[u8]) -> Result<Vec<agentfs_re
     Ok(all)
 }
 
-/// Whether the commit is an envelope (`Agentfs-Format: envelope-2`, or
-/// `envelope-3` where its tree holds a member's pieces): every commit but
-/// the Root.
-pub(in crate::tree_actor) fn is_envelope(message: &[u8]) -> bool {
-    lines(message).is_some_and(|mut lines| lines.any(|line| line == ENVELOPE || line == PIECES))
+/// The format trailer a tree commit needs (docs/trees.md, "What a commit
+/// holds"), ordered: a later one may hold what an earlier one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::tree_actor) enum Envelope {
+    /// `Agentfs-Format: envelope-2`: lines files only.
+    Lines,
+    /// `envelope-3`: the tree holds a member's pieces.
+    Pieces,
+    /// `envelope-4`: the tree holds a keyed entry (and may hold pieces).
+    Keyed,
 }
 
-/// A tree commit's message in the format its tree needs: `envelope-3`
-/// exactly where the tree holds `pieces/` (an `envelope-2` reader would
-/// misread a member), else as rendered.
-pub(in crate::tree_actor) fn with_pieces(message: &str, pieces: bool) -> String {
-    if !pieces {
+impl Envelope {
+    /// The trailer's whole line, without its newline.
+    pub(in crate::tree_actor) fn trailer(self) -> &'static str {
+        match self {
+            Self::Lines => ENVELOPE,
+            Self::Pieces => PIECES,
+            Self::Keyed => KEYED,
+        }
+    }
+}
+
+/// Whether the commit is an envelope (`Agentfs-Format: envelope-2`, `-3`
+/// or `-4`, [`Envelope`]): every commit but the Root.
+pub(in crate::tree_actor) fn is_envelope(message: &[u8]) -> bool {
+    lines(message).is_some_and(|mut lines| {
+        lines.any(|line| {
+            [Envelope::Lines, Envelope::Pieces, Envelope::Keyed]
+                .iter()
+                .any(|e| e.trailer() == line)
+        })
+    })
+}
+
+/// A tree commit's message in the format its tree needs: its `envelope-2`
+/// line replaced by `envelope`'s (an older reader refuses a format it does
+/// not know rather than misread it).
+pub(in crate::tree_actor) fn with_envelope(message: &str, envelope: Envelope) -> String {
+    if envelope == Envelope::Lines {
         return message.to_owned();
     }
     let mut out = String::with_capacity(message.len());
     for line in message.split_inclusive('\n') {
         if line.strip_suffix('\n') == Some(ENVELOPE) {
-            out.push_str(PIECES);
+            out.push_str(envelope.trailer());
             out.push('\n');
         } else {
             out.push_str(line);
@@ -763,5 +794,24 @@ mod tests {
         assert!(is_envelope(direct(None).as_bytes()));
         assert!(!is_envelope(b"\xff\nAgentfs-Format: envelope-2\n"));
         assert!(!is_envelope(b"x\n\nAgentfs-Format: envelope-2 \n"));
+    }
+
+    /// Each envelope replaces the rendered `envelope-2` line and is read
+    /// back as an envelope; a format no builder writes is not one.
+    #[test]
+    fn each_envelope_replaces_the_format_line_and_reads_back() {
+        let text = direct(None);
+        assert_eq!(with_envelope(&text, Envelope::Lines), text);
+        for (envelope, line) in [
+            (Envelope::Pieces, "Agentfs-Format: envelope-3"),
+            (Envelope::Keyed, "Agentfs-Format: envelope-4"),
+        ] {
+            let out = with_envelope(&text, envelope);
+            assert!(out.lines().any(|l| l == line), "{out}");
+            assert!(!out.lines().any(|l| l == ENVELOPE), "{out}");
+            assert!(is_envelope(out.as_bytes()));
+        }
+        assert!(Envelope::Lines < Envelope::Pieces && Envelope::Pieces < Envelope::Keyed);
+        assert!(!is_envelope(b"x\n\nAgentfs-Format: envelope-5\n"));
     }
 }

@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::ops::Range;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ use agentfs_lines::{Hunk, Image, histogram_files_with};
 use git2::Oid;
 
 use super::feed::Edit;
-use super::format::{self, BlobRef};
+use super::format::{self, BlobRef, CheckedOut};
 use crate::tree_actor::Error;
 use crate::tree_actor::tree::TreeFile;
 use crate::tree_git::TreeGit;
@@ -126,7 +127,7 @@ fn read_range(image: &dyn Image, range: Range<u64>) -> crate::tree_actor::Result
 }
 
 fn place_path(at: Place<'_>) -> String {
-    let path = format::hashed(at.folder.name(), at.name);
+    let path = format::entry_path(at.folder.name(), at.name);
     match at.within {
         Some(within) => format!("{path}/{within}"),
         None => path,
@@ -298,15 +299,15 @@ impl Commit for GitCommit<'_> {
 
 /// A tree's private checkout under the state area's `trees/<tree>/`, which
 /// the views read: made `head`'s, rewriting only what differs from
-/// `previous`, the files tree it holds now.
+/// `previous`, what it holds now.
 pub(in crate::tree_actor) struct PrivateCheckout<'a> {
     repo: &'a TreeGit,
     root: &'a Path,
     tree: TreeId,
     head: Oid,
-    previous: Option<Oid>,
-    /// The files tree the checkout holds once written.
-    files: Option<Oid>,
+    previous: Option<CheckedOut>,
+    /// What the checkout holds once written.
+    files: Option<CheckedOut>,
 }
 
 impl<'a> PrivateCheckout<'a> {
@@ -315,7 +316,7 @@ impl<'a> PrivateCheckout<'a> {
         root: &'a Path,
         tree: TreeId,
         head: Oid,
-        previous: Option<Oid>,
+        previous: Option<CheckedOut>,
     ) -> Self {
         Self {
             repo,
@@ -327,16 +328,66 @@ impl<'a> PrivateCheckout<'a> {
         }
     }
 
-    /// The files tree the checkout holds: the one written, else the one it
-    /// held.
-    pub(in crate::tree_actor) fn files(&self) -> crate::tree_actor::Result<Oid> {
+    /// What the checkout holds: the one written, else the one it held.
+    pub(in crate::tree_actor) fn files(&self) -> crate::tree_actor::Result<CheckedOut> {
         self.files
             .or(self.previous)
-            .map_or_else(|| format::files_tree(self.repo, self.head), Ok)
+            .map_or_else(|| format::checked_out(self.repo, self.head), Ok)
     }
 
     fn dir(&self) -> std::path::PathBuf {
         self.root.join("trees").join(self.tree.to_string())
+    }
+
+    /// Each keyed file changed since `previous` (every one without it)
+    /// written from its `keyed-files/` entry at its checkout path, and each
+    /// one gone removed: `files/`' checkout never reaches them, as they
+    /// live in a folder of their own ([`super::checkout_path`]).
+    fn keyed(&self, previous: Option<Oid>, now: Oid) -> crate::tree_actor::Result<()> {
+        let old = previous.unwrap_or_else(format::empty_tree);
+        for change in format::keyed_changes(self.repo, old, now)? {
+            // A key is its path's hash: a key in both trees is one path.
+            let Some((path, leaf)) = &change.new else {
+                if let Some((path, _)) = &change.old {
+                    let at = super::checkout_path(self.root, self.tree, path);
+                    match std::fs::remove_file(&at) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(e.into());
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            };
+            // A member is a file of the untracked area, never checked out.
+            if leaf.value.length().is_some() {
+                continue;
+            }
+            let (blob, mode) = format::keyed_file(self.repo, self.head, path)?
+                .ok_or(crate::tree_actor::Error::Format)?;
+            let at = super::checkout_path(self.root, self.tree, path);
+            if let Some(parent) = at.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // Written beside and renamed over, as `files/`' are: a reader
+            // holding the file it replaces keeps reading the old bytes.
+            let scratch = at.with_extension("agentfs-checkout");
+            // A large blob streams from `git cat-file`, as `files/`' do.
+            if self.repo.blob_size(blob)? > crate::tree_git::STREAMED_BLOB {
+                self.repo.blob_to(blob, &std::fs::File::create(&scratch)?)?;
+            } else {
+                std::fs::write(&scratch, self.repo.read_blob(blob)?)?;
+            }
+            // A link is a regular file holding its target, as `files/`' are.
+            let mode = if mode == 0o120000 {
+                0o600
+            } else {
+                mode & 0o777
+            };
+            std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(mode))?;
+            std::fs::rename(&scratch, &at)?;
+        }
+        Ok(())
     }
 }
 
@@ -345,13 +396,17 @@ impl Checkout for PrivateCheckout<'_> {
         let written = (|| {
             let dir = self.dir();
             std::fs::create_dir_all(&dir)?;
-            let files = match folder {
-                Folder::Files => format::files_tree(self.repo, self.head)?,
+            let now = match folder {
+                Folder::Files => format::checked_out(self.repo, self.head)?,
                 // A member is a file of the untracked area, never checked out.
                 Folder::Pieces => return Err(Error::Invalid),
             };
-            self.repo.checkout_tree(files, &dir, self.previous)?;
-            Ok::<_, Error>(files)
+            let previous = self.previous.map(|p| p.files);
+            self.repo.checkout_tree(now.files, &dir, previous)?;
+            // Without a previous checkout, `checkout_tree` replaced the
+            // directory whole: every keyed file is written again.
+            self.keyed(self.previous.map(|p| p.keyed_lines), now.keyed_lines)?;
+            Ok::<_, Error>(now)
         })();
         self.files = Some(written.map_err(PortError::new)?);
         Ok(())

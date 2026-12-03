@@ -66,11 +66,9 @@ fn every_call_that_makes_a_name_refuses_one_the_rules_leave_out_and_journals_not
     let (_, reason) = untracked(v.write_open_truncating(TreeId::Root, "s.db", &w, Some(ATTRS)));
     assert_eq!(reason, "marked -agentfs in info/attributes");
     untracked(v.mkdir(TreeId::Root, "sessions", ATTRS, &w));
-    // A `.git` name is no git-safe name: the engine refuses it first.
-    assert!(matches!(
-        v.mkdir(TreeId::Root, ".git", ATTRS, &w),
-        Err(Error::Name)
-    ));
+    // A `.git` is a tree name: Rules place it untracked.
+    let (_, reason) = untracked(v.mkdir(TreeId::Root, ".git", ATTRS, &w));
+    assert_eq!(reason, "a .git entry is never recorded");
     let owner = FileOwner {
         uid: 1000,
         gid: 1000,
@@ -170,10 +168,10 @@ fn empty_or_missing_rule_files_change_nothing() {
             v.close(h).unwrap();
             v.unlink(TreeId::Root, path, &w).unwrap();
         }
-        // A `.git` name is still refused: it is no git-safe name.
+        // A `.git` is still placed untracked by the built-in rule.
         assert!(matches!(
             v.mkdir(TreeId::Root, ".git", ATTRS, &w),
-            Err(Error::Name)
+            Err(Error::Untracked { .. })
         ));
     }
 }
