@@ -35,6 +35,7 @@
 use agentfs_model::calls::{Client, HandleId, TreeId};
 use agentfs_model::check::{Checked, change_files};
 use agentfs_model::content::{BLANK, Content, FILES, Layout, PATHS, UNBORN};
+use agentfs_model::entries::Meta;
 use agentfs_model::git::{git, with_reversed_dates};
 use agentfs_model::program;
 use agentfs_model::queue::{Entry, NAME_KEY, name_key};
@@ -201,6 +202,16 @@ struct Tally {
     group_waits: usize,
     group_waits_by_key_alone: usize,
     exdevs: usize,
+    /// The nested generator's git calls (MODEL.md, rule 17): an object written
+    /// through `tmp_obj_*`, a ref and the index through their `.lock`, an index
+    /// rewritten in place, and an object `git gc` deletes; and, once
+    /// the queues drain, a fork's own object delete its upstream still holds.
+    git_objects: usize,
+    git_refs: usize,
+    git_index_swaps: usize,
+    git_rewrites: usize,
+    git_gc_deletes: usize,
+    git_kept_deletes: usize,
 }
 
 /// The regression seeds of `kind` (`random` or `rounds`) in `regression-seeds.txt`.
@@ -2526,6 +2537,240 @@ fn random_interleavings_groups() {
                 && tally.group_waits_by_key_alone > 0
                 && tally.exdevs > 0,
             "rule 16 not met in {} seeds: {tally:?}",
+            seeds.len()
+        );
+    }
+}
+
+/// The nested repository the nested generator's root makes first.
+const NESTED_DIRS: [&str; 6] = [
+    "r",
+    "r/.git",
+    "r/.git/objects",
+    "r/.git/objects/ab",
+    "r/.git/refs",
+    "r/.git/refs/heads",
+];
+
+/// The object names a nested run writes or moves a file to.
+const OBJECTS: [&str; 3] = ["cd", "ef", "01"];
+
+/// The name a tree gives the objects and the branch it makes: its own, since
+/// git names an object by its bytes and the run's bytes differ by tree. Two
+/// trees making one new name apart is coherence finding 53 (MODEL.md), open.
+fn own_name(w: &World, c: &Client) -> String {
+    match c {
+        Client::Fork(f) | Client::Outside(f) => w.forks[f].writer.clone(),
+        Client::Root(_) => "m".into(),
+    }
+}
+
+/// The file identity at `p` in `c`'s view.
+fn file_at(w: &World, c: &Client, p: &str) -> Option<&'static str> {
+    PATHS
+        .into_iter()
+        .find(|f| w.client_path(c, f).as_deref() == Some(p))
+}
+
+/// `c`'s live paths that `keep` holds.
+fn paths_of(w: &World, c: &Client, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    PATHS
+        .iter()
+        .filter_map(|f| w.client_path(c, f))
+        .filter(|p| keep(p))
+        .collect()
+}
+
+impl Calls {
+    /// A file git writes through a temporary name, as `c`: create `tmp`, write,
+    /// close, then rename it to `to` (over the file there, if `over`). An object
+    /// that is there already is not written again: git unlinks its temporary
+    /// file. Each create takes an unborn identity; none left: nothing.
+    fn git_write(
+        &mut self,
+        w: &mut World,
+        c: &Client,
+        tmp: &str,
+        to: &str,
+        over: bool,
+        tally: &mut Tally,
+    ) -> Result<bool, String> {
+        if self.creates >= UNBORN.len() || file_at(w, c, tmp).is_some() {
+            return Ok(false);
+        }
+        let Some(h) = w.create(c, tmp) else {
+            return Ok(false);
+        };
+        self.creates += 1;
+        tally.creates += 1;
+        self.o.opened(w, h);
+        self.o.check(w)?;
+        let text = self.text(tally);
+        self.o.write(w, h, Write::Append(format!("{text}\n")));
+        close_checked(w, &mut self.o, h, tally)?;
+        if over || file_at(w, c, to).is_none() {
+            self.o.path_call(w, c, tmp, Some(to))?;
+            Ok(true)
+        } else {
+            tally.unlinks += 1;
+            self.o.path_call(w, c, tmp, None)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Git's own calls on a nested repository (MODEL.md, rule 17), in phase 1's
+/// scope: the root makes the repository's directories, then the root's clients
+/// and forks of the root write objects through `tmp_obj_*` and refs and the
+/// index through their `.lock`, rewrite the index and refs in place, delete
+/// objects as `git gc` does and save any file, among queue steps. A run makes three creates at most (the unborn
+/// identities). Its own generator, so the other runs' draws do not change.
+fn nested(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, String)> {
+    gitledger::enable(true);
+    gitledger::observe(w).map_err(|e| (0, e))?;
+    let mut k = Calls::new(seed);
+    let m1 = Client::Root(k.root_clients[0].clone());
+    for d in NESTED_DIRS {
+        w.mkdir(&m1, d, Meta::dir(0o755, 0, 0));
+    }
+    k.o.reload(w);
+    checkg(w, &mut k.o).map_err(|e| (0, e))?;
+    for step in 0..STEPS {
+        let e = |e| (step, e);
+        let mut clients: Vec<Client> = k.root_clients.iter().cloned().map(Client::Root).collect();
+        clients.extend(live_clients(w).into_iter().map(Client::Fork));
+        let c = k.rng.pick(&clients).expect("the root's clients");
+        let slot = k.rng.below(HOT_SLOTS);
+        match k.rng.below(16) {
+            0 => {
+                if live_clients(w).len() < 3 {
+                    w.create_fork(TreeId::ROOT);
+                    k.o.reload(w);
+                    tally.forks += 1;
+                }
+            }
+            1 => {
+                let tmp = format!("r/.git/objects/ab/tmp_obj_{}", k.next_name);
+                k.next_name += 1;
+                let obj = OBJECTS[k.rng.below(OBJECTS.len())];
+                let to = format!("r/.git/objects/ab/{}{obj}", own_name(w, &c));
+                tally.git_objects +=
+                    usize::from(k.git_write(w, &c, &tmp, &to, false, tally).map_err(e)?);
+            }
+            2 => {
+                let to = format!("r/.git/refs/heads/{}", own_name(w, &c));
+                tally.git_refs += usize::from(
+                    k.git_write(w, &c, &format!("{to}.lock"), &to, true, tally)
+                        .map_err(e)?,
+                );
+            }
+            3 => {
+                // Only the root makes the index; a fork replaces the one it has.
+                let to = "r/.git/index";
+                if matches!(c, Client::Root(_)) || file_at(w, &c, to).is_some() {
+                    tally.git_index_swaps += usize::from(
+                        k.git_write(w, &c, &format!("{to}.lock"), to, true, tally)
+                            .map_err(e)?,
+                    );
+                }
+            }
+            4 | 5 => {
+                // The index or a ref rewritten in place.
+                let at = paths_of(w, &c, |p| {
+                    p.starts_with("r/.git/") && !p.starts_with("r/.git/objects/")
+                });
+                if let Some(p) = k.rng.pick(&at) {
+                    let h = w.open_trunc(&c, &p);
+                    k.o.calls.insert(h, vec![Write::Truncate(0)]);
+                    k.o.opened(w, h);
+                    let t = k.text(tally);
+                    k.o.write(w, h, Write::Append(format!("{t}\n")));
+                    close_checked(w, &mut k.o, h, tally).map_err(e)?;
+                    tally.git_rewrites += 1;
+                }
+            }
+            6 | 7 => {
+                let objects = paths_of(w, &c, |p| p.starts_with("r/.git/objects/"));
+                if let Some(p) = k.rng.pick(&objects) {
+                    tally.git_gc_deletes += 1;
+                    k.o.path_call(w, &c, &p, None).map_err(e)?;
+                }
+            }
+            8..=10 => {
+                let all = paths_of(w, &c, |_| true);
+                if let Some(p) = k.rng.pick(&all) {
+                    k.save(w, &c, &p, slot, tally).map_err(e)?;
+                }
+            }
+            _ => {
+                if let Some(s) = k.rng.pick(&pending_of(w, PHASE_1)) {
+                    take(w, &mut k.o, &s, tally).map_err(e)?;
+                }
+            }
+        }
+        checkg(w, &mut k.o).map_err(e)?;
+    }
+    drain(w, &mut k.o, tally, STEPS, PHASE_1)?;
+    // Converged, a fork still has its own object deletes (R17.3).
+    let root = w.head(TreeId::ROOT);
+    for f in live_clients(w) {
+        let head = w.head(f);
+        tally.git_kept_deletes += PATHS
+            .iter()
+            .filter(|p| {
+                let (up, own) = (w.file(&root, p), w.file(&head, p));
+                up.path().is_some_and(|x| x.starts_with("r/.git/objects/"))
+                    && !own.name.live()
+                    && own.name.id != **p
+            })
+            .count();
+    }
+    for f in live_clients(w) {
+        end_checked(w, &mut k.o, &Client::Fork(f)).map_err(|e| (STEPS + 1, e))?;
+    }
+    drain(w, &mut k.o, tally, STEPS + 1, PHASE_1)?;
+    if gitledger::takes() != w.landings.len() {
+        return Err((
+            STEPS + 1,
+            format!(
+                "ledger: git showed {} takes, the model recorded {}",
+                gitledger::takes(),
+                w.landings.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Git's calls on a nested repository ([`nested`]) at the `nested` line's
+/// seeds, every invariant on: a delete under `objects/` and a lock never
+/// cross, a file inside the `.git` is kept whole.
+#[test]
+fn random_interleavings_nested() {
+    let seeds = seeds_of("nested", SEEDS);
+    let mut tally = Tally::default();
+    let failures: Vec<String> = seeds
+        .iter()
+        .filter_map(|seed| run_seed_of(nested, *seed, Policies::default(), &mut tally).err())
+        .collect();
+    eprintln!("nested, {} seeds: {tally:?}", seeds.len());
+    assert!(
+        failures.is_empty(),
+        "{} of {} seeds failed:\n\n{}",
+        failures.len(),
+        seeds.len(),
+        failures.join("\n\n")
+    );
+    if floors_apply(SEEDS) {
+        assert!(
+            tally.forks > 0
+                && tally.git_objects > 0
+                && tally.git_refs > 0
+                && tally.git_index_swaps > 0
+                && tally.git_rewrites > 0
+                && tally.git_gc_deletes > 0
+                && tally.git_kept_deletes > 0,
+            "rule 17 not met in {} seeds: {tally:?}",
             seeds.len()
         );
     }

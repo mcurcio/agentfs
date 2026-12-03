@@ -32,12 +32,12 @@ runs only when asked for.
 
 - **The regression tier** is every scenario (each past finding's regression test among them), and the random runs at
   the regression seeds of [`tests/regression-seeds.txt`](tests/regression-seeds.txt): nine seeds of the random runs,
-  six of the rounds and six of the database groups (rule 16), among them a seed catching each of rule 16's planted bugs in the random runs alone. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
+  six of the rounds, six of the database groups (rule 16) and two of the nested repositories (rule 17), among them a seed catching each of rule 16's planted bugs in the random runs alone. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
   reach every behaviour counter of the run's tally that any seed of the sweep reaches (so every tally floor holds on
   them), the mountable phase 1 seeds among them reach every counter the sweep's mountable seeds reach (so real mounts
   replay seeds too), and they keep the seed that catches the planted corpus's one bug no scenario catches. On this
   tier the planted corpus is caught whole, 83 of 83, and `matrix.tsv` reproduces.
-- **The full sweep** is the random runs and the groups at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
+- **The full sweep** is the random runs, the groups and the nested repositories at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
   `AGENTFS_MODEL_SEEDS=N` for 1..N, or `ci/model-digest.sh check --all` (500 seeds), or `run.py --sweep`, or a
   manual run of `phase-1.yml` (the conformance job records the sweep, and the library replays the phase 1
   generators at seeds 1 to 500 in four shards).

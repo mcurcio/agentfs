@@ -417,14 +417,20 @@ pub(in crate::tree_actor) fn decide_landing(
     let reads = agentfs_referee::consulted(&base, &theirs)?;
     let head = if base_commit == current {
         // Made on the parent's current version: every line replaces the
-        // parent's, so nothing collides, and the save itself is the head.
-        if !decision.collisions.is_empty()
-            || !agentfs_referee::touches(&decision.snapshot, &theirs).is_empty()
-        {
+        // parent's, so nothing collides, and the save itself is the head;
+        // unless the crossing rules took part of it out (a lock, an object's
+        // delete: docs/trees.md, "Nested repositories"), when it is a landing.
+        if !decision.collisions.is_empty() {
             return Err(Error::Format);
         }
-        TakeHead::FastForward {
-            to: incoming.to_string(),
+        if agentfs_referee::touches(&decision.snapshot, &theirs).is_empty() {
+            TakeHead::FastForward {
+                to: incoming.to_string(),
+            }
+        } else {
+            TakeHead::Landing {
+                incoming: incoming.to_string(),
+            }
         }
     } else {
         TakeHead::Landing {

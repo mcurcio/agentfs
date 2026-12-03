@@ -23,3 +23,8 @@
 random 1 3 9 12 24 32 36 45 63
 rounds 1 3 6 9 11 12
 groups 2 4 6 12 14 36
+# The `nested` line (MODEL.md, rule 17) was measured the same way, a cover of the run's
+# tally counters at seeds 1..64 on 2026-12-03, over random_interleavings_nested
+# (`ci/regression-seeds.py --only nested` measures it again);
+# seed 24 is the one that ends with a fork's own object delete its upstream still holds.
+nested 3 24

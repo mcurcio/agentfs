@@ -467,6 +467,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `entries.rs` | Directories, metadata and links: what a tree holds beside its files' lines, how a landing judges it, what a sync keeps |
 | `groups.rs` | Database groups (rule 16): members and their forms, the records a point writes, a group's one version at a landing and a sync, its lock key, and each tree's members and opens |
 | `world/points.rs` | Database groups' calls on a tree (rule 16): each member call, the point it makes and at which moment, and a take's write of a group into a tree |
+| `nested.rs` | Nested repositories (rule 17): which files are kept whole, which git directory a path is in (a `.git` or a bare repository), and how its files cross between a fork and its upstream |
 | `content.rs` | File content as a sequence of lines, each a version of a line identity |
 | `program.rs` | A program's line edits as the byte calls a program makes |
 | `mirror.rs` | A mirror: a remote copy of the root's history, pushed in its own step |
@@ -485,7 +486,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `lib.rs` | Crate root, one call per kind of replay, each recording what the system did into a sink; which traces fit a real mount |
 | `compact_turns.rs` | Compaction under a replay: the volume compacts at every built event, and its compactor is parked at each gap of a compaction in turn while one whole replayed call runs. The library replay's compaction gate, and the thread that answers a mount's FIFO gate |
 | `engine_names.rs` | `EngineNames`: the engine's `TreeId` of each tree of a trace, the root as `root`, fork n as the n-th fork made |
-| `git_history.rs` | Its own reader of the engine's commits (`git cat-file`, `git hash-object` for the hashed folders, `lines/` and `names/`), and `EngineHistory`: the collisions and heads a replay compares, read from git |
+| `git_history.rs` | Its own reader of the engine's commits (`git cat-file`, `git hash-object` for the hashed folders, `lines/` and `names/`, the keyed entries of a nested repository's files and their whole leaves), and `EngineHistory`: the collisions and heads a replay compares, read from git |
 | `library.rs` | `Library`: the shared calls on `Volume`, seeded as the model's first commit |
 | `mounted.rs` | `Mounted`: the shared calls as real system calls on a mount of a failpoints build, each take through the take gate |
 | `invariants.rs` | What must hold in the real system, read from `git`, its own reader of line maps and name histories and its own byte oracle, never `tree_actor` |

@@ -39,6 +39,7 @@ use crate::content::{self, Content, Edit, Layout, Line, PATHS, UNBORN};
 use crate::entries::{self, Entries, Meta, Raw, Writes};
 use crate::git::{git, git_in, try_git};
 use crate::groups::{self, Groups};
+use crate::nested::{self, Crossing};
 use crate::program;
 pub use crate::program::LineEdit;
 use crate::queue::{
@@ -1095,7 +1096,7 @@ impl World {
 
     /// The commit that wrote version `id` of file `p`, from commit `at`,
     /// which holds it ([`origin_in`]). Cached: a version is written once.
-    fn origin_of(&self, at: &str, p: &str, id: &str) -> String {
+    pub(crate) fn origin_of(&self, at: &str, p: &str, id: &str) -> String {
         if let Some(o) = self.origins.borrow().get(id) {
             return o.clone();
         }
@@ -1145,6 +1146,11 @@ impl World {
         chain
     }
 
+    /// R17.1: the files kept whole, by identity, each fixed at its create.
+    pub fn kept_whole(&self) -> &BTreeSet<String> {
+        self.recording.whole()
+    }
+
     /// The writer a commit names.
     pub fn writer_of_commit(&self, c: &str) -> String {
         self.trailer(c, "Agentfs-Writer")
@@ -1191,6 +1197,9 @@ impl World {
     /// ([`referee::land`]) for one change into the upstream's head `ours`, its
     /// tree built here.
     fn resolve(&self, ours: &str, incoming: &[Incoming], tip: &str) -> Merged {
+        // R17.3 and R17.4: what never crosses is taken out before any rule runs.
+        let crossing = self.crossing_landing(ours, tip, incoming);
+        let incoming = crossing.as_slice();
         // Rules 13 and 14 over the change's own edit, against its first parent.
         let (entry_losses, records) = if self.entries_used {
             let base = self.first_parent(tip);
@@ -1273,6 +1282,146 @@ impl World {
                 path: e.path,
             })
             .collect()
+    }
+
+    /// The bare repositories of the commits judged together
+    /// ([`nested::bare_dirs`], each commit on its own).
+    pub fn bare_in(&self, ats: &[&str]) -> BTreeSet<String> {
+        let mut bare = BTreeSet::new();
+        for at in ats {
+            let files: Vec<String> = PATHS
+                .iter()
+                .filter_map(|f| self.file(at, f).path().map(str::to_string))
+                .collect();
+            let dirs: Vec<String> = if self.entries_used {
+                self.entries(at).dirs.into_keys().collect()
+            } else {
+                Vec::new()
+            };
+            bare.extend(nested::bare_dirs(
+                files.iter().map(String::as_str),
+                dirs.iter().map(String::as_str),
+            ));
+        }
+        bare
+    }
+
+    /// R17.3 and R17.4, a landing's change `incoming` (commit `tip` over its first
+    /// parent) into the upstream at `ours`, with what never crosses taken out: a
+    /// file at a path that never crosses in its first parent or in `tip` carries
+    /// nothing, unless it moved from such a path onto one that crosses (git's lock
+    /// renamed into place), when it is new there and carries every version the
+    /// upstream lacks; a file under a git directory's `objects/` that `tip` no
+    /// longer holds live, where no other file took its path, keeps the upstream's.
+    fn crossing_landing(&self, ours: &str, tip: &str, incoming: &[Incoming]) -> Vec<Incoming> {
+        let base = self.first_parent(tip);
+        let bare = self.bare_in(&[&base, tip]);
+        let cross = |c: &Content| c.path().map(|p| nested::crossing(p, &bare));
+        let files: BTreeSet<&str> = incoming.iter().map(|i| i.path.as_str()).collect();
+        let taken: BTreeSet<String> = PATHS
+            .iter()
+            .filter_map(|f| self.file(tip, f).path().map(str::to_string))
+            .collect();
+        let mut dropped = BTreeSet::new();
+        let mut new_there = Vec::new();
+        for p in files {
+            let (b, t) = (self.file(&base, p), self.file(tip, p));
+            let (from, to) = (cross(&b), cross(&t));
+            let never = Some(Crossing::Never);
+            if from == never && to.is_some() && to != never {
+                let cur = self.file(ours, p);
+                dropped.insert(p);
+                new_there.extend(t.records().filter(|r| !cur.holds(&r.id)).map(|r| Incoming {
+                    path: p.to_string(),
+                    version: r.clone(),
+                    origin: self.origin_of(tip, p, &r.id),
+                }));
+            } else if from == never || to == never {
+                assert!(
+                    from.is_none() || from == never,
+                    "a rename of {p} onto a path that never crosses: not modelled"
+                );
+                dropped.insert(p);
+            } else if from == Some(Crossing::KeepsDeletes)
+                && to.is_none()
+                && !b.path().is_some_and(|x| taken.contains(x))
+            {
+                // R17.3: its delete stays in the fork.
+                dropped.insert(p);
+            }
+        }
+        incoming
+            .iter()
+            .filter(|i| !dropped.contains(i.path.as_str()))
+            .cloned()
+            .chain(new_there)
+            .collect()
+    }
+
+    /// R17.3 and R17.4, a sync's `tree` of the upstream's `up` into the fork at
+    /// `ours`, with what never crosses kept as the fork holds it: each file at a
+    /// path that never crosses in either; each file the fork holds live under a
+    /// git directory's `objects/` that the upstream does not, where no file of the
+    /// upstream took its path; and each file there the fork deleted. A kept file
+    /// keeps the fork's directories above it.
+    fn crossing_sync(&self, ours: &str, up: &str, tree: String) -> String {
+        let bare = self.bare_in(&[up, ours]);
+        if bare.is_empty()
+            && !PATHS.iter().any(|f| {
+                [ours, up]
+                    .iter()
+                    .any(|at| self.file(at, f).path().is_some_and(nested::kept_whole))
+            })
+        {
+            return tree;
+        }
+        let cross = |c: &Content| c.path().map(|p| nested::crossing(p, &bare));
+        let never = Some(Crossing::Never);
+        let shown: BTreeSet<String> = PATHS
+            .iter()
+            .map(|f| self.file(up, f))
+            .filter(|c| cross(c) != never)
+            .filter_map(|c| c.path().map(str::to_string))
+            .collect();
+        let mut files = BTreeMap::new();
+        let mut records = Writes::new();
+        let now = self.entries_used.then(|| self.entries(&tree));
+        let mine = self.entries_used.then(|| self.records(ours));
+        for f in PATHS {
+            let (theirs, own) = (self.file(up, f), self.file(ours, f));
+            let keeps_deletes = Some(Crossing::KeepsDeletes);
+            let kept = cross(&theirs) == never
+                || cross(&own) == never
+                || (cross(&own) == keeps_deletes
+                    && theirs.path().is_none()
+                    && !own.path().is_some_and(|p| shown.contains(p)))
+                // The fork pruned it: its own delete stays (R17.3).
+                || (cross(&theirs) == keeps_deletes && !own.name.live() && own.name.id != f)
+                // The upstream never had it: the fork made it where it never
+                // crosses, and its move to where it does, or its delete, has
+                // not landed yet (R17.4).
+                || (theirs.name.id == f
+                    && !theirs.name.live()
+                    && own.name.id != f
+                    && !own.path().is_some_and(|p| shown.contains(p))
+                    && !self.is_ancestor(&self.origin_of(ours, f, &own.name.id), up));
+            if !kept || self.file(&tree, f) == own {
+                continue;
+            }
+            if let (Some(p), Some(now), Some(mine)) = (own.path(), &now, &mine) {
+                let mut d = entries::parent(p);
+                while !d.is_empty() && !now.is_dir(d) {
+                    let name = entries::dir_name(d);
+                    records.insert(name.clone(), mine.get(&name).cloned());
+                    d = entries::parent(d);
+                }
+            }
+            files.insert(f.to_string(), own);
+        }
+        if files.is_empty() {
+            return tree;
+        }
+        self.tree_writing(Some(&tree), &files, &records)
     }
 
     /// [`MergeRule::PerLine`]'s sync: the referee's plan ([`referee::sync`]),
@@ -2714,7 +2863,8 @@ impl World {
     fn land(&mut self, x: TreeId, from: TreeId, tip: &str, m: Merged) {
         let ours = self.head(x);
         let base = self.first_parent(tip);
-        let incoming = self.edit_of(&base, tip);
+        // R17.3 and R17.4: only what crosses enters the upstream.
+        let incoming = self.crossing_landing(&ours, tip, &self.edit_of(&base, tip));
         let carried: Vec<&str> = incoming.iter().map(|i| i.version.id.as_str()).collect();
         let won = m.collisions.is_empty();
         self.note(format!(
@@ -2723,13 +2873,11 @@ impl World {
         for i in &incoming {
             self.entered.push((x, i.edit()));
         }
-        if base == ours {
-            // Made on the upstream's current version: every line replaces
-            // the upstream's, so nothing collides.
-            assert!(
-                won && m.tree == self.tree_of(tip),
-                "a fast-forward is a plain replacement"
-            );
+        // Made on the upstream's current version: every line replaces the
+        // upstream's, so nothing collides; a fast-forward unless the crossing
+        // rules took something out (R17.3, R17.4), when it is a landing.
+        if base == ours && m.tree == self.tree_of(tip) {
+            assert!(won, "a fast-forward is a plain replacement");
             self.set_head(x, tip, Vec::new());
             self.fast_forwards += 1;
             self.landed(x, &ours, tip, tip, won);
@@ -2804,14 +2952,15 @@ impl World {
         if self.is_ancestor(up, ours) {
             return None;
         }
-        Some(if self.is_ancestor(ours, up) {
+        let tree = if self.is_ancestor(ours, up) {
             self.tree_of(up)
         } else {
             match self.policies.merge {
                 MergeRule::PerLine => self.adopt(ours, up),
                 MergeRule::GitMergeBase => self.git_merge(ours, up),
             }
-        })
+        };
+        Some(self.crossing_sync(ours, up, tree))
     }
 
     /// Rule 3, upstream into fork: the upstream's decided version `up`, read
@@ -3072,9 +3221,12 @@ impl World {
                     ShownCollision {
                         tree: c.tree,
                         path,
+                        // R17.1: a file kept whole is one value, which a
+                        // record shows no line of (as a member's).
                         lost_bytes: c
                             .lost
                             .iter()
+                            .filter(|_| !self.kept_whole().contains(&c.path))
                             .filter_map(|t| lost.lines.iter().find(|l| l.id == *t))
                             .filter_map(|l| l.text())
                             .map(|t| t.as_bytes().to_vec())

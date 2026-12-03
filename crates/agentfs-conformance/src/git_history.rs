@@ -109,10 +109,13 @@ impl Commit {
                 Some(dir) => self.dirs.contains_key(dir),
                 None => self.files.contains_key(path),
             },
-            Version::Opaque { file, version } => self
-                .members
-                .values()
-                .any(|m| m.version == (*file, *version)),
+            Version::Opaque { file, version } => {
+                self.members
+                    .values()
+                    .any(|m| m.version == (*file, *version))
+                    // A file kept whole (R17.1): its one line's version.
+                    || self.holds_line(*file, &format!("o{version}"))
+            }
         }
     }
 }
@@ -418,8 +421,28 @@ impl Git {
         let mut commit = header;
         commit.dirs = self.dirs(oid)?;
         for (name, blob) in self.leaves(oid, "files")? {
+            if keyed(&name) {
+                return Err(format!("{oid:.7}: {name}, which git refuses, under files/"));
+            }
             let bytes = self.object(&blob)?;
             commit.files.insert(name, bytes);
+        }
+        // A path git refuses (a `.git` spelling) is keyed: `keyed-lines/`
+        // holds its path, `keyed-files/` its bytes under the same key.
+        let keyed_leaves = self.keyed_leaves(oid)?;
+        let by_key: BTreeMap<&str, &str> = keyed_leaves
+            .iter()
+            .map(|(key, path, ..)| (key.as_str(), path.as_str()))
+            .collect();
+        for (key, blob) in self.keyed(oid, "keyed-files")? {
+            let path = by_key
+                .get(key.as_str())
+                .ok_or_else(|| format!("{oid:.7}: keyed-files/ {key} with no keyed leaf"))?;
+            let bytes = self.object(&blob)?;
+            commit.files.insert((*path).to_owned(), bytes);
+        }
+        if !self.keyed(oid, "keyed-pieces")?.is_empty() {
+            return Err(format!("{oid:.7}: keyed pieces, which no replay makes"));
         }
         for (file, blob) in self.leaves(oid, "names")? {
             let history: Value =
@@ -439,9 +462,38 @@ impl Git {
             commit.names.insert(file, (head, versions));
         }
         let mut lengths = BTreeMap::new();
+        let mut leaves = Vec::new();
         for (path, blob) in self.leaves(oid, "lines")? {
+            if keyed(&path) {
+                return Err(format!("{oid:.7}: {path}, which git refuses, under lines/"));
+            }
             let entry: Value =
                 serde_json::from_slice(&self.object(&blob)?).map_err(|e| e.to_string())?;
+            leaves.push((path, blob, entry));
+        }
+        let any_keyed = !keyed_leaves.is_empty();
+        for (_, path, blob, entry) in keyed_leaves {
+            leaves.push((path, blob, entry));
+        }
+        for (path, blob, entry) in leaves {
+            // A file kept whole (R17.1): [identity, value, meta, {"whole": {}}],
+            // its bytes in `files/` as a lines file's.
+            if entry.get(3) == Some(&serde_json::json!({"whole": {}})) {
+                let bytes = commit
+                    .files
+                    .get(&path)
+                    .ok_or_else(|| format!("{oid:.7}: whole {path} with no file"))?;
+                let map = parse_whole(&path, &entry, bytes)
+                    .map_err(|e| format!("{oid:.7} {path}: {e}"))?;
+                if commit.name_path(map.identity) != Some(path.as_str()) {
+                    return Err(format!(
+                        "{oid:.7}: whole {path} names file {}, whose name is elsewhere",
+                        map.identity
+                    ));
+                }
+                commit.maps.insert(map.identity, map);
+                continue;
+            }
             // A member's leaf: [identity, value, meta, {"pieces": ...}].
             if let Some(kept) = entry.get(3) {
                 let length = member_length(kept).map_err(|e| format!("{oid:.7} {path}: {e}"))?;
@@ -469,15 +521,70 @@ impl Git {
             commit.maps.insert(map.identity, map);
         }
         commit.members = self.members(oid, lengths)?;
-        let three = commit.trailers("Agentfs-Format") == ["envelope-3"];
-        if three != !commit.members.is_empty() {
+        // envelope-4 exactly where a keyed entry is, else envelope-3 exactly
+        // where a member is, else envelope-2.
+        let want = if any_keyed {
+            "envelope-4"
+        } else if !commit.members.is_empty() {
+            "envelope-3"
+        } else {
+            "envelope-2"
+        };
+        if commit.trailers("Agentfs-Format") != [want] {
             return Err(format!(
-                "{oid:.7}: {} members under Agentfs-Format {:?}",
+                "{oid:.7}: {} members, keyed entries {any_keyed}, under Agentfs-Format {:?}",
                 commit.members.len(),
                 commit.trailers("Agentfs-Format")
             ));
         }
         Ok(commit)
+    }
+
+    /// Every blob under `top/` (`keyed-files`, `keyed-lines`, `keyed-pieces`) of
+    /// commit `oid`: `<top>/<aa>/<bb>/<key>`, `aa` and `bb` the key's first four
+    /// digits; by key.
+    fn keyed(&mut self, oid: &str, top: &str) -> Result<BTreeMap<String, String>, String> {
+        let listing = self.run(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            oid,
+            &format!("{top}/"),
+        ])?;
+        let mut out = BTreeMap::new();
+        for record in listing.split_terminator('\0') {
+            let (meta, path) = record.split_once('\t').ok_or_else(|| record.to_owned())?;
+            let blob = meta.rsplit(' ').next().ok_or_else(|| record.to_owned())?;
+            let parts: Vec<&str> = path.split('/').collect();
+            let [_, aa, bb, key] = parts[..] else {
+                return Err(format!("{oid:.7}: {path} is not {top}/<aa>/<bb>/<key>"));
+            };
+            if key.len() < 4 || key[..2] != *aa || key[2..4] != *bb {
+                return Err(format!("{oid:.7}: {path} is not in its key's folders"));
+            }
+            out.insert(key.to_owned(), blob.to_owned());
+        }
+        Ok(out)
+    }
+
+    /// Every `keyed-lines/` leaf of commit `oid`, `{"path": <path>, "leaf":
+    /// <leaf>}`: its key and path, which git refuses and whose blob id is the
+    /// key, with its blob and inner leaf.
+    fn keyed_leaves(&mut self, oid: &str) -> Result<Vec<(String, String, String, Value)>, String> {
+        let mut out = Vec::new();
+        for (key, blob) in self.keyed(oid, "keyed-lines")? {
+            let entry: Value =
+                serde_json::from_slice(&self.object(&blob)?).map_err(|e| e.to_string())?;
+            let path = entry["path"]
+                .as_str()
+                .ok_or_else(|| format!("{oid:.7}: keyed leaf {key} holds no path"))?;
+            if self.hash(path)? != key || !keyed(path) {
+                return Err(format!("{oid:.7}: keyed leaf {key} holds {path}"));
+            }
+            out.push((key, path.to_owned(), blob, entry["leaf"].clone()));
+        }
+        Ok(out)
     }
 
     /// Each member of commit `oid`, from its leaf's length (`lengths`: path
@@ -680,6 +787,41 @@ pub(crate) fn parse_map(path: &str, entry: &Value, bytes: &[u8]) -> Result<FileM
         path: path.to_owned(),
         identity,
         lines,
+        ancestors,
+        meta,
+    })
+}
+
+/// Whether history keys `path`'s entries: git refuses one of its components
+/// (a `.git` spelling), as the shared kernel says.
+fn keyed(path: &str) -> bool {
+    use agentfs_contracts::paths::{StoredAt, TreeName, stored_at};
+    TreeName::new(path).is_ok_and(|p| matches!(stored_at(&p), StoredAt::Keyed(_)))
+}
+
+/// A file kept whole's leaf, `[identity, {"version": e, "history": {e: over}},
+/// meta, {"whole": {}}]`, over its bytes: one line holding every byte (as the
+/// model keeps it, R17.1), its versions the opaque value's, `o<e>`.
+pub(crate) fn parse_whole(path: &str, entry: &Value, bytes: &[u8]) -> Result<FileMap, String> {
+    let identity = entry[0].as_u64().ok_or("bad identity")?;
+    let meta = parse_meta(&entry[2])?;
+    let version = entry[1]["version"].as_u64().ok_or("bad version")?;
+    let mut ancestors = BTreeMap::new();
+    for (e, over) in entry[1]["history"].as_object().ok_or("bad history")? {
+        let e: u64 = e.parse().map_err(|_| "bad history version")?;
+        ancestors.insert(format!("o{e}"), over.as_u64().map(|o| format!("o{o}")));
+    }
+    if !ancestors.contains_key(&format!("o{version}")) {
+        return Err("its version is not in its history".into());
+    }
+    Ok(FileMap {
+        path: path.to_owned(),
+        identity,
+        lines: vec![(
+            format!("o{version}"),
+            format!("whole-{identity}"),
+            Some(bytes.to_vec()),
+        )],
         ancestors,
         meta,
     })

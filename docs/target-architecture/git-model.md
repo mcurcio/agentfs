@@ -282,6 +282,16 @@ A commit's tree (a design choice, the owner's pick Q1-A of 2026-11-14, hashed su
 decimal): fixed, so a file's path never moves, and a commit rewrites only its changed files' folders
 ([trees](../trees.md#what-a-commit-holds)). No ref holds object numbers; they are the journal's (§3).
 
+A path git refuses to hold in a tree, one with a `.git` component in any spelling git refuses (`.git`, `.GIT`,
+`git~1`; `agentfs_contracts::paths::is_dotgit`, as fsck's), is a nested repository's (rule 17): its file and line map
+are keyed entries, `keyed-files/<aa>/<bb>/<key>` and `keyed-lines/<aa>/<bb>/<key>` (`keyed-pieces/` for a group's
+pieces), `key` the path's whole `git hash-object` and the folders its digits 1-2 and 3-4, the path itself in the
+keyed line map's JSON (`{"path": ..., "leaf": ...}`), as `dirs/` keeps a directory's
+(`agentfs_contracts::paths::stored_at`). A path is held one way only: a keyed entry for a path git accepts, or a
+path in both, is a format error. A commit holding a keyed entry says so in its format trailer, `envelope-4`; else
+`envelope-3` where it holds pieces; else `envelope-2`. The model stores each file under its identity, so it needs no keys; the
+replay reads both ways (`crates/agentfs-conformance`, `git_history.rs`).
+
 Every pushed name sits under the volume's prefix with the release major, `v<major>`: history stays compatible within a
 major (the owner, 2026-11-02), so another major's refs are never read, moved or deleted. Replication is the only pusher: the collision refs
 join its refspec, and a move of the root or a recorded collision makes a push due (design
@@ -705,6 +715,31 @@ upstream holds a version the change's writer never saw. At a sync, a fork's grou
 decided stays, as an undecided line does. A transaction stages no member (a member joins none), so a transaction's
 commit changes no group; a point made while a transaction is open is on the fork's branch at once, and the
 transaction's rollback keeps it.
+
+### A nested repository: files kept whole and the crossing rules (rule 17, R17 to R17.4)
+
+A nested repository's files are recorded as any file is (R17). A file created inside a `.git` is kept whole
+(R17.1): its bytes are one value, one line in the model made empty at its create, so each save is one version
+written over the version its writer saw. At the upstream's queue it lands when the upstream still holds that
+version (or the same one), and otherwise the upstream's version wins whole and the change loses whole (rule 3e),
+the loss recorded with no lost bytes in it; nothing merges inside it, and a sync keeps the fork's undecided version.
+Where the file is made decides it, once: a file moved into a `.git` keeps its lines.
+
+A git directory is a `.git` (the component exactly, as git names its directory on Linux) or a bare repository, a
+directory holding `HEAD`, a directory `objects/` and a directory `refs/` in either snapshot judged. Which of its
+files a landing carries into the upstream and a sync into a fork:
+
+| Path in the git directory | Its creates and writes | Its delete |
+|---|---|---|
+| a lock (`*.lock`), anywhere; a temporary object (`objects/**/tmp_*`, `.tmp-*`) | never cross: each tree keeps its own (R17.4) | never crosses |
+| under `objects/` | cross | never crosses: each tree prunes its own (R17.3) |
+| anything else (`HEAD`, refs, the index, `packed-refs`) | cross | crosses |
+
+A lock renamed onto a path that crosses lands as the file there, a new file if the upstream had none (git's
+`index.lock` onto `index`). A sync keeps the fork's own files the upstream lacks there: a lock, an object, and
+(the model's choice, R17.3) a fork's own object delete; and a file the fork made at a lock whose move to where it
+crosses has not landed yet. The invariants except exactly these files (MODEL.md, rule 17). Two trees that make one
+new name in a `.git` apart is open (MODEL.md, finding 53).
 
 ## 8. Sync: fetch, then fast-forward to the decided state
 

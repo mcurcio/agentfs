@@ -50,6 +50,7 @@ pub mod entries;
 pub mod git;
 pub mod groups;
 pub mod mirror;
+pub mod nested;
 pub mod program;
 pub mod queue;
 pub mod recording;

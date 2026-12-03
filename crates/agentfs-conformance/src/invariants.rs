@@ -11,6 +11,7 @@ use crate::engine_names::EngineNames;
 use crate::git_history::{Commit, Git, Version, all_decisions, content, descends};
 use agentfs_model::calls::{Caller, Meta, Recorded, RecordedCall, Took, TreeCalls, TreeId};
 use agentfs_model::check::save_aligned;
+use agentfs_model::nested::{self, Crossing};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -377,9 +378,21 @@ impl Invariants {
         let base = self.commit(incoming.parents.first().ok_or("a landing of a root")?)?;
         let (lost, entries) = all_decisions(c)?;
         let tree = c.trailers("Agentfs-Tree").join("");
+        // R17.3 and R17.4, judged here from the paths: a file at a path that
+        // never crosses in the change's base or in the change carries nothing,
+        // unless it moved from one onto a path that crosses.
+        let bare = bare_of(&[&base, &incoming]);
+        let crossing =
+            |at: &Commit, file: u64| at.name_path(file).map(|p| nested::crossing(p, &bare));
+        let never = Some(Crossing::Never);
         // What the incoming change itself wrote: versions its base lacks.
         let mut written = Vec::new();
         for (file, map) in &incoming.maps {
+            let (from, to) = (crossing(&base, *file), crossing(&incoming, *file));
+            // excuse: R17.4 a lock or temporary object never lands
+            if to == never || (from == never && to.is_none()) {
+                continue;
+            }
             for (version, identity, _) in &map.lines {
                 if !base.holds_line(*file, version) {
                     written.push((*file, version.clone(), identity.clone()));
@@ -417,7 +430,17 @@ impl Invariants {
                     .iter()
                     .any(|l| l.1 == *identity && descends(m, &l.0, version))
             });
-            if !names.contains(&line) && !held_before {
+            // R17.1: a file kept whole loses as one value, `o<e>`.
+            let whole = version
+                .strip_prefix('o')
+                .and_then(|e| e.parse().ok())
+                .is_some_and(|version| {
+                    names.contains(&Version::Opaque {
+                        file: *file,
+                        version,
+                    })
+                });
+            if !names.contains(&line) && !whole && !held_before {
                 return Err(format!(
                     "changes_whole: {oid:.7} lost, no collision names {version} of file {file}"
                 ));
@@ -583,14 +606,27 @@ impl Invariants {
         let root_entries = entries(TreeId::ROOT)?;
         let ids: Vec<TreeId> = self.trees.keys().copied().collect();
         for id in ids {
-            if entries(id)? != root_entries {
+            let paths = t.paths(id).map_err(|e| e.to_string())?;
+            let mine = entries(id)?;
+            // excuse: R17.3 each tree prunes its own objects: one side's delete stays its own
+            // excuse: R17.4 each tree keeps its own locks and temporary objects
+            let apart = apart(&[(&paths, &mine), (&root_paths, &root_entries)]);
+            let (mine, root_entries) = (without(&mine, &apart), without(&root_entries, &apart));
+            let (paths, root_paths): (Vec<String>, Vec<String>) = (
+                paths.into_iter().filter(|p| !apart.contains(p)).collect(),
+                root_paths
+                    .iter()
+                    .filter(|p| !apart.contains(*p))
+                    .cloned()
+                    .collect(),
+            );
+            if mine != root_entries {
                 return Err(format!(
                     "converged: {id:?}'s entries differ from the root's: {}, the root {}",
-                    print_meta(&entries(id)?),
+                    print_meta(&mine),
                     print_meta(&root_entries)
                 ));
             }
-            let paths = t.paths(id).map_err(|e| e.to_string())?;
             if paths != root_paths {
                 return Err(format!(
                     "converged: {id:?} has {paths:?}, the root {root_paths:?}"
@@ -683,6 +719,53 @@ const WRITER_TRAILERS: [&str; 5] = [
 
 /// git-model §3: a landing merge names the writer whose save it lands. Its writer and
 /// pod trailers are its second parent's, each one alike.
+/// R17.3 and R17.4 once writes stop: the paths two trees (each its file paths
+/// and entries) need not agree on: each at a path that never crosses, and each
+/// under a git directory's `objects/` that one tree holds and the other not.
+fn apart(trees: &[(&Vec<String>, &BTreeMap<String, Meta>); 2]) -> BTreeSet<String> {
+    let mut bare = BTreeSet::new();
+    for (paths, entries) in trees {
+        let dirs = entries
+            .iter()
+            .filter(|(_, m)| m.kind == agentfs_model::calls::Kind::Dir)
+            .map(|(p, _)| p.as_str());
+        bare.extend(nested::bare_dirs(paths.iter().map(String::as_str), dirs));
+    }
+    let [(a, _), (b, _)] = trees;
+    a.iter()
+        .chain(b.iter())
+        .filter(|p| match nested::crossing(p, &bare) {
+            Crossing::Never => true,
+            Crossing::KeepsDeletes => a.contains(p) != b.contains(p),
+            Crossing::Crosses => false,
+        })
+        .cloned()
+        .collect()
+}
+
+/// `entries` without the paths in `apart`.
+fn without(entries: &BTreeMap<String, Meta>, apart: &BTreeSet<String>) -> BTreeMap<String, Meta> {
+    entries
+        .iter()
+        .filter(|(p, _)| !apart.contains(*p))
+        .map(|(p, m)| (p.clone(), *m))
+        .collect()
+}
+
+/// The bare repositories of the commits judged together, each on its own
+/// ([`nested::bare_dirs`]).
+fn bare_of(commits: &[&Commit]) -> BTreeSet<String> {
+    let mut bare = BTreeSet::new();
+    for c in commits {
+        let files: Vec<&str> = c.names.keys().filter_map(|f| c.name_path(*f)).collect();
+        bare.extend(nested::bare_dirs(
+            files.iter().copied(),
+            c.dirs.keys().map(String::as_str),
+        ));
+    }
+    bare
+}
+
 fn landing_names_its_writer(oid: &str, c: &Commit, inv: &mut Invariants) -> Result<(), String> {
     if c.trailers("Agentfs-Cause") != ["Landing"] {
         return Ok(());
