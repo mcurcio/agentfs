@@ -22,9 +22,10 @@ HERMES_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SCENARIOS=$HERMES_LIB/model/scenarios.json
 HERMES_CONFIG=$HERMES_LIB/hermes/config.yaml
 HERMES_API_KEY=agentfs-ci-not-a-secret
-# What the Hermes rules (deploy/examples/hermes) never record: secrets, a
-# database's -shm, other SQLite files, sessions, logs and checkpoints.
-NEVER_RECORDED='(^|/)(\.env|auth\.json)$|\.db-shm$|\.sqlite|(^|/)(sessions|logs|checkpoints)/'
+# What the Hermes rules (deploy/examples/hermes) never record: a database's
+# -shm, other SQLite files, sessions, logs and checkpoints. They record
+# .env and auth.json.
+NEVER_RECORDED='\.db-shm$|\.sqlite|(^|/)(sessions|logs|checkpoints)/'
 
 in_hermes() { hermes_exec sh -c "$1"; }
 
@@ -208,23 +209,28 @@ hermes_check_tool_edit() {
   assert_written_by 0 skills/agentfs-sandbox/SKILL.md "the tool container's file is recorded as root's"
 }
 
-# 3. Secrets, sessions and logs written during the run, by Hermes and by
-# the tool container, are in the tree but never in the history; Hermes'
-# databases are recorded whole, each restorable from history. Run after 5.
+# 3. Sessions and logs written during the run, by Hermes and by the tool
+# container, are in the tree but never in the history; .env and an
+# auth.json are recorded; Hermes' databases are recorded whole, each
+# restorable from history. Run after 5.
 hermes_check_exclusions() {
-  local path excluded databases
-  step "3. secrets, sessions and logs are never recorded; the databases are, whole"
-  excluded=(.env logs/agent.log skills/agentfs-sandbox/auth.json skills/agentfs-sandbox/logs/run.log)
+  local path excluded settings databases
+  step "3. sessions and logs are never recorded; .env, auth.json and the databases are"
+  excluded=(logs/agent.log skills/agentfs-sandbox/logs/run.log)
+  settings=(.env skills/agentfs-sandbox/auth.json)
   # Hermes keeps its sessions in state.db (upstream docker.md, v0.22.5).
   databases=(state.db response_store.db)
-  for path in "${excluded[@]}" "${databases[@]}"; do
+  for path in "${excluded[@]}" "${settings[@]}" "${databases[@]}"; do
     in_hermes "test -e $HERMES_DIR/$path" || fail "$path was never written, so this check proves nothing"
   done
-  pass "written during the run: ${excluded[*]} ${databases[*]}"
+  pass "written during the run: ${excluded[*]} ${settings[*]} ${databases[*]}"
   # Everything Hermes wrote before this is in the history: history is
   # built behind the calls, and the skill of 5 was written after them.
   wait_content history skills/agentfs-sandbox/SKILL.md "$(in_hermes "cat $HERMES_DIR/skills/agentfs-sandbox/SKILL.md")"
-  never_recorded history "$NEVER_RECORDED" "a secret, a -shm, a session or a log"
+  never_recorded history "$NEVER_RECORDED" "a -shm, a session or a log"
+  for path in "${settings[@]}"; do
+    wait_content history "$path" "$(in_hermes "cat $HERMES_DIR/$path")"
+  done
   for path in "${databases[@]}"; do
     recorded_database history "$path"
   done

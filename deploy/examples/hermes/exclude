@@ -1,23 +1,29 @@
-# Hermes: record only what the agent authors, and its databases. An
-# allowlist: everything at the top of HERMES_HOME is excluded when new,
-# then the definitions and the databases are re-included. Tracked paths
-# stay recorded whatever these rules say; attributes (-agentfs) are the
-# hard stop for secrets.
+# Hermes: record what the agent authors, its settings (.env and auth.json,
+# which hold its API keys and login tokens, included) and its databases.
+# An allowlist: everything at the top of HERMES_HOME is excluded when new,
+# then those are re-included. Tracked paths stay recorded whatever these
+# rules say; attributes (-agentfs) are the hard stop for what must never
+# be recorded.
 /*
 !/skills/
 !/SOUL.md
 !/config.yaml
+!/.env
+!/auth.json
 !/profiles/
 !/*.db
 !/*.db-wal
 !/*.db-journal
 !/*.db-mj*
 
-# In each profile, only its definition files, skills and databases.
+# In each profile, only its definition files, settings, skills and
+# databases.
 /profiles/*/*
 !/profiles/*/SOUL.md
 !/profiles/*/config.yaml
 !/profiles/*/profile.yaml
+!/profiles/*/.env
+!/profiles/*/auth.json
 !/profiles/*/skills/
 !/profiles/*/*.db
 !/profiles/*/*.db-wal

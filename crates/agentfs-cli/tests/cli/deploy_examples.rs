@@ -275,21 +275,27 @@ fn the_sidecar_settings_mirror_origin() {
     assert_mirrored(&not_built("deploy/sidecar/config/config"));
 }
 
-/// Hermes' rules record its definitions and its SQLite databases, each
-/// database a group with its journals (docs/trees.md, "Members and
-/// points"), and never its secrets, a database's `-shm`, sessions, logs or
-/// checkpoints.
+/// Hermes' rules record its definitions, its settings (its `.env` and
+/// `auth.json` among them) and its SQLite databases, each database a group
+/// with its journals (docs/trees.md, "Members and points"), and never a
+/// database's `-shm`, sessions, logs or checkpoints.
 #[test]
 fn the_hermes_rules_record_definitions_and_databases() {
     let rules = tree_rules("deploy/examples/hermes");
     let definitions = [
         "SOUL.md",
         "config.yaml",
+        ".env",
+        "auth.json",
         "skills/a/SKILL.md",
         "skills/a/scripts/run.sh",
+        "skills/a/.env",
+        "skills/a/auth.json",
         "profiles/p/SOUL.md",
         "profiles/p/config.yaml",
         "profiles/p/profile.yaml",
+        "profiles/p/.env",
+        "profiles/p/auth.json",
         "profiles/p/skills/x.md",
     ];
     let databases = [
@@ -301,8 +307,6 @@ fn the_hermes_rules_record_definitions_and_databases() {
         "profiles/p/memory.db-journal",
     ];
     let dropped = [
-        ".env",
-        "auth.json",
         "state.db-shm",
         "sessions/s.json",
         "logs/x.log",
@@ -310,14 +314,10 @@ fn the_hermes_rules_record_definitions_and_databases() {
         "memories/MEMORY.md",
         "cron/jobs.json",
         "sandboxes/docker/home/agentfs-home.txt",
-        "profiles/p/.env",
-        "profiles/p/auth.json",
         "profiles/p/sessions/s.json",
         "profiles/p/logs/x.log",
-        // Under an allowed directory, the attributes still stop secrets,
-        // other SQLite files, sessions, logs and checkpoints.
-        "skills/a/.env",
-        "skills/a/auth.json",
+        // Under an allowed directory, the attributes still stop other
+        // SQLite files, sessions, logs and checkpoints.
         "skills/a/cache.sqlite3",
         "skills/a/logs/run.log",
         "skills/a/sessions/s.json",

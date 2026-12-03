@@ -282,7 +282,7 @@ persona and profiles, whose configuration iac also changes.
 | Integration point | filesystem, as the sidecar (tree views) |
 | Sharing | several processes on one mount: Hermes and the docker-in-docker sidecar that runs its tool containers |
 | Remotes | one; it is the patch remote; iac is the patch producer: pushes built, patches **not built** on tree volumes |
-| Knobs | the Hermes rule files under `history.git/info`: an allowlist `exclude`, `-agentfs` on secrets, databases, sessions, logs and checkpoints |
+| Knobs | the Hermes rule files under `history.git/info`: an allowlist `exclude` that takes `.env` and `auth.json` too, the databases as database groups, `-agentfs` on a database's `-shm`, other SQLite files, sessions, logs and checkpoints |
 
 The files are in [`deploy/examples/hermes`](../deploy/examples/hermes),
 and the pod changes are in

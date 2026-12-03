@@ -2,8 +2,8 @@
 # End-to-end tests of upstream Hermes (NousResearch/hermes-agent, design) on agentfs in a kind cluster, one configuration per run, with the
 # checks of the Compose suite (ci/hermes/lib.sh): Hermes' root start-up
 # on the mount (1), a skill Hermes writes with its own tool recorded (2),
-# secrets, sessions and logs never recorded and its SQLite databases
-# recorded whole, each restored from history passing integrity_check (3),
+# sessions and logs never recorded, .env and auth.json recorded, and its
+# SQLite databases recorded whole, each restored from history passing integrity_check (3),
 # and a tool
 # container's edit through Hermes' terminal tool recorded (5). The model is
 # the scripted stand-in (ci/hermes/model); tool containers run on a
@@ -14,9 +14,9 @@
 #             through subPath and the liveness probe; first Hermes on the
 #             plain volume (ci/hermes/k8s/before), then the migration Job
 #             of §10 as written there (the import records Hermes' files
-#             with their owners and adopts each database whole; .env, the
-#             logs and a nested repository are in the volume, not in
-#             history), then
+#             with their owners, .env among them, and adopts each database
+#             whole; the logs and a nested repository are in the volume,
+#             not in history), then
 #             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
 #             source (not built) logged (4); then a clean exit of only the
 #             sidecar under
@@ -346,12 +346,12 @@ EOF
   step "2a. the import recorded Hermes' files with their owners"
   wait_content history skills/agentfs-before/SKILL.md "$BEFORE_SKILL"
   assert_written_by 10000 skills/agentfs-before/SKILL.md "the skill Hermes wrote before agentfs is recorded as its user's"
-  for path in SOUL.md config.yaml; do
+  for path in SOUL.md config.yaml .env; do
     history cat-file -e "$(file_rev "$path")" || fail "the history lacks $path"
   done
-  pass "the history has SOUL.md and config.yaml"
+  pass "the history has SOUL.md, config.yaml and .env"
   never_recorded history "$NEVER_RECORDED|^skills/agentfs-cloned/" \
-    "a secret, log or nested repository of the existing data"
+    "a log or nested repository of the existing data"
   for path in state.db response_store.db; do
     recorded_database history "$path"
   done

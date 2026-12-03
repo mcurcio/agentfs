@@ -15,9 +15,10 @@
 #      files keep their owners, in Hermes and in the history;
 #   2. a skill Hermes creates with its own skill tool is recorded as its
 #      user;
-#   3. secrets, sessions, logs and databases written during the run, by
-#      Hermes and by the tool container, are in the tree but never in the
-#      history (run after 5, so it covers the tool container's writes too);
+#   3. sessions and logs written during the run, by Hermes and by the tool
+#      container, are in the tree but never in the history; .env, an
+#      auth.json and the databases are recorded (run after 5, so it covers
+#      the tool container's writes too);
 #   4. the remote (mirrored, `alarms`) and the patch source (not built)
 #      of the Hermes settings are logged at every boot of agentfs, which
 #      serves anyway, and

@@ -557,8 +557,8 @@ it, into that namespace.
 ## 10. Hermes
 
 Hermes is an example consumer: an agent whose definitions (skills,
-persona, profiles) and SQLite databases are worth recording, next to state
-that is not (secrets, sessions, logs, checkpoints).
+persona, profiles), settings and SQLite databases are worth recording,
+next to state that is not (sessions, logs, checkpoints).
 
 ### What is recorded
 
@@ -568,24 +568,39 @@ The rule files become `/data/state/history.git/info/exclude` and
 
 - [`exclude`](../deploy/examples/hermes/exclude) is an allowlist: every
   new path at the top of Hermes' home is excluded except `skills/`,
-  `SOUL.md`, `config.yaml`, `profiles/` and the databases (`*.db` and
-  their `-wal`, `-journal` and `-mj*` files); inside each profile, only
-  `SOUL.md`, `config.yaml`, `profile.yaml`, `skills/` and its databases.
+  `SOUL.md`, `config.yaml`, `.env`, `auth.json`, `profiles/` and the
+  databases (`*.db` and their `-wal`, `-journal` and `-mj*` files);
+  inside each profile, only `SOUL.md`, `config.yaml`, `profile.yaml`,
+  `.env`, `auth.json`, `skills/` and its databases.
 - [`attributes`](../deploy/examples/hermes/attributes) makes each
   database (`state.db`, `response_store.db`) a database group
   (`agentfs.commit=fsync agentfs.group=sqlite`): the database and its
   journals are recorded whole at each of its commits, one point a
   transaction in Hermes' `delete` journal mode
-  ([members and points](trees.md#members-and-points)). It marks secrets
-  (`.env`, `auth.json`), a database's `-shm`, other SQLite files
-  (`*.sqlite*`), `sessions/`, `logs/` and `checkpoints/` `-agentfs`
-  everywhere: never recorded, and a tracked path they mark leaves history
-  when the volume opens. Upstream Hermes v0.22.5 keeps its sessions (the
-  conversations, tool output included) in `state.db`, and the responses it
-  stores in `response_store.db`, so they are recorded with those databases
-  and pushed to every remote the volume pushes to. A database restored from
-  history comes back without that moment's secrets: Hermes keeps its live
-  tokens.
+  ([members and points](trees.md#members-and-points)). It marks a
+  database's `-shm`, other SQLite files (`*.sqlite*`), `sessions/`,
+  `logs/` and `checkpoints/` `-agentfs` everywhere: never recorded, and a
+  tracked path they mark leaves history when the volume opens. Upstream
+  Hermes v0.22.5 keeps its sessions (the conversations, tool output
+  included) in `state.db`, and the responses it stores in
+  `response_store.db`, so they are recorded with those databases and
+  pushed to every remote the volume pushes to.
+- The example records Hermes' `.env` and `auth.json`, at the top of its
+  home, in each profile and anywhere under `skills/`. They hold its API
+  keys and login tokens, which are pushed to every remote the volume
+  pushes to. agentfs leaves out nothing the operator's rules do not. To
+  keep them out, add these lines to `info/attributes`:
+
+  ```gitattributes
+  .env -agentfs
+  **/.env -agentfs
+  auth.json -agentfs
+  **/auth.json -agentfs
+  ```
+
+  A file they mark that is already in history leaves it when the volume
+  next opens; removing it from the remotes' past commits is a
+  [history rewrite](runbooks/history-rewrite.md).
 - [`config`](../deploy/examples/hermes/config), the operator settings,
   keeps nested repositories out (`nested = exclude`, built), and names a
   remote and a patch source (`patchRemote`), which the sidecar logs as not
@@ -705,8 +720,9 @@ stops it instead of a retry stopping at `mkdir import`. After a failure,
 aside (`mv /data/state /data/state.failed`; never into `/data/import`),
 fix the cause from the Job's log, and run the block again from its
 `agentfs ... init` line. Files the
-rules leave out (`.env`, sessions, logs, nested repositories) are copied
-into the volume's untracked area, never into history.
+rules leave out (sessions, logs, nested repositories) are copied into
+the volume's untracked area, never into history; `.env` and `auth.json`
+are recorded.
 
 A volume migrated under older Hermes rules, which marked the databases
 `-agentfs`, holds them in its untracked area: with these rules installed,
@@ -763,9 +779,10 @@ that:
   user's;
 - a tool container's edit, made through Hermes' terminal tool, reaches
   the Hermes container and is recorded as root's;
-- `.env`, `logs/`, and an `auth.json` and a log a tool container writes
-  inside `skills/`, are in the tree but never in history, whether as files
-  or as database members;
+- `logs/`, and a log a tool container writes inside `skills/`, are in
+  the tree but never in history, whether as files or as database members;
+- `.env`, and an `auth.json` a tool container writes inside `skills/`,
+  are recorded;
 - `state.db` (which holds the sessions) and `response_store.db` are
   recorded as database groups: each restored from the root's last point
   with the reader of the
@@ -789,9 +806,10 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   and rule files, `subPath` mounts and their liveness probes,
   docker-in-docker as a native sidecar. First upstream Hermes runs on the
   plain volume, then the migration Job above runs as written: the import
-  records Hermes' files with their owners and adopts each database whole
-  (each restored from history passes `integrity_check`), and `.env`, the
-  logs and a nested repository are in the volume but not in history. Then
+  records Hermes' files with their owners, `.env` among them, and adopts
+  each database whole (each restored from history passes
+  `integrity_check`), and the logs and a nested repository are in the
+  volume but not in history. Then
   a SIGTERM to the sidecar alone: the pod turns NotReady, the sidecar
   waits for the `subPath` binds until it is killed, its restart logs the
   not built lines again, and Hermes' liveness probe restarts it onto the

@@ -1,7 +1,8 @@
 //! The Hermes example's rules (deploy/examples/hermes) on a tree volume:
-//! secrets, sessions, logs and checkpoints stay out; the agent's
-//! definitions are recorded; its SQLite databases are recorded as database
-//! groups, each database with its journals, and a `-shm` never.
+//! sessions, logs and checkpoints stay out; the agent's definitions and
+//! settings, its `.env` and `auth.json` among them, are recorded; its
+//! SQLite databases are recorded as database groups, each database with
+//! its journals, and a `-shm` never.
 
 use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
 use agentfs_rules::{Nested, NewKind, PathFacts, Placement, RuleSet, RuleTexts};
@@ -49,11 +50,9 @@ const MEMBER: Form = Form {
 };
 
 #[test]
-fn secrets_sessions_logs_and_a_databases_shm_stay_out() {
+fn sessions_logs_and_a_databases_shm_stay_out() {
     let rules = hermes();
     for path in [
-        ".env",
-        "auth.json",
         "state.db-shm",
         "sessions/x.json",
         "sessions/x.db",
@@ -62,7 +61,6 @@ fn secrets_sessions_logs_and_a_databases_shm_stay_out() {
         "memories/MEMORY.md",
         "cache.sqlite3",
         "profiles/p/sessions/x",
-        "profiles/p/.env",
     ] {
         assert!(
             matches!(place_new(&rules, path), Placement::Untracked(_)),
@@ -92,14 +90,20 @@ fn the_databases_and_their_journals_are_members_of_their_groups() {
 }
 
 #[test]
-fn the_agents_definitions_are_recorded() {
+fn the_agents_definitions_and_settings_are_recorded() {
     let rules = hermes();
     for path in [
         "SOUL.md",
         "config.yaml",
+        ".env",
+        "auth.json",
         "skills/s/SKILL.md",
+        "skills/s/.env",
+        "skills/s/auth.json",
         "profiles/p/SOUL.md",
         "profiles/p/config.yaml",
+        "profiles/p/.env",
+        "profiles/p/auth.json",
         "profiles/p/skills/s/x",
     ] {
         assert_eq!(
@@ -111,18 +115,20 @@ fn the_agents_definitions_are_recorded() {
 }
 
 #[test]
-fn secrets_are_marked_never_record_even_where_the_allowlist_would_take_them() {
+fn a_shm_and_sessions_are_marked_never_record_even_where_the_allowlist_would_take_them() {
     let rules = hermes();
+    for path in ["profiles/p/x.db-shm", "sessions/x.db"] {
+        assert!(rules.never_records(path), "{path}");
+    }
     for path in [
+        "state.db",
+        "state.db-journal",
+        "profiles/p/x.db",
         ".env",
         "skills/s/.env",
         "skills/auth.json",
-        "profiles/p/x.db-shm",
-        "sessions/x.db",
+        "profiles/p/auth.json",
     ] {
-        assert!(rules.never_records(path), "{path}");
-    }
-    for path in ["state.db", "state.db-journal", "profiles/p/x.db"] {
         assert!(!rules.never_records(path), "{path}");
     }
 }
