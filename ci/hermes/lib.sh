@@ -132,9 +132,13 @@ never_recorded() { # git-fn regex what
 # recorded <path>, in any form (a file Hermes keeps appending to, such as
 # its log, is checked recorded, not equal).
 wait_recorded() { # git-fn path [seconds]
-  local deadline=$((SECONDS + ${3:-120}))
+  local deadline=$((SECONDS + ${3:-120})) named keyed
+  # Its leaf: lines/<aa>/<bb>/<path>, or keyed-lines/<aa>/<bb>/<key> for a
+  # path git refuses, a nested repository's .git (docs/trees.md).
+  named=lines/$(tree_git_fanned "$2")
+  keyed=keyed-lines/$(tree_git_keyed "$2")
   # grep without -q reads all of its input, so pipefail sees no SIGPIPE.
-  until recorded_paths "$1" | grep -xF -- "$2" >/dev/null; do
+  until "$1" log --all --format= --name-only | grep -xF -e "$named" -e "$keyed" >/dev/null; do
     [ $SECONDS -lt $deadline ] || fail "$1 never recorded $2"
     sleep 1
   done

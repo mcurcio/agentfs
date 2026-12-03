@@ -147,7 +147,6 @@ order.
    mkdir -p /mnt/volume
    agentfs --state /data/state mount /mnt/volume -- sh -ec '
      cd /data/recording-archive/backing
-     find . -name .git -prune -print0 | xargs -0 -r cp -a --parents -t /mnt/volume
      cp -a . /mnt/volume/'
    ```
 
@@ -159,8 +158,8 @@ order.
    block again from its `agentfs ... init` line.
 
    The rule files go in before the mount, which reads them when the
-   volume opens; each nested repository's `.git` goes first, so the files
-   beside it stay untracked. Then check the history (`git --git-dir
+   volume opens. A nested repository is recorded as written, its `.git`
+   included ([trees](../trees.md#nested-repositories)). Then check the history (`git --git-dir
    /data/state/history.git log --stat root`) and scale the workload back
    to 1 with the new pod spec. The new volume's history starts at this
    import. It pushes to the same remotes under its own prefix,

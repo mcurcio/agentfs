@@ -288,7 +288,7 @@ if [ "$MODE" = sidecar ]; then
   # as written, its .git kept whole (docs/trees.md).
   in_hermes "d=$HERMES_DIR/skills/agentfs-cloned && mkdir -p \$d && cd \$d && git init -q &&
     printf 'cloned\n' > SKILL.md && chown -R 10000:10000 \$d"
-  KEPT_EXISTING=(.env state.db response_store.db logs/agent.log skills/agentfs-cloned/SKILL.md)
+  KEPT_EXISTING=(.env state.db response_store.db logs/agent.log skills/agentfs-cloned/SKILL.md skills/agentfs-cloned/.git/HEAD)
   for path in SOUL.md config.yaml skills/agentfs-before/SKILL.md "${KEPT_EXISTING[@]}"; do
     in_hermes "test -e $HERMES_DIR/$path" || fail "Hermes left no $path before agentfs"
   done
@@ -352,7 +352,10 @@ EOF
   done
   pass "the history has SOUL.md, config.yaml and .env"
   wait_recorded history logs/agent.log
+  # The nested repository is recorded: its working tree, and its .git
+  # under its paths' keys.
   wait_recorded history skills/agentfs-cloned/SKILL.md
+  wait_recorded history skills/agentfs-cloned/.git/HEAD
   never_recorded history "$NEVER_RECORDED" "a -shm of the existing data"
   for path in state.db response_store.db; do
     recorded_database history "$path"

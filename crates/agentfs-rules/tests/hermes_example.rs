@@ -113,10 +113,9 @@ fn the_databases_and_their_journals_are_members_of_their_groups() {
 }
 
 /// Everything else in Hermes' home is recorded as lines: its definitions
-/// and settings, sessions, logs, memories, cron jobs, the tool containers'
-/// homes, and its checkpoints, a bare git store (`GIT_DIR` at
-/// `checkpoints/store`, upstream `agent/checkpoints/manager.py`) with no
-/// `.git` component.
+/// and settings, sessions, logs, memories, cron jobs and the tool
+/// containers' homes. Its checkpoints are recorded whole
+/// ([`checkpoints_are_recorded_whole`]).
 #[test]
 fn everything_else_is_recorded() {
     let rules = hermes();
@@ -144,6 +143,23 @@ fn everything_else_is_recorded() {
         "memories/MEMORY.md",
         "cron/jobs.json",
         "sandboxes/docker/home/agentfs-home.txt",
+    ] {
+        assert_eq!(
+            place_new(&rules, path),
+            Placement::Tracked(Form::LINES),
+            "{path}"
+        );
+    }
+}
+
+/// Hermes' checkpoints, a bare git store (`GIT_DIR` at `checkpoints/store`,
+/// upstream `agent/checkpoints/manager.py`) with no `.git` component, are
+/// recorded whole by the example's `checkpoints/** binary`, as a nested
+/// repository's `.git` is.
+#[test]
+fn checkpoints_are_recorded_whole() {
+    let rules = hermes();
+    for path in [
         "checkpoints/store/HEAD",
         "checkpoints/store/config",
         "checkpoints/store/info/exclude",
@@ -154,7 +170,7 @@ fn everything_else_is_recorded() {
     ] {
         assert_eq!(
             place_new(&rules, path),
-            Placement::Tracked(Form::LINES),
+            Placement::Tracked(Form::WHOLE),
             "{path}"
         );
     }
