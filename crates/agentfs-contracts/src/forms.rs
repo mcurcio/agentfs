@@ -30,6 +30,15 @@ impl Form {
         keep: Keep::Lines,
     };
 
+    /// A file kept whole, recorded at its last close: one blob per version,
+    /// its value opaque, never aligned by lines. Rules choose it for a new
+    /// file `info/attributes` unsets `merge` for (`-merge`, `binary`).
+    /// Stored as `{"when":"close","keep":"whole"}`.
+    pub const WHOLE: Self = Self {
+        when: When::Close,
+        keep: Keep::Whole,
+    };
+
     /// [`Form::LINES`], for serde's `default`.
     pub fn lines() -> Self {
         Self::LINES
@@ -38,6 +47,13 @@ impl Form {
     /// Whether this is [`Form::LINES`], for serde's `skip_serializing_if`.
     pub fn is_lines(&self) -> bool {
         *self == Self::LINES
+    }
+
+    /// Whether a file of this form has an opaque value, won or lost whole
+    /// (pieces, whole): the landing rules lock it by its group's key, never
+    /// its identity's.
+    pub fn opaque(&self) -> bool {
+        self.keep != Keep::Lines
     }
 
     /// The group a file of this form is a member of: `Some` for
@@ -69,6 +85,9 @@ pub enum Keep {
     Lines,
     /// Pieces of a fixed size, each a blob, won or lost whole: a member.
     Pieces,
+    /// One blob per version, never aligned by lines: its value opaque,
+    /// landing, syncing and losing whole.
+    Whole,
 }
 
 /// A group of files recorded at one instant, its points: a database and its
@@ -238,5 +257,11 @@ mod tests {
             serde_json::to_string(&Form::LINES).unwrap(),
             r#"{"when":"close","keep":"lines"}"#
         );
+        let whole = serde_json::to_string(&Form::WHOLE).unwrap();
+        assert_eq!(whole, r#"{"when":"close","keep":"whole"}"#);
+        assert_eq!(serde_json::from_str::<Form>(&whole).unwrap(), Form::WHOLE);
+        assert_eq!(Form::WHOLE.group(), None);
+        assert!(Form::WHOLE.opaque() && member.opaque() && !Form::LINES.opaque());
+        assert!(!Form::WHOLE.is_lines());
     }
 }

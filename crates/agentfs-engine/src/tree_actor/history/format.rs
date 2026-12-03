@@ -591,7 +591,7 @@ fn read_snapshot(
         {
             return Err(Error::Format);
         }
-        if value.length().is_some() {
+        if value.needs_record() {
             kept.insert(id, value);
         }
     }

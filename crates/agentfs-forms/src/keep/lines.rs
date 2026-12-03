@@ -363,7 +363,12 @@ mod tests {
         stores.remove_gone("d/x", &mut laid);
         assert_eq!(
             laid.1,
-            vec!["files/d/x".to_owned(), "pieces/d/x".to_owned()]
+            vec![
+                "files/d/x".to_owned(),
+                "pieces/d/x".to_owned(),
+                "files/d/x".to_owned()
+            ],
+            "lines, pieces and whole each remove their own"
         );
         let empty = Lines.empty();
         assert_eq!(
@@ -371,7 +376,7 @@ mod tests {
             &Value::Lines(agentfs_referee::Lines::default())
         );
         assert_eq!(
-            stores.of_value(empty.landing()).empty(),
+            stores.of_decided(empty.landing(), &[]).unwrap().empty(),
             empty,
             "a lines value is assembled by lines"
         );

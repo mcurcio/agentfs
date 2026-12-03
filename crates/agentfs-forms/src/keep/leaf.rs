@@ -1,7 +1,8 @@
 //! A file's `lines/` leaf, its one codec for every store: JSON
 //! `[identity, value, meta]` for lines, as today, and a fourth element naming
 //! the store and carrying its record for any other: a member's is
-//! `[identity, opaque value, meta, {"pieces": {"piece": 4096, "length": n}}]`.
+//! `[identity, opaque value, meta, {"pieces": {"piece": 4096, "length": n}}]`,
+//! a file kept whole's `[identity, opaque value, meta, {"whole": {}}]`.
 //! The engine places the leaf (its path and fan-out); only this module reads
 //! or writes what is in it, so History never branches on a store.
 
@@ -10,7 +11,7 @@ use alloc::vec::Vec;
 use agentfs_contracts::meta::Meta;
 use agentfs_referee::{Lines, MergeFileIdentity, Opaque, Value};
 
-use super::{FileValue, KeptBy, StoreError, pieces};
+use super::{FileValue, Kept, KeptBy, StoreError};
 
 /// A `lines/` leaf, decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,8 +35,8 @@ pub fn encode(
         (Value::Lines(map), KeptBy::Lines) => {
             serde_json::to_vec(&(identity, map, meta)).map_err(|_| StoreError::Format)
         }
-        (Value::Opaque(opaque), KeptBy::Pieces(record)) => {
-            serde_json::to_vec(&(identity, opaque, meta, record.stored()))
+        (Value::Opaque(opaque), KeptBy::Pieces(_) | KeptBy::Whole) => {
+            serde_json::to_vec(&(identity, opaque, meta, &value.kept))
                 .map_err(|_| StoreError::Format)
         }
         _ => Err(StoreError::Format),
@@ -57,11 +58,14 @@ pub fn decode(bytes: &[u8]) -> Result<Leaf, StoreError> {
             meta,
         });
     }
-    let (identity, opaque, meta, stored): (MergeFileIdentity, Opaque, Meta, pieces::Stored) =
+    let (identity, opaque, meta, kept): (MergeFileIdentity, Opaque, Meta, Kept) =
         serde_json::from_slice(bytes).map_err(|_| StoreError::Format)?;
+    // A fourth element of lines' (`"lines"`) is no store's: lines has three.
+    let value =
+        FileValue::taken_kept(Value::Opaque(opaque), kept).map_err(|_| StoreError::Format)?;
     Ok(Leaf {
         identity,
-        value: pieces::value(opaque, pieces::Record::read(stored)?),
+        value,
         meta,
     })
 }
@@ -154,6 +158,53 @@ mod tests {
         // Another piece size is not this store's.
         let other = text.replace(r#""piece":4096"#, r#""piece":512"#);
         assert!(matches!(decode(other.as_bytes()), Err(StoreError::Format)));
+    }
+
+    /// A file kept whole's leaf is four elements: the opaque value second,
+    /// the fourth naming the whole store and nothing else.
+    #[test]
+    fn a_whole_files_leaf_is_four_elements_ending_whole() {
+        use crate::keep::{Changed, Prior, Store, Whole};
+        struct NoDiff;
+        impl crate::ports::Differ for NoDiff {
+            fn histogram(
+                &mut self,
+                _: &dyn agentfs_lines::Image,
+                _: &dyn agentfs_lines::Image,
+            ) -> Result<Vec<agentfs_lines::Hunk>, agentfs_lines::Error> {
+                unreachable!()
+            }
+        }
+        let image: &[u8] = b"\x00binary";
+        let value = Whole
+            .derive(
+                EventNumber::new(9),
+                Prior::Fresh,
+                &image,
+                Changed::Unknown,
+                &mut NoDiff,
+            )
+            .unwrap();
+        let bytes = encode(MergeFileIdentity(7), &value, &meta()).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            text.starts_with(r#"[7,{"version":9,"history":{"9":null}},{"#)
+                && text.ends_with(r#"},{"whole":{}}]"#),
+            "{text}"
+        );
+        let leaf = decode(&bytes).unwrap();
+        assert_eq!(leaf.value, value);
+        assert_eq!(leaf.value.keep(), agentfs_contracts::forms::Keep::Whole);
+        // A fourth element naming lines, or whole with more, is no store's.
+        for other in [
+            text.replace(r#"{"whole":{}}"#, r#""lines""#),
+            text.replace(r#"{"whole":{}}"#, r#"{"whole":{"length":1}}"#),
+        ] {
+            assert!(
+                matches!(decode(other.as_bytes()), Err(StoreError::Format)),
+                "{other}"
+            );
+        }
     }
 
     #[test]

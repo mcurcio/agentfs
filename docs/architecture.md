@@ -141,9 +141,10 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `when/at_close.rs` | `AtClose`, every tracked file's trigger: a save at a write-open's release, nothing at any other event |
 | `when/at_points.rs` | `AtPoints`, a database group's trigger: a point (`PointPlan`) at each row of the trigger table, one `GroupState` per group; `POINT_AFTER`, the byte trigger |
 | `keep.rs` | The stores: `Store` (extent, derive from the recorded bytes only, lay out, remove, check out, bytes, assemble), what a step derives from (`Prior`, `Changed`), `StoreError`, a file's value (`FileValue`: its landing value and the store's own record, `Kept`, both private inside) and the one dispatch on `Keep` (`Stores`) |
-| `keep/leaf.rs` | A file's `lines/` leaf, its one codec for every store (`Leaf`, `encode`, `decode`): today's bytes for lines, a fourth element naming pieces for a member |
+| `keep/leaf.rs` | A file's `lines/` leaf, its one codec for every store (`Leaf`, `encode`, `decode`): today's bytes for lines, a fourth element naming pieces for a member and whole for a file kept whole |
 | `keep/lines.rs` | `Lines`, the lines store: a `files/` blob and a line map, appended or aligned once through the engine's diff |
 | `keep/pieces.rs` | `Pieces`, a group member's store: `PIECE`-byte pieces at `pieces/<aa>/<bb>/<path>/<i>`, only the changed ones written, a zero piece one shared blob, and an opaque value |
+| `keep/whole.rs` | `Whole`, the store of a file kept whole (`-merge`, `binary`): one `files/` blob per version and an opaque value, won or lost whole, never aligned |
 | `ports.rs` | The ports a store works through, which the engine implements: the alignment's diff (`Differ`), a commit's entries laid out (`Entries`, at a `Place` in a `Folder`, `BlobId`), a commit read back (`Commit`) and a private checkout (`Checkout`); `PortError`, the engine's error boxed |
 
 ### `agentfs-align`

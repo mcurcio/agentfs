@@ -1193,12 +1193,13 @@ impl Shape {
         }
     }
 
-    /// The keys `object` at `path` touches: the name's, and a member's group's too (R16.3): a
-    /// group is one lock, so every step that changes a member touches the key a decision on
-    /// that group reads ([`agentfs_referee::touches`]).
+    /// The keys `object` at `path` touches: the name's, and the group's of a file whose value
+    /// is opaque (a member, R16.3; a file kept whole): a decision locks such a file by its
+    /// group's key alone, so every step that changes it touches the key that decision reads
+    /// ([`agentfs_referee::touches`]).
     fn name_keys(&self, object: u64, path: &str, keys: &mut BTreeSet<queue::Key>) {
         keys.insert(queue::Key::Name(path.to_owned()));
-        if self.is_member(object) {
+        if self.is_member(object) || self.form_of(object).is_some_and(|form| form.opaque()) {
             keys.insert(queue::group(path));
         }
     }
@@ -1995,10 +1996,11 @@ impl Tree {
     /// (finding 39). Directory numbers and times wait for
     /// [`Shape::restore_locals`].
     ///
-    /// A file whose store keeps a record beside its landing value (a
-    /// member's length) takes its value from `kept`, given its identity and
-    /// object, and a map of its length only: its bytes are history's pieces
-    /// and its untracked area's file, never a map's.
+    /// A file whose store keeps a record beside its landing value takes
+    /// its value from `kept`, given its identity and object: a member's
+    /// (its length) with a map of its length only, as its bytes are
+    /// history's pieces and its untracked area's file, never a map's; any
+    /// other's (a file kept whole) over its mapped bytes.
     pub(super) fn install(
         &mut self,
         snapshot: agentfs_referee::Snapshot,
@@ -2017,11 +2019,12 @@ impl Tree {
             let path = history.path()?.ok_or(Error::Format)?;
             let fresh = history.head_version()?.over.is_none();
             self.shape.names.insert(path.into(), file.object, UNSEALED);
-            let member = kept(id, file.object)
-                .filter(|value| *value.landing() == file.value)
-                .and_then(|value| Some((value.length()?, value)));
-            let (bytes, value) = match member {
-                Some((len, value)) => (FileMap::as_before(len).into(), value),
+            let kept = kept(id, file.object).filter(|value| *value.landing() == file.value);
+            let (bytes, value) = match kept {
+                Some(value) => match value.length() {
+                    Some(len) => (FileMap::as_before(len).into(), value),
+                    None => (map(id, file.object, path)?, value),
+                },
                 None => (map(id, file.object, path)?, FileValue::taken(file.value)?),
             };
             self.files

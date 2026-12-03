@@ -314,12 +314,13 @@ pub(in crate::tree_actor) fn take_bytes(
             .iter()
             .map(|(value, at)| (value, &*images[*at] as &dyn Image))
             .collect();
-        // The decided value's kind names its store, whether or not a source
-        // holds the file.
+        // A lines value's kind names its store; an opaque value's is the
+        // store of the source that shows it.
+        let shown: Vec<&FileValue> = held.iter().map(|(value, _)| value).collect();
         let (value, parts) = stores
-            .of_value(&file.value)
+            .of_decided(&file.value, &shown)?
             .assemble(&file.value, &sources)?;
-        if value.length().is_some() {
+        if value.needs_record() {
             kept.push((*identity, value.kept().clone()));
         }
         out.push(

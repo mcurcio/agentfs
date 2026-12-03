@@ -49,7 +49,7 @@ pub(super) mod readback;
 pub(super) mod segment;
 
 use agentfs_os::fsutil::sync_dir;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -554,8 +554,9 @@ pub(super) struct TakeRecord<F = agentfs_referee::File> {
     /// its bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forms: Vec<(MergeFileIdentity, Form)>,
-    /// The store's record of each member it leaves (its length), which its
-    /// opaque value does not hold; skipped when empty.
+    /// The store's record of each file of an opaque value it leaves (a
+    /// member's length, a file kept whole's name of its store), which the
+    /// value does not hold; skipped when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
 }
@@ -575,8 +576,9 @@ impl TakeRecord<DecidedFile> {
     /// take is recorded): a file the tree holds stays on its object; the
     /// `i`th file it lacks, in `files` order, is on
     /// `taken_number(Taken::File, step, i)`, new or back after the tree
-    /// ended it (docs/trees.md, "Takes"); a member it lacks is on the
-    /// number `member` mints, in the members' range.
+    /// ended it (docs/trees.md, "Takes"); a member it lacks (its form in
+    /// `forms` of a group) is on the number `member` mints, in the members'
+    /// range.
     ///
     /// # Errors
     ///
@@ -590,12 +592,18 @@ impl TakeRecord<DecidedFile> {
     ) -> Result<TakeRecord> {
         let mut added = 0;
         let mut files = Vec::with_capacity(self.files.len());
+        let members: BTreeSet<MergeFileIdentity> = self
+            .forms
+            .iter()
+            .filter(|(_, form)| form.group().is_some())
+            .map(|(id, _)| *id)
+            .collect();
         for (id, file) in self.files {
             let file = match file {
                 Some(DecidedFile { value, meta }) => {
                     let object = match held.get(&id.0) {
                         Some(object) => *object,
-                        None if matches!(value, agentfs_referee::Value::Opaque(_)) => member()?,
+                        None if members.contains(&id) => member()?,
                         None => {
                             added += 1;
                             taken_number(Taken::File, step, added - 1)?

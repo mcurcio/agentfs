@@ -574,32 +574,38 @@ impl TreeActor {
     }
 
     /// The group `path` is a member of in `tree`: its key, its group, its
-    /// role and its members' form. A name the tree holds keeps its form; a
-    /// new name of a group adopted keeps the group's (a later change of
-    /// Rules does not move it); else Rules'. [`Error::Invalid`] for a name
-    /// of no group.
+    /// role and its members' form ([`TreeActor::file_form`]).
+    /// [`Error::Invalid`] for a name of no group.
     pub(in crate::tree_actor) fn member_of(
         &self,
         tree: TreeId,
         path: &str,
     ) -> Result<(GroupKey, Group, Role, Form)> {
-        let form = match self.form_at(tree, path) {
-            Some(form) => form,
-            None => match self.adopted_form_of(tree, path)? {
-                Some(form) => form,
-                None => match self.rules().place(
-                    path,
-                    agentfs_rules::NewKind::File,
-                    agentfs_rules::PathFacts::default(),
-                ) {
-                    agentfs_rules::Placement::Tracked(form) => form,
-                    agentfs_rules::Placement::Untracked(_) => return Err(Error::Invalid),
-                },
-            },
-        };
+        let form = self.file_form(tree, path)?;
         let group = form.group().ok_or(Error::Invalid)?;
         let (main, role) = group.kind.member(path).ok_or(Error::Invalid)?;
         Ok((GroupKey(main.to_owned()), group, role, form))
+    }
+
+    /// The form of a file a take brings to `path` in `tree`: a name the
+    /// tree holds keeps its form; a new name of a group adopted keeps the
+    /// group's (a later change of Rules does not move it); else Rules'.
+    /// [`Error::Invalid`] for a name Rules leave untracked.
+    pub(in crate::tree_actor) fn file_form(&self, tree: TreeId, path: &str) -> Result<Form> {
+        if let Some(form) = self.form_at(tree, path) {
+            return Ok(form);
+        }
+        if let Some(form) = self.adopted_form_of(tree, path)? {
+            return Ok(form);
+        }
+        match self.rules().place(
+            path,
+            agentfs_rules::NewKind::File,
+            agentfs_rules::PathFacts::default(),
+        ) {
+            agentfs_rules::Placement::Tracked(form) => Ok(form),
+            agentfs_rules::Placement::Untracked(_) => Err(Error::Invalid),
+        }
     }
 
     /// The form of the adopted group a new name `path` would join, of each

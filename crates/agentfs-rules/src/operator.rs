@@ -1,7 +1,8 @@
 //! The operator's rule files, `info/exclude` and `info/attributes`, parsed
 //! from buffers with the pure-Rust `gix-ignore` and `gix-attributes`: no
 //! system, global or tree file is ever read, and matching is always
-//! case-sensitive (docs/trees.md, "Rules and the untracked area").
+//! case-sensitive (docs/trees.md, "Rules and the untracked area"). Git's one
+//! built-in macro, `binary`, is defined first, as git defines it.
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
@@ -14,6 +15,9 @@ use gix_attributes::StateRef;
 use gix_attributes::search::{MetadataCollection, Outcome};
 use gix_ignore::glob::pattern::Case;
 use gix_ignore::search::Ignore;
+
+/// Git's built-in attribute macros: `binary`, as git defines it.
+const BUILT_IN: &[u8] = b"[attr]binary -diff -merge -text";
 
 /// An attribute's state for a path, as `info/attributes` sets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +56,11 @@ impl OperatorRules {
             .expect("a list without a root has no base to convert");
         let mut macros = MetadataCollection::default();
         let mut search = gix_attributes::Search::default();
+        // A buffer-only search has no built-ins: git's own `binary` first,
+        // so `info/attributes` may use or redefine it.
+        search
+            .add_patterns_buffer(BUILT_IN, "[builtin]".into(), None, &mut macros, true)
+            .expect("a list without a root has no base to convert");
         search
             .add_patterns_buffer(
                 attributes,
@@ -143,5 +152,24 @@ mod tests {
             Some(&Some(AttrState::Set))
         );
         assert!(rules.attributes("x.rs").is_empty());
+    }
+
+    /// `binary` is git's macro for `-diff -merge -text`: gix-attributes'
+    /// buffer-only parse does not define it, so the rules do.
+    #[test]
+    fn binary_is_gits_macro_for_unset_diff_merge_and_text() {
+        let rules = OperatorRules::parse(b"", b"*.bin binary\n");
+        let bin = rules.attributes("d/a.bin");
+        for name in ["diff", "merge", "text"] {
+            assert_eq!(bin.get(name), Some(&Some(AttrState::Unset)), "{name}");
+        }
+        assert_eq!(bin.get("binary"), Some(&Some(AttrState::Set)));
+        assert!(rules.attributes("a.txt").is_empty());
+        // A later line still wins over the macro's expansion.
+        let rules = OperatorRules::parse(b"", b"*.bin binary\n*.bin merge\n");
+        assert_eq!(
+            rules.attributes("a.bin").get("merge"),
+            Some(&Some(AttrState::Set))
+        );
     }
 }

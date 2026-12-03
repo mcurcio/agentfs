@@ -9,6 +9,7 @@
 pub mod leaf;
 mod lines;
 pub mod pieces;
+mod whole;
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -20,13 +21,15 @@ use agentfs_referee::{EventNumber, Value};
 
 pub use lines::Lines;
 pub use pieces::Pieces;
+pub use whole::Whole;
 
 use crate::Part;
 use crate::Ranges;
 use crate::ports::{Checkout, Commit, Differ, Entries, PortError};
 use crate::sealed::Sealed;
 
-/// The "how kept" half of a form. Sealed: [`Lines`] and [`Pieces`].
+/// The "how kept" half of a form. Sealed: [`Lines`], [`Pieces`] and
+/// [`Whole`].
 pub trait Store: Sealed {
     /// The bytes a point copies for these written ranges: pieces round them
     /// out to whole pieces; lines copies them as they are. Every store
@@ -231,13 +234,20 @@ impl FileValue {
     }
 
     /// The file's length as its store's own record holds it, where the
-    /// record holds one (pieces); `None` for lines, whose bytes are kept
-    /// whole.
+    /// record holds one (pieces: a member's); `None` for lines and whole,
+    /// whose bytes are one blob.
     pub fn length(&self) -> Option<u64> {
         match &self.kept.0 {
-            KeptBy::Lines => None,
+            KeptBy::Lines | KeptBy::Whole => None,
             KeptBy::Pieces(record) => Some(record.length()),
         }
+    }
+
+    /// Whether the landing value alone does not name the file's store
+    /// (pieces, whole: an opaque value either keeps): the engine keeps the
+    /// record beside it (a tree's records, a take's `kept`).
+    pub fn needs_record(&self) -> bool {
+        !matches!(self.kept.0, KeptBy::Lines)
     }
 
     /// A take's file: the decided value, kept by the store of its kind
@@ -273,7 +283,8 @@ impl FileValue {
     pub fn taken_kept(value: Value, kept: Kept) -> Result<Self, StoreError> {
         let matches = matches!(
             (&value, &kept.0),
-            (Value::Lines(_), KeptBy::Lines) | (Value::Opaque(_), KeptBy::Pieces(_))
+            (Value::Lines(_), KeptBy::Lines)
+                | (Value::Opaque(_), KeptBy::Pieces(_) | KeptBy::Whole)
         );
         if !matches {
             return Err(StoreError::OtherStore);
@@ -294,8 +305,8 @@ impl FileValue {
 }
 
 /// A store's own record of a file beside its landing value (lines: none;
-/// pieces: the file's length, the `lines/` leaf's fourth element). Public
-/// type, private inside, made only here.
+/// pieces: the file's length; whole: its name alone), the `lines/` leaf's
+/// fourth element. Public type, private inside, made only here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept(KeptBy);
 
@@ -303,12 +314,13 @@ pub struct Kept(KeptBy);
 enum KeptBy {
     Lines,
     Pieces(pieces::Record),
+    Whole,
 }
 
 impl KeptBy {
     /// The record of the store that keeps a value of this kind from the
-    /// value alone: lines. An opaque value's record holds its length, which
-    /// the value does not.
+    /// value alone: lines. An opaque value is kept by pieces or whole,
+    /// which the value does not say.
     fn of(value: &Value) -> Option<Self> {
         match value {
             Value::Lines(_) => Some(Self::Lines),
@@ -317,13 +329,15 @@ impl KeptBy {
     }
 }
 
-/// A record as a take's journal record holds it: lines' as `"lines"`, pieces'
-/// as the leaf's fourth element (`{"pieces": {"piece": 4096, "length": n}}`).
+/// A record as a take's journal record holds it: lines' as `"lines"`, the
+/// others as the leaf's fourth element (pieces':
+/// `{"pieces": {"piece": 4096, "length": n}}`, whole's `{"whole": {}}`).
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum StoredKept {
     Lines(LinesKept),
     Pieces(pieces::Stored),
+    Whole(whole::Stored),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -337,6 +351,7 @@ impl serde::Serialize for Kept {
         match &self.0 {
             KeptBy::Lines => StoredKept::Lines(LinesKept::Lines),
             KeptBy::Pieces(record) => StoredKept::Pieces(record.stored()),
+            KeptBy::Whole => StoredKept::Whole(whole::Stored::Whole {}),
         }
         .serialize(serializer)
     }
@@ -350,6 +365,7 @@ impl<'de> serde::Deserialize<'de> for Kept {
                 pieces::Record::read(stored)
                     .map_err(|_| serde::de::Error::custom("another piece size"))?,
             ),
+            StoredKept::Whole(whole::Stored::Whole {}) => KeptBy::Whole,
         }))
     }
 }
@@ -360,6 +376,7 @@ impl Kept {
         match self.0 {
             KeptBy::Lines => Keep::Lines,
             KeptBy::Pieces(_) => Keep::Pieces,
+            KeptBy::Whole => Keep::Whole,
         }
     }
 }
@@ -369,6 +386,7 @@ impl Kept {
 pub struct Stores {
     lines: Lines,
     pieces: Pieces,
+    whole: Whole,
 }
 
 impl Stores {
@@ -382,20 +400,35 @@ impl Stores {
         match keep {
             Keep::Lines => &self.lines,
             Keep::Pieces => &self.pieces,
+            Keep::Whole => &self.whole,
         }
     }
 
     /// Every store, each once.
-    fn all(&self) -> [&dyn Store; 2] {
-        [&self.lines, &self.pieces]
+    fn all(&self) -> [&dyn Store; 3] {
+        [&self.lines, &self.pieces, &self.whole]
     }
 
-    /// The store that keeps a decided value of this kind: a take's file
-    /// that no source holds is assembled by it.
-    pub fn of_value(&self, value: &Value) -> &dyn Store {
-        match value {
-            Value::Lines(_) => &self.lines,
-            Value::Opaque(_) => &self.pieces,
+    /// The store of a decided value, which assembles a take's file: lines
+    /// for a lines value; for an opaque value, the store of the source
+    /// whose value shows it ([`Value::shows_the_same`]), as pieces and
+    /// whole both keep one.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OtherStore`] where no source shows an opaque value.
+    pub fn of_decided(
+        &self,
+        decided: &Value,
+        sources: &[&FileValue],
+    ) -> Result<&dyn Store, StoreError> {
+        match decided {
+            Value::Lines(_) => Ok(&self.lines),
+            Value::Opaque(_) => sources
+                .iter()
+                .find(|source| source.landing.shows_the_same(decided))
+                .map(|source| self.store(source.keep()))
+                .ok_or(StoreError::OtherStore),
         }
     }
 
@@ -423,3 +456,76 @@ impl Stores {
 
 impl Sealed for Lines {}
 impl Sealed for Pieces {}
+impl Sealed for Whole {}
+
+#[cfg(test)]
+mod tests {
+    use agentfs_referee::Opaque;
+
+    use super::*;
+
+    struct NoDiff;
+
+    impl Differ for NoDiff {
+        fn histogram(
+            &mut self,
+            _: &dyn Image,
+            _: &dyn Image,
+        ) -> Result<Vec<agentfs_lines::Hunk>, agentfs_lines::Error> {
+            unreachable!("no step here aligns")
+        }
+    }
+
+    fn derived(store: &dyn Store, event: u64) -> FileValue {
+        store
+            .derive(
+                EventNumber::new(event),
+                Prior::Fresh,
+                &&b"x\n"[..],
+                Changed::Unknown,
+                &mut NoDiff,
+            )
+            .unwrap()
+    }
+
+    /// The engine keeps a record beside a value of pieces or whole, never
+    /// of lines: their opaque value does not name the store.
+    #[test]
+    fn a_record_is_needed_beside_an_opaque_value_only() {
+        let stores = Stores::new();
+        assert!(!stores.store(Keep::Lines).empty().needs_record());
+        assert!(stores.store(Keep::Pieces).empty().needs_record());
+        assert!(stores.store(Keep::Whole).empty().needs_record());
+        assert!(derived(stores.store(Keep::Whole), 3).needs_record());
+        assert!(!derived(stores.store(Keep::Lines), 3).needs_record());
+    }
+
+    /// A decided opaque value's store is the store of the source showing
+    /// it; a lines value's is lines; an opaque value no source shows has
+    /// none.
+    #[test]
+    fn a_decided_values_store_is_its_sources() {
+        let stores = Stores::new();
+        let whole = derived(stores.store(Keep::Whole), 4);
+        let member = derived(stores.store(Keep::Pieces), 5);
+        let lines = derived(stores.store(Keep::Lines), 6);
+        let sources = [&lines, &member, &whole];
+        let of = |decided: &Value| {
+            stores
+                .of_decided(decided, &sources)
+                .map(|store| store.empty().keep())
+        };
+        assert_eq!(of(whole.landing()).unwrap(), Keep::Whole);
+        assert_eq!(of(member.landing()).unwrap(), Keep::Pieces);
+        assert_eq!(of(lines.landing()).unwrap(), Keep::Lines);
+        assert_eq!(
+            stores
+                .of_decided(lines.landing(), &[])
+                .map(|store| store.empty().keep())
+                .unwrap(),
+            Keep::Lines
+        );
+        let unknown = Value::Opaque(Opaque::first(EventNumber::new(99)));
+        assert!(matches!(of(&unknown), Err(StoreError::OtherStore)));
+    }
+}

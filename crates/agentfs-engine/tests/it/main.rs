@@ -46,3 +46,4 @@ mod tree_store;
 mod tree_take_objects;
 mod tree_untrack;
 mod tree_verify;
+mod tree_whole;

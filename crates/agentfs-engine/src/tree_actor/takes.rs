@@ -735,8 +735,10 @@ impl TreeActor {
         Ok(groups)
     }
 
-    /// The form of each member the take adds or moves: Rules' answer for
-    /// its new name (`TakeRecord.forms`).
+    /// The form of each file of an opaque value (a member, a file kept
+    /// whole) the take adds or moves: the form at its new name
+    /// ([`TreeActor::file_form`], Rules' answer for a new name)
+    /// (`TakeRecord.forms`).
     fn take_forms(
         &self,
         tree: TreeId,
@@ -759,8 +761,7 @@ impl TreeActor {
             };
             let path = path.ok_or(Error::Format)?;
             if moved.is_some() || !held.contains_key(&id.0) {
-                let (.., form) = self.member_of(tree, &path)?;
-                forms.push((*id, form));
+                forms.push((*id, self.file_form(tree, &path)?));
             }
         }
         Ok(forms)

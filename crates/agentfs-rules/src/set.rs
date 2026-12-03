@@ -115,6 +115,9 @@ pub enum RulesError {
 
 /// The record attribute: `-agentfs` keeps a path out of history.
 const RECORD: &str = "agentfs";
+/// Git's merge attribute: `-merge` (or `binary`, git's macro for
+/// `-diff -merge -text`) keeps a new file whole.
+const MERGE: &str = "merge";
 /// When a file is recorded: `agentfs.commit=fsync` makes it a group's
 /// member, recorded at its group's points.
 const COMMIT: &str = "agentfs.commit";
@@ -162,8 +165,9 @@ impl RuleSet {
     /// inside a nested repository with [`Nested::Exclude`]; `info/exclude`;
     /// a group's `-shm` ([`Untracked::Rebuilt`]); else tracked: a file
     /// `agentfs.commit=fsync` marks as a member of its group
-    /// ([`When::Points`], [`Keep::Pieces`]), any other name as
-    /// [`Form::LINES`]. Pure and total.
+    /// ([`When::Points`], [`Keep::Pieces`]), a file `info/attributes` unsets
+    /// `merge` for (`-merge`, `binary`) as [`Form::WHOLE`], any other name
+    /// as [`Form::LINES`]. Pure and total.
     pub fn place(&self, path: &str, kind: NewKind, facts: PathFacts) -> Placement {
         let untracked = if facts.parent_untracked {
             Untracked::UnderUntrackedDir
@@ -184,6 +188,9 @@ impl RuleSet {
                     when: When::Points(group),
                     keep: Keep::Pieces,
                 }),
+                None if kind == NewKind::File && self.kept_whole(path) => {
+                    Placement::Tracked(Form::WHOLE)
+                }
                 None => Placement::Tracked(Form::LINES),
             };
         };
@@ -210,6 +217,12 @@ impl RuleSet {
             None => GroupKind::One,
         };
         Some(kind.member(path).map(|_| Group { kind }))
+    }
+
+    /// Whether `info/attributes` unsets `merge` for `path`: `-merge`, or
+    /// `binary`.
+    fn kept_whole(&self, path: &str) -> bool {
+        self.operator.attributes(path).get(MERGE) == Some(&Some(AttrState::Unset))
     }
 
     /// Whether `-agentfs` marks `path`.
@@ -394,6 +407,45 @@ mod tests {
         assert_eq!(
             rules.place("notes.md", NewKind::File, NONE),
             Placement::Tracked(Form::LINES)
+        );
+    }
+
+    /// A new file `info/attributes` unsets `merge` for, by `-merge` or git's
+    /// `binary`, is kept whole; a directory or link never is; a member
+    /// stays its group's; any other file stays lines.
+    #[test]
+    fn a_file_marked_minus_merge_or_binary_is_kept_whole() {
+        let rules = set(
+            "",
+            "*.bin binary\nx.dat -merge\nm.db -merge agentfs.commit=fsync\nk.bin merge\n",
+        );
+        for path in ["a.bin", "d/b.bin", "x.dat", "r/.GIT/x.bin"] {
+            assert_eq!(
+                rules.place(path, NewKind::File, NONE),
+                Placement::Tracked(Form::WHOLE),
+                "{path}"
+            );
+        }
+        for (path, kind) in [
+            ("a.txt", NewKind::File),
+            ("k.bin", NewKind::File),
+            ("d.bin", NewKind::Dir),
+            ("l.bin", NewKind::Symlink),
+        ] {
+            assert_eq!(
+                rules.place(path, kind, NONE),
+                Placement::Tracked(Form::LINES),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            rules.place("m.db", NewKind::File, NONE),
+            Placement::Tracked(Form {
+                when: When::Points(Group {
+                    kind: GroupKind::One
+                }),
+                keep: Keep::Pieces,
+            })
         );
     }
 
