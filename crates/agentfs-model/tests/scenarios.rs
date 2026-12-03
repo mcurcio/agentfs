@@ -5504,3 +5504,302 @@ fn r16_a_transactions_rollback_keeps_a_members_point() {
     drain(&mut w);
     assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "kept")]));
 }
+
+// ── rule 17: nested repositories ─────────────────────────────────────────
+
+/// A nested repository's folders, made on the root: `r/.git` with `objects/ab`
+/// and `refs/heads`.
+fn nested_repo(w: &mut Checked) {
+    for d in [
+        "r",
+        "r/.git",
+        "r/.git/objects",
+        "r/.git/objects/ab",
+        "r/.git/refs",
+        "r/.git/refs/heads",
+    ] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+}
+
+/// A new file at `p` holding `bytes`, as `c`: create, write, close.
+fn new_file(w: &mut Checked, c: &Client, p: &str, bytes: &str) {
+    let h = w.create(c, p).expect("an unborn identity left");
+    w.write(h, Write::Append(bytes.into()));
+    w.close(h);
+    ok(w);
+}
+
+/// `c` rewrites the file at `p` to `bytes`: an `O_TRUNC` open, a write, a close.
+fn rewrite(w: &mut Checked, c: &Client, p: &str, bytes: &str) {
+    let h = w.open_trunc(c, p);
+    w.write(h, Write::Append(bytes.into()));
+    w.close(h);
+    ok(w);
+}
+
+/// What tree `t` shows at `p`, as bytes; none if no file is there.
+fn bytes_at(w: &World, t: TreeId, p: &str) -> Option<String> {
+    w.shown().trees[&t]
+        .get(p)
+        .map(|b| String::from_utf8(b.clone()).expect("ASCII"))
+}
+
+/// Rule 17: a nested repository's files are recorded like any other: each close
+/// of a file in its `.git` is a save in history, a file of its working tree too.
+#[test]
+fn r17_a_nested_repositorys_files_are_recorded_like_any_other() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/HEAD", "ref: refs/heads/main\n");
+    new_file(&mut w, &m1(), "r/.git/refs/heads/main", "c1\n");
+    rewrite(&mut w, &m1(), "r/.git/refs/heads/main", "c2\n");
+    let head = w.head(TreeId::ROOT);
+    let main = w.lookup(&head, "r/.git/refs/heads/main").expect("recorded");
+    assert_eq!(w.file(&head, &main).bytes(), "c2\n");
+    assert_eq!(
+        w.file(&format!("{head}^1"), &main).bytes(),
+        "c1\n",
+        "each close a save"
+    );
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/HEAD").as_deref(),
+        Some("ref: refs/heads/main\n")
+    );
+    drain(&mut w);
+}
+
+/// R17.1: a file kept whole is one value: a fork's save lands over the
+/// version its writer saw, whole.
+#[test]
+fn r17_1_a_whole_file_lands_over_the_version_its_writer_saw() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "A\nB\n");
+    let f = w.create_fork(TreeId::ROOT);
+    rewrite(&mut w, &Client::Fork(f), "r/.git/index", "A\nC\n");
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, "r/.git/index").as_deref(), Some("A\nC\n"));
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+    let index = w.lookup(&w.head(f), "r/.git/index").expect("there");
+    assert_eq!(w.file(&w.head(f), &index).lines.len(), 1, "one line, whole");
+}
+
+/// R17.1: when the fork and its upstream both changed a file kept whole, even
+/// on different lines, the upstream's version wins whole; never a merge by lines.
+#[test]
+fn r17_1_both_changed_a_whole_file_the_upstreams_wins_whole() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "A\nB\n");
+    let f = w.create_fork(TreeId::ROOT);
+    rewrite(&mut w, &Client::Fork(f), "r/.git/index", "X\nB\n");
+    rewrite(&mut w, &m1(), "r/.git/index", "A\nY\n");
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, "r/.git/index").as_deref(), Some("A\nY\n"));
+    }
+    let index = w.lookup(&w.head(f), "r/.git/index").expect("there");
+    let lost: Vec<_> = w.collisions.iter().filter(|c| c.path == index).collect();
+    assert_eq!(lost.len(), 1, "{:?}", w.collisions);
+    assert_eq!(lost[0].by, By::Line, "{lost:?}");
+    let shown = w.shown();
+    assert!(
+        shown.collisions.is_empty(),
+        "a value kept whole shows no lost lines: {:?}",
+        shown.collisions
+    );
+}
+
+/// R17.1: a sync keeps the fork's undecided version of a file kept whole, whole:
+/// never the upstream's lines mixed into it.
+#[test]
+fn r17_1_a_sync_keeps_the_forks_undecided_whole_file() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "A\nB\n");
+    let f = w.create_fork(TreeId::ROOT);
+    rewrite(&mut w, &Client::Fork(f), "r/.git/index", "X\nB\n");
+    rewrite(&mut w, &m1(), "r/.git/index", "A\nY\n");
+    next(&mut w, f);
+    assert!(w.last_take().is_some(), "the sync took");
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/index").as_deref(),
+        Some("X\nB\n"),
+        "the fork's own, whole"
+    );
+    drain(&mut w);
+    assert_eq!(bytes_at(&w, f, "r/.git/index").as_deref(), Some("A\nY\n"));
+}
+
+/// R17.2: history holds a renamed file's content before its rename: the commit
+/// that renames git's lock onto its ref has a first parent holding the lock's
+/// bytes (the model saves at close, so its builder order is the call order).
+#[test]
+fn r17_2_a_renamed_files_content_is_in_history_before_the_rename() {
+    let mut w = world();
+    nested_repo(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/refs/heads/main.lock", "c1\n");
+    w.rename(&c, "r/.git/refs/heads/main.lock", "r/.git/refs/heads/main");
+    ok(&mut w);
+    let head = w.head(f);
+    let main = w.lookup(&head, "r/.git/refs/heads/main").expect("renamed");
+    let before = format!("{head}^1");
+    assert_eq!(
+        w.file(&before, &main).path(),
+        Some("r/.git/refs/heads/main.lock")
+    );
+    assert_eq!(w.file(&before, &main).bytes(), "c1\n", "content first");
+    drain(&mut w);
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/refs/heads/main").as_deref(),
+        Some("c1\n")
+    );
+}
+
+/// R17.3: a fork's delete under a `.git`'s `objects/` never lands, and the
+/// upstream's never syncs into a fork: each tree prunes its own objects.
+#[test]
+fn r17_3_an_object_delete_never_crosses() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/objects/ab/cd", "blob 1\n");
+    new_file(&mut w, &m1(), "r/.git/objects/ab/ef", "blob 2\n");
+    let f = w.create_fork(TreeId::ROOT);
+    w.unlink(&Client::Fork(f), "r/.git/objects/ab/cd");
+    w.unlink(&m1(), "r/.git/objects/ab/ef");
+    drain(&mut w);
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/objects/ab/cd").as_deref(),
+        Some("blob 1\n"),
+        "the fork's delete never landed"
+    );
+    assert_eq!(bytes_at(&w, f, "r/.git/objects/ab/cd"), None, "its own stays");
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/objects/ab/ef").as_deref(),
+        Some("blob 2\n"),
+        "the upstream's delete never synced"
+    );
+    assert_eq!(bytes_at(&w, TreeId::ROOT, "r/.git/objects/ab/ef"), None);
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+/// R17.3: a new object, a ref, `HEAD` and the index cross as any file does,
+/// and so does a delete outside `objects/`.
+#[test]
+fn r17_3_objects_refs_and_the_index_cross_as_any_file() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/refs/heads/topic", "c0\n");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/objects/ab/cd", "blob\n");
+    new_file(&mut w, &c, "r/.git/HEAD", "ref: refs/heads/main\n");
+    w.unlink(&c, "r/.git/refs/heads/topic");
+    drain(&mut w);
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/objects/ab/cd").as_deref(),
+        Some("blob\n")
+    );
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/HEAD").as_deref(),
+        Some("ref: refs/heads/main\n")
+    );
+    assert_eq!(bytes_at(&w, TreeId::ROOT, "r/.git/refs/heads/topic"), None);
+}
+
+/// R17.3 with the owner's guidance on bare repositories (2026-12-03): a folder
+/// holding `HEAD`, `objects/` and `refs/` is a git directory, so its object
+/// deletes, locks and temporary objects never cross; a folder holding only
+/// `HEAD` and `objects/` is not one, and its deletes cross.
+#[test]
+fn r17_3_a_bare_repositorys_object_deletes_never_cross() {
+    let mut w = world();
+    for d in [
+        "bare",
+        "bare/objects",
+        "bare/objects/ab",
+        "bare/refs",
+        "bare/refs/heads",
+        "loose",
+        "loose/objects",
+    ] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+    w.rename(&m1(), "a", "bare/HEAD");
+    w.rename(&m1(), "b", "bare/objects/ab/cd");
+    w.rename(&m1(), "c", "bare/refs/heads/main");
+    w.rename(&m1(), "d", "loose/HEAD");
+    new_file(&mut w, &m1(), "loose/objects/x", "loose\n");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.unlink(&c, "bare/objects/ab/cd");
+    new_file(&mut w, &c, "bare/objects/ab/tmp_obj_1", "partial\n");
+    new_file(&mut w, &c, "bare/packed-refs.lock", "refs\n");
+    w.unlink(&c, "loose/objects/x");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert!(bytes_at(&w, root, "bare/objects/ab/cd").is_some(), "kept");
+    assert_eq!(bytes_at(&w, root, "bare/objects/ab/tmp_obj_1"), None);
+    assert_eq!(bytes_at(&w, root, "bare/packed-refs.lock"), None);
+    assert_eq!(bytes_at(&w, root, "loose/objects/x"), None, "no repository");
+    assert_eq!(bytes_at(&w, f, "bare/objects/ab/cd"), None, "the fork's own delete");
+    assert!(bytes_at(&w, f, "bare/packed-refs.lock").is_some(), "the fork's own");
+}
+
+/// R17.4: a lock and a temporary object never land, and the upstream's never
+/// show in a fork; each tree keeps its own.
+#[test]
+fn r17_4_locks_and_temporary_objects_never_cross() {
+    let mut w = world();
+    nested_repo(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/index.lock", "staged\n");
+    new_file(&mut w, &c, "r/.git/objects/ab/tmp_obj_1", "partial\n");
+    new_file(&mut w, &m1(), "r/.git/refs/heads/main.lock", "c1\n");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert_eq!(bytes_at(&w, root, "r/.git/index.lock"), None);
+    assert_eq!(bytes_at(&w, root, "r/.git/objects/ab/tmp_obj_1"), None);
+    assert_eq!(bytes_at(&w, f, "r/.git/refs/heads/main.lock"), None);
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/index.lock").as_deref(),
+        Some("staged\n"),
+        "the fork's own stays"
+    );
+    assert_eq!(
+        bytes_at(&w, root, "r/.git/refs/heads/main.lock").as_deref(),
+        Some("c1\n")
+    );
+}
+
+/// R17.4: git's lock renamed into place lands as the file there: over the
+/// index (an atomic save), and onto a new ref; neither lock ever lands.
+#[test]
+fn r17_4_a_lock_renamed_into_place_lands_as_the_file_there() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "old\n");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/index.lock", "new\n");
+    w.rename(&c, "r/.git/index.lock", "r/.git/index");
+    new_file(&mut w, &c, "r/.git/refs/heads/main.lock", "c1\n");
+    w.rename(&c, "r/.git/refs/heads/main.lock", "r/.git/refs/heads/main");
+    ok(&mut w);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, "r/.git/index").as_deref(), Some("new\n"));
+        assert_eq!(
+            bytes_at(&w, t, "r/.git/refs/heads/main").as_deref(),
+            Some("c1\n")
+        );
+        assert_eq!(bytes_at(&w, t, "r/.git/index.lock"), None);
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}

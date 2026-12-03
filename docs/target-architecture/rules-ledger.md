@@ -537,3 +537,42 @@ and `agentfs.group` in `info/attributes`. Which calls make a point is MODEL.md's
 - **R16.4** · approved · A fork starts from a point taken at its step. Owner, 2026-11-30: "yes, im good with this
   proposal".
   Tests: `r16_4_a_fork_starts_from_a_point_taken_at_its_step`
+
+## 12. Nested repositories
+
+The owner, 2026-12-03, asked as general guidance to approve R17 to R17.4 and to have the crossing rules also
+recognise a bare repository, a folder holding `HEAD`, `objects/` and `refs/`: "that generally sounds correct"
+(`OWNER-GUIDANCE.md`). A nested repository is a git repository inside a tree, such as a skill cloned with
+`git clone`; its `.git` holds git's objects, refs, `HEAD`, the index, and short-lived locks and temporary files.
+Which file is kept whole and how the crossing rules read a path is MODEL.md's rule 17.
+
+- **R17** · approved · Every file of a nested repository is recorded like any other file, its `.git` included:
+  each call is in the journal before it returns, each close a save. Owner, 2026-12-03: "for the love of god, i want
+  to record everything"; asked how: "Whatever delivers the fastest operations"; and, the rule shown: "that generally
+  sounds correct".
+  Tests: `r17_a_nested_repositorys_files_are_recorded_like_any_other`
+- **R17.1** · approved · A file inside a `.git`, or one `info/attributes` marks `-merge` or `binary`, is kept whole:
+  each save is one version that lands, syncs and loses whole, the upstream winning a clash, as a database's version
+  does (R16.2). It is never merged line by line. Where a file is made decides it: a file moved into a `.git` keeps its
+  lines. Owner, 2026-12-03: "that generally sounds correct". The model has no attributes; the rules' own tests show
+  `-merge` and `binary` (`crates/agentfs-rules`).
+  Tests: `r17_1_a_whole_file_lands_over_the_version_its_writer_saw`,
+  `r17_1_both_changed_a_whole_file_the_upstreams_wins_whole`, `r17_1_a_sync_keeps_the_forks_undecided_whole_file`
+- **R17.2** · approved · History records a renamed file's content before its rename: a save of the file begun before
+  the rename (or of any file under a renamed folder) is committed just ahead of the rename. The rename still returns at
+  once; history waits for the save. Owner, 2026-12-03: "that generally sounds correct". The model saves at close, so
+  its history holds this order; the library's builder is tested in `crates/agentfs-engine` (`tree_rename_order.rs`).
+  Tests: `r17_2_a_renamed_files_content_is_in_history_before_the_rename`
+- **R17.3** · approved · A delete of a file under the `objects/` of a `.git`, or of a bare repository (`HEAD`,
+  `objects/` and `refs/`), never lands in the upstream and never syncs into a fork: each tree prunes its own objects.
+  Owner, 2026-12-03: "that generally sounds correct", the bare repository included. *Design choice* (the agent's,
+  revisable): a fork's own delete there stays the fork's after a sync, as the upstream's does, so neither tree's prune
+  is undone; trees that differ only there have converged.
+  Tests: `r17_3_an_object_delete_never_crosses`, `r17_3_objects_refs_and_the_index_cross_as_any_file`,
+  `r17_3_a_bare_repositorys_object_deletes_never_cross`
+- **R17.4** · approved · A lock file (`*.lock`) anywhere in a `.git` or a bare repository (`HEAD`, `objects/` and
+  `refs/`), and a temporary file under its `objects/` (git's `tmp_*` and `git repack`'s `.tmp-*`), never lands and
+  never syncs. A fork and its upstream need not agree on them. A lock renamed onto a path that crosses lands as the
+  file there. Owner, 2026-12-03: "that generally sounds correct".
+  Tests: `r17_4_locks_and_temporary_objects_never_cross`, `r17_4_a_lock_renamed_into_place_lands_as_the_file_there`,
+  `r17_3_a_bare_repositorys_object_deletes_never_cross`

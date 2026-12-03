@@ -21,6 +21,7 @@ use crate::entries::{self, Entries, Key, Raw};
 use crate::git::{git, try_git};
 use crate::groups;
 use crate::mirror::Mirror;
+use crate::nested::{self, Crossing};
 use crate::queue::{Entry, Take, name_key};
 use crate::recording::{Kind, Target};
 use crate::service::{HistoryService, Step};
@@ -737,6 +738,11 @@ fn trees_equal_root(w: &World) -> Result<(), String> {
             ));
         }
         for p in PATHS {
+            // excuse: R17.3 each tree prunes its own objects: one side's delete stays its own
+            // excuse: R17.4 each tree keeps its own locks and temporary objects
+            if !sync_crosses(w, &w.head(TreeId::ROOT), &w.head(t), p) {
+                continue;
+            }
             let (mine, root) = (w.file(&w.head(t), p), w.file(&w.head(TreeId::ROOT), p));
             if mine != root {
                 return Err(format!(
@@ -746,6 +752,26 @@ fn trees_equal_root(w: &World) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// R17.3 and R17.4 at a sync, read from git: whether file `p` (its identity)
+/// crosses between the upstream at `up` and a fork at `ours`. Not when either
+/// holds it at a path that never crosses (a lock, a temporary object), or one
+/// that did and ended it without it ever crossing (the upstream has it unborn);
+/// nor when one side holds it live under a git directory's `objects/` and the
+/// other deleted it there (or, the upstream, never had it).
+fn sync_crosses(w: &World, up: &str, ours: &str, p: &str) -> bool {
+    let bare = w.bare_in(&[up, ours]);
+    let (u, o) = (w.file(up, p), w.file(ours, p));
+    let at = |c: &Content| c.path().map(|x| nested::crossing(x, &bare));
+    let (never, objects) = (Some(Crossing::Never), Some(Crossing::KeepsDeletes));
+    let unborn = |c: &Content| c.name.id == p && !c.name.live();
+    let ended = |c: &Content| !c.name.live() && !unborn(c);
+    !(at(&u) == never
+        || at(&o) == never
+        || (unborn(&u) && ended(&o))
+        || (at(&o) == objects && u.path().is_none())
+        || (at(&u) == objects && ended(&o)))
 }
 
 type Views = BTreeMap<TreeId, BTreeMap<String, Content>>;
@@ -1192,9 +1218,29 @@ impl Checker {
                     }
                 }
             }
+            let bare = w.bare_in(&[&l.base, u]);
+            let cross = |at: &str, f: &str| {
+                w.file(at, f)
+                    .path()
+                    .map(|p| (p.to_string(), nested::crossing(p, &bare)))
+            };
             for e in w.edits(&l.base, u) {
                 let (r, b) = (w.file(&l.result, &e.path), w.file(&l.before, &e.path));
                 let ends = |v: &Line| self.lineage.descends(&v.id, &e.token);
+                let (from, to) = (cross(&l.base, &e.path), cross(u, &e.path));
+                let never = |x: &Option<(String, Crossing)>| {
+                    x.as_ref().is_some_and(|(_, c)| *c == Crossing::Never)
+                };
+                // excuse: R17.4 a lock or a temporary object carries nothing, unless renamed where it crosses
+                if never(&to) || (never(&from) && to.is_none()) {
+                    continue;
+                }
+                // excuse: R17.3 a delete under objects/ never lands, where no other file took the path
+                if let (Some((p, Crossing::KeepsDeletes)), None) = (&from, &to)
+                    && w.lookup(u, p).is_none()
+                {
+                    continue;
+                }
                 if !lost {
                     if !r.member(&e.line).is_some_and(ends) {
                         return Err(format!(
@@ -1662,7 +1708,15 @@ impl Checker {
                 }
                 kept.extend(more);
             }
+            let before = (result != up)
+                .then(|| commit_parents(w.repo(), result).first().cloned())
+                .flatten();
             for p in PATHS {
+                // excuse: R17.3 a delete under objects/ never syncs, either side's
+                // excuse: R17.4 a lock or temporary object never syncs, either side's
+                if before.as_ref().is_some_and(|b| !sync_crosses(w, up, b, p)) {
+                    continue;
+                }
                 let (u, r) = (w.file(up, p), w.file(result, p));
                 let clash = u.path().is_some_and(|path| {
                     PATHS.iter().any(|q| {
@@ -1891,7 +1945,7 @@ impl Checker {
                 let (base, now) = (w.file(&s.before, &p), w.file(&s.after, &p));
                 save_aligned(&base, &now).map_err(|e| format!("t{} staged {p}: {e}", s.txn))?;
                 if let Some(calls) = &s.calls {
-                    appends_exact(&base, &now, calls)
+                    appends_exact(&base, &now, calls, w.kept_whole().contains(&p))
                         .map_err(|e| format!("t{} staged {p}: {e}", s.txn))?;
                 }
             }
@@ -2038,7 +2092,8 @@ impl Checker {
                     save_aligned(&base, &now)
                         .map_err(|e| format!("{commit}: save of {path}: {e}"))?;
                     if let Some(calls) = w.save_calls().get(commit) {
-                        appends_exact(&base, &now, calls)
+                        let whole = w.kept_whole().contains(path.as_str());
+                        appends_exact(&base, &now, calls, whole)
                             .map_err(|e| format!("{commit}: save of {path}: {e}"))?;
                     }
                 }
@@ -2170,11 +2225,13 @@ pub fn save_aligned(base: &Content, now: &Content) -> Result<(), String> {
 /// last line, not a new line ("foo" and an append of "bar" is one line,
 /// "foobar"). A save with any other call is a rewrite, aligned as a whole
 /// (finding 37; the owner, 2026-11-07, "2. B"), so only its bytes are checked
-/// here.
+/// here. A file kept whole (`whole`, R17.1) is one line, every save of it a
+/// version of that line: its bytes are checked, and that it is one line.
 fn appends_exact(
     base: &Content,
     now: &Content,
     calls: &[crate::recording::Write],
+    whole: bool,
 ) -> Result<(), String> {
     use crate::recording::Write;
     let k = calls
@@ -2197,6 +2254,13 @@ fn appends_exact(
             "its bytes {:?} are not its earlier calls' {b0:?} and then its appends' {tail:?}",
             now.bytes()
         ));
+    }
+    if whole {
+        // excuse: R17.1 a file kept whole is one line, whose version holds every byte
+        return match (base.lines.as_slice(), now.lines.as_slice()) {
+            ([b], [n]) if n.line == b.line && n.live() => Ok(()),
+            _ => Err(format!("a file kept whole is not one line: {:?}", now.lines)),
+        };
     }
     if k != 0 {
         return Ok(());
@@ -2398,6 +2462,7 @@ impl Checker {
                     ));
                 }
             }
+            let bare = w.bare_in(&[base, u]);
             for p in PATHS {
                 let b = w.file(&l.before, p);
                 let edits: Vec<_> = w
@@ -2406,6 +2471,15 @@ impl Checker {
                     .filter(|e| e.path == p)
                     .collect();
                 if edits.is_empty() {
+                    continue;
+                }
+                let never = |at: &str| {
+                    w.file(at, p)
+                        .path()
+                        .is_some_and(|x| nested::crossing(x, &bare) == Crossing::Never)
+                };
+                // excuse: R17.4 a lock or temporary object never lands, and one renamed where it crosses is new there
+                if never(base) || never(u) {
                     continue;
                 }
                 let unlinks = edits.iter().any(|e| e.line == b.name.line && e.gone);
