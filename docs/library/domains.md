@@ -26,6 +26,27 @@ store](engine.md#the-domains-store) says how a row is kept, and the
 the domains do not do yet is on their design pages ([target
 architecture](../target-architecture/README.md)).
 
+## Rules
+
+The Rules domain (`agentfs-rules`) places each new name of a tree, from the
+operator's `info/exclude` and `info/attributes` alone
+([trees](../trees.md#rules-and-the-untracked-area)). `RuleSet::place(path,
+kind, facts)` takes the first of these that matches: the name's directory
+is untracked; a FIFO or a socket; `-agentfs`; a pattern of `info/exclude`;
+a database group's `-shm`. Each answers `Placement::Untracked` with its
+reason. Anything else is tracked, with its form: a group's member its
+group's; a new file under a `.git` (`agentfs_contracts::paths::within_git_dir`,
+a component exactly `.git`) or one `info/attributes` marks `-merge` or
+`binary` `Form::WHOLE`; any other `Form::LINES` ([forms](forms.md)). A
+nested repository has no rule of its own: its files are placed as any
+file's ([nested repositories](../trees.md#nested-repositories)).
+
+The paths a tree holds are the kernel's `agentfs_contracts::paths::TreeName`:
+`RepoPath`'s rules with any spelling of `.git` allowed. `stored_at` says
+whether history keeps a name's entries under the name or under its key
+(`StoredAt::Named`, `StoredAt::Keyed`), and `is_dotgit` is git's own test of
+a component it refuses.
+
 ## Rows and domain events
 
 Each domain keeps its records as rows through the ports in

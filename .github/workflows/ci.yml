@@ -192,6 +192,23 @@ jobs:
       - run: ci/e2e-trees.sh
       - run: ci/e2e-trees-ordering.sh
 
+  # A git repository nested in a tree view: a commit loop and a gc, the host
+  # killed, the remote's commits laid out by the runbook's block and fsck'd.
+  nested-git:
+    name: e2e (nested git repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install # the release rust-toolchain.toml pins
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: nested-git
+      - run: ci/apt-install.sh fuse3 jq
+      - uses: ./.github/actions/pinned-git
+      - run: cargo build --locked -p agentfs-cli
+      - run: ci/e2e-nested-git.sh
+
   csi-sanity:
     name: e2e (csi-sanity against agentfs-csi)
     runs-on: ubuntu-24.04

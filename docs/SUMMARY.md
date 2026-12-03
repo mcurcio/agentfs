@@ -53,6 +53,7 @@
 - [A fork's publish is refused](runbooks/fork-refused.md)
 - [A moved directory could not be reconciled](runbooks/reconcile-failed.md)
 - [Worktree paths found by the heuristic](runbooks/worktree-heuristic.md)
+- [Restoring a nested repository](runbooks/nested-repositories.md)
 
 # How it works
 
@@ -84,7 +85,6 @@
   - [Landing approvals](target-architecture/future/landing-approvals.md)
   - [Integrator patches](target-architecture/future/integrator-patches.md)
   - [Large and binary files](target-architecture/future/large-and-binary-files.md)
-  - [Nested repositories](target-architecture/future/nested-repositories.md)
   - [Space limits](target-architecture/future/space-limits.md)
   - [Line map and renames](target-architecture/future/line-map-and-renames.md)
   - [Shared mappings](target-architecture/future/shared-mappings.md)

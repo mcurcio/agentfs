@@ -64,6 +64,28 @@ a sync shows such a group as the fork holds it, every member and only those
 (the upstream's other members of it hidden, and a removal kept), and every
 other member as the upstream holds it. No member is merged inside.
 
+**Kept whole and the crossing rules (R17.1 to R17.4).** A file kept whole
+([nested repositories](../trees.md#nested-repositories)) has an opaque value
+too, and lands, syncs and loses as a member does, file by file, with no
+group. Before their rules run, `land` and `sync` apply the crossing rules of
+a nested repository's git directory: `crossing::crossing(path, is_git_dir)`
+answers a `Crossing` for a path, pure and from the path alone, given which
+directories are bare repositories:
+
+| `Crossing` | Paths in a git directory | A landing and a sync |
+|---|---|---|
+| `Crosses` | every other path, and every path outside one | as any file |
+| `KeepsDeletes` | under `objects/` | its writes cross; its delete never lands, and a sync keeps the fork's file the upstream ended |
+| `Never` | a lock (`*.lock`) anywhere in it; `tmp_*` and `.tmp-*` under `objects/` | taken out of both sides: neither its writes nor its delete cross, a sync hides the upstream's and keeps the fork's |
+
+A git directory is the path's first component exactly `.git`
+(`agentfs_contracts::paths::within_git_dir`, the one test the Rules
+domain's kept-whole placement uses too), or a bare repository: a directory
+holding a file `HEAD`, a directory `objects/` and a directory `refs/` in
+either snapshot judged (`dirs` records it, or a live file is under it). The
+outermost wins. A lock renamed onto a path that crosses lands as a new file
+there, as git's `index.lock` onto `index`.
+
 ## Its port and its errors
 
 `Landed` is the rules' one question to history: whether the save numbered

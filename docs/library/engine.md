@@ -176,6 +176,33 @@ flags stand. The notes refs are `tree_actor::VERIFY_REF` and
 git's layout (`notes`, `note`, `note_tip`, `write_note`, the last a
 compare-and-swap of the notes ref).
 
+### Tree names and keyed entries
+
+A path a tree holds is a tree name (`agentfs_contracts::paths::TreeName`):
+`RepoPath`'s rules, each component at most 255 bytes, but any spelling of
+`.git` allowed, so a nested repository's git directory is recorded
+([nested repositories](../trees.md#nested-repositories)). Any other path
+is refused as `Error::Name` (`EINVAL`). `paths::stored_at(&name)` is the one
+judge of how history stores it: `StoredAt::Named(RepoPath)` where git
+accepts every component, `StoredAt::Keyed(TreeName)` where it refuses one
+(`paths::is_dotgit`, as git's fsck). The engine's `history::format` places
+every file entry through one function, `entry_path`: a named path under
+`files/`, `lines/` or `pieces/`, a keyed one under `keyed-files/`,
+`keyed-lines/` or `keyed-pieces/` by its path's blob id, the path in the
+keyed leaf's JSON ([trees](../trees.md#what-a-commit-holds)). Every
+history reader (replay, snapshots, checkouts, `verify_flagged`) reads keyed
+entries, and a keyed entry at a path git accepts, a named one at a path it
+refuses, a path held both ways or a key that is not its path's is
+`Error::Format`. A commit is `Agentfs-Format: envelope-4` exactly where its
+tree holds a keyed entry, else `envelope-3` where it holds pieces, else
+`envelope-2`; a release that knows only the earlier formats refuses it.
+
+A rename is built after its file's earlier saves: the builder commits each
+save of the file begun before the rename (a directory's, every file under
+it) just ahead of the rename, at its own event and date and the old name,
+and passes over it at its own record; a batch never ends between the two
+([trees](../trees.md#pending-saves)).
+
 ### Operator settings
 
 `operator_settings` reads and writes a tree volume's operator settings:
@@ -208,6 +235,13 @@ its `git` children read.
   A `remote.<name>.url` is judged by `remotes()`: `Alarms` for a mirrored
   remote's, `Push` for a left-out one's. Nothing configured is silently
   ignored.
+- `DELETED_KEYS` lists the keys tree volumes no longer have, each a
+  `DeletedKey { key, why }`: today `agentfs.nested`, since nested
+  repositories are recorded as written. `read` refuses settings that set
+  one, at any value, in the file or an include, as
+  `SettingsError::Deleted { key, why }`, naming the key as written, so a
+  mount or host exits before staging and nothing starts or stops recording
+  silently.
 - `overlay_limit()` gives `agentfs.overlayLimit`, the last value set, as a
   positive size, or `DEFAULT_OVERLAY_LIMIT` (32 MiB) unset; any other value is
   `SettingsError::BadValue { key, value, expected }`.
@@ -218,7 +252,6 @@ the first match wins:
 | Key | Capability |
 |---|---|
 | `include.path`, `includeIf.<condition>.path` | none: structure |
-| `agentfs.nested` = `exclude` (any case) | none: tree volumes build it |
 | `agentfs.overlayLimit` | none: tree volumes build it |
 | `agentfs.lfsThreshold`, `lfs.*`, `remote.<name>.lfsurl`, `remote.<name>.lfspushurl`, `remote.<name>.agentfsLfsCredentials`, `remote.<name>.agentfsMaxLfsObjectSize` | `Lfs` |
 | `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
@@ -361,8 +394,12 @@ not build (`RulesError::NotBuilt` for an `agentfs.<name>` attribute or
 `filter=lfs`, `RulesError::BadValue` for `agentfs=<value>`, each with its line).
 `place(path, kind, PathFacts { parent_untracked })` answers
 `Placement::Tracked(form)` or `Placement::Untracked(reason)` for a new name,
-the built-ins first (every tracked name, directories and links included, is
-`Form::LINES` today: [forms](forms.md)); `never_records(path)` says whether `-agentfs` marks it.
+the built-ins first: a new file under a `.git` (`paths::within_git_dir`) or
+one `info/attributes` marks `-merge` or `binary` is `Form::WHOLE`, a group's
+member its group's form, every other tracked name, directories and links
+included, `Form::LINES` ([forms](forms.md)). The order is: an untracked
+parent, a FIFO or socket, `-agentfs`, `info/exclude`, a group's `-shm`,
+then tracked; `never_records(path)` says whether `-agentfs` marks it.
 `OperatorRules` is the operator layer alone: `ignored(path, is_dir)` gives the
 `info/exclude` pattern that excludes a new path and `attributes(path)` what
 `info/attributes` sets ([trees](../trees.md#rules-and-the-untracked-area)).
@@ -374,7 +411,7 @@ fails the open with `Error::Rules` (`EINVAL`). `TreeActor::rules()`,
 that makes a name (`write_open` with a create, `mkdir`, `symlink`,
 `first_link`, and `rename` onto a name with no entry) refuses one the rules
 place untracked with `Error::Untracked { path, reason }` (`EXDEV`), before
-anything is journaled; a name that is not git-safe is refused first, as
+anything is journaled; a path that is no tree name is refused first, as
 `Error::Name`. A name the rules track keeps the form they answered for its
 life: the shape holds it per object, a create, a first link and a replace
 record it (skipped where it is `Form::LINES`, so their bytes are today's),

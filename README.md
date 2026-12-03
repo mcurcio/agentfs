@@ -78,8 +78,9 @@ On every launcher:
   with its recorded owner and mode, checked by the kernel.
 - **Git idioms for rules.** The operator's `$GIT_DIR/info/exclude` and
   `info/attributes` decide what is recorded; nested repositories are
-  excluded ([tree views](docs/trees.md#rules-and-the-untracked-area),
-  [recording](docs/recording.md#which-paths-are-recorded)).
+  recorded as written, their `.git` included
+  ([tree views](docs/trees.md#rules-and-the-untracked-area),
+  [nested repositories](docs/trees.md#nested-repositories)).
 - **Kubernetes and Docker.** A privileged native sidecar, Docker and
   Compose examples, and a CSI driver that gives unprivileged pods agentfs
   volumes as claims; kustomize bases and Helm charts.

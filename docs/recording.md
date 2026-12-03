@@ -335,6 +335,11 @@ global can leak in. libgit2 cannot do this: it always loads every working-tree
 
 ## Nested repositories
 
+This section is the recording engine's. Tree views record a nested
+repository as it is written, its `.git` included, with no setting:
+`agentfs.nested` is deleted there and refuses the mount
+([trees](trees.md#nested-repositories)).
+
 A directory is a nested repository if it contains a `.git` directory; a `.git`
 file or symlink that points to a git directory inside the tree; or a git
 directory itself (the layout of a bare repository, or any mark of one still

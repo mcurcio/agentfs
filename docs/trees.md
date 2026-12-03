@@ -131,10 +131,14 @@ the directory of the file naming it, as git does) is checked:
   `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs` and `other` (a
   remote's `fetch`, `push` and `mirror` among them). The `agentfs.not_built`
   gauge counts them by `capability` ([telemetry](telemetry.md)), the
-  standing alarm for a setting that does nothing yet. `agentfs.nested =
-  exclude` is built and not listed, and so are `agentfs.overlayLimit` (the
-  lag gate's overlay limit, below: a value that is not a positive size exits
-  1 before the volume is staged) and the remote keys tree volumes push with;
+  standing alarm for a setting that does nothing yet. `agentfs.overlayLimit`
+  (the lag gate's overlay limit, below: a value that is not a positive size
+  exits 1 before the volume is staged) and the remote keys tree volumes push
+  with are built and not listed;
+- `agentfs.nested`, at any value, exits 1 before the volume is staged,
+  naming the key: it is deleted, since tree volumes record nested
+  repositories as written ([nested repositories](#nested-repositories)), and
+  an operator keeps paths out with `info/exclude` or `-agentfs`;
 - each `[remote "<name>"]` with a `url` is mirrored: the volume's history is
   pushed there in the background, never delaying a save
   ([remotes](remotes.md#tree-volumes)). A remote that cannot be pushed to is
@@ -550,8 +554,23 @@ releases began, in the order they began. While a save is pending:
 | an open by the file's own client, read-only or for writing | no | the file as that client's pending saves leave it: each save's own calls and the page-write pieces it takes, replayed on the saved bytes in close order. Another open's unsaved calls are not in it. A write-open's own save replays its calls on the saved head. One pending save whose base did not move and with no page write is its open's view, at no cost. Two or more, a moved base or page writes are folded at each such open: the actor's lock is held only to take a snapshot (the saved map, the saves' call counts, the file's page writes, a reader of the journal), and the saves' calls are read back and replayed with the lock released, so other views and the volume's other calls do not wait. The opening view does: it has one request thread, so its other requests wait for the fold, about a second for a million appends. A read-only open reads the file as of its snapshot; a write-open is recorded in the snapshot's hold and gets its view in a second hold, with any page write of the file made meanwhile on it |
 | an open by another client of the tree | no | the saved content |
 | a second close of the file | no | begun and answered at once; its save lands after the earlier one, so a file's saves land in the order its closes began. A client's end saves its open of the file after every save of it begun before the end |
-| a rename of the file | no | the file keeps its object, and the save lands at the new name |
+| a rename of the file | no | the file keeps its object, and the save lands at the new name; history commits the save before the rename, at the old name (below) |
 | an unlink of it, a rename onto it, a move from the untracked area onto it, a move of it out of the tree, a path `truncate(2)` of it, a time set (`utimensat(2)`) of it | **yes** | the call is retried from the save worker once every save of the file begun before the call has landed or failed. History holds those saves, then the delete. For every call but a move out, a save of the file begun after the call does not hold its retry: it lands after the call, so a client that keeps closing the file never keeps the call waiting. A time set is made after the landing of the saves it waited for; a save begun after it lands later and moves the modification time again. A move out of the tree waits for every save of the file, one begun after its refusal too, and copies the landed content into the area: the moved-out file carries every close answered before the move, and no save lands on the tree's file after its name is gone. A client that keeps closing the file keeps a move out of it waiting |
+
+**History builds a rename after its file's earlier saves.** History shows
+the calls in the order they were made, though a rename returns before the
+save it follows lands. Each save of the file begun before the rename (for a
+directory's rename, of every file under it) is committed just ahead of the
+rename's commit, at its own event and date and at the file's old name, and
+passed over where its own record comes. So git's lock-then-rename
+(`index.lock` written, closed and renamed onto `index`) reads in history as
+the lock's save, then the rename (`git log --name-status`: `A index.lock`,
+then `R index.lock -> index`): no commit shows a file under its new name
+without the content it was renamed with. A batch never ends between such a
+save and its rename; one that reaches the rename before the save's record is
+durable ends just before the rename, and the builder goes on at the next
+record appended, never on a timer. The `atomic_save` release figure times
+the loop ([performance](performance.md#tree-views-release-build)).
 
 Takes, syncs and landings treat a pending save as an open file: one that touches
 it waits for the save's built event, and one that does not lands meanwhile.
@@ -694,8 +713,8 @@ identity. See [library/engine.md](library/engine.md).
 ## What a commit holds
 
 Each commit (`Agentfs-Format: envelope-2`; `envelope-3` where its tree holds a
-member, below) keeps three entries per file or link and one per directory, in
-two levels of hashed folders:
+member, `envelope-4` where it holds a keyed entry, below) keeps three entries
+per file or link and one per directory, in two levels of hashed folders:
 
 ```text
 files/<aa>/<bb>/<path>      the file's bytes, a link's target
@@ -754,6 +773,37 @@ leaf's length:
 p=$(printf %s state.db | git hash-object --stdin)
 git archive <commit> "pieces/${p:0:2}/${p:2:2}/state.db" | tar -xO | head -c <length> > state.db
 ```
+
+A file kept whole ([nested repositories](#nested-repositories)) has its
+`files/` entry as any file, one blob per version, and a leaf of four
+elements: `[identity, {"version": e, "history": [...]}, meta, {"whole": {}}]`.
+An `envelope-2` or `envelope-3` reader refuses the fourth element; it never
+misreads it.
+
+**Keyed entries.** Git refuses a tree entry named `.git` in any spelling
+(`.GIT`, `git~1`, `.git.`: `agentfs_contracts::paths::is_dotgit`, as git's
+fsck), so a file whose path has such a component (a nested repository's
+own files) keeps its entries under its path's key, as a directory's record
+does, in top folders of their own:
+
+```text
+keyed-files/<aa>/<bb>/<key>    the file's bytes, a link's target, in git's mode
+keyed-lines/<aa>/<bb>/<key>    JSON {"path": <path>, "leaf": [identity, value, meta, ...]}: the leaf, with its path
+keyed-pieces/<aa>/<bb>/<key>/<i>   a member's pieces, where a member's path is keyed
+```
+
+`key` is the whole `git hash-object --stdin` of the path and `aa`, `bb` its
+first four digits. Only the `keyed-lines/` leaf holds the path; its other
+entries are found by the same key. A path is held one way only: a keyed
+entry for a path git accepts, a named entry for one it refuses, a path in
+both `lines/` and `keyed-lines/`, or a key that is not its path's, is a
+format error on read. So history passes a remote's `git fsck`, and every
+reader (replay, takes, checkouts) reads the path from the JSON. Every commit
+whose tree holds a keyed entry is `Agentfs-Format: envelope-4`, which an
+`envelope-2` or `envelope-3` reader refuses; it may hold members too. A
+private checkout holds the keyed files under `keyed-files/<aa>/<bb>/<key>`.
+[runbooks/nested-repositories.md](runbooks/nested-repositories.md) lays a
+commit's files out with `git` alone.
 
 A directory step is a commit like a save: `Mkdir by <writer>`, `Rmdir by
 <writer>`, `Symlink by <writer>`, and `Meta by <writer>` for a chmod or chown. A
@@ -1175,6 +1225,8 @@ the private checkouts copied, the checked-out files' maps rebased onto them
 - A save is visible to every view once it lands, before it is built, and to its
   own client from its release ([pending saves](#pending-saves)). Git's refs,
   commits and checkouts show only what is built.
+- A rename is built after its file's earlier saves, each committed just
+  ahead of it ([pending saves](#pending-saves)).
 - Takes are decided on built history, off the actor's lock (below, "Takes").
 - A commit is dated by its step's record, in `+0000`. A replay after a crash may
   make other objects for steps nothing had seen built.
@@ -1511,17 +1563,18 @@ untracked directory is named once, not walked. To record such a file, move it
 out of the mount and back in. A new name is placed by the first of these that matches:
 
 1. Its directory is untracked: everything under it is too.
-2. A `.git` component: a nested repository's own files.
-3. A FIFO or a socket: `mkfifo`, and a unix socket's `bind`, make it in the
-   area.
-4. `-agentfs` in `info/attributes`: never recorded.
-5. Inside a nested repository: a directory above the name, other than the
-   tree's root, holds a `.git` entry.
-6. Excluded by `info/exclude`: the last matching pattern wins, matching is
+2. A FIFO or a socket: `mkfifo`, and a unix socket's `bind`, make it in the
+   area (git's fsmonitor socket among them).
+3. `-agentfs` in `info/attributes`: never recorded.
+4. Excluded by `info/exclude`: the last matching pattern wins, matching is
    case-sensitive, and once a directory is excluded nothing beneath it is
    re-included.
+5. A database group's `-shm`: rebuilt, never recorded; the group's other
+   files are its members ([members and points](#members-and-points)).
 
-Anything else is recorded. A rule tree volumes do not build refuses the
+Anything else is recorded: a new file under a `.git`, or one
+`info/attributes` marks `-merge` or `binary`, kept whole, and any other as
+lines ([nested repositories](#nested-repositories)). A rule tree volumes do not build refuses the
 volume when it opens, naming the line, before anything is written: any
 `agentfs.<name>` attribute, `filter=lfs`, and `agentfs=<value>`. Other git
 attributes are accepted and change nothing.
@@ -1557,9 +1610,9 @@ tracked directory that holds untracked entries is not empty, so `rmdir`, and a
 directory's rename onto it, answer `ENOTEMPTY`; renaming it moves its untracked entries with it. Moves
 and links between the halves are under "Moves across the halves" below.
 
-**Nested repositories.** `git init repo` in a view records the directory
-`repo`; `repo/.git` and every file made inside `repo` afterwards are untracked,
-so the repository works and its files stay out of the tree's history.
+**Nested repositories** are recorded as written, their `.git` included
+([nested repositories](#nested-repositories)): `.git/` in `info/exclude`
+keeps a repository's working files and leaves its git directory untracked.
 
 **Forks.** A new fork's untracked area starts as a copy of its upstream's,
 taken when the fork is made:
@@ -1640,6 +1693,66 @@ The costs:
 - A file moved out of the tree ends its write-opens as an unlink does: what
   they had not saved is dropped (`tree OrphanDropped` on stderr).
 
+## Nested repositories
+
+A git repository inside a tree (a `git clone`, a `git init`, a bare
+repository such as a program's checkpoints) is recorded as it is written,
+its `.git` included. Every file of it is an ordinary tracked file: each
+call journaled before it returns, each close a save, each rename built
+after the file's earlier saves ([pending saves](#pending-saves)). git writes
+its objects before the refs and the index that name them, so every history
+commit holds a repository whose refs, `HEAD`, `packed-refs` and index name
+objects that commit holds; `git fsck --full` of any commit laid out after
+the repository's `git init` is clean. A reflog, which git appends in place
+before it renames the ref, may name one more commit than its ref.
+
+Nothing about it is a setting. `agentfs.nested` is deleted: a config that
+sets it, at any value, refuses the mount and names the key
+([operator settings](#operator-settings)). To record less, an operator
+names paths in `info/exclude` (`.git/` keeps the working files and leaves
+each git directory untracked; `node_modules/` keeps a clone's installs out)
+or marks them `-agentfs`, as for any other path. A clone's own
+`.gitignore` is ordinary content and decides nothing.
+
+**Stored under keys.** Git refuses a tree entry named `.git`, so the
+entries of each file under one are keyed entries
+([what a commit holds](#what-a-commit-holds)), and a commit holding one is
+`envelope-4`. History passes a remote's `git fsck`. `restore` is not built
+on tree volumes: [runbooks/nested-repositories.md](runbooks/nested-repositories.md)
+lays a repository out of any commit with `git` alone, and
+`ci/e2e-nested-git.sh` runs it on a remote's commits after a kill.
+
+**Kept whole.** A new file under a `.git` (a component exactly `.git`, as
+git names its directory on Linux), or one `info/attributes` marks `-merge`
+or `binary` (a bare repository's files, a binary file), is kept whole: one
+blob per version in `files/` (`keyed-files/` under a `.git`), its leaf
+`[identity, value, meta, {"whole": {}}]` with an opaque value, as a
+database member's is. It is never aligned by lines: a landing, a sync or a
+collision takes one side's bytes, never a merge of lines, and a loss is a
+collision of kind `Opaque` naming both versions. A file keeps the form it
+was made with: `index.lock` renamed onto `index` is the lock's file, kept
+whole; a file renamed into a `.git` keeps its lines; a file already tracked
+stays as it is when `info/attributes` changes.
+
+**The crossing rules.** Between a fork and its upstream, a nested
+repository's git directory crosses file by file, except:
+
+| Path in a git directory | Its writes | Its delete |
+|---|---|---|
+| under `objects/` (loose objects, packs, `info/`) | land and sync | never lands or syncs: each tree prunes its own |
+| a lock (`*.lock`) anywhere in it, a temporary object (`objects/**/tmp_*`, `objects/**/.tmp-*`) | never land or sync | never lands or syncs |
+| anything else (refs, `HEAD`, `packed-refs`, the index, `config`, logs) | land and sync, won or lost whole | lands and syncs |
+
+Objects are immutable and named by their content, so the two trees' objects
+union safely. A lock or a temporary object is one process's, in one tree. A
+lock renamed onto a path that crosses lands as a new file there. A git
+directory is a `.git` or a bare repository: a directory holding a file
+`HEAD`, a directory `objects/` and a directory `refs/` in the snapshot
+judged (the base or the change for a landing, either side for a sync). Two
+clients in different views committing in one repository stay consistent,
+since git's locks order them in each tree and a contested ref is won or
+lost whole; a reflog may land out of order between them.
+
 ## Recovery
 
 On a stopped actor, preserve the state, fix the I/O or space problem and reopen. On
@@ -1651,9 +1764,9 @@ Nothing truncates journal records or resets history as repair.
 
 What the tree views do not support:
 
-- **Git-safe UTF-8 names only** in the tree, each component at most 255 bytes,
-  and UTF-8 link targets. A `.git` name lives in the untracked area; git's
-  other spellings of it (`.GIT`, `git~1`) answer `EINVAL`. Hard links to a
+- **UTF-8 names only** in the tree, each component at most 255 bytes, and
+  UTF-8 link targets; a `.git` in any spelling is recorded as a keyed entry
+  ([what a commit holds](#what-a-commit-holds)). Hard links to a
   tracked file past an anonymous file's first answer `EPERM`; devices answer
   `EPERM`; FIFOs and sockets are untracked; extended attributes and ACLs are
   not supported.
@@ -1665,8 +1778,9 @@ What the tree views do not support:
   `EOPNOTSUPP`, so the `O_TMPFILE`, `fchmod`, `linkat` pattern fails at the
   `fchmod`. An `O_TMPFILE` file made in a set-group-ID directory keeps the
   caller's group, and `linkat` keeps it.
-- **Rules not built.** Only `-agentfs` and `info/exclude` decide; other
-  `agentfs.*` attributes, LFS, `agentfs.nested`, `respectTreeRules` and
+- **Rules not built.** Only `-agentfs`, `-merge` and `binary`, the
+  database group attributes and `info/exclude` decide; other `agentfs.*`
+  attributes, LFS, `respectTreeRules` and
   extended attributes on untracked files are not built. A lookup that misses
   and each create cost an `lstat` in the area, plus one per directory above
   the name.
@@ -1713,6 +1827,21 @@ What the tree views do not support:
   replay saves each close before it returns and settles after every call,
   because its invariants read git after each one; `tree_pending_saves.rs` and
   `e2e-tree-pending-saves.sh` cover pending saves instead.
+- **Nested repositories cost history.** Each loose object, lock or index
+  refresh is about three history commits (about twenty for a small `git
+  commit`), and history keeps every version of every git file: each repack
+  adds the repository again, and nothing prunes. Build outputs inside a
+  clone (`node_modules/`, `.venv/`, `target/`) are recorded unless
+  `info/exclude` names them: a large install can reach the 120 s lag gate
+  and hold the tree's creates ([history trails the
+  files](#history-trails-the-files)). A power cut loses what came after the
+  last `fsync`, FSYNCDIR or built batch; git rarely fsyncs, so recent git
+  commits can go, never half of one. In a fork, `git gc --prune=now` can
+  prune an object that a ref landed later names (git's default two-week
+  expiry keeps it). `git clone --local` fails, since a hard link answers
+  `EPERM`; a clone of a local path without `--local` falls back to copying.
+  A nested repository is not pushed to its own `origin` or shown as a
+  submodule: it is the tree's files, in the volume's history.
 - **A restart copies every checkout.** Each start writes the private checkouts
   of the built point whole, so its time grows with the tree (38 to 39 s for
   100,000 files in one local run).
@@ -1748,6 +1877,10 @@ jobs in [development.md](development.md); the method is in
   immediate reopen; directories, modes, a moved directory and an executable
   script through a view, owners (chown, chgrp, a set-group-ID directory), links
   and times (`touch` makes no commit), and their history (`trees-posix.py`).
+- `e2e-nested-git.sh`: a nested repository's `git commit` loop and `git gc`
+  through a mount pushed to a remote, the host killed, and the remote's last
+  and mid-loop commits laid out by the runbook's block, each `git fsck
+  --full` clean and its log a prefix of the loop's.
 - `e2e-tree-conformance.sh`: fixed model cases and byte calls against a plain Linux
   file.
 - `e2e-tree-replay.sh`: the model's in-scope scenarios replayed on a fresh model, the

@@ -9,9 +9,13 @@ does not re-export it, so it is not part of the library's consumer API
 ([the library](agentfs.md)). [Architecture](../architecture.md#agentfs-forms)
 maps every module.
 
-Every tracked file today has one form, `Form::LINES`: recorded at the last
+Most tracked files have one form, `Form::LINES`: recorded at the last
 close of a write-open (`When::Close`) and kept as lines, a blob and a line map
-(`Keep::Lines`). A database group's member has a second, recorded at its
+(`Keep::Lines`). A file under a nested repository's `.git`, or one
+`info/attributes` marks `-merge` or `binary`, has `Form::WHOLE`: recorded at
+the same close and kept whole (`Keep::Whole`), one blob per version and an
+opaque value, never aligned by lines
+([nested repositories](../trees.md#nested-repositories)). A database group's member has a third, recorded at its
 group's points (`When::Points`) and kept as pieces (`Keep::Pieces`): Rules
 place it for `agentfs.commit=fsync` and `agentfs.group`, and the engine
 records its points, and the views serve a member from the tree's untracked
@@ -26,9 +30,9 @@ answers it:
 
 | Type | What it is |
 |---|---|
-| `Form { when, keep }` | A tracked file's form. `Form::LINES` is every tracked file's, directories' and links' |
+| `Form { when, keep }` | A tracked file's form. `Form::LINES` is directories', links' and every file's Rules do not place otherwise; `Form::WHOLE` (`Close`, `Whole`) a file kept whole's |
 | `When` | When a step records the file: `Close`, at the last close of a write-open; `Points(Group)`, at its group's points |
-| `Keep` | How history keeps it: `Lines`, or `Pieces` |
+| `Keep` | How history keeps it: `Lines`, `Whole` or `Pieces` |
 | `Group`, `GroupKind`, `Role` | A group's kind (`Sqlite`: the database, `-wal`, `-journal`, `-mj*`; `One`: the file alone) and `GroupKind::role(main, path)`, a name's part in the group whose main file is `main` (`-shm` is none) |
 | `Serving` | Where a name's bytes live between steps: `Journal` (close-to-open, through the journal), `Untracked` (the tree's untracked area) or `Reported` (a member: a file of the untracked area whose calls the view reports) |
 
@@ -161,7 +165,7 @@ An append fails with a `RecordError`: `Stopped`, `TooLarge` or `Io`, an
 ## The stores
 
 `Store` is how history keeps a file, one implementation per `Keep`: `Lines`,
-every tracked file's, and `Pieces`, a member's. `Stores` is the one dispatch: `store(keep)` for a
+most tracked files', `Whole`, a file kept whole's, and `Pieces`, a member's. `Stores` is the one dispatch: `store(keep)` for a
 value's or a form's store, `of_value` for the store of a decided value's
 kind, `remove_gone` for a name gone from a tree (every store removes its
 entries for it) and `check_out`, every store's files of a commit. A store
@@ -187,6 +191,15 @@ checks `files/` out whole, reads a file's blob back, and assembles a take's
 file with `agentfs_lines::pieces`. Its `extent` is the written ranges as they
 are.
 
+`Whole` keeps a file as one blob per version at its name in `files/`
+(`keyed-files/` for a path git refuses: the engine places every entry) and
+an opaque value, each save a version written over the last, as a member's
+is. It never diffs or aligns. It reads a file's blob back, checks out
+nothing of its own (the lines store checks `files/` out whole, these files
+in it), and `assemble` gives the decided version as the one source that
+holds it, its bytes whole in one part: a landing, a sync or a collision
+takes one side's bytes. A version no source holds is `Format`.
+
 `Pieces` keeps a member as pieces of `PIECE` (4096) bytes at fixed offsets,
 each a blob at `pieces/<aa>/<bb>/<path>/<i>`, `<i>` the index as eight hex
 digits in four folders (`00/00/63/ff`), and an opaque value: each step a
@@ -205,7 +218,7 @@ before its pieces.
 
 A `FileValue` is a file's value: the landing value the rules judge
 (`landing()`, an `agentfs_referee::Value`) and the store's own record
-(`Kept`: none for lines, the length for pieces), both private inside; only
+(`Kept`: none for lines or whole, the length for pieces), both private inside; only
 the forms crate makes a `Kept`. `FileValue::taken` makes one from a take's
 decided value, kept by the store of the value's kind; an opaque value is
 refused (`OtherStore`), as its record holds the length the value does not:
@@ -214,7 +227,11 @@ refused (`OtherStore`), as its record holds the length the value does not:
 `keep::leaf` is the one codec of a file's `lines/` leaf for every store:
 `[identity, line map, meta]` for lines, today's bytes; a member's is
 `[identity, opaque value, meta, {"pieces": {"piece": 4096, "length": n}}]`,
-another piece size refused.
+another piece size refused; a file kept whole's
+`[identity, opaque value, meta, {"whole": {}}]`. A path git refuses has its
+leaf wrapped by the engine as `{"path": ..., "leaf": ...}` under
+`keyed-lines/` ([trees](../trees.md#what-a-commit-holds)); the leaf inside
+is byte for byte the codec's.
 
 The engine implements the ports in `tree_actor/history/ports.rs`, the one
 engine source that names the line maps' alignment and versions:
@@ -263,6 +280,9 @@ it. What else it costs depends on what it is:
 | a trigger that needs a new kind of step | a new `Due` arm, in the actor, the journal, history's check and the commit message |
 
 A form never changes for a file once placed: a change of the attributes
-applies to new names only, and a rename across forms is refused (`EXDEV`),
-as across the untracked area. Every store's leaf keeps the name `lines/`.
+applies to new names only. A member moves only onto a member's name,
+and only a member moves there (`EXDEV` otherwise, as across the untracked
+area); a file of lines or kept
+whole keeps its form under any name, so git's `index.lock` renamed onto
+`index` stays whole. Every store's leaf keeps the name `lines/`.
 

@@ -520,7 +520,7 @@ them to where they run. The CI jobs are described above.
 | Any user: root and uid 10000 write with normal permission semantics | `ci/e2e-trees-tracer.sh` and the Docker examples (uid 10000 in a container); the kind jobs, in a pod |
 | The history is invisible: no history, journal, state or credential is reachable through the mount | the kind jobs and the Docker examples, where only the agentfs container mounts the state area; `launcher_mount.rs` (a mount point inside the state area is refused) |
 | Rules: ignores apply only to new paths, a tracked file stays recorded, tracked rule files cannot turn recording off | the unit tests of `agentfs-rules` and `rules.rs`; `ci/e2e-trees.sh`, with operator rules in `info/exclude` |
-| Nested repositories: a clone, a bare clone and `git init` at the root behave as documented, and nesting deletes nothing from history | the unit tests of `agentfs-rules` (names inside a nested repository stay untracked); not tested through a mount or a front |
+| Nested repositories: a clone, a bare clone and `git init` at the root behave as documented, and nesting deletes nothing from history | on tree views, the unit tests of `agentfs-rules` (a nested repository's files tracked, kept whole under a `.git`), the engine's `tree_keyed.rs` and `tree_rename_order.rs`, and `ci/e2e-nested-git.sh` (workflow `ci`): a `git commit` loop and a `git gc` through a mount, the host killed, the remote's commits laid out by the runbook and fsck'd |
 | Remotes: interval pushes reach two remotes, and an unreachable remote, a refused push and a non-fast-forward each raise an alarm while the filesystem keeps working | the unit tests of `push.rs`, `cli_push.rs`, the `crash` job's diverged remote |
 | Pre-commit checks: a path git's fsck or a remote limit would refuse is not recorded, and raises an alarm | the unit tests of `checks.rs` (the recording engine) |
 | Shared repositories: two volumes push on their own refs without contending, a rival writer is detected as divergence, identities follow the templates | the unit tests of `push.rs`, `crates/agentfs-cli/tests/cli/cli_identity.rs` |
@@ -558,6 +558,12 @@ evidence. CI scripts judge the build:
 
 - `e2e-trees.sh` and `e2e-trees-ordering.sh` (workflow `ci`): recording,
   objects, the anonymous first link, immediate reopen.
+- `e2e-nested-git.sh` (workflow `ci`, job `nested-git`): a nested
+  repository's commit loop and `git gc` through a mount pushed to a
+  `file://` remote, the host killed, and the remote's last and mid-loop
+  commits laid out by
+  [runbooks/nested-repositories.md](runbooks/nested-repositories.md)'s
+  block, each `git fsck --full` clean and its log a prefix of the loop's.
 - `e2e-tree-conformance.sh`: fixed model cases and byte calls against a
   plain Linux file.
 - `phase1-replay` and `e2e-tree-replay.sh`: the model's in-scope scenarios
