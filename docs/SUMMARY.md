@@ -84,6 +84,7 @@
   - [Landing approvals](target-architecture/future/landing-approvals.md)
   - [Integrator patches](target-architecture/future/integrator-patches.md)
   - [Large and binary files](target-architecture/future/large-and-binary-files.md)
+  - [Nested repositories](target-architecture/future/nested-repositories.md)
   - [Space limits](target-architecture/future/space-limits.md)
   - [Line map and renames](target-architecture/future/line-map-and-renames.md)
   - [Shared mappings](target-architecture/future/shared-mappings.md)
