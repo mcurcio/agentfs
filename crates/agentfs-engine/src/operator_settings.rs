@@ -151,7 +151,29 @@ pub enum SettingsError {
         value: String,
         expected: &'static str,
     },
+    /// A key tree volumes no longer have ([`DELETED_KEYS`]), set at any
+    /// value: the mount is refused, naming the key as written.
+    #[error("operator settings: {key} is deleted: {why}")]
+    Deleted { key: String, why: &'static str },
 }
+
+/// A key tree volumes no longer have. A config that sets it refuses to
+/// mount, naming the key, so nothing starts or stops recording silently
+/// (docs/configuration.md, "Tree volumes: the operator settings file").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletedKey {
+    /// Lower-cased, as libgit2 reports it.
+    pub key: &'static str,
+    /// What the operator does instead: one plain sentence.
+    pub why: &'static str,
+}
+
+/// Every deleted key: the one table [`OperatorSettings::deleted`] reads.
+pub const DELETED_KEYS: &[DeletedKey] = &[DeletedKey {
+    key: "agentfs.nested",
+    why: "tree volumes record nested repositories like any other files; name paths in \
+          info/exclude or mark them -agentfs in info/attributes to keep them out",
+}];
 
 /// The settings `<state>/config` holds, its includes followed. Only
 /// [`OperatorSettings::read`] makes one.
@@ -299,6 +321,29 @@ impl OperatorSettings {
             .rev()
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, value)| value.clone())
+    }
+
+    /// Refuses settings that set a deleted key ([`DELETED_KEYS`]), whatever
+    /// its value: the first such entry in file order, includes resolved in
+    /// place. Checked at every mount and host before the volume is staged,
+    /// beside [`Self::overlay_limit`].
+    ///
+    /// # Errors
+    ///
+    /// [`SettingsError::Deleted`], naming the key as written.
+    pub fn deleted(&self) -> Result<(), SettingsError> {
+        for (key, _) in &self.entries {
+            if let Some(deleted) = DELETED_KEYS
+                .iter()
+                .find(|deleted| key.eq_ignore_ascii_case(deleted.key))
+            {
+                return Err(SettingsError::Deleted {
+                    key: key.clone(),
+                    why: deleted.why,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// `agentfs.overlayLimit`, the last value set (git's rule): a positive
@@ -702,6 +747,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(FILE), text).unwrap();
         OperatorSettings::read(dir.path()).unwrap()
+    }
+
+    /// A deleted key is refused at any value, named as written; settings
+    /// without one pass.
+    #[test]
+    fn a_deleted_key_is_refused_at_any_value() {
+        for value in ["exclude", "working-tree", "x"] {
+            let refused = settings_of(&format!("[agentfs]\n\tnested = {value}\n"))
+                .deleted()
+                .expect_err("refused");
+            assert!(
+                matches!(&refused, SettingsError::Deleted { key, .. } if key == "agentfs.nested"),
+                "{refused}"
+            );
+            assert!(refused.to_string().contains("agentfs.nested"), "{refused}");
+        }
+        assert!(
+            settings_of("[agentfs]\n\toverlayLimit = 1m\n")
+                .deleted()
+                .is_ok()
+        );
     }
 
     #[test]

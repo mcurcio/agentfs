@@ -15,6 +15,7 @@
 extern crate alloc;
 
 mod ancestry;
+pub mod crossing;
 mod entries;
 mod names;
 mod placing;

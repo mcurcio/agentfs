@@ -120,6 +120,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root, `no_std` outside its tests: the rules' error (`Error`: `Format`, `Ancestry`, `Lines`), a tree as the rules read it (`Snapshot`, `File`) and their plans (`Decision`, `Collision`, `Synced`); `land` composes verdicts, names, entries, placing and whole into a decision; `sync` keeps a fork's undecided versions and records; `touches` gives a step's lock keys; `consulted` the keys a landing reads |
 | `ancestry.rs` | The one ancestry walk (`descends`) over names and lines alike, and the one union of line ancestries; an ancestry that is not a forest (`Broken`) |
+| `crossing.rs` | The crossing rules of a nested repository's git directory (`crossing`, `Crossing`): a delete under `objects/` never lands or syncs, a lock or a temporary object never crosses, every other path crosses |
 | `entries.rs` | Directories, metadata and links (rules 13 to 15): a landing's metadata and directory losses (`metadata`, `directory-not-empty`, `directory-gone`) and the directory keys it reads, and a sync's directories with the fork's undecided ones and those its entries need kept |
 | `names.rs` | Names: a landing's name onto a path a live upstream file holds (R11.2), and a sync's names with the fork's undecided ones kept |
 | `placing.rs` | Where versions go in a file's lines: a landing's applying lines and its joins (R10.4, R10.8), a sync's undecided lines (R10.6, R10.9) |

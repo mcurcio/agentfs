@@ -73,6 +73,17 @@ impl From<RepoPath> for String {
 }
 
 fn validate(path: &str) -> Result<(), PathError> {
+    check(path, true)
+}
+
+/// Every rule of [`validate`] but the `.git` one: [`TreeName`]'s.
+fn validate_shape(path: &str) -> Result<(), PathError> {
+    check(path, false)
+}
+
+/// A path's rules, component by component in order, so the first bad
+/// component names the error; `.git` spellings refused when `dotgit`.
+fn check(path: &str, dotgit: bool) -> Result<(), PathError> {
     if path.is_empty() {
         return Err(PathError::Empty);
     }
@@ -86,7 +97,7 @@ fn validate(path: &str) -> Result<(), PathError> {
         if matches!(component, "" | "." | "..") {
             return Err(PathError::BadComponent(path.to_owned()));
         }
-        if is_dotgit(component) {
+        if dotgit && is_dotgit(component) {
             return Err(PathError::DotGit(path.to_owned()));
         }
     }
@@ -106,6 +117,112 @@ pub fn is_dotgit(component: &str) -> bool {
         let trimmed = stripped.trim_end_matches([' ', '.']).to_ascii_lowercase();
         trimmed == ".git" || trimmed == "git~1"
     })
+}
+
+/// A path a tree view may hold: [`RepoPath`]'s rules, but a component git
+/// treats as `.git` (any spelling [`is_dotgit`] knows) is allowed. A tree
+/// records every file of a nested repository, its `.git` included
+/// (docs/trees.md, "What a commit holds"); where history keeps such a path is
+/// [`stored_at`]'s answer. Serialized as its text, validated on the way in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TreeName(String);
+
+impl TreeName {
+    /// A tree path: not empty, relative, no NUL, no empty, `.` or `..`
+    /// component. Never [`PathError::DotGit`].
+    ///
+    /// # Errors
+    ///
+    /// [`PathError::Empty`], [`PathError::Absolute`], [`PathError::Nul`],
+    /// [`PathError::BadComponent`].
+    pub fn new(path: impl Into<String>) -> Result<Self, PathError> {
+        let path = path.into();
+        validate_shape(&path)?;
+        Ok(Self(path))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The path's components, root first.
+    pub fn components(&self) -> impl Iterator<Item = &str> {
+        self.0.split('/')
+    }
+
+    /// Final component.
+    pub fn file_name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+}
+
+impl From<RepoPath> for TreeName {
+    /// Every path git accepts is a tree path.
+    fn from(value: RepoPath) -> Self {
+        Self(value.0)
+    }
+}
+
+impl fmt::Display for TreeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for TreeName {
+    type Error = PathError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<TreeName> for String {
+    fn from(value: TreeName) -> Self {
+        value.0
+    }
+}
+
+/// Where history keeps a tree path's entries (docs/trees.md, "What a commit
+/// holds"): under the path itself where git accepts every component, else
+/// keyed, as `dirs/` keys a directory, with the path in the entry's JSON.
+/// Which key and which folders is the engine's layout, never this type's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredAt {
+    /// Git accepts every component: the entry is at the path.
+    Named(RepoPath),
+    /// A component git refuses ([`is_dotgit`]): the entry is keyed.
+    Keyed(TreeName),
+}
+
+/// Where history keeps `path`'s entries. Total: never fails, and
+/// [`StoredAt::Keyed`] exactly where [`RepoPath::new`] fails with
+/// [`PathError::DotGit`].
+pub fn stored_at(path: &TreeName) -> StoredAt {
+    match RepoPath::new(path.as_str()) {
+        Ok(named) => StoredAt::Named(named),
+        Err(_) => StoredAt::Keyed(path.clone()),
+    }
+}
+
+/// The part of `path` inside its first git directory: what follows the
+/// first component that is exactly `.git` (`""` for that component itself,
+/// a directory or a gitfile), or `None` for a path with no such component.
+/// Exact, as git names its directory on Linux: `.GIT` is no git directory.
+/// The one test of "under a `.git`" for the rules' kept-whole placement and
+/// the landing rules' crossing rules (docs/trees.md, "Nested
+/// repositories").
+pub fn within_git_dir(path: &str) -> Option<&str> {
+    let mut start = 0;
+    for component in path.split('/') {
+        let end = start + component.len();
+        if component == ".git" {
+            return Some(path.get(end + 1..).unwrap_or(""));
+        }
+        start = end + 1;
+    }
+    None
 }
 
 /// The directory holding `path`: `""` for a top-level entry.
@@ -290,6 +407,51 @@ mod tests {
                 matches!(RepoPath::new(p), Err(PathError::DotGit(_))),
                 "{p:?}"
             );
+        }
+    }
+
+    /// A tree path takes every `.git` spelling git refuses, and refuses
+    /// every other bad path as a repository path does; history keys
+    /// exactly the paths git refuses.
+    #[test]
+    fn a_tree_name_takes_every_dotgit_spelling_and_keys_exactly_those() {
+        for p in [".git", "a/.git/config", ".GIT", "git~1/x", "a\\.git\\b"] {
+            let name = TreeName::new(p).unwrap();
+            assert_eq!(stored_at(&name), StoredAt::Keyed(name.clone()), "{p:?}");
+        }
+        for p in ["a", "a/b.txt", ".gitignore", ".github/x"] {
+            let name = TreeName::new(p).unwrap();
+            assert_eq!(
+                stored_at(&name),
+                StoredAt::Named(RepoPath::new(p).unwrap()),
+                "{p:?}"
+            );
+        }
+        assert_eq!(TreeName::new(""), Err(PathError::Empty));
+        assert!(matches!(TreeName::new("/a"), Err(PathError::Absolute(_))));
+        assert!(matches!(TreeName::new("a\0b"), Err(PathError::Nul(_))));
+        for p in ["a//b", "a/", "./a", "a/../.git", ".git/."] {
+            assert!(
+                matches!(TreeName::new(p), Err(PathError::BadComponent(_))),
+                "{p}"
+            );
+        }
+        let name: TreeName = serde_json::from_str("\"r/.git/HEAD\"").unwrap();
+        assert_eq!(name.file_name(), "HEAD");
+        assert!(serde_json::from_str::<TreeName>("\"a//b\"").is_err());
+    }
+
+    #[test]
+    fn within_a_git_dir_is_what_follows_the_first_exact_dotgit() {
+        assert_eq!(
+            within_git_dir("r/.git/objects/ab/cd"),
+            Some("objects/ab/cd")
+        );
+        assert_eq!(within_git_dir(".git/HEAD"), Some("HEAD"));
+        assert_eq!(within_git_dir("r/.git"), Some(""));
+        assert_eq!(within_git_dir("a/.git/m/.git/x"), Some("m/.git/x"));
+        for p in ["r/.GIT/HEAD", "r/x.git/HEAD", "r/.gitignore", "a"] {
+            assert_eq!(within_git_dir(p), None, "{p}");
         }
     }
 
