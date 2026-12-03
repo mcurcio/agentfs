@@ -263,7 +263,7 @@ Agentfs-Namespace: <namespace>     each pod field only when given
 Agentfs-Pod: <pod>
 Agentfs-Pod-Uid: <pod uid>
 Agentfs-Node: <node>
-Agentfs-Format: envelope-2         every commit but the Root
+Agentfs-Format: envelope-<n>       every commit but the Root: 2, 3 or 4 (below)
 Agentfs-Open: <n>                  a save that closed an open
 Agentfs-Collisions: <json>         a landing that decided any
 ```

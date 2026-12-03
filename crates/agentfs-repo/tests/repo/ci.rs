@@ -1182,3 +1182,75 @@ fn hand_ended_kills_are_found() {
         .is_none()
     );
 }
+
+/// The CI's readers of a tree commit's format (docs/trees.md, "What a
+/// commit holds"): `ci/tree_git_read.py` and its shell twin in
+/// `ci/tree-git-test-lib.sh` read every envelope, `envelope-2`, `-3` and
+/// `-4`, and a file's plain or keyed entry. Every other CI script reads
+/// through them, so none matches one envelope by hand and stops reading
+/// history once a tree holds a member or a keyed entry (ci run of 63bce34,
+/// "e2e (phase 1 tree views)").
+const FORMAT_HOMES: [&str; 2] = ["tree_git_read.py", "tree-git-test-lib.sh"];
+
+/// Why `text`, the CI file `name`, reads a commit's format by hand.
+fn format_problems(name: &str, text: &str) -> Vec<String> {
+    if FORMAT_HOMES.contains(&name) {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.contains("Agentfs-Format:")
+                || line
+                    .match_indices("envelope-")
+                    .any(|(at, m)| line[at + m.len()..].starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(|(n, _)| {
+            format!(
+                "ci/{name}:{}: a commit's format read by hand; read it through ci/tree_git_read.py or tree_git_file",
+                n + 1
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn ci_reads_the_commit_format_through_its_readers() {
+    let mut files = Vec::new();
+    files_under(&root().join("ci"), &mut files);
+    let mut problems = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        problems.extend(format_problems(&name, &text));
+    }
+    for home in FORMAT_HOMES {
+        let text = std::fs::read_to_string(root().join("ci").join(home)).unwrap();
+        assert!(
+            text.contains("envelope-[0-9]+"),
+            "ci/{home} reads one envelope only"
+        );
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn hand_read_formats_are_found() {
+    for bad in [
+        "grep -Fx 'Agentfs-Format: envelope-2'",
+        "assert \"Agentfs-Format: envelope-4\" in message",
+        "if b\"envelope-3\" in message:",
+    ] {
+        assert!(!format_problems("e2e-x.sh", bad).is_empty(), "{bad}");
+    }
+    for good in [
+        "tree_git_file \"$gitdir\" root a",
+        "git log --format='%(trailers:key=Agentfs-Format,valueonly)'",
+        "# every envelope commit",
+    ] {
+        assert!(format_problems("e2e-x.sh", good).is_empty(), "{good}");
+    }
+    assert!(format_problems(FORMAT_HOMES[0], "b\"Agentfs-Format: envelope-2\"").is_empty());
+}

@@ -18,13 +18,50 @@ tree_git_dir_record() {
   printf 'dirs/%s/%s/%s\n' "${hex:0:2}" "${hex:2:2}" "$hex"
 }
 
-tree_git_file() {
-  local gitdir=$1 commit=$2 path=$3
-  if git --git-dir="$gitdir" show -s --format=%B "$commit" | grep -Fx 'Agentfs-Format: envelope-2' >/dev/null; then
+# A path's keyed place in a tree commit, <aa>/<bb>/<key>: where a file whose
+# path git refuses (a nested repository's own files) keeps its entries under
+# keyed-files/ and keyed-lines/ (docs/trees.md, "What a commit holds").
+tree_git_keyed() {
+  local hex
+  hex=$(printf %s "$1" | git hash-object --stdin) || return 1
+  printf '%s/%s/%s\n' "${hex:0:2}" "${hex:2:2}" "$hex"
+}
+
+# Whether <commit>'s message says one of the envelope formats (envelope-2,
+# -3 where its tree holds a member, -4 where it holds a keyed entry): each
+# keeps a file's bytes at the same places. ci/tree_git_read.py is the Python
+# twin of this reader.
+tree_git_is_envelope() { # gitdir commit
+  local message
+  # Captured first: grep -q closing a pipe would fail it (pipefail).
+  message=$(git --git-dir="$1" show -s --format=%B "$2") || return 2
+  grep -Eqx 'Agentfs-Format: envelope-[0-9]+' <<<"$message"
+}
+
+# Where <commit> keeps the file <path>'s bytes: files/<aa>/<bb>/<path>, or
+# keyed-files/<aa>/<bb>/<key> when its leaf is keyed (a path is held one way
+# only); the path itself in a legacy root. Fails when an envelope commit holds
+# no leaf for the path.
+tree_git_entry() { # gitdir commit path
+  local gitdir=$1 commit=$2 path=$3 status=0
+  tree_git_is_envelope "$gitdir" "$commit" || status=$?
+  case $status in
+  0) ;;
+  1) printf '%s\n' "$path" && return 0 ;;
+  *) return 1 ;;
+  esac
+  if git --git-dir="$gitdir" cat-file -e "$commit:keyed-lines/$(tree_git_keyed "$path")" 2>/dev/null; then
+    printf 'keyed-files/%s\n' "$(tree_git_keyed "$path")"
+  else
     git --git-dir="$gitdir" cat-file -e "$commit:lines/$(tree_git_fanned "$path")" || return 1
-    path=files/$(tree_git_fanned "$path")
+    printf 'files/%s\n' "$(tree_git_fanned "$path")"
   fi
-  git --git-dir="$gitdir" show "$commit:$path"
+}
+
+tree_git_file() {
+  local gitdir=$1 commit=$2 entry
+  entry=$(tree_git_entry "$gitdir" "$commit" "$3") || return 1
+  git --git-dir="$gitdir" show "$commit:$entry"
 }
 
 # Writes the members of database <db>'s group at <rev> of git function $1

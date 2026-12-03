@@ -344,3 +344,64 @@ fn an_exact_dotgit_is_recorded_keyed_and_a_bad_shape_is_no_name() {
     }
     fsck(v, tmp.path());
 }
+
+/// The CI's history readers (`ci/tree_git_read.py`'s `read_once` and
+/// `ci/tree-git-test-lib.sh`'s `tree_git_file`) read history the engine
+/// built: once the tree holds a keyed entry (its commits `envelope-4`), a
+/// plain name at its `files/` entry and a nested repository's file at its
+/// `keyed-files/` entry.
+#[test]
+fn the_ci_readers_read_plain_and_keyed_files_of_an_envelope_4_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    // As `git init repo` does.
+    v.mkdir(ROOT, "repo", ATTRS, &writer("w")).unwrap();
+    v.mkdir(ROOT, "repo/.git", ATTRS, &writer("w")).unwrap();
+    put(&mut v, ROOT, "repo/.git/HEAD", b"ref: refs/heads/main\n");
+    put(&mut v, ROOT, "mapped", b"new!");
+    let head = v.head(ROOT).unwrap();
+    assert_eq!(format_of(&repo(tmp.path()), head), "envelope-4");
+    let ci = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci");
+    let gitdir = tmp.path().join("history.git");
+    for (path, bytes) in [
+        ("mapped", &b"new!"[..]),
+        ("repo/.git/HEAD", b"ref: refs/heads/main\n"),
+    ] {
+        let python = std::process::Command::new("python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(
+                "import sys; sys.path.insert(0, sys.argv[1]); \
+                 from tree_git_read import read_once; \
+                 sys.stdout.buffer.write(read_once(sys.argv[2], sys.argv[3], sys.argv[4]))",
+            )
+            .arg(&ci)
+            .arg(&gitdir)
+            .arg(head.to_string())
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            python.status.success(),
+            "ci/tree_git_read.py cannot read {path} at {head}: {}",
+            String::from_utf8_lossy(&python.stderr)
+        );
+        assert_eq!(python.stdout, bytes, "ci/tree_git_read.py {path}");
+        let bash = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(r#". "$1/tree-git-test-lib.sh" && tree_git_file "$2" "$3" "$4""#)
+            .arg("bash")
+            .arg(&ci)
+            .arg(&gitdir)
+            .arg(head.to_string())
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            bash.status.success(),
+            "ci/tree-git-test-lib.sh cannot read {path} at {head}: {}",
+            String::from_utf8_lossy(&bash.stderr)
+        );
+        assert_eq!(bash.stdout, bytes, "ci/tree-git-test-lib.sh {path}");
+    }
+}

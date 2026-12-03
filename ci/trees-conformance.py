@@ -17,7 +17,7 @@ import time
 import traceback
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tree_git_read import fanned  # noqa: E402
+from tree_git_read import entry, fanned, is_envelope  # noqa: E402
 
 MAIN, FORK, REPO = map(Path, sys.argv[1:4])
 ROOT_REF = "refs/heads/root"
@@ -49,9 +49,7 @@ def until(description, predicate):
 
 def bytes_at(ref, name):
     commit = git("rev-parse", f"{ref}^{{commit}}").strip().decode()
-    message = git("show", "-s", "--format=%B", commit).decode()
-    path = f"files/{fanned(name)}" if "Agentfs-Format: envelope-2" in message.splitlines() else name
-    return git("show", f"{commit}:{path}")
+    return git("show", f"{commit}:{entry(REPO, commit, name)}")
 
 
 def wait_ref(ref, name, data):
@@ -235,8 +233,7 @@ def assert_aligned(commit, name):
     """Read direct save and parent maps from Git; independently diff their images."""
     parent = git("rev-parse", commit + "^1").strip().decode()
     def read_map(rev, creation_allowed=False):
-        message = git("show", "-s", "--format=%B", rev).decode().splitlines()
-        if "Agentfs-Format: envelope-2" not in message:
+        if not is_envelope(git("show", "-s", "--format=%B", rev)):
             assert creation_allowed
             probe = subprocess.run(["git", "--git-dir=" + str(REPO), "cat-file", "-e", f"{rev}:{name}"], stderr=subprocess.DEVNULL)
             assert probe.returncode != 0, (rev, name, "legacy file has no map")
@@ -458,8 +455,7 @@ def finding_32():
     assert model["root"] == model["parent"], ("the model's root took a losing save", model)
     assert bytes_at(commit, "finding32") == bytes.fromhex(model["root"]), (
         "finding 32 bytes differ from model", bytes_at(commit, "finding32"), model["root"])
-    message = git("show", "-s", "--format=%B", commit).decode().splitlines()
-    assert "Agentfs-Format: envelope-2" in message
+    assert is_envelope(git("show", "-s", "--format=%B", commit))
     lines = expand(json.loads(git("show", f"{commit}:lines/{fanned('finding32')}"))[1],
                    bytes_at(commit, "finding32"))["lines"]
     live = [bytes(line["bytes"]) for line in lines if line["bytes"] is not None]
