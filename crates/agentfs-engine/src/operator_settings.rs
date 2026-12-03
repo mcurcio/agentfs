@@ -168,7 +168,7 @@ pub struct DeletedKey {
     pub why: &'static str,
 }
 
-/// Every deleted key: the one table [`OperatorSettings::deleted`] reads.
+/// Every deleted key: the one table [`OperatorSettings::read`] refuses.
 pub const DELETED_KEYS: &[DeletedKey] = &[DeletedKey {
     key: "agentfs.nested",
     why: "tree volumes record nested repositories like any other files; name paths in \
@@ -189,12 +189,15 @@ pub struct OperatorSettings {
 
 impl OperatorSettings {
     /// `<state>/config` with its includes followed (libgit2 follows
-    /// `include.path`); a missing file is empty settings.
+    /// `include.path`); a missing file is empty settings. Settings that set
+    /// a deleted key ([`DELETED_KEYS`]) at any value are refused, naming the
+    /// key: no `OperatorSettings` holds one, so every mount and host refuses
+    /// it before the volume is staged.
     ///
     /// # Errors
     ///
     /// [`SettingsError::Read`] for a file or include that cannot be read or
-    /// parsed.
+    /// parsed; [`SettingsError::Deleted`] for a deleted key.
     pub fn read(state: &Path) -> Result<Self, SettingsError> {
         let path = state.join(FILE);
         let read = |source| SettingsError::Read {
@@ -217,6 +220,7 @@ impl OperatorSettings {
             settings.entries.push((key, value));
         }
         settings.includes = includes_of(&path)?;
+        settings.deleted()?;
         Ok(settings)
     }
 
@@ -249,7 +253,7 @@ impl OperatorSettings {
             .map(|spec| spec.name.as_str().to_owned())
             .collect();
         let mut found = std::collections::BTreeMap::new();
-        for (key, value) in &self.entries {
+        for (key, _) in &self.entries {
             let url_of = key
                 .strip_prefix("remote.")
                 .and_then(|rest| rest.rsplit_once('.'))
@@ -258,7 +262,7 @@ impl OperatorSettings {
             let capability = match url_of {
                 Some(name) if mirrored.contains(name) => Some(Capability::Alarms),
                 Some(_) => Some(Capability::Push),
-                None => classify(key, value),
+                None => classify(key),
             };
             if let Some(capability) = capability {
                 found.entry(key.clone()).or_insert(capability);
@@ -325,13 +329,12 @@ impl OperatorSettings {
 
     /// Refuses settings that set a deleted key ([`DELETED_KEYS`]), whatever
     /// its value: the first such entry in file order, includes resolved in
-    /// place. Checked at every mount and host before the volume is staged,
-    /// beside [`Self::overlay_limit`].
+    /// place. [`Self::read`] is its one caller.
     ///
     /// # Errors
     ///
     /// [`SettingsError::Deleted`], naming the key as written.
-    pub fn deleted(&self) -> Result<(), SettingsError> {
+    fn deleted(&self) -> Result<(), SettingsError> {
         for (key, _) in &self.entries {
             if let Some(deleted) = DELETED_KEYS
                 .iter()
@@ -663,8 +666,8 @@ fn quoted(value: &str) -> String {
 }
 
 /// Pure. `None` for `include.path` (structure) and for what tree volumes
-/// build (`agentfs.nested` = `exclude`, case-insensitive; `agentfs.overlaylimit`,
-/// whose value [`OperatorSettings::overlay_limit`] checks; every
+/// build (`agentfs.overlaylimit`, whose value
+/// [`OperatorSettings::overlay_limit`] checks; every
 /// [`BUILT_KEYS`] key). The key is compared lower-cased (libgit2 lower-cases
 /// section and variable names). First match wins: `agentfs.lfsthreshold`,
 /// `lfs.*`, `remote.<n>.lfsurl`, `remote.<n>.lfspushurl`,
@@ -676,7 +679,7 @@ fn quoted(value: &str) -> String {
 /// `url` is [`OperatorSettings::not_built`]'s to judge); every other
 /// `remote.<n>.<key>` (`fetch`, `push`, `mirror`, ...) and everything else →
 /// Other, `includeif.<c>.path` included (its target is never read).
-fn classify(key: &str, value: &str) -> Option<Capability> {
+fn classify(key: &str) -> Option<Capability> {
     let key = key.to_ascii_lowercase();
     let remote_variable = key
         .strip_prefix("remote.")
@@ -690,9 +693,6 @@ fn classify(key: &str, value: &str) -> Option<Capability> {
     // includeIf's target is never read, so the line is logged.
     if key.starts_with("includeif.") && key.ends_with(".path") {
         return Some(Capability::Other);
-    }
-    if key == "agentfs.nested" && value.trim().eq_ignore_ascii_case("exclude") {
-        return None;
     }
     if key == OVERLAY_LIMIT_KEY {
         return None;
@@ -749,25 +749,33 @@ mod tests {
         OperatorSettings::read(dir.path()).unwrap()
     }
 
-    /// A deleted key is refused at any value, named as written; settings
-    /// without one pass.
+    /// A deleted key is refused by `read` at any value, named as written,
+    /// in the file or an include; settings without one read.
     #[test]
     fn a_deleted_key_is_refused_at_any_value() {
-        for value in ["exclude", "working-tree", "x"] {
-            let refused = settings_of(&format!("[agentfs]\n\tnested = {value}\n"))
-                .deleted()
-                .expect_err("refused");
+        let refused = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(FILE), text).unwrap();
+            OperatorSettings::read(dir.path()).expect_err("refused")
+        };
+        let fragments = tempfile::tempdir().unwrap();
+        let fragment = fragments.path().join("nested");
+        fs::write(&fragment, "[agentfs]\n\tNested = exclude\n").unwrap();
+        let included = format!("[include]\n\tpath = {}\n", fragment.display());
+        let texts = ["exclude", "working-tree", "x"]
+            .map(|value| format!("[agentfs]\n\tnested = {value}\n"))
+            .into_iter()
+            .chain([included]);
+        for text in texts {
+            let refused = refused(&text);
             assert!(
                 matches!(&refused, SettingsError::Deleted { key, .. } if key == "agentfs.nested"),
                 "{refused}"
             );
             assert!(refused.to_string().contains("agentfs.nested"), "{refused}");
         }
-        assert!(
-            settings_of("[agentfs]\n\toverlayLimit = 1m\n")
-                .deleted()
-                .is_ok()
-        );
+        let settings = settings_of("[agentfs]\n\toverlayLimit = 1m\n");
+        assert_eq!(settings.overlay_limit().unwrap(), 1 << 20);
     }
 
     #[test]
@@ -982,70 +990,46 @@ mod tests {
         let cases = [
             // A remote's url is `not_built`'s to judge: `Push` here, for a
             // remote left out.
-            ("remote.origin.url", "x", Some(Capability::Push)),
-            (
-                "remote.origin.agentfsmaxblobsize",
-                "1m",
-                Some(Capability::Push),
-            ),
-            (
-                "remote.origin.agentfsMaxPushSize",
-                "1m",
-                Some(Capability::Push),
-            ),
-            ("remote.origin.agentfspush", "false", Some(Capability::Push)),
-            (
-                "remote.origin.agentfsforkremote",
-                "true",
-                Some(Capability::Push),
-            ),
+            ("remote.origin.url", Some(Capability::Push)),
+            ("remote.origin.agentfsmaxblobsize", Some(Capability::Push)),
+            ("remote.origin.agentfsMaxPushSize", Some(Capability::Push)),
+            ("remote.origin.agentfspush", Some(Capability::Push)),
+            ("remote.origin.agentfsforkremote", Some(Capability::Push)),
             // The keys a mirrored remote is built for.
-            ("remote.Origin.pushurl", "x", None),
-            ("remote.origin.agentfscredentials", "/c", None),
-            ("remote.origin.agentfsSshKey", "/k", None),
-            ("remote.origin.agentfssshkeypassphrase", "/p", None),
-            ("remote.origin.agentfssshagent", "/a", None),
-            ("remote.origin.agentfsknownhosts", "/h", None),
-            ("remote.origin.proxy", "http://p", None),
-            ("remote.origin.agentfsRootBranch", "main", None),
-            ("http.proxy", "http://p", None),
+            ("remote.Origin.pushurl", None),
+            ("remote.origin.agentfscredentials", None),
+            ("remote.origin.agentfsSshKey", None),
+            ("remote.origin.agentfssshkeypassphrase", None),
+            ("remote.origin.agentfssshagent", None),
+            ("remote.origin.agentfsknownhosts", None),
+            ("remote.origin.proxy", None),
+            ("remote.origin.agentfsRootBranch", None),
+            ("http.proxy", None),
             // Git's own remote keys tree volumes do not read.
-            (
-                "remote.origin.fetch",
-                "+refs/*:refs/*",
-                Some(Capability::Other),
-            ),
-            ("remote.origin.push", "refs/*", Some(Capability::Other)),
-            ("remote.origin.mirror", "true", Some(Capability::Other)),
+            ("remote.origin.fetch", Some(Capability::Other)),
+            ("remote.origin.push", Some(Capability::Other)),
+            ("remote.origin.mirror", Some(Capability::Other)),
             // The LFS rules come before the remote's.
-            ("remote.origin.lfsurl", "x", Some(Capability::Lfs)),
-            ("remote.origin.lfspushurl", "x", Some(Capability::Lfs)),
-            (
-                "remote.a.b.agentfslfscredentials",
-                "x",
-                Some(Capability::Lfs),
-            ),
+            ("remote.origin.lfsurl", Some(Capability::Lfs)),
+            ("remote.origin.lfspushurl", Some(Capability::Lfs)),
+            ("remote.a.b.agentfslfscredentials", Some(Capability::Lfs)),
             (
                 "remote.origin.agentfsmaxlfsobjectsize",
-                "1m",
                 Some(Capability::Lfs),
             ),
-            ("agentfs.lfsthreshold", "1m", Some(Capability::Lfs)),
-            ("lfs.url", "x", Some(Capability::Lfs)),
-            ("agentfs.patchremote", "x", Some(Capability::Patches)),
-            ("agentfs.patchAccept", "x", Some(Capability::Patches)),
-            ("agentfspusher.x.right", "x", Some(Capability::Patches)),
-            ("agentfs.pushinterval", "5m", Some(Capability::Push)),
-            ("agentfs.forkrefs", "x", Some(Capability::Push)),
-            ("agentfs.nested", "exclude", None),
-            ("agentfs.nested", "Exclude", None),
-            ("agentfs.nested", "working-tree", Some(Capability::Other)),
-            ("include.path", "/x", None),
-            ("includeif.gitdir:/x.path", "/x", Some(Capability::Other)),
-            ("core.autocrlf", "true", Some(Capability::Other)),
+            ("agentfs.lfsthreshold", Some(Capability::Lfs)),
+            ("lfs.url", Some(Capability::Lfs)),
+            ("agentfs.patchremote", Some(Capability::Patches)),
+            ("agentfs.patchAccept", Some(Capability::Patches)),
+            ("agentfspusher.x.right", Some(Capability::Patches)),
+            ("agentfs.pushinterval", Some(Capability::Push)),
+            ("agentfs.forkrefs", Some(Capability::Push)),
+            ("include.path", None),
+            ("includeif.gitdir:/x.path", Some(Capability::Other)),
+            ("core.autocrlf", Some(Capability::Other)),
         ];
-        for (key, value, expected) in cases {
-            assert_eq!(classify(key, value), expected, "{key}={value}");
+        for (key, expected) in cases {
+            assert_eq!(classify(key), expected, "{key}");
         }
     }
 
@@ -1164,7 +1148,7 @@ mod tests {
 
     #[test]
     fn the_overlay_limit_is_built() {
-        assert_eq!(classify("agentfs.overlayLimit", "1m"), None);
+        assert_eq!(classify("agentfs.overlayLimit"), None);
         let (_state, settings) = with_config("[agentfs]\n\toverlayLimit = 1m\n");
         assert!(settings.not_built().is_empty());
     }
@@ -1185,8 +1169,7 @@ mod tests {
         fs::write(
             &fragment,
             "[remote \"origin\"]\n\turl = https://example.com/r.git\n\
-             \tlfsurl = https://example.com/lfs\n[agentfs]\n\tnested = exclude\n\
-             \tpatchRemote = queue\n",
+             \tlfsurl = https://example.com/lfs\n[agentfs]\n\tpatchRemote = queue\n",
         )
         .unwrap();
         let absent = fragments.path().join("absent");

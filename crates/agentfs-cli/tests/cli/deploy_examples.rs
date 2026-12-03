@@ -266,11 +266,11 @@ fn the_sidecar_settings_mirror_origin() {
 
 /// Hermes' rules record every file in its home: its definitions, its
 /// settings (its `.env` and `auth.json` among them), sessions, logs,
-/// checkpoints (a bare git store) and the tool containers' homes, and its
-/// SQLite databases, each database a group with its journals (docs/trees.md,
-/// "Members and points"), and a nested repository, such as a skill cloned
-/// with git. Only a database's `-shm`, which SQLite rebuilds, is not
-/// recorded.
+/// checkpoints (bare git stores, kept whole) and the tool containers' homes,
+/// and its SQLite databases, each database a group with its journals
+/// (docs/trees.md, "Members and points"), and a nested repository, such as a
+/// skill cloned with git, its `.git` kept whole. Only a database's `-shm`,
+/// which SQLite rebuilds, is not recorded.
 #[test]
 fn the_hermes_rules_record_everything_in_hermes_home() {
     let rules = tree_rules("deploy/examples/hermes");
@@ -341,6 +341,29 @@ fn the_hermes_rules_record_everything_in_hermes_home() {
         );
         assert_eq!(form.keep, agentfs_contracts::forms::Keep::Pieces, "{path}");
     }
+    // Hermes' checkpoints are bare repositories (`checkpoints/** binary`)
+    // and a nested repository's `.git` is a git directory: each file kept
+    // whole, never merged by lines. Its definitions are lines.
+    let whole = [
+        "checkpoints/c1/HEAD",
+        "checkpoints/c1/objects/ab/cd",
+        "checkpoints/store/refs/hermes/0123456789abcdef",
+        "skills/cloned/.git/HEAD",
+    ];
+    let lines = ["config.yaml", "SOUL.md", "skills/cloned/SKILL.md"];
+    for (paths, keep) in [
+        (&whole[..], agentfs_contracts::forms::Keep::Whole),
+        (&lines[..], agentfs_contracts::forms::Keep::Lines),
+    ] {
+        for path in paths {
+            let agentfs_rules::Placement::Tracked(form) =
+                rules.place(path, agentfs_rules::NewKind::File, facts)
+            else {
+                panic!("{path} is not recorded");
+            };
+            assert_eq!(form.keep, keep, "{path}");
+        }
+    }
 }
 
 #[test]
@@ -351,7 +374,8 @@ fn the_hermes_settings_mirror_the_remote_and_log_the_patch_source() {
         gaps.contains(&("agentfs.patchremote".to_owned(), "patches".to_owned())),
         "{gaps:?}"
     );
-    // Nested repositories stay out on tree volumes: built, never listed.
+    // `agentfs.nested` is deleted: a config that sets it does not read,
+    // and none is listed.
     assert!(
         !gaps.iter().any(|(key, _)| key == "agentfs.nested"),
         "{gaps:?}"

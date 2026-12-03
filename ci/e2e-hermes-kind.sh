@@ -15,8 +15,8 @@
 #             plain volume (ci/hermes/k8s/before), then the migration Job
 #             of §10 as written there (the import records Hermes' files
 #             with their owners, .env among them, and adopts each database
-#             whole; its logs are recorded too, and a nested repository
-#             is in the volume, not in history), then
+#             whole; its logs are recorded too, and so is a nested
+#             repository), then
 #             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
 #             source (not built) logged (4); then a clean exit of only the
 #             sidecar under
@@ -284,8 +284,8 @@ if [ "$MODE" = sidecar ]; then
   wait_ready app.kubernetes.io/name=hermes-before
   hermes_ask before-skill >/dev/null
   BEFORE_SKILL=$(scenario_field before-skill 'a["operations"][0]["content"]')
-  # A nested repository: a skill cloned with git. Tree volumes keep its
-  # files out of history (agentfs.nested = exclude, docs/trees.md "Limits").
+  # A nested repository: a skill cloned with git. Tree volumes record it
+  # as written, its .git kept whole (docs/trees.md).
   in_hermes "d=$HERMES_DIR/skills/agentfs-cloned && mkdir -p \$d && cd \$d && git init -q &&
     printf 'cloned\n' > SKILL.md && chown -R 10000:10000 \$d"
   KEPT_EXISTING=(.env state.db response_store.db logs/agent.log skills/agentfs-cloned/SKILL.md)
@@ -352,8 +352,8 @@ EOF
   done
   pass "the history has SOUL.md, config.yaml and .env"
   wait_recorded history logs/agent.log
-  never_recorded history "$NEVER_RECORDED|^skills/agentfs-cloned/" \
-    "a -shm or the nested repository of the existing data"
+  wait_recorded history skills/agentfs-cloned/SKILL.md
+  never_recorded history "$NEVER_RECORDED" "a -shm of the existing data"
   for path in state.db response_store.db; do
     recorded_database history "$path"
   done

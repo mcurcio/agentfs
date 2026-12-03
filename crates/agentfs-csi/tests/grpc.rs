@@ -363,8 +363,8 @@ async fn create_volume_refuses_what_it_does_not_support() {
         "workloadMounts",
         create_req("v", &[("profile", "p"), ("workloadMounts", "/workspace")]),
         Some(
-            "workloadMounts is not built on tree volumes: tree volumes keep nested repositories \
-             untracked",
+            "workloadMounts is not built on tree volumes: tree volumes record nested \
+             repositories as written, without the workload's mount points",
         ),
     ));
     cases.push((

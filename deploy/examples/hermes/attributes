@@ -11,6 +11,10 @@
 *.sqlite-* agentfs.commit=fsync agentfs.group=sqlite
 *.sqlite3 agentfs.commit=fsync agentfs.group=sqlite
 *.sqlite3-* agentfs.commit=fsync agentfs.group=sqlite
+# Hermes' checkpoints are bare git repositories (HEAD, objects/, refs/):
+# each of their files is recorded whole, never merged by lines, as a
+# nested repository's .git is (docs/trees.md).
+checkpoints/** binary
 # To keep something out, mark it -agentfs here: a path already in history
 # leaves it when the volume next opens. For example, Hermes' .env and
 # auth.json (its API keys and login tokens), or its logs:

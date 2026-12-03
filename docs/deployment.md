@@ -236,8 +236,8 @@ not built: agentfs.patchremote (patches): queued patches are not applied
 
 and exports the `agentfs.not_built` gauge, by `capability`
 ([telemetry](telemetry.md)); the `AgentfsNotBuilt` alert fires on it
-(below). `agentfs.nested = exclude` is built and not listed: nested
-repositories stay out of history.
+(below). `agentfs.nested` is deleted on tree volumes: a config that sets
+it refuses the mount, naming the key; nested repositories are recorded.
 
 **Rules.** The ConfigMap keys `exclude` and `attributes` are mounted
 read-only over `/data/state/history.git/info/exclude` and
@@ -578,11 +578,11 @@ The rule files become `/data/state/history.git/info/exclude` and
   transaction in Hermes' `delete` journal mode
   ([members and points](trees.md#members-and-points)). Its lines take each
   database's `-shm` into the group too, so it is never recorded: SQLite
-  rebuilds it.
+  rebuilds it. Its `checkpoints/** binary` line keeps each file of Hermes'
+  checkpoints (bare git repositories) whole, never merged by lines.
 - [`config`](../deploy/examples/hermes/config), the operator settings,
-  keeps nested repositories out (`nested = exclude`, the only setting tree
-  volumes build for them), and names a remote and a patch source
-  (`patchRemote`), which the sidecar logs as not built at every boot.
+  names a remote and a patch source (`patchRemote`), which the sidecar
+  logs as not built at every boot.
 
 So every file in Hermes' home is recorded and pushed to every remote the
 volume pushes to: its skills, persona, profiles and settings; its `.env`
@@ -590,11 +590,11 @@ and `auth.json` (its API keys and login tokens), at the top of its home,
 in each profile and under `skills/`; its sessions (upstream Hermes v0.22.5
 keeps the conversations, tool output included, in `state.db`) and its
 stored responses (`response_store.db`); its logs, memories, cron jobs and
-checkpoints (a bare git store under `checkpoints/`, recorded as ordinary
-files); and the tool containers' homes under `sandboxes/`. Two things stay
-in the volume's untracked area, never in history: a database's `-shm`, and
-a nested repository (a skill cloned with git), whose files tree volumes
-keep out ([trees](trees.md#limits)).
+checkpoints (bare git repositories under `checkpoints/`, each file kept
+whole); the tool containers' homes under `sandboxes/`; and a nested
+repository (a skill cloned with git), its `.git` kept whole
+([rules](trees.md#rules-and-the-untracked-area)). One thing stays in the
+volume's untracked area, never in history: a database's `-shm`.
 
 To keep something out, mark it `-agentfs` in `info/attributes`. For
 example, Hermes' secrets and its logs:
@@ -702,11 +702,9 @@ mkdir -p /data/state/history.git/info
 cp /etc/agentfs/exclude /data/state/history.git/info/exclude
 cp /etc/agentfs/attributes /data/state/history.git/info/attributes
 mkdir -p /mnt/hermes
-# The import, through the mount. Each nested repository's .git first, so
-# the files beside it are made inside a repository and stay untracked.
+# The import, through the mount.
 agentfs --state /data/state mount /mnt/hermes -- sh -ec '
   cd /data/import
-  find . -name .git -prune -print0 | xargs -0 -r cp -a --parents -t /mnt/hermes
   cp -a . /mnt/hermes/'
 ```
 
@@ -729,9 +727,8 @@ stops it instead of a retry stopping at `mkdir import`. After a failure,
 aside (`mv /data/state /data/state.failed`; never into `/data/import`),
 fix the cause from the Job's log, and run the block again from its
 `agentfs ... init` line. Every file
-is recorded, `.env`, `auth.json`, sessions and logs among them, except a
-nested repository's files, which are copied into the volume's untracked
-area.
+is recorded, `.env`, `auth.json`, sessions, logs and nested repositories
+among them.
 
 A volume migrated under older Hermes rules holds what they left out (its
 databases, sessions, logs, checkpoints, memories, `sandboxes/` and the
@@ -821,8 +818,7 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   plain volume, then the migration Job above runs as written: the import
   records Hermes' files with their owners, `.env` among them, and adopts
   each database whole (each restored from history passes
-  `integrity_check`), and its logs; a nested repository is in the volume
-  but not in history. Then
+  `integrity_check`), its logs and a nested repository. Then
   a SIGTERM to the sidecar alone: the pod turns NotReady, the sidecar
   waits for the `subPath` binds until it is killed, its restart logs the
   not built lines again, and Hermes' liveness probe restarts it onto the

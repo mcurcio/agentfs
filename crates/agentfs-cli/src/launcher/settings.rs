@@ -1,6 +1,7 @@
 //! The operator settings at every mount (docs/trees.md, "Operator
-//! settings"): `<state>/config` read with its includes followed; an include
-//! a view would show the workload is refused; a missing include is warned
+//! settings"): `<state>/config` read with its includes followed, a deleted
+//! key (`agentfs.nested`) refused; an include a view would show the workload
+//! is refused; a missing include is warned
 //! of; each key whose capability tree volumes do not build yet is logged,
 //! one line per key, and counted by the `agentfs.not_built` gauge; each
 //! remote left out of the mirrors is warned of, with the key and why; the
@@ -29,7 +30,8 @@ pub(super) struct BootSettings {
 ///
 /// # Errors
 ///
-/// Settings that cannot be read, an include under a view's mount point
+/// Settings that cannot be read or set a deleted key (`agentfs.nested`),
+/// an include under a view's mount point
 /// (the workload could edit the operator's settings), or a built key with a
 /// value it refuses.
 pub(super) fn at_boot(state: &Path, views: &[&Path]) -> Result<BootSettings> {
@@ -92,6 +94,24 @@ mod tests {
         let refused = at_boot(state.path(), &[]).err().expect("refused");
         assert!(
             refused.to_string().contains("agentfs.overlaylimit"),
+            "{refused:#}"
+        );
+    }
+
+    /// `agentfs.nested` is deleted on tree volumes: a mount or host whose
+    /// settings set it fails at boot, before the volume is staged, naming
+    /// the key.
+    #[test]
+    fn a_deleted_key_fails_at_boot() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state.path().join(agentfs_engine::operator_settings::FILE),
+            "[agentfs]\n\tnested = exclude\n",
+        )
+        .unwrap();
+        let refused = at_boot(state.path(), &[]).err().expect("refused");
+        assert!(
+            format!("{refused:#}").contains("agentfs.nested is deleted"),
             "{refused:#}"
         );
     }

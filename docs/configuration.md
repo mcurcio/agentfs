@@ -102,8 +102,13 @@ lines; without `--include` a re-run keeps them. Every `mount` reads it with
 libgit2, which follows the includes, and:
 
 - refuses (exit 1, before the volume is staged) an include under a view's
-  mount point, where the workload could change it, and a key below set to a
-  value it refuses (`operator settings: <key> = "<value>": <expected>`);
+  mount point, where the workload could change it, a key below set to a
+  value it refuses (`operator settings: <key> = "<value>": <expected>`),
+  and `agentfs.nested`, deleted on tree volumes, at any value, in the file
+  or an include (`operator settings: agentfs.nested is deleted: tree
+  volumes record nested repositories like any other files; name paths in
+  info/exclude or mark them -agentfs in info/attributes to keep them
+  out`);
 - warns `warning: operator settings: include <path> is missing` for an
   include that does not exist (git skips it);
 - logs, at every boot, one line per key whose capability tree volumes do
@@ -116,8 +121,8 @@ libgit2, which follows the includes, and:
   mirrored remote is pushed to without them),
   `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs`
   (`agentfs.lfsThreshold`, `lfs.*`, a remote's LFS keys) and `other` (every
-  other key, a remote's `fetch`, `push` and `mirror` among them, but
-  `agentfs.nested = exclude` and the keys below, which tree volumes build).
+  other key, a remote's `fetch`, `push` and `mirror` among them, but the
+  keys below, which tree volumes build).
   The `agentfs.not_built{capability}` gauge counts them ([telemetry](telemetry.md)).
   The mount serves anyway;
 - warns `warning: remote <name> is left out: <key> = "<value>": <why>` for
@@ -1270,7 +1275,7 @@ built.
 | `volumeName` | `{pvcNamespace}.{pvcName}.{pvName}`, else the PV name | the agentfs volume name; a template over `{pvcNamespace}`, `{pvcName}`, `{pvName}` that must contain `{pvName}` (`INVALID_ARGUMENT` otherwise): each claim is a volume of its own, and a claim deleted and created again is a new one. There is no `branch` parameter. In a static PV's attributes, a literal name (`volume` is the same key), default the volume handle; it must be the name the kept volume holds (`ALREADY_EXISTS` otherwise) |
 | `onDelete` | `retain` | `retain` only: DeleteVolume drains the volume and keeps its directory (`csi.json` becomes `csi.retained.json`). `delete` is refused, not built: a deleted claim's volume is kept, because no remote is sure to hold all of its history |
 | `startFrom` | none | refused, not built: a volume starts empty; moving a volume between nodes is not built ([runbooks/moving.md](runbooks/moving.md)) |
-| `workloadMounts` | none | refused, not built: tree volumes keep nested repositories untracked |
+| `workloadMounts` | none | refused, not built: tree volumes record nested repositories as written, without the workload's mount points |
 | `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source: `profile`, `volumeName`, `onDelete`, `startFrom`, `branch` and `workloadMounts` are refused in it. Not a static PV attribute |
 | `landing` | `automatic` | a fork class only (`INVALID_ARGUMENT` in any other): `automatic` lands the fork's saves in its source as they are made. `approval` is refused, not built (`INVALID_ARGUMENT`: landing approvals are not built), and no fork is made. Not a static PV attribute |
 | `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built). Not a static PV attribute |

@@ -214,7 +214,7 @@ Refused as not built, each with `InvalidArgument` naming it:
 - `startFrom`: `startFrom is not built on tree volumes: a volume starts empty;
   moving a volume between nodes is not built (docs/runbooks/moving.md)`;
 - `workloadMounts`: `workloadMounts is not built on tree volumes: tree volumes
-  keep nested repositories untracked`.
+  record nested repositories as written, without the workload's mount points`.
 
 Keys under `csi.storage.k8s.io/` are the provisioner's and are otherwise
 ignored; any other key is refused (`InvalidArgument`), `branch` included. The

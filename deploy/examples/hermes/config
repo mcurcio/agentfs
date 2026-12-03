@@ -8,8 +8,6 @@
 # and `not built: agentfs.patchremote (patches): ...`, counted by the
 # agentfs.not_built gauge.
 [agentfs]
-	# Nested repositories (a skill cloned with git) are not recorded.
-	nested = exclude
 	pushInterval = 60s
 	# Where iac queues patches to Hermes' files.
 	patchRemote = origin

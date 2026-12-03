@@ -5,19 +5,20 @@ engine ([docs/trees.md](../../../docs/trees.md)):
 
 | File | Becomes | What it does |
 |---|---|---|
-| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: nested repositories kept out (the only setting tree volumes build for them), a remote the volume pushes to (its root also as `main`), its failures logged, and a patch source, logged as not built at every boot until the patch queue is built |
+| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: a remote the volume pushes to (its root also as `main`), its failures logged, and a patch source, logged as not built at every boot until the patch queue is built |
 | [`exclude`](exclude) | `<state>/history.git/info/exclude` | nothing: comments only, so that it replaces the sidecar's default `exclude`, whose `*.log` and `tmp/` would leave Hermes' logs out |
-| [`attributes`](attributes) | `<state>/history.git/info/attributes` | `agentfs.commit=fsync agentfs.group=sqlite` on the SQLite databases (`*.db`, `*.sqlite`, `*.sqlite3` and their `-wal`, `-journal`, `-mj*` and `-shm` files): each is a [database group](../../../docs/trees.md#members-and-points), recorded whole at its commits, and its `-shm`, which SQLite rebuilds, never |
+| [`attributes`](attributes) | `<state>/history.git/info/attributes` | `agentfs.commit=fsync agentfs.group=sqlite` on the SQLite databases (`*.db`, `*.sqlite`, `*.sqlite3` and their `-wal`, `-journal`, `-mj*` and `-shm` files): each is a [database group](../../../docs/trees.md#members-and-points), recorded whole at its commits, and its `-shm`, which SQLite rebuilds, never; `binary` on `checkpoints/**`, Hermes' checkpoints (bare git repositories), so each of their files is kept whole, never merged by lines |
 
 These rules record every file in Hermes' home and push it to every remote
 the volume pushes to: its skills, persona, profiles and settings, its
 `.env` and `auth.json` (its API keys and login tokens), its sessions (the
 conversations, tool output included, in `state.db`, and any session files),
 its stored responses (`response_store.db`), its logs, memories, cron jobs
-and checkpoints, and the tool containers' homes under `sandboxes/`. Two
-things stay in the volume's untracked area, never in history: a database's
-`-shm`, and a nested repository (a skill cloned with git), which tree
-volumes keep out ([trees](../../../docs/trees.md#limits)).
+and checkpoints, the tool containers' homes under `sandboxes/`, and a nested
+repository (a skill cloned with git), its `.git` included and kept whole
+([rules](../../../docs/trees.md#rules-and-the-untracked-area)). One thing
+stays in the volume's untracked area, never in history: a database's
+`-shm`.
 
 To keep something out, mark it `-agentfs` in `attributes`; a path already
 in history leaves it when the volume next opens. For example:

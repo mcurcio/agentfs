@@ -174,7 +174,7 @@ alerts on it ([operator settings](trees.md#operator-settings),
 | Forked volumes, fork delivery, unlinked forks, hidden fork history | **not built**; a tree volume's own forks are built (section 1.2) | `fork create`, `fork deliver` and the other `fork` commands except `fork end` refuse; `agentfs.forkRefs` is logged as `push` |
 | Recording without a mount (`run`, `record`, `flush`) and checkpoints | **not built** | the commands refuse |
 | State areas on NFS | **not built** | not tested on tree volumes |
-| Every other key in the settings | **not built** | `capability="other"`: `tree volumes do not read this setting`. `agentfs.nested = exclude` is built and not listed |
+| Every other key in the settings | **not built** | `capability="other"`: `tree volumes do not read this setting`. `agentfs.nested` is deleted on tree volumes: a config that sets it refuses the mount, naming the key |
 
 The CSI driver on tree volumes ([csi.md](csi.md)):
 
@@ -292,9 +292,9 @@ and the pod changes are in
   same files when Hermes' `terminal.docker_volumes` passes the mount in.
 - **History:** every file in Hermes' home, as saves on the branch `root`
   in the state area: its definitions, settings (`.env` and `auth.json`
-  among them), sessions, logs and checkpoints, and its databases whole at
-  their points. Only a database's `-shm` and a nested repository's files
-  stay in the tree's untracked area
+  among them), sessions, logs, checkpoints and nested repositories (each
+  of their git files whole), and its databases whole at their points. Only
+  a database's `-shm` stays in the tree's untracked area
   ([trees](trees.md#rules-and-the-untracked-area)).
 - **Pushed** to the remote under the volume's prefix, and as the branch
   the example's `agentfsRootBranch` names ([remotes](remotes.md#tree-volumes)).
