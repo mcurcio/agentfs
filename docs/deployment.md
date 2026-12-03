@@ -557,8 +557,8 @@ it, into that namespace.
 ## 10. Hermes
 
 Hermes is an example consumer: an agent whose definitions (skills,
-persona, profiles) are worth recording, next to state that is not
-(secrets, databases, sessions, logs, checkpoints).
+persona, profiles) and SQLite databases are worth recording, next to state
+that is not (secrets, sessions, logs, checkpoints).
 
 ### What is recorded
 
@@ -568,25 +568,36 @@ The rule files become `/data/state/history.git/info/exclude` and
 
 - [`exclude`](../deploy/examples/hermes/exclude) is an allowlist: every
   new path at the top of Hermes' home is excluded except `skills/`,
-  `SOUL.md`, `config.yaml` and `profiles/`; inside each profile, only
-  `SOUL.md`, `config.yaml`, `profile.yaml` and `skills/`.
-- [`attributes`](../deploy/examples/hermes/attributes) marks secrets
-  (`.env`, `auth.json`), databases (`*.db`, `*.sqlite*` and their
-  journals), `sessions/`, `logs/` and `checkpoints/` `-agentfs`
+  `SOUL.md`, `config.yaml`, `profiles/` and the databases (`*.db` and
+  their `-wal`, `-journal` and `-mj*` files); inside each profile, only
+  `SOUL.md`, `config.yaml`, `profile.yaml`, `skills/` and its databases.
+- [`attributes`](../deploy/examples/hermes/attributes) makes each
+  database (`state.db`, `response_store.db`) a database group
+  (`agentfs.commit=fsync agentfs.group=sqlite`): the database and its
+  journals are recorded whole at each of its commits, one point a
+  transaction in Hermes' `delete` journal mode
+  ([members and points](trees.md#members-and-points)). It marks secrets
+  (`.env`, `auth.json`), a database's `-shm`, other SQLite files
+  (`*.sqlite*`), `sessions/`, `logs/` and `checkpoints/` `-agentfs`
   everywhere: never recorded, and a tracked path they mark leaves history
-  when the volume opens. Upstream Hermes v0.22.5 keeps its sessions in
-  `state.db`, not `sessions/`; both are covered. Its databases hold the
-  conversations, tool outputs among them, so the example leaves them out
-  of history and off every remote. A database can be recorded whole as a
-  [database group](trees.md#members-and-points); for Hermes that records
-  and pushes its sessions.
+  when the volume opens. Upstream Hermes v0.22.5 keeps its sessions (the
+  conversations, tool output included) in `state.db`, and the responses it
+  stores in `response_store.db`, so they are recorded with those databases
+  and pushed to every remote the volume pushes to. A database restored from
+  history comes back without that moment's secrets: Hermes keeps its live
+  tokens.
 - [`config`](../deploy/examples/hermes/config), the operator settings,
   keeps nested repositories out (`nested = exclude`, built), and names a
   remote and a patch source (`patchRemote`), which the sidecar logs as not
   built at every boot.
 
 What the rules leave out stays in the volume, in its untracked area:
-Hermes reads and writes it like any other file. `crates/agentfs-cli/tests/cli/deploy_examples.rs`
+Hermes reads and writes it like any other file. So does a database: its
+files are ordinary files there, and only its points reach history. Hermes
+holds `state.db` open for its life, so a fork's point of it lands in the
+volume only once Hermes exits (the landing stall, [trees](trees.md#members-and-points)).
+To read a database back from history, or put one back, see
+[restoring a database](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume). `crates/agentfs-cli/tests/cli/deploy_examples.rs`
 checks these files against a representative layout in every CI run,
 through the tree engine's own rule set. Check the profile layout against
 the Hermes version you run.
@@ -682,7 +693,11 @@ opens. `mount -- COMMAND` runs the copy once the view is up and drains
 when it exits ([running a command](trees.md#running-a-command-in-the-mount)),
 so the Job ends with the import recorded and its history built. `cp -a`
 keeps each file's owner and mode, and history records them; the volume
-root takes `/data/import`'s, which the block sets from `/data`.
+root takes `/data/import`'s, which the block sets from `/data`. The import
+adopts each database whole: its files are moved out of the volume's root
+into `/data/import` and copied back in through the mount, so the first
+file of each group makes the group's record and its last close the group's
+first point, every member whole ([trees](trees.md#members-and-points)).
 
 The block is not resumable: give the Job `backoffLimit: 0`, so a failure
 stops it instead of a retry stopping at `mkdir import`. After a failure,
@@ -690,9 +705,18 @@ stops it instead of a retry stopping at `mkdir import`. After a failure,
 aside (`mv /data/state /data/state.failed`; never into `/data/import`),
 fix the cause from the Job's log, and run the block again from its
 `agentfs ... init` line. Files the
-rules leave out (`.env`, the databases, sessions, logs, nested
-repositories) are copied into the volume's untracked area, never into
-history.
+rules leave out (`.env`, sessions, logs, nested repositories) are copied
+into the volume's untracked area, never into history.
+
+A volume migrated under older Hermes rules, which marked the databases
+`-agentfs`, holds them in its untracked area: with these rules installed,
+each open says them as `tree Unadopted` and records nothing of them until
+each is adopted. Scale Hermes to zero, and run a Job shaped like the
+migration Job above (the same image, privileges, claim and ConfigMap)
+whose `agentfs --state /data/state mount /mnt/hermes -- sh -ec '...'`
+moves every file of each database out of the mount and back in
+([adopting a database](runbooks/recording-failures.md#11-a-database-groups-point-or-adoption));
+then scale Hermes up again.
 
 Then check the history, and remove the import:
 
@@ -739,9 +763,14 @@ that:
   user's;
 - a tool container's edit, made through Hermes' terminal tool, reaches
   the Hermes container and is recorded as root's;
-- `.env`, `state.db` (which holds the sessions), `response_store.db`,
-  `logs/`, and an `auth.json` and a log a tool container writes inside
-  `skills/`, are in the tree but never in history;
+- `.env`, `logs/`, and an `auth.json` and a log a tool container writes
+  inside `skills/`, are in the tree but never in history, whether as files
+  or as database members;
+- `state.db` (which holds the sessions) and `response_store.db` are
+  recorded as database groups: each restored from the root's last point
+  with the reader of the
+  [runbook](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume)
+  passes `integrity_check`;
 - the remote (mirrored, its pushes failing on stderr: no git server
   answers it in CI) and the patch source are logged as not built at each boot,
   across a restart of agentfs with Hermes and docker-in-docker stopped,
@@ -760,7 +789,8 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   and rule files, `subPath` mounts and their liveness probes,
   docker-in-docker as a native sidecar. First upstream Hermes runs on the
   plain volume, then the migration Job above runs as written: the import
-  records Hermes' files with their owners, and `.env`, the databases, the
+  records Hermes' files with their owners and adopts each database whole
+  (each restored from history passes `integrity_check`), and `.env`, the
   logs and a nested repository are in the volume but not in history. Then
   a SIGTERM to the sidecar alone: the pod turns NotReady, the sidecar
   waits for the `subPath` binds until it is killed, its restart logs the
@@ -775,14 +805,19 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   driver ([csi.md](csi.md)), with a `hermes` profile holding these
   rules: the volume's `agentfs host` in the node plugin, the import
   recorded, the remote and the patch source logged as not built, then a
-  pod restart onto a new host where Hermes reads what it had and records
-  a new skill. The claim is `ReadWriteOncePod` with `strategy:
+  restart onto a new host: with Hermes scaled to zero, `state.db` and its
+  journals in the volume are its group's last point in history, which
+  passes `integrity_check`; scaled back up, a new host serves the volume,
+  where Hermes reads what it had and records a new skill. The claim is `ReadWriteOncePod` with `strategy:
   Recreate`: one pod per claim.
 
-Not tested: a profile's files, a real model, tool containers given only
-part of the volume, docker-in-docker without the mount, the fence pod
-across a restart of the sidecar alone, and Hermes' file tools under the
-fence's `HERMES_WRITE_SAFE_ROOT`.
+Not tested: a profile's files, a profile's databases, a real model, tool
+containers given only part of the volume, docker-in-docker without the
+mount, the fence pod across a restart of the sidecar alone, Hermes' file
+tools under the fence's `HERMES_WRITE_SAFE_ROOT`, adopting the databases of
+a volume migrated under older rules, and a database put back from history
+into Hermes' volume. A fork's database landing whole is tested on a plain
+source volume (`ci/e2e-csi-forks.sh`), not on Hermes.
 
 ## 11. Limitations
 

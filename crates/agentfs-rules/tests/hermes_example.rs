@@ -1,7 +1,9 @@
 //! The Hermes example's rules (deploy/examples/hermes) on a tree volume:
-//! secrets, databases, sessions, logs and checkpoints stay out; the agent's
-//! definitions are recorded.
+//! secrets, sessions, logs and checkpoints stay out; the agent's
+//! definitions are recorded; its SQLite databases are recorded as database
+//! groups, each database with its journals, and a `-shm` never.
 
+use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
 use agentfs_rules::{Nested, NewKind, PathFacts, Placement, RuleSet, RuleTexts};
 
 fn hermes() -> RuleSet {
@@ -37,23 +39,54 @@ fn place_new(rules: &RuleSet, path: &str) -> Placement {
     rules.place(path, NewKind::File, facts)
 }
 
+/// A SQLite database group's member: recorded at its group's points, kept
+/// as pieces.
+const MEMBER: Form = Form {
+    when: When::Points(Group {
+        kind: GroupKind::Sqlite,
+    }),
+    keep: Keep::Pieces,
+};
+
 #[test]
-fn secrets_databases_sessions_and_logs_stay_out() {
+fn secrets_sessions_logs_and_a_databases_shm_stay_out() {
     let rules = hermes();
     for path in [
         ".env",
         "auth.json",
-        "state.db",
-        "state.db-wal",
+        "state.db-shm",
         "sessions/x.json",
+        "sessions/x.db",
         "logs/a.log",
         "checkpoints/x",
         "memories/MEMORY.md",
+        "cache.sqlite3",
         "profiles/p/sessions/x",
+        "profiles/p/.env",
     ] {
         assert!(
             matches!(place_new(&rules, path), Placement::Untracked(_)),
             "{path} must not be recorded"
+        );
+    }
+}
+
+#[test]
+fn the_databases_and_their_journals_are_members_of_their_groups() {
+    let rules = hermes();
+    for path in [
+        "state.db",
+        "state.db-wal",
+        "state.db-journal",
+        "state.db-mj0A1B2C3D",
+        "response_store.db",
+        "profiles/p/state.db",
+        "profiles/p/state.db-journal",
+    ] {
+        assert_eq!(
+            place_new(&rules, path),
+            Placement::Tracked(MEMBER),
+            "{path} must be recorded as a member of its database's group"
         );
     }
 }
@@ -69,8 +102,9 @@ fn the_agents_definitions_are_recorded() {
         "profiles/p/config.yaml",
         "profiles/p/skills/s/x",
     ] {
-        assert!(
-            matches!(place_new(&rules, path), Placement::Tracked(_)),
+        assert_eq!(
+            place_new(&rules, path),
+            Placement::Tracked(Form::LINES),
             "{path}"
         );
     }
@@ -83,8 +117,12 @@ fn secrets_are_marked_never_record_even_where_the_allowlist_would_take_them() {
         ".env",
         "skills/s/.env",
         "skills/auth.json",
-        "profiles/p/x.db",
+        "profiles/p/x.db-shm",
+        "sessions/x.db",
     ] {
         assert!(rules.never_records(path), "{path}");
+    }
+    for path in ["state.db", "state.db-journal", "profiles/p/x.db"] {
+        assert!(!rules.never_records(path), "{path}");
     }
 }
