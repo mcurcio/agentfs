@@ -740,10 +740,17 @@ def disk_bytes(history, rev_range):
 
 def repacked(git_dir, scratch):
     """A mirror of `git_dir` repacked whole under the engine's limits: its
-    bytes, the repack's seconds and its peak resident memory."""
+    bytes, the repack's seconds and its peak resident memory.
+
+    The mirror is fetched, not copied: agentfs is running and may repack
+    `git_dir`, and a local clone copies its objects directory file by file,
+    so a pack replaced mid-copy fails it. `--no-local` makes upload-pack read
+    the refs once and send the objects they reach, a consistent snapshot.
+    Objects no ref reaches are not sent, so the bytes are the refs' history
+    only (a copy kept any loose unreachable object through the repack)."""
     mirror = Path(scratch) / "mirror.git"
     shutil.rmtree(mirror, ignore_errors=True)
-    subprocess.run(["git", "clone", "-q", "--mirror", "--no-hardlinks", git_dir, str(mirror)], check=True)
+    subprocess.run(["git", "clone", "-q", "--mirror", "--no-local", git_dir, str(mirror)], check=True)
     start = time.monotonic()
     subprocess.run(["git", "--git-dir", str(mirror), *REPACK_LIMITS, "repack", "-adfq"], check=True)
     took = time.monotonic() - start
