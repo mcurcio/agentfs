@@ -62,9 +62,12 @@ step "git init and $COMMITS commits in the view, git gc after commit $GC_AT"
 ) >>"$work/loop.log" 2>&1 &
 loop=$!
 
-# The commit n a remote commit's `progress` holds, 0 before the first.
+# The commit n a remote commit's `progress` holds: 0 before the first, and
+# while `echo` has truncated it and not yet written (a lower bound still).
 progress_at() { # commit
-  git --git-dir "$remote" show "$1:files/$(tree_git_fanned progress)" 2>/dev/null || echo 0
+  local n
+  n=$(tree_git_file "$remote" "$1" progress 2>/dev/null) || n=
+  echo "${n:-0}"
 }
 
 step "the remote takes several pushes past the gc"
@@ -98,7 +101,7 @@ pass "killed at loop commit $loop_ids; the remote's root is $tip"
 step "lay out the last pushed commit and the mid-loop commits, each with the runbook's block"
 # The mid-loop commits: from the first that holds `progress`, six spread
 # over the rest, and the tip.
-first=$(git --git-dir "$remote" log --reverse --format=%H "$tip" -- "files/$(tree_git_fanned progress)" | sed -n 1p)
+first=$(git --git-dir "$remote" log --reverse --format=%H "$tip" -- "$(tree_git_entry "$remote" "$tip" progress)" | sed -n 1p)
 [ -n "$first" ] || fail "no remote commit holds progress"
 mapfile -t after < <(git --git-dir "$remote" rev-list --reverse --ancestry-path "$first^..$tip")
 total=${#after[@]}
@@ -112,7 +115,10 @@ H=$remote
 for COMMIT in "${picks[@]}"; do
   OUT=$(mktemp -d "$work/out.XXXXXX")
   run_block nested-repositories.md lay-out >/dev/null
+  # An empty progress (recorded between echo's truncate and its write)
+  # reads as the loop's floor, 0.
   at=$(cat "$OUT/progress")
+  at=${at:-0}
   git -C "$OUT/r" fsck --full >"$work/fsck.log" 2>&1 || { cat "$work/fsck.log"; fail "git fsck --full at $COMMIT (loop commit $at)"; }
   # Commit messages are c1, c2, ... in order; ids are checked against the
   # loop's own where the loop wrote them down before the kill.
