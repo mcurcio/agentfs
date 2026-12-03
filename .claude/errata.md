@@ -2689,3 +2689,28 @@ The builder half of S2 landed (26f6a7d: build ahead, the short wait in `History:
 - **Why the owned files cannot hold it:** `ci/e2e-trees-tracer.sh` (image.yml's tracer, step 4 and step 5) asserts the report's workload names exactly: `assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m"` and the same list with `restart long_history`. A new workload in `WORKLOADS` adds `atomic_save` to the report, so both asserts fail and image.yml goes red. Run only under `--probe` (a leg) it would have no bar and never run in CI; run only under `--only` it would not be a release figure. The tracer is not in S2's owned files.
 - **Smallest fix (for the re-cut):** add `ci/e2e-trees-tracer.sh` to S2's owned files for those two lists (and, optionally, a check that `fig-atomic` is in history at `root` once `atomic_save` drained, as the other workloads have).
 - **A finding on mutation probe (b), not blocking:** with `MAX_BATCH_STEPS = 1`, the read-on past the cap and the empty-`ahead` check removed, so a batch ends between a rename and its save built ahead, acceptance 4 (and every other S2 test) still passes. The hazard the page names ("the actor's move onto the built point would hand it a saved map that already holds a save still pending live") does not arise today: a save is built ahead only once its step is durable, so it is no longer pending live, and `Files::rebuilt` keeps the actor's own map of any file changed after the built point (the save's step is after it). The code keeps the rule anyway (a batch that builds ahead ends at or after the save's record, and one that would stop short inside it is built again ending before the earlier rename); the page's reason, and probe (b) as a test of it, need restating.
+
+## 2026-12-03, nested S4 and S6 (nested-slices.md §S4, §S6): the crossing rules also recognise bare repositories
+
+The owner approved R17 to R17.4 and, as general guidance, that the crossing rules recognise a bare repository (a
+directory holding `HEAD`, `objects/` and `refs/`) as they recognise a `.git` ("that generally sounds correct",
+OWNER-GUIDANCE.md 2026-12-03).
+
+- **What changes on the S4 page:** a path alone cannot say it is inside a bare repository, so the committed
+  `crossing(path: &str) -> Crossing` gains the snapshot's view: a path is within a git directory when a component is
+  `.git` (case-insensitively, as git refuses it) or an ancestor directory holds `HEAD`, a directory `objects/` and a
+  directory `refs/` in the snapshot judged (base or incoming for a landing; either side for a sync). The S4
+  implementer chooses the smallest public shape (for example `crossing(path, is_git_dir: impl Fn(&str) -> bool)` with a
+  private helper over `Snapshot`) and keeps `land`, `sync`, `undecided` and `touches` signatures unchanged.
+- **Acceptance added to S4:** 5. In a bare repository `c/` (`c/HEAD`, `c/objects/ab/cd`, `c/refs/heads/main`), a
+  fork's delete of `c/objects/ab/cd` does not land, and its `c/objects/ab/tmp_obj_1` and `c/packed-refs.lock` never
+  land; a folder holding only `HEAD` and `objects/` (no `refs/`) is not a repository, and its deletes cross.
+  Mutation probe (d): drop the bare-repository test: acceptance 5 fails.
+- **S5 is unchanged:** placement (lines or whole) is not part of this answer; a bare repository is kept whole only
+  where `info/attributes` says so (S7's `checkpoints/** binary` for Hermes).
+- **S6:** the model's reimplemented crossing recognises bare repositories the same way, with a scenario
+  `r17_3_a_bare_repositorys_object_deletes_never_cross`; R17.3 and R17.4's ledger rows say "a `.git`, or a bare
+  repository (`HEAD`, `objects/` and `refs/`)".
+- **`agentfs.nested` in `agentfs-core`:** not in S4 to S8. Its recording engine builds `working-tree` and
+  `exclude` (`crates/agentfs-core/src/nested.rs`, `config.rs`), so deleting the key there changes that engine's
+  recording of nested repositories, not only a setting; it is sized separately after S8.
