@@ -219,6 +219,10 @@ pub(in crate::tree_actor) trait Lands {
         f: impl FnOnce(&mut TreeActor) -> Result<R>,
     ) -> Result<R>;
 
+    /// A take is decided and begins to land: before its groups are read.
+    /// Nothing but a test's hook (`Recording::on_take_decided_with`).
+    fn decided(&mut self) {}
+
     /// The volume's failed takes, reached without the lock.
     fn failures(&self) -> &TakeFailures;
 }
@@ -268,6 +272,15 @@ pub(in crate::tree_actor) fn take_one(
             }
         }
         Ok(Took::Waiting | Took::Empty) | Err(Error::Stopped | Error::Unruled { .. }) => {}
+        // A fork dropped while its take ran (its upstream's settle, on
+        // another thread): its queue went with it, so the take is empty,
+        // whichever read found the fork gone. Not a failure.
+        Err(_) if dropped(actor, tree) => {
+            if let Some(entry) = &deciding {
+                actor.failures().cleared(entry);
+            }
+            return Ok(Took::Empty);
+        }
         Err(error) => {
             // Failed before a decision named an entry: the queue's first.
             if deciding.is_none() {
@@ -281,6 +294,14 @@ pub(in crate::tree_actor) fn take_one(
         }
     }
     result
+}
+
+/// Whether `tree` is a fork dropped since its take began: the actor runs and
+/// no longer serves it.
+fn dropped(actor: &mut impl Lands, tree: TreeId) -> bool {
+    actor
+        .with(|a| Ok(!a.is_stopped() && !a.trees.contains_key(&tree)))
+        .unwrap_or(false)
 }
 
 /// [`take_one`]'s take, `deciding` the entry it decides or lands last.
@@ -326,6 +347,7 @@ fn attempt(
             return Ok(Took::Waiting);
         };
         *deciding = Some(decision.entry.clone());
+        actor.decided();
         // A take writing a member waits for its group's queued calls, then
         // holds its gate, before the actor's lock (R16.3).
         let groups = actor.with(|a| a.take_groups(&decision))?;
@@ -1119,6 +1141,35 @@ mod tests {
     use super::*;
 
     const ROOT: TreeId = TreeId::Root;
+
+    /// The `kinds=` of a `tree Collision` line: each kind's label once, in
+    /// the order the landing's decisions first name it.
+    #[test]
+    fn a_collisions_kinds_are_named_once_each() {
+        use agentfs_referee::{Cause, Collision, CollisionKind, Version};
+
+        let decision = |kind| Collision {
+            lost: Version::Entry { path: "a".into() },
+            winner: Version::Entry { path: "a".into() },
+            kind,
+        };
+        let collisions = [
+            CollisionKind::Line,
+            CollisionKind::Line,
+            CollisionKind::Name,
+            CollisionKind::Whole,
+            CollisionKind::Entry(Cause::Metadata),
+            CollisionKind::Opaque,
+            CollisionKind::Name,
+            CollisionKind::Entry(Cause::DirectoryGone),
+        ]
+        .map(decision);
+        assert_eq!(
+            kinds_of(&collisions),
+            ["Line", "Name", "Whole", "Entry", "Opaque"]
+        );
+        assert!(kinds_of(&[]).is_empty());
+    }
 
     fn put(v: &mut TreeActor, tree: TreeId, path: &str, bytes: &[u8]) {
         let create = v.read(tree, path).is_err();

@@ -113,7 +113,9 @@ anyone asking.
 To read history with git, wait for the build first: `Recording::settle()`
 waits for every save begun before it, then until every record appended is
 built; `settle_mirrors` waits for the records appended, and the mirrors.
-A take the worker has not made yet is not waited for.
+A take the worker has not made yet is not waited for. A consumer's own
+`Recording::take_next` takes in turn with the worker: takes run one at a
+time per volume ([takes](../trees.md#takes)).
 
 ## Mirrors
 
