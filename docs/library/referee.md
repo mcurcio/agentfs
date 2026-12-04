@@ -75,15 +75,16 @@ directories are bare repositories:
 | `Crossing` | Paths in a git directory | A landing and a sync |
 |---|---|---|
 | `Crosses` | every other path, and every path outside one | as any file |
-| `KeepsDeletes` | under `objects/` | its writes cross; its delete never lands, and a sync keeps the fork's file the upstream ended |
+| `KeepsDeletes` | under `objects/` | its writes cross; its delete never lands, and a sync keeps the fork's file the upstream ended and shows ended a file the fork ended (the fork's prune stays its own) |
 | `Never` | a lock (`*.lock`) anywhere in it; `tmp_*` and `.tmp-*` under `objects/` | taken out of both sides: neither its writes nor its delete cross, a sync hides the upstream's and keeps the fork's |
 
-A git directory is the path's first component exactly `.git`
+A git directory is a directory named exactly `.git`
 (`agentfs_contracts::paths::within_git_dir`, the one test the Rules
 domain's kept-whole placement uses too), or a bare repository: a directory
 holding a file `HEAD`, a directory `objects/` and a directory `refs/` in
-either snapshot judged (`dirs` records it, or a live file is under it). The
-outermost wins. A lock renamed onto a path that crosses lands as a new file
+either snapshot judged (`dirs` records it, or a live file is under it), the
+tree's root among them. The innermost one above a path judges it, so a
+submodule's `.git/modules/<name>` judges its own files. A lock renamed onto a path that crosses lands as a new file
 there, as git's `index.lock` onto `index`.
 
 ## Its port and its errors
