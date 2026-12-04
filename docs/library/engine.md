@@ -618,6 +618,44 @@ with a save in flight begun before the end is saved when that save lands, after
 it. A failure (of an append or a save) is logged and an unsaved close stays
 pending, saved at its tree's next step. Lock order: the actor, then the bindings.
 
+### Restores, reverts and patches
+
+A restore, a revert and a patch are each one Apply step
+([the Apply step](../trees.md#the-apply-step)). `Recording` reads their plans
+from history, on a stopped volume (it settles the builder first):
+
+| Call | Does |
+|---|---|
+| `resolve(rev)` | A commit of history by a 40-hex id or any revision `git rev-parse` reads; one that is not agentfs's (no envelope and a parent) is `UnknownCommit` |
+| `head_commit(tree)` | The tree's head commit in history |
+| `plan_restore(tree, scope, from)` | An `ApplyPlan` writing `from`'s entries under `scope` (`RestoreScope::Whole` or a path) over the tree's head: each file and directory as `from` holds it, each entry the head holds there that `from` lacks removed, missing parent directories added. Removes come first (deepest first), then directories (parents first), then files |
+| `plan_revert(commit)` | An `ApplyPlan` undoing `commit`'s change over its first parent, against the root's head |
+| `outcome(fork, base)` | A fork's `ForkOutcome` from history alone, so it answers after the fork dropped: `Waiting` (its entry is in the root's queue; `failing` when that take fails), `Lost` (its change kept under `refs/collisions/root/<n>`, with the paths its collisions name), `Landed` (the commit of the root's line that brought it) or `Unwritten` |
+
+A plan is refused with a `PlanRefusal` (`PlanError::Refused`), and nothing is
+recorded: `UnknownCommit`, `NotOnLine` (a revert's commit off the root's
+first-parent line), `RootCommit`, `NothingAt` (a scope neither side holds),
+`Untracked` (a path the operator's rules keep untracked), `GroupMember` (a
+database group's member: groups are not built), `NestedObjects` (a revert
+changing a path the crossing rules never carry whole: a nested repository's
+objects or locks) and `RevertsNothing`. An `ApplyPlan` names its volume's
+state area and is applied only there (`Invalid`).
+
+`SessionGuard::apply(plan, source)` records the plan as one Apply step,
+`Source` naming what it applies (`Restore`, `Revert` or `Patch`), the plan's
+writer the commit's. It waits (`WaitFor`) while any entry's path has a
+pending save; it skips each entry already as planned and answers
+`Applied::Unchanged` when nothing is left, else `Applied::Recorded { step }`.
+The step is checked on a copy of the tree before it is recorded, so a refused
+step leaves the tree as it was.
+
+A revert's or a patch's change is made in a keyed fork of the root started at
+the commit it was written against (the store's `create_at`, below; the actor's
+crate-private `TreeActor::fork_at_with(base, rows)`). Every fork's start leaves
+out each lock and temporary object of a nested repository: if its start holds
+one, the fork's first commit is one `Sync` commit removing it
+([forks made at a commit](../trees.md#forks-made-at-a-commit)).
+
 ### The domains' store
 
 The Volume, Clients and Trees domains keep their records as rows on the
@@ -625,7 +663,9 @@ volume's one tree actor, through the ports in `agentfs_contracts::ports`;
 their services, rows, events and invariants are on [the shared kernel and
 the domains](domains.md). `store::TreeStore::new(recording)` implements the
 ports over a served volume (`Arc<Recording>`): Trees' `ForkStore` (`load`,
-`create`, `end`, `drop_fork`), Clients' `ClientStore`, Volume's `VolumeStore`
+`create`, `create_at`, `on_line`, `end`, `drop_fork`; `create_at` makes a keyed
+fork of the root at a commit of the root's line, and `on_line` says whether a
+commit is on it), Clients' `ClientStore`, Volume's `VolumeStore`
 and `QueueFacts`. Each write is one journal step, the same commit point as a
 save: a fork's branch and its row are one record, or a row step holds rows
 alone. The store makes it durable (one group-commit fsync, outside the

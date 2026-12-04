@@ -5893,3 +5893,98 @@ fn r17_4_a_lock_renamed_into_place_lands_as_the_file_there() {
     }
     assert!(w.collisions.is_empty(), "{:?}", w.collisions);
 }
+
+/// R17.4 at a fork's start (the owner, 2026-12-04, asked whether a new fork
+/// never copies git lock files: "ok"): a new fork never holds a lock. The root
+/// holds `main.lock` when the fork is made: the fork's first head is one
+/// `Sync` commit by the volume on the root's head, without it. Once the root
+/// renames the lock into place, the ref reaches the fork as any file does.
+#[test]
+fn r17_4_a_new_fork_holds_no_lock() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/refs/heads/main.lock", "c1\n");
+    let base = w.head(TreeId::ROOT);
+    let f = w.create_fork(TreeId::ROOT);
+    ok(&mut w);
+    assert_eq!(bytes_at(&w, f, "r/.git/refs/heads/main.lock"), None);
+    let head = w.head(f);
+    assert_ne!(head, base, "the fork's first head removes the lock");
+    assert_eq!(git(w.repo(), &["rev-parse", &format!("{head}^")]), base);
+    assert_eq!(
+        git(w.repo(), &["log", "-1", "--format=%s", &head]),
+        "Sync by agentfs"
+    );
+    w.rename(
+        &m1(),
+        "r/.git/refs/heads/main.lock",
+        "r/.git/refs/heads/main",
+    );
+    ok(&mut w);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(
+            bytes_at(&w, t, "r/.git/refs/heads/main").as_deref(),
+            Some("c1\n"),
+            "{t:?}"
+        );
+        assert_eq!(bytes_at(&w, t, "r/.git/refs/heads/main.lock"), None);
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+/// R18 (the owner, 2026-12-04: "ideally, patches are just a kind of a fork"):
+/// a patch or a revert is a fork's one change made at the commit it was
+/// written against, landed whole by rules 3 and 3e. A fork made when the head
+/// was B, whose sync is not taken before its save, decides as a fork made at B
+/// does: the agent's later line in the same file stays beside the change's
+/// line; and a change one of whose lines the agent changed again loses whole,
+/// its clean line with it, kept in history under its collision ref.
+#[test]
+fn r18_a_change_made_at_an_old_base_keeps_the_agents_lines() {
+    let mut w = world();
+    let f = w.create_fork(TreeId::ROOT);
+    let m = w.save(&m1(), "a", 0);
+    assert_eq!(w.queue_len(f), 1, "the fork's sync waits: it is at B");
+    let x = w.save(&Client::Fork(f), "a", 1);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert!(has(&w, t, "a", &m) && has(&w, t, "a", &x), "{t:?}");
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+
+    let mut w = world();
+    let f = w.create_fork(TreeId::ROOT);
+    let m = w.save(&m1(), "a", 1);
+    let v = save_lines(&mut w, &Client::Fork(f), "a", &[1, 2]);
+    let change = w.head(f);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert!(has(&w, t, "a", &m), "{t:?}");
+        assert!(!has(&w, t, "a", &v[0]) && !has(&w, t, "a", &v[1]), "{t:?}");
+    }
+    assert_eq!(
+        decided(&w),
+        [
+            (
+                TreeId::ROOT,
+                By::Line,
+                vec![v[0].clone()],
+                vec![m.clone()],
+                change.clone()
+            ),
+            (
+                TreeId::ROOT,
+                By::Whole,
+                vec![v[1].clone()],
+                vec![m.clone()],
+                change.clone()
+            ),
+        ],
+    );
+    assert_eq!(
+        git(w.repo(), &["rev-parse", &w.collisions[0].reference]),
+        change,
+        "the lost change stays in history"
+    );
+}

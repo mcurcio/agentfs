@@ -573,6 +573,23 @@ Which file is kept whole and how the crossing rules read a path is MODEL.md's ru
 - **R17.4** · approved · A lock file (`*.lock`) anywhere in a `.git` or a bare repository (`HEAD`, `objects/` and
   `refs/`), and a temporary file under its `objects/` (git's `tmp_*` and `git repack`'s `.tmp-*`), never lands and
   never syncs. A fork and its upstream need not agree on them. A lock renamed onto a path that crosses lands as the
-  file there. Owner, 2026-12-03: "that generally sounds correct".
+  file there. Owner, 2026-12-03: "that generally sounds correct". A new fork never holds one: when the commit it
+  starts from holds a lock or a temporary object, the fork's branch starts with one agentfs commit removing it, and
+  the fork shows such a file only once it is renamed where it crosses. Owner, 2026-12-04, asked whether a new fork
+  never copies git lock files: "ok".
   Tests: `r17_4_locks_and_temporary_objects_never_cross`, `r17_4_a_lock_renamed_into_place_lands_as_the_file_there`,
-  `r17_3_a_bare_repositorys_object_deletes_never_cross`
+  `r17_3_a_bare_repositorys_object_deletes_never_cross`, `r17_4_a_new_fork_holds_no_lock`,
+  `a_new_fork_copies_no_lock_file`
+
+## 13. Patches and reverts
+
+The owner, 2026-12-04, asked with background whether an iac patch and a revert are judged as a fork made at the
+commit they were written against: "ideally, patches are just a kind of a fork" (`OWNER-GUIDANCE.md`). A restore is
+not judged: it writes a commit's files whole on a stopped volume.
+
+- **R18** · approved · A patch or a revert is a fork's one change made at the commit it was written against, landed
+  whole by rules 3 and 3e; a lost one stays in history. The fork is made at that commit of the root's line, as a fork
+  made when the root's head was that commit whose sync was not taken before its save. Owner, 2026-12-04: "ideally,
+  patches are just a kind of a fork".
+  Tests: `r18_a_change_made_at_an_old_base_keeps_the_agents_lines`,
+  `r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b`

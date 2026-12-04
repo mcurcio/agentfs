@@ -16,7 +16,7 @@ use std::path::Path;
 use lineage::Lineage;
 
 use crate::calls::{Client, TreeId, TxnId};
-use crate::content::{Content, Line, PATHS, State, is_root, writer_of};
+use crate::content::{Content, Line, PATHS, State, UNBORN, is_root, writer_of};
 use crate::entries::{self, Entries, Key, Raw};
 use crate::git::{git, try_git};
 use crate::groups;
@@ -2127,9 +2127,14 @@ impl Checker {
                 if !parents.is_empty() && first.records().any(|l| *l == rec) {
                     continue;
                 }
+                // excuse: R17.4 a new fork's start holds a lock as the fork never had it: unborn
+                let unheld = cause.trim() == "Sync"
+                    && writers[0] == "agentfs"
+                    && UNBORN.contains(&path.as_str())
+                    && is_root(&rec.id);
                 let bad = match parents.len() {
                     0 => false,
-                    1 => writer_of(&rec.id) != writers[0],
+                    1 => writer_of(&rec.id) != writers[0] && !unheld,
                     _ => !parents
                         .iter()
                         .any(|p| w.file(p, &path).records().any(|l| *l == rec)),

@@ -1389,6 +1389,18 @@ impl World {
         let mine = self.entries_used.then(|| self.records(ours));
         for f in PATHS {
             let (theirs, own) = (self.file(up, f), self.file(ours, f));
+            // A file the fork never had, because its start left out a lock
+            // there ([`World::without_locks`]), shows the upstream's once that
+            // file is where it crosses.
+            if own.name.id == f
+                && !own.name.live()
+                && cross(&theirs).is_some_and(|c| c != Crossing::Never)
+            {
+                if self.file(&tree, f) != theirs {
+                    files.insert(f.to_string(), theirs);
+                }
+                continue;
+            }
             let keeps_deletes = Some(Crossing::KeepsDeletes);
             let kept = cross(&theirs) == never
                 || cross(&own) == never
@@ -1606,6 +1618,7 @@ impl World {
         // R16.4: the fork starts from a point of each group, taken at its step.
         let forking = self.forking(upstream, id);
         let head = self.head(upstream);
+        let head = self.without_locks(&head, id).unwrap_or(head);
         self.forks.insert(
             id,
             Fork {
@@ -1626,6 +1639,38 @@ impl World {
             Some(_) => out_of_scope("nested-fork"),
         });
         id
+    }
+
+    /// R17.4, a new fork's start: a new fork never holds a file that never
+    /// crosses (a lock, a temporary object). If the upstream's head `head`
+    /// holds one, the fork's first head is one `Sync` commit on `head`, by
+    /// the volume, without them: each such file as the fork never had it
+    /// (unborn), as a sync keeps a file the upstream never had. None if
+    /// `head` holds none. Only a create makes a file at such a path in the
+    /// model: files `a` to `d` start outside every git directory, and a rename
+    /// of one onto a lock is not modelled.
+    fn without_locks(&self, head: &str, fork: TreeId) -> Option<String> {
+        let bare = self.bare_in(&[head]);
+        let locks: BTreeMap<String, Content> = PATHS
+            .iter()
+            .filter(|f| {
+                self.file(head, f)
+                    .path()
+                    .is_some_and(|p| nested::crossing(p, &bare) == Crossing::Never)
+            })
+            .map(|f| {
+                assert!(
+                    UNBORN.contains(f),
+                    "file {f} renamed onto a lock path before a fork: not modelled"
+                );
+                (f.to_string(), Content::root(f))
+            })
+            .collect();
+        if locks.is_empty() {
+            return None;
+        }
+        let tree = self.tree_with(Some(head), &locks);
+        Some(self.commit(&[head], &tree, "agentfs", "Sync", &self.names.name(fork)))
     }
 
     /// Rule 1: open `p` for writing, write line `slot` (a program's byte

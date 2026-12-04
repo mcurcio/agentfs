@@ -498,6 +498,7 @@ that did not collide itself as lost with its change (`By::Whole`), for the upstr
 | an ordinary save | the whole file as written at one close (a path call's name lines: an unlink, a rename, both halves of a rename-over) |
 | a transaction's commit | all its files: at its commit into its fork (§9), and again at each queue above |
 | a nested fork's landing commit | what that landing applied in its tree (§10) |
+| an Apply step (a restore, a revert, a patch) | all its entries, in one commit: a revert's or a patch's fork is made at the commit it was written against, and its one change lands or loses whole (R18) |
 
 Only a lost line costs a change; a dropped one (same, or stale) costs nothing. A delete the upstream's delete agrees
 with is an ordinary version of its change (the owner, 2026-11-05): it applies when its change wins, is named when it
@@ -740,6 +741,11 @@ A lock renamed onto a path that crosses lands as the file there, a new file if t
 (the model's choice, R17.3) a fork's own object delete; and a file the fork made at a lock whose move to where it
 crosses has not landed yet. The invariants except exactly these files (MODEL.md, rule 17). Two trees that make one
 new name in a `.git` apart is open (MODEL.md, finding 53).
+
+A new fork never holds a lock or a temporary object (R17.4, the owner, 2026-12-04: "ok"). When the commit a fork
+starts from holds one, the fork's first head is one `Sync` commit by the volume on that commit, without it: the fork
+holds such a file as one it never had, and a sync shows the upstream's file once it is renamed where it crosses.
+Otherwise the fork's first head is the commit it starts from.
 
 ## 8. Sync: fetch, then fast-forward to the decided state
 

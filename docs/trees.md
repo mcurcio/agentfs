@@ -446,6 +446,44 @@ The journal records a drop as `Change::Drop { fork }`: its pointer changes delet
 the branch and the queue entries, and the actor, the restart's replay and the
 builder each forget the tree.
 
+### Forks made at a commit
+
+A keyed fork of the root can start at a commit of the root's line instead of
+the root's head (`create_at`, for the integrator launcher): a revert's or a
+patch's fork, keyed `revert/<C>` or `patch/<n>/<tip>`, starts at the commit its
+change was written against. The commit must be on the root's first-parent line;
+one off it is refused (`NotOnLine`) and nothing is written. A second call under
+an open key returns that fork, whatever commit it names. The create is one
+journal step, `Change::Fork` with its start: the start's files are read as a
+take of that commit reads them, so the fork holds the same files, object
+numbers and line versions a fork made when the root's head was that commit
+would hold. Its landing is judged by the ordinary rules: a fork made at `B` and
+saved decides as a fork made when the head was `B` whose sync was not taken
+before its save ([R18](target-architecture/rules-ledger.md#13-patches-and-reverts)).
+
+Every fork's start, `create` and `create_at` alike, leaves out each path a
+nested repository's crossing rules never carry (a lock, a temporary object;
+[nested repositories](#nested-repositories)). If the start holds one, the
+fork's branch is one `Sync` commit by the volume on the start, without it;
+otherwise the branch is the start commit (or the upstream's head).
+
+### The Apply step
+
+A restore, a revert and a patch write their files in one step: an Apply step,
+`Change::Apply`, one journal record holding every entry (files, directories,
+removes; its bytes in pieces of at most 16 MiB, as a take's) and one history
+commit. The commit's subject is `Restore by <writer>` for a restore and
+`Apply by <writer>` for a revert or a patch, its cause `Direct`, and an
+`Agentfs-Source` trailer names what it applies (`restore <commit> <path>`,
+`revert <commit>`, `patch <n> <tip>`). An entry already as planned is skipped; a
+plan that changes nothing records nothing. A plan whose path has a pending save
+waits for it. The plans are read from history on a stopped volume: a restore's
+plan is the commit's files under the path (removing what the commit lacks), and
+a revert's is the commit's change undone over its first parent. A revert of a
+path the crossing rules never carry whole (a nested repository's objects or
+locks) is refused, and so is a restore or a revert into a path the rules keep
+untracked, and an entry of a database group (groups are not built).
+
 ## Volume lifecycle
 
 A volume is staged while a mount serves it, draining once it is told to stop, and
@@ -1874,10 +1912,12 @@ collision recorded (it stays in the repository's objects and the upstream's
 history). When a fork and its upstream each make one new name in a `.git`
 (both commit on `refs/heads/main`, say), the fork's file at that name shows
 no bytes until its rename onto it lands. A reflog may land out of order
-between them. A fork made while its upstream's git holds a lock (an
-`index.lock`, a `refs/heads/main.lock`) takes that lock, and keeps it after
-the upstream's git removes its own, since the removal never syncs: git in the
-fork then refuses to take that lock until the file is removed by hand.
+between them. A new fork never holds a lock or a temporary object: when the
+commit it starts from holds one (an `index.lock`, a `refs/heads/main.lock`),
+the fork's branch starts with one `Sync` commit by the volume on that commit,
+without it ([forks made at a commit](#forks-made-at-a-commit)). Once the
+upstream's git renames its lock into place, the file there syncs into the fork
+as any file does.
 
 **A sync has no time bound.** A fork shows its upstream's saves once
 history has built them and a take has synced them ([takes](#takes)), and a

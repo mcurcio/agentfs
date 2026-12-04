@@ -66,7 +66,7 @@ tree left empty. `release_claim` removes a dropped fork's writer claim with
 
 `TreesService` (`agentfs-trees`) answers a second keyed `create` with its open
 fork and ends forks (`end`, `end_keyed`) through Trees' `ForkStore` (`load`,
-`create`, `end`, `drop_fork`). `settle(clients)` is its one judgement from
+`create`, `create_at`, `on_line`, `end`, `drop_fork`). `settle(clients)` is its one judgement from
 facts asked now: every open unkeyed fork no client is attached to (asked of
 Clients' `attached_any`) ends, and every ended fork the store lets go drops.
 It runs at boot after Clients' `reconcile`, at each `LastDetached` and after
@@ -75,6 +75,18 @@ each take, so an end a crash or a failed step left undone is judged again.
 boot and at the drain) also releases the claim of every fork Trees reports
 dropped. `detach` is idempotent within a run: rows are removed at an end, so
 a client ended in an earlier run answers `UnknownClient`.
+
+`TreesService::create_at(key, base, by, at)` makes a keyed fork of the root
+started at `base`, a commit of the root's first-parent line, for the
+integrator launcher alone: `by` is an `IntegratorCap`
+(`agentfs_contracts::caps`), whose launcher is `integrator`
+(`IntegratorCap::LAUNCHER`). An open fork under `key` is returned as it is,
+whatever `base`; an ended one is `Ended`. A `base` off the root's line is
+`TreeError::NotOnLine(base)`, asked of the store's `on_line` before any step,
+so nothing is written and no fork number is taken. Otherwise the store's
+`create_at` writes the fork and its row (`ForkCreated`, landing automatic) as
+one step, as `create` does ([forks made at a
+commit](../trees.md#forks-made-at-a-commit)).
 
 Volume's `VolumeStore` (`load`, `record`) keeps the volume's lifecycle row:
 one row step per move, `VolumeStaged`,
