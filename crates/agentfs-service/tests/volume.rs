@@ -489,22 +489,12 @@ fn a_landing_before_the_observer_is_settled_as_it_is_installed() {
     );
 }
 
-/// The take worker's threads in this process: nextest runs each test in a
-/// process of its own, so they are this test's.
-fn take_workers() -> usize {
-    std::fs::read_dir("/proc/self/task")
-        .unwrap()
-        .flatten()
-        .filter(|task| {
-            std::fs::read_to_string(task.path().join("comm"))
-                .is_ok_and(|comm| comm.trim_end() == "tree-takes")
-        })
-        .count()
-}
-
 /// The stop's `stop_mirrors` stops the take worker and joins it before the
 /// last push: no take is made after it, so none appends a record after the
-/// stop's build. A fork's save after it stays queued for whoever takes it.
+/// stop's build. The join is seen through the observer, which the stop drops
+/// only once the worker has ended (a joined thread's `/proc` entry can
+/// outlive its join, so the test does not count threads). A fork's save after
+/// it stays queued for whoever takes it.
 #[test]
 fn the_stop_ends_the_take_worker_before_its_last_push() {
     use std::sync::{Arc, Mutex, mpsc};
@@ -517,22 +507,29 @@ fn the_stop_ends_the_take_worker_before_its_last_push() {
     let mut domains = stage(dir.path()).unwrap();
     let (heard, events) = mpsc::channel();
     let heard = Mutex::new(heard);
+    // Held by the observer alone: its count falls when the observer goes.
+    let held = Arc::new(());
+    let witness = Arc::clone(&held);
     domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
+        let _witness = &witness;
         if event == TakeEvent::Landed {
             let _ = heard.lock().unwrap().send(());
         }
     }));
-    let (_, writer, root, held) = a_held_landing(&mut domains);
-    root.close(held).unwrap();
+    let (_, writer, root, open) = a_held_landing(&mut domains);
+    root.close(open).unwrap();
     // The bound only fails a test whose worker never takes: nothing waits
-    // on it. A thread is named before it runs anything, so the worker that
-    // took has its name.
+    // on it.
     events
         .recv_timeout(Duration::from_secs(60))
         .expect("the worker landed the fork's save");
-    assert_eq!(take_workers(), 1);
+    assert_eq!(Arc::strong_count(&held), 2, "the worker's observer");
     domains.stop_mirrors(Duration::ZERO);
-    assert_eq!(take_workers(), 0, "the take worker was joined");
+    assert_eq!(
+        Arc::strong_count(&held),
+        1,
+        "the take worker was joined and its observer dropped"
+    );
     let fork = domains.sessions().session(writer.session).unwrap();
     let h = fork.lock().unwrap().write_open("a.txt", None).unwrap();
     fork.lock().unwrap().write(h, 0, b"again\n", false).unwrap();

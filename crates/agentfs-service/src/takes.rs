@@ -90,7 +90,8 @@ impl Takes {
         })
     }
 
-    /// `observer` hears every take from now on, in place of any earlier one.
+    /// `observer` hears every take from now on, in place of any earlier one,
+    /// until the worker is stopped and joined, which drops it.
     pub(crate) fn observe(&self, observer: TakeObserver) {
         if let Some(running) = &self.running {
             *running
@@ -101,17 +102,27 @@ impl Takes {
     }
 
     /// Stops the worker: its take in progress finishes, and no other
-    /// starts. With `join`, waits for its thread. Idempotent.
+    /// starts. With `join`, waits for its thread, then drops the observer:
+    /// nothing tells it anything more. Idempotent.
     pub(crate) fn stop(&mut self, join: bool) {
         let Some(running) = &mut self.running else {
             return;
         };
         running.stop.store(true, Ordering::Release);
         running.recording.wake_workers();
-        if join && let Some(thread) = running.thread.take() {
+        if !join {
+            return;
+        }
+        if let Some(thread) = running.thread.take() {
             // A panic on the worker's thread was reported there.
             let _ = thread.join();
         }
+        // The worker has ended: a call to the observer was on its thread.
+        running
+            .observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -167,8 +178,9 @@ impl Domains {
     /// observer; one is needed to settle after each landing (call
     /// [`Domains::settle`] on this thread at each [`TakeEvent::Landed`] and
     /// [`TakeEvent::Failed`]: a drain releases only then) and to drop cached
-    /// contents ([`TakeEvent::Changed`]). Nothing for domains that are not
-    /// staged.
+    /// contents ([`TakeEvent::Changed`]). `Domains::stop_mirrors` stops and
+    /// joins the worker, then drops the observer. Nothing for domains that
+    /// are not staged.
     pub fn observe_takes(&mut self, observer: TakeObserver) {
         self.takes.observe(observer);
         self.settle();
