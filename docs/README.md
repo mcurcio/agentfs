@@ -76,7 +76,6 @@ that point to it.
 | [The start branch moved](runbooks/start-branch-moved.md) | `StartBranchMoved`: the old branch received commits after a move |
 | [A fork's publish is refused](runbooks/fork-refused.md) | `ForkRefused`, by reason |
 | [A moved directory could not be reconciled](runbooks/reconcile-failed.md) | `ReconcileFailed` |
-| [Worktree paths found by the heuristic](runbooks/worktree-heuristic.md) | `agentfs.nested.gitdir_heuristic` counting |
 | [Restoring a nested repository](runbooks/nested-repositories.md) | A git repository nested in a tree volume wanted back from history: laying it out of a commit with `git`, then `git fsck` |
 
 ## How it works

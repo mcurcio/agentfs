@@ -40,7 +40,6 @@ use crate::history_service::{ClientError, FrontLease, HistoryClient, PathStamp};
 use crate::identity::{Context, IdentityRenderer};
 use crate::journal::{Journal, OpenReport};
 use crate::lfs::{ObjectCache, Store, StorePolicy};
-use crate::nested;
 use crate::operations::{ActorBusy, OperationGuard, Operations};
 use crate::pending::{PendingId, PendingStore};
 use crate::reconcile::{self, Duties, Duty};
@@ -807,7 +806,7 @@ pub fn open(
         finished,
         operations: operations.clone(),
         pending: pending.clone(),
-        rules: rules.clone(),
+        rules,
         claims: Arc::new(PathClaims::default()),
         checks: checks.clone(),
         store_policy: StorePolicy {
@@ -832,7 +831,6 @@ pub fn open(
         context,
         origins: Mutex::new(HashMap::new()),
         checks,
-        rules,
         tree_known: true,
         events,
         telemetry: telemetry.clone(),
@@ -1052,7 +1050,7 @@ impl Recorder {
     /// journaled after it. Records for unrelated paths do not wait for each
     /// other.
     ///
-    /// Rule files and nested repositories are read without a claim on them,
+    /// Rule files are read without a claim on them,
     /// so a first write racing an edit of the `.gitignore` that covers it may
     /// be decided by either version of the rules.
     pub fn record(
@@ -1865,7 +1863,7 @@ impl Recorder {
     /// it. The tree beneath `to` is reconciled by the commit loop before
     /// the move is committed. Nothing is journaled when nothing is tracked
     /// at or beneath either path and the rules exclude everything beneath
-    /// `to` (an ignored or nested directory).
+    /// `to` (an ignored directory).
     ///
     /// The caller must hold off every other boundary that could name a
     /// path beneath either directory until this returns (the FUSE layer
@@ -2285,7 +2283,7 @@ impl Recorder {
 
     /// The rules' decision for each input. A front asks the
     /// history service whether a path is tracked only when the decision
-    /// depends on it (an ignored or nested path), in one query for the
+    /// depends on it (an ignored path), in one query for the
     /// whole record, and leaves removals to the service, which holds the
     /// tracked set.
     fn decide_all(&self, inputs: &[Input]) -> Result<Vec<Decision>, VolumeError> {
@@ -2394,8 +2392,7 @@ pub struct Committer {
     /// force, so the service's own committer is used instead.
     origins: Mutex<HashMap<Origin, Option<IdentityRenderer>>>,
     checks: Arc<Checks>,
-    rules: Arc<Rules>,
-    /// Whether `rules.tree()` is the real backing tree.
+    /// Whether the volume was opened over the real backing tree.
     tree_known: bool,
     events: Events,
     telemetry: Telemetry,
@@ -2409,9 +2406,6 @@ pub struct CommitReport {
     pub last_seq: Option<u64>,
     /// Changes dropped by the commit-time checks.
     pub refused: usize,
-    /// Writes dropped because their directory has since become a git
-    /// directory.
-    pub git_dir_dropped: usize,
 }
 
 impl Committer {
@@ -2639,14 +2633,7 @@ impl Committer {
             let checked = match self.recheck(group) {
                 Ok(rechecked) => {
                     report.refused += rechecked.refused;
-                    report.git_dir_dropped += rechecked.git_dir_dropped;
                     span.set(KeyValue::new("agentfs.refused", rechecked.refused as i64));
-                    if rechecked.git_dir_dropped > 0 {
-                        span.set(KeyValue::new(
-                            "agentfs.git_dir_dropped",
-                            rechecked.git_dir_dropped as i64,
-                        ));
-                    }
                     rechecked.records
                 }
                 Err(e) => {
@@ -2728,26 +2715,11 @@ impl Committer {
     /// returns it without the changes they refuse, with the count refused.
     /// This catches records journaled before the limits changed, such as
     /// records recovered after a remount with a stricter remote.
-    ///
-    /// With the backing tree known ([`Committer::set_tree_known`]), it
-    /// also drops, silently, every write or symlink at a path new to
-    /// history whose ancestor directory has since become a git directory
-    /// (a bare layout): git's own data written by a custom
-    /// template before `HEAD` existed, which the recorder could not yet
-    /// tell from ordinary files.
     fn recheck(&self, group: &[Record]) -> Result<Rechecked, VolumeError> {
         let mut rechecked = Rechecked {
             records: Vec::with_capacity(group.len()),
             refused: 0,
-            git_dir_dropped: 0,
         };
-        let head = self.history.head()?;
-        let head_tree = head
-            .as_ref()
-            .map(|c| c.tree())
-            .transpose()
-            .map_err(HistoryError::from)?;
-        let mut git_dirs: HashMap<String, bool> = HashMap::new();
         for record in group {
             let mut record = record.clone();
             if let Some(missing) = self.missing_copy(&record)? {
@@ -2805,18 +2777,6 @@ impl Committer {
                     });
                     continue;
                 }
-                if self.tree_known
-                    && !matches!(change, Change::Remove { .. })
-                    && !in_tree(head_tree.as_ref(), change.path())?
-                    && self.under_git_dir(change.path(), &mut git_dirs)?
-                {
-                    rechecked.git_dir_dropped += 1;
-                    // A tree moved into one leaves history all the same.
-                    if let Change::Move { from, .. } = change {
-                        kept.push(Change::Remove { path: from });
-                    }
-                    continue;
-                }
                 kept.push(change);
             }
             // An fsync-class group is only consistent whole.
@@ -2843,40 +2803,8 @@ impl Committer {
         Ok(None)
     }
 
-    /// Whether a proper ancestor directory of `path` (never the root) is a
-    /// git directory in the backing tree, caching each directory's answer
-    /// in `cache` for one pass.
-    fn under_git_dir(
-        &self,
-        path: &RepoPath,
-        cache: &mut HashMap<String, bool>,
-    ) -> Result<bool, VolumeError> {
-        let components: Vec<&str> = path.components().collect();
-        let mut prefix = String::new();
-        for component in &components[..components.len() - 1] {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(component);
-            let bare = match cache.get(&prefix) {
-                Some(bare) => *bare,
-                None => {
-                    let bare = nested::detect(self.rules.tree(), &prefix)?
-                        == Some(nested::NestedKind::Bare);
-                    cache.insert(prefix.clone(), bare);
-                    bare
-                }
-            };
-            if bare {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Whether the backing tree this volume was opened with is the real
-    /// one, so the commit-time recheck of nested git directories can probe
-    /// it (default `true`). `flush` and `run` without an explicit `--root`
+    /// one, so the commit loop's reconciler can read it (default `true`). `flush` and `run` without an explicit `--root`
     /// do not know the tree and turn it off.
     pub fn set_tree_known(&mut self, known: bool) {
         self.tree_known = known;
@@ -2887,19 +2815,6 @@ impl Committer {
 struct Rechecked {
     records: Vec<Record>,
     refused: usize,
-    git_dir_dropped: usize,
-}
-
-/// Whether `path` is an entry of `tree`.
-fn in_tree(tree: Option<&git2::Tree<'_>>, path: &RepoPath) -> Result<bool, VolumeError> {
-    let Some(tree) = tree else {
-        return Ok(false);
-    };
-    match tree.get_path(Path::new(path.as_str())) {
-        Ok(_) => Ok(true),
-        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(false),
-        Err(e) => Err(HistoryError::from(e).into()),
-    }
 }
 
 /// What [`Recorder::judge_write`] says about a front's write.
@@ -5083,30 +4998,13 @@ mod tests {
         assert_eq!(content.content(), b"new");
     }
 
+    /// A nested repository's working files are recorded as ordinary
+    /// files, with no setting: nothing probes for its `.git`.
     #[test]
-    fn nested_repositories_follow_the_setting() {
+    fn a_nested_repositorys_working_files_are_recorded() {
         let (dir, state) = setup();
-        fs::create_dir_all(dir.path().join("sub/.git")).unwrap();
-        {
-            let (rec, _, _) =
-                open(&state, dir.path(), context(), null(), &Telemetry::noop()).unwrap();
-            let recorded = rec
-                .record(
-                    Trigger::Close,
-                    CALLER,
-                    vec![write(dir.path(), "sub/file", "1")],
-                )
-                .unwrap();
-            assert_eq!(recorded.seq, None);
-            assert!(matches!(
-                recorded.skipped[0].reason,
-                SkipReason::Nested { .. }
-            ));
-        }
-        git2::Config::open(&state.git().join("config"))
-            .unwrap()
-            .set_str("agentfs.nested", "working-tree")
-            .unwrap();
+        fs::create_dir_all(dir.path().join("sub/.git/objects")).unwrap();
+        fs::write(dir.path().join("sub/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let (rec, com, _) =
             open(&state, dir.path(), context(), null(), &Telemetry::noop()).unwrap();
         let recorded = rec
@@ -5117,6 +5015,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recorded.seq, Some(0));
+        assert!(recorded.skipped.is_empty(), "{:?}", recorded.skipped);
         com.commit_pending().unwrap();
         assert_eq!(tree_paths(&com), ["sub/file"]);
     }
@@ -5257,101 +5156,45 @@ mod tests {
         rec.record(Trigger::Close, CALLER, vec![input]).unwrap()
     }
 
-    /// Turns `dir` into a bare git directory: what `git init --bare` with a
-    /// custom template writes after the template's files.
-    fn make_head(tree: &Path, dir: &str) {
-        fs::create_dir_all(tree.join(dir)).unwrap();
-        fs::write(tree.join(dir).join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    }
-
+    /// A bare repository's files have no `.git` component: `git init
+    /// --bare store`, with or without the default template, is recorded as
+    /// ordinary files, its later configuration included.
     #[test]
-    fn custom_template_files_are_dropped_at_commit_time() {
-        let (dir, state) = setup();
-        let tree = dir.path().join("tree");
-        fs::create_dir_all(&tree).unwrap();
-        let (rec, com, _) = open(&state, &tree, context(), null(), &Telemetry::noop()).unwrap();
-        // A custom template's files, written before HEAD: nothing marks the
-        // directory as a git directory yet, so they are recorded.
-        for rel in ["r.git/hooks/custom", "r.git/info/x", "keep.txt"] {
-            assert!(close_in_tree(&rec, &tree, rel, "x").seq.is_some(), "{rel}");
-        }
-        make_head(&tree, "r.git");
-        let report = com.commit_pending().unwrap();
-        assert_eq!(report.git_dir_dropped, 2);
-        assert_eq!(report.refused, 0);
-        assert_eq!(tree_paths(&com), ["keep.txt"]);
-        assert_eq!(com.backlog(), 0);
-    }
-
-    #[test]
-    fn the_git_dir_recheck_keeps_history_and_working_trees() {
-        let (dir, state) = setup();
-        let tree = dir.path().join("tree");
-        fs::create_dir_all(&tree).unwrap();
-        let (rec, com, _) = open(&state, &tree, context(), null(), &Telemetry::noop()).unwrap();
-        // Committed before the directory became a git directory: tracked,
-        // so later writes stay recorded.
-        close_in_tree(&rec, &tree, "store/notes", "1");
-        com.commit_pending().unwrap();
-        make_head(&tree, "store");
-        close_in_tree(&rec, &tree, "store/notes", "2");
-        // A working tree (`git init` makes `.git`): its files are kept.
-        close_in_tree(&rec, &tree, "proj/src.rs", "fn main() {}");
-        make_head(&tree, "proj/.git");
-        fs::create_dir_all(tree.join("proj/.git/objects")).unwrap();
-        fs::create_dir_all(tree.join("proj/.git/refs")).unwrap();
-        // Removals are never dropped.
-        fs::remove_file(tree.join("store/notes")).unwrap();
-        let report = com.commit_pending().unwrap();
-        assert_eq!(report.git_dir_dropped, 0);
-        assert_eq!(tree_paths(&com), ["proj/src.rs", "store/notes"]);
-        assert_eq!(blob(&com, "store/notes"), b"2");
-        rec.record(Trigger::Unlink, CALLER, vec![remove("store/notes")])
-            .unwrap();
-        com.commit_pending().unwrap();
-        assert_eq!(tree_paths(&com), ["proj/src.rs"]);
-    }
-
-    #[test]
-    fn the_git_dir_recheck_is_off_without_a_known_tree() {
-        let (dir, state) = setup();
-        let tree = dir.path().join("tree");
-        fs::create_dir_all(&tree).unwrap();
-        let (rec, mut com, _) = open(&state, &tree, context(), null(), &Telemetry::noop()).unwrap();
-        com.set_tree_known(false);
-        close_in_tree(&rec, &tree, "r.git/hooks/custom", "x");
-        make_head(&tree, "r.git");
-        let report = com.commit_pending().unwrap();
-        assert_eq!(report.git_dir_dropped, 0);
-        assert_eq!(tree_paths(&com), ["r.git/hooks/custom"]);
-    }
-
-    #[test]
-    fn a_bare_repository_being_created_is_never_recorded() {
-        for (nested, template) in [
-            ("exclude", true),
-            ("exclude", false),
-            ("working-tree", true),
-            ("working-tree", false),
-        ] {
+    fn a_bare_repositorys_files_are_recorded() {
+        for template in [true, false] {
             let (dir, state) = setup();
-            git2::Config::open(&state.git().join("config"))
-                .unwrap()
-                .set_str("agentfs.nested", nested)
-                .unwrap();
             let (rec, com, _) =
                 open(&state, dir.path(), context(), null(), &Telemetry::noop()).unwrap();
             for recorded in replay_git_init_bare(&rec, dir.path(), template) {
-                assert_eq!(recorded.seq, None, "{nested}, template {template}");
-                for s in &recorded.skipped {
-                    assert!(
-                        matches!(&s.reason, SkipReason::Nested { repo, .. } if repo.as_str() == "store")
-                            || s.reason == SkipReason::Untracked,
-                        "{nested}, template {template}: {s:?}"
-                    );
-                }
+                assert!(recorded.seq.is_some(), "template {template}: {recorded:?}");
+                assert!(
+                    recorded.skipped.is_empty(),
+                    "template {template}: {:?}",
+                    recorded.skipped
+                );
             }
-            assert_eq!(com.backlog(), 0);
+            com.commit_pending().unwrap();
+            let paths = tree_paths(&com);
+            for path in ["store/HEAD", "store/config"] {
+                assert!(
+                    paths.iter().any(|p| p == path),
+                    "template {template}: {paths:?}"
+                );
+            }
+            assert!(
+                !paths.iter().any(|p| p.ends_with(".lock")),
+                "template {template}: {paths:?}"
+            );
+            assert_eq!(
+                paths.iter().any(|p| p == "store/description"),
+                template,
+                "{paths:?}"
+            );
+            assert!(
+                String::from_utf8(blob(&com, "store/config"))
+                    .unwrap()
+                    .contains("[remote \"origin\"]")
+            );
         }
     }
 
@@ -6078,17 +5921,20 @@ mod tests {
         assert_eq!(tree_paths(&com), ["y/f"]);
     }
 
+    /// A bare repository is a directory like any other: a tree moved into
+    /// one is recorded at its new paths.
     #[test]
-    fn a_move_into_a_git_directory_removes_the_tree() {
+    fn a_move_into_a_bare_repository_is_recorded() {
         let (_dir, _state, tree, rec, com) = tree_volume();
         close_in_tree(&rec, &tree, "d/a", "a");
         com.commit_pending().unwrap();
-        make_head(&tree, "r.git");
+        fs::create_dir_all(tree.join("r.git/objects")).unwrap();
+        fs::write(tree.join("r.git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::rename(tree.join("d"), tree.join("r.git/d")).unwrap();
         rec.record_move(Trigger::Rename, CALLER, path("d"), path("r.git/d"))
             .unwrap();
         com.commit_pending().unwrap();
-        assert!(tree_paths(&com).is_empty(), "{:?}", tree_paths(&com));
+        assert_eq!(tree_paths(&com), ["r.git/d/a"]);
     }
 
     #[test]

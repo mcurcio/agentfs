@@ -136,8 +136,6 @@ committed.
 - **Atomic records** (an `fsync`-class group) are committed whole: if a
   commit-time check refuses any change in one, the whole record is dropped, with
   a `PathRefused` alarm.
-- Inside a nested repository with `nested = working-tree`, the inner
-  `index.lock` bounds a group.
 - **Repack.** Every `agentfs.repackInterval` (default 1 h) the commit loop runs
   `git repack -d -q --geometric=2` between commits, so versions of a file
   changed in place are delta-compressed. It never prunes. It needs the `git`
@@ -308,7 +306,6 @@ Set these in the operator's `info/attributes`:
 ```ini
 [agentfs]
     respectTreeRules = false   # tracked .gitignore/.gitattributes are content only
-    nested = exclude           # or working-tree
     commitWindow = 200ms       # group journal entries this close in time
     pushInterval = 60s
     sweepInterval = 30s        # backstop for files left open; min 1s
@@ -336,69 +333,33 @@ global can leak in. libgit2 cannot do this: it always loads every working-tree
 ## Nested repositories
 
 This section is the recording engine's. Tree views record a nested
-repository as it is written, its `.git` included, with no setting:
-`agentfs.nested` is deleted there and refuses the mount
+repository as it is written, its `.git` included
 ([trees](trees.md#nested-repositories)).
 
-A directory is a nested repository if it contains a `.git` directory; a `.git`
-file or symlink that points to a git directory inside the tree; or a git
-directory itself (the layout of a bare repository, or any mark of one still
-being created). The last case covers `git clone --bare` and tool-managed bare
-stores such as a checkpoint store.
+The recording engine has no setting for nested repositories and never looks
+for one. `agentfs.nested` is deleted from both engines: a config that sets
+it refuses the volume ([configuration](configuration.md#deleted-keys)).
 
-- **Default (`nested = exclude`).** A nested repository's directory is not
-  recorded: neither its working files nor its git directory.
-- **`nested = working-tree`.** Working files are recorded, the git directory is
-  not, and the inner `index.lock` bounds commit groups. A git directory is still
-  skipped entirely, a submodule's included.
-
-Rules that prevent surprises:
-
-- **The mount root is never nested.** `git init` at the root makes an ordinary
-  `.git`, which agentfs does not record.
-- **Tracked paths stay tracked.** If `git init` runs in a directory whose files
-  are already recorded, they keep being recorded. Only new paths under it are
-  excluded. Nothing is deleted from history because of nesting.
-- **Git's own data is skipped silently:** a path with a component exactly
-  `.git` when that `.git` is a git directory (or is becoming one), a gitfile, or
-  a `.git` symlink pointing at a git directory in the tree.
-- **Other `.git` paths raise `PathRefused`** once per such `.git` per mount, so
-  its contents never leave history without a trace. So does every other path git
-  refuses: `.git` look-alikes (`.GIT`, `git~1`, `.git.`, `.git:x`), names that are not
-  UTF-8, and the checks above. A refused path is reported per path, never fails
-  the rest of its record, and the operation still succeeds in the backing tree.
-- With several nested repositories on a path, the outermost is reported.
-
-Detection details:
-
-- A repository under construction is detected by any of: a `HEAD` or
-  `HEAD.lock` whose first line is a symbolic ref or an object id; a `config` or
-  `config.lock` whose `[core]` section sets `repositoryformatversion`; or a file
-  of git's default template (`description`, `info/exclude`, a `hooks/*.sample`
-  starting with `#!`). Anything recorded before the marker appeared would
-  otherwise stay in history, including later `config` edits that may carry
-  credentials.
-- At commit time, a write at a path new to history is checked again: if a
-  proper ancestor has become a bare git directory meanwhile, the change is
-  dropped silently. Two limits remain: a custom template's files committed
-  before `HEAD` appears (one commit window apart) stay in history, and a new
-  file recorded into an ordinary directory that becomes a bare repository
-  within the commit window (`git init --bare` into a non-empty directory) is
-  dropped.
-- A `.git` file counts only if its first line is `gitdir: <path>`; a `.git`
-  symlink is read, never followed. The target must be a git directory inside the
-  backing tree, or a linked worktree's admin directory.
-- Targets are paths in the workload's view of the mount. A relative target is
-  resolved against the directory holding `.git`. An absolute target (what
-  `git worktree add` writes) is mapped through the views agentfs knows: the mount
-  point, other mounts of the same filesystem, and the paths given with
-  `--workload-mount`. A target under no known view falls back to trying each of
-  its suffixes from the tree root, counted in `agentfs.nested.gitdir_heuristic`;
-  a nonzero count means a workload mounts the tree where agentfs was not told
-  ([runbooks/worktree-heuristic.md](runbooks/worktree-heuristic.md)).
-- These files are workload-controlled, so they are opened without following
-  symlinks and without blocking, must be regular files, and are read only up to
-  4 KiB.
+- **Working files are recorded.** A nested repository's working files (a
+  clone, a `git init` in a subdirectory, a submodule's checkout) are paths
+  like any other: the ignore rules and attributes decide them.
+- **A bare repository's files are recorded.** A bare repository, or any git
+  directory not named `.git` (`git clone --bare`, a tool's checkpoint store),
+  has no `.git` component in its paths, so its files are recorded as
+  ordinary files, its `config` included. Keep one out with `info/exclude` or
+  `-agentfs` in `info/attributes`.
+- **Every `.git` path is refused loudly.** git cannot store a path with a
+  component `.git`, so the recording engine never records one: at the mount
+  root (`git init` there) and in a nested repository alike, the first new
+  content under each `.git` raises `PathRefused` (an alarm, logged and
+  counted in `agentfs.precheck.rejected_paths`), once per such `.git` per
+  mount, so a `git clone` raises one
+  alarm, not one per object. Nothing under a `.git` is skipped silently.
+  Moves out of and removals inside a `.git` record nothing.
+- **Other paths git refuses raise `PathRefused` too:** `.git` look-alikes
+  (`.GIT`, `git~1`, `.git.`, `.git:x`), names that are not UTF-8, and the
+  checks above. A refused path is reported per path, never fails the rest of
+  its record, and the operation still succeeds in the backing tree.
 
 ## Metadata and permissions
 

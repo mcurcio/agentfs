@@ -118,9 +118,6 @@ tests:
         values: '_x60 1x200'
       - series: 'agentfs_telemetry_export_failures_total{job="agentfs",instance="pod-0",signal="logs"}'
         values: '_x60 1x200'
-      # An observable counter, reported from 0: no alert until it counts.
-      - series: 'agentfs_nested_gitdir_heuristic_total{job="agentfs",instance="pod-0"}'
-        values: '0x60 1x200'
     promql_expr_test:
       - expr: ALERTS
         eval_time: 30m
@@ -135,8 +132,6 @@ tests:
           - labels: 'ALERTS{alertname="AgentfsHistoryServiceUnreachable",alertstate="firing",severity="critical",job="agentfs",instance="pod-0",stage="connect"}'
             value: 1
           - labels: 'ALERTS{alertname="AgentfsTelemetryExportFailing",alertstate="firing",severity="warning",job="agentfs",instance="pod-0",signal="logs"}'
-            value: 1
-          - labels: 'ALERTS{alertname="AgentfsWorktreeHeuristic",alertstate="firing",severity="info",job="agentfs",instance="pod-0"}'
             value: 1
       # Each resolves one window after its last count.
       - expr: ALERTS

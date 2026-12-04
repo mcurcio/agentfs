@@ -98,7 +98,7 @@ and rm (1 run). Where the two jobs differ, the cell gives both:
 | Workload | XFS plain | XFS agentfs | ext4 plain | ext4 agentfs | Catch-up (XFS; ext4) | Records |
 |---|---|---|---|---|---|---|
 | close4k: write 4 KiB and `close`, 2,000 times over 50 files (p50) | 32–36 µs | 1.76–1.77 ms | 7–12 µs | 1.76–3.29 ms | 0.7 s; 0.6–0.8 s | 2,000 |
-| clone: `git clone` of git.git v2.47.0 (4,524 files), `agentfs.nested=working-tree` | 0.76–0.78 s | 11.9–12.1 s | 0.59–0.69 s | 9.4–14.3 s | 0.4–0.7 s; 0.4 s | 4,524–4,525 |
+| clone: `git clone` of git.git v2.47.0 (4,524 files) | 0.76–0.78 s | 11.9–12.1 s | 0.59–0.69 s | 9.4–14.3 s | 0.4–0.7 s; 0.4 s | 4,524–4,525 |
 | npm: 30,000 small files into an excluded `node_modules/` | 1.08–1.10 s | 20.2 s | 0.30–0.45 s | 14.5–18.5 s | 0 s | 0 |
 | create: 100,000 files of 64 bytes | 3.6–3.7 s | 225–229 s | 1.3–1.9 s | 176–292 s | 461–464 s; 157–217 s | 100,004–100,009 |
 | mvdir: `mv` of the directory holding those 100,000 files | 0.5 ms | 24 ms | 0.8 ms | 23 ms | 7.9 s; 3.4 s | 1 |
@@ -122,8 +122,10 @@ What the numbers mean:
   they match.
 - **A git clone** writes each working-tree file once and closes it: one
   boundary, and one record, per file. Creating a file records nothing by
-  itself. Its `.git` directory is never recorded
-  (`nested=working-tree`); the 55–82 commits per clone came out at the
+  itself. Its `.git` directory is never recorded (measured with the
+  deleted `nested=working-tree`, which recorded the same files as today's
+  default; [recording](recording.md#nested-repositories)); the 55–82
+  commits per clone came out at the
   default `commitWindow` of 200 ms.
 - **Excluded paths** (`info/exclude`) are decided at once and nothing is
   frozen or journaled (the benchmark checked that the workload added no

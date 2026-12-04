@@ -155,19 +155,6 @@ groups:
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/patch-queue.md#4-a-blocked-queue
   - name: agentfs-operations
     rules:
-      - alert: AgentfsWorktreeHeuristic
-        expr: |
-          increase(agentfs_nested_gitdir_heuristic_total[1h]) > 0
-            or (agentfs_nested_gitdir_heuristic_total > 0 unless agentfs_nested_gitdir_heuristic_total offset 1h)
-        labels:
-          severity: info
-        annotations:
-          summary: "agentfs matched a worktree's gitdir by its suffix ({{ $labels.instance }})"
-          description: >-
-            An absolute gitdir or .git symlink target was found by trying its
-            suffixes. Set --workload-mount (CSI: workloadMounts) to map it
-            exactly.
-          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/worktree-heuristic.md
       - alert: AgentfsNotBuilt
         expr: agentfs_not_built > 0
         for: 0m

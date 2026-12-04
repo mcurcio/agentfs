@@ -161,7 +161,6 @@ fn gix_attributes_agree() {
     std::fs::write(dir.path().join(".gitattributes"), composed(b"")).unwrap();
     let options = RuleOptions {
         respect_tree_rules: true,
-        ..RuleOptions::default()
     };
     let rules = Rules::new(dir.path(), options, b"", b"");
     let lfs = AttrState::Value("lfs".into());

@@ -1,10 +1,11 @@
 //! Path rules: decides whether a change to a path is recorded or skipped,
 //! and why.
 //!
-//! Rules follow git's model: ignore rules and nested-repository exclusion
-//! only affect paths that are not tracked. The caller says whether a path is
-//! tracked ([`crate::tracked`]); this module is pure policy over the rule
-//! files and the backing tree.
+//! Rules follow git's model: ignore rules only affect paths that are not
+//! tracked. The caller says whether a path is tracked ([`crate::tracked`]);
+//! this module is pure policy over the rule files and the backing tree. A
+//! nested repository's files are paths like any other: this module never
+//! looks for one (docs/recording.md, "Nested repositories").
 //!
 //! Sources:
 //!
@@ -36,9 +37,8 @@ use gix_ignore::glob::pattern::Case;
 use gix_ignore::search::Ignore;
 
 use crate::checks::Refusal;
-use crate::config::{Nested, Settings};
+use crate::config::Settings;
 use crate::fsync_class::{self, FsyncClass};
-use crate::nested::{self, NestedKind};
 use crate::probe;
 use agentfs_contracts::paths::RepoPath;
 
@@ -66,26 +66,15 @@ fn io_error(path: impl Into<PathBuf>) -> impl FnOnce(io::Error) -> RulesError {
 }
 
 /// The settings that shape rule evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuleOptions {
     pub respect_tree_rules: bool,
-    pub nested: Nested,
-}
-
-impl Default for RuleOptions {
-    fn default() -> Self {
-        Self {
-            respect_tree_rules: false,
-            nested: Nested::Exclude,
-        }
-    }
 }
 
 impl From<&Settings> for RuleOptions {
     fn from(s: &Settings) -> Self {
         Self {
             respect_tree_rules: s.respect_tree_rules,
-            nested: s.nested,
         }
     }
 }
@@ -115,8 +104,6 @@ pub enum SkipReason {
     NeverRecord,
     /// An ignore rule matches the untracked path or one of its directories.
     Ignored { source: RuleSource, pattern: String },
-    /// The untracked path is inside a nested repository.
-    Nested { repo: RepoPath, kind: NestedKind },
     /// A removal of a path with nothing tracked at or below it.
     Untracked,
     /// git's fsck or a remote's limit would refuse the path ([`crate::checks`]).
@@ -147,9 +134,6 @@ impl fmt::Display for SkipReason {
         match self {
             Self::NeverRecord => f.write_str("marked -agentfs in info/attributes"),
             Self::Ignored { source, pattern } => write!(f, "ignored by {source} ({pattern})"),
-            Self::Nested { repo, kind } => {
-                write!(f, "inside nested repository {repo} ({})", kind.describe())
-            }
             Self::Untracked => f.write_str("nothing tracked at this path"),
             Self::Refused(refusal) => write!(f, "refused: {refusal}"),
             Self::SharedMemory => f.write_str("SQLite shared memory of an fsync-class database"),
@@ -346,8 +330,7 @@ impl Rules {
     ///
     /// In order: an operator `-agentfs` always skips, and so does the
     /// `-shm` file of an fsync-class database; otherwise a tracked
-    /// path is recorded; otherwise nested repositories and ignore rules may
-    /// skip it. Tree `.gitattributes` are never read here, since they cannot
+    /// path is recorded; otherwise ignore rules may skip it. Tree `.gitattributes` are never read here, since they cannot
     /// set `agentfs.*`.
     pub fn decide(&self, path: &RepoPath, tracked: bool) -> Result<Decision, RulesError> {
         let raw = self.operator_attributes(path);
@@ -362,9 +345,6 @@ impl Rules {
         }
         if tracked {
             return Ok(Decision::Record);
-        }
-        if let Some((repo, kind)) = self.nested_ancestor(path)? {
-            return Ok(Decision::Skip(SkipReason::Nested { repo, kind }));
         }
         if let Some(reason) = self.ignored(path)? {
             return Ok(Decision::Skip(reason));
@@ -381,17 +361,14 @@ impl Rules {
     }
 
     /// Whether nothing untracked beneath directory `dir` could be recorded:
-    /// `dir` or a directory above it is ignored, or lies in a
-    /// nested repository. Rules that name files beneath it are not looked
-    /// at, so `false` only means something might be recorded.
+    /// `dir` or a directory above it is ignored. Rules that name files
+    /// beneath it are not looked at, so `false` only means something might
+    /// be recorded.
     pub fn excludes_dir(&self, dir: &RepoPath) -> Result<bool, RulesError> {
         let child = RepoPath::new(format!("{dir}/probe")).map_err(|e| RulesError::Io {
             path: self.tree.join(dir.as_str()),
             source: io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
         })?;
-        if self.nested_ancestor(&child)?.is_some() {
-            return Ok(true);
-        }
         Ok(self.ignored_as(&child, true)?.is_some())
     }
 
@@ -449,36 +426,6 @@ impl Rules {
                     self.add_tree_ignore(search, &prefix)?;
                 }
             }
-        }
-        Ok(None)
-    }
-
-    /// The outermost proper ancestor directory of `path` that is a nested
-    /// repository under the configured `agentfs.nested` mode.
-    ///
-    /// The mount root is never nested. Under `working-tree`, only a bare
-    /// layout counts, since all of it is git directory; a `.git` directory
-    /// beneath a working tree is already refused by [`RepoPath`].
-    pub fn nested_ancestor(
-        &self,
-        path: &RepoPath,
-    ) -> Result<Option<(RepoPath, NestedKind)>, RulesError> {
-        let components: Vec<&str> = path.components().collect();
-        let mut prefix = String::new();
-        for component in &components[..components.len() - 1] {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(component);
-            let dir = self.tree.join(&prefix);
-            let Some(kind) = nested::detect(&self.tree, &prefix).map_err(io_error(&dir))? else {
-                continue;
-            };
-            if self.options.nested == Nested::WorkingTree && kind != NestedKind::Bare {
-                continue;
-            }
-            let repo = RepoPath::new(prefix.clone()).expect("a prefix of a valid path is valid");
-            return Ok(Some((repo, kind)));
         }
         Ok(None)
     }
@@ -718,7 +665,6 @@ mod tests {
             self.rules_with(
                 RuleOptions {
                     respect_tree_rules: respect,
-                    nested: Nested::Exclude,
                 },
                 exclude,
                 attributes,
@@ -975,71 +921,28 @@ mod tests {
         assert_eq!(r.attributes(&p("a.txt")).unwrap().get("foo"), None);
     }
 
+    /// A nested repository's working files, a bare repository's files and
+    /// a git directory's files at the root are paths like any other: no
+    /// setting and no probe of the tree keeps them out. (A path with a `.git`
+    /// component is no [`RepoPath`]; the callers refuse it loudly.)
     #[test]
-    fn nested_repositories_are_excluded_by_default() {
+    fn repositories_in_the_tree_are_ordinary_paths() {
         let f = Fixture::new();
-        f.mkdir("sub/.git").file("sub/file", "x");
-        let r = f.rules(false, "", "");
-        let nested = |repo: &str, kind| {
-            Decision::Skip(SkipReason::Nested {
-                repo: p(repo),
-                kind,
-            })
-        };
-        assert_eq!(decide(&r, "sub/file"), nested("sub", NestedKind::GitDir));
-        assert_eq!(r.decide(&p("sub/file"), true).unwrap(), Decision::Record);
-        assert_eq!(
-            decide(&r, "sub"),
-            Decision::Record,
-            "the leaf is not probed"
-        );
-
-        f.mkdir("a/.git").mkdir("a/b/.git");
-        assert_eq!(decide(&r, "a/b/c"), nested("a", NestedKind::GitDir));
-
-        f.bare("store");
-        assert_eq!(
-            decide(&r, "store/objects/ab/cd"),
-            nested("store", NestedKind::Bare)
-        );
-
+        f.mkdir("sub/.git").file("sub/file", "x").bare("store");
         f.bare("modules/m").mkdir("w");
         f.file("w/.git", "gitdir: ../modules/m\n");
-        assert_eq!(decide(&r, "w/f"), nested("w", NestedKind::GitFile));
-    }
-
-    #[test]
-    fn working_tree_mode_records_working_files_only() {
-        let f = Fixture::new();
-        f.mkdir("sub/.git")
-            .bare("store")
-            .bare("modules/sub")
-            .mkdir("w");
-        f.file("w/.git", "gitdir: ../modules/sub\n");
-        let r = f.rules_with(
-            RuleOptions {
-                respect_tree_rules: false,
-                nested: Nested::WorkingTree,
-            },
-            "",
-            "",
-        );
-        assert_eq!(decide(&r, "sub/file"), Decision::Record);
-        assert_eq!(decide(&r, "w/file"), Decision::Record);
-        assert_eq!(
-            decide(&r, "store/objects/ab/cd"),
-            Decision::Skip(SkipReason::Nested {
-                repo: p("store"),
-                kind: NestedKind::Bare
-            })
-        );
-        assert_eq!(
-            decide(&r, "modules/sub/HEAD"),
-            Decision::Skip(SkipReason::Nested {
-                repo: p("modules/sub"),
-                kind: NestedKind::Bare
-            })
-        );
+        let r = f.rules(false, "", "");
+        for path in [
+            "sub/file",
+            "store/objects/ab/cd",
+            "store/HEAD",
+            "modules/m/HEAD",
+            "w/f",
+        ] {
+            assert_eq!(decide(&r, path), Decision::Record, "{path}");
+        }
+        assert!(!r.excludes_dir(&p("store")).unwrap());
+        assert!(!r.excludes_dir(&p("sub")).unwrap());
     }
 
     #[test]
@@ -1180,13 +1083,6 @@ mod tests {
             (
                 SkipReason::NeverRecord,
                 "marked -agentfs in info/attributes",
-            ),
-            (
-                SkipReason::Nested {
-                    repo: p("sub"),
-                    kind: NestedKind::GitDir,
-                },
-                "inside nested repository sub (.git directory)",
             ),
             (SkipReason::Untracked, "nothing tracked at this path"),
             (

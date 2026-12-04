@@ -1,5 +1,5 @@
-//! Reads small files the workload controls from the backing tree: `.gitignore`, `.gitattributes`, `.git` files and git-directory
-//! markers such as `HEAD`.
+//! Reads small files the workload controls from the backing tree: the tree
+//! rule files `.gitignore` and `.gitattributes`.
 //!
 //! These reads happen in the synchronous step of a record, so they must not
 //! block or grow with what the workload writes. Only regular files are read,
@@ -7,7 +7,7 @@
 //! `O_NONBLOCK` (so a FIFO swapped in after the type check cannot hang the
 //! caller) and its type is checked again on the open handle. At most `limit`
 //! bytes are read; a larger file is treated as absent, as git ignores
-//! oversized gitfiles and attribute files.
+//! oversized attribute files.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -15,10 +15,6 @@ use std::path::Path;
 
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
-
-/// Bound for files whose first line is all that matters (`.git` files,
-/// `HEAD`, `description`).
-pub const SMALL: u64 = 4 * 1024;
 
 /// Bound for tree rule files (`.gitignore`, `.gitattributes`).
 pub const RULE_FILE: u64 = 1024 * 1024;

@@ -785,28 +785,47 @@ fn log_rotation_with_the_writer_open() {
     );
 }
 
+/// Every path with a `.git` component is refused loudly, at the root and
+/// in a nested repository alike: `PathRefused` once per `.git` per mount,
+/// never a silent skip. A nested repository's working files and a bare
+/// repository's files are recorded as ordinary files.
 #[test]
-fn git_internals_are_never_recorded() {
+fn dotgit_paths_are_refused_loudly_and_repositories_recorded() {
     let fx = Fx::new();
     // `git init` at the root.
     fx.mkdir(".git");
     fx.put(".git/HEAD", "ref: refs/heads/main\n");
+    fx.put(".git/config", "[core]\n");
     fx.put("README", "r");
-    // A nested repository in a subdirectory.
+    assert_eq!(fx.refused(), [".git/HEAD"]);
+    // A nested repository in a subdirectory: its `.git` refused once, its
+    // working files recorded.
     fx.mkdir("sub");
     fx.mkdir("sub/.git");
     fx.put("sub/.git/config", "[core]\n\trepositoryformatversion = 0\n");
+    fx.put("sub/.git/HEAD", "ref: refs/heads/main\n");
+    fx.put("sub/file", "w");
+    // A bare repository: ordinary files.
+    fx.mkdir("store");
+    fx.put("store/HEAD", "ref: refs/heads/main\n");
+    // Moves and removals inside a `.git` add nothing.
     fx.rename(".git/HEAD", ".git/HEAD2", 0).unwrap();
     let git = fx.id(".git");
     fx.ops.unlink(git, b"HEAD2", Actor::of_process(C)).unwrap();
-    assert_eq!(fx.history(), map(&[("README", file("r"))]));
-    assert!(fx.refused().is_empty(), "{:?}", fx.refused());
+    assert_eq!(fx.refused(), [".git/HEAD", "sub/.git/config"]);
+    assert_eq!(
+        fx.history(),
+        map(&[
+            ("README", file("r")),
+            ("store/HEAD", file("ref: refs/heads/main\n")),
+            ("sub/file", file("w")),
+        ])
+    );
 
     // A look-alike is refused, with an alarm.
     fx.mkdir(".GIT");
     fx.put(".GIT/x", "x");
-    assert_eq!(fx.refused(), [".GIT/x"]);
-    assert_eq!(fx.history(), map(&[("README", file("r"))]));
+    assert_eq!(fx.refused(), [".git/HEAD", "sub/.git/config", ".GIT/x"]);
 }
 
 #[test]

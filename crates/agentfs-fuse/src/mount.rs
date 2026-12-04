@@ -1897,10 +1897,7 @@ mod tests {
         let rules = |respect_tree_rules| {
             Arc::new(Rules::new(
                 l.p("backing"),
-                RuleOptions {
-                    respect_tree_rules,
-                    ..RuleOptions::default()
-                },
+                RuleOptions { respect_tree_rules },
                 b"",
                 b"",
             ))

@@ -52,7 +52,6 @@
 - [The start branch moved](runbooks/start-branch-moved.md)
 - [A fork's publish is refused](runbooks/fork-refused.md)
 - [A moved directory could not be reconciled](runbooks/reconcile-failed.md)
-- [Worktree paths found by the heuristic](runbooks/worktree-heuristic.md)
 - [Restoring a nested repository](runbooks/nested-repositories.md)
 
 # How it works

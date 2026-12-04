@@ -61,18 +61,6 @@ pub struct FrontArgs {
     /// released after it is detached.
     #[arg(long, default_value = "10s", value_parser = duration_arg)]
     pub unmount_grace: Duration,
-    /// Where a workload sees the mount when not at MOUNTPOINT (a container's
-    /// `mountPath`): `PATH`, or `PATH=DIR` for the tree's directory DIR (a
-    /// `subPath`). Absolute `gitdir:` targets under it, written by `git
-    /// worktree add`, then map exactly. Repeatable; the variable takes a
-    /// comma-separated list.
-    #[arg(
-        long = "workload-mount",
-        env = "AGENTFS_WORKLOAD_MOUNTS",
-        value_delimiter = ',',
-        value_parser = agentfs_fuse::views::parse_workload_mount
-    )]
-    pub workload_mounts: Vec<agentfs_core::nested::View>,
     /// The history service to record through: `unix:<path>` or an absolute
     /// socket path.
     #[arg(long, env = "AGENTFS_HISTORY_SERVICE", value_name = "ADDR")]
@@ -172,8 +160,6 @@ fn connect(
         instance: nanos ^ (u64::from(std::process::id()) << 32),
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        // Where its workloads see the tree, as this process knows.
-        views: agentfs_core::nested::views(),
     };
     let client = HistoryClient::connect(
         ClientConfig {
@@ -280,8 +266,6 @@ pub fn mount_front(
         &args.mountpoint,
         MountKind::Main,
     )?;
-    // Where its workloads see the tree, for this front and the service.
-    agentfs_core::nested::add_views(workload_views(&mountpoint, args));
     // Before mounting: a missing service exits without a mount.
     let front = connect(
         state,
@@ -313,7 +297,6 @@ pub fn mount_front(
         unmount_grace: args.unmount_grace,
     };
     let mounted = Mount::start(front.recorder.clone(), config)?;
-    add_mounted_views(&mountpoint);
     daemon.watch(mounted.ended(), Wake::Unmounted)?;
     daemon.watch(mounted.failed(), Wake::PassthroughFailed)?;
     // The service calls the mount on this for restores.
@@ -397,26 +380,6 @@ pub(crate) fn print_status(state: &StateDir) {
              front in that slot ({})",
             state.front_repairs(slot).display()
         );
-    }
-}
-
-/// Where workloads see the tree before it is mounted: the mount
-/// point and `--workload-mount`.
-fn workload_views(mountpoint: &Path, args: &FrontArgs) -> Vec<agentfs_core::nested::View> {
-    mountpoint
-        .to_str()
-        .and_then(|at| agentfs_core::nested::View::new(at, ""))
-        .into_iter()
-        .chain(args.workload_mounts.iter().cloned())
-        .collect()
-}
-
-/// Adds the other mounts of the mount at `mountpoint` this namespace shows
-/// (bind mounts) to the views.
-fn add_mounted_views(mountpoint: &Path) {
-    match agentfs_fuse::views::mounted_views(mountpoint) {
-        Ok(views) => agentfs_core::nested::add_views(views),
-        Err(e) => eprintln!("warning: reading the mount's bind mounts: {e}"),
     }
 }
 

@@ -91,6 +91,19 @@ Durations are `<integer><unit>` with unit `ms`, `s`, `m` or `h` (`200ms`,
 `60s`, `5m`). Sizes are integers with git's optional `k`, `m` or `g`
 suffix (`512k`, `100m`).
 
+### Deleted keys
+
+A key agentfs no longer has refuses the volume when it is set at any value,
+in the config or an include, naming the key, so nothing starts or stops
+recording silently. Both engines refuse it from the same table: a tree
+volume's `mount` and `host` (`operator settings: <key> is deleted: <why>`,
+exit 1 before the volume is staged) and every recording-engine command that
+opens the volume (`<key> is deleted: <why>`).
+
+| Key | Deleted from | What to do instead |
+|---|---|---|
+| `agentfs.nested` | both engines | Nothing: a nested repository's files are recorded like any other files ([recording](recording.md#nested-repositories), [trees](trees.md#nested-repositories)). Name paths in `info/exclude` or mark them `-agentfs` in `info/attributes` to keep them out |
+
 ### Tree volumes: the operator settings file
 
 A tree volume (`agentfs init` and `mount`, [trees](trees.md#operator-settings))
@@ -104,9 +117,9 @@ libgit2, which follows the includes, and:
 - refuses (exit 1, before the volume is staged) an include under a view's
   mount point, where the workload could change it, a key below set to a
   value it refuses (`operator settings: <key> = "<value>": <expected>`),
-  and `agentfs.nested`, deleted on tree volumes, at any value, in the file
-  or an include (`operator settings: agentfs.nested is deleted: tree
-  volumes record nested repositories like any other files; name paths in
+  and a [deleted key](#deleted-keys) at any value, in the file or an
+  include (`operator settings: agentfs.nested is deleted: a nested
+  repository's files are recorded like any other files; name paths in
   info/exclude or mark them -agentfs in info/attributes to keep them
   out`);
 - warns `warning: operator settings: include <path> is missing` for an
@@ -174,7 +187,6 @@ branch `agentfsRootBranch` names ([the layout](remotes.md#the-layout-on-a-remote
 | `agentfs.volume` | name | none: required | The volume's name, set by `agentfs init --volume`. Unique within any repository it pushes to; it names the branch and `refs/agentfs/<volume>/*`. Letters, digits, `.`, `_`, `-`, starting with a letter or digit, no `..`, not ending in `.lock` or `.` |
 | `agentfs.branch` | branch name | `agentfs/<volume>` | The history branch, set by `agentfs init --branch` |
 | `agentfs.respectTreeRules` | boolean | `false` | Whether `.gitignore` and `.gitattributes` tracked in the tree take part in path rules. With `false` they are content only |
-| `agentfs.nested` | `exclude` or `working-tree` | `exclude` | Nested git repositories: `exclude` records nothing in them, `working-tree` records their working files but never their git directory |
 | `agentfs.commitWindow` | duration | `200ms` | Records this close in time become one commit |
 | `agentfs.pushInterval` | duration | `60s` | How often each remote is pushed; also the base of the failure backoff, which doubles up to `max(pushInterval, 15m)` |
 | `agentfs.sweepInterval` | duration, at least `1s` | `30s` | How often the mount records files held open and retries failed records |
@@ -1075,7 +1087,6 @@ COMMAND once every view is up, with the mount's stdio and environment
 | `--passthrough auto\|on\|off` | `AGENTFS_PASSTHROUGH` | `auto` | `front`: kernel passthrough for files opened read-only; files opened for writing always go through the daemon (see [library/filesystem](library/filesystem.md)) |
 | `--threads N` | `AGENTFS_THREADS` | CPUs, 2 to 16 | `front` |
 | `--unmount-grace DURATION` | | `10s` | `front`: how long shutdown waits for the session to end |
-| `--workload-mount PATH[=DIR]` (repeatable) | `AGENTFS_WORKLOAD_MOUNTS` (comma-separated) | the mount point, and its bind mounts | `front`: where a workload sees the mount when not at the mount point (a container's `mountPath`; `=DIR` when it sees the tree's directory `DIR`, a `subPath`), so absolute `gitdir:` targets that `git worktree add` writes map exactly to nested repositories (see [recording](recording.md)); a front sends them to its history service |
 | `--push-grace DURATION` | | `5s` | `run`, `serve-history`, `mount`, `host`: how long shutdown may spend on a last push of the final commit (one attempt per remote that lacks commits; a tree volume's `mount` and `host`: of every record built, to each mirrored remote that does not hold it, printing `final push: <remote>: <outcome>`, [remotes](remotes.md#at-a-tree-volumes-stop)); `0s` skips it. A push to a path or `file://` remote already updating it is waited for up to 10 s more, so shutdown spends at most this + 10 s on pushes; keep this + 10 s + the final commit under the pod's `terminationGracePeriodSeconds`, or a kill can leave a ref lock in a local remote ([stuck-pushes.md](runbooks/stuck-pushes.md#at-shutdown)) |
 | `--listen ADDR` | `AGENTFS_HISTORY_LISTEN` | `<state>/meta/history/history.sock` | `serve-history`: `unix:<path>` or an absolute socket path |
 | `--shutdown-grace DURATION` | | `10s` | `serve-history`: how long shutdown waits for fronts' requests |
@@ -1180,7 +1191,6 @@ equivalents above; a flag given on the command line wins.
 | `AGENTFS_THREADS` | `--threads` | `front` |
 | `AGENTFS_ON_STALE_MOUNT` | `--on-stale-mount` | `mount` |
 | `AGENTFS_SEAL_MOUNTPOINT` | `--seal-mountpoint` | `mount` |
-| `AGENTFS_WORKLOAD_MOUNTS` | `--workload-mount` | `front` |
 | `AGENTFS_HISTORY_LISTEN` | `--listen` | `serve-history` |
 | `AGENTFS_HISTORY_SERVICE`, `AGENTFS_HISTORY_TIMEOUT`, `AGENTFS_HISTORY_WAIT`, `AGENTFS_HISTORY_SLOT` | `--history-service`, `--history-timeout`, `--history-wait`, `--history-slot` | `front`, `record` |
 | `CSI_ENDPOINT`, `NODE_NAME`, `AGENTFS_CSI_POD`, `AGENTFS_CSI_NAMESPACE` | `--endpoint`, `--node-id`, `--pod`, `--namespace` | `agentfs-csi` ([below](#the-csi-driver-agentfs-csi)) |

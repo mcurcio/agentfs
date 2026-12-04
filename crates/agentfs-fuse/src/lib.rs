@@ -41,7 +41,6 @@ pub mod session;
 pub mod stale;
 pub mod sweep;
 pub mod tree_view;
-pub mod views;
 
 pub use fuse::{Passthrough, PassthroughStatus};
 pub use mount::{

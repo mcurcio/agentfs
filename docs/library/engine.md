@@ -236,9 +236,10 @@ its `git` children read.
   A `remote.<name>.url` is judged by `remotes()`: `Alarms` for a mirrored
   remote's, `Push` for a left-out one's. Nothing configured is silently
   ignored.
-- `DELETED_KEYS` lists the keys tree volumes no longer have, each a
-  `DeletedKey { key, why }`: today `agentfs.nested`, since nested
-  repositories are recorded as written. `read` refuses settings that set
+- `agentfs_contracts::settings::DELETED_KEYS` lists the keys agentfs no
+  longer has, each a `DeletedKey { key, why }`, the one table both engines
+  refuse ([configuration](../configuration.md#deleted-keys)): today
+  `agentfs.nested`, since nested repositories are recorded as written. `read` refuses settings that set
   one, at any value, in the file or an include, as
   `SettingsError::Deleted { key, why }`, naming the key as written, so a
   mount or host exits before staging and nothing starts or stops recording

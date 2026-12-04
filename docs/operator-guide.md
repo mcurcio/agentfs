@@ -124,7 +124,6 @@ for tree volumes yet; `init` and `mount` refuse a recording state area.
 | `--threads N` | `AGENTFS_THREADS` | CPUs, 2 to 16 | FUSE request threads |
 | `--no-allow-other` | | | Only the mounting user can use the mount |
 | `--unmount-grace DURATION` | | `10s` | At shutdown, how long to wait for open files on a busy mount after detaching it |
-| `--workload-mount PATH[=DIR]` | `AGENTFS_WORKLOAD_MOUNTS` | | Where a workload sees the mount when not at the mount point, so `gitdir:` targets map exactly ([configuration](configuration.md#flags-and-environment)) |
 
 A missing mount point is created (mode `0755`; its parent must exist).
 
@@ -181,7 +180,6 @@ settings are its own ([tree views](trees.md#operator-settings)). Every key, incl
 | `agentfs.pushInterval` | `60s` | How often each remote is pushed |
 | `agentfs.sweepInterval` | `30s` | How often files held open are checked and recorded, and failed records retried (minimum `1s`) |
 | `agentfs.repackInterval` | `1h` | How often the history is repacked with `git repack` (`0` or `off`: never; minimum `1m`); see [Databases](#14-databases-the-fsync-class) |
-| `agentfs.nested` | `exclude` | Nested git repositories: `exclude` records nothing in them, `working-tree` records their working files ([recording](recording.md)) |
 | `agentfs.respectTreeRules` | `false` | Whether `.gitignore` and `.gitattributes` in the tree take part in rules |
 | `$GIT_DIR/info/exclude` | | Paths never recorded when new (git ignore syntax) |
 | `$GIT_DIR/info/attributes` | | `-agentfs` and the other `agentfs.*` attributes ([recording](recording.md)); for a tree volume, sync the file and its directory before the mount ([trees](trees.md#rules-and-the-untracked-area)) |
@@ -674,7 +672,7 @@ whole, consistent groups instead.
   remote's `agentfsMaxLfsObjectSize`. See
   [stuck-pushes.md](runbooks/stuck-pushes.md#lfs-stage-failures).
 - **A path is not in history.** Check, in order: is it under a `.git`
-  directory or a nested repository (`agentfs.nested`)? Excluded by
+  directory (refused, with one alarm per `.git`)? Excluded by
   `info/exclude` or `-agentfs`? Refused (an alarm says so)? Still open (it is
   recorded at close, or by the next sweep)?
 - **A hard link made before the front's mount** is only known by its names once

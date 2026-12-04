@@ -156,7 +156,13 @@ the templates in the settings (`identity`). See
 
 Before it freezes anything, `record` asks the path rules (`rules::Rules`)
 whether each path is recorded or skipped, and why. Rules only classify
-untracked paths: a tracked path always follows the tree. Kept inputs then go
+untracked paths: a tracked path always follows the tree. They never look
+for nested repositories: a nested repository's working files and a bare
+repository's files are paths like any other, and a path with a `.git`
+component is no `RepoPath`, so a caller refuses it with
+`Recorder::refuse_invalid` (`Event::PathRefused`; the FUSE layer once per
+`.git` per mount) before it reaches `record`
+([recording](../recording.md#nested-repositories)). Kept inputs then go
 through the pre-commit checks (`checks::Checks`): git's `fsck` rules and
 the remote's size limits. A refused path is skipped with
 `SkipReason::Refused`, raises `Event::PathRefused`, and the rest of the
@@ -567,7 +573,6 @@ let front = FrontInfo {
     instance: rand_u64,
     pid: std::process::id(),
     version: env!("CARGO_PKG_VERSION").into(),
-    views: Vec::new(),
 };
 let client = Arc::new(HistoryClient::connect(
     ClientConfig {

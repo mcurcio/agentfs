@@ -369,7 +369,6 @@ engine's metrics, which no launcher emits any more.
 | `AgentfsPushDiverged` | critical | a remote has diverged |
 | `AgentfsRemoteMisconfigured` | warning | a remote section is invalid, so never pushed |
 | `AgentfsPatchQueueBlocked` | warning | the patch queue is blocked |
-| `AgentfsWorktreeHeuristic` | info | a worktree's gitdir was found by the suffix heuristic in the last hour |
 
 The thresholds and windows are examples. Logged alarms (the sidecar's
 `tree HistoryBuildFailed`, `tree HistoryLagging`, ...) need a log-based

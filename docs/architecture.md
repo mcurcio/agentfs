@@ -100,6 +100,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `pod.rs` | The pod context a writer ran in, and a writer with it (`WriterAt`), as commits name them |
 | `ports.rs` | The ports adapters implement: the state area, each domain's rows as journal steps, queue facts, sessions and the event sink |
 | `replication.rs` | Replication's contract: a volume's prefix and the names of its refs on a remote (`Prefix`, `RemoteRef`), the two rules a ref moves by, the `Remote` port, the refs a mirror carries (`Carried`), a remote as configured (`RemoteSpec`), the retry schedule and what an attempt settled (`PushSettled`) |
+| `settings.rs` | Keys deleted from the git-config settings (`DELETED_KEYS`, `deleted`), the one table both engines refuse at any value |
 | `tree.rs` | A tree's identity, `root` or `fork/<n>`, and a fork's number: the text history, refs and checkouts name a tree by |
 | `trees.rs` | The Trees domain's contract: fork settings, facts, phases, errors, events and the `Trees` trait |
 | `units.rs` | The units settings and flags are written in: `parse_duration`, `parse_size` (git's `k`, `m`, `g`), and `duration_arg`, the binaries' one value parser for a duration flag |
@@ -305,9 +306,8 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `reconcile.rs` | Directory moves: the duties that reconcile a moved tree before its move is committed |
 | `rules.rs` | Path rules: recorded or skipped, and why, from `info/exclude`, `info/attributes` and optionally tree rules |
 | `visibility.rs` | The sandbox overlay's visibility gate: which names it shows and where a new or moved name goes, decided from the rules alone |
-| `nested.rs` | Detects nested git repositories, including ones being created |
 | `non_empty.rs` | A list with at least one element by construction (`config::Remotes::Pushed`) |
-| `probe.rs` | Bounded, non-blocking reads of small workload files (`.gitignore`, `.git` files) during the synchronous step |
+| `probe.rs` | Bounded, non-blocking reads of the tree rule files (`.gitignore`, `.gitattributes`) during the synchronous step |
 | `checks.rs` | git fsck rules and remote limits, checked at record time and again at commit |
 | `gitmodules.rs` | A port of git fsck's `.gitmodules` rules |
 | `fsync_class.rs` | The `fsync` class for databases: membership and groups |
@@ -409,7 +409,6 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `dirty.rs` | Whether an inode changed since it was last recorded, so clean closes record nothing |
 | `inodes.rs` | The inode table: FUSE node ids, backing inodes and their paths |
 | `names.rs` | What a path in the mount is, for recording |
-| `views.rs` | Where workloads see the mount: the mount point, its bind mounts (mountinfo read through `agentfs_os::mountinfo`), `--workload-mount` |
 | `backing.rs` | Confined access to the backing tree, with `agentfs_os::confined`'s resolution flags and `proc_path`: paths as bytes and the kernel's attributes, the recording engine's FUSE half, which goes with that engine |
 | `groups.rs` | fsync-class groups: holding writes while a group is captured, and scheduling captures |
 | `sweep.rs` | The periodic sweep: files held open, failed records, the fsync-class timer |

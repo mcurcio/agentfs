@@ -13,7 +13,6 @@
 use super::{Answer, Call, FrontInfo, PathStamp};
 use crate::checks::Refusal;
 use crate::lfs::Store;
-use crate::nested::{NestedKind, View};
 use crate::pending::PendingId;
 use crate::record::{
     Caller, Change, Draft, Operation, OperationKind, Origin, PatchAuthor, Trigger,
@@ -115,26 +114,6 @@ impl TryFrom<pb::Origin> for Origin {
     }
 }
 
-impl From<&View> for pb::View {
-    fn from(v: &View) -> Self {
-        Self {
-            at: v.at.clone(),
-            root: v.root.clone(),
-        }
-    }
-}
-
-impl TryFrom<pb::View> for View {
-    type Error = WireError;
-
-    fn try_from(v: pb::View) -> Result<Self, WireError> {
-        Ok(Self {
-            at: v.at,
-            root: v.root,
-        })
-    }
-}
-
 impl From<&FrontInfo> for pb::FrontInfo {
     fn from(f: &FrontInfo) -> Self {
         Self {
@@ -143,7 +122,6 @@ impl From<&FrontInfo> for pb::FrontInfo {
             instance: f.instance,
             pid: f.pid,
             version: f.version.clone(),
-            views: f.views.iter().map(Into::into).collect(),
         }
     }
 }
@@ -161,11 +139,6 @@ impl TryFrom<pb::FrontInfo> for FrontInfo {
             instance: f.instance,
             pid: f.pid,
             version: f.version,
-            views: f
-                .views
-                .into_iter()
-                .map(View::try_from)
-                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -319,31 +292,6 @@ fn kind_from_wire(value: i32) -> Result<OperationKind, WireError> {
             pb::OperationKind::Restore => OperationKind::Restore,
             pb::OperationKind::Revert => OperationKind::Revert,
             pb::OperationKind::Patch => OperationKind::Patch,
-        },
-    )
-}
-
-fn nested_to_wire(k: NestedKind) -> pb::NestedKind {
-    match k {
-        NestedKind::GitDir => pb::NestedKind::GitDir,
-        NestedKind::GitFile => pb::NestedKind::GitFile,
-        NestedKind::GitSymlink => pb::NestedKind::GitSymlink,
-        NestedKind::Bare => pb::NestedKind::Bare,
-    }
-}
-
-fn nested_from_wire(value: i32) -> Result<NestedKind, WireError> {
-    let unknown = WireError::UnknownEnum {
-        field: "nested.kind",
-        value,
-    };
-    Ok(
-        match pb::NestedKind::try_from(value).map_err(|_| unknown.clone())? {
-            pb::NestedKind::Unspecified => return Err(unknown),
-            pb::NestedKind::GitDir => NestedKind::GitDir,
-            pb::NestedKind::GitFile => NestedKind::GitFile,
-            pb::NestedKind::GitSymlink => NestedKind::GitSymlink,
-            pb::NestedKind::Bare => NestedKind::Bare,
         },
     )
 }
@@ -516,10 +464,6 @@ impl From<&Skipped> for pb::Skip {
                 },
                 pattern: pattern.clone(),
             }),
-            SkipReason::Nested { repo, kind } => Reason::Nested(pb::Nested {
-                repo: repo.as_str().to_owned(),
-                kind: nested_to_wire(*kind).into(),
-            }),
             SkipReason::GroupRefused { member } => {
                 Reason::GroupRefusedMember(member.as_str().to_owned())
             }
@@ -562,10 +506,6 @@ impl TryFrom<pb::Skip> for Skipped {
                     Some(file) => RuleSource::TreeIgnore(repo_path("ignored.file", file)?),
                 },
                 pattern: i.pattern,
-            },
-            Reason::Nested(n) => SkipReason::Nested {
-                repo: repo_path("nested.repo", n.repo)?,
-                kind: nested_from_wire(n.kind)?,
             },
             Reason::GroupRefusedMember(member) => SkipReason::GroupRefused {
                 member: repo_path("skip.group_refused_member", member)?,
@@ -812,22 +752,6 @@ mod tests {
                 source: RuleSource::TreeIgnore(path("d/.gitignore")),
                 pattern: "x".into(),
             },
-            SkipReason::Nested {
-                repo: path("r"),
-                kind: NestedKind::GitDir,
-            },
-            SkipReason::Nested {
-                repo: path("r"),
-                kind: NestedKind::GitFile,
-            },
-            SkipReason::Nested {
-                repo: path("r"),
-                kind: NestedKind::GitSymlink,
-            },
-            SkipReason::Nested {
-                repo: path("r"),
-                kind: NestedKind::Bare,
-            },
             SkipReason::Untracked,
             SkipReason::SharedMemory,
             SkipReason::Gone,
@@ -873,16 +797,6 @@ mod tests {
             instance: u64::MAX,
             pid: 7,
             version: "0.1.0".into(),
-            views: vec![
-                View {
-                    at: "/work".into(),
-                    root: String::new(),
-                },
-                View {
-                    at: "/sub".into(),
-                    root: "a/b".into(),
-                },
-            ],
         };
         assert_eq!(
             FrontInfo::try_from(pb::FrontInfo::from(&front)).unwrap(),
@@ -1053,16 +967,6 @@ mod tests {
                 ..
             })
         ));
-        assert!(matches!(
-            Skipped::try_from(skip(Some(pb::skip::Reason::Nested(pb::Nested {
-                repo: "r".into(),
-                kind: pb::NestedKind::Unspecified.into(),
-            })))),
-            Err(WireError::UnknownEnum {
-                field: "nested.kind",
-                ..
-            })
-        ));
 
         let front = pb::FrontInfo::from(&FrontInfo {
             origin: origin("a"),
@@ -1070,7 +974,6 @@ mod tests {
             instance: 1,
             pid: 1,
             version: String::new(),
-            views: Vec::new(),
         });
         assert_eq!(
             FrontInfo::try_from(pb::FrontInfo {

@@ -915,7 +915,6 @@ fn the_fronts_gauge_and_a_fronts_round_trip_are_exported() {
                 instance: u64::from(std::process::id()) << 16 | u64::from(lease.slot()),
                 pid: std::process::id(),
                 version: "test".into(),
-                views: Vec::new(),
             },
             Arc::new(NullSink),
             Telemetry::noop(),

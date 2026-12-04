@@ -116,7 +116,7 @@ exchanging-through-git world.
 | Knob | Set in | What it changes | Status |
 |---|---|---|---|
 | `agentfs.commitWindow` | config, default `200ms` | Records this close in time become one commit. Grouping changes how history reads, not what is kept | **built** |
-| Fixed commit boundaries | none | Restores, reverts and patches are commits of their own. A commit never mixes pods. With `agentfs.nested = working-tree`, a nested repository's `index.lock` bounds a group | **built** |
+| Fixed commit boundaries | none | Restores, reverts and patches are commits of their own. A commit never mixes pods | **built** |
 | `agentfs.commit=fsync`, `agentfs.group`, `agentfs.coalesce` | `info/attributes` only | Databases: a group (`app.db`, `-wal`, `-journal`) recorded whole as one atomic record at `fsync`, by a timer, at its last close and at unmount; up to one `agentfs.coalesce` late | **built** |
 | `agentfs.sweepInterval` | config, default `30s` | The backstop that records files held open and retries failed records | **built** |
 | `agentfs.pushInterval` | config, default `60s` | How often each remote is pushed, and the base of the failure backoff | **built** |
@@ -128,7 +128,6 @@ exchanging-through-git world.
 | Git LFS: `agentfs.lfsThreshold`, `agentfs.store`, `filter=lfs`, `lfs.url`, `remote.<name>.lfsurl` | config, `info/attributes` | Which content is stored as LFS and where it is uploaded ([Git LFS](configuration.md#git-lfs)) | **built** |
 | Path rules: `info/exclude`, `-agentfs`, `agentfs.maxSize` | the git directory, set by the operator | Which new paths are recorded; `-agentfs` is never recorded even if tracked | **built** |
 | `agentfs.respectTreeRules` | config, default `false` | Whether tracked `.gitignore` and `.gitattributes` take part in path rules. They can never set `agentfs.*` attributes | **built** |
-| `agentfs.nested` | config, default `exclude` | Nested git repositories: record nothing in them, or their working files | **built** |
 | `agentfs.repackInterval` | config, default `1h` | Storage only: repacks history; changes no commit | **built** |
 | `agentfs.patchRemote`, `agentfs.patchFetchTimeout` | config | Where the inbox is fetched from and the queue status pushed; how long start waits for the fetch | **built** |
 | When patches are applied | none | At `serve-history` start with no fronts running; by `agentfs patch apply` with the volume stopped. `agentfs run` does not apply them | **built** |

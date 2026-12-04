@@ -17,6 +17,7 @@ pub mod paths;
 pub mod pod;
 pub mod ports;
 pub mod replication;
+pub mod settings;
 pub mod tree;
 pub mod trees;
 pub mod units;

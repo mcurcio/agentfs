@@ -27,7 +27,6 @@ pub mod journal;
 pub mod lfs;
 pub mod local_socket;
 pub mod lock;
-pub mod nested;
 pub mod non_empty;
 pub mod operations;
 pub mod patch;

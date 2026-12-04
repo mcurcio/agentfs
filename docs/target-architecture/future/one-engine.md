@@ -172,10 +172,10 @@ push size and blob limits, LFS, and a release that waits for remotes. Gate: a sh
 alert rules (`deploy/alerts/agentfs.rules.yml`: `AgentfsRecordFailed`, `AgentfsCommitsFailing`,
 `AgentfsRepackFailed`, `AgentfsReconcileFailed`, `AgentfsHistoryServiceUnreachable`, `AgentfsPushBacklogOld`,
 `AgentfsPushBacklogStale`, `AgentfsPushDiverged`, `AgentfsRemoteMisconfigured`, `AgentfsPatchQueueBlocked`,
-`AgentfsWorktreeHeuristic`, `AgentfsTelemetryExportFailing`; M7 added `AgentfsNotBuilt` for the tree mount) and 16 runbooks (`docs/runbooks/`: crashed sidecar,
+`AgentfsTelemetryExportFailing`; M7 added `AgentfsNotBuilt` for the tree mount) and 15 runbooks (`docs/runbooks/`: crashed sidecar,
 CSI recovery, divergence, fork refused, history rewrite, history service down, LFS storage, moving, patch queue,
 reconcile failed, recording failures, recovery and undo, start branch moved, stuck pushes,
-upgrading the sidecar, worktree heuristic) as ported or dropped, with the reason; a ported alert fires against the
+upgrading the sidecar) as ported or dropped, with the reason; a ported alert fires against the
 tree engine's own metrics in the alerts workflow's real Prometheus. A second PR series, which nothing later waits
 for, builds the recorder's engine source: agentfs-core's OpenTelemetry events feed the model's recorder
 (`calls::Sink`) through an adapter in agentfs-conformance, with content hashes, not bytes. The export never blocks a

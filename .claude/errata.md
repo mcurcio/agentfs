@@ -2771,3 +2771,25 @@ The end review's fix round. Each item says what the page says, what was built an
 - **Clones through a view are untested (docs narrowed).** No CI step runs `git clone`, `git clone --bare` or a
   `git init` at a tree's root through a mount; docs/development.md and docs/trees.md no longer claim them. A tracer
   step for them is left for a later slice.
+
+## 2026-12-04: `agentfs.nested` deleted from the recording engine (option A)
+
+- **The "`agentfs.nested` in `agentfs-core` is still unowned" bullet above is now owned and applied.** The main session
+  chose option A over B (keyed storage in the recording engine, thousands of lines M9 deletes) and C (bring M9 forward,
+  which reorders the owner's milestone plan). A: `agentfs.nested` is refused by name in the recording engine from the
+  one deleted-keys table, moved down from `agentfs-engine` to `agentfs_contracts::settings::DELETED_KEYS` and used by
+  both engines; `nested.rs`, `SkipReason::Nested`, the committer's bare-repository recheck, the
+  `agentfs.nested.gitdir_heuristic` counter and its alert, the history service wire's `NestedKind`, `View` and `views`
+  (fields reserved in the protobuf), `crates/agentfs-fuse/src/views.rs`, `front --workload-mount` and
+  docs/runbooks/worktree-heuristic.md are deleted. A nested repository's working files and a bare repository's files
+  are recorded as ordinary files; every `.git` path, root and nested, raises `PathRefused` once per `.git` per mount.
+  The bullet's premise that deleting the key "means designing how it records a nested repository (keyed entries)" was
+  option B's; A records `.git` contents nowhere in that engine until M9 deletes it, and says so loudly.
+- **What A gives up, found in the code (not in the design's cost list).** With nested detection gone, the sandbox
+  overlay's gate can no longer meet a rules error: its rules read no file (a volume reading tree rule files has no
+  gate), and the only I/O was the nested probe. `Hidden::RulesError`, `Denial::RulesError` and the overlay's `EIO`
+  answer stay, failing closed, but are now reachable only through the mapping: `visibility::a13_rules_errors_fail_closed`
+  injects the error there, and the overlay's end-to-end `rules_errors_answer_eio_through_the_overlay` test and b10's
+  "a rules error" case are deleted. A bare repository's `config` (credentials in a remote URL included) is now recorded
+  unless the operator excludes it; docs/recording.md says so. docs/recording.md's claim that a nested repository's
+  `index.lock` bounds a commit group under `working-tree` had no code behind it; it is deleted with the setting.

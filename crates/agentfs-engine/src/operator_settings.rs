@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use agentfs_contracts::name::{PublishedName, RemoteName};
 use agentfs_contracts::replication::{CredentialFiles, RemoteSpec};
+use agentfs_contracts::settings;
 use agentfs_os::fsutil::sync_dir;
 use agentfs_transport::connection::ConnectionError;
 use agentfs_transport::git_remote::{self, BindError};
@@ -151,29 +152,11 @@ pub enum SettingsError {
         value: String,
         expected: &'static str,
     },
-    /// A key tree volumes no longer have ([`DELETED_KEYS`]), set at any
+    /// A key agentfs no longer has ([`settings::DELETED_KEYS`]), set at any
     /// value: the mount is refused, naming the key as written.
     #[error("operator settings: {key} is deleted: {why}")]
     Deleted { key: String, why: &'static str },
 }
-
-/// A key tree volumes no longer have. A config that sets it refuses to
-/// mount, naming the key, so nothing starts or stops recording silently
-/// (docs/configuration.md, "Tree volumes: the operator settings file").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeletedKey {
-    /// Lower-cased, as libgit2 reports it.
-    pub key: &'static str,
-    /// What the operator does instead: one plain sentence.
-    pub why: &'static str,
-}
-
-/// Every deleted key: the one table [`OperatorSettings::read`] refuses.
-pub const DELETED_KEYS: &[DeletedKey] = &[DeletedKey {
-    key: "agentfs.nested",
-    why: "tree volumes record nested repositories like any other files; name paths in \
-          info/exclude or mark them -agentfs in info/attributes to keep them out",
-}];
 
 /// The settings `<state>/config` holds, its includes followed. Only
 /// [`OperatorSettings::read`] makes one.
@@ -190,7 +173,7 @@ pub struct OperatorSettings {
 impl OperatorSettings {
     /// `<state>/config` with its includes followed (libgit2 follows
     /// `include.path`); a missing file is empty settings. Settings that set
-    /// a deleted key ([`DELETED_KEYS`]) at any value are refused, naming the
+    /// a deleted key ([`settings::DELETED_KEYS`]) at any value are refused, naming the
     /// key: no `OperatorSettings` holds one, so every mount and host refuses
     /// it before the volume is staged.
     ///
@@ -327,7 +310,7 @@ impl OperatorSettings {
             .map(|(_, value)| value.clone())
     }
 
-    /// Refuses settings that set a deleted key ([`DELETED_KEYS`]), whatever
+    /// Refuses settings that set a deleted key ([`settings::DELETED_KEYS`]), whatever
     /// its value: the first such entry in file order, includes resolved in
     /// place. [`Self::read`] is its one caller.
     ///
@@ -336,10 +319,7 @@ impl OperatorSettings {
     /// [`SettingsError::Deleted`], naming the key as written.
     fn deleted(&self) -> Result<(), SettingsError> {
         for (key, _) in &self.entries {
-            if let Some(deleted) = DELETED_KEYS
-                .iter()
-                .find(|deleted| key.eq_ignore_ascii_case(deleted.key))
-            {
+            if let Some(deleted) = settings::deleted(key) {
                 return Err(SettingsError::Deleted {
                     key: key.clone(),
                     why: deleted.why,
