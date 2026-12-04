@@ -26,7 +26,7 @@ module; [trees](../trees.md) says what a tree view does and promises.
 | The domains' rows over a tree volume | `store`, `tree_actor` | `TreeStore` (the `VolumeStore`, `ForkStore`, `ClientStore` and `QueueFacts` ports), `Chain`, `RowDomain`, `RowWrite`, `RowEvent` |
 | Line identity across saves | `agentfs_lines`, a leaf the library crate does not re-export: depend on `agentfs-lines` by name | `LineMap` (runs of lines, never bytes), `LineMap::align` (git's histogram diff over two `Image`s, read a line at a time), `LineMap::align_bytes_with`, `histogram_with` and `histogram_files_with` (the diff's `git` child started by the spawner passed: the tree engine passes `TreeGit::start`, a holder of the lease counted by `agentfs_git::git_cli`), `LineMap::append`, `LineMap::expand` (line by line, for the landing rules), `pieces` (where a merged file's lines are in its sources): the line-map library, generic over the caller's numbered version (`Id`). The tree engine reaches it through its lines store (`agentfs_forms::keep::Lines`, [forms](forms.md#the-stores)) and the store's ports, never directly |
 | The landing rules the engine's takes carry out | `agentfs_referee`, which the library crate does not re-export: the engine is its one user ([page](referee.md)) | `land`, `sync`, `undecided` through the `Landed` port, `touches`, the queue's `eligible` and `cut`, and the values they read (`EventNumber`, `LineVersion`, `MergeFileIdentity`, `NameHistory`) |
-| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, on a `Meter` the caller makes |
+| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, `observe_takes`, `observe_collisions`, on a `Meter` the caller makes ([telemetry](#telemetry)) |
 
 ## Git-backed tree views
 
@@ -98,7 +98,9 @@ adapter below; `read` reads a saved file whole into memory and `files` lists the
 checkout as built, never bytes in memory), which a reader reads with
 `FileMap::read` or `reader` with the actor unlocked and keeps across later
 saves, and `read_open` gives a write-open's; `take_next` and `progress`
-move queued changes between a tree and its upstream. Each returns a failed
+move queued changes between a tree and its upstream, one take at a time per
+volume (a take begun beside another, the service's take worker's among
+them, waits for it; a fork dropped meanwhile makes it `Took::Empty`). Each returns a failed
 take (`progress` passes over a sync that waits, `Error::Unruled`), its entry
 still queued; `TreeActor::take_failures()` (`TakeFailures::counts`: `failing`,
 `failed`) counts them for gauges without the actor's lock and
@@ -667,12 +669,40 @@ its `IoKind` for every adapter (`store::io_kind`).
 
 The tree engine's instruments are `telemetry`'s, registered on a `Meter` the
 caller makes (the `agentfs` binary's, the API's no-op meter when metrics are
-off, which drops them): `telemetry::observe_process(&meter, &not_built)` once
-per process, for `agentfs.not_built` and the latency figures, and
-`telemetry::observe_unverified(&meter, counts)` once per served volume, for
-`agentfs.history.unverified`, read from `counts` while it lives. The library
-uses the OpenTelemetry API only and starts no exporter. The signal names are
-in [telemetry](../telemetry.md).
+off, which drops them). The library uses the OpenTelemetry API only and
+starts no exporter: nothing is registered unless the caller registers it,
+the binary's `mount` and `host` included. The signal names are in
+[telemetry](../telemetry.md).
+
+| Call | When | Instruments |
+|---|---|---|
+| `observe_process(&meter, &not_built)` | Once per process | `agentfs.not_built` and the latency figures |
+| `observe_unverified(&meter, counts)` | Once per served volume | `agentfs.history.unverified` |
+| `observe_takes(&meter, counts)` | Once per served volume | `agentfs.takes.failing`, `agentfs.takes.failed` |
+| `observe_collisions(&meter, volume, counts)` | Once per served volume | `agentfs.takes.collided`, by `volume` (the name passed) and `tree` |
+
+Each `counts` is a `Weak` of a function the caller keeps alive as long as
+the instruments should read it; each collection calls it and reads nothing
+once it is gone. The functions read handles the actor gives once, which
+are then read without its lock: `verification()`, `take_failures()` and
+`collisions()` on the guard of `Recording::actor()`, and the volume's
+name, `identity().name`. A library consumer reaches them as
+`agentfs::engine::telemetry` and through `Domains::sessions().recording()`,
+and makes the `Meter` with its own dependency on the `opentelemetry` API
+crate at the version the engine uses (0.33): another version's `Meter` is
+another type. The binary registers them this way at `mount` and `host`:
+
+```rust
+let (takes, collisions, volume) = {
+    let actor = domains.sessions().recording().actor()?;
+    (actor.take_failures(), actor.collisions(), actor.identity().name.as_str().to_owned())
+};
+let failed: Arc<dyn Fn() -> TakeFailureCounts + Send + Sync> = Arc::new(move || takes.counts());
+telemetry::observe_takes(&meter, Arc::downgrade(&failed));
+let collided: Arc<dyn Fn() -> CollisionCounts + Send + Sync> = Arc::new(move || collisions.counts());
+telemetry::observe_collisions(&meter, &volume, Arc::downgrade(&collided));
+// Keep `failed` and `collided` while the volume is served.
+```
 
 ## Errors
 

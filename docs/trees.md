@@ -183,6 +183,21 @@ it is mounted with `findmnt -no MAJ:MIN ROOT` (for example `0:41`), then
 `lsof -n | awk '$6 == "0,41"'` lists the processes still holding files
 there. Ending that process ends the wait.
 
+Once the drain has begun, such a process records nothing more. Its view's
+client is detached, so a file it creates or writes through the view, by a
+path relative to a working directory in it included, answers `EROFS`. Its
+view is lazily unmounted, so ROOT names the bare mount point again: a file
+it writes by ROOT's path lands in that directory, outside every view, and
+is never recorded. The next `mount` at ROOT then refuses to start, `the
+mount point ROOT is not empty: files in it would be hidden by the mount and
+never recorded ...; move them out first`, and exits 1. With
+`--seal-mountpoint` ([restarting](#restarting-after-a-crash)) the bare
+mount point is root's with mode 0000, so a non-root process's write there
+answers `EACCES` instead. An operator who meets the refusal moves the files
+out of ROOT, and writes any that should be recorded through a view of the
+next mount. To keep it from happening, have COMMAND end or wait for what it
+starts in the background before it exits.
+
 ### Restarting after a crash
 
 A killed mount leaves each view's mount point a stale agentfs mount: every call on
@@ -295,7 +310,11 @@ A save's writer is its client (below), `<label>#<n>@<launcher>/<tree>`, for exam
 mount it came through. The
 journal keeps both with each write-open, so a save recovery makes after a crash
 names the writer that opened the file and where it ran, not the restarted process.
-A landing merge's subject is `Landing by <writer>`, and its writer and pod trailers
+A save's subject names its step and its writer: `Create by <writer>` for a
+new file or a hard link (a new file's commit holds it empty), `Direct by
+<writer>` for a write-open's close, `Rename by <writer>`, `Unlink by
+<writer>`, and the directory steps below ([what a commit
+holds](#what-a-commit-holds)). A landing merge's subject is `Landing by <writer>`, and its writer and pod trailers
 are those of the save it lands. A sync, the Root commit and every event `agentfs`
 causes (a drop, a claim's release, an end or a release the domains judge) are
 `agentfs`'s, with the pod context of the process that serves the volume; an event a
@@ -1504,6 +1523,21 @@ attempt: the metrics file's `failed_takes` and `failing_takes`, and
 its queue (a landing, or its fork dropped). The runbook is [recording
 failures](runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing).
 
+A fork's steps land one entry at a time, each in its own take. A file
+created in a fork is two steps, its create and its close, so its upstream
+shows it empty from the take that lands the create until the take that
+lands its bytes, a state the fork's reader saw only while the file was
+open. A landing that fast-forwards takes the fork's commits themselves, so
+the upstream's history then holds the fork's `Create by <writer>` and
+`Direct by <writer>` commits, its writer named as in the fork
+(`fork-client#4@cli/fork/2`); one that does not is a `Landing by <writer>`
+merge ([volume identity and trailers](#volume-identity-and-trailers)).
+
+Takes run one at a time per volume: `take_next` called beside the take
+worker waits for the take in progress, then decides on what it left. A
+fork dropped while its take runs (its upstream's settle drops it on another
+thread) leaves an empty take, not a failed one: its queue went with it.
+
 A landed take read nothing of its tree that changed after its decision, so it decides
 what a take made in one step at its land would. A sync reads its upstream's head as
 of its decision, as a sync taken then would; the upstream's later saves queue later
@@ -1531,8 +1565,9 @@ tree Collision: tree=root from=fork/3 kept=refs/collisions/root/<loser> kinds=Li
 `Opaque`, `Entry`). It also counts the landing in `agentfs.takes.collided`,
 by `volume` and the `tree` it landed in ([telemetry](telemetry.md)), once
 the binary or the library's consumer has registered it
-(`agentfs_engine::telemetry::observe_collisions`, which `mount` and `host`
-call). Read the lost version with
+(`agentfs::engine::telemetry::observe_collisions`, which `mount` and `host`
+call; how a consumer registers it: [the engine's
+telemetry](library/engine.md#telemetry)). Read the lost version with
 `git --git-dir <state>/history.git log -p -1 refs/collisions/<tree>/<loser>`.
 
 ## The view
