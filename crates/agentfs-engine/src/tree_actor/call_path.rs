@@ -72,7 +72,10 @@ impl<'a> ActorGuard<'a> {
     /// under a guard, so the gate sees each tree's overlay grow at each
     /// step and shrink at each rebuild: event-driven. The overlays are
     /// reported with the actor still locked (lock order: the actor, then
-    /// History), then the lock is released, then the hold's measure ends.
+    /// History), then the hold's measure ends, then the lock is released:
+    /// a hold is counted before the next caller's wait ends, so a snapshot
+    /// of the stages read in a hold counts every earlier hold and exactly
+    /// one wait more (its own hold's).
     fn release(&mut self) {
         if let Some(guard) = self.guard.take() {
             guard.history().overlays(
@@ -81,6 +84,7 @@ impl<'a> ActorGuard<'a> {
                     .iter()
                     .map(|(tree, saved)| (*tree, saved.overlay_bytes())),
             );
+            drop(self.held.take());
             drop(guard);
         }
         drop(self.held.take());

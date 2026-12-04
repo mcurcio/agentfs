@@ -150,7 +150,9 @@ view of the volume takes it ([trees](trees.md#recording-and-durability)).
 long callers wait to take it. The same figures are in the
 `--metrics-output` file, under `stages`: `lock_hold.<kind>` and
 `lock_wait`, each with its `count`, `nanos` and `max_nanos`
-([configuration](configuration.md)).
+([configuration](configuration.md)). A wait is counted as its caller takes
+the lock, and a hold before its lock is let go, so the file, which is read
+in a hold, shows exactly one `lock_wait` more than `actor_lock` holds.
 
 A hold's time is split between the kinds of work that ran in it. A kind's
 time is its own: work of one kind run inside another (catching up with

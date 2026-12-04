@@ -480,12 +480,13 @@ fn requests_are_measured_by_op_at_the_fuse_edge() {
             .sum();
         assert_eq!(bucketed, count, "{op}: {op_figure}");
     }
-    // One wait per hold; the snapshot is read inside a hold, so that one
-    // hold's wait is counted and the hold itself not yet.
+    // One wait per hold. The snapshot is read inside a hold: that hold's
+    // wait is counted and the hold itself not yet, and every other hold,
+    // whichever thread made it, was counted before its lock was let go.
     let waits = stages["lock_wait"]["count"].as_u64().unwrap();
     let holds = stages["actor_lock"]["count"].as_u64().unwrap();
     assert!(
-        holds > 0 && waits - holds <= 1,
+        holds > 0 && waits.checked_sub(holds) == Some(1),
         "{waits} waits, {holds} holds"
     );
     assert!(stages["lock_hold"]["close"]["count"].as_u64().unwrap() > 0);
