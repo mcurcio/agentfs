@@ -82,7 +82,7 @@
   - [Nested forks](target-architecture/future/nested-forks.md)
   - [Tree-view telemetry](target-architecture/future/tree-view-telemetry.md)
   - [Landing approvals](target-architecture/future/landing-approvals.md)
-  - [Integrator patches](target-architecture/future/integrator-patches.md)
+  - [M6: patches, restore and revert](target-architecture/future/m6-patches-restore-revert.md)
   - [Large and binary files](target-architecture/future/large-and-binary-files.md)
   - [Space limits](target-architecture/future/space-limits.md)
   - [Line map and renames](target-architecture/future/line-map-and-renames.md)

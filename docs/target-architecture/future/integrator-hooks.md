@@ -16,7 +16,7 @@ and "Knobs"; [patches](../../patches.md)):
 - **Patch notices.** The hook `$GIT_DIR/hooks/patch-notify` and the webhook `agentfs.patchNotifyUrl` get one notice
   each time the queue's verdicts change; a failure raises `NotifyFailed` and is sent again.
 
-The tree views have neither. [Integrator patches](integrator-patches.md) (milestone M6) builds the queue, `restore`
+The tree views have neither. [M6: patches, restore and revert](m6-patches-restore-revert.md) builds the queue, `restore`
 and `revert`, not these. On a tree volume `checkpoint` refuses, and a patch-notice setting is logged at every boot
 as not built and counted by `agentfs.not_built`. They go dark for the CSI driver at M8 and are deleted at M9
 ([one engine](one-engine.md), "Deferred extras").

@@ -184,7 +184,7 @@ is that series' first design question. Gate: a short run; a regression found on 
 the engine's own events.
 
 **M6. Patches, restore and revert on trees.** iac's patches applied at mount, `serve-git` as a patch source, and
-`restore` and `revert` on trees ([integrator patches](integrator-patches.md)). It needs M4's remotes and nothing
+`restore` and `revert` on trees ([M6: patches, restore and revert](m6-patches-restore-revert.md)). It needs M4's remotes and nothing
 later, and comes after the first Hermes deploy ([the baseline](#the-baseline)).
 Its gate names its commands, among them the producer's `patch submit`, so that no command serves both engines.
 Gate: a full run.

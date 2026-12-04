@@ -47,7 +47,7 @@ Smaller slices, one page each:
 | Nested forks on trees | [Nested forks](future/nested-forks.md) |
 | Telemetry export from the tree views | [Tree-view telemetry](future/tree-view-telemetry.md) |
 | Landing approvals and timing on trees | [Landing approvals](future/landing-approvals.md) |
-| Integrator patches, restore and revert on trees | [Integrator patches](future/integrator-patches.md) |
+| Integrator patches, restore and revert on trees (milestone M6) | [M6: patches, restore and revert](future/m6-patches-restore-revert.md) |
 | Large and binary files on trees | [Large and binary files](future/large-and-binary-files.md) |
 | Space limits and history truncation | [Space limits](future/space-limits.md) |
 | Where the line map lives; two renames to one path | [Line map and renames](future/line-map-and-renames.md) |
