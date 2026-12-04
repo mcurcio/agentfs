@@ -132,7 +132,7 @@ line) and `VolumeDraining` (pushes skip their spacing); CSI consuming `VolumeRel
 | `TreeMoved{tree, from, to, paths, collisions}` (design choice: the git model's actor publishes it once the branch, index and working tree have moved) | the tree's actor | Views of that tree; Replication; Volume | a view's cache; a push; release |
 | `TakeWaiting{tree, files}` / `TakeReleased{tree}` (design choice: a take waiting for open files, git-model §6) | the tree's actor | Telemetry only | none: the operator sees which file holds which changes back |
 | `OrphanDropped{tree, path, writer, bytes}` (design choice: calls on an object no path names at close, git-model §7) | the tree's actor | Telemetry only | none |
-| `ViewCaughtUp{view, tree, to}` (until built, the view host's `HostEvent::Landed` triggers the settle and the re-judgement) | Views | anyone who must see a move in that view | "visible in view V" |
+| `ViewCaughtUp{view, tree, to}` (until built, the service's take worker's `TakeEvent::Landed` triggers the settle and the re-judgement) | Views | anyone who must see a move in that view | "visible in view V" |
 | `StartLineChanged{state}` | Volume | Telemetry | the start-line alarm |
 | `PushSettled{remote, outcome}` | Replication | Volume | release |
 | `ServiceReady{volume}` | the history service, once every domain restored and every judge re-published its state | view hosts, launchers | blocked file calls; a launcher's rebind |

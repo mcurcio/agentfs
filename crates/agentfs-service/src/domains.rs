@@ -32,6 +32,7 @@ use crate::events::DomainEvents;
 use crate::launch::Launcher;
 use crate::mirrors::Mirrors;
 use crate::shared::Shared;
+use crate::takes::Takes;
 
 type Forks = TreesService<TreeStore, DomainEvents>;
 type ClientsOf = ClientsService<TreeStore, Sessions, Shared<Forks>, DomainEvents>;
@@ -76,12 +77,16 @@ pub struct Domains {
     released: bool,
     /// One mirror per remote the settings mirror; none for `end_fork`.
     pub(crate) mirrors: Mirrors,
+    /// The take worker of a staged volume; none for `end_fork`.
+    pub(crate) takes: Takes,
 }
 
-/// The stop with no grace, unless [`Domains::stop_mirrors`] ran: no mirror
-/// thread outlives the domains but one still sending over the network.
+/// The take worker stopped and joined, then the stop with no grace, unless
+/// [`Domains::stop_mirrors`] ran: no thread outlives the domains but a
+/// mirror still sending over the network.
 impl Drop for Domains {
     fn drop(&mut self) {
+        self.takes.stop(true);
         self.mirrors.stop(Duration::ZERO, true);
     }
 }
@@ -89,8 +94,10 @@ impl Drop for Domains {
 impl Domains {
     /// Volume staged as the launcher (it recovers the volume, and never
     /// creates one); `settings`' overlay limit set before any view opens;
-    /// Trees and Clients restored on one store; one mirror started for each
-    /// remote `settings.remotes()` mirrors, on its own thread
+    /// Trees and Clients restored on one store; the take worker started
+    /// (`tree-takes`: it lands each fork's change and syncs each fork, with
+    /// nothing else running; [`Domains::observe_takes`]); one mirror started
+    /// for each remote `settings.remotes()` mirrors, on its own thread
     /// (`tree-mirror-<remote>`), none for zero remotes. Holds the state
     /// area's lock until dropped. `settings` is the one read of the
     /// operator settings, of this volume's state area: nothing ties the two.
@@ -102,7 +109,8 @@ impl Domains {
     /// [`ServiceError::Settings`]: an overlay limit refused, before the
     /// volume is staged;
     /// [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not read;
-    /// [`ServiceError::MirrorThread`]: a mirror's thread not started.
+    /// [`ServiceError::MirrorThread`]: a mirror's thread not started;
+    /// [`ServiceError::TakeThread`]: the take worker's thread not started.
     pub fn stage(
         state: &Path,
         launcher: Launcher,
@@ -131,9 +139,11 @@ impl Domains {
             settings.remotes().mirrored,
             retry,
         )?;
+        let takes = Takes::start(&recording)?;
         let mut domains =
             Self::restore(recording, (minter, cap, at), events, clients, Some(volume))?;
         domains.mirrors = mirrors;
+        domains.takes = takes;
         Ok(domains)
     }
 
@@ -172,6 +182,7 @@ impl Domains {
             draining: false,
             released: false,
             mirrors: Mirrors::default(),
+            takes: Takes::default(),
         })
     }
 
@@ -266,7 +277,8 @@ impl Domains {
     /// The stop with no drain, which ends the domains: the volume stays
     /// staged and its clients attached, as a crash leaves them, and no
     /// drop of the domains runs (they are forgotten, so nothing waits on a
-    /// session). Every mirror is cancelled first, waiting only for a local
+    /// session). The take worker starts no other take (its thread is not
+    /// joined), and every mirror is cancelled, waiting only for a local
     /// update past its negotiation (at most `LOCAL_UPDATE_CAP`); no mirror's
     /// thread is joined. Before it returns, the engine has ended the volume's own
     /// processes (`Recording::end_git_children`): once the caller's process
@@ -277,6 +289,7 @@ impl Domains {
     /// As `Recording::end_git_children`: the lease is then free only once
     /// those processes have exited. The domains are forgotten all the same.
     pub fn abandon(mut self) -> std::io::Result<()> {
+        self.takes.stop(false);
         self.mirrors.abandon();
         let ended = self.sessions.recording().end_git_children();
         std::mem::forget(self);
@@ -367,7 +380,8 @@ impl Domains {
 
     /// Ends every unkeyed fork no client is attached to and drops every
     /// ended fork nothing holds, then re-judges the release: at boot,
-    /// after each landing and after each failed take.
+    /// after each landing and after each failed take (the take worker's
+    /// [`crate::TakeEvent::Landed`] and [`crate::TakeEvent::Failed`]).
     pub fn settle(&mut self) {
         if let Err(e) = self.settle_trees() {
             eprintln!("tree SettleFailed: {e}");

@@ -68,29 +68,38 @@ const EXIT_NOT_STARTED: u8 = 127;
 const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 
 /// The volume's gauges, registered on `meter`: its flagged saves
-/// (`agentfs.history.unverified`) and its failed takes
-/// (`agentfs.takes.failing`, `agentfs.takes.failed`). They read the staged
+/// (`agentfs.history.unverified`), its failed takes
+/// (`agentfs.takes.failing`, `agentfs.takes.failed`) and its landings that
+/// dropped a fork's save (`agentfs.takes.collided`). They read the staged
 /// volume's counts while the returned handles live, never the actor's lock.
 ///
 /// # Errors
 ///
 /// The actor stopped before the gauges could be registered.
 fn observe_volume(meter: &Meter, domains: &Domains) -> Result<VolumeGauges> {
-    let (verification, takes) = {
+    let (verification, takes, collisions, volume) = {
         let actor = domains
             .sessions()
             .recording()
             .actor()
             .context("reading the volume's flagged saves and failed takes")?;
-        (actor.verification(), actor.take_failures())
+        (
+            actor.verification(),
+            actor.take_failures(),
+            actor.collisions(),
+            actor.identity().name.as_str().to_owned(),
+        )
     };
     let unverified: UnverifiedGauge = std::sync::Arc::new(move || verification.counts());
     telemetry::observe_unverified(meter, std::sync::Arc::downgrade(&unverified));
     let takes: TakesGauge = std::sync::Arc::new(move || takes.counts());
     telemetry::observe_takes(meter, std::sync::Arc::downgrade(&takes));
+    let collided: CollisionsGauge = std::sync::Arc::new(move || collisions.counts());
+    telemetry::observe_collisions(meter, &volume, std::sync::Arc::downgrade(&collided));
     Ok(VolumeGauges {
         _unverified: unverified,
         _takes: takes,
+        _collided: collided,
     })
 }
 
@@ -98,6 +107,7 @@ fn observe_volume(meter: &Meter, domains: &Domains) -> Result<VolumeGauges> {
 struct VolumeGauges {
     _unverified: UnverifiedGauge,
     _takes: TakesGauge,
+    _collided: CollisionsGauge,
 }
 
 /// What keeps `agentfs.history.unverified` read.
@@ -105,6 +115,9 @@ type UnverifiedGauge = std::sync::Arc<dyn Fn() -> tree_actor::UnverifiedCounts +
 
 /// What keeps the failed takes' figures read.
 type TakesGauge = std::sync::Arc<dyn Fn() -> tree_actor::TakeFailureCounts + Send + Sync>;
+
+/// What keeps `agentfs.takes.collided` read.
+type CollisionsGauge = std::sync::Arc<dyn Fn() -> tree_actor::CollisionCounts + Send + Sync>;
 
 /// Says another process holds the state area, and answers its exit status.
 fn busy() -> ExitCode {
@@ -218,7 +231,11 @@ pub struct MountArgs {
     /// Run this command once every view is up, with this process's stdio,
     /// environment and working directory (not the view's: name files under
     /// ROOT); the mount drains when it exits, and exits with its status
-    /// when that is not 0.
+    /// when that is not 0. A process it leaves behind that holds a file in
+    /// a view keeps that view busy, and the mount waits for it (never
+    /// killed): find it with `fuser -vm ROOT` while mounted, or, once the
+    /// drain began, by the view's device (`findmnt -no MAJ:MIN ROOT`) in
+    /// `lsof -n`.
     #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<OsString>,
 }
@@ -670,7 +687,7 @@ impl Mount {
         }
         let live: ClientSet = bound.iter().map(|(.., b)| b.client.clone()).collect();
         domains.reconcile(&live);
-        domains.settle();
+        // Serving's start settles: what the reconcile let go drops there.
         let (mut serving, sender) = Serving::start(staged, state, self.metrics_output.as_deref())?;
         let mut unopened: Vec<ClientId> = Vec::new();
         let mut opened: Vec<(PathBuf, TreeId)> = Vec::new();

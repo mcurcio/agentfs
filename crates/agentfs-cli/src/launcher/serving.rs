@@ -1,9 +1,10 @@
 //! What `mount` and `host` share once their flags are read (docs/trees.md,
 //! "Volume lifecycle"): the volume staged and its domains restored as one
-//! launcher through the service (`agentfs_service::Domains`), the view host
-//! started, each view's client detached as its view ends (a view at a
-//! mounted point holding a mirrored remote's credential refused before it
-//! mounts), the drain at a stop (every client of the launcher ended, every
+//! launcher through the service (`agentfs_service::Domains`), whose take
+//! worker lands the forks, the view host started and its page dropper given
+//! to that worker, the domains settled at each landing and failed take,
+//! each view's client detached as its view ends (a view at a mounted point
+//! holding a mirrored remote's credential refused before it mounts), the drain at a stop (every client of the launcher ended, every
 //! view closed) until Volume releases, and the mirrors' last push within
 //! the push grace. One channel
 //! carries every trigger of the loop; a [`Driver`] adds the command's own.
@@ -21,18 +22,21 @@ use agentfs_contracts::volume::VolumeError;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_fuse::tree_view::{HostEvent, ViewHost};
-use agentfs_service::{CredentialUnderView, Domains, Launcher, ServiceError, Unstaged};
+use agentfs_service::{CredentialUnderView, Domains, Launcher, ServiceError, TakeEvent, Unstaged};
 use anyhow::{Context as _, Result, bail};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use super::{busy, other_format};
 
-/// Every trigger of the loop, on its one channel: the view host's events, a
-/// stop (SIGTERM or SIGINT, or the command's own), and the command's own
-/// triggers.
+/// Every trigger of the loop, on its one channel: the view host's events,
+/// the take worker's landings and failed takes, a stop (SIGTERM or SIGINT,
+/// or the command's own), and the command's own triggers.
 pub(super) enum Trigger<T> {
     Host(HostEvent),
+    /// The service's take worker landed a take, or failed one
+    /// (`TakeEvent::Landed`, `TakeEvent::Failed`).
+    Took,
     Stop,
     Own(T),
 }
@@ -137,7 +141,11 @@ pub(super) struct Serving<T> {
 
 impl<T: Send + 'static> Serving<T> {
     /// Starts the view host over the staged volume, its events sent on the
-    /// loop's channel. Answers the channel's sender too.
+    /// loop's channel, and observes the service's take worker
+    /// ([`Domains::observe_takes`], which settles the domains): each take's
+    /// changed files have their kernel pages dropped
+    /// ([`ViewHost::page_dropper`]), then its landing or failure is a
+    /// [`Trigger::Took`]. Answers the channel's sender too.
     ///
     /// # Errors
     ///
@@ -148,7 +156,7 @@ impl<T: Send + 'static> Serving<T> {
         metrics_output: Option<&Path>,
     ) -> Result<(Self, mpsc::Sender<Trigger<T>>)> {
         let Staged {
-            domains,
+            mut domains,
             sender,
             triggers,
         } = staged;
@@ -161,6 +169,15 @@ impl<T: Send + 'static> Serving<T> {
         };
         let host = ViewHost::new(domains.sessions().clone(), state, metrics_output, notify)
             .context("serving tree views")?;
+        let drop_pages = host.page_dropper();
+        let took = sender.clone();
+        domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| match event {
+            TakeEvent::Changed(changed) => drop_pages(changed),
+            // The receiver goes only once the loop has ended.
+            TakeEvent::Landed | TakeEvent::Failed => {
+                let _ = took.send(Trigger::Took);
+            }
+        }));
         Ok((
             Self {
                 domains,
@@ -309,14 +326,14 @@ impl<T> Serving<T> {
                 }
                 // A failed take re-judges too: a drain does not wait for a
                 // failing tree.
-                Trigger::Host(HostEvent::Landed | HostEvent::TakeFailed) => self.domains.settle(),
+                Trigger::Took => self.domains.settle(),
                 Trigger::Own(own) => driver.own(self, own),
             }
         }
     }
 
     /// Once the loop has ended: the view host's workers stopped and joined,
-    /// then the mirrors' stop before the domains drop
+    /// then the take worker's and the mirrors' stop before the domains drop
     /// ([`Domains::stop_mirrors`]): every record appended built, one last
     /// push within `push_grace` to each mirrored remote that does not hold
     /// it, a `final push:` line per remote.

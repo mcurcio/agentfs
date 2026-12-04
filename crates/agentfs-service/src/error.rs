@@ -28,4 +28,7 @@ pub enum ServiceError {
     /// [`crate::Domains::stage`] could not start a mirror's thread.
     #[error("starting a mirror's thread: {0}")]
     MirrorThread(#[source] std::io::Error),
+    /// [`crate::Domains::stage`] could not start the take worker's thread.
+    #[error("starting the take worker's thread: {0}")]
+    TakeThread(#[source] std::io::Error),
 }

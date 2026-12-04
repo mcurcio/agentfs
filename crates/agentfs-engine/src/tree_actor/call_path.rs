@@ -1087,6 +1087,50 @@ impl Recording {
         takes::take_one(&mut this, &self.history, tree)
     }
 
+    /// A test's takes, when `AGENTFS_TAKE_GATE` names a gate
+    /// (`agentfs_failpoints::TakeGate`), in place of a take worker's until
+    /// the gate ends: one [`Recording::take_next`] at each line, the actor
+    /// locked only for that take, or a [`Recording::settle`] at a `settle`
+    /// line. After each take, `changed` gets the objects it changed (none
+    /// is not called). Returns at once with no gate. What a take worker runs
+    /// first in a failpoints build (git-model §18's replay).
+    ///
+    /// # Errors
+    ///
+    /// The gate's fifos failed, or the actor stopped.
+    #[cfg(feature = "failpoints")]
+    pub fn run_take_gate(&self, changed: impl Fn(&[(TreeId, u64)])) -> std::io::Result<()> {
+        let Some(mut gate) = agentfs_failpoints::take_gate() else {
+            return Ok(());
+        };
+        while let Some(tree) = gate.next_tree()? {
+            if tree == "settle" {
+                let answer = match self.settle() {
+                    Ok(_) => "settled".to_owned(),
+                    Err(e) => format!("error {e}"),
+                };
+                gate.answer(&answer)?;
+                continue;
+            }
+            let took = tree
+                .parse::<TreeId>()
+                .map_err(|e| e.to_string())
+                .and_then(|tree| self.take_next(tree).map_err(|e| e.to_string()));
+            let objects = self.drain_changed().map_err(std::io::Error::other)?;
+            if !objects.is_empty() {
+                changed(&objects);
+            }
+            let answer = match took {
+                Ok(Took::Taken) => "taken".to_owned(),
+                Ok(Took::Waiting) => "waiting".to_owned(),
+                Ok(Took::Empty) => "empty".to_owned(),
+                Err(e) => format!("error {e}"),
+            };
+            gate.answer(&answer)?;
+        }
+        Ok(())
+    }
+
     /// Objects takes changed since the last ask: the pages a view drops.
     ///
     /// # Errors

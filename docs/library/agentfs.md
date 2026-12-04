@@ -86,10 +86,10 @@ What it is meant to call:
 - `session::Sessions` and its `TreeSession`, a bound client's one route to
   its tree ([sessions](engine.md#sessions)), reached through
   `Domains::sessions`.
-- `tree_actor::Recording`'s `settle`, `progress`, `drain_changed`,
-  `wait_for_work` and `wake_workers`, reached through
-  `Domains::sessions().recording()`: the wait for history before a read, and
-  the take loop that lands forks, which the service does not run
+- `tree_actor::Recording`'s `settle`, reached through
+  `Domains::sessions().recording()`: the wait for history before a read.
+  The service's take worker lands forks; `Domains::observe_takes` hears
+  each take
   ([reading history and landing forks](service.md#reading-history-and-landing-forks)).
 
 The consumer API writes and reads the live tree; it has no history reader.

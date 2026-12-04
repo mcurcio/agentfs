@@ -3,7 +3,9 @@
 `agentfs-service` hands a consumer a working tree volume. It wires the
 Volume, Trees and Clients domains ([the shared kernel and the
 domains](domains.md)) onto the tree engine's store as one launcher, and hands
-each domain event to its consumers through one queue, and runs one
+each domain event to its consumers through one queue, runs the takes that
+land each fork in its upstream ([Reading history and landing
+forks](#reading-history-and-landing-forks)), and runs one
 Replication mirror per remote ([Mirrors](#mirrors)). At a stop it gives the
 remotes a last push and drains the volume until Volume releases it (the binary drains first, then pushes). It is the one place a volume is
 composed: the `agentfs` binary's `init`, `mount`, `host` and `fork end` use
@@ -46,7 +48,8 @@ LaunchScope::Root)`. Volume refuses a fork launcher (VO6).
   Volume. It refuses a bad overlay limit in `settings` before it stages
   anything. It recovers the volume and never creates one. It sets the
   overlay limit before any view opens, then restores Trees
-  and Clients on one store, and starts one mirror for each remote
+  and Clients on one store, starts the take worker ([Reading history and
+  landing forks](#reading-history-and-landing-forks)), and starts one mirror for each remote
   `settings.remotes()` mirrors ([Mirrors](#mirrors)). It holds the state
   area's lock until the
   `Domains` is dropped. `settings` is `OperatorSettings::read(state)`, the
@@ -64,6 +67,7 @@ thread. Its calls:
 | `detach_all(ids)` | Detaches each client, its opens saved first |
 | `reconcile(live)` | Ends this launcher's clients not in `live` and releases dropped forks' claims; answers how many it ended |
 | `settle()` | Ends every unkeyed fork no client is attached to, drops every ended fork nothing holds, and re-judges the release: at boot, after each landing and after each failed take |
+| `observe_takes(observer)` | The take worker's observer from now on, in place of any earlier one; then `settle()`, so a landing before it is settled too ([below](#reading-history-and-landing-forks)) |
 | `fork(upstream, key, settings)` | A fork of `upstream`: the open one under `key`, or a new one. Its branch and its row are one step, durable when it returns |
 | `end_keyed(key)` | Ends the keyed fork under `key`; it drops once nothing holds it |
 | `keyed(key)` | The fork under `key` and its phase, whatever the phase; never makes one |
@@ -78,32 +82,38 @@ thread. Its calls:
 
 ## Reading history and landing forks
 
-The service runs no take worker: whoever serves the views makes the takes
-that land a fork in its upstream and sync a fork from it ([takes](../trees.md#takes)).
-The `agentfs` binary's view host does this with its own worker. A library
-consumer that serves forks runs the same loop on the volume's `Recording`
-(`Domains::sessions().recording()`), which is `Send` and `Sync`:
+A staged volume runs its own take worker, a thread named `tree-takes`
+that `stage` starts and the stop joins. It makes the takes that land a
+fork's change in its upstream and sync a fork from it
+([takes](../trees.md#takes)), one at a time, each decided off the actor's
+lock. It is woken by the volume's built and failed events, never a timer.
+A library consumer's forks land and its syncs show with nothing else
+running.
 
-1. Call `Recording::progress()` until it answers `Progress::Waiting`,
-   `Progress::Empty` or `Progress::Failed`. Each `Progress::Landed` is one
-   landed take; after it, call `Recording::drain_changed()` (the objects the
-   take changed, for a consumer that caches file contents; drop the answer
-   otherwise).
-2. After a `Landed` or a `Failed`, call `Domains::settle()` on the
-   `Domains`' own thread: it ends and drops the forks the landing let go,
-   and re-judges the release.
-3. Wait for the next built or failed event with
-   `Recording::wait_for_work(epoch)`, starting from `0` and passing back
-   what it answered, then go to 1. `Recording::wake_workers()` wakes the
-   wait, for the consumer's own stop.
+The worker tells an observer what each take did, on the worker's thread.
+The consumer installs it with `Domains::observe_takes(observer)`, an
+`Arc<dyn Fn(TakeEvent) + Send + Sync>`:
+
+| Event | What the observer does |
+|---|---|
+| `TakeEvent::Changed(changed)` | The files the take changed, each as its tree and object number: whoever caches their contents drops them. The `agentfs` binary passes the view host's `ViewHost::page_dropper()`, which drops the kernel's pages ([the filesystem](filesystem.md)). It comes before the take's `Landed` |
+| `TakeEvent::Landed` | A take landed. Have the `Domains`' own thread call `Domains::settle()`: it ends and drops the forks the landing let go, and re-judges the release |
+| `TakeEvent::Failed` | A take failed and none landed: its entry stays queued. Call `Domains::settle()` as for `Landed`: a drain does not wait for a failing tree |
+
+A `Domains` is not `Send`, so the worker cannot settle it: the observer
+hands the event to the domains' thread, as the binary's loop does over its
+one channel. Forks land without an observer; without one nothing is
+settled after a landing, and a drain that waits for a fork to end waits
+until the next `settle()`.
 
 Until a take lands a fork's change, the upstream does not show it, whatever
-the fork's `Landing`. `Landing::Automatic` means a take may land it without
-anyone asking, not that the service makes the take.
+the fork's `Landing`. `Landing::Automatic` means the worker lands it without
+anyone asking.
 
 To read history with git, wait for the build first: `Recording::settle()`
 waits for every save begun before it, then until every record appended is
 built; `settle_mirrors` waits for the records appended, and the mirrors.
+A take the worker has not made yet is not waited for.
 
 ## Mirrors
 
@@ -131,7 +141,8 @@ too. `mount` also asks the free function `credentials_under(remotes, at)`
 at boot, before the volume is staged, so a mount refused there starts no
 mirror and attempts no push.
 
-**The stop.** `stop_mirrors(grace)` builds every record appended, gives each
+**The stop.** `stop_mirrors(grace)` stops the take worker (a take in
+progress finishes), then builds every record appended, gives each
 mirror not settled through it one last attempt (`Mirror::finish`), all
 within `grace` (`0` skips it), then cancels every attempt: one still
 negotiating sends nothing, a local or `file://` update past its negotiation
@@ -139,13 +150,16 @@ is waited for at most `LOCAL_UPDATE_CAP` (10 s) more, and a network attempt
 still sending is left on its thread, which holds only its read-only handle.
 It prints one `final push: <remote>: <outcome>` line per remote and is
 idempotent. The binary calls it with `--push-grace` before the domains
-drop. Dropping a `Domains` without it is the stop with no grace, and
-`abandon()` cancels every mirror, waits only for a local update, and joins
+drop. Dropping a `Domains` without it stops and joins the take worker, then
+is the stop with no grace, and `abandon()` lets the take worker start no
+other take, cancels every mirror, waits only for a local update, and joins
 none. Bounds: `stop_mirrors` takes at most the build, plus `grace`, plus
 10 s; a drop or `abandon` at most 10 s.
 
 **Features.** `https` and `ssh` turn on the transport's features of the
 same names; without them an `https://` or SSH remote is left out at boot.
+`failpoints`, for test builds only, lets a test drive the takes through
+`AGENTFS_TAKE_GATE` ([configuration](../configuration.md)).
 
 ## Errors
 
@@ -159,6 +173,7 @@ same names; without them an `https://` or SSH remote is left out at boot.
 - `Forks` and `Clients`: the forks' or the clients' rows not read.
 - `Fork`: `end_fork`'s refusal, such as `TreeError::KeyUnknown`.
 - `MirrorThread`: a mirror's thread could not be started.
+- `TakeThread`: the take worker's thread could not be started.
 
 `bind`, `fork` and `end_keyed` answer their domain's error. A staged volume
 is always served: that is an invariant, not an error.

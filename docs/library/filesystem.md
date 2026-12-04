@@ -662,8 +662,8 @@ composed by the service ([`agentfs-service`](service.md)), whose one
 dispatcher hands each domain event to its consumer after the call that
 caused it:
 `LastDetached` to Trees (an unkeyed fork ends), `ForkDropped` to Clients (its
-writer claim is released), and each landing the view host takes makes Trees
-judge the drops again ([forks](../trees.md#forks-keys-end-and-the-drop)).
+writer claim is released), and each landing the service's take worker makes
+has the loop settle, so Trees judges the drops again ([forks](../trees.md#forks-keys-end-and-the-drop)).
 `--writer` and `--fork-writer` are the clients' labels; `--read-only` and
 `--fork-read-only` make a client read-only. A fork's second read-write client
 exits 1. Once every view is up it prints `mounted volume NAME at ROOT[, fork
@@ -818,11 +818,13 @@ let view = host.open(MountPoint(dir), binding, options)?;
 host.wait()?;
 ```
 
-`new` reads the volume's name and starts the take worker (one take at a time,
-off the actor's lock, woken by built and failed events; `HostEvent::Landed`
-after a take lands, `HostEvent::TakeFailed` after one fails and none lands)
-and, with a metrics
-output, the metrics worker. Each view mounts with the source
+`new` reads the volume's name and, with a metrics output, starts the
+metrics worker. The takes that land forks are the service's take worker's
+([service](service.md#reading-history-and-landing-forks)): the host gives
+it `page_dropper()`, which drops the kernel's pages of the files each take
+changed, in every open view of that file's tree, before the take's
+`Landed`; a file holds no dirty page then, because takes wait for
+write-opens. Each view mounts with the source
 `agentfs:<volume>` (`agentfs:<volume>:fork/<n>` for a fork's view) and the
 subtype `agentfs`, so `agentfs probe` and stale detection see it as an agentfs
 mount. `open` checks the session is bound (`UnknownSession`), then what is
@@ -883,10 +885,9 @@ it waits only for the saves begun before that refusal; a setattr retries only wh
 not made twice. A move out whose unlink is refused after it placed its copy is
 retried whole, replacing that copy.
 A thread joins each view's session, drains its save worker, waits for every
-member call the view queued, then sends `HostEvent::ViewEnded`; `Landed` follows each landed take,
-after its pages were dropped. `close` is a lazy unmount (`stale::detach`),
-idempotent. `wait`, after every view ended, joins the workers and fails when
-the actor stopped.
+member call the view queued, then sends `HostEvent::ViewEnded`. `close` is a lazy unmount (`stale::detach`),
+idempotent. `wait`, after every view ended, joins the metrics worker and the
+views' threads, and fails when the actor stopped.
 
 Each view merges its tree's untracked area (`TreeSession::untracked_area`)
 into the tree ([trees](../trees.md#rules-and-the-untracked-area)), routing each

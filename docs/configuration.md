@@ -1214,8 +1214,8 @@ path (`name=kill|error|panic|sleep(ms)[@n]`, joined with `;`, [architecture.md](
 built with `--features agentfs-cli/failpoints` reads it (its `--version` ends
 in `+failpoints`, and it warns at start when the variable is set); release
 builds and the image have no failpoints and ignore it. Never set it in
-production. In the same builds, `AGENTFS_TAKE_GATE=<dir>` stops `mount`'s
-queue worker: it takes only when a test asks through the fifos `go` and `took`
+production. In the same builds, `AGENTFS_TAKE_GATE=<dir>` stops a staged
+volume's take worker (`agentfs-service`): it takes only when a test asks through the fifos `go` and `took`
 in that directory (`agentfs_failpoints::TakeGate`). `AGENTFS_COMPACT_GATE`, set to a directory,
 gives every tree volume the binary opens (`mount`, `host`, `init`, `fork end`) a
 compaction gate on the fifos `at` and `go` in that directory: one journal frame per

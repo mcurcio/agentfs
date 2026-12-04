@@ -237,16 +237,29 @@ fn end_fork_refuses_an_unknown_key() {
     assert_ne!(domains.keyed(&key("pvc-1")), Some((fork, ForkPhase::Open)));
 }
 
-/// A fork's change reaches its upstream only through the takes the caller
-/// runs: the service runs no take worker (docs/library/service.md,
-/// "Reading history and landing forks"). The loop is the one that page
-/// gives.
+/// A fork's change lands in its upstream with only the library running: the
+/// staged volume's own take worker lands it (docs/library/service.md,
+/// "Reading history and landing forks"), and its observer hears `Landed`
+/// after the changed files, on the worker's thread.
 #[test]
-fn a_forks_change_lands_through_the_callers_take_loop() {
-    use agentfs_engine::tree_actor::Progress;
+fn a_forks_change_lands_with_only_the_library_running() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_service::TakeEvent;
 
     let dir = volume();
     let mut domains = stage(dir.path()).unwrap();
+    let (heard, events) = mpsc::channel();
+    let heard = Mutex::new(heard);
+    domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
+        let said = match event {
+            TakeEvent::Changed(changed) => format!("changed {}", changed.len()),
+            TakeEvent::Landed => "landed".to_owned(),
+            TakeEvent::Failed => "failed".to_owned(),
+        };
+        let _ = heard.lock().unwrap().send(said);
+    }));
     let automatic = ForkSettings {
         landing: Landing::Automatic,
     };
@@ -285,32 +298,34 @@ fn a_forks_change_lands_through_the_callers_take_loop() {
     };
     session.close(handle).unwrap();
     let root = domains.sessions().session(reader.session).unwrap();
-    let recording = domains.sessions().recording().clone();
-    recording.settle().unwrap();
-    domains.settle();
+    // The worker's events, each take's landing heard after the files it
+    // changed, until the root shows the fork's file. The bound only fails a
+    // test whose worker never takes: nothing waits on it.
+    let shows = || root.lock().unwrap().read("forked.txt").ok();
+    let mut said = Vec::new();
+    while shows().as_deref() != Some(b"from the fork\n".as_slice()) {
+        let event = events
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("no take landed the fork's change ({e}): {said:?}"));
+        said.push(event);
+    }
+    // The last take's `Landed` may follow the read that showed it.
     assert!(
-        root.lock().unwrap().read("forked.txt").is_err(),
-        "nothing lands before a take"
+        said.first().is_some_and(|e| e.starts_with("changed")),
+        "{said:?}"
     );
-
-    let mut epoch = 0;
-    let mut landed = 0;
-    loop {
-        match recording.progress().unwrap() {
-            Progress::Landed => {
-                landed += 1;
-                recording.drain_changed().unwrap();
-                domains.settle();
-            }
-            Progress::Empty => break,
-            Progress::Failed => panic!("a take failed"),
-            Progress::Waiting => epoch = recording.wait_for_work(epoch),
+    for (i, event) in said.iter().enumerate() {
+        let next = said.get(i + 1).map(String::as_str);
+        if event.starts_with("changed") {
+            assert!(matches!(next, Some("landed") | None), "{said:?}");
         }
     }
-    assert!(landed > 0);
+    // The landing let nothing go that the caller must settle by hand: a
+    // drain releases with the worker's landing settled on this thread.
+    domains.settle();
     assert_eq!(
-        root.lock().unwrap().read("forked.txt").unwrap(),
-        b"from the fork\n"
+        domains.unstage(&[writer.client, reader.client]),
+        Unstaged::Draining
     );
 }
 
