@@ -118,18 +118,20 @@ impl Takes {
 /// The worker's loop: every take that may land, then a wait for the next
 /// built or failed event. Ends at the stop, or when the actor stopped (a
 /// recording failure, which `Domains::stopped` reports). A test's gate
-/// (`Recording::run_take_gate`), while it lasts, takes in its place.
+/// (`Recording::run_take_gate`), while it lasts or until it fails, takes in
+/// its place.
 fn work(recording: &Recording, stop: &AtomicBool, tell: &dyn Fn(TakeEvent<'_>)) {
     // A test's gate (a failpoints build) takes in the worker's place; once
     // it ends, takes go on as the worker's: a stop drain releases only with
     // every queue empty. Its takes say only `Changed`: the test settles
-    // nothing.
+    // nothing. A gate whose fifos fail ends too, with a line: the test that
+    // drives it fails on its own side of the fifos, and takes go on, so no
+    // drain waits for a gate that is gone.
     #[cfg(feature = "failpoints")]
     if let Err(e) =
         recording.run_take_gate(|changed: &[(TreeId, u64)]| tell(TakeEvent::Changed(changed)))
     {
-        eprintln!("tree TakeGateFailed: {e}");
-        return;
+        eprintln!("tree TakeGateFailed: {e}; takes go on without the gate")
     }
     let mut epoch = 0;
     while !stop.load(Ordering::Acquire) {
