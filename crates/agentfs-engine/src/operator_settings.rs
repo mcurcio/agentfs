@@ -16,7 +16,6 @@ use agentfs_contracts::name::{PublishedName, RemoteName};
 use agentfs_contracts::replication::{CredentialFiles, RemoteSpec};
 use agentfs_contracts::settings;
 use agentfs_os::fsutil::sync_dir;
-use agentfs_transport::connection::ConnectionError;
 use agentfs_transport::git_remote::{self, BindError};
 
 /// The operator settings file's name in the state area.
@@ -466,26 +465,14 @@ fn remote_spec(
             why,
         }
     };
-    git_remote::check_keyed(&spec, &url_key)
-        .map_err(|e| refused(refused_key(&e, &url_key), e.to_string()))?;
+    git_remote::check_keyed(&spec, &url_key).map_err(|e| {
+        let key = match &e {
+            BindError::Connection(e) => e.key().to_owned(),
+            BindError::Userinfo { .. } => url_key.clone(),
+        };
+        refused(key, e.reason())
+    })?;
     Ok(spec)
-}
-
-/// The key a refused check names: a credential file's, the section's for
-/// an SSH identity, else the push URL's.
-fn refused_key(e: &BindError, url_key: &str) -> String {
-    match e {
-        BindError::Connection(
-            ConnectionError::SshOnly { key }
-            | ConnectionError::SshNeeds { key }
-            | ConnectionError::SshCredentials { key }
-            | ConnectionError::SshPassphraseWithoutKey { key, .. },
-        ) => key.clone(),
-        BindError::Connection(
-            ConnectionError::SshNoIdentity { remote } | ConnectionError::SshKeyAndAgent { remote },
-        ) => remote.clone(),
-        _ => url_key.to_owned(),
-    }
 }
 
 /// The `include.path` entries of `file` and, depth first, of each file it
@@ -772,6 +759,7 @@ mod tests {
              [remote \"creds\"]\n\turl = http://git.example/c.git\n\tagentfsCredentials = /run/c\n\
              [remote \"tls\"]\n\turl = https://git.example/t.git\n\
              [remote \"ssh\"]\n\turl = ssh://git@git.example/s.git\n\tagentfsSshKey = /run/k\n\
+             [remote \"sshid\"]\n\turl = ssh://git@git.example/i.git\n\tagentfsKnownHosts = /run/kh\n\
              [remote \"cl\"]\n\turl = /srv/cl.git\n\tagentfsPush = changeLine\n\
              [remote \"pushodd\"]\n\turl = /srv/o.git\n\tagentfsPush = everything\n\
              [remote \"pushbranch\"]\n\turl = /srv/p.git\n\tagentfsPush = branch\n\
@@ -822,12 +810,27 @@ mod tests {
             ("pxtls", "remote.pxtls.proxy"),
             ("relative", "remote.relative.agentfsCredentials"),
             ("ssh", "remote.ssh.agentfsKnownHosts"),
+            ("sshid", "remote.sshid.agentfsSshKey"),
         ];
         if !https {
             want_left.push(("tls", "remote.tls.url"));
         }
         want_left.push(("token", "remote.token.url"));
         assert_eq!(left, want_left);
+        // The warning names the key once (docs/remotes.md): why never repeats it.
+        for l in &remotes.left_out {
+            assert!(!l.why.contains(&l.key), "{l:?}");
+        }
+        let sshid = remotes
+            .left_out
+            .iter()
+            .find(|l| l.remote == "sshid")
+            .unwrap();
+        assert_eq!(sshid.value, "");
+        assert_eq!(
+            sshid.why,
+            "must be set for an ssh remote, or else remote.sshid.agentfsSshAgent: an absolute path"
+        );
         if !https {
             let tls = remotes.left_out.iter().find(|l| l.remote == "tls").unwrap();
             assert!(tls.why.contains("`https` cargo feature"), "{}", tls.why);

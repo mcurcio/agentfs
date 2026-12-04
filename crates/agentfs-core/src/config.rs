@@ -2373,11 +2373,11 @@ mod tests {
             // A key or known_hosts on a non-ssh remote.
             (
                 "\turl = https://h/r\n\tagentfsSshKey = /k\n",
-                "remote.r.agentfsSshKey applies only to ssh remotes",
+                "remote.r.agentfsSshKey: applies only to ssh remotes",
             ),
             (
                 "\turl = /srv/r.git\n\tagentfsKnownHosts = /kh\n",
-                "remote.r.agentfsKnownHosts applies only to ssh remotes",
+                "remote.r.agentfsKnownHosts: applies only to ssh remotes",
             ),
             // pushurl wins: a non-ssh push URL takes no ssh keys.
             (
@@ -2388,26 +2388,26 @@ mod tests {
             // An ssh remote missing either file.
             (
                 "\turl = ssh://h/r\n\tagentfsKnownHosts = /kh\n",
-                "remote.r.agentfsSshKey or remote.r.agentfsSshAgent must be set",
+                "remote.r.agentfsSshKey: must be set for an ssh remote, or else remote.r.agentfsSshAgent",
             ),
             // A key and an agent, or a passphrase without a key.
             (
                 "\turl = ssh://h/r\n\tagentfsSshKey = /k\n\tagentfsSshAgent = /a.sock\n\
                  \tagentfsKnownHosts = /kh\n",
-                "are both set",
+                "remote.r.agentfsSshAgent: is set as well as remote.r.agentfsSshKey",
             ),
             (
                 "\turl = ssh://h/r\n\tagentfsSshAgent = /a.sock\n\
                  \tagentfsSshKeyPassphrase = /p\n\tagentfsKnownHosts = /kh\n",
-                "remote.r.agentfsSshKeyPassphrase needs remote.r.agentfsSshKey",
+                "remote.r.agentfsSshKeyPassphrase: needs remote.r.agentfsSshKey",
             ),
             (
                 "\turl = https://h/r\n\tagentfsSshAgent = /a.sock\n",
-                "remote.r.agentfsSshAgent applies only to ssh remotes",
+                "remote.r.agentfsSshAgent: applies only to ssh remotes",
             ),
             (
                 "\turl = /srv/r.git\n\tagentfsSshKeyPassphrase = /p\n",
-                "remote.r.agentfsSshKeyPassphrase applies only to ssh remotes",
+                "remote.r.agentfsSshKeyPassphrase: applies only to ssh remotes",
             ),
             (
                 "\turl = ssh://h/r\n\tagentfsSshAgent = agent.sock\n\tagentfsKnownHosts = /kh\n",
@@ -2415,7 +2415,7 @@ mod tests {
             ),
             (
                 "\turl = git@h:r\n\tagentfsSshKey = /k\n",
-                "remote.r.agentfsKnownHosts must be set",
+                "remote.r.agentfsKnownHosts: must be set",
             ),
             // Tokens and passwords are not for ssh.
             (

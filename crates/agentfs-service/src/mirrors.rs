@@ -316,19 +316,29 @@ impl Mirrors {
     }
 
     pub(crate) fn credentials_under(&self, at: &Path) -> Option<CredentialUnderView> {
-        let at = resolved(at);
-        self.specs.iter().find_map(|spec| {
-            spec.files.paths().into_iter().find_map(|(key, path)| {
-                resolved(path)
-                    .starts_with(&at)
-                    .then(|| CredentialUnderView {
-                        remote: spec.name.clone(),
-                        key,
-                        path: path.to_path_buf(),
-                    })
-            })
-        })
+        credentials_under(&self.specs, at)
     }
+}
+
+/// A credential file of `remotes` at or under the mount point `at` (both
+/// resolved), if any: the one rule [`Domains::credentials_under`] applies to
+/// the mirrored remotes. A launcher asks it of
+/// `OperatorSettings::remotes().mirrored` before it stages a volume, so a
+/// refused view starts no mirror.
+#[must_use]
+pub fn credentials_under(remotes: &[RemoteSpec], at: &Path) -> Option<CredentialUnderView> {
+    let at = resolved(at);
+    remotes.iter().find_map(|spec| {
+        spec.files.paths().into_iter().find_map(|(key, path)| {
+            resolved(path)
+                .starts_with(&at)
+                .then(|| CredentialUnderView {
+                    remote: spec.name.clone(),
+                    key,
+                    path: path.to_path_buf(),
+                })
+        })
+    })
 }
 
 /// How a mirror's thread ended at the stop.

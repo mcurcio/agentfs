@@ -391,13 +391,15 @@ fn check_refuses_each_connection_rule() {
         (
             ssh_spec(ssh, &[hosts]),
             ConnectionError::SshNoIdentity {
-                remote: "remote.origin".into(),
+                key: "remote.origin.agentfsSshKey".into(),
+                agent: "remote.origin.agentfsSshAgent".into(),
             },
         ),
         (
             ssh_spec(ssh, &[key, hosts, ("agentfsSshAgent", "/a")]),
             ConnectionError::SshKeyAndAgent {
-                remote: "remote.origin".into(),
+                key: "remote.origin.agentfsSshAgent".into(),
+                ssh_key: "remote.origin.agentfsSshKey".into(),
             },
         ),
         (
@@ -411,7 +413,7 @@ fn check_refuses_each_connection_rule() {
             ),
             ConnectionError::SshPassphraseWithoutKey {
                 key: "remote.origin.agentfsSshKeyPassphrase".into(),
-                remote: "remote.origin".into(),
+                ssh_key: "remote.origin.agentfsSshKey".into(),
             },
         ),
         (

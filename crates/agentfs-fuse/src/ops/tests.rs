@@ -821,6 +821,19 @@ fn dotgit_paths_are_refused_loudly_and_repositories_recorded() {
             ("sub/file", file("w")),
         ])
     );
+    // A move out of a `.git` records its destination as new content; a
+    // move into one records its source's removal.
+    fx.rename(".git/config", "config", 0).unwrap();
+    fx.rename("README", ".git/README", 0).unwrap();
+    assert_eq!(fx.refused(), [".git/HEAD", "sub/.git/config"]);
+    assert_eq!(
+        fx.history(),
+        map(&[
+            ("config", file("[core]\n")),
+            ("store/HEAD", file("ref: refs/heads/main\n")),
+            ("sub/file", file("w")),
+        ])
+    );
 
     // A look-alike is refused, with an alarm.
     fx.mkdir(".GIT");

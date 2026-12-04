@@ -37,11 +37,23 @@ pub enum BindError {
     Connection(#[from] ConnectionError),
     /// The URL carries a password, or any user on `http(s)` (a token): a
     /// secret belongs in `agentfsCredentials`, never in the configuration.
-    #[error(
-        "remote {remote}: the URL carries a password or token; put it in \
-         agentfsCredentials"
-    )]
+    #[error("remote {remote}: {}", USERINFO)]
     Userinfo { remote: String },
+}
+
+/// Why [`BindError::Userinfo`] refuses a remote.
+const USERINFO: &str = "the URL carries a password or token; put it in agentfsCredentials";
+
+impl BindError {
+    /// Why the remote is refused, without the key or remote the message
+    /// names ([`ConnectionError::reason`]).
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Connection(e) => e.reason(),
+            Self::Userinfo { .. } => USERINFO.to_owned(),
+        }
+    }
 }
 
 /// Whether `spec` can be bound: no secret in its URL, then the

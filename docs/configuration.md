@@ -148,9 +148,11 @@ libgit2, which follows the includes, and:
   out every remote), or a URL or credential the transport refuses, an
   `https://` or SSH URL in a binary built without the `https` or `ssh`
   feature among them (the URL and proxy shown without their password). A
-  section missing a key it needs (an SSH remote with neither
-  `agentfsSshKey` nor `agentfsSshAgent`) prints `<key>: <why>`, with no
-  value. The volume serves anyway, and that remote's `url` is logged `push`;
+  section missing a key it needs prints `<key>: <why>`, with no value: an
+  SSH remote with neither `agentfsSshKey` nor `agentfsSshAgent` prints
+  `remote.<name>.agentfsSshKey: must be set for an ssh remote, or else
+  remote.<name>.agentfsSshAgent: an absolute path`. Each line names its key
+  once. The volume serves anyway, and that remote's `url` is logged `push`;
 - refuses a view at a mount point that is, or holds, a mirrored remote's
   credential file (`agentfsCredentials`, `agentfsSshKey`,
   `agentfsSshKeyPassphrase`, `agentfsSshAgent`, `agentfsKnownHosts`): the

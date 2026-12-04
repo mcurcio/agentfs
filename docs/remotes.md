@@ -43,7 +43,9 @@ remote.
   remote), or a URL or credential the transport refuses, an `https://` or
   SSH URL in a binary built without its feature among them. The URL and
   proxy are shown without their password. A section missing a key it needs
-  prints `<key>: <why>`, with no value.
+  prints `<key>: <why>`, with no value: an SSH remote with neither identity
+  names `remote.<name>.agentfsSshKey`, its why naming
+  `remote.<name>.agentfsSshAgent`. Each line names its key once.
 - **Zero remotes is a volume like any other.** No mirror runs, nothing
   waits and nothing alarms.
 - **Read at boot.** A remote added, changed or removed takes effect at the
@@ -259,10 +261,12 @@ the push grace's end; nothing was sent`, `still running at the push grace's
 end; abandoned`, `still updating the local remote 10s after the push
 grace's end; abandoned, and a ref lock may remain in the remote` and
 `skipped (stopped without a last push)`. The last is a stop with no grace:
-`--push-grace 0`, or a start refused after the volume was staged (a view
-refused for a credential under its mount point, for one), which pushes
-nothing; a library caller that drops its `Domains` without `stop_mirrors`
-gets it too. A stop takes at most the last build, plus
+`--push-grace 0`, or a start refused after the volume was staged (a fork
+key already ended, for one), whose mirrors may have begun an attempt by
+then; a library caller that drops its `Domains` without `stop_mirrors`
+gets it too. A view refused for a credential under its mount point is
+refused before the volume is staged: `mount` starts no mirror, attempts no
+push and prints no `final push:` line. A stop takes at most the last build, plus
 `--push-grace`, plus 10 s; a pod's `terminationGracePeriodSeconds` should
 exceed it.
 

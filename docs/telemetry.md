@@ -251,7 +251,7 @@ and logs above; the CLI also prints alarms to stderr.
 
 | Event | Raised when |
 |---|---|
-| `PathRefused` | A path fails the checks for what agentfs records (size limits, fsck rules, nested repositories), at record or commit time, with the reason's label (for example `blob_too_large`, `lfs_object_too_large`, `max_size`) |
+| `PathRefused` | A path fails the checks for what agentfs records (size limits, fsck rules, a `.git` component), at record or commit time, with the reason's label (for example `blob_too_large`, `lfs_object_too_large`, `max_size`) |
 | `RecordFailed` | The synchronous step fails |
 | `CommitFailed` | Turning records into a commit fails; the records stay journaled and are retried |
 | `ReconcileFailed` | Reconciling a moved directory failed 5 times over at least 30 s, with both paths and the error: the move is committed as journaled, and files beneath the destination that recording the tree would have added, dropped or recorded again differ from the tree until each changes again or is recorded with `agentfs record` |

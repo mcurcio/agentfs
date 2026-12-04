@@ -355,7 +355,9 @@ it refuses the volume ([configuration](configuration.md#deleted-keys)).
   counted in `agentfs.precheck.rejected_paths`), once per such `.git` per
   mount, so a `git clone` raises one
   alarm, not one per object. Nothing under a `.git` is skipped silently.
-  Moves out of and removals inside a `.git` record nothing.
+  Moves and removals inside a `.git` record nothing. A move out of a
+  `.git` records its destination as new content; a move into one records
+  its source's removal.
 - **Other paths git refuses raise `PathRefused` too:** `.git` look-alikes
   (`.GIT`, `git~1`, `.git.`, `.git:x`), names that are not UTF-8, and the
   checks above. A refused path is reported per path, never fails the rest of

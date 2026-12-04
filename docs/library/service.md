@@ -127,7 +127,9 @@ line ([remotes](../remotes.md#the-log-lines)).
 `credentials_under(mount point)` first and refuses the view on an answer:
 the workload could read the secret. The `agentfs` binary's `mount` and
 `host` do, before each view; a library caller mounting its own views must
-too.
+too. `mount` also asks the free function `credentials_under(remotes, at)`
+at boot, before the volume is staged, so a mount refused there starts no
+mirror and attempts no push.
 
 **The stop.** `stop_mirrors(grace)` builds every record appended, gives each
 mirror not settled through it one last attempt (`Mirror::finish`), all

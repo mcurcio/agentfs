@@ -642,6 +642,65 @@ mod tests {
         assert_eq!(four_fields, vec!["1 2 3 61"]);
     }
 
+    /// The reported-`.git` set holds at most [`GIT_DIRS_MAX`] entries: below
+    /// it a `.git` already reported raises nothing, and once it is full the
+    /// next check clears it, so that `.git` is reported again.
+    #[test]
+    fn reported_git_dirs_are_bounded_at_git_dirs_max() {
+        use agentfs_core::events::{Event, MemorySink};
+        use agentfs_core::identity::Context;
+        use agentfs_core::telemetry::Telemetry;
+        use agentfs_core::volume::{self, StateDir};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("backing");
+        std::fs::create_dir_all(&backing).unwrap();
+        let state = StateDir::new(dir.path().join("state"));
+        volume::init(&state, "vol", None).unwrap();
+        let sink = Arc::new(MemorySink::new());
+        let (recorder, _committer, _) = volume::open(
+            &state,
+            &backing,
+            Context {
+                volume: "vol".into(),
+                replica: "pod-0".into(),
+                pod_uid: "u".into(),
+                ..Context::default()
+            },
+            sink.clone(),
+            &Telemetry::noop(),
+        )
+        .unwrap();
+        let boundary = Boundary::new(recorder);
+        let refused = || {
+            sink.snapshot()
+                .into_iter()
+                .filter(|e| matches!(e, Event::PathRefused { .. }))
+                .count()
+        };
+        let check = |i: usize| {
+            let dir = format!("d{i}");
+            boundary.check_git_dir(dir.as_bytes(), format!("{dir}/.git/HEAD").as_bytes());
+        };
+
+        for i in 0..GIT_DIRS_MAX - 1 {
+            check(i);
+        }
+        assert_eq!(refused(), GIT_DIRS_MAX - 1);
+        // One short of the bound: a known `.git` is not reported again.
+        check(0);
+        assert_eq!(refused(), GIT_DIRS_MAX - 1);
+        check(GIT_DIRS_MAX - 1);
+        assert_eq!(refused(), GIT_DIRS_MAX);
+        assert_eq!(boundary.git_dirs().refused.len(), GIT_DIRS_MAX);
+        // At the bound: the set is cleared, so a known `.git` is reported
+        // again and the set never grows past the bound.
+        check(0);
+        assert_eq!(refused(), GIT_DIRS_MAX + 1);
+        assert_eq!(boundary.git_dirs().refused.len(), 1);
+    }
+
     const NOBODY_CALLER: Caller = Caller {
         uid: 0,
         gid: 0,

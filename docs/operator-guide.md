@@ -233,14 +233,16 @@ Two late backstops cover writes no close follows:
   recorded, so a log held open for days is still in history;
 - at unmount, a final sweep records whatever is still open.
 
-Never recorded: anything inside a `.git` directory (git's own data:
-`git init`, clones, submodules), paths the rules exclude, empty
-directories, FIFOs, sockets and devices. A `.git` that is not a repository
-(an ordinary directory or file someone named `.git`) is not recorded
-either, but raises one `PathRefused` alarm per such `.git`, so its contents
-never vanish without a trace. A path git cannot store (a `.git`
-look-alike such as `.GIT`, or a name that is not UTF-8) is not recorded and
-raises a `PathRefused` alarm; the file itself works normally.
+Never recorded: paths the rules exclude, empty directories, FIFOs,
+sockets, devices, and any path git cannot store. A path with a `.git`
+component (a `git init` at the root or in a subdirectory, a clone, a
+submodule) is never recorded: the first new content under each `.git`
+raises one `PathRefused` alarm per mount, so nothing under a `.git` is
+skipped silently. A nested repository's working files and a bare
+repository's files are recorded like any others
+([recording](recording.md#nested-repositories)). Other paths git cannot
+store (a `.git` look-alike such as `.GIT`, or a name that is not UTF-8)
+raise a `PathRefused` alarm too. A refused file itself works normally.
 
 A file opened for writing but not changed, or closed again without
 changes, is not recorded again.

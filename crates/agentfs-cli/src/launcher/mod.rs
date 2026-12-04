@@ -594,7 +594,9 @@ impl serving::Driver<MountTrigger> for MountDriver {
 }
 
 impl Mount {
-    /// Stages the volume (it recovers it, and never creates one); restores
+    /// Refuses a view over a mirrored remote's credential file before
+    /// anything is staged, so no mirror starts; stages the volume (it
+    /// recovers it, and never creates one); restores
     /// Trees and Clients on one store; makes or finds the fork view's fork;
     /// per view, rebinds the restored client of this launcher, tree, label
     /// and access, else attaches one; reconciles the rest (a view host dies
@@ -611,19 +613,14 @@ impl Mount {
         fork: Option<ForkView>,
         minter: Minter,
     ) -> Result<ExitCode> {
-        let launcher = root_launcher(minter, self.at.clone())?;
-        let staged = serving::stage::<MountTrigger>(state, launcher, &self.settings)?;
-        let mut staged = match staged {
-            Ok(staged) => staged,
-            Err(code) => return Ok(code),
-        };
-        let _gauges = observe_volume(&self.meter, &staged.domains)?;
-        // At boot, before any client attaches: no view where the workload
-        // could read a mirrored remote's credentials (`Serving::open` asks
-        // again before each mount).
+        // At boot, before the volume is staged and its mirrors start: no
+        // view where the workload could read a mirrored remote's credentials,
+        // so a refused mount attempts no push (`Serving::open` asks again
+        // before each mount).
+        let mirrored = self.settings.remotes().mirrored;
         let views = std::iter::once(&root.at).chain(fork.as_ref().map(|f| &f.spec.at));
         for at in views {
-            if let Some(credential) = staged.domains.credentials_under(at) {
+            if let Some(credential) = agentfs_service::credentials_under(&mirrored, at) {
                 eprintln!(
                     "error: mounting {}: {}",
                     at.display(),
@@ -632,6 +629,13 @@ impl Mount {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        let launcher = root_launcher(minter, self.at.clone())?;
+        let staged = serving::stage::<MountTrigger>(state, launcher, &self.settings)?;
+        let mut staged = match staged {
+            Ok(staged) => staged,
+            Err(code) => return Ok(code),
+        };
+        let _gauges = observe_volume(&self.meter, &staged.domains)?;
         let domains = &mut staged.domains;
         let mut specs = vec![root];
         if let Some(ForkView { mut spec, key }) = fork {

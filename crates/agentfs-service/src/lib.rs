@@ -21,4 +21,4 @@ mod shared;
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
 pub use self::launch::{Launcher, end_fork, init};
-pub use self::mirrors::{CredentialUnderView, MirrorStatus};
+pub use self::mirrors::{CredentialUnderView, MirrorStatus, credentials_under};

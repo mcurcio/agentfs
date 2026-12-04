@@ -303,7 +303,7 @@ fn ssh_remotes_are_validated() {
     );
     assert_eq!(branch(&good), Some(v.head()));
     assert!(
-        err.contains("remote.nokh.agentfsKnownHosts must be set for an ssh remote"),
+        err.contains("remote.nokh.agentfsKnownHosts: must be set for an ssh remote"),
         "{err}"
     );
     assert!(
