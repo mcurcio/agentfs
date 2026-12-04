@@ -368,8 +368,12 @@ fn refuse_and_hold_leave_a_stale_mount_alone() {
 fn a_stop_is_sent_on_to_the_command() {
     let Some(v) = Volume::new() else { return };
     let root = v.root().display().to_string();
+    // `up` only once the background child has exec'd `sleep`: a TERM that
+    // reached it while it was still the shell's fork would be lost, leaving
+    // `sleep` in the mount and the view busy.
     let script = format!(
-        "cd {root}; trap 'kill $! 2>/dev/null; exit 7' TERM; sleep 1000 & echo up >&2; wait"
+        "cd {root}; trap 'kill $! 2>/dev/null; exit 7' TERM; sleep 1000 & \
+         until read c </proc/$!/comm && [ \"$c\" = sleep ]; do :; done; echo up >&2; wait"
     );
     let mut mount = v.spawn(&["--", "sh", "-c", &script]);
     mount.wait_for("up");

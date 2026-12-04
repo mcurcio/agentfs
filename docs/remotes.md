@@ -260,11 +260,16 @@ holds what is built`, `not attempted within the push grace`, `cancelled at
 the push grace's end; nothing was sent`, `still running at the push grace's
 end; abandoned`, `still updating the local remote 10s after the push
 grace's end; abandoned, and a ref lock may remain in the remote` and
-`skipped (stopped without a last push)`. The last is a stop with no grace:
-`--push-grace 0`, or a start refused after the volume was staged (a fork
-key already ended, for one), whose mirrors may have begun an attempt by
-then; a library caller that drops its `Domains` without `stop_mirrors`
-gets it too. A view refused for a credential under its mount point is
+`skipped (stopped without a last push)`. The last is every remote's line
+at a stop with no grace, whatever its mirror was doing: `--push-grace 0`,
+or a start refused after the volume was staged (a fork key already ended,
+a fork taken, for two); a library caller that drops its `Domains` without
+`stop_mirrors` gets it too. No last attempt is made, but a mirror runs
+from the stage, so an attempt may have begun before the stop. The stop
+cancels it as at any stop: one still negotiating sends nothing, a local
+update is waited for at most 10 s, and a network attempt already sending
+is left on its thread and may still reach the remote before the process
+exits. A view refused for a credential under its mount point is
 refused before the volume is staged: `mount` starts no mirror, attempts no
 push and prints no `final push:` line. A stop takes at most the last build, plus
 `--push-grace`, plus 10 s; a pod's `terminationGracePeriodSeconds` should

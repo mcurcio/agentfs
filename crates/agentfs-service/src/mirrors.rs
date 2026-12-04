@@ -354,6 +354,12 @@ enum End {
 
 /// The `final push:` line's outcome.
 fn describe(state: &State, end: End, grace: Duration) -> String {
+    if grace.is_zero() {
+        // `--push-grace 0`, or a drop with no stop (a start refused after
+        // the stage): no last push, whatever the mirror was doing. An
+        // attempt it had begun was cancelled as at any stop.
+        return "skipped (stopped without a last push)".to_owned();
+    }
     match end {
         End::StillRunning => {
             return "still running at the push grace's end; abandoned".to_owned();
@@ -365,11 +371,6 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
             );
         }
         End::Ended => {}
-    }
-    if grace.is_zero() {
-        // `--push-grace 0`, or a drop with no stop (a start refused after
-        // the stage): not necessarily the flag.
-        return "skipped (stopped without a last push)".to_owned();
     }
     match &state.finished {
         None => "not attempted within the push grace".to_owned(),
@@ -616,6 +617,26 @@ impl Domains {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop with no grace has no last push, whatever each mirror was
+    /// doing: every end reports `skipped`, never a grace that never ran.
+    #[test]
+    fn a_zero_grace_always_reports_skipped() {
+        let state = State {
+            attempting: true,
+            ..State::default()
+        };
+        for end in [End::Ended, End::StillRunning, End::StillUpdating] {
+            assert_eq!(
+                describe(&state, end, Duration::ZERO),
+                "skipped (stopped without a last push)"
+            );
+        }
+        assert_eq!(
+            describe(&state, End::StillRunning, Duration::from_secs(1)),
+            "still running at the push grace's end; abandoned"
+        );
+    }
 
     #[test]
     fn a_path_is_resolved_as_far_as_it_exists() {
