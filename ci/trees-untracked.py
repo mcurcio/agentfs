@@ -374,9 +374,13 @@ def history(git_dir):
     assert dir_record("repo/.git") in paths, "its .git is recorded"
     assert any(p.startswith("keyed-files/") for p in paths), "its files under .git, keyed"
     assert dir_record("sessions") not in paths
-    text = git("log", "--all", "-p", "--format=")
-    assert "never-in-history" not in text
-    assert "in the nested repository" in text, "its working tree is recorded"
+    # Bytes, not text: history holds the nested repository's zlib objects
+    # whole, and git prints a blob without a NUL in its first 8000 bytes as
+    # text, so the patch is not UTF-8.
+    patch = subprocess.check_output(["git", "--git-dir=" + str(git_dir), "log", "--all", "-p",
+                                     "--format="])
+    assert b"never-in-history" not in patch
+    assert b"in the nested repository" in patch, "its working tree is recorded"
     # Moved out of the tree: recorded, then its removal; the area holds it.
     assert f"files/{fanned('moved.md')}" in paths
     head = set(git("ls-tree", "-r", "--name-only", "root").splitlines())
