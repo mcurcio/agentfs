@@ -2763,3 +2763,11 @@ The end review's fix round. Each item says what the page says, what was built an
 - **NTFS stream spellings (applied).** `is_dotgit` missed git's `is_ntfs_dotgit` rule that a `:` ends a name
   (`.git:x`, `git~1:y`), so such a path was a named entry fsck's `hasDotgit` refuses; they are keyed now. A history
   that recorded one as a named entry reads as a format error; agentfs is prerelease and migrates nothing.
+- **`agentfs.nested` in `agentfs-core` is still unowned (not applied).** The owner answered yes to deleting it from the
+  recording engine too (OWNER-GUIDANCE.md, 2026-12-03); the S4/S6 erratum sized it "separately after S8", and no bead
+  owns it. It is not a fix-round change: that engine refuses every `.git` path (`RepoPath`), so deleting the key means
+  designing how it records a nested repository (keyed entries, as tree volumes do), its config, `nested.rs`, the
+  history service's wire and docs. A bead must be cut for it.
+- **Clones through a view are untested (docs narrowed).** No CI step runs `git clone`, `git clone --bare` or a
+  `git init` at a tree's root through a mount; docs/development.md and docs/trees.md no longer claim them. A tracer
+  step for them is left for a later slice.
