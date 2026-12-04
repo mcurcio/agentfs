@@ -567,7 +567,9 @@ passed over where its own record comes. So git's lock-then-rename
 the lock's save, then the rename (`git log --name-status`: `A index.lock`,
 then `R index.lock -> index`): no commit shows a file under its new name
 without the content it was renamed with. A batch never ends between such a
-save and its rename; one that reaches the rename before the save's record is
+rename and its save's own record: a restart builds on from the built point
+with nothing built ahead, so it would commit that save a second time, one
+event twice on the branch. One that reaches the rename before the save's record is
 durable ends just before the rename, and the builder goes on at the next
 record appended, never on a timer. The `atomic_save` release figure times
 the loop ([performance](performance.md#tree-views-release-build)).
@@ -781,8 +783,8 @@ An `envelope-2` or `envelope-3` reader refuses the fourth element; it never
 misreads it.
 
 **Keyed entries.** Git refuses a tree entry named `.git` in any spelling
-(`.GIT`, `git~1`, `.git.`: `agentfs_contracts::paths::is_dotgit`, as git's
-fsck), so a file whose path has such a component (a nested repository's
+(`.GIT`, `git~1`, `.git.`, an NTFS stream such as `.git:x` or `git~1:y`:
+`agentfs_contracts::paths::is_dotgit`, as git's fsck), so a file whose path has such a component (a nested repository's
 own files) keeps its entries under its path's key, as a directory's record
 does, in top folders of their own:
 
@@ -797,7 +799,10 @@ first four digits. Only the `keyed-lines/` leaf holds the path; its other
 entries are found by the same key. A path is held one way only: a keyed
 entry for a path git accepts, a named entry for one it refuses, a path in
 both `lines/` and `keyed-lines/`, or a key that is not its path's, is a
-format error on read. So history passes a remote's `git fsck`, and every
+format error on read: a history that recorded an NTFS stream spelling
+(`.git:x`) as a named entry, before those were keyed, reads as one, and
+nothing migrates it. So history passes a remote's `git fsck` (but see
+[nested repositories](#nested-repositories) for `.gitmodules`), and every
 reader (replay, takes, checkouts) reads the path from the JSON. Every commit
 whose tree holds a keyed entry is `Agentfs-Format: envelope-4`, which an
 `envelope-2` or `envelope-3` reader refuses; it may hold members too. A

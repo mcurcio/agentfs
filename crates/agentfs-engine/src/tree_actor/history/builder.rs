@@ -2195,8 +2195,9 @@ impl Builder {
     /// One attempt at a batch through `through`, stopping short of record
     /// `stop` when given. A batch that builds a save ahead of a rename ends
     /// at or after that save's own record, past [`MAX_BATCH_STEPS`] if need
-    /// be: a built point between them would hand the actor a saved map that
-    /// already holds a save still pending live. One that meets a rename
+    /// be: a restart's builder state at a built point between them starts
+    /// with nothing built ahead ([`BuildState::at`]), so it would build that
+    /// save again from its own record. One that meets a rename
     /// whose file's earlier save is not durable ends before it; when that is
     /// inside an earlier rename's saves built ahead, it is tried again
     /// ending before that rename ([`Built::Redo`]).

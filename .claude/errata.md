@@ -2752,3 +2752,14 @@ The end review's fix round. Each item says what the page says, what was built an
 - **Finding 53 stays open for the owner.** A fork and its upstream each making one new name in a `.git` (both commit
   on `refs/heads/main`): the fork's file shows no bytes until its rename lands. docs/trees.md says what the library
   does; the nested generator keeps its `own_name` steering until the owner decides which tree's file the fork shows.
+- **S2's reason for "no built point between" is wrong; the rule holds for another (applied).** The page says a built
+  point between a rename and its save built ahead "would hand the actor a saved map that already holds a save still
+  pending live"; the S2 re-cut erratum showed that does not arise. The real hazard is a restart: builder state rebuilt
+  at a built point (`BuildState::at`) starts with nothing built ahead, so a built point between the rename and the
+  save's record builds that save again from its own record, one `Agentfs-Event` twice on the branch.
+  `tree_rename_order::a_restart_never_builds_a_save_built_ahead_twice` (failpoints) fails without the rule; the
+  builder's comment, docs/trees.md and docs/library/engine.md give this reason. The S2 re-cut erratum's last bullet is
+  applied.
+- **NTFS stream spellings (applied).** `is_dotgit` missed git's `is_ntfs_dotgit` rule that a `:` ends a name
+  (`.git:x`, `git~1:y`), so such a path was a named entry fsck's `hasDotgit` refuses; they are keyed now. A history
+  that recorded one as a named entry reads as a format error; agentfs is prerelease and migrates nothing.

@@ -448,3 +448,66 @@ fn the_branch_never_moves_back_to_a_save_built_ahead() {
     );
     assert_eq!(committed(dir, "root", "a").unwrap(), bytes);
 }
+
+/// No built point between a rename and a save built ahead of it. Two
+/// renames, each of a file whose save is begun; the first file's save is
+/// appended after the second rename, the second's never (a kill). The batch
+/// builds the first save ahead of its rename, then stops short at the second
+/// rename; ending there would leave a built point between the first rename
+/// and its save's record. A restart's builder starts at the built point with
+/// nothing built ahead, so it would build that save a second time from its own
+/// record: one save's `Agentfs-Event` twice on the branch. The batch is built
+/// again ending before the first rename instead.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_restart_never_builds_a_save_built_ahead_twice() {
+    let tmp = tempfile::tempdir().unwrap();
+    {
+        // The builder fails every batch until every record is on hand, so its
+        // first batch sees them all.
+        let held = agentfs_failpoints::configure("tree.build_before_batch=error@*").unwrap();
+        let (rec, mut sessions) = serve(tmp.path());
+        let a = client(&mut sessions, "a");
+        let (first, _) = lines(&a, "a.tmp", "first", false);
+        let first = begun(&a, first);
+        let (second, _) = lines(&a, "b.tmp", "second", false);
+        let second = begun(&a, second);
+        let before = rec.actor().unwrap().durability().appended();
+        rename(&a, "a.tmp", "a");
+        rename(&a, "b.tmp", "b");
+        first.finish().unwrap();
+        rec.durable_all().unwrap();
+        drop(held);
+        rec.history().wait_built(before).unwrap();
+        // A kill: the second save is never appended.
+        drop(second);
+        drop((a, sessions, rec));
+    }
+    let rec = Recording::open(tmp.path(), &PodContext::default()).unwrap();
+    rec.settle().unwrap();
+    let events = git(
+        tmp.path(),
+        &[
+            "log",
+            "--format=%(trailers:key=Agentfs-Event,valueonly)",
+            "root",
+        ],
+    );
+    let events: Vec<String> = String::from_utf8(events.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let unique: std::collections::BTreeSet<&String> = events.iter().collect();
+    assert_eq!(
+        unique.len(),
+        events.len(),
+        "an event built twice: {events:?}"
+    );
+    assert_eq!(
+        subjects(tmp.path())[..4],
+        ["Rename", "Direct", "Rename", "Direct"]
+    );
+    verified(tmp.path());
+}

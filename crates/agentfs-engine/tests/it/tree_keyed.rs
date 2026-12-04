@@ -18,8 +18,15 @@ use crate::trees::{self, ATTRS, new_actor, reopen, rowless_fork, writer};
 
 const ROOT: TreeId = TreeId::Root;
 
-/// A file, a directory and a link under each spelling git refuses.
-const FILES: [&str; 3] = ["r/.GIT/config", "git~1/x", "a\\.git\\b"];
+/// A file, a directory and a link under each spelling git refuses; files
+/// also at NTFS stream spellings (`.git:x`), which fsck's `hasDotgit` refuses.
+const FILES: [&str; 5] = [
+    "r/.GIT/config",
+    "git~1/x",
+    "a\\.git\\b",
+    ".git:x",
+    "r/git~1:y",
+];
 const DIRS: [&str; 4] = ["r", "r/.GIT", "git~1", "a\\.git\\d"];
 const LINKS: [(&str, &str); 3] = [
     ("r/.GIT/link", "config"),
@@ -244,6 +251,40 @@ fn keyed_files_read_back_through_every_history_reader() {
     reads_back(&v, ROOT, "three");
     reads_back(&v, fork, "three");
     fsck(v, tmp.path());
+}
+
+/// The private checkout removes a keyed file whose key is gone: renamed to a
+/// named path, or unlinked, its `keyed-files/` copy goes at the next build.
+#[test]
+fn the_private_checkout_removes_a_keyed_file_that_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    v.mkdir(ROOT, "r", ATTRS, &writer("w")).unwrap();
+    v.mkdir(ROOT, "r/.GIT", ATTRS, &writer("w")).unwrap();
+    put(&mut v, ROOT, "r/.GIT/HEAD", b"ref: refs/heads/main\n");
+    put(&mut v, ROOT, "r/.GIT/config", b"[core]\n");
+    v.settle().unwrap();
+    let checked_out = |path: &str| {
+        tmp.path()
+            .join("trees/root/keyed-files")
+            .join(&keyed("files", path)["keyed-files/".len()..])
+    };
+    for path in ["r/.GIT/HEAD", "r/.GIT/config"] {
+        assert!(checked_out(path).exists(), "{path}");
+    }
+    v.rename(
+        ROOT,
+        "r/.GIT/HEAD",
+        "r/HEAD",
+        RenameMode::Replace,
+        &writer("w"),
+    )
+    .unwrap();
+    v.unlink(ROOT, "r/.GIT/config", &writer("w")).unwrap();
+    v.settle().unwrap();
+    for path in ["r/.GIT/HEAD", "r/.GIT/config"] {
+        assert!(!checked_out(path).exists(), "{path} left in the checkout");
+    }
 }
 
 /// Acceptance 3: a rename from a keyed name to a named one and back moves

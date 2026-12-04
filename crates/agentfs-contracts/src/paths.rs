@@ -109,14 +109,26 @@ fn check(path: &str, dotgit: bool) -> Result<(), PathError> {
 /// git checks the NTFS and HFS+ spellings on every platform when it receives
 /// objects, so they are rejected here even on Linux: `.GIT`, `.git.`,
 /// `.git ` (trailing dots and spaces), the 8.3 short name `git~1`, names with
-/// HFS+ ignorable code points (`.g\u{200c}it`), and backslash-separated parts
-/// (`foo\.git`).
+/// HFS+ ignorable code points (`.g\u{200c}it`), backslash-separated parts
+/// (`foo\.git`), and NTFS alternate data streams: a `:` ends the name
+/// (`.git:x`, `.git::$INDEX_ALLOCATION`, `git~1:y`), and git reads no part
+/// after it, as its `is_ntfs_dotgit` does.
 pub fn is_dotgit(component: &str) -> bool {
-    component.split('\\').any(|part| {
-        let stripped: String = part.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
+    for part in component.split('\\') {
+        let (name, stream) = match part.split_once(':') {
+            Some((name, _)) => (name, true),
+            None => (part, false),
+        };
+        let stripped: String = name.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
         let trimmed = stripped.trim_end_matches([' ', '.']).to_ascii_lowercase();
-        trimmed == ".git" || trimmed == "git~1"
-    })
+        if trimmed == ".git" || trimmed == "git~1" {
+            return true;
+        }
+        if stream {
+            return false;
+        }
+    }
+    false
 }
 
 /// A path a tree view may hold: [`RepoPath`]'s rules, but a component git
@@ -402,6 +414,10 @@ mod tests {
             ".g\u{200c}it",
             "\u{feff}.git",
             "foo\\.git",
+            ".git:x",
+            "git~1:y",
+            ".git::$INDEX_ALLOCATION",
+            ".GIT. :z/a",
         ] {
             assert!(
                 matches!(RepoPath::new(p), Err(PathError::DotGit(_))),
@@ -415,7 +431,15 @@ mod tests {
     /// exactly the paths git refuses.
     #[test]
     fn a_tree_name_takes_every_dotgit_spelling_and_keys_exactly_those() {
-        for p in [".git", "a/.git/config", ".GIT", "git~1/x", "a\\.git\\b"] {
+        for p in [
+            ".git",
+            "a/.git/config",
+            ".GIT",
+            "git~1/x",
+            "a\\.git\\b",
+            ".git:x",
+            "a/git~1:y",
+        ] {
             let name = TreeName::new(p).unwrap();
             assert_eq!(stored_at(&name), StoredAt::Keyed(name.clone()), "{p:?}");
         }

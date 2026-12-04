@@ -364,7 +364,7 @@ Rules that prevent surprises:
   a `.git` symlink pointing at a git directory in the tree.
 - **Other `.git` paths raise `PathRefused`** once per such `.git` per mount, so
   its contents never leave history without a trace. So does every other path git
-  refuses: `.git` look-alikes (`.GIT`, `git~1`, `.git.`), names that are not
+  refuses: `.git` look-alikes (`.GIT`, `git~1`, `.git.`, `.git:x`), names that are not
   UTF-8, and the checks above. A refused path is reported per path, never fails
   the rest of its record, and the operation still succeeds in the backing tree.
 - With several nested repositories on a path, the outermost is reported.

@@ -200,7 +200,8 @@ tree holds a keyed entry, else `envelope-3` where it holds pieces, else
 A rename is built after its file's earlier saves: the builder commits each
 save of the file begun before the rename (a directory's, every file under
 it) just ahead of the rename, at its own event and date and the old name,
-and passes over it at its own record; a batch never ends between the two
+and passes over it at its own record; a batch never ends between the two,
+or a restart would build the save again
 ([trees](../trees.md#pending-saves)).
 
 ### Operator settings
