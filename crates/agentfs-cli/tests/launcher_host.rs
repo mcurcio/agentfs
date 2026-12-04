@@ -918,7 +918,12 @@ fn a_stop_with_views_open_leaves_them_for_the_next_host() {
 /// `lock`), stopped (SIGSTOP), by its pidfd: none while no such child runs.
 /// The pidfd is taken before its fds are read, and the stop through it
 /// succeeds only while that process lives, so the fds read were its own.
+/// Only a child past its exec (a git): one between its fork and its exec
+/// is still the host's image, and holds every fd of the host's; stopped
+/// there, it would hold the host's spawn, which waits for that exec, and
+/// with it the host's end of its children (`InheritedLock::spawn_with`).
 fn stop_a_holder(host: u32, lock: &Path) -> Option<OwnedFd> {
+    let image = std::fs::read_link(format!("/proc/{host}/exe")).ok()?;
     let tasks = std::fs::read_dir(format!("/proc/{host}/task")).ok()?;
     for task in tasks.flatten() {
         let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
@@ -930,6 +935,11 @@ fn stop_a_holder(host: u32, lock: &Path) -> Option<OwnedFd> {
             else {
                 continue;
             };
+            // An exec is one way: a child seen past it stays past it.
+            let exe = std::fs::read_link(format!("/proc/{}/exe", pid.as_raw_nonzero()));
+            if exe.is_err() || exe.is_ok_and(|exe| exe == image) {
+                continue;
+            }
             let Ok(fds) = std::fs::read_dir(format!("/proc/{}/fd", pid.as_raw_nonzero())) else {
                 continue;
             };
