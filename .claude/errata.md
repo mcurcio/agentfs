@@ -2815,3 +2815,45 @@ The end review's fix round. Each item says what the page says, what was built an
   both engines.
 - **Owner's call, not acted on:** a fork's lost save (a same-line or whole-database collision) leaves only
   `refs/collisions/*` and a trailer; nothing on stderr and no metric.
+
+## 2026-12-04, M6 S1b (m6-slices.md §S1b): Clients refuses the integrator's client on the root
+
+S1b stopped before any code: `Domains::restore` cannot attach its writer as the page says in the owned files.
+
+- **The rule:** "`restore`: [...] Attach an integrator client on the root, `apply` at the head, end the client";
+  `Domains::restore`'s committed doc: "an integrator's client labelled `writer`, attached to the root"; and
+  `finish_integrations`: "each integrator client attached to the root (a restore's) is ended". The design page's
+  table: "restore | `Restore by <writer>` on the root; the integrator client's attach and end".
+- **Why the owned files cannot hold it:** `IntegratorCap::mint` makes its `LaunchCap` with
+  `LaunchScope::ForksItCreates` (crates/agentfs-contracts/src/caps.rs), and Clients' C2 check
+  (`ClientsService::check_tree`, crates/agentfs-clients/src/service.rs) answers `NotPermitted` to any attach of a
+  `ForksItCreates` launcher on the root ("a `ForksItCreates` launcher reaches only the forks it created"). So
+  `self.clients().attach(Grant::live_read_write(TreeId::Root, ..), writer, at, session, by.launch())` is refused
+  every time. S1a's engine tests never met it: `tree_apply.rs` binds a hand-minted `ClientCap` on the root, past
+  Clients. The other ways round it break a rule: attaching as the domains' own launcher (`cli`, `Root` scope) makes
+  the commit `Restore by cli/<writer>` and leaves a killed restore's client to whichever launcher is `cli`, not to
+  `finish_integrations`; minting a `Root`-scoped `integrator` cap in the service breaks "the service mints none";
+  binding a session without Clients leaves the attach and end unrecorded.
+- **Smallest fix (for the re-cut):** an owner-traceable amendment of C2 in the Clients domain: the integrator
+  launcher (`IntegratorCap::LAUNCHER`, or a third `LaunchScope`, e.g. `Integrator`, that `IntegratorCap::mint` uses)
+  may attach a read-write client on the root as well as on the forks it created. Files: crates/agentfs-contracts/
+  src/caps.rs (if a scope is added), crates/agentfs-clients/src/service.rs (`check_tree` and a test that the
+  integrator attaches on the root while another `ForksItCreates` launcher still may not), docs/library/domains.md
+  (C2). Whoever owns it lands it before S1b reruns; S1b's page needs no other change for it.
+- **Two more page faults found while reading, for the same re-cut (not blocking alone):**
+  1. *"write the Apply only if the fork's head is still `base`"* (S1b invariants, and its first mutation probe)
+     is wrong with S1a's lock rule (departure 13): a fork made at a `base` holding a nested repository's lock files
+     gets one agentfs commit removing them at its creation, so its head is past `base` before any Apply, and the
+     check would skip the Apply and report the lock commit's outcome. The committed doc of `Domains::integrate`
+     already says the right test ("Unless the fork holds its Apply already (`Recording::outcome`)": write only while
+     `outcome(fork, base)` is `Unwritten`); the page and the probe should say that, and the probe becomes "write the
+     Apply even when `outcome` is not `Unwritten`".
+  2. *`take_until_quiet`*: the page says "`Recording::progress` until `Waiting` or nothing queued; a take that
+     fails twice for one entry is `TakeFailing`"; the committed doc says "until `Empty`, waiting on
+     `Recording::wait_for_work` while one waits" and "a take failed". Waiting for `Empty` hangs for ever on a root
+     entry that is held or refused (`Progress::Waiting` with everything built: no built or failed event will come
+     with nothing else running). The page's version is the workable one (settle, then stop at a `Waiting` that
+     settling does not change); the doc comment should be cut to match.
+- **Process, for the orchestrator:** the slice order section says S1b, S3b and F53 share a compile closure and
+  "each runs in its own worktree [...] run them in one checkout only in sequence"; this run's brief starts them
+  concurrently in one checkout. A sibling's half-edited engine or referee file breaks S1b's build and gates.
