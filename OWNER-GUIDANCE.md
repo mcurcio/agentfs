@@ -220,3 +220,4 @@ on his answer.
   6. Is manual, git-only recovery acceptable for the first consumer until M6? "No. Build m6".
   7. The model's finding 53 and a lock file a fork's take copies: "?" [Not understood as asked; restated with background.]
   Applies to: tree-view collisions and telemetry, `agentfs-service` (the take loop), the launcher's drain, `README.md`, `docs/target-architecture/future/one-engine.md` M6.
+- **Guidance**, 2026-12-04. On M6's design going up as PR #53, stacked on PR #52: "i dont want multiple PRs for the same work. why do we need both 52 and 53?" [M6 is built on PR #52's branch; #53 was folded into it.] Asked about the questions on M6: "im having trouble answering the questions you asked. Do we have a user guide to terminology and user actions? That would help me understand what `patch submit` means, what a `fork` is, when a collision might happen and what a`pending file` is, etc". Applies to: how work is split into PRs; `docs/user-guide.md`.
