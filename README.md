@@ -261,6 +261,7 @@ The documentation is published at <https://mcurcio.github.io/agentfs/>;
 
 | Document | For |
 |---|---|
+| [User guide](docs/user-guide.md) | Start here: the terms (volume, view, fork, collision, pending save, patch) and who does what, each marked built or not |
 | [Tree views](docs/trees.md) | What the sidecar, Docker, the CLI and the CSI driver run: `init`, `mount`, `host`, operator settings, restarts, forks |
 | [Operator guide](docs/operator-guide.md) | Running the recording engine on a recording state area: requirements, layout, flags, lifecycle, recovery, troubleshooting |
 | [Docker](docs/docker.md), [Kubernetes sidecar](docs/deployment.md), [CSI driver](docs/csi.md), [Helm](docs/helm.md) | Deploying it |

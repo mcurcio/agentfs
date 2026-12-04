@@ -4,6 +4,7 @@
 
 # Using agentfs
 
+- [User guide: terms and actions](user-guide.md)
 - [Guarantees and limits](guarantees.md)
 - [How agentfs records changes](recording.md)
 - [Remotes and pushing](remotes.md)

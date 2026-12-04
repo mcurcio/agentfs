@@ -7,7 +7,7 @@ every launcher runs (the sidecar, the Docker examples, the CLI's `init` and
 recording state areas, pushes their history to git remotes and applies
 patches queued from outside, and which no launcher runs any more. This is the index of its
 documentation, also published as a book at
-<https://mcurcio.github.io/agentfs/>. New here? Start with the
+<https://mcurcio.github.io/agentfs/>. New here? Start with the [user guide](user-guide.md) and the
 [README's quick start](https://github.com/mcurcio/agentfs#quick-start).
 
 These pages describe what agentfs does now. The code and the tests are the
@@ -19,6 +19,7 @@ are under [Future designs](#future-designs).
 
 | Page | For |
 |---|---|
+| [User guide: terms and actions](user-guide.md) | Start here: what agentfs is in one diagram, every term with an example and whether it is built, when collisions happen, and who runs what |
 | [Tree views](trees.md) | What the sidecar, Docker, the CLI and the CSI driver run: `init`, `mount`, `host`, operator settings, restarting after a crash, upstreams and forks, how saves flow |
 | [Guarantees and limits](guarantees.md) | What agentfs promises, what it does not, and which test backs each claim |
 | [How agentfs records changes](recording.md) | The recording engine: what is recorded and when, and how records become commits |
