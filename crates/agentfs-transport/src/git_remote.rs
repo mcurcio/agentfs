@@ -503,5 +503,8 @@ impl GitRemote {
     }
 }
 
+mod fetch;
+pub use fetch::FetchedInbox;
+
 #[cfg(test)]
 mod tests;

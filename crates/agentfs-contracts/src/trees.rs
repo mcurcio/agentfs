@@ -4,10 +4,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::caps::LaunchCap;
+use crate::caps::{IntegratorCap, LaunchCap};
 use crate::name::{ForkKey, LauncherId};
 use crate::pod::PodContext;
 use crate::ports::StoreError;
+use crate::replication::CommitId;
 use crate::tree::{ForkId, TreeId};
 
 /// How a fork's changes land in its upstream.
@@ -73,6 +74,10 @@ pub enum TreeError {
     Io(crate::volume::IoKind),
     #[error("the volume has stopped; reopen it")]
     Stopped,
+    /// [`Trees::create_at`] at a commit that is not on the root's line
+    /// (the first-parent chain of `refs/heads/root`): nothing written.
+    #[error("commit {0} is not on the root's line")]
+    NotOnLine(CommitId),
 }
 
 impl From<StoreError> for TreeError {
@@ -121,6 +126,27 @@ pub trait Trees: ForkLookup {
         key: Option<ForkKey>,
         settings: ForkSettings,
         by: &LaunchCap,
+        at: &PodContext,
+    ) -> Result<ForkId, TreeError>;
+
+    /// One step: a keyed fork of the root whose branch starts at `base`, a
+    /// commit of the root's line, its files read as `base` holds them (git
+    /// lock files and temporary objects left out: R17.4), its row
+    /// (`ForkCreated`, carrying `at`), created by the integrator launcher
+    /// with automatic landing. A second call under a key Trees holds for an
+    /// open fork returns that fork and writes nothing, whatever `base`.
+    ///
+    /// # Errors
+    ///
+    /// `Ended` for a key whose fork has ended (its outcome is read from
+    /// history, never redone); `NotOnLine(base)` when the store answers that
+    /// `base` is not on the root's line, nothing written and no fork number
+    /// taken; `Io`, `Stopped`.
+    fn create_at(
+        &mut self,
+        key: ForkKey,
+        base: CommitId,
+        by: &IntegratorCap,
         at: &PodContext,
     ) -> Result<ForkId, TreeError>;
 

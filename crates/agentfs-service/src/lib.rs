@@ -8,20 +8,29 @@
 //! a volume is composed: the `agentfs` binary serves its views on it, and a
 //! consumer of the library crate `agentfs` reaches it as `agentfs::service`.
 //! It mints nothing: its caller's composition root hands it the
-//! capabilities. It wires domains to adapters; the domains decide.
+//! capabilities. It wires domains to adapters; the domains decide. From M6,
+//! integrators' changes: a restore at the root's head, a revert or a patch
+//! as a keyed fork made at its base ([`Integrated`]), and the patch queue's
+//! run ([`QueueRun`]).
 //!
 //! See docs/library/service.md.
 
 mod domains;
 mod error;
 mod events;
+mod integrate;
 mod launch;
 mod mirrors;
+mod patches;
+mod recover;
 mod shared;
 mod takes;
 
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
+pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
 pub use self::launch::{Launcher, end_fork, init};
 pub use self::mirrors::{CredentialUnderView, MirrorStatus, credentials_under};
+pub use self::patches::{Fetch, QueueRun};
+pub use self::recover::{RecoverError, Restored, revert_key};
 pub use self::takes::{TakeEvent, TakeObserver};

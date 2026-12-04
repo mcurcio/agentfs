@@ -29,6 +29,7 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs-volume` | library | The Volume domain, pure over its ports: `ensure`, the lifecycle and the release verdict |
 | `agentfs-clients` | library | The Clients domain, pure over its ports: attachments, grants and each fork's one writer |
 | `agentfs-trees` | library | The Trees domain, pure over its ports: each fork's lifecycle |
+| `agentfs-patches` | library | The Patches domain, pure over the contract's values and `no_std` outside its tests: the queue's order at mount (gaps, barriers, duplicates, skips, holds final per tip), each patch taken as a keyed fork at its parent, and the row's next value. M6 slice S3a writes its bodies (docs/target-architecture/future/m6-patches-restore-revert.md) |
 | `agentfs-replication` | library | The Replication domain, pure over its ports and `no_std` outside its tests: one mirror of a volume's carried refs on one remote: when an attempt is due, what it sends under the volume's prefix and as its published branch, and how it judges what the remote holds |
 | `agentfs-transport` | library | Git remotes: libgit2's smart HTTP(S) and local transports, agentfs's SSH transport, the credentials and host keys bound to each remote, and the fast-forward claim judged in each push's connection. It implements Replication's `Remote` port, and the recording engine pushes through it too ([library](library/transport.md)) |
 | `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18). Depends on `agentfs-engine` and `agentfs-model`; nothing depends on it |
@@ -90,6 +91,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: the module list and the shared kernel's overview |
 | `audit.rs` | Principals and the audit stamps every row carries (`Audited<T>`), written by the store adapter |
+| `apply.rs` | An integrator's change (a restore, a revert, a patch): the entries an Apply step writes (`ApplyEntry`, by blob `ObjectId`), a restore's scope (`RestoreScope`) and who the change is for (`Source`) |
 | `caps.rs` | Capabilities (`LaunchCap`, `ClientCap`) and the one `Minter` a composition root makes |
 | `clients.rs` | The Clients domain's contract: client ids, grants, bindings, errors, events and the `Clients` trait |
 | `forms.rs` | A tracked file's form, Rules' answer for its name (`Form`: when it is recorded, `When`, and how history keeps it, `Keep`), and where a name's bytes are served between steps (`Serving`), the views' only answer |
@@ -97,6 +99,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `meta.rs` | An entry's metadata as history records it: its kind (file, link, directory), permission bits (`Perm`, four octal digits, else `NotAPerm`) and owner (`Meta`, compared whole), and what a create or chmod gives (`Attrs`) |
 | `name.rs` | Validated names and labels (volume, pod field, writer, client, launcher, fork key, remote, published name) and the one safe-name rule |
 | `paths.rs` | Repository-relative paths (`RepoPath`), a tree's names (`TreeName`: any `.git` spelling allowed) and how history stores one (`stored_at`, `StoredAt`: named, or keyed where git refuses it, `is_dotgit`), the part of a path inside its first `.git` (`within_git_dir`), the directory holding a path (`parent_of`) and the names git refuses to store |
+| `patches.rs` | The Patches domain's contract: patch numbers, an inbox patch's facts, `agentfs.patchAccept`, verdicts and hold reasons, where a run stopped, the row on `refs/agentfs/patches` and its events |
 | `pod.rs` | The pod context a writer ran in, and a writer with it (`WriterAt`), as commits name them |
 | `ports.rs` | The ports adapters implement: the state area, each domain's rows as journal steps, queue facts, sessions and the event sink |
 | `replication.rs` | Replication's contract: a volume's prefix and the names of its refs on a remote (`Prefix`, `RemoteRef`), the two rules a ref moves by, the `Remote` port, the refs a mirror carries (`Carried`), a remote as configured (`RemoteSpec`), the retry schedule and what an attempt settled (`PushSettled`) |
@@ -211,6 +214,13 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `lib.rs` | Crate root: the Trees domain's overview |
 | `service.rs` | The Trees domain over its ports: every fork's row restored at boot, the facts Clients asks, the live forks, an unkeyed fork create (`ForkCreated` once its step is durable); end, end by key, the drop and the reaction to a tree's last detach (slice S5) |
 
+### `agentfs-patches`
+
+| Module | Role |
+|---|---|
+| `lib.rs` | Crate root: the Patches domain's overview |
+| `run.rs` | One run of the queue (`PatchRun`): the next action from the row and the inbox (`Next`: take, decide, stop, done), each judgement's next row and event, and a patch's fork key (`fork_key`) |
+
 ### `agentfs-replication`
 
 | Module | Role |
@@ -226,6 +236,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer, each connection authenticated by `remote_auth.rs` through the remote's proxy; on a local remote, the stale ref locks under a volume's prefix removed (`clear_stale_locks`); `check`, the one verdict on whether a configured remote can be bound (no secret in its URL, then `connection.rs`) |
 | `connection.rs` | The transport's rules for one remote, their one home: an SSH remote's known_hosts, key or agent and no password or token, and no SSH key on any other remote (`ConnectionError`), checked for both engines |
 | `remote_auth.rs` | Credentials and host-key checks for one remote, shared by the recording engine's push and patch fetch and by `GitRemote`, and the scope that hands an SSH remote to the transport |
+| `git_remote/fetch.rs` | A tree volume's inbox fetched (`GitRemote::fetch_inbox`): the refs under a volume's prefix's `inbox/` into its inbox repository, each updated patch named (`FetchedInbox`). M6 slice S3b writes its body |
 | `ssh_transport.rs` | `ssh` feature: agentfs's libgit2 subtransport for SSH URLs over russh: host key or certificate check before authentication, the key (decrypted) or ssh-agent identities, timeouts; `run_command` for `git-lfs-authenticate` |
 | `ssh_transport/test_server.rs` | Tests only (`test-util`, with `ssh`): an in-process russh server that runs the real git and answers `git-lfs-authenticate`, and a client fixture, shared by this crate's tests and the recording engine's |
 | `remote_url.rs` | Pure URL helpers: transport, host, port, userinfo, SSH path, as libgit2 sees them |
@@ -260,6 +271,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `tree_actor/groups.rs` | Each group's gate, queue and worker, outside the actor's lock (`Groups`, `GroupHeld`, `GroupJob`): one member call at a time and a point's copy; each `(tree, group)`'s jobs run in arrival order on one `tree-group` thread, started at a submit and ended once its queue is empty and its group has no write-open; every job numbered as it is queued, so `settle` waits for each job queued before it; lock order: group gates, then the actor, then a view's handles |
 | `tree_actor/points.rs` | A group's point: `PointStart` (begun under the lock, its first record appended), its copy of each member from the untracked area in batches of at most `COPY_BATCH` (the pieces its calls wrote, those it grew into and the last after a cut; whole at a first point, after a failed copy and at a recovery), `point_bytes`, `point_finish` (the `Point` step) and `point_here` (a stop's and a recovery's copy, with no call running) |
 | `tree_actor/call_path.rs` | The call path as a view host, the CLI and the conformance replay reach it (`Recording`): the actor behind its one lock, with durability waits outside it, blocking or deferred to a callback; History reached without the lock; a close begun under the lock (`start_close_with`) and its pending save decided and landed by `SaveToDecide::finish`, a file's saves in the order their closes began through the close epoch, with `when_saved_then` callbacks run once no save of the file begun before the refusal is pending; takes, each decided with the lock released, and `settle`, which first waits until every member call queued before it has run and no close begun before it is deciding or landing its save; dropping it makes every record durable and builds every step. The lag gate holds a tree's calls that start new work while its lag is over the limit, deferred to a callback for the view, or while its overlay is over the overlay limit; each release of the actor's lock reports every tree's overlay to the gate; `ActorGuard::unlocked` releases a held lock around slow work (an open's fold) and takes it again, each side a measured hold |
+| `tree_actor/apply.rs` | An integrator's change in the tree engine: its plan (`ApplyPlan`, made only by the engine's planners: `plan_restore`, `plan_revert`, the inbox's), the refusals (`PlanRefusal`), what an Apply step did (`Applied`), a commit resolved and a tree's head read, and where a fork made for the change stands (`ForkOutcome`), read from history alone |
 | `tree_actor/history/built.rs` | History as built, the one owner of a tree volume's Git store: the built point, built snapshots (only it constructs one), built and failed events that wake waiters and the builder, the oldest unbuilt step's age and the builder's health |
 | `tree_actor/history/message.rs` | Every message a tree-view commit carries, its one home: each message's bytes (Root, direct saves, landings, syncs, event commits) with the volume and pod trailers, and the readers of its trailers, the landed writer's among them (target git-model §5) |
 | `tree_actor/history/refs.rs` | The ref layout of a tree volume's history, its one home: branches, queues and their entries, collision refs, the row chains under `refs/agentfs/`, and the tips that reach every save (target git-model §4) |
@@ -289,6 +301,9 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `tree_actor/tree.rs` | A tree's shape (names, directories, objects, identities, metadata, times and each object's form, kept from when it was named) with its one transition per step (`Shape::apply`, POSIX's errors checked before a record) and the keys its write-opens hold (`Shape::held`), the actor's saved state (`SavedTree`) and the builder's (`Tree`, with line maps and name histories) |
 | `tree_git.rs` | The tree actor's Git store: durable objects, the rebuildable copy of the pointer refs in files format (the rebuild leaves `refs/notes/`, which is not a copy, as it is), git notes read and written in git's layout with a compare-and-swap of the notes ref, and the private checkouts through libgit2 in process (each file written to a temporary name and renamed into place); `config` and `HEAD`; the history walks and `init` as Git children, each started by `TreeGit::start` as a holder of the actor's lease (`agentfs_os::inherited_lock`), which forks no process (the no-fork tests) and is ended with the lease's other children; a failure after that end reads `ENOTCONN`. It knows no ref layout and no trailer |
 | `operator_settings.rs` | A tree volume's operator settings: `<state>/config`, its `include.path` lines written whole and read with libgit2 following them, `classify`, the one table of keys tree volumes do not build yet (push, patches, LFS, other), `overlay_limit` (`agentfs.overlayLimit`, checked), `remotes` (the one decision of which remotes a volume mirrors and which are left out, with the transport's `check`), and `install_rules`, which installs a launcher's operator rule files as `info/exclude` and `info/attributes`, each written whole |
+| `layout.rs` | A volume's layout as a producer writes a patch's commit: a file's and a directory's entry paths and records, read by the inbox's planner and `patch submit`. M6 slice S3b writes its bodies |
+| `inbox.rs` | A volume's inbox repository (`InboxRepo`, beside its state area): its patches read from the fetched refs (`InboxPatch`) and a patch's plan against history |
+| `patch_store.rs` | The Patches domain's row on `refs/agentfs/patches`: `PatchStore` over `TreeStore`, one journal step a row, and the built row read with no lock (`read_built`) |
 | `built_refs.rs` | `BuiltRefs`: the refs a remote's mirror carries, at built points: the root's head, collision refs and row tips from the built event's pointers, the notes tips from the store; waits for the next built event or a retry's end, cancelled by the stop; History held weakly |
 
 ### `agentfs-core`
@@ -382,6 +397,9 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `events.rs` | The in-process event queue (`DomainEvents`): every domain service of a volume publishes to one, in order |
 | `takes.rs` | A staged volume's take worker (`tree-takes`): the takes that land each fork in its upstream and sync it, one at a time, woken by built and failed events; its observer (`TakeEvent`, `observe_takes`) hears the files each take changed, then `Landed` or `Failed`; in a failpoints build the engine's take gate (`Recording::run_take_gate`, `AGENTFS_TAKE_GATE`) first |
 | `mirrors.rs` | A staged volume's mirrors: one thread per remote the operator settings mirror, which only waits and offers built refs to its `Mirror`, printing a line for each change; `mirrors`, `settle_mirrors`, the stop's last push within the grace (`stop_mirrors`) and `credentials_under` |
+| `integrate.rs` | An integrator's change written and judged: a keyed fork made at its base, its Apply step by the integrator's client, the takes run until quiet, its outcome read from history (`Integrated`), and at boot what a kill left finished from the keys alone (`finish_integrations`) |
+| `recover.rs` | Restore and revert on a stopped volume: a commit resolved, a restore's plan written at the root's head (`Restored`), a revert integrated on its keyed fork (`revert_key`) |
+| `patches.rs` | The queue at mount: the inbox fetched, each patch decided by `agentfs-patches`'s run, taken through `integrate`, and its verdict on the row (`QueueRun`) |
 
 ### `agentfs`
 

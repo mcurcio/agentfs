@@ -22,6 +22,7 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{
     ClientRow, ClientStore, ForkStore, NewClient, QueueFacts, StoreError, TreeClients, VolumeStore,
 };
+use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::{ForkId, TreeId};
 use agentfs_contracts::trees::{ForkFacts, ForkPhase, ForkSettings};
 use agentfs_contracts::volume::{IoKind, VolumeEvent, VolumeState};
@@ -307,6 +308,31 @@ impl ForkStore for TreeStore {
             })?;
             created.ok_or(tree_actor::Error::Format)
         })
+    }
+
+    /// M6 slice S1a: the root's first-parent line as built, after a settle.
+    #[expect(
+        unused_variables,
+        reason = "the interface of M6 slice S1a; its body lands with the slice"
+    )]
+    fn on_line(&self, commit: CommitId) -> Result<bool, StoreError> {
+        unimplemented!("M6 slice S1a: ForkStore::on_line")
+    }
+
+    /// M6 slice S1a: `TreeActor::fork_at_with`, the fork's row as `create`
+    /// writes it, its key set and its launcher `created_by`.
+    #[expect(
+        unused_variables,
+        reason = "the interface of M6 slice S1a; its body lands with the slice"
+    )]
+    fn create_at(
+        &mut self,
+        key: ForkKey,
+        base: CommitId,
+        created_by: &LauncherId,
+        at: &PodContext,
+    ) -> Result<Audited<ForkFacts>, StoreError> {
+        unimplemented!("M6 slice S1a: ForkStore::create_at")
     }
 
     fn end(

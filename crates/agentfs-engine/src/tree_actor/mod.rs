@@ -10,6 +10,7 @@
 //! step's commits behind it, and [`History`], the one owner of the Git store,
 //! hands out only what is built (docs/trees.md, "History trails the files").
 
+mod apply;
 #[cfg(any(test, feature = "test-util"))]
 pub mod baseline;
 mod call_path;
@@ -51,6 +52,7 @@ use agentfs_os::file_lock::{FileLock, Mode};
 use agentfs_os::fsutil::sync_dir;
 use agentfs_os::inherited_lock::InheritedLock;
 use agentfs_referee::EventNumber;
+pub use apply::{Applied, ApplyPlan, ForkOutcome, PlanError, PlanRefusal};
 pub(crate) use call_path::ActorGuard;
 pub use call_path::{Closing, PathStep, Progress, Recording, SavePending, SaveToDecide, Then};
 pub(crate) use groups::GroupHeld;

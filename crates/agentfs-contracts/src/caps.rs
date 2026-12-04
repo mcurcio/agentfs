@@ -55,6 +55,37 @@ impl LaunchCap {
     }
 }
 
+/// The integrator launcher's capability (launcher `integrator`): the
+/// launcher of every integrator's client, a restore's, a revert's and a
+/// patch's, minted by the composition root beside its own launcher's
+/// (docs/target-architecture/future/m6-patches-restore-revert.md until M6
+/// lands). Only it may create a keyed fork at a commit
+/// ([`crate::trees::Trees::create_at`]), so no view's launcher can make one.
+/// Its launcher creates only its own forks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IntegratorCap {
+    launch: LaunchCap,
+}
+
+impl IntegratorCap {
+    /// The integrator's launcher id; no other launcher may take it (the
+    /// `agentfs host --launcher` flag refuses it).
+    pub const LAUNCHER: &'static str = "integrator";
+
+    pub fn mint(minter: &Minter) -> Self {
+        let launcher = LauncherId::parse(Self::LAUNCHER)
+            .expect("`integrator` is a safe launcher name (LauncherId::parse's rule)");
+        Self {
+            launch: LaunchCap::mint(minter, launcher, LaunchScope::ForksItCreates),
+        }
+    }
+
+    /// As a launcher: what its clients attach, detach and end keyed forks with.
+    pub fn launch(&self) -> &LaunchCap {
+        &self.launch
+    }
+}
+
 /// A read-write client's authority to write its own tree, as its own writer
 /// (docs/library/domains.md, C1 and C5). Minted only by Clients' `attach`, with the
 /// [`Minter`] the composition root lends it, and handed straight to the

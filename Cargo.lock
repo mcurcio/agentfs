@@ -46,6 +46,7 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-patches",
  "agentfs-replication",
  "agentfs-rules",
  "agentfs-service",
@@ -322,6 +323,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
+]
+
+[[package]]
+name = "agentfs-patches"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
 ]
 
 [[package]]

@@ -6,11 +6,12 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use agentfs_contracts::audit::Principal;
-use agentfs_contracts::caps::{LaunchCap, LaunchScope};
+use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope};
 use agentfs_contracts::clients::AttachedLookup;
 use agentfs_contracts::name::ForkKey;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, EventSink, ForkStore, StoreError};
+use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::{ForkId, TreeId};
 use agentfs_contracts::trees::{
     ForkFacts, ForkLookup, ForkPhase, ForkSettings, Landing, TreeError, Trees, TreesEvent,
@@ -195,6 +196,23 @@ where
         Ok(fork)
     }
 
+    /// M6 slice S1a: the open fork under `key`, else `Ended` for an ended
+    /// or dropped one, else `NotOnLine` unless the store's `on_line`
+    /// answers yes, else the store's `create_at` and `ForkCreated`.
+    #[expect(
+        unused_variables,
+        reason = "the interface of M6 slice S1a; its body lands with the slice"
+    )]
+    fn create_at(
+        &mut self,
+        key: ForkKey,
+        base: CommitId,
+        by: &IntegratorCap,
+        at: &PodContext,
+    ) -> Result<ForkId, TreeError> {
+        unimplemented!("M6 slice S1a: Trees::create_at")
+    }
+
     fn end(&mut self, fork: ForkId, by: &LaunchCap, at: &PodContext) -> Result<(), TreeError> {
         let facts = self.forks.get(&fork).ok_or(TreeError::ForkUnknown)?;
         let its_launcher = by.may() == LaunchScope::Root || facts.created_by == *by.launcher();
@@ -301,6 +319,20 @@ mod tests {
             };
             self.rows.push(row.clone());
             Ok(row)
+        }
+
+        fn on_line(&self, _: CommitId) -> Result<bool, StoreError> {
+            unimplemented!("M6 slice S1a: the test store's line")
+        }
+
+        fn create_at(
+            &mut self,
+            _: ForkKey,
+            _: CommitId,
+            _: &LauncherId,
+            _: &PodContext,
+        ) -> Result<Audited<ForkFacts>, StoreError> {
+            unimplemented!("M6 slice S1a: the test store's create_at")
         }
 
         fn end(

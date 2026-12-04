@@ -13,6 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use agentfs_contracts::name::{PublishedName, RemoteName};
+use agentfs_contracts::patches::PatchAccept;
 use agentfs_contracts::replication::{CredentialFiles, RemoteSpec};
 use agentfs_contracts::settings;
 use agentfs_os::fsutil::sync_dir;
@@ -157,6 +158,22 @@ pub enum SettingsError {
     Deleted { key: String, why: &'static str },
 }
 
+/// The patch queue's keys (M6 slice S3b): `agentfs.patchRemote`,
+/// `agentfs.patchFetchTimeout` and `agentfs.patchAccept`, read by
+/// [`OperatorSettings::patches`]. The rest of `agentfs.patch*` stays
+/// [`Capability::Patches`] in [`OperatorSettings::not_built`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchSettings {
+    /// The remote the inbox is fetched from; `None` for `none`, or when no
+    /// single remote is configured and the key is unset.
+    pub remote: Option<RemoteSpec>,
+    /// How long a run waits for the fetch; `None` for `0` or `off`, which
+    /// skips it. Default 30 s.
+    pub fetch_timeout: Option<std::time::Duration>,
+    /// Default `cleanMerge`.
+    pub accept: PatchAccept,
+}
+
 /// The settings `<state>/config` holds, its includes followed. Only
 /// [`OperatorSettings::read`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +221,20 @@ impl OperatorSettings {
         settings.includes = includes_of(&path)?;
         settings.deleted()?;
         Ok(settings)
+    }
+
+    /// The patch queue's settings (M6 slice S3b): the patch remote by the
+    /// rule of `docs/configuration.md` (the named remote; else the only
+    /// remote, when exactly one is configured; else none), bound as
+    /// [`OperatorSettings::remotes`] binds a mirrored one.
+    ///
+    /// # Errors
+    ///
+    /// [`SettingsError::BadValue`] for a fetch timeout that is no duration,
+    /// an accept that is none of the three values, or a patch remote that
+    /// names no remote the settings bind.
+    pub fn patches(&self) -> Result<PatchSettings, SettingsError> {
+        unimplemented!("M6 slice S3b: OperatorSettings::patches")
     }
 
     /// Every `include.path` at any depth, in the order found, each resolved

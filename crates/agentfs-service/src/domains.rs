@@ -64,7 +64,7 @@ pub struct Domains {
     /// The volume, staged; none for `end_fork`, which judges no release.
     volume: Option<VolumeOf>,
     trees: Shared<Forks>,
-    /// Filled by [`Domains::restore`]: never empty once a `Domains` exists.
+    /// Filled by [`Domains::restored`]: never empty once a `Domains` exists.
     clients: ClientsSlot,
     sessions: Sessions,
     events: DomainEvents,
@@ -141,16 +141,36 @@ impl Domains {
         )?;
         let takes = Takes::start(&recording)?;
         let mut domains =
-            Self::restore(recording, (minter, cap, at), events, clients, Some(volume))?;
+            Self::restored(recording, (minter, cap, at), events, clients, Some(volume))?;
         domains.mirrors = mirrors;
         domains.takes = takes;
         Ok(domains)
     }
 
+    /// The volume at `state` opened with nothing serving it (M6 slice
+    /// S1b): its state area's lock taken and held until the domains drop
+    /// (`Busy` while another holds it), the volume recovered, Trees and
+    /// Clients restored as the launcher, with no Volume (no stage, no
+    /// release judged), no take worker and no mirror. What `restore`,
+    /// `revert` and `patch apply` run on; takes are made by the calls that
+    /// need them ([`Domains::take_until_quiet`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Volume`] (`Busy`, `NotCreated`, `OtherFormat`, ...);
+    /// [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not read.
+    #[expect(
+        unused_variables,
+        reason = "the interface of M6 slice S1b; its body lands with the slice"
+    )]
+    pub fn open(state: &Path, launcher: Launcher) -> Result<Self, ServiceError> {
+        unimplemented!("M6 slice S1b: Domains::open")
+    }
+
     /// Trees and Clients restored over `recording`, as every start restores
     /// them, publishing to `events`; Clients fills `clients`, which `volume`
     /// asks. `cap` is the launcher every call is made as.
-    pub(crate) fn restore(
+    pub(crate) fn restored(
         recording: Arc<Recording>,
         (minter, cap, at): (Minter, LaunchCap, PodContext),
         events: DomainEvents,
@@ -196,7 +216,7 @@ impl Domains {
         RefMut::map(self.clients.get_mut(), |clients| {
             clients
                 .as_mut()
-                .expect("Domains::restore fills Clients before it answers")
+                .expect("Domains::restored fills Clients before it answers")
         })
     }
 

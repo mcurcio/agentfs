@@ -530,6 +530,9 @@ fn tree_refusal(refusal: &TreeError) -> Reply {
         // A row that could not be recorded: nothing more is, until the
         // volume is reopened.
         TreeError::NotPermitted | TreeError::Io(_) | TreeError::Stopped => RefusalKind::Stopped,
+        // `Trees::create_at`'s alone, which only the integrator calls: a
+        // host's create never answers it.
+        TreeError::NotOnLine(_) => RefusalKind::Stopped,
     };
     refused(kind, refusal)
 }
