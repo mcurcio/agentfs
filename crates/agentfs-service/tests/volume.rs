@@ -489,12 +489,49 @@ fn a_landing_before_the_observer_is_settled_as_it_is_installed() {
     );
 }
 
+/// A volume whose operator settings mirror it to a bare repository beside it
+/// (`origin`), so the stop's `stop_mirrors` prints a `final push:` line.
+fn mirrored_volume() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    let made = std::process::Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let include = dir.path().join("settings.conf");
+    std::fs::write(
+        &include,
+        format!("[remote \"origin\"]\n\turl = {}\n", remote.display()),
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    init(&state, spec(), &launcher(), std::slice::from_ref(&include)).unwrap();
+    dir
+}
+
+/// Writes, as it is dropped, the thread it was dropped on: what the stop
+/// test reads to see when, and where, the take observer went.
+struct Witness;
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let thread = std::thread::current();
+        eprintln!(
+            "take observer dropped on {}",
+            thread.name().unwrap_or("an unnamed thread")
+        );
+    }
+}
+
 /// The stop's `stop_mirrors` stops the take worker and joins it before the
-/// last push: no take is made after it, so none appends a record after the
-/// stop's build. The join is seen through the observer, which the stop drops
-/// only once the worker has ended (a joined thread's `/proc` entry can
-/// outlive its join, so the test does not count threads). A fork's save after
-/// it stays queued for whoever takes it.
+/// mirrors' last push: no take is made after it, so none appends a record
+/// after the stop's build. The worker is held inside its observer until the
+/// stop wakes it, so the stop must wait for it: the observer, which the stop
+/// drops once the worker is joined, goes on the stopping thread and before
+/// the `final push:` line. A fork's save after the stop stays queued for
+/// whoever takes it. Run in a child, whose output is read in order.
 #[test]
 fn the_stop_ends_the_take_worker_before_its_last_push() {
     use std::sync::{Arc, Mutex, mpsc};
@@ -503,38 +540,63 @@ fn the_stop_ends_the_take_worker_before_its_last_push() {
     use agentfs_engine::tree_actor::Progress;
     use agentfs_service::TakeEvent;
 
-    let dir = volume();
-    let mut domains = stage(dir.path()).unwrap();
-    let (heard, events) = mpsc::channel();
-    let heard = Mutex::new(heard);
-    // Held by the observer alone: its count falls when the observer goes.
-    let held = Arc::new(());
-    let witness = Arc::clone(&held);
+    const NAME: &str = "the_stop_ends_the_take_worker_before_its_last_push";
+    if let Some(output) = in_child(NAME, &[]) {
+        let dropped = output
+            .find("take observer dropped on ")
+            .unwrap_or_else(|| panic!("the observer was never dropped: {output}"));
+        let pushed = output
+            .find("final push: origin: ")
+            .unwrap_or_else(|| panic!("no final push line: {output}"));
+        assert!(
+            dropped < pushed,
+            "the take worker ended after the mirrors' stop: {output}"
+        );
+        assert!(
+            !output.contains("take observer dropped on tree-takes"),
+            "the stop returned before the worker ended: {output}"
+        );
+        return;
+    }
+    let dir = mirrored_volume();
+    let mut domains = stage(&dir.path().join("state")).unwrap();
+    let recording = domains.sessions().recording().clone();
+    let (inside, entered) = mpsc::channel();
+    let (epoch, read) = mpsc::channel::<u64>();
+    let first = Mutex::new(Some((inside, read)));
+    let witness = Witness;
+    let waking = Arc::clone(&recording);
     domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
         let _witness = &witness;
-        if event == TakeEvent::Landed {
-            let _ = heard.lock().unwrap().send(());
+        if event != TakeEvent::Landed {
+            return;
+        }
+        let first = first.lock().unwrap().take();
+        if let Some((inside, read)) = first {
+            // Held until the next event: with every record built, the
+            // stop's wake.
+            inside.send(()).unwrap();
+            let seen = read.recv().unwrap();
+            waking.wait_for_work(seen);
         }
     }));
     let (_, writer, root, open) = a_held_landing(&mut domains);
     root.close(open).unwrap();
     // The bound only fails a test whose worker never takes: nothing waits
     // on it.
-    events
+    entered
         .recv_timeout(Duration::from_secs(60))
         .expect("the worker landed the fork's save");
-    assert_eq!(Arc::strong_count(&held), 2, "the worker's observer");
+    recording.settle().unwrap();
+    // The epoch now: no wait.
+    epoch
+        .send(recording.wait_for_event_or(u64::MAX, Duration::ZERO))
+        .unwrap();
     domains.stop_mirrors(Duration::ZERO);
-    assert_eq!(
-        Arc::strong_count(&held),
-        1,
-        "the take worker was joined and its observer dropped"
-    );
     let fork = domains.sessions().session(writer.session).unwrap();
     let h = fork.lock().unwrap().write_open("a.txt", None).unwrap();
     fork.lock().unwrap().write(h, 0, b"again\n", false).unwrap();
     fork.close(h).unwrap();
-    let recording = domains.sessions().recording().clone();
     recording.settle().unwrap();
     let queued = recording.actor().unwrap().queued();
     assert!(
@@ -545,23 +607,29 @@ fn the_stop_ends_the_take_worker_before_its_last_push() {
 }
 
 /// This test run again in a child process with `env` set (a failpoints
-/// build's `AGENTFS_FAILPOINTS` or `AGENTFS_TAKE_GATE`), its stderr
-/// captured: `None` in the child, which runs the scenario.
-#[cfg(feature = "failpoints")]
+/// build's `AGENTFS_FAILPOINTS` or `AGENTFS_TAKE_GATE`), its stdout and
+/// stderr captured as one stream, in the order they were written: `None` in
+/// the child, which runs the scenario.
 fn in_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) -> Option<String> {
     const CHILD: &str = "AGENTFS_VOLUME_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return None;
     }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = tempfile::tempfile().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([name, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
         .envs(env.iter().copied())
-        .output()
+        .stdout(output.try_clone().unwrap())
+        .stderr(output.try_clone().unwrap())
+        .status()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(out.status.success(), "{stderr}");
-    Some(stderr)
+    let mut text = String::new();
+    let mut output = output;
+    std::io::Seek::rewind(&mut output).unwrap();
+    std::io::Read::read_to_string(&mut output, &mut text).unwrap();
+    assert!(status.success(), "{text}");
+    Some(text)
 }
 
 /// A take that fails tells the observer `Failed`, and the settle it asks
