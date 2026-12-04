@@ -88,7 +88,7 @@ use journal::{
     Change, Entry, Journal, PointerChange, Replay, RowRecord, SaveOutcome, Target, fold,
 };
 pub use meta::{SetTime, Times};
-pub use takes::{TakeFailureCounts, TakeFailures};
+pub use takes::{CollisionCounts, Collisions, TakeFailureCounts, TakeFailures};
 
 /// The histogram diffs this process has run for the line alignments of the
 /// volume whose state area is `root`: the tests' count that the stores run
@@ -492,6 +492,8 @@ pub struct TreeActor {
     waiting_since: BTreeMap<String, Instant>,
     /// Failed takes, kept by queue entry, shared with the gauge.
     take_failures: takes::TakeFailures,
+    /// Landings that dropped a fork's save, by tree, shared with the gauge.
+    collisions: takes::Collisions,
     pages: BTreeMap<(TreeId, u64), pages::ObjectPages>,
     /// Objects takes changed since the view last asked (`drain_changed`).
     changed: Vec<(TreeId, u64)>,
@@ -1217,6 +1219,7 @@ impl TreeActor {
             metrics: Metrics::default(),
             waiting_since: BTreeMap::new(),
             take_failures: takes::TakeFailures::default(),
+            collisions: takes::Collisions::default(),
             pages: BTreeMap::new(),
             changed: Vec::new(),
             heads: BTreeMap::new(),
@@ -1714,6 +1717,13 @@ impl TreeActor {
     /// `agentfs.takes.failed` read, without the actor's lock.
     pub fn take_failures(&self) -> TakeFailures {
         self.take_failures.clone()
+    }
+
+    /// The volume's landings that dropped a fork's save, by the tree each
+    /// landed in: what `agentfs.takes.collided` reads, without the actor's
+    /// lock.
+    pub fn collisions(&self) -> Collisions {
+        self.collisions.clone()
     }
 
     /// One queue step in `tree`: its first entry P1 lets go is taken whole,

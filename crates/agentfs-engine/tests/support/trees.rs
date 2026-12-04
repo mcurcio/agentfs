@@ -313,3 +313,35 @@ pub fn journal_blocks(dir: &Path) -> u64 {
 pub fn torn(dir: &Path) -> std::path::PathBuf {
     dir.join("journal").join("torn")
 }
+
+/// `f`'s answer, and what it wrote to the process's stderr (file
+/// descriptor 2): the tree engine's `tree <Event>: ...` lines. nextest runs
+/// each test in its own process with libtest's capture off, so the lines
+/// are the test's own.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "dup2 points this process's own stderr at a file: no child, no lock"
+)]
+pub fn stderr_of<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+
+    let mut file = tempfile::tempfile().expect("a file for stderr");
+    std::io::stderr().flush().expect("stderr flushed");
+    // SAFETY: plain descriptor calls on descriptors this function owns; 2
+    // is put back before it returns.
+    let saved = unsafe { libc::dup(2) };
+    assert!(saved >= 0, "stderr duplicated");
+    assert!(
+        unsafe { libc::dup2(file.as_raw_fd(), 2) } >= 0,
+        "stderr redirected"
+    );
+    let answer = f();
+    std::io::stderr().flush().expect("stderr flushed");
+    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "stderr put back");
+    unsafe { libc::close(saved) };
+    let mut written = String::new();
+    file.rewind().expect("rewound");
+    file.read_to_string(&mut written).expect("stderr read");
+    (answer, written)
+}

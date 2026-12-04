@@ -102,7 +102,10 @@ move queued changes between a tree and its upstream. Each returns a failed
 take (`progress` passes over a sync that waits, `Error::Unruled`), its entry
 still queued; `TreeActor::take_failures()` (`TakeFailures::counts`: `failing`,
 `failed`) counts them for gauges without the actor's lock and
-`TakeFailures::failing` names each failing entry, and
+`TakeFailures::failing` names each failing entry;
+`TreeActor::collisions()` (`Collisions::counts`, by tree) counts the
+landings that dropped a fork's save, each also a `tree Collision` line
+([collisions](../trees.md#collisions)); and
 `Recording::progress` passes a failed tree to the next, answering
 `Progress::Failed` when one failed and none landed
 ([trees](../trees.md#takes)). `QueueFacts::failing` answers the trees with a

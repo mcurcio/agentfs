@@ -43,6 +43,8 @@ pub(in crate::tree_actor) struct TakeInputs {
 #[derive(Debug)]
 pub(in crate::tree_actor) struct Decision {
     pub tree: TreeId,
+    /// The tree whose change it takes: a landing's fork, a sync's upstream.
+    pub source: TreeId,
     pub entry: String,
     /// The built point the decision read.
     pub decided_at: RecordNo,
@@ -166,6 +168,7 @@ pub(in crate::tree_actor) fn decide(
     let chunks = TakeRecord::chunks_for(lens.iter().sum());
     Ok(Some(Decision {
         tree,
+        source: plans[index].source,
         entry: entry.clone(),
         decided_at: snapshot.at(),
         head_at: inputs.head_step,
@@ -412,6 +415,80 @@ impl TakeFailures {
     }
 }
 
+/// A landing that dropped a fork's save, as it landed: the tree it landed
+/// in, the fork, the ref that keeps the fork's commit, and its decisions'
+/// kinds.
+struct Collided {
+    tree: TreeId,
+    from: TreeId,
+    kept: String,
+    kinds: Vec<&'static str>,
+}
+
+/// The kinds of `collisions`, each once, in order of first appearance:
+/// `Line`, `Name`, `Whole`, `Opaque`, or `Entry` (rules 13 and 14).
+fn kinds_of(collisions: &[agentfs_referee::Collision]) -> Vec<&'static str> {
+    use agentfs_referee::CollisionKind;
+    let mut kinds = Vec::new();
+    for collision in collisions {
+        let kind = match collision.kind {
+            CollisionKind::Name => "Name",
+            CollisionKind::Line => "Line",
+            CollisionKind::Whole => "Whole",
+            CollisionKind::Entry(_) => "Entry",
+            CollisionKind::Opaque => "Opaque",
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+/// A tree volume's landings that dropped a fork's save (its loser kept under
+/// `refs/collisions/<tree>/<loser>`, named in the landing's
+/// `Agentfs-Collisions` trailer), counted by the tree each landed in:
+/// `agentfs.takes.collided` reads it (docs/trees.md, "Takes"). One home: the
+/// take's land, where the collision is recorded, says and counts it.
+#[derive(Clone, Debug, Default)]
+pub struct Collisions {
+    inner: Arc<Mutex<CollisionCounts>>,
+}
+
+/// What [`Collisions::counts`] answers: the landings that dropped a fork's
+/// save since the volume opened, by the tree each landed in.
+pub type CollisionCounts = BTreeMap<TreeId, u64>;
+
+impl Collisions {
+    /// The landings that collided since the volume opened, by tree.
+    pub fn counts(&self) -> CollisionCounts {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Counts one landing that collided, and writes `tree Collision:
+    /// tree=<t> from=<fork> kept=<ref> kinds=<k,...>: the fork's save lost to
+    /// the upstream's` to stderr.
+    fn collided(&self, collided: &Collided) {
+        let Collided {
+            tree,
+            from,
+            kept,
+            kinds,
+        } = collided;
+        eprintln!(
+            "tree Collision: tree={tree} from={from} kept={kept} kinds={}: the fork's save lost \
+             to the upstream's",
+            kinds.join(",")
+        );
+        let mut counts = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(*tree).or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
 impl TreeActor {
     /// Whether `tree`'s queue holds an entry, as the journal's records name it.
     pub(in crate::tree_actor) fn queue_holds(&self, tree: TreeId) -> bool {
@@ -562,6 +639,7 @@ impl TreeActor {
     fn record_take(&mut self, decision: Decision) -> Result<EventNumber> {
         let Decision {
             tree,
+            source,
             entry,
             take,
             bytes,
@@ -586,14 +664,21 @@ impl TreeActor {
         if take.whole {
             pointers.push(self.change(entry.clone(), None));
         }
+        let mut collided = None;
         if let TakeHead::Landing { incoming } = &take.head
             && !take.collisions.is_empty()
         {
             let incoming: git2::Oid = incoming.parse().map_err(|_| Error::Format)?;
             let name = refs::collision(tree, incoming);
             if self.pointers.get(&name).is_none() {
-                pointers.push(self.change(name, Some(Target::Oid(incoming.to_string()))));
+                pointers.push(self.change(name.clone(), Some(Target::Oid(incoming.to_string()))));
             }
+            collided = Some(Collided {
+                tree,
+                from: source,
+                kept: name,
+                kinds: kinds_of(&take.collisions),
+            });
         }
         let mut enqueued = 0;
         if landing {
@@ -689,6 +774,9 @@ impl TreeActor {
             self.metrics.sync_nanos = self.metrics.sync_nanos.saturating_add(nanos);
         }
         self.after_step();
+        if let Some(collided) = collided {
+            self.collisions.collided(&collided);
+        }
         Ok(event)
     }
 }

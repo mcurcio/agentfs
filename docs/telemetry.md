@@ -49,7 +49,8 @@ agentfs run
 agentfs exports these signals through the OpenTelemetry API only. The
 recording engine's go through `agentfs_core::telemetry`; the tree volumes'
 figures (`agentfs.not_built`, the latency figures, the journal's
-checkpoints, `agentfs.history.unverified` and the failed takes) through
+checkpoints, `agentfs.history.unverified`, the failed takes and the
+collided landings) through
 `agentfs_engine::telemetry`, on the binary's meter. The binary picks the
 SDK and the exporter.
 
@@ -84,6 +85,7 @@ SDK and the exporter.
 | `agentfs.history.unverified` | gauge, by `verdict` | A tree volume's saves history flagged because the builder's replay did not match the save's record: `unresolved` (no verdict yet, or a verdict note that does not parse) and `mismatch_confirmed` (a later release's check still differs), both always observed, zero included; read from history at each start ([trees](trees.md#when-history-cannot-check-a-save)). Alert `AgentfsHistoryUnverified` |
 | `agentfs.takes.failing` | gauge (`{tree}`) | A tree volume's trees with a queue entry whose last take failed and that is still queued: every later change of that tree waits behind it, and the volume's stop leaves its entries queued. Always observed, zero included ([trees](trees.md#takes)). Alert `AgentfsTakeFailing` |
 | `agentfs.takes.failed` | counter (`{take}`) | A tree volume's takes whose decision or land failed since it opened, each attempt counted. Always observed, zero included ([trees](trees.md#takes)) |
+| `agentfs.takes.collided` | counter (`{take}`), by `volume` and `tree` | A tree volume's landings that dropped a fork's save since it opened, by the tree each landed in: the fork's commit is kept under `refs/collisions/<tree>/<loser>` and named in the landing's `Agentfs-Collisions` trailer; a database group's whole transaction is one. Each also writes `tree Collision` to stderr. A point appears with the first such landing in that tree ([trees](trees.md#collisions)) |
 | `agentfs.history_service.fronts` | gauge | Fronts connected to this history service |
 | `agentfs.history_service.superseded` | counter | Front writes the history service skipped because a newer state of the path was already journaled (freeze stamps) |
 | `agentfs.history_service.resyncs` | counter | Paths the history service recorded again as the backing tree has them, after a front's change it could not order (identical stamps from two slots, a late removal or symlink) |

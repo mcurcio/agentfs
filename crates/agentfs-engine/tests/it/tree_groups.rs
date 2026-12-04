@@ -33,7 +33,7 @@ use agentfs_engine::store::TreeStore;
 use agentfs_engine::tree_actor::Recording;
 use agentfs_engine::tree_actor::baseline::Compaction;
 use agentfs_trees::TreesService;
-use trees::{ATTRS, fanned, identity, writer};
+use trees::{ATTRS, fanned, identity, stderr_of, writer};
 
 use crate::trees;
 
@@ -1682,6 +1682,65 @@ fn both_changed_the_upstreams_group_wins_whole() {
         member_at(tmp.path(), lost, "s.db").unwrap(),
         [page(7), page(2)].concat(),
         "the fork's point stays in history"
+    );
+}
+
+/// A database group's collision is said and counted as a lines one is: the
+/// fork's whole transaction lost, one `tree Collision` line of kind
+/// `Opaque`, and one more `agentfs.takes.collided` for the volume and the
+/// root.
+#[test]
+fn a_groups_collision_is_said_and_counted() {
+    use agentfs_engine::telemetry;
+    use agentfs_engine::tree_actor::CollisionCounts;
+    use agentfs_engine::tree_actor::Took;
+    use agentfs_test_metrics::MetricReader;
+    use opentelemetry::InstrumentationScope;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, fork, fork_id) = root_and_fork(tmp.path());
+    let metrics = MetricReader::new();
+    let collisions = root.recording.actor().unwrap().collisions();
+    let counts: Arc<dyn Fn() -> CollisionCounts + Send + Sync> =
+        Arc::new(move || collisions.counts());
+    telemetry::observe_collisions(
+        &metrics.meter(InstrumentationScope::builder("agentfs").build()),
+        "test",
+        Arc::downgrade(&counts),
+    );
+    let db = fork.open_member("s.db");
+    fork.write("s.db", db, 0, &page(7));
+    fork.close("s.db", db);
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(5));
+    root.close("s.db", db);
+    root.settle();
+    let (took, said) = stderr_of(|| root.recording.take_next(ROOT).unwrap());
+    assert_eq!(took, Took::Taken);
+    root.settle();
+    let lost = text(
+        tmp.path(),
+        &["for-each-ref", "--format=%(objectname)", "refs/collisions"],
+    );
+    let lost = lost.lines().next().expect("a collision ref");
+    let lines: Vec<&str> = said
+        .lines()
+        .filter(|line| line.starts_with("tree Collision: "))
+        .collect();
+    assert_eq!(
+        lines,
+        [format!(
+            "tree Collision: tree=root from={fork_id} kept=refs/collisions/root/{lost} kinds=Opaque: \
+             the fork's save lost to the upstream's"
+        )],
+        "{said}"
+    );
+    assert_eq!(
+        metrics.sum(
+            "agentfs.takes.collided",
+            &[("volume", "test"), ("tree", "root")]
+        ),
+        Some(1)
     );
 }
 
