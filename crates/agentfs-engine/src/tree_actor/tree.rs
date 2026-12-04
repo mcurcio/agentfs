@@ -13,7 +13,9 @@ use git2::Oid;
 use super::history::format::keyed;
 use super::history::message::Envelope;
 use super::history::retired::Retired;
-use super::journal::{Change, PointGroup, PointMember, SaveOutcome, TakeRecord, TreeLocals};
+use super::journal::{
+    ApplyRecord, Change, PointGroup, PointMember, SaveOutcome, TakeRecord, TreeLocals,
+};
 use super::meta::Times;
 use super::recording::FileMap;
 use super::{Error, Result};
@@ -1086,11 +1088,14 @@ impl Shape {
                 }
                 Ok(())
             }
+            // Each entry is checked as it applies, on the shape the ones
+            // before it left: the call path tries the whole on a copy first.
             Change::Save { .. }
             | Change::Fork { .. }
             | Change::Rows
             | Change::Drop { .. }
-            | Change::Take { .. } => Ok(()),
+            | Change::Take { .. }
+            | Change::Apply { .. } => Ok(()),
         }
     }
 
@@ -1426,9 +1431,97 @@ impl Shape {
                 self.keys_of(object, &mut keys);
             }
             Change::Point { groups, .. } => self.point(groups, (step, at_ns), &mut keys),
+            Change::Apply { entries, .. } => {
+                self.apply_entries(entries, (step, at_ns), &mut keys)?
+            }
             Change::Save { .. } | Change::Fork { .. } | Change::Rows | Change::Drop { .. } => {}
         }
         Ok(keys)
+    }
+
+    /// An Apply step's entries, in order, each checked on the shape the
+    /// ones before it left: a remove as an unlink or an rmdir, a directory
+    /// as a mkdir or a chmod, a file as a replace (a link too). The `i`th
+    /// directory and file it makes are on its step's taken numbers.
+    fn apply_entries(
+        &mut self,
+        entries: &[ApplyRecord],
+        (step, at_ns): (EventNumber, u64),
+        keys: &mut BTreeSet<queue::Key>,
+    ) -> Result<()> {
+        let (mut dirs, mut files) = (0, 0);
+        for entry in entries {
+            match entry {
+                ApplyRecord::Remove { path } => match self.kind_at(path) {
+                    _ if path.is_empty() => return Err(Error::Name),
+                    Some(Kind::Dir) if self.is_empty_dir(path) => {
+                        self.remove_dir(path, at_ns, step);
+                        keys.insert(queue::Key::Name(path.clone()));
+                    }
+                    Some(Kind::Dir) => return Err(Error::NotEmpty),
+                    Some(_) => {
+                        let object = self
+                            .names
+                            .get(path.as_str())
+                            .copied()
+                            .ok_or(Error::NotFound)?;
+                        self.keys_of(object, keys);
+                        self.names.remove(path, step);
+                        self.object_changed(object, at_ns, step);
+                        self.dir_modified(parent_of(path), at_ns, step);
+                    }
+                    None => return Err(Error::NotFound),
+                },
+                ApplyRecord::Dir { path, meta } => match self.kind_at(path) {
+                    _ if meta.kind != Kind::Dir => return Err(Error::Format),
+                    Some(Kind::Dir) => {
+                        if let Some(state) = self.dirs.get_mut(path, step) {
+                            state.meta = *meta;
+                            state.times.changed(at_ns);
+                        }
+                        keys.insert(queue::Key::Name(path.clone()));
+                    }
+                    Some(_) => return Err(Error::Exists),
+                    None => {
+                        self.check_parent(path)?;
+                        let number = taken_number(Taken::Dir, step, dirs)?;
+                        dirs += 1;
+                        self.add_dir(path, number, *meta, at_ns, step);
+                        keys.insert(queue::Key::Name(path.clone()));
+                    }
+                },
+                ApplyRecord::File { path, meta, form } => {
+                    let object = match self.kind_at(path) {
+                        _ if meta.kind == Kind::Dir => return Err(Error::Format),
+                        Some(kind) if kind == meta.kind => {
+                            let object = self
+                                .names
+                                .get(path.as_str())
+                                .copied()
+                                .ok_or(Error::NotFound)?;
+                            if let Some(state) = self.objects.get_mut(object, step) {
+                                state.meta = *meta;
+                            }
+                            object
+                        }
+                        Some(Kind::Dir) => return Err(Error::IsADirectory),
+                        Some(_) => return Err(Error::Exists),
+                        None => {
+                            self.check_parent(path)?;
+                            let object = taken_number(Taken::File, step, files)?;
+                            files += 1;
+                            self.add_named(path, object, (*meta, *form), at_ns, step);
+                            object
+                        }
+                    };
+                    if let Some(state) = self.objects.get_mut(object, step) {
+                        state.times.modified(at_ns);
+                    }
+                    self.keys_of(object, keys);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A point: the group's members as `members` lists them. A member the

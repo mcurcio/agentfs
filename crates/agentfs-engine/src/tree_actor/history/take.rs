@@ -24,7 +24,7 @@ use agentfs_forms::Part;
 use agentfs_forms::keep::{FileValue, Stores};
 use agentfs_lines::{FileImage, Image};
 use agentfs_referee::queue;
-use agentfs_referee::{EventNumber, MergeFileIdentity, Value};
+use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, Value};
 
 /// A record's value in one commit, as [`LandedInto`] caches it: the commit, and the record (a
 /// file's identity, or none and a directory's path).
@@ -612,4 +612,64 @@ pub(in crate::tree_actor) fn decide_sync(
         sources,
         reads: BTreeSet::new(),
     })
+}
+
+/// Whether the file at `path` never crosses between two trees (a git lock,
+/// a temporary object: `agentfs_referee::crossing`), judged against a tree
+/// whose files and directories `has_file` and `has_dir` answer: the bare
+/// repositories are the directories holding a file `HEAD`, a directory
+/// `objects` and a directory `refs`, as the landing rules find them.
+pub(in crate::tree_actor) fn never_crosses(
+    path: &str,
+    has_file: impl Fn(&str) -> bool,
+    has_dir: impl Fn(&str) -> bool,
+) -> bool {
+    use agentfs_referee::crossing::{Crossing, crossing};
+    let joined = |dir: &str, name: &str| {
+        if dir.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    crossing(path, |dir| {
+        has_file(&joined(dir, "HEAD"))
+            && has_dir(&joined(dir, "objects"))
+            && has_dir(&joined(dir, "refs"))
+    }) == Crossing::Never
+}
+
+/// `snapshot` with every live file at a path that never crosses taken out,
+/// its name with it, and those files' paths: what a new fork's start holds
+/// of a commit (the owner's lock rule; docs/trees.md, "Forks").
+///
+/// # Errors
+///
+/// [`Error::Format`] for a name history that does not read.
+pub(in crate::tree_actor) fn without_never(
+    snapshot: &agentfs_referee::Snapshot,
+) -> Result<(agentfs_referee::Snapshot, Vec<String>)> {
+    let mut live = BTreeMap::new();
+    for id in snapshot.files.keys() {
+        if let Some(path) = snapshot
+            .names
+            .get(id)
+            .map(NameHistory::path)
+            .transpose()?
+            .flatten()
+        {
+            live.insert(path.to_owned(), *id);
+        }
+    }
+    let has_dir = |dir: &str| snapshot.dirs.contains_key(dir);
+    let mut out = snapshot.clone();
+    let mut locks = Vec::new();
+    for (path, id) in &live {
+        if never_crosses(path, |p| live.contains_key(p), has_dir) {
+            out.files.remove(id);
+            out.names.remove(id);
+            locks.push(path.clone());
+        }
+    }
+    Ok((out, locks))
 }

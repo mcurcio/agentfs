@@ -811,16 +811,23 @@ impl SessionGuard<'_> {
     /// for an entry the tree refuses (a `Group` until slice S5, a file over a
     /// directory the plan does not remove); [`Error::Untracked`]; a failed
     /// read of a blob or a failed record, which change nothing.
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S1a; its body lands with the slice"
-    )]
     pub fn apply(
         &mut self,
         plan: &crate::tree_actor::ApplyPlan,
         source: &agentfs_contracts::apply::Source,
     ) -> Result<PathStep<crate::tree_actor::Applied>> {
-        unimplemented!("M6 slice S1a: SessionGuard::apply")
+        let by = self.writes_as.as_ref().ok_or(Error::ReadOnly)?;
+        for entry in plan.entries() {
+            if let Some(pending) =
+                self.actor
+                    .pending_save(self.tree, entry.path().as_str(), self.retrying)
+            {
+                return Ok(PathStep::WaitFor(pending));
+            }
+        }
+        self.actor
+            .apply_plan(self.tree, plan, source, by)
+            .map(PathStep::Done)
     }
 
     /// A path `truncate(2)` of `path` to `size`: an open, its truncate and

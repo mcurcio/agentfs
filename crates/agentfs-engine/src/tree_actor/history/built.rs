@@ -362,6 +362,29 @@ impl BuiltSnapshot {
         TreeAt::of(&self.pointers, &self.objects, tree)
     }
 
+    /// Whether `commit` is on the root's line as built: the first-parent
+    /// chain of the root's head, its landing merges included and a fork's
+    /// own commits not (docs/trees.md, "Forks made at a commit"). The line
+    /// only grows, so a `true` stays true.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the store.
+    pub(in crate::tree_actor) fn on_root_line(
+        &self,
+        commit: Oid,
+    ) -> crate::tree_actor::Result<bool> {
+        let repo = self.repo();
+        let mut at = self.head(TreeId::Root);
+        while let Some(oid) = at {
+            if oid == commit {
+                return Ok(true);
+            }
+            at = repo.read_commit(oid)?.parents.first().copied();
+        }
+        Ok(false)
+    }
+
     /// `tree`'s queue as built: each entry's ref and commit, in queue order.
     pub(in crate::tree_actor) fn queue(&self, tree: TreeId) -> Vec<(String, Oid)> {
         self.pointers.under(&refs::queue(tree))

@@ -43,9 +43,9 @@ use crate::tree_actor::journal::durable::{Durability, RecordNo};
 use crate::tree_actor::journal::readback::CallReader;
 use crate::tree_actor::journal::segment::{FramePos, Relocations, Segment};
 use crate::tree_actor::journal::{
-    At, Change, Entry, Frame, PagePiece, PointMember, PointerChange, Record, RowRecord,
-    SaveOutcome, Tail, TakeHead, TakeRecord, Target, chunk_map, frame_at, link_map,
-    runs_from_frame, take_chunks,
+    ApplyRecord, At, Change, Entry, ForkStart, Frame, PagePiece, PointMember, PointerChange,
+    Record, RowRecord, SaveOutcome, Tail, TakeHead, TakeRecord, Target, chunk_map, chunk_maps,
+    frame_at, link_map, runs_from_frame, take_chunks,
 };
 use crate::tree_actor::pointers::Pointers;
 use crate::tree_actor::recording::file_map::{BaseFile, Source};
@@ -1273,7 +1273,7 @@ impl BuildState {
                 owner = true;
                 batch.moved.insert(id);
             }
-            Change::Fork { upstream } => {
+            Change::Fork { upstream, start } => {
                 let upstream = upstream.parse::<TreeId>()?;
                 let fork = TreeId::Fork(seq);
                 let mut t = self.tree(upstream)?.clone();
@@ -1303,8 +1303,94 @@ impl BuildState {
                     self.framed.insert((fork, object));
                 }
                 head = Some(self.head(upstream)?);
+                if let Some(start) = start {
+                    head = Some(self.fork_start(fork, upstream, seq, start, ctx, at_ns, batch)?);
+                }
                 batch.forked = true;
                 batch.moved.insert(fork);
+            }
+            Change::Apply {
+                tree,
+                entries,
+                lens,
+                chunks,
+                action,
+                source,
+            } => {
+                let id = tree.parse::<TreeId>()?;
+                let chunks = self.take_chunks(seq, *chunks)?;
+                let maps = chunk_maps(&chunks, lens, record.seq)?;
+                let t = self.tree_mut(id)?;
+                // Each file it removes ends its name before the shape
+                // forgets it; each file it saves over keeps its prior.
+                let mut removed = BTreeSet::new();
+                let mut existing = BTreeMap::new();
+                for entry in entries {
+                    match entry {
+                        ApplyRecord::Remove { path } => {
+                            if let Some(object) = t.names.get(path.as_str()).copied() {
+                                let identity = t.identity_of(object).ok_or(Error::Format)?;
+                                t.namespace
+                                    .get_mut(&identity)
+                                    .ok_or(Error::Format)?
+                                    .advance(event, None, None);
+                            }
+                            removed.insert(path.as_str());
+                        }
+                        ApplyRecord::File { path, meta, .. }
+                            if !removed.contains(path.as_str()) =>
+                        {
+                            if let Some(object) = t.names.get(path.as_str()).copied()
+                                && t.meta_of(object).is_some_and(|m| m.kind == meta.kind)
+                            {
+                                existing.insert(path.as_str(), object);
+                            }
+                        }
+                        ApplyRecord::File { .. } | ApplyRecord::Dir { .. } => {}
+                    }
+                }
+                let keys = t.shape.apply(change, event, at_ns)?;
+                let files = entries.iter().filter_map(|e| match e {
+                    ApplyRecord::File { path, .. } => Some(path),
+                    _ => None,
+                });
+                for (path, map) in files.zip(maps) {
+                    let object = *t.names.get(path.as_str()).ok_or_else(|| disagrees(seq))?;
+                    let form = t.form(object);
+                    let from = match existing.get(path.as_str()) {
+                        Some(before) => prior(
+                            form,
+                            t.files.get(before).ok_or_else(|| disagrees(seq))?,
+                            false,
+                        ),
+                        None => {
+                            let identity = t.identity_of(object).ok_or(Error::Format)?;
+                            t.namespace
+                                .insert(identity, NameHistory::created(event, path.clone()));
+                            Prior::Fresh
+                        }
+                    };
+                    let value = derive(ctx, form, event, from, &map, Changed::Unknown)?;
+                    t.files.insert(
+                        object,
+                        Arc::new(TreeFile {
+                            bytes: map.into(),
+                            value,
+                        }),
+                    );
+                    batch.files.insert((id, object));
+                }
+                let message = Message::Apply {
+                    action,
+                    by,
+                    tree: id,
+                    event,
+                    source,
+                }
+                .render(ctx.identity)?;
+                head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
+                owner = true;
+                batch.moved.insert(id);
             }
             Change::Take { tree, take } => {
                 let id = tree.parse::<TreeId>()?;
@@ -1707,6 +1793,51 @@ impl BuildState {
         }
     }
 
+    /// A fork's start ([`ForkStart`]): the copy of its upstream moved by
+    /// the start's take, as a take moves a tree, and its branch: the start's
+    /// commit (or the upstream's head), or one agentfs commit on it that
+    /// removes the files that never cross.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the record's parts, passed through"
+    )]
+    fn fork_start(
+        &mut self,
+        fork: TreeId,
+        upstream: TreeId,
+        seq: u64,
+        start: &ForkStart,
+        ctx: &Context<'_>,
+        at_ns: u64,
+        batch: &mut Batch<'_>,
+    ) -> Result<Parent> {
+        let change = Change::Take {
+            tree: fork.to_string(),
+            take: Box::new(start.take.clone()),
+        };
+        self.take(fork, seq, &start.take, &change, ctx, at_ns, batch)?;
+        let base = match &start.at {
+            Some(at) => Parent::Built(Oid::from_str(at).map_err(|_| Error::Format)?),
+            None => self.head(upstream)?,
+        };
+        // The fork's tree is the start's commit's whole, not edits of the
+        // upstream's head: its first commit writes it whole.
+        if start.at.is_some() {
+            self.whole.insert(fork);
+        }
+        if start.locks.is_empty() {
+            return Ok(base);
+        }
+        self.whole.insert(fork);
+        let message = Message::Sync {
+            service: ctx.service,
+            tree: fork,
+            event: EventNumber::new(seq),
+        }
+        .render(ctx.identity)?;
+        self.commit(fork, &[base], &BTreeSet::new(), &message, at_ns, batch)
+    }
+
     /// A take: its decided files and names laid over the tree, and its head.
     #[allow(
         clippy::too_many_arguments,
@@ -1832,7 +1963,6 @@ impl BuildState {
         }
         changed.extend(identities.into_iter().map(Key::File));
         changed.extend(take.dirs.iter().map(|(path, _)| Key::Name(path.clone())));
-        let parent = self.head(id)?;
         self.trees.insert(id, t);
         let head = match &take.head {
             TakeHead::Stay => None,
@@ -1841,6 +1971,7 @@ impl BuildState {
                 Some(Parent::Built(Oid::from_str(to).map_err(|_| Error::Format)?))
             }
             TakeHead::Landing { incoming } => {
+                let parent = self.head(id)?;
                 let incoming = Oid::from_str(incoming).map_err(|_| Error::Format)?;
                 let commit = ctx.repo.read_commit(incoming)?;
                 let landed = message::writer_at(&commit.message)?.ok_or(Error::Format)?;
@@ -1861,6 +1992,7 @@ impl BuildState {
                 )?)
             }
             TakeHead::Sync { target } => {
+                let parent = self.head(id)?;
                 let target = Oid::from_str(target).map_err(|_| Error::Format)?;
                 let message = Message::Sync {
                     service: ctx.service,

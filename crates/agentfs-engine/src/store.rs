@@ -310,21 +310,14 @@ impl ForkStore for TreeStore {
         })
     }
 
-    /// M6 slice S1a: the root's first-parent line as built, after a settle.
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S1a; its body lands with the slice"
-    )]
+    /// The root's first-parent line as built, after a settle
+    /// (`Recording::on_line`).
     fn on_line(&self, commit: CommitId) -> Result<bool, StoreError> {
-        unimplemented!("M6 slice S1a: ForkStore::on_line")
+        self.recording.on_line(commit).map_err(|e| store_error(&e))
     }
 
-    /// M6 slice S1a: `TreeActor::fork_at_with`, the fork's row as `create`
-    /// writes it, its key set and its launcher `created_by`.
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S1a; its body lands with the slice"
-    )]
+    /// `TreeActor::fork_at_with`: the fork's row as `create` writes it, its
+    /// key set, its launcher `created_by` and automatic landing.
     fn create_at(
         &mut self,
         key: ForkKey,
@@ -332,7 +325,36 @@ impl ForkStore for TreeStore {
         created_by: &LauncherId,
         at: &PodContext,
     ) -> Result<Audited<ForkFacts>, StoreError> {
-        unimplemented!("M6 slice S1a: ForkStore::create_at")
+        let by = Principal::Launcher(created_by.clone());
+        let base = git2::Oid::from_bytes(base.as_bytes())
+            .map_err(|e| StoreError::Refused(e.to_string()))?;
+        self.write_holding(TreeId::Root, |actor, now| {
+            let mut created = None;
+            actor.fork_at_with(base, |fork, _| {
+                let id = fork.fork().ok_or(tree_actor::Error::Format)?;
+                let facts = ForkFacts {
+                    fork: id,
+                    upstream: TreeId::Root,
+                    created_by: created_by.clone(),
+                    key: Some(key),
+                    settings: ForkSettings {
+                        landing: agentfs_contracts::trees::Landing::Automatic,
+                    },
+                    phase: ForkPhase::Open,
+                };
+                let audited = stamped(None, facts, &by, now)?;
+                let write = row_write(
+                    Chain::Trees(id),
+                    &audited,
+                    (FORK_CREATED, format!("{fork} of {}", TreeId::Root)),
+                    &by,
+                    at,
+                )?;
+                created = Some(audited);
+                Ok(vec![write])
+            })?;
+            created.ok_or(tree_actor::Error::Format)
+        })
     }
 
     fn end(

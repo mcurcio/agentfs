@@ -337,9 +337,32 @@ pub(super) enum Change {
         tree: String,
         path: String,
     },
-    /// A fork of `upstream`; fork id = this record's number.
+    /// A fork of `upstream`; fork id = this record's number. Without
+    /// `start`, its tree is the upstream's and its branch the upstream's
+    /// head. With one, its tree is the upstream's moved by the start's
+    /// take, whose bytes are in the [`Entry::Bytes`] records just before
+    /// it, as a take's are (docs/trees.md, "Forks").
     Fork {
         upstream: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<Box<ForkStart>>,
+    },
+    /// An integrator's change, one Apply step: every entry written, in
+    /// order, as one commit (docs/trees.md, "The Apply step"). Each file's
+    /// bytes are in the [`Entry::Bytes`] records just before it, laid end
+    /// to end in `entries`' order, `lens` long each. A file it writes where
+    /// one is keeps that object and identity, as a save; a new file is on
+    /// `taken_number(Taken::File, step, i)` and a new directory on
+    /// `taken_number(Taken::Dir, step, i)`, the `i`th of each it makes.
+    Apply {
+        tree: String,
+        entries: Vec<ApplyRecord>,
+        lens: Vec<u64>,
+        chunks: u64,
+        /// Its subject's word: `Restore`, or `Apply`.
+        action: String,
+        /// Its commit's `Agentfs-Source` trailer's value.
+        source: String,
     },
     /// Rows alone: no branch moves.
     Rows,
@@ -382,6 +405,45 @@ pub(super) enum Change {
         chunks: u64,
         /// Its form, Rules' answer for its name; skipped where it is
         /// [`Form::LINES`], so a lines file's record keeps its bytes.
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
+    },
+}
+
+/// Where a fork made at a commit starts ([`Change::Fork`]): the commit its
+/// branch starts at (`None`: its upstream's head), and the take that moves
+/// a copy of its upstream's tree to that commit's snapshot with every file
+/// at a path that never crosses (a git lock, a temporary object) left out.
+/// `locks` names those left out: with any, the fork's branch is one
+/// agentfs commit removing them on top of `at` (the owner's lock rule).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::tree_actor) struct ForkStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    pub take: TakeRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
+}
+
+impl ForkStart {
+    /// How many [`Entry::Bytes`] records just before its step hold its files.
+    pub(in crate::tree_actor) fn chunks(start: Option<&Self>) -> u64 {
+        start.map_or(0, |start| start.take.chunks)
+    }
+}
+
+/// One entry of an Apply step as its record holds it ([`Change::Apply`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::tree_actor) enum ApplyRecord {
+    /// The file, link or empty directory at `path` removed.
+    Remove { path: String },
+    /// A directory with `meta`: made where none is, set where one is.
+    Dir { path: String, meta: Meta },
+    /// A file or a link (by `meta`'s kind) with the next `lens` bytes:
+    /// saved where one of its kind is, made where none is, with `form`.
+    File {
+        path: String,
+        meta: Meta,
         #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
         form: Form,
     },
@@ -473,11 +535,15 @@ impl Change {
             Self::Take { tree, take } => (tree, take.lens.iter().sum()),
             Self::Point { tree, .. } => (tree, self.point_members().map(PointMember::copied).sum()),
             Self::Replace { tree, len, .. } => (tree, *len),
+            Self::Apply { tree, lens, .. } => (tree, lens.iter().sum()),
             Self::Save { tree, outcome, .. } => match outcome {
                 SaveOutcome::Saved { len, .. } => (tree, *len),
                 _ => (tree, 0),
             },
-            Self::Fork { upstream } => (upstream, 0),
+            Self::Fork { upstream, start } => (
+                upstream,
+                start.as_ref().map_or(0, |s| s.take.lens.iter().sum()),
+            ),
         };
         let tree = tree.parse().map_err(|_| Error::Format)?;
         Ok(Some((tree, bytes.saturating_add(STEP_LISTINGS))))

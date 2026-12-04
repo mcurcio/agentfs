@@ -29,6 +29,7 @@ mod forms_baseline;
 mod forms_stores;
 mod state_area;
 mod tree_actor;
+mod tree_apply;
 mod tree_clients;
 mod tree_dir_landing;
 mod tree_dirs;

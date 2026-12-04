@@ -12,7 +12,7 @@ use super::durable::RecordNo;
 use super::segment::FramePos;
 use super::{
     Change, Entry, Frame, OpenRecord, PointerChange, Record, RunHead, SaveOutcome, Switched, Tail,
-    Target, TreeLocals, chunk_map, take_chunks,
+    Target, TreeLocals, chunk_map, chunk_maps, take_chunks,
 };
 use crate::tree_actor::history::Objects;
 use crate::tree_actor::history::upstreams::Upstreams;
@@ -156,7 +156,7 @@ impl Folded {
                 }
                 self.saved_through.insert((open.tree, open.object), seq);
             }
-            Change::Fork { upstream } => {
+            Change::Fork { upstream, .. } => {
                 self.upstreams.add(seq, upstream.parse::<TreeId>()?);
             }
             Change::Drop { fork } => {
@@ -183,6 +183,7 @@ impl Folded {
             | Change::Unlink { .. }
             | Change::Take { .. }
             | Change::Replace { .. }
+            | Change::Apply { .. }
             | Change::Rows
             | Change::Mkdir { .. }
             | Change::Rmdir { .. }
@@ -392,7 +393,7 @@ impl Replay {
                     self.pages.remove(&(id, object));
                 }
             }
-            Change::Fork { upstream } => {
+            Change::Fork { upstream, start } => {
                 let mut fork = self
                     .trees
                     .get(&upstream.parse::<TreeId>()?)
@@ -401,7 +402,45 @@ impl Replay {
                 for object in fork.shape.anonymous.clone() {
                     fork.drop_object(object);
                 }
+                // A start moves the copy as a take moves a tree.
+                if let Some(start) = start {
+                    let chunks = take_chunks(&mut self.bytes, seq, start.take.chunks)?;
+                    let take = Change::Take {
+                        tree: TreeId::Fork(seq).to_string(),
+                        take: Box::new(start.take.clone()),
+                    };
+                    fork.shape.apply(&take, event, at_ns)?;
+                    if self.maps {
+                        for (object, map) in start.take.maps(&chunks, RecordNo::new(seq))? {
+                            fork.bytes.insert(object, map);
+                        }
+                    }
+                }
                 self.trees.insert(TreeId::Fork(seq), fork);
+            }
+            Change::Apply {
+                tree,
+                entries,
+                lens,
+                chunks,
+                ..
+            } => {
+                let chunks = take_chunks(&mut self.bytes, seq, *chunks)?;
+                let maps = if self.maps {
+                    chunk_maps(&chunks, lens, RecordNo::new(seq))?
+                } else {
+                    Vec::new()
+                };
+                let (_, t) = self.tree(tree)?;
+                t.shape.apply(change, event, at_ns)?;
+                let files = entries.iter().filter_map(|e| match e {
+                    super::ApplyRecord::File { path, .. } => Some(path),
+                    _ => None,
+                });
+                for (path, map) in files.zip(maps) {
+                    let object = *t.names.get(path.as_str()).ok_or(Error::Format)?;
+                    t.bytes.insert(object, map);
+                }
             }
             Change::Rows => {}
             Change::Drop { fork } => {
@@ -654,6 +693,8 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
                     change,
                     Change::Take { .. }
                         | Change::Replace { .. }
+                        | Change::Apply { .. }
+                        | Change::Fork { start: Some(_), .. }
                         | Change::Save {
                             outcome: SaveOutcome::Saved { .. },
                             ..

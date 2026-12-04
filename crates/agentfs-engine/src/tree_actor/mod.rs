@@ -1479,6 +1479,36 @@ impl TreeActor {
     where
         F: FnOnce(TreeId, RecordNo) -> Result<Vec<RowWrite>>,
     {
+        self.fork_from(upstream, None, rows)
+    }
+
+    /// One step: a fork of the root whose branch starts at `base`, a commit
+    /// the caller found on the root's line, its tree read as a take of
+    /// `base` reads it (the same object numbers and line versions), and the
+    /// rows `rows` builds, as [`TreeActor::fork_with`]. Its writer is
+    /// `agentfs`. The store adapter's alone (clippy.toml).
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeActor::fork_with`]; [`Error::NotFound`] for a `base` that
+    /// is no commit of history.
+    #[cfg_attr(feature = "test-util", visibility::make(pub))]
+    pub(crate) fn fork_at_with<F>(&mut self, base: Oid, rows: F) -> Result<TreeId>
+    where
+        F: FnOnce(TreeId, RecordNo) -> Result<Vec<RowWrite>>,
+    {
+        self.fork_from(TreeId::Root, Some(base), rows)
+    }
+
+    /// [`TreeActor::fork_with`] at `at`, or at the upstream's saved head.
+    /// Either way no file at a path that never crosses (a git lock, a
+    /// temporary object) is in the fork's tree: with one at its start, the
+    /// fork's branch is one agentfs commit removing it (the owner's lock
+    /// rule; docs/trees.md, "Forks").
+    fn fork_from<F>(&mut self, upstream: TreeId, at: Option<Oid>, rows: F) -> Result<TreeId>
+    where
+        F: FnOnce(TreeId, RecordNo) -> Result<Vec<RowWrite>>,
+    {
         let _kind = stages::section(stages::Hold::ForkCopy);
         self.tree(upstream)?;
         if !upstream.is_root() {
@@ -1490,31 +1520,75 @@ impl TreeActor {
                 self.point_here(start)?;
             }
         }
-        let seq = self.next;
+        let decided = self.fork_start(upstream, at)?;
+        let chunks = decided.as_ref().map_or(0, |d| d.take.chunks);
+        // The start's chunk records come first: the step's number, which
+        // is the fork's, is after them.
+        let seq = self.next + chunks;
         let fork = TreeId::Fork(seq);
+        let event = EventNumber::new(seq);
+        let (start, bytes) = match decided {
+            Some(decided) => {
+                let held = history::objects_of(&self.tree(upstream)?.shape)?;
+                let take = decided
+                    .take
+                    .numbered(event, &held, &mut || self.mint_member())?;
+                let start = journal::ForkStart {
+                    at: decided.at.map(|at| at.to_string()),
+                    take,
+                    locks: decided.locks,
+                };
+                (Some(Box::new(start)), Some(decided.bytes))
+            }
+            None => (None, None),
+        };
         let rows = rows(fork, RecordNo::new(seq))?;
-        let head = self
+        let upstream_head = self
             .pointers
             .get(&refs::branch(upstream))
             .ok_or(Error::Format)?;
+        let head = match &start {
+            Some(start) if !start.locks.is_empty() => Target::Step(RecordNo::new(seq)),
+            Some(start) => start.at.clone().map_or(upstream_head, Target::Oid),
+            None => upstream_head,
+        };
         let pointers = vec![PointerChange {
             name: refs::branch(fork),
             new: Some(head),
             old: None,
         }];
+        let mut tree = self.tree(upstream)?.clone();
+        for object in tree.shape.anonymous.clone() {
+            tree.drop_object(object);
+        }
+        let start_take = start.as_ref().map(|start| Change::Take {
+            tree: fork.to_string(),
+            take: Box::new(start.take.clone()),
+        });
+        // The start's transition, tried before the record.
+        if let Some(change) = &start_take {
+            tree.shape.clone().apply(change, event, 0)?;
+        }
         let by = self.agentfs();
         self.areas.copy_area(upstream, fork)?;
+        let mut none = std::iter::empty();
+        let mut chunked = bytes.as_ref().map(|b| b.chunks());
+        let chunks: Chunks<'_> = match chunked.as_mut() {
+            Some(chunks) => chunks,
+            None => &mut none,
+        };
         let recorded = self.record(
             by,
             Change::Fork {
                 upstream: upstream.to_string(),
+                start,
             },
             pointers,
-            (&mut std::iter::empty(), &[]),
+            (chunks, &[]),
             rows,
         );
-        let recorded = match recorded {
-            Ok((recorded, _, _)) => recorded,
+        let (recorded, tails) = match recorded {
+            Ok((recorded, tails, _)) => (recorded, tails),
             Err(e) => {
                 if let Err(removed) = self.areas.remove(fork) {
                     eprintln!("tree AreaRemoveFailed: {fork}: {removed}");
@@ -1526,9 +1600,14 @@ impl TreeActor {
             return Err(Error::Format);
         }
         self.upstreams.add(seq, upstream);
-        let mut tree = self.tree(upstream)?.clone();
-        for object in tree.shape.anonymous.clone() {
-            tree.drop_object(object);
+        if let Some(change) = &start_take {
+            let at_ns = self.last_at_ns;
+            Self::apply_shape(&mut self.stopped, &mut tree, change, seq, at_ns);
+            if let Change::Take { take, .. } = change {
+                for (object, map) in take.maps(&tails, RecordNo::new(seq))? {
+                    tree.bytes.insert(object, map);
+                }
+            }
         }
         self.trees.insert(fork, tree);
         self.after_step();
@@ -1843,6 +1922,8 @@ impl TreeActor {
         // A take's step, and a save's, comes after its chunk records.
         let ahead = match &change {
             Change::Take { take, .. } => take.chunks,
+            Change::Apply { chunks, .. } => *chunks,
+            Change::Fork { start, .. } => journal::ForkStart::chunks(start.as_deref()),
             Change::Save {
                 outcome: SaveOutcome::Saved { chunks, .. },
                 ..

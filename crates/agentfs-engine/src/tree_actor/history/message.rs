@@ -24,6 +24,9 @@ const POD_UID: &str = "Agentfs-Pod-Uid: ";
 const NODE: &str = "Agentfs-Node: ";
 const OPEN: &str = "Agentfs-Open: ";
 const COLLISIONS: &str = "Agentfs-Collisions: ";
+/// An integrator's change: who it is for and what it does (a restore's
+/// commit and scope, a revert's commit, a patch's number and tip).
+const SOURCE: &str = "Agentfs-Source: ";
 /// A direct save history could not check (`super::verify`): its layout's
 /// and the builder's replay's fingerprints, and the builder.
 const UNVERIFIED: &str = "Agentfs-Unverified: ";
@@ -90,6 +93,15 @@ pub(in crate::tree_actor) enum Message<'a> {
         event: EventNumber,
         open: Option<u64>,
         unverified: Option<&'a Flag>,
+    },
+    /// An integrator's change, one Apply step: "{action} by {writer}", `Agentfs-Cause: Direct`,
+    /// and `Agentfs-Source` after the format.
+    Apply {
+        action: &'a str,
+        by: &'a WriterAt,
+        tree: TreeId,
+        event: EventNumber,
+        source: &'a str,
     },
     /// "Landing by {writer}": `landed` is the queued commit's writer and pod context, read by
     /// [`writer_at`] (git-model §3). `Agentfs-Collisions` when any.
@@ -164,6 +176,20 @@ impl Message<'_> {
                 *tree,
                 Some(*event),
             ),
+            Self::Apply {
+                action,
+                by,
+                tree,
+                event,
+                ..
+            } => (
+                format!("{action} by {}", by.writer),
+                &by.writer,
+                &by.at,
+                DIRECT,
+                *tree,
+                Some(*event),
+            ),
             Self::Landing {
                 landed,
                 tree,
@@ -206,6 +232,7 @@ impl Message<'_> {
             Self::Direct {
                 open: Some(open), ..
             } => message.push_str(&format!("{OPEN}{open}\n")),
+            Self::Apply { source, .. } => message.push_str(&format!("{SOURCE}{source}\n")),
             Self::Landing { collisions, .. } if !collisions.is_empty() => message.push_str(
                 &format!("{COLLISIONS}{}\n", serde_json::to_string(collisions)?),
             ),
