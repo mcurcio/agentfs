@@ -237,16 +237,29 @@ fn end_fork_refuses_an_unknown_key() {
     assert_ne!(domains.keyed(&key("pvc-1")), Some((fork, ForkPhase::Open)));
 }
 
-/// A fork's change reaches its upstream only through the takes the caller
-/// runs: the service runs no take worker (docs/library/service.md,
-/// "Reading history and landing forks"). The loop is the one that page
-/// gives.
+/// A fork's change lands in its upstream with only the library running: the
+/// staged volume's own take worker lands it (docs/library/service.md,
+/// "Reading history and landing forks"), and its observer hears `Landed`
+/// after the changed files, on the worker's thread.
 #[test]
-fn a_forks_change_lands_through_the_callers_take_loop() {
-    use agentfs_engine::tree_actor::Progress;
+fn a_forks_change_lands_with_only_the_library_running() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_service::TakeEvent;
 
     let dir = volume();
     let mut domains = stage(dir.path()).unwrap();
+    let (heard, events) = mpsc::channel();
+    let heard = Mutex::new(heard);
+    domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
+        let said = match event {
+            TakeEvent::Changed(changed) => format!("changed {}", changed.len()),
+            TakeEvent::Landed => "landed".to_owned(),
+            TakeEvent::Failed => "failed".to_owned(),
+        };
+        let _ = heard.lock().unwrap().send(said);
+    }));
     let automatic = ForkSettings {
         landing: Landing::Automatic,
     };
@@ -285,32 +298,34 @@ fn a_forks_change_lands_through_the_callers_take_loop() {
     };
     session.close(handle).unwrap();
     let root = domains.sessions().session(reader.session).unwrap();
-    let recording = domains.sessions().recording().clone();
-    recording.settle().unwrap();
-    domains.settle();
+    // The worker's events, each take's landing heard after the files it
+    // changed, until the root shows the fork's file. The bound only fails a
+    // test whose worker never takes: nothing waits on it.
+    let shows = || root.lock().unwrap().read("forked.txt").ok();
+    let mut said = Vec::new();
+    while shows().as_deref() != Some(b"from the fork\n".as_slice()) {
+        let event = events
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("no take landed the fork's change ({e}): {said:?}"));
+        said.push(event);
+    }
+    // The last take's `Landed` may follow the read that showed it.
     assert!(
-        root.lock().unwrap().read("forked.txt").is_err(),
-        "nothing lands before a take"
+        said.first().is_some_and(|e| e.starts_with("changed")),
+        "{said:?}"
     );
-
-    let mut epoch = 0;
-    let mut landed = 0;
-    loop {
-        match recording.progress().unwrap() {
-            Progress::Landed => {
-                landed += 1;
-                recording.drain_changed().unwrap();
-                domains.settle();
-            }
-            Progress::Empty => break,
-            Progress::Failed => panic!("a take failed"),
-            Progress::Waiting => epoch = recording.wait_for_work(epoch),
+    for (i, event) in said.iter().enumerate() {
+        let next = said.get(i + 1).map(String::as_str);
+        if event.starts_with("changed") {
+            assert!(matches!(next, Some("landed") | None), "{said:?}");
         }
     }
-    assert!(landed > 0);
+    // The landing let nothing go that the caller must settle by hand: a
+    // drain releases with the worker's landing settled on this thread.
+    domains.settle();
     assert_eq!(
-        root.lock().unwrap().read("forked.txt").unwrap(),
-        b"from the fork\n"
+        domains.unstage(&[writer.client, reader.client]),
+        Unstaged::Draining
     );
 }
 
@@ -363,4 +378,357 @@ fn the_engine_pages_directory_example_runs_through_a_session()
     // To here.
     assert!(g.read("tools/run.sh").is_ok());
     Ok(())
+}
+
+/// A fork's landing in the root, held: the root's save of `a.txt` is left
+/// open across the fork's save, so the landing, which writes `a.txt`, waits
+/// for it (a take never lands where a write-open holds a key it writes:
+/// docs/trees.md, "Takes"). Answers the fork, its writer, and the root's
+/// session and open handle: closing it lets the landing go.
+fn a_held_landing(
+    domains: &mut Domains,
+) -> (
+    TreeId,
+    agentfs_contracts::clients::Binding,
+    agentfs_engine::session::TreeSession,
+    u64,
+) {
+    let file = Attrs {
+        perm: Perm::from_mode(0o644),
+        owner: FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    let root_writer = domains
+        .bind(
+            TreeId::Root,
+            label("root"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let root = domains.sessions().session(root_writer.session).unwrap();
+    let base = root
+        .lock()
+        .unwrap()
+        .write_open("a.txt", Some(file))
+        .unwrap();
+    root.lock()
+        .unwrap()
+        .write(base, 0, b"base\n", false)
+        .unwrap();
+    root.close(base).unwrap();
+    let fork = domains
+        .fork(
+            TreeId::Root,
+            Some(key("pvc-1")),
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+        )
+        .unwrap();
+    let held = root.lock().unwrap().write_open("a.txt", None).unwrap();
+    root.lock()
+        .unwrap()
+        .write(held, 0, b"root\n", false)
+        .unwrap();
+    let writer = domains
+        .bind(
+            fork,
+            label("fork"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let session = domains.sessions().session(writer.session).unwrap();
+    let h = session.lock().unwrap().write_open("a.txt", None).unwrap();
+    session
+        .lock()
+        .unwrap()
+        .write(h, 0, b"fork\n", false)
+        .unwrap();
+    session.close(h).unwrap();
+    (fork, writer, root, held)
+}
+
+/// `observe_takes` settles the domains as it installs the observer: a
+/// landing the worker made before then, which no one settled, lets its
+/// ended fork go then (docs/library/service.md, "Reading history and
+/// landing forks").
+#[test]
+fn a_landing_before_the_observer_is_settled_as_it_is_installed() {
+    use std::sync::Arc;
+
+    let dir = volume();
+    let mut domains = stage(dir.path()).unwrap();
+    let (fork, writer, root, held) = a_held_landing(&mut domains);
+    domains.detach_all(&[writer.client]);
+    domains.end_keyed(&key("pvc-1")).unwrap();
+    assert_eq!(
+        domains.keyed(&key("pvc-1")),
+        Some((fork, ForkPhase::Ended)),
+        "its landing is queued"
+    );
+    root.close(held).unwrap();
+    // The worker's landing, with no observer: on the volume's built events.
+    let recording = domains.sessions().recording().clone();
+    let mut epoch = 0;
+    while recording.actor().unwrap().queued().contains(&TreeId::Root) {
+        epoch = recording.wait_for_work(epoch);
+    }
+    assert_eq!(
+        domains.keyed(&key("pvc-1")),
+        Some((fork, ForkPhase::Ended)),
+        "nothing settled the landing"
+    );
+    domains.observe_takes(Arc::new(|_| {}));
+    assert_eq!(
+        domains.keyed(&key("pvc-1")),
+        Some((fork, ForkPhase::Dropped))
+    );
+}
+
+/// A volume whose operator settings mirror it to a bare repository beside it
+/// (`origin`), so the stop's `stop_mirrors` prints a `final push:` line.
+fn mirrored_volume() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    let made = std::process::Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let include = dir.path().join("settings.conf");
+    std::fs::write(
+        &include,
+        format!("[remote \"origin\"]\n\turl = {}\n", remote.display()),
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    init(&state, spec(), &launcher(), std::slice::from_ref(&include)).unwrap();
+    dir
+}
+
+/// Writes, as it is dropped, the thread it was dropped on: what the stop
+/// test reads to see when, and where, the take observer went.
+struct Witness;
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let thread = std::thread::current();
+        eprintln!(
+            "take observer dropped on {}",
+            thread.name().unwrap_or("an unnamed thread")
+        );
+    }
+}
+
+/// The stop's `stop_mirrors` stops the take worker and joins it before the
+/// mirrors' last push: no take is made after it, so none appends a record
+/// after the stop's build. The worker is held inside its observer until the
+/// stop wakes it, so the stop must wait for it: the observer, which the stop
+/// drops once the worker is joined, goes on the stopping thread and before
+/// the `final push:` line. A fork's save after the stop stays queued for
+/// whoever takes it. Run in a child, whose output is read in order.
+#[test]
+fn the_stop_ends_the_take_worker_before_its_last_push() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_engine::tree_actor::Progress;
+    use agentfs_service::TakeEvent;
+
+    const NAME: &str = "the_stop_ends_the_take_worker_before_its_last_push";
+    if let Some(output) = in_child(NAME, &[]) {
+        let dropped = output
+            .find("take observer dropped on ")
+            .unwrap_or_else(|| panic!("the observer was never dropped: {output}"));
+        let pushed = output
+            .find("final push: origin: ")
+            .unwrap_or_else(|| panic!("no final push line: {output}"));
+        assert!(
+            dropped < pushed,
+            "the take worker ended after the mirrors' stop: {output}"
+        );
+        assert!(
+            !output.contains("take observer dropped on tree-takes"),
+            "the stop returned before the worker ended: {output}"
+        );
+        return;
+    }
+    let dir = mirrored_volume();
+    let mut domains = stage(&dir.path().join("state")).unwrap();
+    let recording = domains.sessions().recording().clone();
+    let (inside, entered) = mpsc::channel();
+    let (epoch, read) = mpsc::channel::<u64>();
+    let first = Mutex::new(Some((inside, read)));
+    let witness = Witness;
+    let waking = Arc::clone(&recording);
+    domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
+        let _witness = &witness;
+        if event != TakeEvent::Landed {
+            return;
+        }
+        let first = first.lock().unwrap().take();
+        if let Some((inside, read)) = first {
+            // Held until the next event: with every record built, the
+            // stop's wake.
+            inside.send(()).unwrap();
+            let seen = read.recv().unwrap();
+            waking.wait_for_work(seen);
+        }
+    }));
+    let (_, writer, root, open) = a_held_landing(&mut domains);
+    root.close(open).unwrap();
+    // The bound only fails a test whose worker never takes: nothing waits
+    // on it.
+    entered
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the worker landed the fork's save");
+    recording.settle().unwrap();
+    // The epoch now: no wait.
+    epoch
+        .send(recording.wait_for_event_or(u64::MAX, Duration::ZERO))
+        .unwrap();
+    domains.stop_mirrors(Duration::ZERO);
+    let fork = domains.sessions().session(writer.session).unwrap();
+    let h = fork.lock().unwrap().write_open("a.txt", None).unwrap();
+    fork.lock().unwrap().write(h, 0, b"again\n", false).unwrap();
+    fork.close(h).unwrap();
+    recording.settle().unwrap();
+    let queued = recording.actor().unwrap().queued();
+    assert!(
+        queued.contains(&TreeId::Root),
+        "no take after the stop: {queued:?}"
+    );
+    assert_eq!(recording.progress().unwrap(), Progress::Landed);
+}
+
+/// This test run again in a child process with `env` set (a failpoints
+/// build's `AGENTFS_FAILPOINTS` or `AGENTFS_TAKE_GATE`), its stdout and
+/// stderr captured as one stream, in the order they were written: `None` in
+/// the child, which runs the scenario.
+fn in_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) -> Option<String> {
+    const CHILD: &str = "AGENTFS_VOLUME_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return None;
+    }
+    let output = tempfile::tempfile().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .envs(env.iter().copied())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output.try_clone().unwrap())
+        .status()
+        .unwrap();
+    let mut text = String::new();
+    let mut output = output;
+    std::io::Seek::rewind(&mut output).unwrap();
+    std::io::Read::read_to_string(&mut output, &mut text).unwrap();
+    assert!(status.success(), "{text}");
+    Some(text)
+}
+
+/// A take that fails tells the observer `Failed`, and the settle it asks
+/// for releases the drain with the failing tree's entry still queued (owner,
+/// 2026-12-01: "Don't wait indefinitely"; docs/trees.md, "Volume
+/// lifecycle"): the drain is judged again there, not only at the next
+/// landing, which never comes.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_take_settles_the_drain() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_service::TakeEvent;
+
+    const NAME: &str = "a_failed_take_settles_the_drain";
+    let failpoints = std::ffi::OsStr::new("tree.take_decide=error@*");
+    if let Some(stderr) = in_child(NAME, &[("AGENTFS_FAILPOINTS", failpoints)]) {
+        assert!(stderr.contains("tree TakeFailed: tree=root"), "{stderr}");
+        return;
+    }
+    let dir = volume();
+    let mut domains = stage(dir.path()).unwrap();
+    let (heard, events) = mpsc::channel();
+    let heard = Mutex::new(heard);
+    domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
+        if event == TakeEvent::Failed {
+            let _ = heard.lock().unwrap().send(());
+        }
+    }));
+    let (_, writer, root, held) = a_held_landing(&mut domains);
+    root.close(held).unwrap();
+    assert_eq!(domains.unstage(&[writer.client]), Unstaged::Draining);
+    // The bound only fails a test whose worker never says `Failed`: nothing
+    // waits on it.
+    while !domains.released() {
+        events
+            .recv_timeout(Duration::from_secs(60))
+            .expect("no failed take settled the drain");
+        domains.settle();
+    }
+    let queued = domains.sessions().recording().actor().unwrap().queued();
+    assert!(
+        queued.contains(&TreeId::Root),
+        "the failing entry stays queued: {queued:?}"
+    );
+}
+
+/// A test's take gate (`AGENTFS_TAKE_GATE`) whose fifo fails (a line that
+/// is not UTF-8) ends with a `tree TakeGateFailed` line, and the worker
+/// takes on its own from then: a fork's change still lands, so no drain
+/// waits for a gate that is gone.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_take_gate_leaves_the_worker_taking() {
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_service::TakeEvent;
+
+    const NAME: &str = "a_failed_take_gate_leaves_the_worker_taking";
+    const GATE: &str = "AGENTFS_VOLUME_TEST_GATE";
+    if std::env::var_os(GATE).is_none() {
+        let gate = tempfile::tempdir().unwrap();
+        for fifo in ["go", "took"] {
+            let made = std::process::Command::new("mkfifo")
+                .arg(gate.path().join(fifo))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let dir = gate.path().as_os_str();
+        let stderr = in_child(NAME, &[("AGENTFS_TAKE_GATE", dir), (GATE, dir)]).unwrap();
+        assert!(stderr.contains("tree TakeGateFailed: "), "{stderr}");
+        return;
+    }
+    // Read and write, as the gate opens it: the write never blocks.
+    let gate = std::path::PathBuf::from(std::env::var_os(GATE).unwrap());
+    let mut go = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate.join("go"))
+        .unwrap();
+    go.write_all(b"\xff\n").unwrap();
+    let dir = volume();
+    let mut domains = stage(dir.path()).unwrap();
+    let (heard, events) = mpsc::channel();
+    let heard = Mutex::new(heard);
+    domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
+        if event == TakeEvent::Landed {
+            let _ = heard.lock().unwrap().send(());
+        }
+    }));
+    let (_, _, root, held) = a_held_landing(&mut domains);
+    root.close(held).unwrap();
+    // The bound only fails a test whose worker never takes: nothing waits
+    // on it.
+    events
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the worker took nothing after its gate failed");
 }

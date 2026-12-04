@@ -1,7 +1,8 @@
 //! One tree volume, composed: the Volume, Trees and Clients domains wired
 //! onto the engine's store as one launcher, the one queue that hands each
 //! domain event to its consumers after the call that caused it returns, and
-//! the drain at a stop until Volume releases the volume, and its mirrors:
+//! the drain at a stop until Volume releases the volume, its take worker
+//! (the takes that land each fork in its upstream and sync it), and its mirrors:
 //! one thread per remote the operator settings mirror, each driving the
 //! Replication domain's `Mirror` over the transport's `GitRemote`. It is the one place
 //! a volume is composed: the `agentfs` binary serves its views on it, and a
@@ -17,8 +18,10 @@ mod events;
 mod launch;
 mod mirrors;
 mod shared;
+mod takes;
 
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
 pub use self::launch::{Launcher, end_fork, init};
 pub use self::mirrors::{CredentialUnderView, MirrorStatus, credentials_under};
+pub use self::takes::{TakeEvent, TakeObserver};

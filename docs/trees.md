@@ -172,6 +172,32 @@ it runs is sent on to it as SIGTERM, and the drain starts. A command that cannot
 start (not found) drains the volume and exits 127. A migration copies files in
 this way, through the view, with no wait for the mount to appear.
 
+A process the command leaves behind (one it started in the background) is
+left alone: the mount neither kills it nor times it out. While it keeps a
+file, or its working directory, in a view, that view stays busy, and `mount`
+waits for it to let go before the drain ends and `mount` exits. To find it:
+while the views are mounted, `fuser -vm ROOT` or `lsof ROOT` lists every
+process using one. Once the drain has begun, each view is lazily unmounted
+and ROOT no longer names it, so look for its device instead: note it while
+it is mounted with `findmnt -no MAJ:MIN ROOT` (for example `0:41`), then
+`lsof -n | awk '$6 == "0,41"'` lists the processes still holding files
+there. Ending that process ends the wait.
+
+Once the drain has begun, such a process records nothing more. Its view's
+client is detached, so a file it creates or writes through the view, by a
+path relative to a working directory in it included, answers `EROFS`. Its
+view is lazily unmounted, so ROOT names the bare mount point again: a file
+it writes by ROOT's path lands in that directory, outside every view, and
+is never recorded. The next `mount` at ROOT then refuses to start, `the
+mount point ROOT is not empty: files in it would be hidden by the mount and
+never recorded ...; move them out first`, and exits 1. With
+`--seal-mountpoint` ([restarting](#restarting-after-a-crash)) the bare
+mount point is root's with mode 0000, so a non-root process's write there
+answers `EACCES` instead. An operator who meets the refusal moves the files
+out of ROOT, and writes any that should be recorded through a view of the
+next mount. To keep it from happening, have COMMAND end or wait for what it
+starts in the background before it exits.
+
 ### Restarting after a crash
 
 A killed mount leaves each view's mount point a stale agentfs mount: every call on
@@ -284,7 +310,11 @@ A save's writer is its client (below), `<label>#<n>@<launcher>/<tree>`, for exam
 mount it came through. The
 journal keeps both with each write-open, so a save recovery makes after a crash
 names the writer that opened the file and where it ran, not the restarted process.
-A landing merge's subject is `Landing by <writer>`, and its writer and pod trailers
+A save's subject names its step and its writer: `Create by <writer>` for a
+new file or a hard link (a new file's commit holds it empty), `Direct by
+<writer>` for a write-open's close, `Rename by <writer>`, `Unlink by
+<writer>`, and the directory steps below ([what a commit
+holds](#what-a-commit-holds)). A landing merge's subject is `Landing by <writer>`, and its writer and pod trailers
 are those of the save it lands. A sync, the Root commit and every event `agentfs`
 causes (a drop, a claim's release, an end or a release the domains judge) are
 `agentfs`'s, with the pod context of the process that serves the volume; an event a
@@ -716,8 +746,8 @@ repository. Merge identity is separate from an open object's identity.
 
 History trails the files: `Recording::settle` (through
 `Domains::sessions().recording()`) waits until every save begun before it is
-built, so call it before reading Git. The service runs no take worker: a
-consumer that serves forks runs the takes ([reading history and landing
+built, so call it before reading Git. A staged volume's take worker lands
+its forks with nothing else running ([reading history and landing
 forks](library/service.md#reading-history-and-landing-forks)).
 
 Under the service, `agentfs_engine::tree_actor::TreeActor` holds the state
@@ -1354,7 +1384,7 @@ the private checkouts copied, the checked-out files' maps rebased onto them
   held back by this limit. The actor reports every tree's overlay as it releases its lock, so the
   gate sees it grow at each step and shrink at each rebuild, without a timer.
   A known open item: the actor's rebuild at a built event runs only when a
-  host's take worker calls in (`Recording::progress`) or at the volume's next
+  volume's take worker calls in (`Recording::progress`) or at the volume's next
   step. While a tree's calls wait here there may be no step, so a take worker
   busy in a long take keeps them waiting after history has caught up: one
   `create` run with a fork view held a call 310 s. The waiting-primitive work
@@ -1454,8 +1484,9 @@ a call to a file map.
 
 ## Takes
 
-A tree's queue entries are taken one at a time per volume, by the view's worker or
-by `take_next`. Each take runs in three parts:
+A tree's queue entries are taken one at a time per volume, by the staged
+volume's take worker ([the service](library/service.md#reading-history-and-landing-forks))
+or by `take_next`. Each take runs in three parts:
 
 1. Under the actor's lock: pending closes in the tree save first, then the take
    reads its inputs: the keys the tree's write-opens hold, the last step that moved
@@ -1492,6 +1523,21 @@ attempt: the metrics file's `failed_takes` and `failing_takes`, and
 its queue (a landing, or its fork dropped). The runbook is [recording
 failures](runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing).
 
+A fork's steps land one entry at a time, each in its own take. A file
+created in a fork is two steps, its create and its close, so its upstream
+shows it empty from the take that lands the create until the take that
+lands its bytes, a state the fork's reader saw only while the file was
+open. A landing that fast-forwards takes the fork's commits themselves, so
+the upstream's history then holds the fork's `Create by <writer>` and
+`Direct by <writer>` commits, its writer named as in the fork
+(`fork-client#4@cli/fork/2`); one that does not is a `Landing by <writer>`
+merge ([volume identity and trailers](#volume-identity-and-trailers)).
+
+Takes run one at a time per volume: `take_next` called beside the take
+worker waits for the take in progress, then decides on what it left. A
+fork dropped while its take runs (its upstream's settle drops it on another
+thread) leaves an empty take, not a failed one: its queue went with it.
+
 A landed take read nothing of its tree that changed after its decision, so it decides
 what a take made in one step at its land would. A sync reads its upstream's head as
 of its decision, as a sync taken then would; the upstream's later saves queue later
@@ -1499,6 +1545,30 @@ entries. A fork's entries are planned once per take: each is a sync marker, and 
 takes the first or none. The worker wakes on built and failed events,
 never a timer. A take whose files change faster than the builder's lag plus its
 decision waits until they stop.
+
+### Collisions
+
+A landing that decides a collision drops part or all of the fork's save: a
+line, a name or an entry the upstream changed too, or a database group's
+whole transaction when both changed the group (`Opaque`,
+[members and points](#members-and-points)). The fork's commit stays under
+`refs/collisions/<tree>/<loser>` and the landing commit names each decision
+in its `Agentfs-Collisions` trailer ([what a commit
+holds](#what-a-commit-holds)). Where the take lands it, the engine also writes
+one line to stderr:
+
+```text
+tree Collision: tree=root from=fork/3 kept=refs/collisions/root/<loser> kinds=Line: the fork's save lost to the upstream's
+```
+
+`kinds` lists the decisions' kinds once each (`Line`, `Name`, `Whole`,
+`Opaque`, `Entry`). It also counts the landing in `agentfs.takes.collided`,
+by `volume` and the `tree` it landed in ([telemetry](telemetry.md)), once
+the binary or the library's consumer has registered it
+(`agentfs::engine::telemetry::observe_collisions`, which `mount` and `host`
+call; how a consumer registers it: [the engine's
+telemetry](library/engine.md#telemetry)). Read the lost version with
+`git --git-dir <state>/history.git log -p -1 refs/collisions/<tree>/<loser>`.
 
 ## The view
 
@@ -1539,7 +1609,7 @@ no lock owner is a page fill and a write with `FUSE_WRITE_CACHE` is a page write
 open. One thread answers requests in order; a `FLUSH` is answered at once, a `RELEASE` once its close is begun
 (its save lands on the view's save worker, [pending saves](#pending-saves)), and an `FSYNC`, FSYNCDIR or `O_SYNC`
 write from the journal's waiter thread once its records are durable. An `UNLINK`, a rename onto a file or a path
-truncate of a file with a pending save is answered from the save worker once the saves of it begun before the call have landed. The queue worker takes one entry at a time, releasing the actor between takes,
+truncate of a file with a pending save is answered from the save worker once the saves of it begun before the call have landed. The take worker takes one entry at a time, releasing the actor between takes,
 and drops the kernel's pages of files a take changed. A file open for writing
 holds back that fork's syncs from its upstream until it closes; no alarm is raised
 for a waiting open. See [library/filesystem.md](library/filesystem.md).

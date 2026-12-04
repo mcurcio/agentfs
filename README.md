@@ -32,30 +32,24 @@ sees git. Every change is journaled before the call returns and becomes
 a commit on a git branch. The history lives outside the mount, where the
 workload cannot see or change it. The sidecar, the Docker examples, the
 CLI and the CSI driver run agentfs's tree views, which also push the
-history to git remotes. Applying patches queued from outside, `restore`
-and `revert` are built on its older recording engine, which no launcher
-runs, and not yet on tree views.
+history to git remotes, and give a workload forks whose changes land back
+in the root.
 
 ## Why
 
 Some programs change their own files at runtime: an AI agent editing its
 prompts, skills and configuration is one example, a service that rewrites
-its own settings is another. You want three things from such a directory:
+its own settings is another. You want two things from such a directory:
 
 - **A complete record.** Every change, from any process, on record, so a
   mistake can be found and undone.
 - **Out of the workload's reach.** The record must not be visible through
   the directory, and nothing written there can turn recording off.
-- **Changes from outside without clobbering.** Infrastructure as code
-  should change a few files with versioned patches, not overwrite the
-  whole directory and lose what the workload changed.
 
-Snapshots miss what happens between them, a git repository in the
-directory is visible to (and can be broken by) the workload, and
-overwriting from outside destroys local changes. agentfs records at the
-filesystem boundary instead, into history kept beside the directory, and
-its recording engine applies queued patches when the volume starts (tree
-volumes, which every launcher runs, apply no patches yet). Its first consumer is an
+Snapshots miss what happens between them, and a git repository in the
+directory is visible to (and can be broken by) the workload. agentfs
+records at the filesystem boundary instead, into history kept beside the
+directory. Its first consumer is an
 AI agent's configuration on Kubernetes
 ([`deploy/examples/hermes`](deploy/examples/hermes)), but nothing in it
 is specific to agents: any workload whose directory should carry an
@@ -120,8 +114,11 @@ On the recording engine (recording state areas, run by hand):
 - **Any remote, several, or none.** Local paths, `file://`, `http(s)://`
   with a token file, and SSH with verified host keys; fast-forward only,
   never forced, a divergence saved and alarmed ([remotes](docs/remotes.md)).
-- **A patch queue** applied in order before anything sees the tree
-  ([patches](docs/patches.md)).
+- **A patch queue** applied in order before anything sees the tree, so
+  infrastructure as code changes a few files without overwriting what the
+  workload changed ([patches](docs/patches.md)). Tree volumes apply no
+  patches yet: that is milestone M6
+  ([one engine](docs/target-architecture/future/one-engine.md)).
 - **Recovery.** `agentfs restore` and `agentfs revert`, each recorded as
   one commit ([operator guide](docs/operator-guide.md#12-recovery-and-undo)).
 - **Git LFS, databases recorded whole, forked volumes, and several pods

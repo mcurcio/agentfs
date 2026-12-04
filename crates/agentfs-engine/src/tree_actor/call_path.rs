@@ -72,7 +72,10 @@ impl<'a> ActorGuard<'a> {
     /// under a guard, so the gate sees each tree's overlay grow at each
     /// step and shrink at each rebuild: event-driven. The overlays are
     /// reported with the actor still locked (lock order: the actor, then
-    /// History), then the lock is released, then the hold's measure ends.
+    /// History), then the hold's measure ends, then the lock is released:
+    /// a hold is counted before the next caller's wait ends, so a snapshot
+    /// of the stages read in a hold counts every earlier hold and exactly
+    /// one wait more (its own hold's).
     fn release(&mut self) {
         if let Some(guard) = self.guard.take() {
             guard.history().overlays(
@@ -81,6 +84,7 @@ impl<'a> ActorGuard<'a> {
                     .iter()
                     .map(|(tree, saved)| (*tree, saved.overlay_bytes())),
             );
+            drop(self.held.take());
             drop(guard);
         }
         drop(self.held.take());
@@ -404,6 +408,10 @@ pub struct Recording {
     lease: Arc<agentfs_os::inherited_lock::InheritedLock>,
     /// The actor's failed takes, reached without its lock.
     take_failures: takes::TakeFailures,
+    /// Held across each take ([`Recording::take_next`]): takes run one at
+    /// a time per volume, whoever calls them (the service's take worker, a
+    /// test's gate, or a library caller beside them).
+    taking: Mutex<()>,
     /// The gate thread, joined at drop: it holds the store (and the state
     /// area's lease) until the builder has stopped.
     gate: Option<std::thread::JoinHandle<()>>,
@@ -424,10 +432,10 @@ pub struct Recording {
     /// from here on answers that wait).
     #[cfg(any(test, feature = "test-util"))]
     in_settle_wait: Mutex<Option<SettleHook>>,
-    /// Tests: runs as a take, decided, begins to land, before its groups'
-    /// gates and the actor's lock, neither held.
+    /// Tests: runs as a take, decided, begins to land, before its groups
+    /// are read, their gates and the actor's lock, neither held.
     #[cfg(any(test, feature = "test-util"))]
-    in_take_decided: Mutex<Option<Box<dyn Fn() + Send>>>,
+    in_take_decided: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Each file's [`Recording::when_saved_then`] callbacks, each with the
     /// record its refusal waits below, run once no save of the file begun
     /// before that record is in flight. Locked only under the actor's lock.
@@ -473,20 +481,28 @@ impl Lands for &Recording {
         f(&mut actor)
     }
 
+    fn decided(&mut self) {
+        // Called with the hook's lock released: takes on other threads
+        // reach their own hook meanwhile.
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            let hook = self
+                .in_take_decided
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
     fn with_groups<R>(
         &mut self,
         tree: TreeId,
         groups: &std::collections::BTreeSet<GroupKey>,
         f: impl FnOnce(&mut TreeActor) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        #[cfg(any(test, feature = "test-util"))]
-        if let Some(hook) = &*self
-            .in_take_decided
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-        {
-            hook();
-        }
         let mut gates = Vec::with_capacity(groups.len());
         for group in groups {
             self.groups.wait_idle(tree, group);
@@ -526,6 +542,7 @@ impl Recording {
             rules,
             lease,
             take_failures,
+            taking: Mutex::new(()),
             gate: Some(gate),
             #[cfg(test)]
             in_decide: Mutex::new(None),
@@ -892,14 +909,14 @@ impl Recording {
     }
 
     /// Tests: `hook` runs as each decided take begins to land, before its
-    /// groups' gates and the actor's lock, neither held.
+    /// groups are read, their gates and the actor's lock, neither held.
     #[cfg_attr(feature = "test-util", visibility::make(pub))]
     #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn on_take_decided_with(&self, hook: impl Fn() + Send + 'static) {
+    pub(crate) fn on_take_decided_with(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self
             .in_take_decided
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
     /// Tests: the settle hook, if set, told what the settle waits for.
@@ -1076,15 +1093,61 @@ impl Recording {
     }
 
     /// One take in `tree`, as [`Recording::progress`] takes one: the
-    /// conformance replay's `take_next`. Takes run one at a time: callers
-    /// take from one thread (the view's worker, or a test).
+    /// conformance replay's `take_next`. Takes run one at a time per
+    /// volume: a take begun while another runs waits for it, whichever
+    /// thread called each (the service's take worker, or a test).
     ///
     /// # Errors
     ///
     /// [`Error::Stopped`] when the actor stopped; a failed decision or land.
     pub fn take_next(&self, tree: TreeId) -> Result<Took, Error> {
+        let _one = self.taking.lock().unwrap_or_else(PoisonError::into_inner);
         let mut this = self;
         takes::take_one(&mut this, &self.history, tree)
+    }
+
+    /// A test's takes, when `AGENTFS_TAKE_GATE` names a gate
+    /// (`agentfs_failpoints::TakeGate`), in place of a take worker's until
+    /// the gate ends: one [`Recording::take_next`] at each line, the actor
+    /// locked only for that take, or a [`Recording::settle`] at a `settle`
+    /// line. After each take, `changed` gets the objects it changed (none
+    /// is not called). Returns at once with no gate. What a take worker runs
+    /// first in a failpoints build (git-model §18's replay).
+    ///
+    /// # Errors
+    ///
+    /// The gate's fifos failed, or the actor stopped.
+    #[cfg(feature = "failpoints")]
+    pub fn run_take_gate(&self, changed: impl Fn(&[(TreeId, u64)])) -> std::io::Result<()> {
+        let Some(mut gate) = agentfs_failpoints::take_gate() else {
+            return Ok(());
+        };
+        while let Some(tree) = gate.next_tree()? {
+            if tree == "settle" {
+                let answer = match self.settle() {
+                    Ok(_) => "settled".to_owned(),
+                    Err(e) => format!("error {e}"),
+                };
+                gate.answer(&answer)?;
+                continue;
+            }
+            let took = tree
+                .parse::<TreeId>()
+                .map_err(|e| e.to_string())
+                .and_then(|tree| self.take_next(tree).map_err(|e| e.to_string()));
+            let objects = self.drain_changed().map_err(std::io::Error::other)?;
+            if !objects.is_empty() {
+                changed(&objects);
+            }
+            let answer = match took {
+                Ok(Took::Taken) => "taken".to_owned(),
+                Ok(Took::Waiting) => "waiting".to_owned(),
+                Ok(Took::Empty) => "empty".to_owned(),
+                Err(e) => format!("error {e}"),
+            };
+            gate.answer(&answer)?;
+        }
+        Ok(())
     }
 
     /// Objects takes changed since the last ask: the pages a view drops.

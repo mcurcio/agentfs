@@ -2,7 +2,8 @@
 //! its caller makes (the `agentfs` binary): `agentfs.not_built`, the
 //! latency figures of the volume lock, the lag gate, the tree views' FUSE
 //! requests and the journal's checkpoints, `agentfs.history.unverified`, and
-//! the failed takes (`agentfs.takes.failing`, `agentfs.takes.failed`).
+//! the failed takes (`agentfs.takes.failing`, `agentfs.takes.failed`), and
+//! the landings that dropped a fork's save (`agentfs.takes.collided`).
 //! docs/telemetry.md lists them. Telemetry that is off is the API's no-op
 //! meter, which drops every callback: no caller branches.
 
@@ -14,7 +15,7 @@ use opentelemetry::metrics::Meter;
 
 use crate::operator_settings::{Capability, NotBuilt};
 use crate::tree_actor::stages::{Stage, Stages};
-use crate::tree_actor::{TakeFailureCounts, UnverifiedCounts};
+use crate::tree_actor::{CollisionCounts, TakeFailureCounts, UnverifiedCounts};
 
 /// Metric names.
 mod names {
@@ -22,6 +23,7 @@ mod names {
     pub const HISTORY_UNVERIFIED: &str = "agentfs.history.unverified";
     pub const TAKES_FAILING: &str = "agentfs.takes.failing";
     pub const TAKES_FAILED: &str = "agentfs.takes.failed";
+    pub const TAKES_COLLIDED: &str = "agentfs.takes.collided";
     pub const LOCK_HOLD: &str = "agentfs.lock.hold";
     pub const LOCK_HOLDS: &str = "agentfs.lock.holds";
     pub const LOCK_HOLD_LONGEST: &str = "agentfs.lock.hold.longest";
@@ -232,6 +234,38 @@ pub fn observe_takes(meter: &Meter, counts: Weak<dyn Fn() -> TakeFailureCounts +
         .with_callback(move |observer| {
             if let Some(counts) = failed.upgrade() {
                 observer.observe(counts().failed, &[]);
+            }
+        })
+        .build();
+}
+
+/// Registers `agentfs.takes.collided` (counter, unit `{take}`) on `meter`: a
+/// tree volume's landings that dropped a fork's save since it opened
+/// (docs/trees.md, "Takes"), read from `counts` at each collection while it
+/// lives, one point per tree a landing collided in, with attributes
+/// `volume` (`volume`, the volume's name) and `tree`. Call once per served
+/// volume.
+pub fn observe_collisions(
+    meter: &Meter,
+    volume: &str,
+    counts: Weak<dyn Fn() -> CollisionCounts + Send + Sync>,
+) {
+    let volume = volume.to_owned();
+    meter
+        .u64_observable_counter(names::TAKES_COLLIDED)
+        .with_unit("{take}")
+        .with_description("Landings that dropped a fork's save since the volume opened")
+        .with_callback(move |observer| {
+            if let Some(counts) = counts.upgrade() {
+                for (tree, count) in counts() {
+                    observer.observe(
+                        count,
+                        &[
+                            KeyValue::new("volume", volume.clone()),
+                            KeyValue::new("tree", tree.to_string()),
+                        ],
+                    );
+                }
             }
         })
         .build();

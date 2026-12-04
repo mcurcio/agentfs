@@ -43,8 +43,7 @@ use agentfs_contracts::views::{MountOptions, MountPoint, ViewError, ViewId, View
 use agentfs_engine::session::{SessionGuard, Sessions, TreeSession};
 use agentfs_engine::tree_actor::stages as measured;
 use agentfs_engine::tree_actor::{
-    Closing, Error, FileMap, Node, PathStep, Progress, Recording, RenameMode, SavePending, Saved,
-    SetTime,
+    Closing, Error, FileMap, Node, PathStep, Recording, RenameMode, SavePending, Saved, SetTime,
 };
 use agentfs_rules::{NewKind, PathFacts};
 use fuser::*;
@@ -66,12 +65,6 @@ pub enum HostEvent {
     /// The view's mount is gone (unmounted, by `close` or from outside) and
     /// its session joined: every file it had open is released.
     ViewEnded(ViewId),
-    /// A take landed and the kernel's pages of the files it changed were
-    /// dropped.
-    Landed,
-    /// A take failed and none landed: its entry stays queued, and a stop's
-    /// drain judges its release again.
-    TakeFailed,
 }
 
 /// Where each open view is mounted, and its kernel channel.
@@ -100,7 +93,10 @@ fn notifiers(views: &OpenViews) -> Vec<(TreeId, Notifier)> {
         .collect()
 }
 
-/// The views of one served volume, and its take and metrics workers.
+/// The views of one served volume, and its metrics worker. The takes that
+/// land forks are the service's worker's (`agentfs_service`); the host
+/// gives it [`ViewHost::page_dropper`], which drops the kernel's pages of
+/// the files a take changed.
 pub struct ViewHost {
     sessions: Sessions,
     /// The volume's name: every view's source is `agentfs:<volume>`.
@@ -112,16 +108,13 @@ pub struct ViewHost {
     views: OpenViews,
     next: u64,
     stop: Arc<AtomicBool>,
-    takes: JoinHandle<io::Result<()>>,
     metrics: Option<JoinHandle<io::Result<()>>>,
     /// Each view's thread: it joins the view's session, then `ViewEnded`.
     joins: Vec<JoinHandle<()>>,
 }
 
 impl ViewHost {
-    /// Starts the take worker (takes one at a time, each decided off the
-    /// actor's lock, woken by built and failed events: never a timer) and,
-    /// with `metrics_output`, the metrics worker. `notify` runs on the host's
+    /// Starts, with `metrics_output`, the metrics worker. `notify` runs on the host's
     /// threads. The output belongs outside the state area and every view; no
     /// measurement affects a decision.
     ///
@@ -175,14 +168,6 @@ impl ViewHost {
         }
         let views = OpenViews::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let takes = {
-            let recording = Arc::clone(sessions.recording());
-            let (views, stop, notify) =
-                (Arc::clone(&views), Arc::clone(&stop), Arc::clone(&notify));
-            std::thread::Builder::new()
-                .name("tree-takes".into())
-                .spawn(move || take_worker(&recording, &views, &stop, &*notify))?
-        };
         let metrics = metrics_output
             .clone()
             .map(|output| {
@@ -202,15 +187,14 @@ impl ViewHost {
             views,
             next: 1,
             stop,
-            takes,
             metrics,
             joins: Vec::new(),
         })
     }
 
-    /// After every view ended: stops and joins the workers. Serving ends with
-    /// an error when the actor stopped (a failed journal fsync stops it off
-    /// any view's thread).
+    /// After every view ended: stops and joins the metrics worker and each
+    /// view's thread. Serving ends with an error when the actor stopped (a
+    /// failed journal fsync stops it off any view's thread).
     ///
     /// # Errors
     ///
@@ -218,10 +202,6 @@ impl ViewHost {
     pub fn wait(self) -> io::Result<()> {
         self.stop.store(true, Ordering::Release);
         self.sessions.recording().wake_workers();
-        let takes = self
-            .takes
-            .join()
-            .map_err(|_| io::Error::other("queue worker panicked"))?;
         let metrics = self
             .metrics
             .map(|worker| {
@@ -234,7 +214,6 @@ impl ViewHost {
             join.join()
                 .map_err(|_| io::Error::other("a view's thread panicked"))?;
         }
-        takes?;
         metrics?;
         drop(
             self.sessions
@@ -271,6 +250,17 @@ impl ViewHost {
             .as_ref()
             .is_none_or(|output| !output.starts_with(at));
         apart(&self.state) && separate && metrics_apart
+    }
+
+    /// What drops the kernel's pages of the files a take changed, each as
+    /// its tree and object number, in every open view of that tree: the
+    /// service's take worker calls it at each `TakeEvent::Changed`
+    /// (docs/library/service.md, "Reading history and landing forks"),
+    /// before the take's `Landed`. A file holds no dirty page then, because
+    /// takes wait for write-opens.
+    pub fn page_dropper(&self) -> impl Fn(&[(TreeId, u64)]) + Send + Sync + 'static {
+        let views = Arc::clone(&self.views);
+        move |changed| invalidate_changed(&notifiers(&views), changed)
     }
 
     /// The view's source, [`view_source`] of this volume.
@@ -437,46 +427,6 @@ impl Views for ViewHost {
     }
 }
 
-/// The take worker: takes one at a time, each decided off the actor's lock;
-/// after each landed take, the kernel's pages of what it changed dropped,
-/// then `Landed`; after a failed one, `TakeFailed`. Woken by built and failed events (docs/trees.md, "Takes"),
-/// never a timer. A test's gate, while it lasts, takes in its place.
-fn take_worker(
-    recording: &Recording,
-    views: &OpenViews,
-    stop: &AtomicBool,
-    notify: &(dyn Fn(HostEvent) + Send + Sync),
-) -> io::Result<()> {
-    // Once a test's gate ends, takes go on as the worker's: a stop drain
-    // releases only with every queue empty.
-    #[cfg(feature = "failpoints")]
-    if let Some(gate) = agentfs_failpoints::take_gate() {
-        run_take_gate(gate, recording, views)?;
-    }
-    let mut epoch = 0;
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        loop {
-            match recording.progress().map_err(io::Error::other)? {
-                Progress::Landed => {
-                    let changed = recording.drain_changed().map_err(io::Error::other)?;
-                    // With the actor unlocked: invalidation can wait on a page fill.
-                    invalidate_changed(&notifiers(views), &changed);
-                    notify(HostEvent::Landed);
-                }
-                Progress::Failed => {
-                    notify(HostEvent::TakeFailed);
-                    break;
-                }
-                Progress::Waiting | Progress::Empty => break,
-            }
-        }
-        epoch = recording.wait_for_work(epoch);
-    }
-}
-
 /// What a view's thread waits for once its session ended: every RELEASE
 /// was begun, and their saves land and every member call it queued runs
 /// before the client's end, which `HostEvent::ViewEnded` leads to.
@@ -507,40 +457,6 @@ fn metrics_worker(recording: &Recording, output: &Path, stop: &AtomicBool) -> io
         // At each built or failed event, and every 100 ms between.
         epoch = recording.wait_for_event_or(epoch, Duration::from_millis(100));
     }
-}
-
-/// A test's takes in place of the worker's: one at each line (failpoints'
-/// `TakeGate`), the actor locked only for that take.
-#[cfg(feature = "failpoints")]
-fn run_take_gate(
-    mut gate: agentfs_failpoints::TakeGate,
-    actor: &Recording,
-    views: &OpenViews,
-) -> io::Result<()> {
-    while let Some(tree) = gate.next_tree()? {
-        if tree == "settle" {
-            let answer = match actor.settle() {
-                Ok(_) => "settled".to_owned(),
-                Err(e) => format!("error {e}"),
-            };
-            gate.answer(&answer)?;
-            continue;
-        }
-        let took = tree
-            .parse::<TreeId>()
-            .map_err(|e| e.to_string())
-            .and_then(|tree| actor.take_next(tree).map_err(|e| e.to_string()));
-        let changed = actor.drain_changed().map_err(io::Error::other)?;
-        invalidate_changed(&notifiers(views), &changed);
-        let answer = match took {
-            Ok(agentfs_engine::tree_actor::Took::Taken) => "taken".to_owned(),
-            Ok(agentfs_engine::tree_actor::Took::Waiting) => "waiting".to_owned(),
-            Ok(agentfs_engine::tree_actor::Took::Empty) => "empty".to_owned(),
-            Err(e) => format!("error {e}"),
-        };
-        gate.answer(&answer)?;
-    }
-    Ok(())
 }
 
 /// Drops the kernel's pages of files a take changed. A file holds no dirty page
@@ -4027,9 +3943,8 @@ mod tests {
             &state,
             None,
             Arc::new(move |event| {
-                if let HostEvent::ViewEnded(id) = event {
-                    let _ = ended.lock().unwrap().send(id);
-                }
+                let HostEvent::ViewEnded(id) = event;
+                let _ = ended.lock().unwrap().send(id);
             }),
         )
         .unwrap();

@@ -105,4 +105,4 @@ otlp-tls = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:rustls-
 # set by AGENTFS_FAILPOINTS. `--version` says `+failpoints`. Never in a
 # release or image. The engine's test-util is for the compaction gate
 # (`launcher::upkeep`).
-failpoints = ["agentfs-core/failpoints", "agentfs-engine/failpoints", "agentfs-engine/test-util", "agentfs-failpoints/failpoints", "agentfs-fuse/failpoints"]
+failpoints = ["agentfs-core/failpoints", "agentfs-engine/failpoints", "agentfs-engine/test-util", "agentfs-failpoints/failpoints", "agentfs-fuse/failpoints", "agentfs-service/failpoints"]

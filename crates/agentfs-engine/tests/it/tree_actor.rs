@@ -14,7 +14,9 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_engine::tree_actor::{
     Error, Gap, RecordNo, RenameMode, Saved, Took, TreeActor, Upkeep,
 };
-use trees::{ATTRS, checkout, fanned, new_actor, reopen, reopen_after_kill, rowless_fork, writer};
+use trees::{
+    ATTRS, checkout, fanned, new_actor, reopen, reopen_after_kill, rowless_fork, stderr_of, writer,
+};
 
 const ROOT: TreeId = TreeId::Root;
 use agentfs_engine::tree_git::TreeGit;
@@ -423,6 +425,61 @@ fn queued_same_source_keeps_order_and_collision_remains_in_history() {
     assert!(repo.is_ancestor(losing, v.head(ROOT).unwrap()).unwrap());
     let collisions = repo.list_refs("refs/collisions/root/").unwrap();
     assert!(collisions.iter().any(|(_, oid)| *oid == losing));
+}
+
+/// A collision that drops a fork's save is said where the take decides it,
+/// once: a `tree Collision` line naming the tree it landed in, the fork,
+/// the ref that keeps the fork's commit and the decisions' kinds, and one
+/// more `agentfs.takes.collided` for the volume and that tree.
+#[test]
+fn a_lines_collision_is_said_and_counted() {
+    use agentfs_engine::telemetry;
+    use agentfs_engine::tree_actor::CollisionCounts;
+    use agentfs_test_metrics::MetricReader;
+    use opentelemetry::InstrumentationScope;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    let metrics = MetricReader::new();
+    let collisions = v.collisions();
+    let counts: std::sync::Arc<dyn Fn() -> CollisionCounts + Send + Sync> =
+        std::sync::Arc::new(move || collisions.counts());
+    telemetry::observe_collisions(
+        &metrics.meter(InstrumentationScope::builder("agentfs").build()),
+        "test",
+        std::sync::Arc::downgrade(&counts),
+    );
+    let collided = |tree: &str| {
+        metrics.sum(
+            "agentfs.takes.collided",
+            &[("volume", "test"), ("tree", tree)],
+        )
+    };
+    put(&mut v, ROOT, "a", b"base\n");
+    let fork = rowless_fork(&mut v);
+    let held = v.write_open(ROOT, "a", &writer("parent"), None).unwrap();
+    put(&mut v, fork, "a", b"child\n");
+    let losing = v.head(fork).unwrap();
+    while v.progress().unwrap() {}
+    v.truncate(held, 0).unwrap();
+    v.write(held, 0, b"parent\n", false).unwrap();
+    v.close(held).unwrap();
+    assert_eq!(collided("root"), None, "nothing collided yet");
+    let ((), said) = stderr_of(|| while v.progress().unwrap() {});
+    assert_eq!(v.read(ROOT, "a").unwrap(), b"parent\n");
+    let lines: Vec<&str> = said
+        .lines()
+        .filter(|line| line.starts_with("tree Collision: "))
+        .collect();
+    assert_eq!(
+        lines,
+        [format!(
+            "tree Collision: tree=root from={fork} kept=refs/collisions/root/{losing} kinds=Line: \
+             the fork's save lost to the upstream's"
+        )],
+        "{said}"
+    );
+    assert_eq!(collided("root"), Some(1));
 }
 
 #[test]

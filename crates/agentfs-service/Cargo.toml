@@ -29,6 +29,9 @@ tempfile = "3.27.0"
 tiny_http = "0.12.0"
 
 [features]
+# Test builds only: the engine's failpoints, and the take worker's gate
+# (`AGENTFS_TAKE_GATE`). Never in a release or image.
+failpoints = ["agentfs-engine/failpoints"]
 # Mirror to https:// remotes: agentfs-transport's `https` (OpenSSL).
 https = ["agentfs-transport/https"]
 # Mirror to ssh:// and scp-like remotes: agentfs-transport's `ssh` (russh

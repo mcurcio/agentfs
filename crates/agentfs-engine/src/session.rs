@@ -48,7 +48,7 @@ impl Sessions {
         }
     }
 
-    /// The volume served: what the view host's takes and metrics read.
+    /// The volume served: what the take worker and the view host's metrics read.
     pub fn recording(&self) -> &Arc<Recording> {
         &self.recording
     }
