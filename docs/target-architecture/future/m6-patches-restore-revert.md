@@ -5,7 +5,8 @@ its behaviour into [patches](../../patches.md), [recovery and undo](../../runboo
 [trees](../../trees.md) and the [library pages](../../library/agentfs.md); the last deletes this page. Why now: asked
 whether manual, git-only recovery is acceptable for the first consumer until M6, the owner answered "No. Build m6"
 (2026-12-04, `OWNER-GUIDANCE.md`). Today a tree volume logs "not built: agentfs.patchremote (patches)" at every boot
-and refuses `restore` and `revert`. Three questions for the owner sit beside the sections they concern.
+and refuses `restore` and `revert`. The owner answered the three questions beside the sections they concern on
+2026-12-04 (`OWNER-GUIDANCE.md`): R18 yes ("ideally, patches are just a kind of a fork"), A, and A ("ok for now").
 
 ## Goals and the slice that delivers each
 
@@ -52,7 +53,7 @@ the Patches row records it afterwards and is rewritten from the take when behind
 quiet first** (an entry a stop left, a fork claim's saves): a take that keeps failing refuses a revert and stops a patch
 run (`failed`); a restore goes on, and entries behind it are judged against it.
 
-**Question 1 (general guidance): do you approve ledger row R18 (below), which judges an iac patch and a revert by the
+**Question 1 (general guidance; answered 2026-12-04, "ideally, patches are just a kind of a fork": yes): do you approve ledger row R18 (below), which judges an iac patch and a revert by the
 referee, as a fork made at the commit it was written against?**
 
 Background: the recording engine merged a patch with `git merge-tree` and the operator's merge drivers (such as
@@ -146,7 +147,7 @@ with nothing recorded: an unknown commit, one off the root's line, the Root comm
 that changes a nested repository's `objects/` or lock files (restore its directory instead), nothing at PATH in C or the
 head, a path the rules keep untracked, a group member until S5, and a recording state area.
 
-**Question 2 (general guidance): is restore and revert with the volume stopped enough for M6?**
+**Question 2 (general guidance; answered 2026-12-04, "yes": A): is restore and revert with the volume stopped enough for M6?**
 
 Background: only the process holding the volume's lease can write it. A running `mount` has no control channel; a CSI
 volume's host has one, but only its node plugin holds it. Today the recording engine restores while the volume is
@@ -176,7 +177,7 @@ merge base with that head. Only `files/` and `dirs/` entries may differ, at most
 `refs/agentfs/<volume>/v0/inbox/<n>`, never deleted. `--replace N` and `--skip N` move it, leased, while patch n has not
 landed; a landed patch's number is refused, and a run ignores a moved landed ref (`patch status` names it).
 
-**Question 3 (general guidance): may a producer's contract be `patch submit`, with plain `git push` needing commits in
+**Question 3 (general guidance; answered 2026-12-04, "ok for now": A): may a producer's contract be `patch submit`, with plain `git push` needing commits in
 the volume's layout?**
 
 Background: history stores each file at `files/<aa>/<bb>/<path>` plus `dirs/`; the referee needs a base on the root's
