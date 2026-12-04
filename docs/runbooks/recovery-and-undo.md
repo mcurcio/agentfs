@@ -5,9 +5,12 @@ them by mistake. Safety promise: [guarantees](../guarantees.md).
 
 `restore` and `revert` are the recording engine's, on recording state areas, which no launcher runs any more
 ([moving.md](moving.md) moves the CSI volumes an older driver made). Its "Under CSI" steps apply to no volume today: the CSI driver runs tree volumes. On a tree volume (the sidecar, the Docker examples, `agentfs mount` and the CSI driver)
-they are not built yet and refuse; its history is still plain git in
-`<state>/history.git` (section 5's plain-git steps read it,
-[trees](../trees.md)), and section 8 reads and puts back a database.
+they are not built yet and refuse, and so does `record`. Its history is
+plain git in `<state>/history.git`, but each file sits under hashed folders
+([trees](../trees.md#what-a-commit-holds)), so sections 1 to 7 do not apply
+to it: section 9 finds a file's versions and puts one back, section 8 does
+the same for a database, and [nested-repositories.md](nested-repositories.md)
+lays out a repository inside a tree.
 
 Use it when a file or directory in a volume holds the wrong content, or
 a whole change (one commit) must be undone. For content that must leave
@@ -343,3 +346,41 @@ path, and a point holds one database's files, never the other's. Restored
 at another path, the named super-journal is never found
 ([guarantees](../guarantees.md#tree-views)). Restore each database from
 its own point, and check each with `integrity_check`.
+
+## 9. Restoring a file on a tree volume
+
+A tree volume's commit keeps each file's bytes at
+`files/<aa>/<bb>/<path>`, where `aa` and `bb` are the first four hex
+digits of `git hash-object --stdin` of the path
+([trees](../trees.md#what-a-commit-holds)). Reading history needs no lock
+and is safe while the volume is mounted.
+
+1. **Find the versions** of one file on the root's branch, newest first:
+
+   ```sh
+   H="$STATE/history.git"
+   F=notes/plan.md                      # the file's path in the tree
+   p=$(printf %s "$F" | git hash-object --stdin)
+   E="files/${p:0:2}/${p:2:2}/$F"
+   git --git-dir "$H" log --format='%H %ad %s' --date=iso root -- "$E"
+   ```
+
+   A fork's line is `fork/<n>`. The entry follows the path, not the file:
+   a rename starts a new entry, and the file's earlier names are in its
+   `names/` record.
+
+2. **Read one version** out:
+
+   ```sh
+   git --git-dir "$H" show "<commit>:$E" > /tmp/plan.md
+   ```
+
+3. **Put it back through the mount**, with the program that uses the file
+   stopped if it would race the copy: `cp /tmp/plan.md "$MOUNT/$F"`. The
+   copy's close records it as a new save, by the writer that made the copy;
+   nothing in history is removed. With no mount up, start one around the
+   copy: `agentfs --state "$STATE" mount "$MOUNT" -- cp /tmp/plan.md
+   "$MOUNT/$F"`.
+
+A whole change is undone the same way, file by file: `git --git-dir "$H"
+show --stat <commit>` names its entries.

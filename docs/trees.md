@@ -2,9 +2,11 @@
 
 A tree view is a mount of a git-backed tree. Each close saves the file into its
 own tree, and queues carry changes between an **upstream** and its **forks**. The
-tree views are what `agentfs init` and `agentfs mount` run: a tree volume, on its
-own state area. The recording engine ([recording.md](recording.md)) is what the
-CSI driver runs; its commands refuse a tree volume, and `init` and `mount`
+tree views are what every launcher runs: `agentfs init` and `agentfs mount`, the
+sidecar, the Docker examples and the CSI driver's `agentfs host`
+([csi.md](csi.md)), each a tree volume on its own state area. The recording
+engine ([recording.md](recording.md)) serves recording state areas, which no
+launcher runs; its commands refuse a tree volume, and `init` and `mount`
 refuse its state areas.
 
 Use them to try the model of upstreams and forks: a fork edits like an ordinary
@@ -511,7 +513,9 @@ only once a failed fsync has stopped the actor. The release that follows
 appends the open's close record (see [the journal](#the-journal)) as a call is
 appended: one `write(2)`, no fsync, durable with the next `fsync`, FSYNCDIR,
 `O_SYNC` write or builder batch. A client's end closes its open files as saves
-the same way, with no wait. A clean unmount makes every record durable before
+the same way, with no wait. At a stop the end comes before the views close, so
+a `RELEASE` the kernel sends after it (a command that just exited) finds its
+open saved already and is answered with nothing more to do. A clean unmount makes every record durable before
 the state area's lease is released.
 
 **What a power cut loses.** It loses a suffix of the journal: no record
@@ -1581,7 +1585,9 @@ Anything else is recorded: a new file under a `.git`, or one
 `info/attributes` marks `-merge` or `binary`, kept whole, and any other as
 lines ([nested repositories](#nested-repositories)). A rule tree volumes do not build refuses the
 volume when it opens, naming the line, before anything is written: any
-`agentfs.<name>` attribute, `filter=lfs`, and `agentfs=<value>`. Other git
+`agentfs.<name>` attribute other than the database group's `agentfs.commit`
+and `agentfs.group` ([members and points](#members-and-points)),
+`filter=lfs`, and `agentfs=<value>`. Other git
 attributes are accepted and change nothing.
 
 **A tracked path marked `-agentfs` leaves history when the volume opens**, as
@@ -1697,6 +1703,13 @@ The costs:
   answers `ESTALE` to writes and truncates; its reads keep the bytes it had.
 - A file moved out of the tree ends its write-opens as an unlink does: what
   they had not saved is dropped (`tree OrphanDropped` on stderr).
+- `tree OrphanDropped` is routine, not a loss. It is said for a write-open
+  whose file was unlinked or replaced while it was open: what was written
+  through it after that reaches no name, as on any POSIX filesystem, and
+  every save begun before the unlink is in history ahead of it
+  ([pending saves](#pending-saves)). Programs do this with their lock files
+  and journals: a `git commit` in a nested repository says it about once, and
+  so does a SQLite rollback-journal transaction.
 
 ## Nested repositories
 
@@ -1817,7 +1830,7 @@ What the tree views do not support:
   counted by `agentfs.not_built` ([operator settings](#operator-settings)). The
   recording commands (`status`, `push`, `restore`, `revert`, `patch` and the
   rest) refuse a tree volume with `not built yet`.
-- **Nested forks, transactions, `Client::Outside`, view profiles, CSI, several
+- **Nested forks, transactions, `Client::Outside`, view profiles, several
   view hosts, upgrades and snapshot opens** are not built. The designs for them
   are in [target-architecture](target-architecture/README.md).
 - **Telemetry export** carries two gauges, `agentfs.not_built` and

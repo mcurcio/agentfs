@@ -114,7 +114,11 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+failpoints");
 #[command(
     name = env!("CARGO_BIN_NAME"),
     version = VERSION,
-    about = "Records every change an agent makes, in git history"
+    about = "Records every change an agent makes, in git history",
+    after_help = "`init`, `mount`, `verify`, `host` and `fork end` run tree volumes, which \
+                  every launcher makes, and `probe` reads no state area. Every other command is \
+                  the recording engine's, on recording state areas only, and refuses a tree \
+                  volume (exit 1)."
 )]
 struct Cli {
     /// The volume's state area.
@@ -153,8 +157,8 @@ enum Command {
     /// of). Its EOF, SIGTERM or SIGINT drains it. Exit 1 refused, 2 not run
     /// by a launcher or told a malformed line, 75 busy.
     Host(launcher::HostArgs),
-    /// A front of a history service (the CSI node plugin starts it): mount
-    /// BACKING at MOUNTPOINT and record every change through the service,
+    /// A front of a recording volume's history service (no launcher starts
+    /// it): mount BACKING at MOUNTPOINT and record every change through the service,
     /// until SIGINT, SIGTERM or an unmount. A second signal exits at once.
     Front(front::FrontArgs),
     /// Show the branch head, the last committed sequence and the backlog.

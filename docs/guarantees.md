@@ -55,9 +55,12 @@ separately. A few boundaries can only be recorded after the fact (a write
 through a shared memory mapping, a file never closed); they are recorded by a
 backstop that runs a short time later.
 
-Empty directories are not recorded, because git cannot represent them.
-Ownership, permission bits other than the executable bit, timestamps and
-extended attributes are not recorded either.
+On the recording engine, empty directories are not recorded, because git
+cannot represent them, and ownership, permission bits other than the
+executable bit, timestamps and extended attributes are not recorded either.
+Tree views record every directory, empty or not, and each entry's owner and
+mode ([what a commit holds](trees.md#what-a-commit-holds)); they record no
+timestamps and support no extended attributes ([limits](trees.md#limits)).
 
 ## Recording comes first
 
@@ -65,8 +68,10 @@ extended attributes are not recorded either.
   its content frozen, and the journal is `fsync`ed, before the call that made it
   returns. Killing the daemon right after `close` returns, then remounting,
   shows the change in history.
-- **Or it fails loudly.** If recording fails (for example the state area is
-  full), the call returns `EIO` and agentfs raises an alarm (`RecordFailed`).
+- **Or it fails loudly.** On the recording engine, if recording fails (for
+  example the state area is full), the call returns `EIO` and agentfs raises
+  an alarm (`RecordFailed`). A tree view's failure is
+  [below](#tree-views).
   The inode stays marked as changed, or the path goes on a repair queue that
   survives restarts, so a later boundary or the next mount records it. Many
   programs ignore errors from `close`: the alarm is what people see.
@@ -299,6 +304,13 @@ What a power cut can lose in a tree view:
   save to survive a power cut calls `fsync`.
 - **A failed disk shows late.** A journal fsync that fails is not a close's
   error. It stops the tree's recording, and the next call answers `EIO`.
+- **A full state area fails the call with `ENOSPC`.** A journal append that
+  fails answers the call that made it with the disk's own error, so a full
+  state area gives the workload `ENOSPC`, not `EIO`. stderr says
+  `tree SaveFailed`, `tree HistoryBuildFailed` and `tree HistoryStalled`;
+  tree views raise no alarm for it yet (their telemetry is two gauges,
+  [telemetry](telemetry.md)). What the journal holds is built into history
+  at the next start with space ([recording failures](runbooks/recording-failures.md)).
 - **One program's `fsync` pays for every view's unsynced writes.** An fsync
   makes the whole journal durable, so it waits for bytes other programs wrote
   and did not sync.

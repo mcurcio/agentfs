@@ -87,6 +87,12 @@ What it is meant to call:
   its tree ([sessions](engine.md#sessions)), reached through
   `Domains::sessions`.
 
+The consumer API writes and reads the live tree; it has no history reader.
+A consumer reads history with git, as any reader of the volume does: the
+`git` program, or a git library such as `git2`, on `<state>/history.git`
+(the root on `refs/heads/root`), laid out as [trees](../trees.md#what-a-commit-holds)
+says. Reading takes no lock and is safe while the volume is staged.
+
 ### Outside the consumer API
 
 These are `pub` and reachable through `agentfs` but are not for a consumer.

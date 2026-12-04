@@ -458,11 +458,13 @@ outside stops the daemon, which unmounts the other.
 
 ## The `agentfs` command
 
-The binary runs two engines. `init`, `mount`, `host` and `fork end` run the tree
-views ([below](#tree-views), and [trees](../trees.md)): `mount` is the sidecar's,
+The binary runs two engines. `init`, `mount`, `host`, `fork end` and `verify` run
+the tree views ([below](#tree-views), and [trees](../trees.md)), and `probe`
+reads no state area: `mount` is the sidecar's,
 Docker's and the command line's launcher, and `host` is the CSI driver's
 ([csi](../csi.md)). The other commands run the recording engine, on recording
-state areas only. No flag selects an engine. Every recording command refuses a tree volume before it reads
+state areas only, which no launcher makes: on a volume `init` made they refuse.
+`agentfs --help` says so too. No flag selects an engine. Every recording command refuses a tree volume before it reads
 or writes anything (`` `agentfs push` runs on the recording engine only; <state>
 is a tree volume, where it is not built yet ``, exit 1), and `init` and `mount`
 refuse a recording state area, naming the
@@ -475,22 +477,23 @@ refuse a recording state area, naming the
 | `init` | Creates a tree volume, or finds it under the same name; prints `<name> <id> created\|found`. Safe to run at every start. Exit 1 for another name or format, 75 busy. `--include` sets the operator settings' includes; `--owner` the new root's owner |
 | `mount` | Serves a tree volume's root, and optionally a fork, as tree views until SIGINT, SIGTERM, the exit of `-- COMMAND` or an unmount |
 | `host` | Serves a tree volume's views on its parent's requests over its standard input, until EOF, SIGINT or SIGTERM ([below](#the-view-host-command)). The CSI node plugin runs one per volume in use |
-| `front` | A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service |
-| `run` | Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
-| `serve-history` | The history service of a volume, for fronts on the same node |
-| `serve-git` | Serves the volume's history repository over git's smart HTTP as the patch source. Takes no lock |
-| `record` | Records the given paths of a backing tree directly, with no mount, through the same recorder. A path in the fsync class records its whole group atomically |
-| `flush` | Commits every recorded change now |
-| `push` | Pushes once to every remote (or those named with `--remote`). With a daemon running, asks it over the control socket |
-| `status` | Read only: the head, the last committed sequence, the backlog, the lock holder, the LFS threshold and each remote's state. Takes no lock |
+| `verify` | Checks every save history flagged unverified again with this binary, one line per standing flag ([trees](../trees.md#when-history-cannot-check-a-save)). Exit 0 when no flag stands, 2 when one does, 1 on an error, 75 busy ([configuration](../configuration.md#commands)) |
+| `front` | Recording engine. A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service. No launcher starts it |
+| `run` | Recording engine. Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
+| `serve-history` | Recording engine. The history service of a volume, for fronts on the same node |
+| `serve-git` | Recording engine. Serves the volume's history repository over git's smart HTTP as the patch source. Takes no lock |
+| `record` | Recording engine. Records the given paths of a backing tree directly, with no mount, through the same recorder. A path in the fsync class records its whole group atomically |
+| `flush` | Recording engine. Commits every recorded change now |
+| `push` | Recording engine. Pushes once to every remote (or those named with `--remote`). With a daemon running, asks it over the control socket |
+| `status` | Recording engine. Read only: the head, the last committed sequence, the backlog, the lock holder, the LFS threshold and each remote's state. Takes no lock |
 | `probe` | Reports whether a mount point holds a live agentfs mount, a tree view or a front. Takes no lock and reads no state area |
-| `restore` | Writes a path back as it was in a commit |
-| `revert` | Undoes a commit's changes |
-| `checkpoint` | Cuts a checkpoint on the change line |
-| `patch` | The patch queue |
-| `lfs` | The local LFS object cache |
-| `fork` | Forked volumes, and `fork end` for a tree volume's keyed fork |
-| `start` | A volume started from another branch |
+| `restore` | Recording engine. Writes a path back as it was in a commit |
+| `revert` | Recording engine. Undoes a commit's changes |
+| `checkpoint` | Recording engine. Cuts a checkpoint on the change line |
+| `patch` | Recording engine. The patch queue |
+| `lfs` | Recording engine. The local LFS object cache |
+| `fork` | Recording engine: forked volumes. `fork end` ends a tree volume's keyed fork |
+| `start` | Recording engine. A volume started from another branch |
 
 Nested commands:
 
@@ -544,6 +547,7 @@ while another process holds it; they refuse `--wait-lock`.
 |---|---|
 | 0 | Done |
 | 1 | Refused or failed. The message says why and, where there is one, the next command |
+| 2 | `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line |
 | 75 | The state area, or the cache lock, is busy, or a remote is being pushed (`push --lease`): try again |
 | 127 | `mount -- COMMAND`: the command could not start |
 | 130 | A second signal arrived during shutdown: the process exits at once |

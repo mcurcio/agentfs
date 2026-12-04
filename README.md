@@ -31,9 +31,10 @@ process, root or not, uses the directory with normal file calls and never
 sees git. Every change is journaled before the call returns and becomes
 a commit on a git branch. The history lives outside the mount, where the
 workload cannot see or change it. The sidecar, the Docker examples, the
-CLI and the CSI driver run agentfs's tree views. Pushing the history to
-git remotes and applying patches queued from outside are built on its
-older recording engine and not yet on tree views.
+CLI and the CSI driver run agentfs's tree views, which also push the
+history to git remotes. Applying patches queued from outside, `restore`
+and `revert` are built on its older recording engine, which no launcher
+runs, and not yet on tree views.
 
 ## Why
 
@@ -53,7 +54,8 @@ Snapshots miss what happens between them, a git repository in the
 directory is visible to (and can be broken by) the workload, and
 overwriting from outside destroys local changes. agentfs records at the
 filesystem boundary instead, into history kept beside the directory, and
-its recording engine applies queued patches when the volume starts. Its first consumer is an
+its recording engine applies queued patches when the volume starts (tree
+volumes, which every launcher runs, apply no patches yet). Its first consumer is an
 AI agent's configuration on Kubernetes
 ([`deploy/examples/hermes`](deploy/examples/hermes)), but nothing in it
 is specific to agents: any workload whose directory should carry an
@@ -102,9 +104,14 @@ On tree volumes (every launcher):
 - **Restart in place.** A mount restarted after a crash stacks over the
   stale mount its predecessor left
   ([tree views](docs/trees.md#restarting-after-a-crash)).
-- **Said, never silent.** A configured remote, patch source or other
-  setting tree volumes do not build yet is logged at every boot and
-  alarmed by the `agentfs.not_built` gauge
+- **Any remote, several, or none.** Each remote in the operator settings
+  gets the volume's history under its own prefix, and optionally the root
+  as a plain branch: created or fast-forwarded, never forced, a divergence
+  reported and kept. A failed push is a stderr line, not yet an alarm
+  ([remotes](docs/remotes.md#tree-volumes)).
+- **Said, never silent.** A patch source or other setting tree volumes
+  do not build yet, and each remote's URL while its push alarms are not
+  built, is logged at every boot and counted by the `agentfs.not_built` gauge
   ([operator settings](docs/trees.md#operator-settings)).
 
 On the recording engine (recording state areas, run by hand):
@@ -274,7 +281,8 @@ passes its tests, and the Helm charts as `<version>-main.<run>`.
 |---|---|
 | Tree views behind the sidecar, the Docker examples, the CLI and the CSI driver (`init`, `mount`, `host`, `fork end`): recording, directories, links, owners and modes, operator rules and the untracked area, forks, restart after a crash, the not-built alarm | Built, tested end to end in CI including a kind cluster and upstream Hermes |
 | On tree volumes: database groups (`agentfs.commit=fsync`, `agentfs.group=sqlite`): a SQLite database recorded whole at its commits, its forks landing it whole ([members and points](docs/trees.md#members-and-points)) | Built, tested in CI including a fork claim landing a database in its source on kind |
-| On tree volumes: push, the patch queue, `restore` and `revert`, telemetry beyond the not-built gauge, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
+| On tree volumes: a mirror per remote, pushing the volume's prefix and optionally a plain branch ([remotes](docs/remotes.md#tree-volumes)) | Built, tested in CI (the Docker, kind and chart git server examples); a failed push is a stderr line, not yet an alarm |
+| On tree volumes: the patch queue, `restore` and `revert`, alarms for pushes, telemetry beyond the not-built gauge, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
 | The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes | Built, tested in CI on kind (with upstream Hermes) and csi-sanity |
 | Under the CSI driver: deleting a volume, several pods on one claim, moving a volume, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
 | The recording engine (`serve-history`, `front`, `run` and the one-shot commands): push to any remote, the patch queue, recovery, Git LFS, databases, forked volumes | Built, on recording state areas; no launcher runs it. A recording-format CSI volume is never served ([moving](docs/runbooks/moving.md)) |

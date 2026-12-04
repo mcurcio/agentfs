@@ -287,7 +287,11 @@ attempt, and one for each stale lock it handles at its start:
   many volumes costs more per attempt over time. A forge's rate limit is
   met as `PushFailed` and the retry schedule.
 - **One pack per push**, built in the serving process: a first push of a
-  large history holds its pack in memory while it is built.
+  large history holds its pack in memory while it is built. agentfs never
+  repacks a remote. A forge maintains its own repositories; a path or
+  `file://` remote, or a self-hosted git server, collects one pack per push
+  (hundreds after a few busy mounts) until its owner runs
+  `git --git-dir <remote> gc` there, which is safe beside pushes.
 - **A host that refuses refs outside `refs/heads/`** refuses every prefix
   ref (`PushRefused`), so the remote is never settled, while the published
   branch still updates. No forge is tested
