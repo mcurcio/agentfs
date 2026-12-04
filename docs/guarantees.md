@@ -308,8 +308,8 @@ What a power cut can lose in a tree view:
   fails answers the call that made it with the disk's own error, so a full
   state area gives the workload `ENOSPC`, not `EIO`. stderr says
   `tree SaveFailed`, `tree HistoryBuildFailed` and `tree HistoryStalled`;
-  tree views raise no alarm for it yet (their telemetry is two gauges,
-  [telemetry](telemetry.md)). What the journal holds is built into history
+  tree views raise no alarm for it yet (their telemetry is the metrics
+  [telemetry](telemetry.md) lists, with no alert rules yet). What the journal holds is built into history
   at the next start with space ([recording failures](runbooks/recording-failures.md)).
 - **One program's `fsync` pays for every view's unsynced writes.** An fsync
   makes the whole journal durable, so it waits for bytes other programs wrote

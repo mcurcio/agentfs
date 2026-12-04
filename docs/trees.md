@@ -29,8 +29,8 @@ what they do today, and where they stop.
   published under. Forks are taken in order of `n`, after the root.
 - A **sync** brings the upstream's version into a fork. A **landing** brings a
   fork's save into its upstream. Two lines **collide** when each was written
-  without seeing the other; the upstream's version wins and the loser's lines are
-  kept.
+  without seeing the other; the upstream's version wins, and the fork's whole save
+  loses but stays in history under a collision ref ([collisions](#collisions)).
 - A tree's entries are files, **links** (symbolic links: a file whose bytes are
   its target) and **directories**. A directory is its path, as in git: it has no
   identity of its own, so two trees that make the same directory make the same
@@ -1548,9 +1548,10 @@ decision waits until they stop.
 
 ### Collisions
 
-A landing that decides a collision drops part or all of the fork's save: a
-line, a name or an entry the upstream changed too, or a database group's
-whole transaction when both changed the group (`Opaque`,
+A landing that decides a collision drops the fork's whole save (a change lands
+whole or loses whole, [R3e](target-architecture/rules-ledger.md)): it loses when
+the upstream changed a line, a name or an entry it changed too, or, for a
+database group, when both changed the group (`Opaque`,
 [members and points](#members-and-points)). The fork's commit stays under
 `refs/collisions/<tree>/<loser>` and the landing commit names each decision
 in its `Agentfs-Collisions` trailer ([what a commit
@@ -1932,8 +1933,9 @@ What the tree views do not support:
 - **Nested forks, transactions, `Client::Outside`, view profiles, several
   view hosts, upgrades and snapshot opens** are not built. The designs for them
   are in [target-architecture](target-architecture/README.md).
-- **Telemetry export** carries two gauges, `agentfs.not_built` and
-  `agentfs.history.unverified`, and the binary's own export failures, over OTLP when the `OTEL_*` variables name a collector
+- **Telemetry export** carries the metrics [telemetry](telemetry.md) lists for
+  tree volumes (among them `agentfs.not_built`, `agentfs.history.unverified` and the
+  takes' counts), and the binary's own export failures, over OTLP when the `OTEL_*` variables name a collector
   ([telemetry](telemetry.md)). `--metrics-output` is the only other measurement.
 - **Large files.** A save costs its own file: the builder's memory does not
   grow with the file (17 MiB for a 1 GiB save in one local run, its history
