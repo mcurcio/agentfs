@@ -2714,3 +2714,41 @@ OWNER-GUIDANCE.md 2026-12-03).
 - **`agentfs.nested` in `agentfs-core`:** not in S4 to S8. Its recording engine builds `working-tree` and
   `exclude` (`crates/agentfs-core/src/nested.rs`, `config.rs`), so deleting the key there changes that engine's
   recording of nested repositories, not only a setting; it is sized separately after S8.
+
+## 2026-12-04, nested end review (nested-slices.md §S4, §S5, §S6): what the review found wrong in the pages
+
+The end review's fix round. Each item says what the page says, what was built and why.
+
+- **S4 `syncing` contradicted the approved R17.3 (applied).** The page's `syncing` kept only a fork's live file the
+  upstream lacks; R17.3 ("each tree prunes its own objects", approved) and the model also keep a fork's own delete
+  of an object the upstream still holds. The library followed the page, so the sync after a fork's landing brought
+  the pruned object back (MODEL.md finding 52). `syncing` now shows such a file ended, as the fork holds it
+  (`crossing::tests::a_forks_object_delete_stays_its_own_after_the_sync`); finding 52 is fixed and its three traces
+  are off `open-findings.txt`. The row decides, not the page.
+- **S4 and S6: the innermost git directory judges, and the root can be one (applied).** "The outermost of the path's
+  first `.git` and its ancestors" left a submodule's git directory (`.git/modules/<name>`, holding `HEAD`, `objects/`
+  and `refs/`) without R17.3 or R17.4, and a volume whose root is a bare repository too. The referee and the model
+  both judge a path by the innermost `.git` or bare-repository directory above it, the root included
+  (`a_submodules_git_directory_judges_its_own_files`, `a_root_that_is_a_bare_repository_is_a_git_directory`;
+  scenarios `r17_3_a_submodules_object_deletes_never_cross`, `r17_3_a_root_that_is_a_bare_repository`).
+- **S5's order put a group before a git directory (applied).** The page's `place` judged "a group's member or
+  `-shm`" before "a file within a git directory". The crossing rules judge a git directory's files one at a time,
+  so a database group there (an operator's `*.db agentfs.commit=fsync`) would cross a member at a time, against
+  R16.2 ("a group lands whole"); R17.1 says a file inside a `.git` is kept whole. `place` now keeps every file within
+  a `.git` whole first (`a_file_within_a_git_directory_is_never_a_groups_member`). A group inside a bare repository
+  (outside any `.git`) is not covered: Rules cannot see a bare repository, and the referee cannot tell a member's
+  opaque value from a whole file's. Open, for a later slice.
+- **The last nested erratum's "`.git` (case-insensitively)" is wrong; S4 is exact.** Git names its directory `.git`
+  on Linux, and nested-slices.md section 0.3, the code and the crossing test use an exact component; `.GIT` crosses
+  as any path. Case-insensitive spellings are only keyed for storage (`stored_at`), not git directories.
+- **S4's private helpers' shapes.** Built: `landing(base, incoming) -> Result<(Snapshot, Snapshot)>` (both sides
+  with what never crosses taken out) and `syncing(upstream, fork) -> Result<Snapshot>` (only the upstream's side
+  changes). The page's `landing -> Snapshot` and `syncing -> (Snapshot, Snapshot)` were swapped and infallible.
+- **A spec gap for the owner (not applied): a lock the fork's take copied.** R17.4 rests on "a lock is one
+  process's, in one tree". A fork made while its upstream's git holds `index.lock` copies the lock; the upstream's
+  removal never syncs, so git in the fork refuses that lock until someone removes it by hand. docs/trees.md says so.
+  Two options for an R17.4 amendment: a take copies no `Never` file, or a fork's `Never` file unchanged since its base
+  follows the upstream at a sync.
+- **Finding 53 stays open for the owner.** A fork and its upstream each making one new name in a `.git` (both commit
+  on `refs/heads/main`): the fork's file shows no bytes until its rename lands. docs/trees.md says what the library
+  does; the nested generator keeps its `own_name` steering until the owner decides which tree's file the fork shows.

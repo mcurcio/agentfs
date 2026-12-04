@@ -53,18 +53,17 @@ pub fn kept_whole(path: &str) -> bool {
 }
 
 /// How the file at `path` crosses, `bare` the bare repositories of the
-/// snapshots judged ([`bare_dirs`]). The git directory is the outermost of
-/// the path's first `.git` and its ancestors `bare` holds.
+/// snapshots judged ([`bare_dirs`]; the root is `""`). The git directory is
+/// the innermost directory above the path that is a `.git` or one `bare`
+/// holds: a submodule's `.git/modules/<name>` judges its own files.
 pub fn crossing(path: &str, bare: &BTreeSet<String>) -> Crossing {
-    let dotgit = within_git_dir(path);
-    let limit = dotgit.map_or(path.len(), |inside| path.len() - inside.len());
-    let inside = path
-        .match_indices('/')
-        .map(|(at, _)| at)
-        .take_while(|at| *at < limit)
-        .find(|at| bare.contains(&path[..*at]))
-        .map(|at| &path[at + 1..])
-        .or(dotgit);
+    let mut inside = bare.contains("").then_some(path);
+    for (at, _) in path.match_indices('/') {
+        let dir = &path[..at];
+        if dir.rsplit('/').next() == Some(".git") || bare.contains(dir) {
+            inside = Some(&path[at + 1..]);
+        }
+    }
     let Some(inside) = inside else {
         return Crossing::Crosses;
     };
@@ -83,8 +82,8 @@ pub fn crossing(path: &str, bare: &BTreeSet<String>) -> Crossing {
 
 /// The bare repositories among `files` (live file paths) and `dirs` (directory
 /// paths) of the snapshots judged together: each directory one of them holds a
-/// file `HEAD`, a directory `objects/` and a directory `refs/` in. A directory
-/// is one `dirs` names or one a file is under.
+/// file `HEAD`, a directory `objects/` and a directory `refs/` in, the root
+/// (`""`) among them. A directory is one `dirs` names or one a file is under.
 pub fn bare_dirs<'a>(
     files: impl IntoIterator<Item = &'a str> + Clone,
     dirs: impl IntoIterator<Item = &'a str> + Clone,
@@ -94,11 +93,18 @@ pub fn bare_dirs<'a>(
         dirs.clone().into_iter().any(|x| x == d)
             || files.clone().into_iter().any(|p| p.starts_with(&under))
     };
+    let joined = |d: &str, name: &str| {
+        if d.is_empty() {
+            name.to_string()
+        } else {
+            format!("{d}/{name}")
+        }
+    };
     files
         .clone()
         .into_iter()
-        .filter_map(|p| p.strip_suffix("/HEAD"))
-        .filter(|d| is_dir(&format!("{d}/objects")) && is_dir(&format!("{d}/refs")))
+        .filter_map(|p| p.strip_suffix("/HEAD").or((p == "HEAD").then_some("")))
+        .filter(|d| is_dir(&joined(d, "objects")) && is_dir(&joined(d, "refs")))
         .map(str::to_string)
         .collect()
 }
@@ -155,5 +161,26 @@ mod tests {
             ["e/refs"].iter().copied(),
         );
         assert!(only_dir.contains("e"), "a directory record counts");
+    }
+
+    #[test]
+    fn the_innermost_git_directory_judges() {
+        let module = BTreeSet::from(["r/.git/modules/x".to_string()]);
+        assert_eq!(
+            crossing("r/.git/modules/x/objects/ab/cd", &module),
+            Crossing::KeepsDeletes
+        );
+        assert_eq!(
+            crossing("r/.git/modules/x/objects/ab/tmp_obj_1", &module),
+            Crossing::Never
+        );
+        let root = bare_dirs(
+            ["HEAD", "objects/ab/cd", "refs/heads/main"].iter().copied(),
+            std::iter::empty(),
+        );
+        assert_eq!(root, BTreeSet::from([String::new()]));
+        assert_eq!(crossing("objects/ab/cd", &root), Crossing::KeepsDeletes);
+        assert_eq!(crossing("packed-refs.lock", &root), Crossing::Never);
+        assert_eq!(crossing("x/.git/objects/ab", &root), Crossing::KeepsDeletes);
     }
 }

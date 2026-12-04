@@ -38,9 +38,9 @@ pub enum Crossing {
 
 /// How the file at `path` crosses. Pure and total: judged from the path
 /// and the directories `is_git_dir` names as bare repositories, never from a
-/// file's bytes or form. The git directory is the outermost of the path's
-/// first exact `.git` component ([`within_git_dir`]) and its ancestors
-/// `is_git_dir` names.
+/// file's bytes or form. The git directory is the innermost of the path's
+/// exact `.git` components ([`within_git_dir`]) and its ancestors
+/// `is_git_dir` names, the root (`""`) included.
 pub fn crossing(path: &str, is_git_dir: impl Fn(&str) -> bool) -> Crossing {
     let Some(inside) = inside_git_dir(path, is_git_dir) else {
         return Crossing::Crosses;
@@ -58,17 +58,22 @@ pub fn crossing(path: &str, is_git_dir: impl Fn(&str) -> bool) -> Crossing {
     }
 }
 
-/// The part of `path` inside its outermost git directory, `None` outside one.
+/// The part of `path` inside its innermost git directory, `None` outside one:
+/// the nearest directory above it that is a `.git` (an exact component, as
+/// [`within_git_dir`] reads it) or one `is_git_dir` names, the tree's root
+/// (`""`) among them. A submodule's git directory under a `.git`
+/// (`.git/modules/<name>`) judges its own files.
 fn inside_git_dir(path: &str, is_git_dir: impl Fn(&str) -> bool) -> Option<&str> {
-    let dotgit = within_git_dir(path);
-    // Where the part inside the `.git` starts: only a directory above it can be outer.
-    let limit = dotgit.map_or(path.len(), |inside| path.len() - inside.len());
-    path.match_indices('/')
-        .map(|(at, _)| at)
-        .take_while(|at| *at < limit)
-        .find(|at| path.get(..*at).is_some_and(&is_git_dir))
-        .and_then(|at| path.get(at + 1..))
-        .or(dotgit)
+    let mut inside = is_git_dir("").then_some(path);
+    for (at, _) in path.match_indices('/') {
+        let Some(dir) = path.get(..at) else {
+            continue;
+        };
+        if within_git_dir(dir) == Some("") || is_git_dir(dir) {
+            inside = path.get(at + 1..);
+        }
+    }
+    inside
 }
 
 /// The bare repositories of the snapshots judged: each directory one of
@@ -86,9 +91,12 @@ impl Bare {
                 snapshot.dirs.contains_key(&dir) || files.iter().any(|p| p.starts_with(&under))
             };
             for path in &files {
-                if let Some(dir) = path.strip_suffix("/HEAD")
-                    && is_dir(format!("{dir}/objects"))
-                    && is_dir(format!("{dir}/refs"))
+                // The tree's root is one too: a volume that is a bare repository.
+                if let Some(dir) = path
+                    .strip_suffix("/HEAD")
+                    .or((*path == "HEAD").then_some(""))
+                    && is_dir(joined(dir, "objects"))
+                    && is_dir(joined(dir, "refs"))
                 {
                     bare.insert(dir.to_owned());
                 }
@@ -100,6 +108,15 @@ impl Bare {
     /// How `path` crosses in these snapshots.
     fn crossing(&self, path: &str) -> Crossing {
         crossing(path, |dir| self.0.contains(dir))
+    }
+}
+
+/// `name` in directory `dir`, the root being `""`.
+fn joined(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
     }
 }
 
@@ -197,10 +214,21 @@ pub(crate) fn landing(base: &Snapshot, incoming: &Snapshot) -> Result<(Snapshot,
 /// shown as the fork holds it (the fork keeps its own); each file live in
 /// the fork at a `KeepsDeletes` path whose name the upstream ended (or never
 /// had) kept as the fork holds it, where no other upstream file took its
-/// path. A kept file brings the fork's directories above it.
+/// path; and each file the upstream holds live at a `KeepsDeletes` path
+/// whose name the fork ended shown ended, as the fork holds it (the fork's
+/// prune stays the fork's, its landing having kept the upstream's). A kept
+/// file brings the fork's directories above it.
 pub(crate) fn syncing(upstream: &Snapshot, fork: &Snapshot) -> Result<Snapshot> {
     let bare = Bare::of(&[upstream, fork])?;
     let (mut shown, _) = without_never(upstream, &bare)?;
+    for (id, name) in &fork.names {
+        let pruned = name.is_ended()?
+            && live(upstream, *id)?.is_some_and(|p| bare.crossing(p) == Crossing::KeepsDeletes);
+        if pruned {
+            shown.files.remove(id);
+            shown.names.insert(*id, name.clone());
+        }
+    }
     let taken: BTreeSet<String> = live_paths(&shown)?.into_iter().map(str::to_owned).collect();
     for id in fork.files.keys() {
         let Some(path) = live(fork, *id)? else {
@@ -278,14 +306,67 @@ mod tests {
         assert_eq!(crossing("c/packed-refs.lock", bare), Crossing::Never);
         assert_eq!(crossing("c/refs/heads/main", bare), Crossing::Crosses);
         assert_eq!(crossing("c", bare), Crossing::Crosses);
-        // The outermost git directory judges: a `.git` below a bare one is inside it.
-        assert_eq!(crossing("c/x/.git/objects/ab", bare), Crossing::Crosses);
-        // Only an ancestor of a `.git` can be outer: a `.git`'s own `objects/` is its.
-        let inner = |dir: &str| dir == "r/.git/objects";
+        // The innermost git directory judges: a `.git` below a bare one judges its own.
         assert_eq!(
-            crossing("r/.git/objects/ab/cd", inner),
+            crossing("c/x/.git/objects/ab", bare),
             Crossing::KeepsDeletes
         );
+        assert_eq!(crossing("c/x/.git/HEAD", bare), Crossing::Crosses);
+    }
+
+    /// A submodule's git directory under a `.git` (`.git/modules/x`, git's own layout for
+    /// `clone --recurse-submodules`) judges its own objects, locks and temporary objects.
+    #[test]
+    fn a_submodules_git_directory_judges_its_own_files() {
+        let module = |dir: &str| dir == "r/.git/modules/x";
+        for (path, expected) in [
+            ("r/.git/modules/x/objects/ab/cd", Crossing::KeepsDeletes),
+            ("r/.git/modules/x/objects/ab/tmp_obj_1", Crossing::Never),
+            ("r/.git/modules/x/index.lock", Crossing::Never),
+            ("r/.git/modules/x/refs/heads/main", Crossing::Crosses),
+            ("r/.git/modules/x/HEAD", Crossing::Crosses),
+        ] {
+            assert_eq!(crossing(path, module), expected, "{path}");
+        }
+    }
+
+    /// A volume whose root is a bare repository: its own objects, locks and temporary objects.
+    #[test]
+    fn a_root_that_is_a_bare_repository_is_a_git_directory() {
+        let root = |dir: &str| dir.is_empty();
+        assert_eq!(crossing("objects/ab/cd", root), Crossing::KeepsDeletes);
+        assert_eq!(crossing("objects/ab/tmp_obj_1", root), Crossing::Never);
+        assert_eq!(crossing("packed-refs.lock", root), Crossing::Never);
+        assert_eq!(crossing("refs/heads/main", root), Crossing::Crosses);
+
+        let mut base = Snapshot::default();
+        whole(&mut base, 1, "objects/ab/cd", 1);
+        whole(&mut base, 2, "HEAD", 2);
+        whole(&mut base, 3, "refs/heads/main", 3);
+        let mut fork = base.clone();
+        unlink(&mut fork, 1, 10, None);
+        whole(&mut fork, 4, "packed-refs.lock", 11);
+        let landed = land(&base, &base, &fork);
+        assert_eq!(at(&landed, "objects/ab/cd"), Some(MergeFileIdentity(1)));
+        assert!(!landed.files.contains_key(&MergeFileIdentity(4)));
+    }
+
+    /// A submodule's objects in a nested repository's `.git`: a fork's prune never lands.
+    #[test]
+    fn a_submodules_object_delete_never_lands() {
+        let mut base = repository();
+        whole(&mut base, 5, "r/.git/modules/x/HEAD", 5);
+        whole(&mut base, 6, "r/.git/modules/x/objects/ab/cd", 6);
+        whole(&mut base, 7, "r/.git/modules/x/refs/heads/main", 7);
+        let mut fork = base.clone();
+        unlink(&mut fork, 6, 10, None);
+        whole(&mut fork, 8, "r/.git/modules/x/objects/ab/tmp_obj_1", 11);
+        let landed = land(&base, &base, &fork);
+        assert_eq!(
+            at(&landed, "r/.git/modules/x/objects/ab/cd"),
+            Some(MergeFileIdentity(6))
+        );
+        assert!(!landed.files.contains_key(&MergeFileIdentity(8)));
     }
 
     /// A kept-whole file (`Value::Opaque`, R17.1) at `path`, written at `version` over the
@@ -388,6 +469,52 @@ mod tests {
             Some(MergeFileIdentity(1))
         );
         assert!(synced.dirs.contains_key("r/.git/objects/ab"));
+    }
+
+    /// R17.3: a fork's prune stays the fork's after its landing kept the upstream's object.
+    #[test]
+    fn a_forks_object_delete_stays_its_own_after_the_sync() {
+        let base = repository();
+        let mut fork = base.clone();
+        unlink(&mut fork, 1, 10, None);
+        let landed = land(&base, &base, &fork);
+        assert_eq!(
+            at(&landed, "r/.git/objects/ab/cd"),
+            Some(MergeFileIdentity(1))
+        );
+        let synced = sync(&landed, &fork);
+        assert_eq!(at(&synced, "r/.git/objects/ab/cd"), None);
+        assert!(synced.names[&MergeFileIdentity(1)].is_ended().unwrap());
+        // Its next landing deletes nothing in the upstream.
+        assert_eq!(
+            at(&land(&landed, &synced, &synced), "r/.git/objects/ab/cd"),
+            Some(MergeFileIdentity(1))
+        );
+    }
+
+    /// A kept delete never takes a path another file now holds: the landing's and the sync's.
+    /// Another object renamed over it (`replaced_by`) takes the path.
+    #[test]
+    fn a_kept_object_never_takes_a_path_another_file_holds() {
+        let path = "r/.git/objects/ab/cd";
+        let replaced = |snapshot: &mut Snapshot| {
+            whole(snapshot, 19, "r/.git/objects/ab/x", 20);
+            rename(snapshot, 19, path, 21);
+            unlink(snapshot, 1, 21, Some(19));
+        };
+        let base = repository();
+        let mut fork = base.clone();
+        replaced(&mut fork);
+        let landed = land(&base, &base, &fork);
+        assert_eq!(at(&landed, path), Some(MergeFileIdentity(19)));
+        assert!(!landed.files.contains_key(&MergeFileIdentity(1)));
+
+        // The fork holds 1; the upstream renamed 19 over it: 19 shows, 1 is not kept.
+        let mut upstream = base.clone();
+        replaced(&mut upstream);
+        let synced = sync(&upstream, &base);
+        assert_eq!(at(&synced, path), Some(MergeFileIdentity(19)));
+        assert!(!synced.files.contains_key(&MergeFileIdentity(1)));
     }
 
     /// Acceptance 2 (R17.4): locks and temporary objects never land and never sync.

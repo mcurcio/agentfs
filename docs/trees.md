@@ -1717,14 +1717,19 @@ or marks them `-agentfs`, as for any other path. A clone's own
 **Stored under keys.** Git refuses a tree entry named `.git`, so the
 entries of each file under one are keyed entries
 ([what a commit holds](#what-a-commit-holds)), and a commit holding one is
-`envelope-4`. History passes a remote's `git fsck`. `restore` is not built
+`envelope-4`. History passes a remote's `git fsck`, except where the tree
+holds a name fsck refuses that is not a `.git` spelling: a symbolic link
+named `.gitmodules` is stored as written and fsck's `gitmodulesSymlink`
+refuses it. `restore` is not built
 on tree volumes: [runbooks/nested-repositories.md](runbooks/nested-repositories.md)
 lays a repository out of any commit with `git` alone, and
 `ci/e2e-nested-git.sh` runs it on a remote's commits after a kill.
 
 **Kept whole.** A new file under a `.git` (a component exactly `.git`, as
-git names its directory on Linux), or one `info/attributes` marks `-merge`
-or `binary` (a bare repository's files, a binary file), is kept whole: one
+git names its directory on Linux), even one `info/attributes` marks a
+group's member, or one `info/attributes` marks `-merge` or `binary` (a
+binary file; a bare repository's files only where it marks them, otherwise
+they are lines), is kept whole: one
 blob per version in `files/` (`keyed-files/` under a `.git`), its leaf
 `[identity, value, meta, {"whole": {}}]` with an opaque value, as a
 database member's is. It is never aligned by lines: a landing, a sync or a
@@ -1741,17 +1746,32 @@ repository's git directory crosses file by file, except:
 |---|---|---|
 | under `objects/` (loose objects, packs, `info/`) | land and sync | never lands or syncs: each tree prunes its own |
 | a lock (`*.lock`) anywhere in it, a temporary object (`objects/**/tmp_*`, `objects/**/.tmp-*`) | never land or sync | never lands or syncs |
-| anything else (refs, `HEAD`, `packed-refs`, the index, `config`, logs) | land and sync, won or lost whole | lands and syncs |
+| anything else (refs, `HEAD`, `packed-refs`, the index, `config`, logs) | land and sync, won or lost whole where kept whole (merged by lines where a bare repository's file is lines) | lands and syncs |
 
 Objects are immutable and named by their content, so the two trees' objects
-union safely. A lock or a temporary object is one process's, in one tree. A
+union safely. A fork's prune stays the fork's: its landing keeps the
+upstream's object, and the sync after it shows the object deleted, as the
+fork left it. A lock or a temporary object is one process's, in one tree. A
 lock renamed onto a path that crosses lands as a new file there. A git
 directory is a `.git` or a bare repository: a directory holding a file
 `HEAD`, a directory `objects/` and a directory `refs/` in the snapshot
-judged (the base or the change for a landing, either side for a sync). Two
-clients in different views committing in one repository stay consistent,
-since git's locks order them in each tree and a contested ref is won or
-lost whole; a reflog may land out of order between them.
+judged (the base or the change for a landing, either side for a sync), the
+tree's root among them. The innermost one above a path judges it, so a
+submodule's git directory (`.git/modules/<name>`) judges its own objects
+and locks.
+
+Two views' gits never exclude each other: locks never cross, so a client in
+a fork and one in its upstream can update one ref at once. A ref is the last
+version a tree took: a fork's ref update made after a sync lands over the
+upstream's, and the upstream's commit drops off that branch with no
+collision recorded (it stays in the repository's objects and the upstream's
+history). When a fork and its upstream each make one new name in a `.git`
+(both commit on `refs/heads/main`, say), the fork's file at that name shows
+no bytes until its rename onto it lands. A reflog may land out of order
+between them. A fork made while its upstream's git holds a lock (an
+`index.lock`, a `refs/heads/main.lock`) takes that lock, and keeps it after
+the upstream's git removes its own, since the removal never syncs: git in the
+fork then refuses to take that lock until the file is removed by hand.
 
 ## Recovery
 
@@ -1827,9 +1847,15 @@ What the tree views do not support:
   replay saves each close before it returns and settles after every call,
   because its invariants read git after each one; `tree_pending_saves.rs` and
   `e2e-tree-pending-saves.sh` cover pending saves instead.
+- **A whole file's leaf grows with its saves.** A whole file's opaque value
+  lists every version it was written over, and a rename over a file carries
+  the replaced file's list on, so each save rewrites a leaf one entry longer:
+  n saves of the index, a ref, `HEAD` or a `binary` file write O(n²) leaf
+  bytes over its life, and each judgement parses the whole list. Nothing
+  prunes it; a database member's leaf grows the same way, at each point.
 - **Nested repositories cost history.** Each loose object, lock or index
-  refresh is about three history commits (about twenty for a small `git
-  commit`), and history keeps every version of every git file: each repack
+  refresh is history commits of its own, and history keeps every version of
+  every git file: each repack
   adds the repository again, and nothing prunes. Build outputs inside a
   clone (`node_modules/`, `.venv/`, `target/`) are recorded unless
   `info/exclude` names them: a large install can reach the 120 s lag gate
@@ -1838,9 +1864,7 @@ What the tree views do not support:
   last `fsync`, FSYNCDIR or built batch; git rarely fsyncs, so recent git
   commits can go, never half of one. In a fork, `git gc --prune=now` can
   prune an object that a ref landed later names (git's default two-week
-  expiry keeps it). `git clone --local` fails, since a hard link answers
-  `EPERM`; a clone of a local path without `--local` falls back to copying.
-  A nested repository is not pushed to its own `origin` or shown as a
+  expiry keeps it). A nested repository is not pushed to its own `origin` or shown as a
   submodule: it is the tree's files, in the volume's history.
 - **A restart copies every checkout.** Each start writes the private checkouts
   of the built point whole, so its time grows with the tree (38 to 39 s for

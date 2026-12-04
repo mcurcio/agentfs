@@ -5762,6 +5762,85 @@ fn r17_3_a_bare_repositorys_object_deletes_never_cross() {
     );
 }
 
+/// R17.3 and R17.4 in a submodule's git directory, `r/.git/modules/x` (git's
+/// own layout for `clone --recurse-submodules`): the innermost git directory
+/// judges, so its object delete never lands and its lock and temporary object
+/// never cross.
+#[test]
+fn r17_3_a_submodules_object_deletes_never_cross() {
+    let mut w = world();
+    nested_repo(&mut w);
+    for d in [
+        "r/.git/modules",
+        "r/.git/modules/x",
+        "r/.git/modules/x/objects",
+        "r/.git/modules/x/objects/ab",
+        "r/.git/modules/x/refs",
+        "r/.git/modules/x/refs/heads",
+    ] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+    w.rename(&m1(), "a", "r/.git/modules/x/HEAD");
+    w.rename(&m1(), "b", "r/.git/modules/x/objects/ab/cd");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.unlink(&c, "r/.git/modules/x/objects/ab/cd");
+    new_file(
+        &mut w,
+        &c,
+        "r/.git/modules/x/objects/ab/tmp_obj_1",
+        "partial\n",
+    );
+    new_file(&mut w, &c, "r/.git/modules/x/index.lock", "staged\n");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert!(
+        bytes_at(&w, root, "r/.git/modules/x/objects/ab/cd").is_some(),
+        "kept"
+    );
+    assert_eq!(
+        bytes_at(&w, root, "r/.git/modules/x/objects/ab/tmp_obj_1"),
+        None
+    );
+    assert_eq!(bytes_at(&w, root, "r/.git/modules/x/index.lock"), None);
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/modules/x/objects/ab/cd"),
+        None,
+        "its own delete"
+    );
+    assert!(
+        bytes_at(&w, f, "r/.git/modules/x/index.lock").is_some(),
+        "its own lock"
+    );
+}
+
+/// R17.3 and R17.4 where the tree's root is a bare repository (`HEAD`,
+/// `objects/` and `refs/` at the top): a git server's repository volume.
+#[test]
+fn r17_3_a_root_that_is_a_bare_repository() {
+    let mut w = world();
+    for d in ["objects", "objects/ab", "refs", "refs/heads"] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+    w.rename(&m1(), "a", "HEAD");
+    w.rename(&m1(), "b", "objects/ab/cd");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.unlink(&c, "objects/ab/cd");
+    new_file(&mut w, &c, "objects/ab/tmp_obj_1", "partial\n");
+    new_file(&mut w, &c, "packed-refs.lock", "refs\n");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert!(bytes_at(&w, root, "objects/ab/cd").is_some(), "kept");
+    assert_eq!(bytes_at(&w, root, "objects/ab/tmp_obj_1"), None);
+    assert_eq!(bytes_at(&w, root, "packed-refs.lock"), None);
+    assert_eq!(bytes_at(&w, f, "objects/ab/cd"), None, "its own delete");
+    assert!(
+        bytes_at(&w, f, "packed-refs.lock").is_some(),
+        "its own lock"
+    );
+}
+
 /// R17.4: a lock and a temporary object never land, and the upstream's never
 /// show in a fork; each tree keeps its own.
 #[test]

@@ -1,6 +1,3 @@
 # Traces that fail for an open finding (MODEL.md) or an engine change an
 # entry of .claude/errata.md names, which replay requires to keep failing:
 # `<finding> <trace file>`. Take a line off when its finding closes.
-52 r17_3_an_object_delete_never_crosses.trace
-52 r17_3_a_bare_repositorys_object_deletes_never_cross.trace
-52 random_interleavings_nested.seed24.trace

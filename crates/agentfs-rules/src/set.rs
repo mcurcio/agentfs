@@ -141,13 +141,14 @@ impl RuleSet {
 
     /// Where a new name lives. Judged in this order, first match wins: an
     /// untracked parent; a FIFO or socket (git's fsmonitor socket among
-    /// them); `-agentfs`; `info/exclude`; a group's `-shm`
-    /// ([`Untracked::Rebuilt`]); else tracked: a file
-    /// `agentfs.commit=fsync` marks as a member of its group
-    /// ([`When::Points`], [`Keep::Pieces`]), a file within a git directory
-    /// ([`within_git_dir`]: a nested repository's `.git`, or a gitfile) or
+    /// them); `-agentfs`; `info/exclude`; else tracked: a file within a
+    /// git directory ([`within_git_dir`]: a nested repository's `.git`, or a
+    /// gitfile) as [`Form::WHOLE`], never a group's member, since the
+    /// crossing rules judge its files one at a time; a group's `-shm`
+    /// untracked ([`Untracked::Rebuilt`]); a file `agentfs.commit=fsync`
+    /// marks as a member of its group ([`When::Points`], [`Keep::Pieces`]);
     /// one `info/attributes` unsets `merge` for (`-merge`, `binary`) as
-    /// [`Form::WHOLE`], any other name as [`Form::LINES`]. A nested
+    /// [`Form::WHOLE`]; any other name as [`Form::LINES`]. A nested
     /// repository is recorded as written (docs/trees.md, "Nested
     /// repositories"). Pure and total.
     pub fn place(&self, path: &str, kind: NewKind, facts: PathFacts) -> Placement {
@@ -159,6 +160,10 @@ impl RuleSet {
             Untracked::NeverRecord
         } else if let Some(pattern) = self.operator.ignored(path, kind == NewKind::Dir) {
             Untracked::Ignored { pattern }
+        } else if kind == NewKind::File && within_git_dir(path).is_some() {
+            // Before groups: the crossing rules judge a git directory's files
+            // one at a time, so a group there would not land whole (R16.2).
+            return Placement::Tracked(Form::WHOLE);
         } else {
             return match self.group_of(path, kind) {
                 Some(None) => Placement::Untracked(Untracked::Rebuilt),
@@ -166,9 +171,7 @@ impl RuleSet {
                     when: When::Points(group),
                     keep: Keep::Pieces,
                 }),
-                None if kind == NewKind::File
-                    && (within_git_dir(path).is_some() || self.kept_whole(path)) =>
-                {
+                None if kind == NewKind::File && self.kept_whole(path) => {
                     Placement::Tracked(Form::WHOLE)
                 }
                 None => Placement::Tracked(Form::LINES),
@@ -473,6 +476,28 @@ mod tests {
                 untracked(Untracked::Special)
             );
         }
+    }
+
+    /// A file within a git directory is kept whole even where
+    /// `info/attributes` marks it a group's member (R17.1): a group there
+    /// would cross a file at a time (R17.3, R17.4), not whole (R16.2).
+    #[test]
+    fn a_file_within_a_git_directory_is_never_a_groups_member() {
+        let rules = set("", "*.db agentfs.commit=fsync agentfs.group=sqlite\n");
+        for path in ["r/.git/x.db", "r/.git/x.db-wal", "r/.git/objects/x.db-shm"] {
+            assert_eq!(
+                rules.place(path, NewKind::File, NONE),
+                Placement::Tracked(Form::WHOLE),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            rules.place("r/x.db", NewKind::File, NONE),
+            Placement::Tracked(Form {
+                when: When::Points(_),
+                ..
+            })
+        ));
     }
 
     /// A gitfile (`.git` as a file, as `git worktree` and submodules write
