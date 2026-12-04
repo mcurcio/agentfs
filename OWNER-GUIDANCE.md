@@ -221,3 +221,11 @@ on his answer.
   7. The model's finding 53 and a lock file a fork's take copies: "?" [Not understood as asked; restated with background.]
   Applies to: tree-view collisions and telemetry, `agentfs-service` (the take loop), the launcher's drain, `README.md`, `docs/target-architecture/future/one-engine.md` M6.
 - **Guidance**, 2026-12-04. On M6's design going up as PR #53, stacked on PR #52: "i dont want multiple PRs for the same work. why do we need both 52 and 53?" [M6 is built on PR #52's branch; #53 was folded into it.] Asked about the questions on M6: "im having trouble answering the questions you asked. Do we have a user guide to terminology and user actions? That would help me understand what `patch submit` means, what a `fork` is, when a collision might happen and what a`pending file` is, etc". Applies to: how work is split into PRs; `docs/user-guide.md`.
+- **Guidance**, 2026-12-04. Asked about M6's questions again, restated in the user guide's terms:
+  - Asked whether an iac patch and a revert are judged like a fork's save, line by line (R18): "are you asking about nested .git repos? line-by-line seems wrong for binary files". [Not answered. R18 is not about nested repositories. Files marked `binary` or `-merge` are kept whole; R18 is restated with that.]
+  - Asked whether restore and revert may run only on a stopped volume: "yes".
+  - Asked whether `patch submit` is the producer contract: "ok for now".
+  - Asked whether a fork sees its own commit (finding 53): "ok".
+  - Asked whether a new fork never copies git lock files: "ok".
+  - On why the work sat on several PRs: "the multiple PRs are probably a result of this long session which was initially aimed at answering the question of how to handle forks via the tree model. We kept the session open for the proof-of-concept, but we should have finalized the experiment at some point and gone into productionization mode instead." [PRs #50, #51 and #52 become one PR, #52, against main.]
+  Applies to: `docs/target-architecture/future/m6-patches-restore-revert.md` questions 2 and 3, the model's finding 53, fork creation, how work is split into PRs.
