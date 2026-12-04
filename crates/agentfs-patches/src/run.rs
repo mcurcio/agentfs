@@ -1,12 +1,15 @@
 //! One run of the patch queue (M6 slice S3a): the order, the gaps, the
 //! duplicates, the barriers and which verdicts are final.
 
+use alloc::format;
 use alloc::vec::Vec;
 
 use agentfs_contracts::name::ForkKey;
 use agentfs_contracts::patches::{
-    InboxPatch, PatchAccept, PatchAuthor, PatchNumber, PatchesEvent, PatchesRow, QueueStop, Verdict,
+    HoldReason, InboxPatch, PatchAccept, PatchAuthor, PatchNumber, PatchRecord, PatchesEvent,
+    PatchesRow, QueueStop, StopReason, Unfit, Verdict,
 };
+use agentfs_contracts::paths::TreeName;
 use agentfs_contracts::replication::CommitId;
 
 /// A patch the run takes: the service integrates it under `key`, a keyed
@@ -42,37 +45,39 @@ pub enum Next {
 /// `patch/<n>/<tip>`: the key of the fork patch `number` at `tip` is taken
 /// on. A replaced patch (another tip) is a new key, judged afresh. The one
 /// home of the format.
-#[expect(
-    unused_variables,
-    reason = "the interface of M6 slice S3a; its body lands with the slice"
-)]
 pub fn fork_key(number: PatchNumber, tip: CommitId) -> ForkKey {
-    unimplemented!("M6 slice S3a: fork_key")
+    // Invariant: `patch/`, ten digits, `/` and forty hex digits are 57 bytes
+    // of printable ASCII, inside every bound `ForkKey::parse` checks.
+    ForkKey::parse(&format!("patch/{number}/{tip}")).expect("a patch's fork key is a fork key")
 }
 
 /// One run: the row as it was when the run began, the inbox's patches, and
 /// how far the run has walked. Each patch number is acted on at most once
 /// per run, so a run ends.
 #[derive(Debug, Clone)]
-#[expect(
-    dead_code,
-    reason = "the interface of M6 slice S3a; its body lands with the slice"
-)]
 pub struct PatchRun {
     row: PatchesRow,
+    /// Sorted by number, one patch per number.
     inbox: Vec<InboxPatch>,
     accept: PatchAccept,
+    /// The last number the walk acted on or passed over.
     walked: Option<PatchNumber>,
+    /// A stop was named or recorded: the rest stays queued.
+    ended: bool,
 }
 
 impl PatchRun {
     /// A run over `inbox` (any order: the run sorts it by number) from `row`.
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S3a; its body lands with the slice"
-    )]
-    pub fn new(row: PatchesRow, inbox: Vec<InboxPatch>, accept: PatchAccept) -> Self {
-        unimplemented!("M6 slice S3a: PatchRun::new")
+    pub fn new(row: PatchesRow, mut inbox: Vec<InboxPatch>, accept: PatchAccept) -> Self {
+        inbox.sort_by_key(|patch| patch.number);
+        inbox.dedup_by_key(|patch| patch.number);
+        Self {
+            row,
+            inbox,
+            accept,
+            walked: None,
+            ended: false,
+        }
     }
 
     /// The next action, the walk moved past the patch it names. In number
@@ -86,36 +91,702 @@ impl PatchRun {
     /// behind it; under `PatchAccept::Approval` or `Command` every other
     /// patch is held `not_judged`; else it is taken.
     pub fn next_action(&mut self) -> Next {
-        unimplemented!("M6 slice S3a: PatchRun::next_action")
+        while !self.ended {
+            let expected = match self.walked {
+                None => PatchNumber::FIRST,
+                Some(last) => match PatchNumber::new(last.get() + 1) {
+                    Some(next) => next,
+                    None => return Next::Done,
+                },
+            };
+            let Some(at) = self.inbox.iter().position(|p| p.number >= expected) else {
+                return Next::Done;
+            };
+            let number = self.inbox[at].number;
+            if number != expected {
+                self.ended = true;
+                return Next::Stop(QueueStop {
+                    at: expected,
+                    reason: StopReason::Gap,
+                });
+            }
+            self.walked = Some(number);
+            if let Some(next) = self.decide(at) {
+                return next;
+            }
+        }
+        Next::Done
+    }
+
+    /// What the patch at `at` in the inbox needs, `None` to pass it over.
+    fn decide(&self, at: usize) -> Option<Next> {
+        let patch = &self.inbox[at];
+        let earlier = &self.inbox[..at];
+        let decided = |verdict| {
+            Some(Next::Decide {
+                number: patch.number,
+                tip: patch.tip,
+                verdict,
+            })
+        };
+        if let Some(record) = self.row.patches.get(&patch.number)
+            && (matches!(record.verdict, Verdict::Landed { .. })
+                || (record.tip == patch.tip && is_final(&record.verdict)))
+        {
+            return None;
+        }
+        if let Some(of) = earlier.iter().find(|e| e.tip == patch.tip) {
+            return decided(Verdict::Duplicate { of: of.number });
+        }
+        if let Some(behind) = earlier.iter().find(|e| e.barrier && self.holds(e)) {
+            return decided(Verdict::Waiting {
+                behind: behind.number,
+            });
+        }
+        let Some(base) = patch.base.filter(|_| patch.unfit.is_none()) else {
+            return decided(unfit_verdict(patch.unfit.as_ref()));
+        };
+        if patch.empty {
+            return decided(Verdict::Skipped);
+        }
+        if self.accept != PatchAccept::CleanMerge {
+            return decided(held(HoldReason::NotJudged, Vec::new()));
+        }
+        Some(Next::Take(Take {
+            number: patch.number,
+            tip: patch.tip,
+            base,
+            key: fork_key(patch.number, patch.tip),
+            author: patch.author.clone(),
+        }))
+    }
+
+    /// The row holds `patch` held, at the tip the inbox holds now.
+    fn holds(&self, patch: &InboxPatch) -> bool {
+        self.row.patches.get(&patch.number).is_some_and(|record| {
+            record.tip == patch.tip && matches!(record.verdict, Verdict::Held { .. })
+        })
     }
 
     /// The row with patch `number`'s verdict (at `tip`) and the run's stop
     /// cleared, and the event to record with it.
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S3a; its body lands with the slice"
-    )]
     pub fn judged(
         &mut self,
         number: PatchNumber,
         tip: CommitId,
         verdict: Verdict,
     ) -> (PatchesRow, PatchesEvent) {
-        unimplemented!("M6 slice S3a: PatchRun::judged")
+        self.row.patches.insert(
+            number,
+            PatchRecord {
+                tip,
+                verdict: verdict.clone(),
+            },
+        );
+        self.row.stopped = None;
+        (
+            self.row.clone(),
+            PatchesEvent::PatchJudged {
+                number,
+                tip,
+                verdict,
+            },
+        )
     }
 
     /// The row with the run's stop and the event to record with it; `None`
     /// when the row already holds this stop (nothing to record).
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S3a; its body lands with the slice"
-    )]
     pub fn stopped(&mut self, stop: QueueStop) -> Option<(PatchesRow, PatchesEvent)> {
-        unimplemented!("M6 slice S3a: PatchRun::stopped")
+        self.ended = true;
+        if self.row.stopped.as_ref() == Some(&stop) {
+            return None;
+        }
+        self.row.stopped = Some(stop.clone());
+        Some((self.row.clone(), PatchesEvent::QueueStopped(stop)))
     }
 
     /// The row as the run's verdicts leave it so far.
     pub fn row(&self) -> &PatchesRow {
         &self.row
+    }
+}
+
+/// Final for its tip: never judged again while the inbox holds that tip.
+/// `waiting` and `not_judged` are judged again at every run.
+fn is_final(verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Landed { .. } | Verdict::Duplicate { .. } | Verdict::Skipped => true,
+        Verdict::Held { reason, .. } => *reason != HoldReason::NotJudged,
+        Verdict::Waiting { .. } => false,
+    }
+}
+
+/// The hold for an unfit patch; a patch with no base and no reason read is
+/// held `unsupported` (a root commit, as [`Unfit::Unsupported`] says).
+fn unfit_verdict(unfit: Option<&Unfit>) -> Verdict {
+    match unfit {
+        Some(Unfit::MergeCommit) => held(HoldReason::MergeCommit, Vec::new()),
+        Some(Unfit::TooLarge { .. }) => held(HoldReason::TooLarge, Vec::new()),
+        Some(Unfit::Unsupported { paths }) => held(
+            HoldReason::Unsupported,
+            // A git path is always a tree path; one that is not is dropped
+            // from the record, never the hold.
+            paths
+                .iter()
+                .filter_map(|path| TreeName::new(path.as_str()).ok())
+                .collect(),
+        ),
+        None => held(HoldReason::Unsupported, Vec::new()),
+    }
+}
+
+fn held(reason: HoldReason, paths: Vec<TreeName>) -> Verdict {
+    Verdict::Held { reason, paths }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(byte: u8) -> CommitId {
+        CommitId::from_bytes([byte; 20])
+    }
+
+    fn number(n: u64) -> PatchNumber {
+        PatchNumber::new(n).expect("a patch number")
+    }
+
+    fn author() -> PatchAuthor {
+        PatchAuthor {
+            name: "producer".to_owned(),
+            email: "producer@example.com".to_owned(),
+            seconds: 1_700_000_000,
+            offset_minutes: 0,
+        }
+    }
+
+    /// Patch `n` at tip `tip`, written against commit 0xBB.
+    fn patch(n: u64, tip: u8) -> InboxPatch {
+        InboxPatch {
+            number: number(n),
+            tip: commit(tip),
+            base: Some(commit(0xBB)),
+            author: author(),
+            barrier: false,
+            empty: false,
+            unfit: None,
+        }
+    }
+
+    fn barrier(n: u64, tip: u8) -> InboxPatch {
+        InboxPatch {
+            barrier: true,
+            ..patch(n, tip)
+        }
+    }
+
+    fn landed() -> Verdict {
+        Verdict::Landed { at: commit(0xEE) }
+    }
+
+    fn held(reason: HoldReason) -> Verdict {
+        Verdict::Held {
+            reason,
+            paths: Vec::new(),
+        }
+    }
+
+    fn row(records: &[(u64, u8, Verdict)]) -> PatchesRow {
+        PatchesRow {
+            patches: records
+                .iter()
+                .map(|(n, tip, verdict)| {
+                    (
+                        number(*n),
+                        PatchRecord {
+                            tip: commit(*tip),
+                            verdict: verdict.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            stopped: None,
+        }
+    }
+
+    fn take(n: u64, tip: u8) -> Next {
+        Next::Take(Take {
+            number: number(n),
+            tip: commit(tip),
+            base: commit(0xBB),
+            key: fork_key(number(n), commit(tip)),
+            author: author(),
+        })
+    }
+
+    fn decide(n: u64, tip: u8, verdict: Verdict) -> Next {
+        Next::Decide {
+            number: number(n),
+            tip: commit(tip),
+            verdict,
+        }
+    }
+
+    /// Plays the service: each take's verdict from `outcome`, each verdict
+    /// and stop folded into the row. The actions the run named, then the row.
+    fn drive(
+        mut run: PatchRun,
+        outcome: impl Fn(&Take) -> Verdict,
+    ) -> (Vec<Next>, Vec<PatchesEvent>, PatchesRow) {
+        let mut actions = Vec::new();
+        let mut events = Vec::new();
+        loop {
+            let next = run.next_action();
+            actions.push(next.clone());
+            match next {
+                Next::Take(take) => {
+                    let (_, event) = run.judged(take.number, take.tip, outcome(&take));
+                    events.push(event);
+                }
+                Next::Decide {
+                    number,
+                    tip,
+                    verdict,
+                } => {
+                    let (_, event) = run.judged(number, tip, verdict);
+                    events.push(event);
+                }
+                Next::Stop(stop) => {
+                    events.extend(run.stopped(stop).map(|(_, event)| event));
+                    assert_eq!(run.next_action(), Next::Done, "a stop ends the run");
+                    break;
+                }
+                Next::Done => break,
+            }
+            assert!(actions.len() < 100, "a run ends");
+        }
+        (actions, events, run.row().clone())
+    }
+
+    fn actions(row: PatchesRow, inbox: Vec<InboxPatch>, accept: PatchAccept) -> Vec<Next> {
+        drive(PatchRun::new(row, inbox, accept), |_| landed()).0
+    }
+
+    #[test]
+    fn fork_key_is_patch_number_and_tip() {
+        let key = fork_key(number(7), commit(0xAB));
+        assert_eq!(
+            key.as_str(),
+            format!("patch/0000000007/{}", "ab".repeat(20))
+        );
+        assert_ne!(
+            key,
+            fork_key(number(7), commit(0xAC)),
+            "a new tip is a new key"
+        );
+    }
+
+    #[test]
+    fn patches_are_taken_in_number_order_whatever_the_inbox_order() {
+        let got = actions(
+            PatchesRow::default(),
+            vec![patch(3, 3), patch(1, 1), patch(2, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(got, vec![take(1, 1), take(2, 2), take(3, 3), Next::Done]);
+    }
+
+    #[test]
+    fn rule_1_a_missing_number_below_a_queued_one_stops_the_run() {
+        let (got, events, row) = drive(
+            PatchRun::new(
+                PatchesRow::default(),
+                vec![patch(1, 1), patch(3, 3), patch(4, 4)],
+                PatchAccept::CleanMerge,
+            ),
+            |_| landed(),
+        );
+        let gap = QueueStop {
+            at: number(2),
+            reason: StopReason::Gap,
+        };
+        assert_eq!(got, vec![take(1, 1), Next::Stop(gap.clone())]);
+        assert_eq!(
+            events.last(),
+            Some(&PatchesEvent::QueueStopped(gap.clone()))
+        );
+        assert_eq!(row.stopped, Some(gap));
+        assert!(!row.patches.contains_key(&number(3)), "nothing past a gap");
+    }
+
+    #[test]
+    fn rule_1_a_missing_first_number_is_a_gap() {
+        let got = actions(
+            PatchesRow::default(),
+            vec![patch(2, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(
+            got,
+            vec![Next::Stop(QueueStop {
+                at: PatchNumber::FIRST,
+                reason: StopReason::Gap,
+            })]
+        );
+    }
+
+    #[test]
+    fn rule_2_final_verdicts_for_the_same_tip_are_passed_over() {
+        let before = row(&[
+            (1, 1, landed()),
+            (2, 2, held(HoldReason::Conflict)),
+            (3, 1, Verdict::Duplicate { of: number(1) }),
+            (4, 4, Verdict::Skipped),
+            (5, 5, held(HoldReason::Unsupported)),
+        ]);
+        let inbox = vec![
+            patch(1, 1),
+            patch(2, 2),
+            patch(3, 1),
+            patch(4, 4),
+            patch(5, 5),
+            patch(6, 6),
+        ];
+        let (got, events, after) = drive(
+            PatchRun::new(before.clone(), inbox, PatchAccept::CleanMerge),
+            |_| landed(),
+        );
+        assert_eq!(got, vec![take(6, 6), Next::Done]);
+        assert_eq!(events.len(), 1, "no event for a patch passed over");
+        assert_eq!(
+            after.patches.get(&number(2)),
+            before.patches.get(&number(2))
+        );
+    }
+
+    #[test]
+    fn rule_2_a_landed_number_whose_ref_moved_is_passed_over() {
+        let got = actions(
+            row(&[(1, 1, landed())]),
+            vec![patch(1, 9), patch(2, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(got, vec![take(2, 2), Next::Done]);
+    }
+
+    #[test]
+    fn rule_3_a_tip_an_earlier_number_holds_is_a_duplicate_of_it() {
+        let got = actions(
+            PatchesRow::default(),
+            vec![patch(1, 1), patch(2, 2), patch(3, 1), patch(4, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(
+            got,
+            vec![
+                take(1, 1),
+                take(2, 2),
+                decide(3, 1, Verdict::Duplicate { of: number(1) }),
+                decide(4, 2, Verdict::Duplicate { of: number(2) }),
+                Next::Done,
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_4_a_held_barrier_holds_every_later_patch_and_nothing_else_does() {
+        // Patch 1 is held but no barrier: patch 2 is still taken. Barrier 3
+        // is held: 4 and 5 wait behind it.
+        let (got, _, _) = drive(
+            PatchRun::new(
+                PatchesRow::default(),
+                vec![
+                    patch(1, 1),
+                    patch(2, 2),
+                    barrier(3, 3),
+                    patch(4, 4),
+                    patch(5, 5),
+                ],
+                PatchAccept::CleanMerge,
+            ),
+            |take| {
+                if take.number == number(1) || take.number == number(3) {
+                    held(HoldReason::Conflict)
+                } else {
+                    landed()
+                }
+            },
+        );
+        let behind = Verdict::Waiting { behind: number(3) };
+        assert_eq!(
+            got,
+            vec![
+                take(1, 1),
+                take(2, 2),
+                take(3, 3),
+                decide(4, 4, behind.clone()),
+                decide(5, 5, behind),
+                Next::Done,
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_4_a_barrier_that_landed_holds_nothing() {
+        let got = actions(
+            row(&[(1, 1, landed())]),
+            vec![barrier(1, 1), patch(2, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(got, vec![take(2, 2), Next::Done]);
+    }
+
+    #[test]
+    fn rule_4_a_held_barrier_from_an_earlier_run_still_holds() {
+        let got = actions(
+            row(&[
+                (1, 1, held(HoldReason::Conflict)),
+                (2, 2, Verdict::Waiting { behind: number(1) }),
+            ]),
+            vec![barrier(1, 1), patch(2, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(
+            got,
+            vec![
+                decide(2, 2, Verdict::Waiting { behind: number(1) }),
+                Next::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_5_an_unfit_patch_is_held_for_its_reason_with_its_paths() {
+        let unfit = |n, unfit| InboxPatch {
+            unfit: Some(unfit),
+            ..patch(n, n as u8)
+        };
+        let got = actions(
+            PatchesRow::default(),
+            vec![
+                unfit(1, Unfit::MergeCommit),
+                unfit(2, Unfit::TooLarge { paths: 5000 }),
+                unfit(
+                    3,
+                    Unfit::Unsupported {
+                        paths: vec!["keyed-db/x".to_owned()],
+                    },
+                ),
+            ],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(
+            got,
+            vec![
+                decide(1, 1, held(HoldReason::MergeCommit)),
+                decide(2, 2, held(HoldReason::TooLarge)),
+                decide(
+                    3,
+                    3,
+                    Verdict::Held {
+                        reason: HoldReason::Unsupported,
+                        paths: vec![TreeName::new("keyed-db/x").expect("a tree name")],
+                    }
+                ),
+                Next::Done,
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_5_a_patch_with_no_base_is_held_unsupported() {
+        let got = actions(
+            PatchesRow::default(),
+            vec![InboxPatch {
+                base: None,
+                ..patch(1, 1)
+            }],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(
+            got,
+            vec![decide(1, 1, held(HoldReason::Unsupported)), Next::Done]
+        );
+    }
+
+    #[test]
+    fn rule_6_an_empty_patch_is_skipped() {
+        let got = actions(
+            PatchesRow::default(),
+            vec![
+                InboxPatch {
+                    empty: true,
+                    ..patch(1, 1)
+                },
+                patch(2, 2),
+            ],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(
+            got,
+            vec![decide(1, 1, Verdict::Skipped), take(2, 2), Next::Done]
+        );
+    }
+
+    #[test]
+    fn rule_7_without_clean_merge_every_patch_is_held_not_judged() {
+        for accept in [PatchAccept::Approval, PatchAccept::Command] {
+            let got = actions(
+                PatchesRow::default(),
+                vec![patch(1, 1), patch(2, 2)],
+                accept,
+            );
+            assert_eq!(
+                got,
+                vec![
+                    decide(1, 1, held(HoldReason::NotJudged)),
+                    decide(2, 2, held(HoldReason::NotJudged)),
+                    Next::Done,
+                ],
+                "{accept:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_8_a_fit_patch_is_taken_at_its_base_under_its_key() {
+        let mut run = PatchRun::new(
+            PatchesRow::default(),
+            vec![patch(1, 1)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(run.next_action(), take(1, 1));
+    }
+
+    #[test]
+    fn a_replaced_held_tip_is_taken_again() {
+        let got = actions(
+            row(&[(1, 1, held(HoldReason::Conflict))]),
+            vec![patch(1, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(got, vec![take(1, 2), Next::Done]);
+    }
+
+    #[test]
+    fn a_second_run_over_the_same_row_decides_nothing() {
+        let inbox = vec![
+            patch(1, 1),
+            patch(2, 2),
+            patch(3, 1),
+            InboxPatch {
+                empty: true,
+                ..patch(4, 4)
+            },
+            InboxPatch {
+                unfit: Some(Unfit::MergeCommit),
+                ..patch(5, 5)
+            },
+            patch(6, 6),
+        ];
+        let outcome = |take: &Take| {
+            if take.number == number(2) {
+                held(HoldReason::Conflict)
+            } else {
+                landed()
+            }
+        };
+        let (first, _, row) = drive(
+            PatchRun::new(
+                PatchesRow::default(),
+                inbox.clone(),
+                PatchAccept::CleanMerge,
+            ),
+            outcome,
+        );
+        assert_eq!(first.len(), 7, "every patch decided once: {first:?}");
+        let (second, events, again) = drive(
+            PatchRun::new(row.clone(), inbox, PatchAccept::CleanMerge),
+            outcome,
+        );
+        assert_eq!(second, vec![Next::Done]);
+        assert!(events.is_empty());
+        assert_eq!(again, row);
+    }
+
+    #[test]
+    fn not_judged_is_judged_again_every_run() {
+        let inbox = vec![patch(1, 1)];
+        let (_, _, row) = drive(
+            PatchRun::new(PatchesRow::default(), inbox.clone(), PatchAccept::Approval),
+            |_| landed(),
+        );
+        let (again, _, _) = drive(
+            PatchRun::new(row.clone(), inbox.clone(), PatchAccept::Approval),
+            |_| landed(),
+        );
+        assert_eq!(
+            again,
+            vec![decide(1, 1, held(HoldReason::NotJudged)), Next::Done]
+        );
+        let (now_clean, _, _) = drive(PatchRun::new(row, inbox, PatchAccept::CleanMerge), |_| {
+            landed()
+        });
+        assert_eq!(now_clean, vec![take(1, 1), Next::Done]);
+    }
+
+    #[test]
+    fn judged_replaces_one_record_never_shrinks_and_clears_the_stop() {
+        let mut before = row(&[(1, 1, landed()), (2, 2, held(HoldReason::Conflict))]);
+        before.stopped = Some(QueueStop {
+            at: number(2),
+            reason: StopReason::Failed {
+                detail: "apply".to_owned(),
+            },
+        });
+        let mut run = PatchRun::new(before, Vec::new(), PatchAccept::CleanMerge);
+        let (after, event) = run.judged(number(2), commit(3), landed());
+        assert_eq!(after.patches.len(), 2);
+        assert_eq!(after.patches[&number(1)].verdict, landed());
+        assert_eq!(
+            after.patches[&number(2)],
+            PatchRecord {
+                tip: commit(3),
+                verdict: landed()
+            }
+        );
+        assert_eq!(after.stopped, None);
+        assert_eq!(
+            event,
+            PatchesEvent::PatchJudged {
+                number: number(2),
+                tip: commit(3),
+                verdict: landed()
+            }
+        );
+        assert_eq!(run.row(), &after);
+    }
+
+    #[test]
+    fn stopped_records_a_stop_once_and_ends_the_run() {
+        let stop = QueueStop {
+            at: number(1),
+            reason: StopReason::Failed {
+                detail: "take".to_owned(),
+            },
+        };
+        let mut run = PatchRun::new(
+            PatchesRow::default(),
+            vec![patch(1, 1), patch(2, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(run.next_action(), take(1, 1));
+        let (after, event) = run.stopped(stop.clone()).expect("a new stop");
+        assert_eq!(after.stopped, Some(stop.clone()));
+        assert_eq!(event, PatchesEvent::QueueStopped(stop.clone()));
+        assert_eq!(run.next_action(), Next::Done, "the rest stays queued");
+
+        let mut again = PatchRun::new(after, vec![patch(1, 1)], PatchAccept::CleanMerge);
+        assert_eq!(again.stopped(stop), None, "the row already holds it");
     }
 }
