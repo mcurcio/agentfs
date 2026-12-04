@@ -527,6 +527,35 @@ fn a_client_end_saves_its_open_after_a_save_in_flight() {
     assert!(subjects[1].contains(" by a"), "{subjects:?}");
 }
 
+/// A RELEASE that reaches a view after its client's end (the kernel sends
+/// it late, as at a mount's stop) finds its open already saved by that
+/// end: nothing is left to do, so it answers unchanged, never NotFound,
+/// and saves nothing twice.
+#[test]
+fn a_release_after_the_client_end_finds_its_open_saved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rec, mut sessions) = serve(tmp.path());
+    let (a_id, a) = bound(&mut sessions, "a");
+    save(&a, "f", b"0000");
+    save(&a, "g", b"0000");
+    let late = written(&a, "f", 0, b"AAAA");
+    let synced = written(&a, "g", 0, b"GGGG");
+    sessions.unbind(a_id);
+    assert_eq!(read(&rec, ROOT, "f"), b"AAAA", "the end saved the open");
+    let begun = a.start_close(late).unwrap();
+    assert!(
+        matches!(begun, Closing::Saved(Saved::Unchanged)),
+        "a late release has nothing to save"
+    );
+    assert_eq!(a.close(synced).unwrap(), Saved::Unchanged);
+    rec.settle().unwrap();
+    let subjects = root_subjects(tmp.path());
+    // The root's commit, each file's create and first save, then the end's
+    // save of each: the late releases add none.
+    assert_eq!(subjects.len(), 7, "{subjects:?}");
+    assert_eq!(read(&rec, ROOT, "g"), b"GGGG");
+}
+
 /// A failed save of a file is never saved ahead of an earlier-begun save
 /// of it still in flight: the tree's next step leaves it pending, and a
 /// step after that save's landing saves it.

@@ -8,6 +8,7 @@
 //!
 //! Lock order: the tree actor's lock, then the bindings'.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,11 +173,18 @@ impl TreeSession {
     /// # Errors
     ///
     /// [`Error::NotFound`] for an open that is not this session's; as
-    /// [`TreeActor::close`].
+    /// [`TreeActor::close`]. Unbound, [`Saved::Unchanged`], as
+    /// [`TreeSession::start_close`].
     pub fn close(&self, handle: u64) -> Result<Saved> {
-        self.sessions.recording.close_with(handle, |actor| {
-            own(actor, self.tree, self.writes_as().as_ref(), handle)
-        })
+        let ended = Cell::new(false);
+        let saved = self
+            .sessions
+            .recording
+            .close_with(handle, |actor| self.own_or_ended(actor, handle, &ended));
+        match saved {
+            Err(Error::NotFound) if ended.get() => Ok(Saved::Unchanged),
+            saved => saved,
+        }
     }
 
     /// RELEASE's first half for this session's open `handle`
@@ -187,11 +195,31 @@ impl TreeSession {
     /// # Errors
     ///
     /// [`Error::NotFound`] for an open that is not this session's; as
-    /// [`Recording::start_close_with`].
+    /// [`Recording::start_close_with`]. Once the session is unbound, its
+    /// client's end has closed every open of it as a save
+    /// ([`Sessions::unbind`]): a RELEASE the kernel sends after that (as
+    /// at a mount's stop) has nothing to save, and answers
+    /// [`Saved::Unchanged`].
     pub fn start_close(&self, handle: u64) -> Result<Closing> {
-        self.sessions.recording.start_close_with(handle, |actor| {
-            own(actor, self.tree, self.writes_as().as_ref(), handle)
-        })
+        let ended = Cell::new(false);
+        let begun = self
+            .sessions
+            .recording
+            .start_close_with(handle, |actor| self.own_or_ended(actor, handle, &ended));
+        match begun {
+            Err(Error::NotFound) if ended.get() => Ok(Closing::Saved(Saved::Unchanged)),
+            begun => begun,
+        }
+    }
+
+    /// `handle` checked as this session's open under the actor's lock;
+    /// `ended` set when the session is unbound, whose end closed its opens.
+    fn own_or_ended(&self, actor: &TreeActor, handle: u64, ended: &Cell<bool>) -> Result<()> {
+        if !self.sessions.bindings().contains_key(&self.id) {
+            ended.set(true);
+            return Err(Error::NotFound);
+        }
+        own(actor, self.tree, self.writes_as().as_ref(), handle)
     }
 
     /// Runs `then`, the retry of a refused path call, once every save of

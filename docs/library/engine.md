@@ -536,7 +536,11 @@ the same file; dropped unfinished, a panic included, it stays pending as a faile
 close (counted in `failed_saves`). `close(handle)` and `Recording::close_with` are
 both halves on the caller's thread, for the CLI, tests and recovery;
 `Recording::start_close_with(handle, check)` is the first half with a check run
-under the same hold, which `TreeSession::start_close` uses.
+under the same hold, which `TreeSession::start_close` uses. Once the session is
+unbound, its client's end has closed its opens as saves, so
+`TreeSession::start_close` answers `Saved(Unchanged)` and `TreeSession::close`
+`Unchanged`, with nothing done: a RELEASE that reaches a view after the end
+is not a failure.
 `SessionGuard::open_map(path)` is what an open reads: the file as this client's
 pending saves leave it (their own calls and the page-write pieces their saves
 take, replayed on the saved map in close order), else the saved map; never
