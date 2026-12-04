@@ -183,14 +183,18 @@ impl Mirrors {
             .collect()
     }
 
-    pub(crate) fn settle(&self, at_most: Duration) -> Vec<MirrorStatus> {
+    pub(crate) fn settle(&self, recording: &Recording, at_most: Duration) -> Vec<MirrorStatus> {
         let deadline = Instant::now() + at_most;
-        let Some(first) = self.running.first() else {
-            return Vec::new();
-        };
         if self.stopped {
             return self.statuses();
         }
+        let Some(first) = self.running.first() else {
+            // Zero remotes: only the build is waited for. A failed build
+            // has no mirror to report it; the caller's next read of
+            // history meets it.
+            let _ = BuiltRefs::new(recording).built_all();
+            return Vec::new();
+        };
         // A built point the store cannot read is waited for as each
         // mirror's failed read of it.
         let built = match first.source.built_all() {
@@ -353,7 +357,9 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
         End::Ended => {}
     }
     if grace.is_zero() {
-        return "skipped (no push grace)".to_owned();
+        // `--push-grace 0`, or a drop with no stop (a start refused after
+        // the stage): not necessarily the flag.
+        return "skipped (stopped without a last push)".to_owned();
     }
     match &state.finished {
         None => "not attempted within the push grace".to_owned(),
@@ -570,11 +576,13 @@ impl Domains {
     }
 
     /// Waits until history has built every record appended before the call
-    /// and each mirror has been offered that point, or failed to read it
-    /// ([`MirrorStatus::unread`]), and is not mid-attempt, or `at_most`
-    /// passes; answers `mirrors()`.
+    /// (with zero remotes too; a save still pending is not waited for:
+    /// `Recording::settle` waits for those), then until each mirror has been offered that point, or failed
+    /// to read it ([`MirrorStatus::unread`]), and is not mid-attempt, or
+    /// `at_most` passes; answers `mirrors()`. `at_most` bounds the wait for
+    /// the mirrors, not the build's.
     pub fn settle_mirrors(&self, at_most: Duration) -> Vec<MirrorStatus> {
-        self.mirrors.settle(at_most)
+        self.mirrors.settle(self.sessions().recording(), at_most)
     }
 
     /// The stop's last push and the mirrors' end: every record appended is

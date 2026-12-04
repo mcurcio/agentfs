@@ -71,10 +71,39 @@ thread. Its calls:
 | `abandon()` | The stop with no drain, which consumes the domains (below) |
 | `released()` | Whether Volume has released the volume |
 | `mirrors()` | Each mirror's last built point offered, last result and, until a read succeeds, why its last read of the built values failed (`MirrorStatus`), in remote name order; empty for zero remotes. A failed read is a `tree PushFailed: <remote>: local: ...` line, retried on the mirror's schedule; only the stop ends a mirror |
-| `settle_mirrors(at_most)` | Waits until every record appended is built and each mirror has been offered that point, or failed to read it, and is not mid-attempt, or `at_most` passes; answers `mirrors()` |
+| `settle_mirrors(at_most)` | Waits until every record appended before the call is built, with zero remotes too, then until each mirror has been offered that point, or failed to read it, and is not mid-attempt, or `at_most` passes; answers `mirrors()`. `at_most` bounds the mirrors' wait, not the build's. A save still pending at the call is not waited for: `Recording::settle` waits for those too ([reading history](#reading-history-and-landing-forks)) |
 | `stop_mirrors(grace)` | The stop's last push (below); answers `mirrors()` |
 | `credentials_under(at)` | A mirrored remote's credential file at or under the mount point `at`, both resolved (`CredentialUnderView`: the remote, the key and the path), if any |
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
+
+## Reading history and landing forks
+
+The service runs no take worker: whoever serves the views makes the takes
+that land a fork in its upstream and sync a fork from it ([takes](../trees.md#takes)).
+The `agentfs` binary's view host does this with its own worker. A library
+consumer that serves forks runs the same loop on the volume's `Recording`
+(`Domains::sessions().recording()`), which is `Send` and `Sync`:
+
+1. Call `Recording::progress()` until it answers `Progress::Waiting`,
+   `Progress::Empty` or `Progress::Failed`. Each `Progress::Landed` is one
+   landed take; after it, call `Recording::drain_changed()` (the objects the
+   take changed, for a consumer that caches file contents; drop the answer
+   otherwise).
+2. After a `Landed` or a `Failed`, call `Domains::settle()` on the
+   `Domains`' own thread: it ends and drops the forks the landing let go,
+   and re-judges the release.
+3. Wait for the next built or failed event with
+   `Recording::wait_for_work(epoch)`, starting from `0` and passing back
+   what it answered, then go to 1. `Recording::wake_workers()` wakes the
+   wait, for the consumer's own stop.
+
+Until a take lands a fork's change, the upstream does not show it, whatever
+the fork's `Landing`. `Landing::Automatic` means a take may land it without
+anyone asking, not that the service makes the take.
+
+To read history with git, wait for the build first: `Recording::settle()`
+waits for every save begun before it, then until every record appended is
+built; `settle_mirrors` waits for the records appended, and the mirrors.
 
 ## Mirrors
 

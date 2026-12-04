@@ -152,7 +152,7 @@ pub enum VolumeError {
     #[error("only the volume's own launcher may do this")]
     NotPermitted,
     /// `stage` at a location `ensure` never created: mount never creates.
-    #[error("no volume here: create it first (`agentfs init --volume NAME`)")]
+    #[error("no volume here: create it first with `init`")]
     NotCreated,
     #[error("another volume is here: its {0:?} differs")]
     SpecMismatch(SpecField),

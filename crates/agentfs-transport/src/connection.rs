@@ -38,7 +38,14 @@ pub enum ConnectionError {
     SshUrl { key: String, value: String },
     #[error("{key}: ssh remotes need agentfs built with the `ssh` cargo feature")]
     SshUnsupported { key: String },
+    #[error("{key}: https remotes need agentfs built with the `https` cargo feature")]
+    HttpsUnsupported { key: String },
 }
+
+/// Whether this build pushes to `https://` remotes (the `https` feature,
+/// which cargo unifies across a build): without it [`check_keyed`] refuses
+/// them.
+pub const HTTPS: bool = cfg!(feature = "https");
 
 /// [`check_keyed`], naming the push URL's key `remote.<name>.url`.
 ///
@@ -62,7 +69,8 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
     let key = |k: &str| format!("remote.{}.{k}", spec.name.as_str());
     let url = spec.push_url.as_str();
     let files = &spec.files;
-    if remote_url::transport(url) != Transport::Ssh {
+    let transport = remote_url::transport(url);
+    if transport != Transport::Ssh {
         for (k, set) in [
             ("agentfsSshKey", files.ssh_key.is_some()),
             ("agentfsKnownHosts", files.known_hosts.is_some()),
@@ -75,6 +83,11 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
             if set {
                 return Err(ConnectionError::SshOnly { key: key(k) });
             }
+        }
+        if transport == Transport::Https && !HTTPS {
+            return Err(ConnectionError::HttpsUnsupported {
+                key: url_key.to_owned(),
+            });
         }
         return Ok(());
     }

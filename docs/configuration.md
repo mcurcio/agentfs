@@ -145,9 +145,12 @@ libgit2, which follows the includes, and:
   than `branch` (a tree volume pushes every commit, so a remote limited to
   checkpoints is not pushed to), a proxy the recording engine refuses
   (with a user or password, `https://` or SOCKS; a bad `http.proxy` leaves
-  out every remote), or a URL or credential the transport refuses (the URL
-  and proxy shown without their password). The
-  volume serves anyway, and that remote's `url` is logged `push`;
+  out every remote), or a URL or credential the transport refuses, an
+  `https://` or SSH URL in a binary built without the `https` or `ssh`
+  feature among them (the URL and proxy shown without their password). A
+  section missing a key it needs (an SSH remote with neither
+  `agentfsSshKey` nor `agentfsSshAgent`) prints `<key>: <why>`, with no
+  value. The volume serves anyway, and that remote's `url` is logged `push`;
 - refuses a view at a mount point that is, or holds, a mirrored remote's
   credential file (`agentfsCredentials`, `agentfsSshKey`,
   `agentfsSshKeyPassphrase`, `agentfsSshAgent`, `agentfsKnownHosts`): the
@@ -345,7 +348,9 @@ or accepted ([start-branch-moved runbook](runbooks/start-branch-moved.md)).
 
 ## Operator attributes
 
-`<state>/git/info/attributes` uses git's attribute syntax. `agentfs.store`,
+A tree volume, which every launcher runs, reads
+`<state>/history.git/info/attributes` and accepts only part of this table (**Tree volumes**, below). The recording engine's state area reads
+`<state>/git/info/attributes`, which uses git's attribute syntax. `agentfs.store`,
 `agentfs.commit`, `agentfs.coalesce`, `agentfs.group` and `agentfs.maxSize`
 count only there, never in a tracked `.gitattributes`, whatever
 `agentfs.respectTreeRules` says ([recording](recording.md) covers `-agentfs` and `filter=lfs`).
@@ -381,11 +386,16 @@ Values of `agentfs.commit`, `agentfs.coalesce` and `agentfs.maxSize` are
 checked when the volume opens: a bad one fails `front`, `run`, `record`
 and the other commands with
 `info/attributes line N: agentfs.coalesce=100ms: ...`. Attributes of
-other names are not checked, as in git. For SQLite:
+other names are not checked, as in git. For SQLite on a tree volume, in
+`<state>/history.git/info/attributes`:
 
 ```text
-*.db* agentfs.commit=fsync agentfs.group=sqlite agentfs.coalesce=30s
+*.db* agentfs.commit=fsync agentfs.group=sqlite
 ```
+
+On the recording engine, in `<state>/git/info/attributes`, the same line may
+add `agentfs.coalesce=30s`; a tree volume refuses that attribute (`is not
+built for tree volumes`).
 
 ## `[lfs]`
 
@@ -462,6 +472,7 @@ state file and appears in metrics.
 | the push URL is SSH and has no host or a non-numeric port | `url` or `pushurl` |
 | the push URL is not SSH and `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsSshAgent` or `agentfsKnownHosts` is set | the key |
 | the push URL is SSH and the binary was built without the `ssh` feature | `url` or `pushurl` |
+| the push URL is `https://` and the binary was built without the `https` feature | `url` or `pushurl` |
 | `lfsurl`, `lfspushurl`, or the global `lfs.url` or `lfs.pushurl`, is not an `http(s)://` URL, a `file://` URL or a path (SSH and `git://` are refused) | the key; a bad global key misconfigures every remote |
 | one of those is `https://` and the binary was built without the `https` feature | the key |
 
@@ -1075,7 +1086,8 @@ templates' variables, the commit trailers and the telemetry resource:
 environment equivalent. They refuse `--root` (and `AGENTFS_ROOT`) and a
 nonzero `--wait-lock`, exit 1, so an old manifest fails loudly; a busy
 volume exits 75 at once. `mount ROOT [FLAGS] -- COMMAND [ARG]...` runs
-COMMAND once every view is up, with the mount's stdio and environment
+COMMAND once every view is up, with the mount's stdio, environment and
+working directory, which is the caller's, not the view's
 ([trees](trees.md#running-a-command-in-the-mount)).
 
 **Command flags:**

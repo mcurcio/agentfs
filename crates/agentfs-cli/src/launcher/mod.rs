@@ -215,9 +215,10 @@ pub struct MountArgs {
     pub push_grace: Duration,
     #[command(flatten)]
     pub pod: PodArgs,
-    /// Run this command once every view is up, with this process's stdio
-    /// and environment; the mount drains when it exits, and exits with its
-    /// status when that is not 0.
+    /// Run this command once every view is up, with this process's stdio,
+    /// environment and working directory (not the view's: name files under
+    /// ROOT); the mount drains when it exits, and exits with its status
+    /// when that is not 0.
     #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<OsString>,
 }
@@ -244,6 +245,13 @@ fn context(pod: &PodArgs) -> Result<PodContext> {
     pod.context().context("reading the pod flags")
 }
 
+/// Exit status 1 for a state area with no volume, with the hint to create
+/// one: `mount`'s and `verify`'s one message.
+fn no_volume() -> ExitCode {
+    eprintln!("error: no volume here: run `agentfs init --volume NAME` first");
+    ExitCode::FAILURE
+}
+
 /// The volume at `state`, read before any write; `Err` holds the exit
 /// status (1) of no volume, with the hint to create one, or of another
 /// format.
@@ -253,10 +261,7 @@ fn context(pod: &PodArgs) -> Result<PodContext> {
 /// The state area cannot be read.
 fn found(state: &Path) -> Result<std::result::Result<VolumeIdentity, ExitCode>> {
     Ok(match TreeStateArea::at(state).inspect()? {
-        Found::Nothing => {
-            eprintln!("error: no volume here: run `agentfs init --volume NAME` first");
-            Err(ExitCode::FAILURE)
-        }
+        Found::Nothing => Err(no_volume()),
         Found::Other => Err(other_format(state)),
         Found::Volume(identity) => Ok(identity),
     })

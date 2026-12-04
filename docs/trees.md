@@ -70,7 +70,13 @@ Use ordinary file calls in either view. Once every view is up the command prints
 /tmp/agentfs-trees/fork; stop with SIGINT or SIGTERM` on stderr, after `fork tree:
 fork/N`. Without `--fork-key` every mount makes a new fork, which ends when its view
 is unmounted; under a key, every mount finds the same fork until `fork end
---fork-key` ends it ([forks](#forks-keys-end-and-the-drop)). Stop the mount with
+--fork-key` ends it ([forks](#forks-keys-end-and-the-drop)). A fork has one
+writer for life ([clients](#clients)): a later mount after a clean stop,
+which ends that writer, serves the keyed fork read-only only
+(`--fork-read-only`); a mount without it exits 1 with `this fork has had its
+writer`. Only a killed mount's writer comes back at the next mount. End the
+fork with `fork end` once no mount holds the volume (it exits 75 while one
+does), then mount a new key to write again. Stop the mount with
 SIGTERM or SIGINT, or unmount every view with `fusermount3 -u PATH`: either drains
 the volume, and the process exits 0 once it is released
 ([lifecycle](#volume-lifecycle)).
@@ -155,8 +161,11 @@ Every key is in
 ### Running a command in the mount
 
 `mount ROOT [FLAGS] -- COMMAND [ARG]...` starts COMMAND once every view is up,
-with the mount's stdio and environment, as `dbus-run-session` and `ssh-agent
-COMMAND` do. Its exit is a trigger like a stop: the volume drains, and the mount
+with the mount's stdio, environment and working directory, as
+`dbus-run-session` and `ssh-agent COMMAND` do. The working directory is the
+caller's, not the view: a relative path names a file outside the mount, which
+nothing records. Name files under ROOT, or `cd` into it first
+(`mount ROOT -- sh -c 'cd ROOT && ...'`). Its exit is a trigger like a stop: the volume drains, and the mount
 exits with the command's status when that is not 0 (128 plus the signal's number
 for a command a signal ended), else with the drain's. A SIGTERM or SIGINT while
 it runs is sent on to it as SIGTERM, and the drain starts. A command that cannot
@@ -694,27 +703,35 @@ A view reads a map with the actor unlocked: the lock is held only to clone it.
 
 ## The library
 
-`agentfs_engine::tree_actor::TreeActor` holds an exclusive state-area lease.
-`TreeActor::create` makes a volume, `TreeActor::open` recovers one and never creates,
-and `state_area::TreeStateArea`'s `inspect` (the `StateArea` port) reads what a state
-area holds without the lease.
-`tree_actor::Recording` serves a volume: the actor behind its one lock, with
-`durable`, `durable_all` and their deferred forms waiting for durability outside it.
-`Recording::open` makes every recovered record durable and serves at once, from the
-journal: it never waits for history. Dropping the last `Recording` makes every record
-durable and builds it.
-`Recording::history` is the one owner of the Git store (`History`: the built point,
-`wait_built`, built snapshots, lag), and `settle` waits until every record so far is
-built: call it before reading Git. `TreeActor::head` settles first. Each recorded call names
-its writer as a `WriterAt` (the writer and its pod context). `write_open`, `write`,
-`truncate` and `close` are the recorded file calls; `mkdir`, `rmdir`, `symlink`,
-`rename`, `unlink`, `set_meta` (chmod and chown) and `set_times` the recorded
-steps on names, metadata and times. `node`, `node_at` and `children` show each
-entry as a view presents it. A view reaches them through
-`agentfs_engine::session`: a `TreeSession` locks the actor with its client's tree and
-writer, and `Sessions` is the binder Clients binds each client's authority to. Upstream and fork
-share one bare repository. Merge identity is separate from an open object's
-identity. See [library/engine.md](library/engine.md).
+A consumer serves a tree volume through the library crate `agentfs` and its
+service ([the consumer API](library/agentfs.md#the-consumer-api)):
+`agentfs::service::init` makes the volume, `Domains::stage` recovers and
+serves it, and each bound client reaches its tree through its session
+(`agentfs::engine::session::TreeSession`), whose guard makes the recorded
+calls: `write_open`, `write`, `truncate` and `close` on files; `mkdir`,
+`rmdir`, `symlink`, `rename`, `unlink`, `set_meta` (chmod and chown) and
+`set_times` on names, metadata and times; `node`, `node_at` and `children`
+show each entry as a view presents it. Upstream and fork share one bare
+repository. Merge identity is separate from an open object's identity.
+
+History trails the files: `Recording::settle` (through
+`Domains::sessions().recording()`) waits until every save begun before it is
+built, so call it before reading Git. The service runs no take worker: a
+consumer that serves forks runs the takes ([reading history and landing
+forks](library/service.md#reading-history-and-landing-forks)).
+
+Under the service, `agentfs_engine::tree_actor::TreeActor` holds the state
+area's exclusive lease and `tree_actor::Recording` serves the volume: the
+actor behind its one lock, with `durable`, `durable_all` and their deferred
+forms waiting for durability outside it. It serves at once from the journal
+after recovery, never waiting for history, and dropping the last `Recording`
+makes every record durable and builds it. `Recording::history` is the one
+owner of the Git store (`History`: the built point, `wait_built`, built
+snapshots, lag). The engine's own openers and the calls that name a tree and
+a writer are the service's and the tests', not a consumer's ([outside the
+consumer API](library/agentfs.md#outside-the-consumer-api), [test
+builds](library/engine.md#test-builds)). See
+[library/engine.md](library/engine.md).
 
 ## What a commit holds
 
@@ -776,8 +793,8 @@ before. A member's bytes at a commit are its pieces in index order, cut to the
 leaf's length:
 
 ```sh
-p=$(printf %s state.db | git hash-object --stdin)
-git archive <commit> "pieces/${p:0:2}/${p:2:2}/state.db" | tar -xO | head -c <length> > state.db
+p=$(printf %s state.db | git hash-object --stdin | sed 's#^\(..\)\(..\).*#\1/\2#')
+git archive <commit> "pieces/$p/state.db" | tar -xO | head -c <length> > state.db
 ```
 
 A file kept whole ([nested repositories](#nested-repositories)) has its
@@ -1790,6 +1807,18 @@ between them. A fork made while its upstream's git holds a lock (an
 `index.lock`, a `refs/heads/main.lock`) takes that lock, and keeps it after
 the upstream's git removes its own, since the removal never syncs: git in the
 fork then refuses to take that lock until the file is removed by hand.
+
+**A sync has no time bound.** A fork shows its upstream's saves once
+history has built them and a take has synced them ([takes](#takes)), and a
+take whose files keep changing waits until they stop. One git command saves
+many files (a commit, a checkout, a `git gc`), so a fork trails its
+upstream's nested repository while git works there and until the builder
+catches up; no bound is promised.
+Until the sync, the fork shows the repository as it was at an earlier sync,
+which may lack files the upstream's git has since written (its index,
+`packed-refs` or logs). Run git in the fork once the upstream's git command
+has ended and the fork shows its result, or read history, which holds every
+save.
 
 ## Recovery
 

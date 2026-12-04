@@ -23,7 +23,7 @@ use agentfs_contracts::pod::{PodContext, WriterAt};
 use agentfs_contracts::ports::{SessionAuthority, SessionBinder};
 use agentfs_engine::session::{Sessions, TreeSession};
 use agentfs_engine::tree_actor::{
-    Closing, PathStep, Recording, RenameMode, SaveToDecide, Saved, Took,
+    Closing, Error, PathStep, Recording, RenameMode, SaveToDecide, Saved, Took,
 };
 use trees::{ATTRS, fanned, identity, rowless_fork, writer};
 
@@ -554,6 +554,31 @@ fn a_release_after_the_client_end_finds_its_open_saved() {
     // save of each: the late releases add none.
     assert_eq!(subjects.len(), 7, "{subjects:?}");
     assert_eq!(read(&rec, ROOT, "g"), b"GGGG");
+}
+
+/// A session still bound answers `NotFound` for a handle it does not own,
+/// another client's open or one never made, at both halves of a RELEASE:
+/// only an unbound session's late release is answered unchanged.
+#[test]
+fn a_bound_sessions_release_of_a_handle_it_does_not_own_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rec, mut sessions) = serve(tmp.path());
+    let a = client(&mut sessions, "a");
+    let b = client(&mut sessions, "b");
+    save(&a, "f", b"0000");
+    let others = written(&b, "f", 0, b"BBBB");
+    for handle in [others, u64::MAX] {
+        assert!(
+            matches!(a.start_close(handle), Err(Error::NotFound)),
+            "start_close of {handle}"
+        );
+        assert!(
+            matches!(a.close(handle), Err(Error::NotFound)),
+            "close of {handle}"
+        );
+    }
+    b.close(others).unwrap();
+    assert_eq!(read(&rec, ROOT, "f"), b"BBBB");
 }
 
 /// A failed save of a file is never saved ahead of an earlier-begun save

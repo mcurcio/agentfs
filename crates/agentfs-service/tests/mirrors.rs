@@ -680,6 +680,12 @@ fn zero_remotes_is_a_volume() {
     assert!(staged.domains.mirrors().is_empty());
     staged.save("a.txt", b"1\n");
     assert!(staged.settle().is_empty());
+    // With no mirror, the settle still waits for the build: git reads the
+    // save at once (docs/library/service.md).
+    assert_eq!(file_at(&volume.store(), "refs/heads/root", "a.txt"), "1");
+    staged.save("a.txt", b"2\n");
+    assert!(staged.settle().is_empty());
+    assert_eq!(file_at(&volume.store(), "refs/heads/root", "a.txt"), "2");
     staged.unstage();
     assert!(
         staged

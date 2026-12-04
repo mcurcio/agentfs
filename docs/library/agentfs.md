@@ -86,12 +86,19 @@ What it is meant to call:
 - `session::Sessions` and its `TreeSession`, a bound client's one route to
   its tree ([sessions](engine.md#sessions)), reached through
   `Domains::sessions`.
+- `tree_actor::Recording`'s `settle`, `progress`, `drain_changed`,
+  `wait_for_work` and `wake_workers`, reached through
+  `Domains::sessions().recording()`: the wait for history before a read, and
+  the take loop that lands forks, which the service does not run
+  ([reading history and landing forks](service.md#reading-history-and-landing-forks)).
 
 The consumer API writes and reads the live tree; it has no history reader.
 A consumer reads history with git, as any reader of the volume does: the
 `git` program, or a git library such as `git2`, on `<state>/history.git`
 (the root on `refs/heads/root`), laid out as [trees](../trees.md#what-a-commit-holds)
-says. Reading takes no lock and is safe while the volume is staged.
+says. Reading takes no lock and is safe while the volume is staged. History
+trails the files: call `Recording::settle()` first to read every save made
+so far.
 
 ### Outside the consumer API
 

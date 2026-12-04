@@ -18,7 +18,7 @@ every module.
 
 | Feature | Adds |
 |---|---|
-| `https` | `https://` remotes: libgit2 with TLS (OpenSSL and the system trust store) |
+| `https` | `https://` remotes: libgit2 with TLS (OpenSSL and the system trust store). Without it, `check` refuses an `https://` remote (`ConnectionError::HttpsUnsupported`), so it is left out at boot rather than retried as unreachable; `connection::HTTPS` says whether the build has it |
 | `ssh` | `ssh://` and scp-like remotes, through agentfs's libgit2 subtransport over `russh` (ring; no OpenSSL or libssh2). Without it, `check` refuses an SSH remote |
 | `test-util` | Test builds only: `ssh_transport::test_server`, an in-process SSH server that runs the real `git`, with `ssh`. It never turns `ssh` on |
 
@@ -43,7 +43,7 @@ secret's bytes.
 |---|---|
 | `git_remote::check(&spec)` | Whether `spec` can be bound: `BindError::Userinfo` for a password in any URL or a user in an `http(s)` URL (a token belongs in `agentfsCredentials`), then `connection::check`'s rules as `BindError::Connection`. The tree engine's `OperatorSettings::remotes` calls it on every remote, so every spec a mirror is given binds |
 | `git_remote::check_keyed(&spec, url_key)` | The same, naming `url_key` (`remote.<name>.pushurl` or `.url`) in its messages |
-| `connection::check(&spec)` | The transport's rules for one remote, their one home, for both engines: an SSH remote needs `agentfsKnownHosts` and exactly one of `agentfsSshKey` and `agentfsSshAgent`, a passphrase only with a key, and no `agentfsCredentials`; any other remote takes no SSH key. `ConnectionError` names the key to change |
+| `connection::check(&spec)` | The transport's rules for one remote, their one home, for both engines: an SSH remote needs `agentfsKnownHosts` and exactly one of `agentfsSshKey` and `agentfsSshAgent`, a passphrase only with a key, and no `agentfsCredentials`; any other remote takes no SSH key; an `https://` or SSH remote needs its feature. `ConnectionError` names the key to change |
 | `GitRemote::bind(store, scratch, &spec)` | One remote pushing from the bare repository `store`: `check`, then nothing else refuses. `scratch` is where an owner read fetches a foreign commit (`<scratch>/<remote>.git`, made and removed by each call) |
 | `GitRemote::stop_handle()` | The `PushStop` a shutdown cancels this remote's calls through |
 | `GitRemote::clear_stale_locks(&prefix)` | On a path or `file://` remote, removes every `*.lock` under the prefix's `refs/agentfs/<volume>/v0/` and `refs/notes/agentfs/<volume>/v0/`: the ref locks a push killed inside libgit2's local ref update leaves. Answers `StaleLocks`, each lock removed (named under the remote's git directory) and each `LockNotRemoved`. Never touches another prefix, a branch or `packed-refs.lock`; a network remote, or a local one that does not open, has none. Safe only before the volume's first push in its process, as a mirror calls it ([remotes](../remotes.md#when-a-tree-volume-pushes)) |

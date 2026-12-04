@@ -236,3 +236,131 @@ fn end_fork_refuses_an_unknown_key() {
     let domains = stage(dir.path()).unwrap();
     assert_ne!(domains.keyed(&key("pvc-1")), Some((fork, ForkPhase::Open)));
 }
+
+/// A fork's change reaches its upstream only through the takes the caller
+/// runs: the service runs no take worker (docs/library/service.md,
+/// "Reading history and landing forks"). The loop is the one that page
+/// gives.
+#[test]
+fn a_forks_change_lands_through_the_callers_take_loop() {
+    use agentfs_engine::tree_actor::Progress;
+
+    let dir = volume();
+    let mut domains = stage(dir.path()).unwrap();
+    let automatic = ForkSettings {
+        landing: Landing::Automatic,
+    };
+    let fork = domains
+        .fork(TreeId::Root, Some(key("pvc-1")), automatic)
+        .unwrap();
+    let writer = domains
+        .bind(
+            fork,
+            label("fork"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let reader = domains
+        .bind(
+            TreeId::Root,
+            label("reader"),
+            Access::ReadOnly,
+            PodContext::default(),
+        )
+        .unwrap();
+    let file = Attrs {
+        perm: Perm::from_mode(0o644),
+        owner: FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    let session = domains.sessions().session(writer.session).unwrap();
+    let handle = {
+        let mut guard = session.lock().unwrap();
+        let handle = guard.write_open("forked.txt", Some(file)).unwrap();
+        guard.write(handle, 0, b"from the fork\n", false).unwrap();
+        handle
+    };
+    session.close(handle).unwrap();
+    let root = domains.sessions().session(reader.session).unwrap();
+    let recording = domains.sessions().recording().clone();
+    recording.settle().unwrap();
+    domains.settle();
+    assert!(
+        root.lock().unwrap().read("forked.txt").is_err(),
+        "nothing lands before a take"
+    );
+
+    let mut epoch = 0;
+    let mut landed = 0;
+    loop {
+        match recording.progress().unwrap() {
+            Progress::Landed => {
+                landed += 1;
+                recording.drain_changed().unwrap();
+                domains.settle();
+            }
+            Progress::Empty => break,
+            Progress::Failed => panic!("a take failed"),
+            Progress::Waiting => epoch = recording.wait_for_work(epoch),
+        }
+    }
+    assert!(landed > 0);
+    assert_eq!(
+        root.lock().unwrap().read("forked.txt").unwrap(),
+        b"from the fork\n"
+    );
+}
+
+/// The engine page's example of directories, metadata, links and times
+/// (docs/library/engine.md), as a consumer writes it: through a bound
+/// client's session guard.
+#[test]
+fn the_engine_pages_directory_example_runs_through_a_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use agentfs_engine::tree_actor::{PathStep, RenameMode, SetTime};
+
+    let dir = volume();
+    let mut domains = stage(dir.path())?;
+    let binding = domains.bind(
+        TreeId::Root,
+        label("docs"),
+        Access::ReadWrite,
+        PodContext::default(),
+    )?;
+    let session = domains.sessions().session(binding.session).unwrap();
+    // The page's example, from here.
+    let me = FileOwner {
+        uid: 1000,
+        gid: 1000,
+    };
+    let exec = Attrs {
+        perm: Perm::from_mode(0o755),
+        owner: me,
+    };
+    let h = {
+        let mut g = session.lock()?;
+        g.mkdir("bin", exec)?;
+        let h = g.write_open("bin/run.sh", Some(exec))?; // created 0755
+        g.write(h, 0, b"#!/bin/sh\necho hi\n", false)?;
+        h
+    };
+    session.close(h)?; // with the guard dropped
+    let mut g = session.lock()?;
+    // A step that meets a pending save answers `WaitFor` with nothing done:
+    // retry it once `Recording::when_saved_then` calls back.
+    let moved = g.rename("bin", "tools", RenameMode::Replace)?; // everything under it moves
+    assert!(matches!(moved, PathStep::Done(())));
+    g.symlink("run", "tools/run.sh", me)?;
+    let timed = g.set_times("run", None, Some(SetTime::At(0)))?; // no commit
+    assert!(matches!(timed, PathStep::Done(())));
+    for entry in g.children("", 0, 100)? {
+        /* name, number, kind */
+        let _ = entry;
+    }
+    // To here.
+    assert!(g.read("tools/run.sh").is_ok());
+    Ok(())
+}

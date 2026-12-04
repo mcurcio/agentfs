@@ -2793,3 +2793,25 @@ The end review's fix round. Each item says what the page says, what was built an
   "a rules error" case are deleted. A bare repository's `config` (credentials in a remote URL included) is now recorded
   unless the operator excludes it; docs/recording.md says so. docs/recording.md's claim that a nested repository's
   `index.lock` bounds a commit group under `working-tree` had no code behind it; it is deleted with the setting.
+
+## 2026-12-04, consumer review of b606d34: where the library and docs were wrong
+
+- **`Domains::settle_mirrors` did not wait for the build with zero remotes** (service.md claimed it did). Fixed: it
+  waits for every record appended (`BuiltRefs::built_all`) with or without mirrors; `at_most` bounds the mirrors'
+  wait only. Test: `agentfs-service` `mirrors::zero_remotes_is_a_volume` reads the save with `git` right after it.
+- **The service runs no take worker** (unowned design item). A library consumer's fork never lands unless it runs
+  `Recording::progress` itself; only the binary's view host has a take worker. The docs now say so and give the loop
+  (service.md "Reading history and landing forks", backed by `volume::a_forks_change_lands_through_the_callers_take_loop`).
+  Whether the service should own the take loop (principle 10: the lowest layer that can own it) is an architecture
+  question left open: the worker also drops the kernel's pages, a view-layer effect, and `Domains` is not `Send`.
+- **trees.md "The library"** presented `TreeActor::create/open` and `Recording::open`, which are `test-util` only, as the
+  consumer's API; rewritten around the service. engine.md's directories example used the engine's tree-and-writer calls
+  and crate names a consumer of `agentfs` cannot reach; rewritten on the session guard and run as
+  `the_engine_pages_directory_example_runs_through_a_session`.
+- **configuration.md's "For SQLite" line** carried `agentfs.coalesce=30s`, which tree volumes (every launcher) refuse,
+  under a header naming the recording engine's `<state>/git/info/attributes`; split per engine.
+- **An `https://` remote in a build without `https`** was mirrored and retried for ever as `unreachable`, while the
+  service and remotes pages said it is left out at boot. Fixed in the transport's one check (`HttpsUnsupported`), for
+  both engines.
+- **Owner's call, not acted on:** a fork's lost save (a same-line or whole-database collision) leaves only
+  `refs/collisions/*` and a trailer; nothing on stderr and no metric.

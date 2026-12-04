@@ -277,23 +277,44 @@ Paths nest: `a/b/f` is file `f` in directory `a/b`, and `""` is the root
 directory, wherever a call reads an entry (`node`, `children`, `set_meta`,
 `set_times`). Each component is at most 255 bytes (`Error::NameTooLong`).
 
+A consumer makes these calls through a bound client's session guard
+(`TreeSession::lock`, [sessions](#sessions)), every name reached through
+`agentfs::` ([the consumer API](agentfs.md#the-consumer-api)). Here
+`session` is a `TreeSession` from `Domains::sessions().session(id)`;
+`agentfs-service`'s test
+`the_engine_pages_directory_example_runs_through_a_session` runs it:
+
 ```rust
-use agentfs_contracts::clients::FileOwner;
-use agentfs_contracts::TreeId;
-use agentfs_contracts::meta::{Attrs, Perm};
-use agentfs_engine::tree_actor::{RenameMode, SetTime};
+use agentfs::contracts::clients::FileOwner;
+use agentfs::contracts::meta::{Attrs, Perm};
+use agentfs::engine::tree_actor::{PathStep, RenameMode, SetTime};
 
 let me = FileOwner { uid: 1000, gid: 1000 };
 let exec = Attrs { perm: Perm::from_mode(0o755), owner: me };
-v.mkdir(TreeId::Root, "bin", exec, &by)?;
-let h = v.write_open(TreeId::Root, "bin/run.sh", &by, Some(exec))?; // created 0755
-v.write(h, 0, b"#!/bin/sh\necho hi\n", false)?;
-v.close(h)?;
-v.rename(TreeId::Root, "bin", "tools", RenameMode::Replace, &by)?;      // everything under it moves
-v.symlink(TreeId::Root, "run", "tools/run.sh", me, &by)?;
-v.set_times(TreeId::Root, "run", None, Some(SetTime::At(0)), &by)?;  // no commit
-for entry in v.children(TreeId::Root, "", 0, 100)? { /* name, number, kind */ }
+let h = {
+    let mut g = session.lock()?;
+    g.mkdir("bin", exec)?;
+    let h = g.write_open("bin/run.sh", Some(exec))?; // created 0755
+    g.write(h, 0, b"#!/bin/sh\necho hi\n", false)?;
+    h
+};
+session.close(h)?; // with the guard dropped
+let mut g = session.lock()?;
+// A step that meets a pending save answers `WaitFor` with nothing done:
+// retry it once `Recording::when_saved_then` calls back.
+let moved = g.rename("bin", "tools", RenameMode::Replace)?; // everything under it moves
+assert!(matches!(moved, PathStep::Done(())));
+g.symlink("run", "tools/run.sh", me)?;
+let timed = g.set_times("run", None, Some(SetTime::At(0)))?; // no commit
+assert!(matches!(timed, PathStep::Done(())));
+for entry in g.children("", 0, 100)? { /* name, number, kind */ }
 ```
+
+The bullets below name the engine's own calls, which also take the tree and
+the writer (`tree`, `by`); the guard's calls of the same names take neither,
+since the session holds both. `RenameMode` has no default: `Replace` is
+`rename(2)`, `NoReplace` is `RENAME_NOREPLACE`.
+
 
 - `write_open(tree, path, by, create)` creates a missing file when `create`
   gives its `Attrs` (permission bits and owner, `agentfs_contracts::meta`); `anonymous_open(tree, by,

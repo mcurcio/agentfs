@@ -105,9 +105,10 @@ On tree volumes (every launcher):
   stale mount its predecessor left
   ([tree views](docs/trees.md#restarting-after-a-crash)).
 - **Any remote, several, or none.** Each remote in the operator settings
-  gets the volume's history under its own prefix, and optionally the root
-  as a plain branch: created or fast-forwarded, never forced, a divergence
-  reported and kept. A failed push is a stderr line, not yet an alarm
+  gets the volume's history under its own prefix, and optionally the root's
+  history on an ordinary branch such as `main`: created or fast-forwarded,
+  never forced, a divergence reported and kept. Its commits hold agentfs's
+  own layout (each file under `files/`), not a checkout of the files. A failed push is a stderr line, not yet an alarm
   ([remotes](docs/remotes.md#tree-volumes)).
 - **Said, never silent.** A patch source or other setting tree volumes
   do not build yet, and each remote's URL while its push alarms are not
@@ -149,7 +150,8 @@ it at `/workspace` until its command exits, SIGINT or SIGTERM, then drains
 and exits. History is in the state area's `history.git`, on the `root`
 branch. Leave out `-- COMMAND` to keep the mount up until a signal. A
 `[remote "<name>"]` in an `--include` file is pushed to, under the
-volume's own prefix and, with `agentfsRootBranch`, as a plain branch
+volume's own prefix and, with `agentfsRootBranch`, on a branch whose
+commits hold agentfs's layout, not a checkout of the files
 ([remotes](docs/remotes.md#tree-volumes)). Next: the
 [tree views](docs/trees.md).
 
@@ -281,7 +283,7 @@ passes its tests, and the Helm charts as `<version>-main.<run>`.
 |---|---|
 | Tree views behind the sidecar, the Docker examples, the CLI and the CSI driver (`init`, `mount`, `host`, `fork end`): recording, directories, links, owners and modes, operator rules and the untracked area, forks, restart after a crash, the not-built alarm | Built, tested end to end in CI including a kind cluster and upstream Hermes |
 | On tree volumes: database groups (`agentfs.commit=fsync`, `agentfs.group=sqlite`): a SQLite database recorded whole at its commits, its forks landing it whole ([members and points](docs/trees.md#members-and-points)) | Built, tested in CI including a fork claim landing a database in its source on kind |
-| On tree volumes: a mirror per remote, pushing the volume's prefix and optionally a plain branch ([remotes](docs/remotes.md#tree-volumes)) | Built, tested in CI (the Docker, kind and chart git server examples); a failed push is a stderr line, not yet an alarm |
+| On tree volumes: a mirror per remote, pushing the volume's prefix and optionally the root's history on a branch ([remotes](docs/remotes.md#tree-volumes)) | Built, tested in CI (the Docker, kind and chart git server examples); a failed push is a stderr line, not yet an alarm |
 | On tree volumes: the patch queue, `restore` and `revert`, alarms for pushes, telemetry beyond the not-built gauge, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
 | The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes | Built, tested in CI on kind (with upstream Hermes) and csi-sanity |
 | Under the CSI driver: deleting a volume, several pods on one claim, moving a volume, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |

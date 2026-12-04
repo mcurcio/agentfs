@@ -430,9 +430,15 @@ fn status_shows_derived_endpoints_and_why_there_is_none() {
     let v = Volume::new();
     let remote = v.dir.path().join("remote.git");
     bare(&remote);
+    // An https remote needs the `https` feature (else it is left out).
+    let web = if cfg!(feature = "https") {
+        "https://git.example/acme/r"
+    } else {
+        "http://git.example/acme/r"
+    };
     v.config(&[
         ("remote.local.url", remote.to_str().unwrap()),
-        ("remote.web.url", "https://git.example/acme/r"),
+        ("remote.web.url", web),
         ("remote.web.agentfsCredentials", "/run/secrets/git"),
         ("remote.git.url", "git://git.example/acme/r.git"),
     ]);
@@ -485,8 +491,16 @@ fn status_shows_derived_endpoints_and_why_there_is_none() {
         status.contains("proxy: http://proxy.example:3128 (http.proxy), LFS only"),
         "{status}"
     );
+    // libgit2 proxies only an https remote's git connection.
+    let web_scope = if cfg!(feature = "https") {
+        "git and LFS"
+    } else {
+        "LFS only"
+    };
     assert!(
-        status.contains("proxy: http://web-proxy.example:8080 (remote.web.proxy), git and LFS"),
+        status.contains(&format!(
+            "proxy: http://web-proxy.example:8080 (remote.web.proxy), {web_scope}"
+        )),
         "{status}"
     );
     // local and web (and ssh, in an ssh build); git turns it off.

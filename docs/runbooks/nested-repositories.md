@@ -52,7 +52,8 @@ changed the branch `main` of the nested repository, newest first:
 ```sh
 p="$REPO/.git/refs/heads/main"
 k=$(printf %s "$p" | git hash-object --stdin)
-git --git-dir "$H" log --format='%H %ad %s' --date=iso root -- "keyed-lines/${k:0:2}/${k:2:2}/$k"
+d=$(printf %s "$k" | sed 's#^\(..\)\(..\).*#\1/\2#')
+git --git-dir "$H" log --format='%H %ad %s' --date=iso root -- "keyed-lines/$d/$k"
 ```
 
 After a `git gc` the branch is in `.git/packed-refs` instead: use that path.

@@ -546,8 +546,8 @@ while another process holds it; they refuse `--wait-lock`.
 | Code | Meaning |
 |---|---|
 | 0 | Done |
-| 1 | Refused or failed. The message says why and, where there is one, the next command |
-| 2 | `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line |
+| 1 | Refused or failed. The message, on stderr after `error: `, says why and, where there is one, the next command |
+| 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
 | 75 | The state area, or the cache lock, is busy, or a remote is being pushed (`push --lease`): try again |
 | 127 | `mount -- COMMAND`: the command could not start |
 | 130 | A second signal arrived during shutdown: the process exits at once |

@@ -71,17 +71,50 @@ pub(super) fn at_boot(state: &Path, views: &[&Path]) -> Result<BootSettings> {
         settings,
     };
     for remote in &boot.left_out {
-        eprintln!(
-            "warning: remote {} is left out: {} = {:?}: {}",
-            remote.remote, remote.key, remote.value, remote.why
-        );
+        eprintln!("{}", left_out_line(remote));
     }
     Ok(boot)
+}
+
+/// A left-out remote's warning: `<key> = "<value>"`, or the key alone
+/// when nothing is set there (a section missing a key it needs).
+fn left_out_line(remote: &LeftOut) -> String {
+    if remote.value.is_empty() {
+        format!(
+            "warning: remote {} is left out: {}: {}",
+            remote.remote, remote.key, remote.why
+        )
+    } else {
+        format!(
+            "warning: remote {} is left out: {} = {:?}: {}",
+            remote.remote, remote.key, remote.value, remote.why
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_left_out_remote_names_its_value_only_when_one_is_set() {
+        let mut remote = LeftOut {
+            remote: "s".into(),
+            key: "remote.s.agentfsRootBranch".into(),
+            value: "a b".into(),
+            why: "bad".into(),
+        };
+        assert_eq!(
+            left_out_line(&remote),
+            "warning: remote s is left out: remote.s.agentfsRootBranch = \"a b\": bad"
+        );
+        remote.key = "remote.s".into();
+        remote.value = String::new();
+        assert_eq!(
+            left_out_line(&remote),
+            "warning: remote s is left out: remote.s: bad"
+        );
+    }
 
     #[test]
     fn a_bad_overlay_limit_fails_at_boot() {

@@ -2188,8 +2188,8 @@ mod tests {
             "[agentfs]\n\tvolume = v\n\
              [remote \"zeta\"]\n\turl = /srv/zeta.git\n\tagentfsMaxBlobSize = 100m\n\
              \tagentfsMaxPushSize = 2g\n\tagentfsMaxLfsObjectSize = 5g\n\
-             [remote \"alpha\"]\n\turl = https://example.com/a.git\n\
-             \tpushurl = https://push.example.com/a.git\n\
+             [remote \"alpha\"]\n\turl = http://example.com/a.git\n\
+             \tpushurl = http://push.example.com/a.git\n\
              \tagentfsCredentials = /run/secrets/alpha\n\
              [remote \"nourl\"]\n\tpushurl = /nowhere\n\
              [remote \"a.b\"]\n\turl = file:///srv/ab.git\n",
@@ -2198,8 +2198,8 @@ mod tests {
         let names: Vec<&str> = s.remotes.pushed().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["a.b", "alpha", "zeta"]);
         let alpha = &s.remotes.pushed()[1];
-        assert_eq!(alpha.url, "https://example.com/a.git");
-        assert_eq!(alpha.push_url(), "https://push.example.com/a.git");
+        assert_eq!(alpha.url, "http://example.com/a.git");
+        assert_eq!(alpha.push_url(), "http://push.example.com/a.git");
         assert_eq!(
             alpha.credentials.as_deref(),
             Some(Path::new("/run/secrets/alpha"))
@@ -2755,13 +2755,13 @@ mod tests {
         let (dir, s) = with_include(
             "[agentfs]\n\tvolume = v\n[include]\n\tpath = FRAGMENT\n",
             "[agentfs]\n\tpushInterval = 7s\n\
-             [remote \"origin\"]\n\turl = https://git.example/r.git\n\
+             [remote \"origin\"]\n\turl = http://git.example/r.git\n\
              \tagentfsCredentials = /run/secrets/agentfs/origin\n",
         );
         let s = s.unwrap();
         assert_eq!(s.push_interval, Duration::from_secs(7));
         assert_eq!(s.remotes.pushed().len(), 1);
-        assert_eq!(s.remotes.pushed()[0].url, "https://git.example/r.git");
+        assert_eq!(s.remotes.pushed()[0].url, "http://git.example/r.git");
         assert_eq!(s.includes, [dir.path().join("fragment")]);
         // No includes: an empty list.
         let (_d, c) = config_with("[agentfs]\n\tvolume = v\n");

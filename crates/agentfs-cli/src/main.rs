@@ -426,7 +426,9 @@ fn main() -> ExitCode {
                 ExitCode::from(EXIT_LOCKED)
             }
             _ => {
-                eprintln!("Error: {e:?}");
+                // One prefix with clap's and the commands' own refusals, the
+                // causes on one line, and no backtrace.
+                eprintln!("error: {e:#}");
                 ExitCode::FAILURE
             }
         },

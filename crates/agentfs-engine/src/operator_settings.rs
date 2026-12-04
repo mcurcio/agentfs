@@ -779,7 +779,7 @@ mod tests {
              \tproxy = http://alice:s3cret@proxy.example:3128\n\
              [remote \"pxsocks\"]\n\turl = https://git.example/s.git\n\tproxy = socks5://proxy.example:1080\n\
              [remote \"pxtls\"]\n\turl = https://git.example/t.git\n\tproxy = https://proxy.example\n\
-             [remote \"pxbare\"]\n\turl = https://git.example/b.git\n\tproxy = proxy.example\n",
+             [remote \"pxbare\"]\n\turl = http://git.example/b.git\n\tproxy = proxy.example\n",
         )
         .remotes();
         let mirrored: Vec<(&str, &str, Option<&str>)> = remotes
@@ -793,38 +793,46 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            mirrored,
-            [
-                ("alpha", "/srv/a.git", None),
-                ("creds", "http://git.example/c.git", None),
-                ("pushbranch", "/srv/p.git", None),
-                ("pxbare", "https://git.example/b.git", None),
-                ("tls", "https://git.example/t.git", None),
-                ("zed", "/srv/z.git", Some("main"))
-            ]
-        );
+        // An https remote needs the `https` feature: without it, left out.
+        let https = agentfs_transport::connection::HTTPS;
+        let mut want = vec![
+            ("alpha", "/srv/a.git", None),
+            ("creds", "http://git.example/c.git", None),
+            ("pushbranch", "/srv/p.git", None),
+            ("pxbare", "http://git.example/b.git", None),
+        ];
+        if https {
+            want.push(("tls", "https://git.example/t.git", None));
+        }
+        want.push(("zed", "/srv/z.git", Some("main")));
+        assert_eq!(mirrored, want);
         let left: Vec<(&str, &str)> = remotes
             .left_out
             .iter()
             .map(|l| (l.remote.as_str(), l.key.as_str()))
             .collect();
-        assert_eq!(
-            left,
-            [
-                ("bad branch", "remote.bad branch"),
-                ("branch", "remote.branch.agentfsRootBranch"),
-                ("cl", "remote.cl.agentfsPush"),
-                ("fork", "remote.fork.agentfsForkRemote"),
-                ("pushodd", "remote.pushodd.agentfsPush"),
-                ("pxpass", "remote.pxpass.proxy"),
-                ("pxsocks", "remote.pxsocks.proxy"),
-                ("pxtls", "remote.pxtls.proxy"),
-                ("relative", "remote.relative.agentfsCredentials"),
-                ("ssh", "remote.ssh.agentfsKnownHosts"),
-                ("token", "remote.token.url"),
-            ]
-        );
+        let mut want_left = vec![
+            ("bad branch", "remote.bad branch"),
+            ("branch", "remote.branch.agentfsRootBranch"),
+            ("cl", "remote.cl.agentfsPush"),
+            ("fork", "remote.fork.agentfsForkRemote"),
+            ("pushodd", "remote.pushodd.agentfsPush"),
+            ("pxpass", "remote.pxpass.proxy"),
+            ("pxsocks", "remote.pxsocks.proxy"),
+            ("pxtls", "remote.pxtls.proxy"),
+            ("relative", "remote.relative.agentfsCredentials"),
+            ("ssh", "remote.ssh.agentfsKnownHosts"),
+        ];
+        if !https {
+            want_left.push(("tls", "remote.tls.url"));
+        }
+        want_left.push(("token", "remote.token.url"));
+        assert_eq!(left, want_left);
+        if !https {
+            let tls = remotes.left_out.iter().find(|l| l.remote == "tls").unwrap();
+            assert!(tls.why.contains("`https` cargo feature"), "{}", tls.why);
+            assert_eq!(tls.value, "https://git.example/t.git");
+        }
         let token = remotes
             .left_out
             .iter()
@@ -1148,7 +1156,7 @@ mod tests {
         let fragment = fragments.path().join("remotes");
         fs::write(
             &fragment,
-            "[remote \"origin\"]\n\turl = https://example.com/r.git\n\
+            "[remote \"origin\"]\n\turl = http://example.com/r.git\n\
              \tlfsurl = https://example.com/lfs\n[agentfs]\n\tpatchRemote = queue\n",
         )
         .unwrap();

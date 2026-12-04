@@ -241,10 +241,17 @@ fn the_sidecar_rules_place_paths_on_the_tree_engine() {
 
 /// A profile or config whose remote `origin` is mirrored: its url logged
 /// `alarms` (pushes run, failures only logged), its credentials built and
-/// not listed, and `agentfs.pushInterval` not built (`push`).
+/// not listed, and `agentfs.pushInterval` not built (`push`). The examples'
+/// remotes are `https://`: a build without the `https` feature leaves
+/// `origin` out, its url logged `push`.
 fn assert_mirrored(gaps: &BTreeSet<(String, String)>) {
+    let url = if cfg!(feature = "https") {
+        "alarms"
+    } else {
+        "push"
+    };
     assert!(
-        gaps.contains(&("remote.origin.url".to_owned(), "alarms".to_owned())),
+        gaps.contains(&("remote.origin.url".to_owned(), url.to_owned())),
         "{gaps:?}"
     );
     assert!(

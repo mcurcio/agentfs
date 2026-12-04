@@ -288,8 +288,8 @@ put it back through the mount.
    ```sh
    H="$STATE/history.git"
    DB=state.db                 # the database's path in the tree
-   p=$(printf %s "$DB" | git hash-object --stdin)
-   git --git-dir "$H" log --format='%H %ad %s' --date=iso root -- "lines/${p:0:2}/${p:2:2}/$DB"
+   p=$(printf %s "$DB" | git hash-object --stdin | sed 's#^\(..\)\(..\).*#\1/\2#')
+   git --git-dir "$H" log --format='%H %ad %s' --date=iso root -- "lines/$p/$DB"
    ```
 
 2. **Read every member of the group at that point**, in one command, into
@@ -301,8 +301,8 @@ put it back through the mount.
      sed -nE 's#^pieces/[0-9a-f]{2}/[0-9a-f]{2}/(.*)/00/00/00/00$#\1#p' |
      while read -r m; do
        case "$m" in "$DB" | "$DB-wal" | "$DB-journal" | "$DB-mj"*) ;; *) continue ;; esac
-       q=$(printf %s "$m" | git hash-object --stdin)
-       git --git-dir "$H" archive "$C" "pieces/${q:0:2}/${q:2:2}/$m" | tar -xO > "$OUT/${m##*/}"
+       q=$(printf %s "$m" | git hash-object --stdin | sed 's#^\(..\)\(..\).*#\1/\2#')
+       git --git-dir "$H" archive "$C" "pieces/$q/$m" | tar -xO > "$OUT/${m##*/}"
      done
    ls -l "$OUT"; sqlite3 "$OUT/${DB##*/}" 'PRAGMA integrity_check'
    ```
@@ -360,8 +360,8 @@ and is safe while the volume is mounted.
    ```sh
    H="$STATE/history.git"
    F=notes/plan.md                      # the file's path in the tree
-   p=$(printf %s "$F" | git hash-object --stdin)
-   E="files/${p:0:2}/${p:2:2}/$F"
+   p=$(printf %s "$F" | git hash-object --stdin | sed 's#^\(..\)\(..\).*#\1/\2#')
+   E="files/$p/$F"                      # files/<aa>/<bb>/<path>
    git --git-dir "$H" log --format='%H %ad %s' --date=iso root -- "$E"
    ```
 

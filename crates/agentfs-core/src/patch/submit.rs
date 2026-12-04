@@ -68,6 +68,13 @@ pub enum SubmitError {
     Spawn(#[source] std::io::Error),
     #[error("the remote has no branch {0}: the volume has not pushed yet")]
     NoBranch(String),
+    /// The remote holds a tree volume of that name (its refs under
+    /// `refs/agentfs/<volume>/v<major>/`), which applies no patches.
+    #[error(
+        "the remote holds {volume:?} as a tree volume ({prefix}...), which applies no patches; \
+         patches run on the recording engine only"
+    )]
+    TreeVolume { volume: String, prefix: String },
     #[error(
         "{commit} in the patch has {parents} parents; a patch is a line of single-parent commits"
     )]
@@ -328,10 +335,20 @@ pub fn submit(git: &impl GitRunner, req: &SubmitRequest) -> Result<Submitted, Su
     }
     let branch_ref = format!("refs/heads/{}", req.branch);
     let listing = ls_remote(git, req)?;
-    let head = listing
-        .get(&branch_ref)
-        .cloned()
-        .ok_or_else(|| SubmitError::NoBranch(branch_ref.clone()))?;
+    let Some(head) = listing.get(&branch_ref).cloned() else {
+        let prefix = format!(
+            "refs/agentfs/{}/v{}/",
+            req.volume,
+            agentfs_contracts::replication::MAJOR
+        );
+        if listing.keys().any(|name| name.starts_with(&prefix)) {
+            return Err(SubmitError::TreeVolume {
+                volume: req.volume.clone(),
+                prefix,
+            });
+        }
+        return Err(SubmitError::NoBranch(branch_ref));
+    };
     // The head and enough history to check the patch's parent.
     fetch_commit(git, &req.remote, &head, &branch_ref, req.depth)?;
     let barrier = |message: &str| match req.barrier {
@@ -1448,5 +1465,20 @@ mod tests {
             submit(&git, &request(Source::Commit("HEAD".into()))).unwrap_err(),
             SubmitError::NoBranch(_)
         ));
+    }
+
+    /// A tree volume's refs on the remote, and no recording branch: the
+    /// producer is told the volume applies no patches, not that it never
+    /// pushed.
+    #[test]
+    fn a_tree_volume_on_the_remote_is_named_not_unpushed() {
+        let root = format!(
+            "refs/agentfs/v/v{}/root",
+            agentfs_contracts::replication::MAJOR
+        );
+        let git = FakeGit::new(&[(root.as_str(), HEAD), ("refs/heads/main", HEAD)]);
+        let err = submit(&git, &request(Source::Commit("HEAD".into()))).unwrap_err();
+        assert!(matches!(err, SubmitError::TreeVolume { .. }), "{err}");
+        assert!(err.to_string().contains("applies no patches"), "{err}");
     }
 }
