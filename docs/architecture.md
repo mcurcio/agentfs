@@ -447,16 +447,16 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `launcher/verify.rs` | `agentfs verify`: every save history flagged unverified whose flag stands checked again by this release, one line per flag, and the one home of its exit status (0 none standing, 2 one standing, 1 an error, 75 the volume in use) |
 | `launcher/command.rs` | `mount -- COMMAND`: the command spawned once every view is up, its exit a trigger of the loop, a stop sent on as SIGTERM through a pidfd |
 | `mountpoint.rs` | Creating and sealing a bare mount point, shared by the launcher and the front |
-| `pod_args.rs` | The pod flags (`--namespace`, `--pod`, `--pod-uid`, `--node`) one clap group shares between the recording engine's commands and `init`, `mount` and `fork end`, and the replica a process of the pod is (the pod name, else the host name) |
+| `pod_args.rs` | The pod flags (`--namespace`, `--pod`, `--pod-uid`, `--node`) one clap group shares between the recording engine's commands and `init`, `mount`, `fork end`, `restore` and `revert`, and the replica a process of the pod is (the pod name, else the host name) |
 | `main.rs` | The CLI (`Cli`), command dispatch, the tree-volume guard of every recording command, `probe`, `status`, `record`, `flush`, `push` (direct) and `run` |
 | `daemon.rs` | Signals and shutdown for `run`, `front` and a held `mount` |
 | `front.rs` | `agentfs front`: a front of a history service, which only the CSI node plugin starts, and `record --history-service` |
 | `serve_history.rs` | `agentfs serve-history`: the history service of a volume |
 | `serve_git.rs` | `agentfs serve-git`: the history repository as a git server for patch pushes (`git http-backend` behind an HTTP server), and its `pre-receive` and `post-receive` hooks |
 | `hold.rs` | `mount --on-stale-mount hold`: a restarted sidecar waiting out a stale mount (`recover`, which stacks over it, is the view host's) |
-| `control.rs` | The control socket of a running daemon (`run`, `serve-history`), through which `push`, `restore` and `revert` act |
+| `control.rs` | The control socket of a running daemon (`run`, `serve-history`), through which `push`, `patch apply`, `checkpoint`, `fork finish` and `serve-git`'s hook act |
 | `push_now.rs` | `agentfs push` through a running daemon: the daemon's handler and the client |
-| `recovery.rs` | `agentfs restore` and `agentfs revert`, through the history service, or directly |
+| `recovery.rs` | `agentfs restore` and `agentfs revert` on a stopped tree volume: the composition root that mints the `cli` launcher and the integrator's capability, opens the volume (`Domains::open`), makes one service call and reports |
 | `patch_cmd.rs` | `agentfs patch` and the history service's patch phase |
 | `checkpoint_cmd.rs` | `agentfs checkpoint`: through a running daemon's control socket (its commit loop cuts it), else under the state-area lock |
 | `fork_cmd.rs` | `agentfs fork create`, `finish` (`--retry`), `status`, `abandon`, `list` and `deliver` (`fork end` is the launcher's) |
@@ -602,14 +602,15 @@ frozen copies), runs the patch phase (`patch_cmd.rs`, `patch/fetch.rs`,
 
 ### Restores and reverts
 
-`agentfs restore` and `revert` (`recovery.rs`) plan from history
-(`restore.rs`), then write through the running mount's control socket
-(`control.rs`) so the writes are recorded like any other and grouped into
-one commit (`operations.rs`); under `serve-history` the service settles the fronts
-(`history_service/fronts.rs`), writes the backing tree itself and has
-each front drop its kernel caches (`history_service/listener.rs`); with
-neither they write the backing tree directly through `confined.rs` and
-record in-process.
+`agentfs restore` and `revert` (`recovery.rs`) run on a stopped tree
+volume: they open it with nothing serving it (`Domains::open`) and make one
+call of the service (`recover.rs`, `integrate.rs`), written by a client of
+the launcher `integrator`. A restore is one Apply step at the root's head; a
+revert is a keyed fork made at its commit holding one Apply step, landed by
+the take rules. `mount` and `host` finish what a kill left of either at boot,
+before binding any view (`launcher/serving.rs`,
+`Domains::finish_integrations`). The recording engine's `restore.rs` has no
+command.
 
 ### The push loop
 
@@ -684,8 +685,8 @@ signal exits at once with status 130, which the journal makes safe. For
 a recording mount (`front.rs`, `mount.rs` `Mounted::shutdown`, and the
 history service's `service.rs`):
 
-1. a restore in progress through the control socket gets up to
-   `--unmount-grace` to finish (`control.rs`);
+1. a request in progress through the control socket gets up to the
+   control socket's grace to finish (`control.rs`);
 2. the mount is unmounted (lazily if busy) and the FUSE session gets up
    to `--unmount-grace` to end; files still open after that are
    abandoned, and their later changes are not recorded;
@@ -754,7 +755,7 @@ What a crash at each point leaves, and what the next open does. "Returned" means
 | A push | The remote either has the new ref or not; pushes are never forced | The push loop pushes again at start; a push that already landed changes nothing the second time | `push.after_remote_update`, `state.json.before_rename` |
 | A front's process | Its leased slot's frozen copies; maybe a request in flight | The kernel releases the lease. A request that may have been journaled is never resent; the boundary failed with `EIO`. A restarted front passes its old slot to drain it | `front.after_reply` |
 | The history service | Fronts' requests fail with `EIO` until it is back | The service reopens the volume as above; fronts reconnect | `service.after_record` |
-| A restore | Some paths written, each recorded as an ordinary boundary | The partial apply is recorded and committed; re-running the restore finishes the job | none |
+| A restore or a revert on a tree volume | Maybe a revert's keyed fork, with or without its Apply step, and the integrator's client attached to it or to the root | The rerun finds the fork by its key and writes its Apply at most once; the next `mount` or `host` finishes it before binding any view, so no left client blocks a drain | `service.integrate_attached`, `service.integrate_applied` |
 | A push, after the LFS upload and before the ref push | Objects on the LFS server that no pushed ref references yet | The next attempt computes the objects again from the commits the remote lacks; the batch API skips those the server already has | `push.after_lfs_upload` |
 | A push that found the branch diverged, after naming the ref the local head is saved as | The name in the push state as `pending_ref`; maybe the ref on the remote | The next attempt pushes the same name again (a no-op or a fast-forward), so the head is saved once, never under a second name | `push.diverged.after_pending`, `push.diverged.after_ref` |
 | A push, between the branch push and the queue push | The branch on the remote; the queue refs as they were | The queue push follows the next attempt. Inbox refs are deleted only after their applied refs are on the remote, so the highest inbox number there never goes down | none |

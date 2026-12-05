@@ -60,8 +60,8 @@ the lower ones ([architecture.md](architecture.md#crates)).
 |---|---|---|---|
 | Library | `agentfs-core` | The recording engine. Rust calls with no mount and no agentfs process: opening a recording state area and recording (`volume`, the `Recorder`), restore and revert planning (`restore`), the patch queue (`patch`), forks (`fork::create`, `fork::finish`, `fork::listing`), delivering a fork's change through the `Delivery` contract (`fork::deliver`), the deletion decider (`release::decide`) | **built** (module map: [architecture.md](architecture.md#agentfs-core), page: [library/core](library/core.md)) |
 | Library | `agentfs`, re-exporting `agentfs-engine`, the shared kernel, the domains and `agentfs-service` | The tree engine, depended on as `agentfs` ([library/agentfs](library/agentfs.md)). Rust calls with no mount and no agentfs process: a working volume through the service (`service::init`, `service::Domains::stage`, and a bound client's session; [library/service](library/service.md)). The consumer API is that route alone ([library/agentfs](library/agentfs.md#the-consumer-api)) | **built** (module map: [architecture.md](architecture.md#agentfs-engine), page: [library/engine](library/engine.md)) |
-| Filesystem | `agentfs-fuse` and the `agentfs` binary | Tree views: `init`, `mount` (with `-- COMMAND`), `host` (views on a parent's requests over its standard input, [library/filesystem](library/filesystem.md#the-view-host-command)), `fork end` and `probe` ([trees](trees.md#run-it)). Recording engine: `serve-history` with `front` fronts; `run` (the commit and push loops without a mount); one-shot commands: `record`, `flush`, `push`, `checkpoint`, `status`, `probe`, `restore`, `revert`, `patch submit`, `patch approve`, `patch apply`, `patch status`, `fork create`, `fork finish`, `fork status`, `fork abandon`, `fork list`, `fork deliver`, `start accept`, `lfs fetch`, `lfs prune` | **built** ([flags](configuration.md#flags-and-environment)) |
-| Filesystem | the control socket, `meta/control/agentfs.sock` | `push` (push now), `restore`, `revert`, `apply`, `checkpoint` and `judge` against a running daemon; JSON lines, version 1, root or the daemon's user only | **built** |
+| Filesystem | `agentfs-fuse` and the `agentfs` binary | Tree views: `init`, `mount` (with `-- COMMAND`), `host` (views on a parent's requests over its standard input, [library/filesystem](library/filesystem.md#the-view-host-command)), `fork end`, `restore`, `revert` and `probe` ([trees](trees.md#run-it)). Recording engine: `serve-history` with `front` fronts; `run` (the commit and push loops without a mount); one-shot commands: `record`, `flush`, `push`, `checkpoint`, `status`, `probe`, `patch submit`, `patch approve`, `patch apply`, `patch status`, `fork create`, `fork finish`, `fork status`, `fork abandon`, `fork list`, `fork deliver`, `start accept`, `lfs fetch`, `lfs prune` | **built** ([flags](configuration.md#flags-and-environment)) |
+| Filesystem | the control socket, `meta/control/agentfs.sock` | `push` (push now), `receive_fork`, `apply`, `checkpoint` and `judge` against a running daemon; JSON lines, version 1, root or the daemon's user only | **built** |
 | Filesystem, packaged for Kubernetes | the sidecar manifests and the sidecar library chart | the binary as a privileged native sidecar on tree views, one pod per volume | **built** ([deployment.md](deployment.md), [helm.md](helm.md)) |
 | Kubernetes adapter | `agentfs-csi` | Tree volumes: StorageClass parameters (`profile`, `volumeName`, `onDelete: retain`, `fork`, `landing: automatic`), profiles in a ConfigMap, claims and fork claims, one `agentfs host` per volume in use; section 1.5 lists what it refuses | **built** ([csi.md](csi.md), [parameters](configuration.md#the-csi-driver-agentfs-csi)) |
 | Every layer | what agentfs writes for others to read | the history branch and `refs/agentfs/<volume>/*` on remotes; the patch status ref; OpenTelemetry metrics, traces and alarms; `status`, `patch status --json` and `fork status --json` | **built** |
@@ -116,7 +116,7 @@ exchanging-through-git world.
 | Knob | Set in | What it changes | Status |
 |---|---|---|---|
 | `agentfs.commitWindow` | config, default `200ms` | Records this close in time become one commit. Grouping changes how history reads, not what is kept | **built** |
-| Fixed commit boundaries | none | Restores, reverts and patches are commits of their own. A commit never mixes pods | **built** |
+| Fixed commit boundaries | none | Patches are commits of their own. A commit never mixes pods | **built** |
 | `agentfs.commit=fsync`, `agentfs.group`, `agentfs.coalesce` | `info/attributes` only | Databases: a group (`app.db`, `-wal`, `-journal`) recorded whole as one atomic record at `fsync`, by a timer, at its last close and at unmount; up to one `agentfs.coalesce` late | **built** |
 | `agentfs.sweepInterval` | config, default `30s` | The backstop that records files held open and retries failed records | **built** |
 | `agentfs.pushInterval` | config, default `60s` | How often each remote is pushed, and the base of the failure backoff | **built** |
@@ -134,7 +134,6 @@ exchanging-through-git world.
 | `patch submit --replace N`, `--skip N` | the producer | Replaces or skips patch N: a set-aside patch, or the one a stopped queue stopped at | **built** |
 | `agentfs.forkRefs`, `--link`, `--remotes` | source config; `fork create` | Where forks push, and whether they deliver back | **built** |
 | `[agentfs "identity"]` templates | config | Committer and author of each commit | **built** |
-| Restore and revert modes | `agentfs restore`, `revert`; `--dry-run`, `--force` | Through the history service, or directly with `--root` when nothing runs. Each is one commit. `run` serves none and the command exits 75 | **built** |
 | Checkpoint | `agentfs checkpoint`, `-m TEXT` | Cuts one commit per change intent on the change line | **built** |
 | Notify | `$GIT_DIR/hooks/patch-notify`; `agentfs.patchNotifyUrl`, `agentfs.patchNotifyCredentialFile`, `agentfs.patchNotifyTimeout` | One notice when the queue's verdicts change, after each queue run and each judging. A failure raises `NotifyFailed`, and the next queue event sends it again | **built** |
 | Apply | `agentfs patch apply`, `--no-fetch` | Lands waiting patches when nothing is attached. Under a running daemon it only judges, and each patch that would land is `ready` | **built**; landing into a running volume is **not built** |
@@ -165,7 +164,7 @@ alerts on it ([operator settings](trees.md#operator-settings),
 | Pushing to remotes (`[remote]` with `url` or `pushurl`, credentials, SSH keys, proxies, `agentfsRootBranch`) | **built** ([remotes](remotes.md#tree-volumes)): under `refs/agentfs/<volume>/v0/`, the root also as the published branch; failures logged on stderr, not alarmed | `not built: remote.origin.url (alarms): pushes run; ...`; `agentfs.not_built{capability="alarms"}` |
 | `agentfs.pushInterval`, push size and blob limits, `agentfsPush`, fork remotes (`agentfsForkRemote`), `agentfs.forkRefs`, and the `push` and `status` commands | **not built** | `not built: <key> (push): ...`; `capability="push"`; a fork-remote section is left out (`warning: remote <name> is left out: ...`); `push` and `status` refuse |
 | Patches (`agentfs.patch*`, `[agentfsPusher]`), `patch`, `serve-git` and patch notices | **not built**: queued patches are not applied | `not built: agentfs.patchremote (patches): queued patches are not applied`; `capability="patches"`; the commands refuse |
-| `restore` and `revert` | **not built** | the commands refuse; the history is plain git in `<state>/history.git` |
+| `restore` and `revert` on a stopped volume (`--writer`, `--dry-run`) | **built** ([recovery](runbooks/recovery-and-undo.md)): a restore is one commit at the root's head, a revert a keyed fork at its commit landed by the fork rules; a database group's member is refused | `restore refused: <path> is a database group's member, restored only with its group` |
 | Git LFS (`agentfs.lfsThreshold`, `lfs.*`, `filter=lfs`) | **not built** | `capability="lfs"`; a `filter=lfs` rule refuses the volume, naming its line; `lfs` refuses |
 | Database groups (`agentfs.commit=fsync`, with `agentfs.group=sqlite` for a SQLite database and its journals) | **built** ([trees](trees.md#members-and-points)) | |
 | Every other `agentfs.*` attribute (`agentfs.coalesce`, `agentfs.maxSize`, another `agentfs.group` kind, `agentfs.commit=close`) | **not built** | the volume is refused at open, naming the line ([configuration](configuration.md)) |
@@ -193,7 +192,8 @@ The CSI driver on tree volumes ([csi.md](csi.md)):
 | Landing approvals (`landing: approval`) | **not built** | CreateVolume, from Trees: `landing approvals are not built` |
 | Forks of forks | **not built** | CreateVolume, from Trees: `forks of forks are not built` |
 | Pushing to the profile's remotes | **built**, failures logged on stderr | each host's `not built: remote.<name>.url (alarms)` line |
-| Alarms for pushes, the patch queue at publish, LFS, restore and revert | **not built** | each host's `not built:` lines and `agentfs.not_built` |
+| Alarms for pushes, the patch queue at publish, LFS | **not built** | each host's `not built:` lines and `agentfs.not_built` |
+| `restore` and `revert` of a CSI volume | **built**, with its workload scaled to zero so no host holds it, in the node plugin pod ([recovery](runbooks/recovery-and-undo.md)) | exit 75 while a host holds the volume |
 | Recording-format volumes made by an older driver | **not supported**: never served | NodePublish and DeleteVolume: `FAILED_PRECONDITION` naming the directory and [moving.md](runbooks/moving.md); the plugin logs each at start |
 | Several nodes (`ReadWriteMany`, `ReadOnlyMany`) | **not supported** | `multi-node access modes are not supported` |
 
@@ -476,12 +476,12 @@ or CI still opens the pull request.
 
 | Dimension | Value |
 |---|---|
-| Integration point | filesystem (`restore`, `revert`, over the control socket when a daemon runs); on tree volumes **not built** |
+| Integration point | filesystem (`restore`, `revert`) on a stopped tree volume; library (`Domains::open`, `restore`, `revert` in [the service](library/service.md#restores-and-reverts)) |
 | Sharing | any |
 | Remotes | any; nothing is fetched |
 
-Find the commit with `git log` in the state area or the remote's web
-view, pause the workload when you can, then:
+Find the commit with `git log` in `<state>/history.git` or the remote, stop
+the volume (exit 75 while anything holds it), then:
 
 ```sh
 agentfs --state <state> restore notes/plan.md <commit> --dry-run
@@ -489,17 +489,14 @@ agentfs --state <state> restore notes/plan.md <commit>
 agentfs --state <state> revert <commit>
 ```
 
-- **The workload sees** the restored files at once when the history
-  service writes them.
-- **History:** one commit per operation, `restore <path> from <id>` or
-  `revert <id>: <subject>`, with `Agentfs-Trigger: restore` and the
-  operator as author.
-- **Limits:** the commit must be on the volume's branch; a diverged ref
-  is restored with plain git. A workload writing the same files can
-  overwrite the restore (its writes are recorded too). While `agentfs run`
-  or `record` holds the volume, the command exits 75. On a tree volume
-  (the sidecar, Docker, the CLI, the CSI driver) both commands refuse, as
-  not built.
+- **The workload sees** the restored files at its next start.
+- **History:** a restore is one commit at the root's head, written by
+  `operator#<n>@integrator/root` (`--writer` sets the label); a revert is a
+  fork `revert/<commit>` made at the commit, holding one commit, landed by
+  the fork rules or lost whole and kept under `refs/collisions/root/`.
+- **Limits:** the commit must be on the root's line. A database group's
+  member is refused (section 8 of the runbook reads a point out by hand). A
+  recording state area is refused, naming the upgrading runbook.
   Steps: [recovery-and-undo.md](runbooks/recovery-and-undo.md).
 
 ### Example 10: a CSI volume continued on another node
@@ -579,8 +576,8 @@ close are in [Overlay gaps](target-architecture/future/sandbox-overlay-gaps.md).
 
 - **Check a design against every example it touches**, not only the one
   it was written for. A change to how patches apply touches examples 3,
-  8 and 11; a change to the front protocol touches every restore through
-  the history service in example 9; a change to the sandbox overlay
+  8 and 11; a change to the service's restores and reverts touches
+  example 9; a change to the sandbox overlay
   touches example 12. A change to tree volumes touches examples 1 to 6
   and 10 and section 1.5; a change to the CSI driver or `agentfs host`
   touches examples 4, 5, 6 and 10.

@@ -313,10 +313,12 @@ A commit keeps a file's bytes at `files/<aa>/<bb>/<path>`, where `aa` and
 ([what a commit holds](trees.md#what-a-commit-holds)), so `git log --
 files/<aa>/<bb>/<path>` is one file's history.
 
-**Not built on tree volumes yet:** `status`, `push`, `restore`, `revert`,
-`flush` and the other commands of the recording engine refuse a tree
-volume with a message naming what is not built. Undo is reading the old
-bytes from history and writing them back through the mount.
+**Not built on tree volumes yet:** `status`, `push`, `flush` and the other
+commands of the recording engine refuse a tree volume with a message naming
+what is not built. Undo is `agentfs restore` or `agentfs revert` with the
+sidecar stopped ([recovery](runbooks/recovery-and-undo.md)): run in a pod
+that mounts the state area, never beside the running sidecar, which holds
+the volume (exit 75).
 
 - **Upgrading agentfs:** change the image tag; the rollout (Recreate)
   stops the old pod, whose sidecar drains, and the new pod mounts the
@@ -850,7 +852,7 @@ source volume (`ci/e2e-csi-forks.sh`), not on Hermes.
 - `linux/amd64` images only.
 - Push alarms, push intervals and limits, the patch queue and LFS are not
   built on tree volumes yet: their settings are logged and gauged (§4), and
-  a failed push is a stderr line, not an alarm. `status`, `restore`, `revert` and `flush` refuse a tree volume
+  a failed push is a stderr line, not an alarm. `status`, `push` and `flush` refuse a tree volume
   (§6).
 - Recording's cost per save is in [performance.md](performance.md); keep
   bulk trees such as `node_modules/` off the mount, or out of history

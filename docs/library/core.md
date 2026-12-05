@@ -408,8 +408,10 @@ uid is root or the daemon's own (`local_socket::allowed`).
 
 ## Restore and revert
 
-`restore` has three phases that do not depend on how the tree is reached, so
-the command line and a daemon run the same code:
+`restore` has three phases that do not depend on how the tree is reached. No
+command of the `agentfs` binary runs them: its `restore` and `revert` run on
+tree volumes ([the service](service.md#restores-and-reverts)). The module
+stays for library callers until the recording engine is removed:
 
 1. `plan(repo, branch_ref, &Request) -> Plan` works out what each path must
    become, from history alone. A restore follows `git restore
@@ -463,8 +465,7 @@ workload holds open for writing, and that the tree records its own writes.
 
 `RestoreError` separates refusals from failures: `is_refusal()`, `kind()`,
 `hint()` and `overridable()`. Files in an fsync-class group are restored and
-recorded as whole groups. The operator procedure is in the
-[recovery runbook](../runbooks/recovery-and-undo.md).
+recorded as whole groups.
 
 ## The patch queue
 
@@ -658,10 +659,10 @@ many paths still wait for a repair. `open_for_writing` says which paths the
 front holds open for writing. `invalidate` drops the kernel's caches of the
 paths a restore wrote. `NoHooks` is a front with nothing to settle.
 `HistoryClient::listen(hooks)` runs the stream on its own thread and
-reconnects by itself, backing off from 100 ms to 5 s. A restore through the
-service calls every live front through `history_service::Fronts`
-(`require_all`, `settle`, `open_for_writing`, `invalidate`) and is refused as
-busy if a leased slot has no listening front.
+reconnects by itself, backing off from 100 ms to 5 s. A library caller that
+writes the backing tree beside fronts calls every live front through
+`history_service::Fronts` (`require_all`, `settle`, `open_for_writing`,
+`invalidate`); no command of the binary does.
 
 **What fronts do not do.** They serve no control socket and apply no patch
 queue. POSIX and BSD locks stay in each mount's kernel and are not shared, so

@@ -6,8 +6,8 @@ endpoint set, telemetry is off and costs nothing. This page lists every metric, 
 record and alarm event, with its attributes, and how to turn export on.
 
 `mount`, `run`, `record`, `flush`, `push`, `serve-history`, `patch apply`,
-`fork finish`, `fork abandon`, and `restore` and `revert` without a mount
-export telemetry; a front (`mount` or `record` with `--history-service`)
+`fork finish` and `fork abandon` export telemetry (`restore` and `revert`
+export none); a front (`mount` or `record` with `--history-service`)
 exports its own. `host`, the CSI driver's per-volume process, exports
 the `agentfs.not_built` gauge, the latency figures ([below](#the-volume-lock)) and the
 export-failure counter through the

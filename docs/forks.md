@@ -106,8 +106,7 @@ file's path are fixed at create.
   (unreachable, bad credentials, a busy remote, a moved branch) are
   retried with backoff.
 - **Read-only after finish.** A fork whose branch head is its finish commit
-  takes no changes: `run`, `record`, `restore`, `revert` and
-  `patch apply` refuse it, and its fronts mount it read-only, so the
+  takes no changes: `run`, `record` and `patch apply` refuse it, and its fronts mount it read-only, so the
   kernel answers every write with `EROFS`.
 - **Status** (`fork status [--json]`, no lock and no network) is `active`
   before the finish commit, then `finished`, then `published` or `refused`,

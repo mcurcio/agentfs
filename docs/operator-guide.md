@@ -82,8 +82,8 @@ the backing tree is caught too.
 
 While it runs, the history service listens on
 `<state>/meta/control/agentfs.sock` (directory `0700`, socket `0600`; only
-root and the service's own user may connect) for `agentfs push`,
-`agentfs restore` and `agentfs revert` (sections 9 and 12). It is removed
+root and the service's own user may connect) for `agentfs push` and the
+patch commands (section 9). It is removed
 at shutdown; a stale one left by a crash is replaced at the next start.
 
 ## 3. How it runs
@@ -110,7 +110,7 @@ Global flags (every command):
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--state DIR` | `AGENTFS_STATE` | `.` | The state area |
-| `--root DIR` | `AGENTFS_ROOT` | | The backing tree, for `serve-history`, `record`, `flush` and `run`, and for `restore` and `revert` when no history service is running. With `front` it must match the positional backing tree. `init`, `mount` and `fork end` refuse it: they serve tree views |
+| `--root DIR` | `AGENTFS_ROOT` | | The backing tree, for `serve-history`, `record`, `flush` and `run`. With `front` it must match the positional backing tree. `init`, `mount`, `fork end`, `restore` and `revert` refuse it: they run tree volumes |
 | `--wait-lock DURATION` | `AGENTFS_WAIT_LOCK` | `0s` | Wait this long for another process to release the state area instead of exiting 75 (section 9) |
 
 Every recording command refuses a tree volume, saying it is not built
@@ -269,7 +269,7 @@ and up to one interval late: see [Databases](#14-databases-the-fsync-class).
      slot records before it serves anything.
 
   The history service, stopped after the volume's last front:
-  1. stops serving restores (waiting for one in progress), stops
+  1. stops its control socket (waiting for a request in progress), stops
      accepting fronts and waits up to `--shutdown-grace` for their
      requests in progress;
   2. makes the final commit, then pushes it once more to each remote that
@@ -299,8 +299,7 @@ One process uses a state area at a time. Every command that
 writes it takes an exclusive lock on `<state>/meta/lock` before opening
 the volume: `serve-history`, `run`, `record`, `flush`,
 `patch apply`, `fork create`, `fork finish` and `fork abandon`; and
-`push`, `restore` and `revert` when no daemon answers on the control
-socket. A front (`front`, or `record` with `--history-service`) takes
+`push` when no daemon answers on the control socket. A front (`front`, or `record` with `--history-service`) takes
 none (section 16). A second one exits with status 75 and names the
 holder:
 
@@ -316,13 +315,10 @@ shows the holder:
 lock:      held by pid=4711 command=serve-history since=20261012T110302Z
 ```
 
-While a daemon runs, `agentfs push`, `agentfs restore`, `agentfs
-revert` and the patch commands `agentfs patch apply`, `judge` and
-`checkpoint` are not refused: they go to it over its control socket.
-`push` asks `run` or `serve-history` to commit and push now
-(below); restores and reverts are served by `serve-history` with its
-fronts' help (section 12), while `run` answers that it serves none (exit
-75). The kernel
+While a daemon runs, `agentfs push` and the patch commands `agentfs
+patch apply`, `judge` and `checkpoint` are not refused: they go to it over
+its control socket. `push` asks `run` or `serve-history` to commit and push
+now (below). The kernel
 releases the lock when the holder dies, even after `kill -9`.
 
 **Pushing now.** `agentfs push [--remote NAME]... [--timeout DURATION]`
@@ -397,50 +393,31 @@ tree views. A recording-format CSI volume is never served; move it with
 
 ## 12. Recovery and undo
 
-Bring files back as they were in a commit, or undo a commit. On a tree
-volume `restore` and `revert` are not built yet, and refuse. Both
-commands write the tree and record the result as **one commit**
-(`Agentfs-Trigger: restore`, plus `Agentfs-Restore: <commit>` or
-`Agentfs-Revert: <commit>`), authored by whoever ran them.
+`agentfs restore` and `agentfs revert` run on tree volumes only
+([recovery-and-undo.md](runbooks/recovery-and-undo.md)); on a recording
+state area they exit 1, naming
+[upgrading-the-sidecar.md](runbooks/upgrading-the-sidecar.md). A recording
+volume's history is plain git, so a file comes back with git and `record`.
+With the service stopped, write the files into the backing tree, then
+record them so history follows:
 
 ```sh
-agentfs --state /data/state restore <path> <commit>   # a file, symlink, directory, or `.`
-agentfs --state /data/state revert <commit>
+# One file from any commit.
+git --git-dir /data/state/git show <commit>:notes/plan.md > /data/backing/notes/plan.md
+agentfs --state /data/state --root /data/backing record notes/plan.md
+# Many files: export them from the commit (this only reads the state area).
+git --git-dir /data/state/git archive <commit> notes | tar -x -C /data/backing
+agentfs --state /data/state --root /data/backing record notes/plan.md notes/todo.md
 ```
 
-| Flag | Meaning |
-|---|---|
-| `--dry-run` | Print the plan (`write`, `remove`, `symlink` or `mode` per path) and write nothing. LFS objects are not downloaded: those missing from the cache are counted |
-| `--force` | `revert`: also revert paths changed again since the commit (the later versions stay in history). Both: write files a workload holds open for writing through the mount. Never overrides a change that is not in history yet |
-| `--root DIR` | The backing tree; only needed when no history service is running |
-| `--wait-lock D` | With no history service running, wait for the state-area lock |
-| pod flags | As for the other commands (section 4) |
-
-**Which mode runs:**
-
-- **The history service is running**: the command connects to
-  `<state>/meta/control/agentfs.sock` (run it as root or as the service's
-  user) and the service does the work with its fronts' help: it waits
-  until history has caught up with the tree, has every front settle what
-  is dirty and say what is open for writing, writes the backing tree,
-  and has every front drop its kernel's caches, so each pod sees the
-  result at once (section 16).
-- **Nothing is running**: the command takes the state-area lock and
-  writes the backing tree (`--root`) itself.
-- **`agentfs run` runs**: it answers that it serves no restores; exit 75.
-- **`record`, `flush` or a direct `push` holds the state area**: exit 75. One restore runs at a time per volume; a second one also exits
-  75.
-
-Exit status: `0` done (or `already matches: nothing to do`), `1` refused
-(a one-line reason and a hint) or failed, `75` busy. A request sent to
-the control socket by hand must name its `path` (`"."` for the whole
-tree); one without is refused.
+A database member records its whole group (section 14). The write is a new
+commit: nothing in history is removed.
 
 Runbooks, with the full procedures:
 
-- [recovery-and-undo.md](runbooks/recovery-and-undo.md): finding a change,
-  pausing the workload, restore and revert, every refusal and its fix,
-  undoing a restore, plain-git alternatives;
+- [recovery-and-undo.md](runbooks/recovery-and-undo.md): restore and revert
+  on tree volumes, every refusal and its fix, undoing them, plain-git
+  alternatives;
 - [divergence.md](runbooks/divergence.md): a remote whose branch someone
   else moved (`Diverged`);
 - [history-rewrite.md](runbooks/history-rewrite.md): removing a recorded
@@ -521,11 +498,6 @@ a pointer, the content goes to an LFS server. It is off by default.
   A push needs a cached copy only of objects its server lacks; `agentfs
   lfs fetch` brings objects back. See
   [lfs-storage.md](runbooks/lfs-storage.md).
-- **Restores** write LFS content from the cache, or download it from the
-  remotes (in name order) when the cache lacks it, before writing
-  anything. `--dry-run` downloads nothing: it reports how many objects
-  (and bytes) are missing from the cache and would be downloaded, without
-  checking that a remote has them.
 - **Status** prints the threshold and each remote's LFS endpoint, or why
   it has none (`lfs: none (…)`).
 
@@ -583,8 +555,8 @@ whole, consistent groups instead.
   `group_member_skipped`), the group is skipped with a `PathRefused` alarm
   and captured again after its next change. A member the daemon cannot
   read (other than gone) fails the capture with `RecordFailed`, and the
-  timer retries. Restore a version with the
-  [runbook](runbooks/recovery-and-undo.md#7-restoring-a-database).
+  timer retries. Bring a version back with git and `record` (section 12):
+  every commit holds a consistent group.
 - **Size.** Every capture stores each changed member in full.
   `agentfs.maxSize=512m` (any path, operator attributes) refuses larger
   content when it is captured; `agentfs.store=lfs` or `filter=lfs` sends
@@ -603,9 +575,6 @@ whole, consistent groups instead.
   stopping the daemon kills it.
 - **`agentfs record`** of a member records its whole group; run it with
   the workload stopped, since it does not hold writes.
-- **Restore and revert** of a member restore its whole group from one
-  commit (the database with its `-wal` or `-journal`), in one operation.
-  Stop the workload first (see the runbook).
 - **Limits.** A hard link to a member under a name the pattern does not
   match is an ordinary file.
 
@@ -683,14 +652,7 @@ whole, consistent groups instead.
 - **Exit status 75** from `flush`, `record` or `run` (or a `push` that
   found no daemon to ask): the history service runs (or another command
   is running). Use `--wait-lock`, or stop the
-  service first. From `restore` or `revert`: `agentfs run` (or another
-  command) holds the state area, or the service is already running a
-  restore; retry when it is done.
-- **`restore refused: ...`** (exit 1): nothing was written. The message
-  says why and the `hint:` line what to do; the refusals and their fixes
-  are listed in [recovery-and-undo.md](runbooks/recovery-and-undo.md).
-  `<path> differs from history` means the tree holds a change that is
-  not recorded yet; it is never overwritten, even with `--force`.
+  service first.
 - **`warning: telemetry: <signal> export failed: ...`** on stderr: the
   collector is down, refused the export (an HTTP error) or timed out.
   Telemetry never stops a command. The warning repeats at most once a
@@ -800,14 +762,6 @@ next start or an `agentfs push`.
 
 **Limits.**
 
-- `restore` and `revert` while the service runs need every live front to
-  listen for the service's calls; they exit 75 while one does not (a
-  front from an older release, or one reconnecting). A front that fails
-  to drop its caches after a restore is named in a warning and may show
-  old content until its kernel's cache times out. The service asks the
-  fronts again just before each path it writes, so a file opened for
-  writing meanwhile is left alone; one opened after that ask, before the
-  write, is not seen (it is still recorded when that front closes it).
 - POSIX and BSD locks are kept by each mount's kernel and are not shared
   between fronts. A database or any lock-coordinated file must be written
   through one front only, and the `fsync` class is per front.

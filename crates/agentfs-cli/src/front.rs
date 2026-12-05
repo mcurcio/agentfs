@@ -7,11 +7,9 @@
 //! own rules, checks and freeze, then a round trip to the service, which
 //! journals and commits. A front mount's failed records wait in its slot's
 //! repair file (`meta/fronts/slot-N.repairs`) for the next front in that
-//! slot. A front serves no control socket: restores and reverts go to
-//! the service, which writes the backing tree itself and calls each front
-//! on its listening connection: to settle what is dirty, to
-//! say what is open for writing, and to drop its kernel's caches of what
-//! was written.
+//! slot. A front serves no control socket. It listens on its connection
+//! for the service's calls: to settle what is dirty, to say what is open
+//! for writing, and to drop its kernel's caches of paths.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -216,8 +214,8 @@ pub(crate) fn record_front(
         &session,
         "record",
     )?;
-    // Nothing to settle or invalidate, but a live front that does not
-    // listen makes the service refuse restores while it runs.
+    // Nothing to settle or invalidate, but a live front listens, as the
+    // service expects of every front.
     let listener = front.listen(Arc::new(NoHooks))?;
     crate::record_paths(&front.recorder, root, paths)?;
     println!(
@@ -299,7 +297,7 @@ pub fn mount_front(
     let mounted = Mount::start(front.recorder.clone(), config)?;
     daemon.watch(mounted.ended(), Wake::Unmounted)?;
     daemon.watch(mounted.failed(), Wake::PassthroughFailed)?;
-    // The service calls the mount on this for restores.
+    // The service's calls reach the mount on this.
     let listener = front.listen(Arc::new(mounted.hooks()))?;
     let startup = mounted.startup_repairs();
     if startup.loaded > 0 {

@@ -1,11 +1,12 @@
 //! The `agentfs` command.
 //!
-//! `init`, `mount`, `fork end` and `verify` run the tree engine ([`launcher`],
-//! docs/trees.md): `init` creates or finds a volume, `mount` serves its root
-//! (and optionally a fork) as tree views until SIGINT, SIGTERM, its command's
-//! exit or an unmount, `fork end` ends a keyed fork, and `verify` checks the
-//! saves history flagged unverified again (its exit status:
-//! `launcher/verify.rs`). `probe` reports
+//! `init`, `mount`, `fork end`, `verify`, `restore` and `revert` run the
+//! tree engine ([`launcher`], docs/trees.md): `init` creates or finds a
+//! volume, `mount` serves its root (and optionally a fork) as tree views
+//! until SIGINT, SIGTERM, its command's exit or an unmount, `fork end` ends a
+//! keyed fork, `verify` checks the saves history flagged unverified again
+//! (its exit status: `launcher/verify.rs`), and `restore` and `revert` write
+//! content from history back into a stopped volume ([`recovery`]). `probe` reports
 //! whether a mount point holds a live agentfs mount, for Kubernetes probes;
 //! `mount --on-stale-mount recover` makes a sidecar restarted after a crash
 //! mount over the stale mount its predecessor left, and `hold` makes it wait
@@ -22,25 +23,21 @@
 //! ([`push_now`]); `run` runs the commit and push loops in the foreground
 //! until SIGINT or SIGTERM.
 //!
-//! `restore` and `revert` write content from history back into the tree,
-//! recorded as one commit ([`recovery`]).
-//!
 //! `serve-history` is a volume's history service and `front` and `record
 //! --history-service` are its fronts, one per pod ([`serve_history`],
 //! [`front`]): the service is the only writer of the journal and branch, and
 //! each front records its pod's changes through it, carrying its pod's
 //! committer. Only the CSI node plugin starts `front`.
 //!
-//! `run`, `record`, `flush`, `serve-history`, and `push`, `restore` and
-//! `revert` when no daemon answers, take the state-area lock and exit 75
-//! while another process holds it; fronts take no lock; `status` is
-//! read-only and takes no lock.
+//! `run`, `record`, `flush`, `serve-history`, and `push` when no daemon
+//! answers, take the state-area lock and exit 75 while another process
+//! holds it; fronts take no lock; `status` is read-only and takes no lock.
 //!
 //! `fork create` makes a fork of a volume, `fork finish` finishes and
 //! publishes it, `fork status` reads its state, `fork abandon` discards it
 //! on record and `fork list` lists the published changes on a fork remote
-//! ([`fork_cmd`]). A finished fork is read-only: `run`, `record`,
-//! `restore`, `revert` and `patch apply` refuse it.
+//! ([`fork_cmd`]). A finished fork is read-only: `run`, `record` and
+//! `patch apply` refuse it.
 //!
 //! `serve-git` serves the volume's history repository to pushers over
 //! git's smart HTTP, as the volume's patch source ([`serve_git`], bead
@@ -115,7 +112,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+failpoints");
     name = env!("CARGO_BIN_NAME"),
     version = VERSION,
     about = "Records every change an agent makes, in git history",
-    after_help = "`init`, `mount`, `verify`, `host` and `fork end` run tree volumes, which \
+    after_help = "`init`, `mount`, `verify`, `host`, `fork end`, `restore` and `revert` run tree \
+                  volumes, which \
                   every launcher makes, and `probe` reads no state area. Every other command is \
                   the recording engine's, on recording state areas only, and refuses a tree \
                   volume (exit 1)."
@@ -263,41 +261,17 @@ enum Command {
         push_grace: Duration,
     },
     /// Write PATH (a file, symlink or directory, or `.` for the whole
-    /// tree) back as it was in COMMIT, removing what COMMIT did not have
-    /// there; recorded as one commit. Goes through a running `run` or
-    /// history service when there is one; otherwise writes --root
-    /// directly.
-    Restore {
-        /// Relative to the tree root.
-        path: String,
-        /// A commit on the volume's branch (any git revision syntax).
-        commit: String,
-        /// Write even files open for writing through the mount.
-        #[arg(long)]
-        force: bool,
-        /// Print the plan and write nothing.
-        #[arg(long)]
-        dry_run: bool,
-        #[command(flatten)]
-        pod: Pod,
-    },
-    /// Undo COMMIT's changes (against its first parent); recorded as one
-    /// commit. Through a running `run` or history service when
-    /// there is one; otherwise writes --root directly.
-    Revert {
-        /// A commit on the volume's branch (any git revision syntax).
-        commit: String,
-        /// Revert paths changed again since COMMIT too (the later changes
-        /// stay in history), and write files open for writing through the
-        /// mount.
-        #[arg(long)]
-        force: bool,
-        /// Print the plan and write nothing.
-        #[arg(long)]
-        dry_run: bool,
-        #[command(flatten)]
-        pod: Pod,
-    },
+    /// tree) back as COMMIT holds it, at the root's head of a stopped tree
+    /// volume, removing what COMMIT did not have there; recorded as one
+    /// commit. Exit 0 recorded or already matching, 1 refused or failed, 75
+    /// while another process holds the volume.
+    Restore(recovery::RestoreArgs),
+    /// Undo COMMIT's changes (against its first parent) on a stopped tree
+    /// volume: a fork made at COMMIT, landed by the fork rules, or lost
+    /// whole to a later write of a line it writes and kept. Exit 0 landed or
+    /// already reverted, 1 refused, failed, lost or undecided, 75 while
+    /// another process holds the volume.
+    Revert(recovery::RevertArgs),
     /// Report what is mounted at MOUNTPOINT: a live agentfs mount (exit 0),
     /// a stale one whose daemon died, nothing, or another filesystem (exit
     /// 1). Takes no lock and reads no state area: for startup and readiness
@@ -681,30 +655,8 @@ fn real_main() -> Result<ExitCode> {
             let _lock = StateLock::acquire(&state, "run", cli.wait_lock)?;
             return run(daemon, &state, cli.root.as_deref(), &pod, push_grace);
         }
-        Command::Restore {
-            path,
-            commit,
-            force,
-            dry_run,
-            pod,
-        } => {
-            refuse_finished(&state)?;
-            let ask = match recovery::Ask::restore(&path, commit, force, dry_run) {
-                Ok(ask) => ask,
-                Err(e) => return Ok(recovery::refused("restore", &e)),
-            };
-            return recovery::run(&state, cli.root.as_deref(), cli.wait_lock, &pod, ask);
-        }
-        Command::Revert {
-            commit,
-            force,
-            dry_run,
-            pod,
-        } => {
-            refuse_finished(&state)?;
-            let ask = recovery::Ask::revert(commit, force, dry_run);
-            return recovery::run(&state, cli.root.as_deref(), cli.wait_lock, &pod, ask);
-        }
+        Command::Restore(args) => return recovery::restore(&cli.state, args, minter),
+        Command::Revert(args) => return recovery::revert(&cli.state, args, minter),
         Command::Probe {
             mountpoint,
             allow_stale,
@@ -731,7 +683,8 @@ fn real_main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `init`, `mount`, `host`, `fork end` and `verify` (the tree engine's) take `--state` only:
+/// `init`, `mount`, `host`, `fork end`, `verify`, `restore` and `revert` (the
+/// tree engine's) take `--state` only:
 /// a given `--root` (or `AGENTFS_ROOT`) or a non-zero `--wait-lock` is
 /// refused, so an old manifest fails loudly.
 fn tree_command_flags(cli: &Cli) -> Result<(), &'static str> {
@@ -741,14 +694,16 @@ fn tree_command_flags(cli: &Cli) -> Result<(), &'static str> {
             | Command::Mount(_)
             | Command::Host(_)
             | Command::Verify(_)
+            | Command::Restore(_)
+            | Command::Revert(_)
             | Command::Fork {
                 command: fork_cmd::ForkCommand::End(_)
             }
     );
     if tree && (cli.root.is_some() || !cli.wait_lock.is_zero()) {
         return Err(
-            "init, mount, host, fork end and verify take --state only: a tree volume has no \
-             backing tree (--root, AGENTFS_ROOT), and a busy state area exits 75",
+            "init, mount, host, fork end, verify, restore and revert take --state only: a tree \
+             volume has no backing tree (--root, AGENTFS_ROOT), and a busy state area exits 75",
         );
     }
     Ok(())
@@ -764,6 +719,8 @@ fn recording_command(command: &Command) -> Option<&'static str> {
         | Command::Mount(_)
         | Command::Host(_)
         | Command::Verify(_)
+        | Command::Restore(_)
+        | Command::Revert(_)
         | Command::Probe { .. } => None,
         Command::Fork {
             command: fork_cmd::ForkCommand::End(_),
@@ -779,8 +736,6 @@ fn recording_command(command: &Command) -> Option<&'static str> {
         Command::Push { .. } => Some("push"),
         Command::Checkpoint { .. } => Some("checkpoint"),
         Command::Run { .. } => Some("run"),
-        Command::Restore { .. } => Some("restore"),
-        Command::Revert { .. } => Some("revert"),
         Command::Patch { .. } => Some("patch"),
         Command::Lfs { .. } => Some("lfs"),
         Command::Start { .. } => Some("start"),
@@ -816,8 +771,8 @@ fn refuse_tree_volume(state: &Path, command: &'static str) -> Option<ExitCode> {
     }
 }
 
-/// A finished fork is read-only: `mount`, `run`, `record`,
-/// `restore`, `revert` and `patch apply` refuse it before they change
+/// A finished fork is read-only: `run`, `record` and `patch apply` refuse it
+/// before they change
 /// anything. Any other problem opening the state area is the command's own
 /// to report.
 fn refuse_finished(state: &StateDir) -> Result<()> {
@@ -1112,14 +1067,13 @@ fn run(
     let names: Vec<String> = pushers.iter().map(|p| p.name().to_owned()).collect();
     let applier = patch_cmd::Applier::new(&committer, events.clone(), session.telemetry());
     let service = Service::start(committer, pushers, events).context("starting the service")?;
-    // `agentfs push` asks it to push now; restores are refused.
+    // `agentfs push` asks it to push now.
     let control = start_control(
         state,
         push_now::handler(
             state.clone(),
             service.handle(),
             misconfigured(&settings),
-            push_now::Restores::Refuse(push_now::RUN_SERVES_NO_RESTORES),
             applier,
         ),
     );

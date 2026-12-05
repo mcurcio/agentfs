@@ -479,13 +479,7 @@ fn a_finished_fork_is_read_only() {
         assert!(text_status.contains(line), "{line}: {text_status}");
     }
     fs::write(s.path("fork-tree/c.txt"), "c\n").unwrap();
-    for args in [
-        vec!["record", "c.txt"],
-        vec!["run"],
-        vec!["restore", "b.txt", "HEAD"],
-        vec!["revert", "HEAD"],
-        vec!["patch", "apply"],
-    ] {
+    for args in [vec!["record", "c.txt"], vec!["run"], vec!["patch", "apply"]] {
         let out = s.agentfs("fork", "fork-tree", &args);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr_of(&out));
         assert!(

@@ -784,7 +784,7 @@ at the next start of `serve-history` or `run`.
 Where each remote's objects go, in git-lfs's order (the first that is set
 wins):
 
-| Uploads (push) | Downloads (restore) |
+| Uploads (push) | Downloads (`lfs fetch`, a patch apply) |
 |---|---|
 | `lfs.pushurl` | |
 | `lfs.url` | `lfs.url` |
@@ -874,7 +874,7 @@ git --git-dir /data/state/git config lfs.concurrenttransfers 16
 - **Uploads** stop starting objects at the first failure; the ones in
   flight finish. The next attempt sends only what the server still lacks,
   since the batch API skips objects it has.
-- **Restores** fetch every object they need before writing anything, all
+- **Downloads** fetch every object they need before writing anything, all
   at once, from each remote in name order; a remote that lacks an object
   leaves it to the next one.
 - **Downloads resume by byte.** An object being downloaded is written to
@@ -941,8 +941,8 @@ agentfs lfs prune --older-than 24h  # keep what was cached in the last day
 ```
 
 It runs beside a mount: it waits `--wait-lock` (default: not at all) for
-restores and fetches using the cache and exits 75 while they still do. A
-pruned object is downloaded again when a restore needs it; a remote added
+patch applies and fetches using the cache and exits 75 while they still do.
+A pruned object is downloaded again when a download needs it; a remote added
 later needs `agentfs lfs fetch --all` before its first push. See
 [lfs-storage.md](runbooks/lfs-storage.md).
 
@@ -1010,8 +1010,12 @@ section. A subcommand with its own subcommands lists them after it.
 - `record`: record paths of a backing tree directly, without a mount.
 - `push`: push once to every remote, or those named with `--remote`.
   With a daemon running it asks the daemon over its control socket.
-- `restore` and `revert`: write content from history back into the tree,
-  recorded as one commit. Exit 0 done, 1 refused or failed, 75 busy.
+- `restore` and `revert`: write content from history back into a stopped
+  tree volume ([recovery runbook](runbooks/recovery-and-undo.md)): a
+  restore as one commit at the root's head, a revert as a fork made at its
+  commit, landed by the fork rules. Exit 0 recorded, landed or already
+  done; 1 refused, failed, lost or undecided; 75 while anything holds the
+  volume. `--force` is no flag of theirs (exit 2).
 - `checkpoint`: cut one commit on the change line
   ([patches](patches.md#checkpoints)).
 - `patch`: the patch queue ([patches](patches.md)), with `submit`,
@@ -1034,7 +1038,7 @@ section. A subcommand with its own subcommands lists them after it.
 - `start`: for a volume started from another worktree's branch
   ([moving](runbooks/moving.md)), with `accept`, which accepts a tip of
   the start branch and clears the start-branch alarm. It takes no lock.
-`init`, `mount`, `host`, `fork end`, `verify` and `probe` are the tree engine's (`probe`
+`init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert` and `probe` are the tree engine's (`probe`
 reads no state area). Every other command runs the recording engine and
 refuses a tree volume before it reads or writes
 anything: `` error: `agentfs push` runs on the recording engine only; <state>
@@ -1054,29 +1058,29 @@ variable). `agentfs <command> --help` prints them too.
 | Flag | Environment | Default | Commands |
 |---|---|---|---|
 | `--state DIR` | `AGENTFS_STATE` | `.` | all |
-| `--root DIR` | `AGENTFS_ROOT` | the current directory | all: the recording commands' only. Required by `record` and `serve-history`; used by `flush`, `checkpoint`, `run`, `patch apply` (and `serve-git`'s `POST /agentfs/apply`), and `restore` and `revert` without a history service; must match the backing tree for `front`. `init`, `mount`, `host`, `fork end` and `verify` refuse it (exit 1): a tree volume has no backing tree |
-| `--wait-lock DURATION` | `AGENTFS_WAIT_LOCK` | `0s`: exit 75 at once | all: those that take the state-area lock wait this long for it; `lfs prune` waits this long for the LFS cache lock that restores and fetches hold. `init`, `mount`, `host`, `fork end` and `verify` refuse a nonzero one (exit 1): a busy tree volume exits 75 at once |
+| `--root DIR` | `AGENTFS_ROOT` | the current directory | all: the recording commands' only. Required by `record` and `serve-history`; used by `flush`, `checkpoint`, `run` and `patch apply` (and `serve-git`'s `POST /agentfs/apply`); must match the backing tree for `front`. `init`, `mount`, `host`, `fork end`, `verify`, `restore` and `revert` refuse it (exit 1): a tree volume has no backing tree |
+| `--wait-lock DURATION` | `AGENTFS_WAIT_LOCK` | `0s`: exit 75 at once | all: those that take the state-area lock wait this long for it; `lfs prune` waits this long for the LFS cache lock that patch applies and fetches hold. `init`, `mount`, `host`, `fork end`, `verify`, `restore` and `revert` refuse a nonzero one (exit 1): a busy tree volume exits 75 at once |
 
 **Pod flags**, which name where the volume is mounted (see [recording](recording.md)). They fill the identity
 templates' variables, the commit trailers and the telemetry resource:
 
 | Flag | Environment | Default | Commands |
 |---|---|---|---|
-| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME`, `--replica NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE`, `AGENTFS_REPLICA` | empty; `--pod-uid` defaults to the replica, and `--replica` (the committer's `{replica}`) to the pod name, else the host name | `front`, `run`, `record`, `flush`, `push`, `checkpoint`, `serve-history`, `serve-git` (passed to its hooks and `patch apply` as the variables), `restore`, `revert`, `patch apply`, `fork finish`, `status` (accepted and ignored) |
-| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE` | empty: absent from the commits. Each is 1 to 253 bytes of printable ASCII with no whitespace | `init`, `mount`, `host`, `fork end`, `verify`: the pod context of a tree volume's commits, as `Agentfs-Namespace`, `Agentfs-Pod`, `Agentfs-Pod-Uid` and `Agentfs-Node` ([trees](trees.md#volume-identity-and-trailers)); `verify`'s names the committer of its verdicts' notes commits. `mount`'s are its views' writers' and its own syncs', and its telemetry resource's (the replica is the pod name, else the host name); `init`'s are the Root commit's; `host`'s are its own events' and its telemetry resource's, while each view's writer carries the pod context its open request names |
+| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME`, `--replica NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE`, `AGENTFS_REPLICA` | empty; `--pod-uid` defaults to the replica, and `--replica` (the committer's `{replica}`) to the pod name, else the host name | `front`, `run`, `record`, `flush`, `push`, `checkpoint`, `serve-history`, `serve-git` (passed to its hooks and `patch apply` as the variables), `patch apply`, `fork finish`, `status` (accepted and ignored) |
+| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE` | empty: absent from the commits. Each is 1 to 253 bytes of printable ASCII with no whitespace | `init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert`: the pod context of a tree volume's commits, as `Agentfs-Namespace`, `Agentfs-Pod`, `Agentfs-Pod-Uid` and `Agentfs-Node` ([trees](trees.md#volume-identity-and-trailers)); `verify`'s names the committer of its verdicts' notes commits. `mount`'s are its views' writers' and its own syncs', and its telemetry resource's (the replica is the pod name, else the host name); `init`'s are the Root commit's; `host`'s are its own events' and its telemetry resource's, while each view's writer carries the pod context its open request names; `restore`'s and `revert`'s are their integrator's client's |
 
-**Tree volume flags** (`init`, `mount`, `host`, `fork end`; see [trees](trees.md)):
+**Tree volume flags** (`init`, `mount`, `host`, `fork end`, `restore`, `revert`; see [trees](trees.md)):
 
 | Flag | Environment | Default | Commands |
 |---|---|---|---|
 | `--volume NAME` | `AGENTFS_VOLUME` | none: required by `init` | `init`: the volume's name, kept in its identity file. A new state area gets a new id; the same name finds it and writes nothing; another name, or another format (a recording state area, or the trial's format 3), exits 1 with nothing written. Prints `<name> <id> created\|found`, then recovers the volume. Exit 75 while another process holds it. `mount`: optional, a guard: another name exits 1 before anything is written. `host`: required, the same guard |
-| `--launcher ID` | | none: required | `host`: the launcher its clients and forks are recorded under, a launcher id (a safe name); a restarted host rebinds the clients of this launcher, tree, label and access, so a fork's one writer survives a crash. The volume's own scope, as `mount`'s `cli` |
+| `--launcher ID` | | none: required | `host`: the launcher its clients and forks are recorded under, a launcher id (a safe name); a restarted host rebinds the clients of this launcher, tree, label and access, so a fork's one writer survives a crash. The volume's own scope, as `mount`'s `cli`. `integrator` is reserved, the launcher of every restore's and revert's client: exit 2 before anything is read |
 | `--include FILE` (repeatable) | | keep the existing includes | `init`: an absolute path that exists (else exit 1, nothing written); these become exactly the `include.path` lines of `<state>/config` ([operator settings](#tree-volumes-the-operator-settings-file)), written under the volume's lock |
 | `--owner UID:GID` | `AGENTFS_OWNER` | the creating process's uid and gid | `init`: the owner the new volume's root directory is recorded with. A found volume is never compared or changed: it prints `found: --owner applies only when the volume is created` |
 | `--no-allow-other` | | FUSE `allow_other` on | `mount`: only the mounting user reaches the views. With `allow_other`, a mount by a user other than root needs `user_allow_other` in `/etc/fuse.conf`. `front`: only the mounting user can use the mount |
 | `--fork-mount DIR` | | no fork mount | `mount`: also mount a fork of the root: a new one, ended when its last client detaches, or with `--fork-key` the open fork under that key (made the first time). Prints `fork tree: fork/N` on stderr |
 | `--fork-key KEY` | | an unkeyed fork | `mount`: the fork's key, 1 to 128 bytes of printable ASCII with no whitespace; requires `--fork-mount`. A key whose fork has ended exits 1. `fork end`: required, the key whose fork ends; the fork drops once nothing holds it. Exit 75 while a mount holds the volume, 1 for an unknown key ([trees](trees.md#forks-keys-end-and-the-drop)) |
-| `--writer LABEL` | | `root-client` | `mount`: the root's client label, a safe name of at most 64 bytes; with the client's number, launcher and tree (`<label>#<n>@cli/root`) it is every save's writer. After a kill, the next mount rebinds the client of this label ([trees](trees.md#clients)) |
+| `--writer LABEL` | | `root-client` | `mount`: the root's client label, a safe name of at most 64 bytes; with the client's number, launcher and tree (`<label>#<n>@cli/root`) it is every save's writer. After a kill, the next mount rebinds the client of this label ([trees](trees.md#clients)). `restore`, `revert`: the label of the integrator's client that writes the change (default `operator`; its writer is `<label>#<n>@integrator/<tree>`) |
 | `--fork-writer LABEL` | | `fork-client` | `mount`: the fork's client label, as `--writer`; requires `--fork-mount` |
 | `--read-only` | | read-write | `mount`: the root's client is read-only; its view is mounted read-only and every write answers `EROFS` |
 | `--fork-read-only` | | read-write | `mount`: the fork's client is read-only, with the default label; requires `--fork-mount`, excludes `--fork-writer`. How a keyed fork whose writer has gone (a clean unmount ends it) is mounted again: a fork has one writer for life, and a second read-write mount exits 1 |
@@ -1084,7 +1088,7 @@ templates' variables, the commit trailers and the telemetry resource:
 | `--on-stale-mount refuse\|hold\|recover` | `AGENTFS_ON_STALE_MOUNT` | `refuse` | `mount`: when a view's mount point is an agentfs mount whose daemon died, `refuse` exits 1 naming the fix, `hold` mounts nothing and takes no lock, waits for SIGTERM, detaches every stale layer and exits 1, `recover` stacks each view over its stale mount of this volume (needs `CAP_SYS_ADMIN`; a stale mount of another volume exits 1) ([trees](trees.md#restarting-after-a-crash)) |
 | `--seal-mountpoint` | `AGENTFS_SEAL_MOUNTPOINT` | off | `mount`: before mounting, make each bare mount point root's with mode 0000, so a non-root workload that reaches it while no view is mounted (a `subPath` bound while a sidecar restarts) gets `EACCES` instead of writing unrecorded; needs root |
 
-`init`, `mount`, `host`, `fork end` and `verify` accept the global `--state` and its
+`init`, `mount`, `host`, `fork end`, `verify`, `restore` and `revert` accept the global `--state` and its
 environment equivalent. They refuse `--root` (and `AGENTFS_ROOT`) and a
 nonzero `--wait-lock`, exit 1, so an old manifest fails loudly; a busy
 volume exits 75 at once. `mount ROOT [FLAGS] -- COMMAND [ARG]...` runs
@@ -1114,8 +1118,7 @@ working directory, which is the caller's, not the view's
 | `--remote NAME` (repeatable) | | every remote | `push`: push only these remotes; `lfs fetch`: fetch only from these (in name order) |
 | `--timeout DURATION` | | `120s` | `push` through a running daemon: how long to wait for its pushes (clamped to 1s..10m); a push still running then carries on in the background, and the command exits 1 (also when a push stepped under `agentfsMaxPushSize` still has commits left). Pushing directly ignores it and keeps stepping until up to date or a failure |
 | `--force-with-lease OID` | | | `push`: replace this volume's own branch on one remote (`--remote NAME`, or the volume's only remote) with the local head, if the remote's branch is OID (a full commit id), OID shares a commit with the head, and the commits it would drop hold no history an agentfs recorder wrote that the head lacks (divergence case B is refused); nothing else is pushed. Always direct (never through a running daemon), under that remote's push lock only. Exit 0 pushed or up to date; 1 lease broken, unrelated history, recorded history or failure; 75 while another push to that remote runs. For the divergence and history-rewrite runbooks (see [operator guide](operator-guide.md#12-recovery-and-undo)) |
-| `--force` | | | `restore`: write even files open for writing through a front; `revert`: also revert paths changed again since the commit, and write files open for writing |
-| `--dry-run` | | | `restore`, `revert`: print the plan and write nothing; `lfs fetch`: report the objects (and bytes) missing from the cache, contacting no server; `lfs prune`: report what would be deleted, deleting nothing |
+| `--dry-run` | | | `restore`, `revert`: open the stopped volume (exit 75 while it is held), print the plan and record nothing; a revert's cannot say whether it would land; `lfs fetch`: report the objects (and bytes) missing from the cache, contacting no server; `lfs prune`: report what would be deleted, deleting nothing |
 | `--older-than DURATION` | | every object | `lfs prune`: keep objects cached less than DURATION ago |
 | `--all` | | the branch head | `lfs fetch`: every object any commit on the branch references, instead of the head's (or the revisions given) |
 | `--no-fetch` | | | `patch apply`: apply (or, under a running daemon, judge) what is already fetched, without contacting the patch remote |
@@ -1234,8 +1237,7 @@ own; a value that is not a positive number aborts the binary.
 by a binary: it picks the slow tree tests' volume sizes
 ([development](development.md#running-tests)).
 
-**Telemetry** (see [telemetry](telemetry.md)). Every command with pod flags but `status` (`restore` and `revert` only
-without a mount) exports OpenTelemetry metrics, traces
+**Telemetry** (see [telemetry](telemetry.md)). Every command with pod flags but `status`, `restore` and `revert` exports OpenTelemetry metrics, traces
 and logs over OTLP when an endpoint is set; with none, telemetry is off
 and costs nothing. agentfs itself reads these to decide what to export:
 

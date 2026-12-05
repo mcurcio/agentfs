@@ -333,8 +333,7 @@ fn apply_client(state: &StateDir, fetch: bool) -> Option<ExitCode> {
             eprintln!("error: {message}");
             ExitCode::from(EXIT_LOCKED)
         }
-        Reply::Ok(_)
-        | Reply::Pushed(_)
+        Reply::Pushed(_)
         | Reply::Received { .. }
         | Reply::Checkpoint { .. }
         | Reply::Judged { .. } => {

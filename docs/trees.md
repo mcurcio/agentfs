@@ -1864,8 +1864,9 @@ entries of each file under one are keyed entries
 `envelope-4`. History passes a remote's `git fsck`, except where the tree
 holds a name fsck refuses that is not a `.git` spelling: a symbolic link
 named `.gitmodules` is stored as written and fsck's `gitmodulesSymlink`
-refuses it. `restore` is not built
-on tree volumes: [runbooks/nested-repositories.md](runbooks/nested-repositories.md)
+refuses it. `agentfs restore` refuses a
+commit that changes a nested repository's objects or locks (restore its
+directory instead): [runbooks/nested-repositories.md](runbooks/nested-repositories.md)
 lays a repository out of any commit with `git` alone, and
 `ci/e2e-nested-git.sh` runs it on a remote's commits after a kill.
 
@@ -1971,8 +1972,7 @@ What the tree views do not support:
   a diverged ref ([remotes](remotes.md#what-tree-volumes-pushes-do-not-do)). A
   configured patch source or push setting not built is said at every boot and
   counted by `agentfs.not_built` ([operator settings](#operator-settings)). The
-  recording commands (`status`, `push`, `restore`, `revert`, `patch` and the
-  rest) refuse a tree volume with `not built yet`.
+  recording commands (`status`, `push`, `patch` and the rest) refuse a tree volume with `not built yet`.
 - **Nested forks, transactions, `Client::Outside`, view profiles, several
   view hosts, upgrades and snapshot opens** are not built. The designs for them
   are in [target-architecture](target-architecture/README.md).

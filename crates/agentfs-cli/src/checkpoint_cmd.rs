@@ -120,8 +120,7 @@ fn client(state: &StateDir, message: Option<String>) -> Option<ExitCode> {
             eprintln!("error: {message}");
             ExitCode::from(EXIT_LOCKED)
         }
-        Reply::Ok(_)
-        | Reply::Pushed(_)
+        Reply::Pushed(_)
         | Reply::Received { .. }
         | Reply::Attached { .. }
         | Reply::Judged { .. } => {

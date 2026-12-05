@@ -45,15 +45,15 @@ agentfs has two engines. **The tree engine** (the tree views) is what every
 launcher runs: the CLI's `agentfs init` and `agentfs mount`, the sidecar,
 the Docker examples and the CSI driver's `agentfs host`. **The recording
 engine** is older. Its commands (`serve-history`, `front`, `record`,
-`push`, `status`, `restore`, `revert`, `patch` and the rest) still ship.
+`push`, `status`, `patch` and the rest) still ship.
 They run only on recording state areas, and no launcher starts them. On a
 tree volume they exit 1 with `... is a tree volume, where it is not built
 yet`. The plan to delete the recording engine is
 [one engine](target-architecture/future/one-engine.md).
 
 So when this page says **built**, it means built on tree volumes. Several
-features (patches, `restore`, `revert`, push alarms, forked volumes) exist
-only in the recording engine today. Pages that describe the recording engine
+features (patches, push alarms, forked volumes) exist only in the recording
+engine today. Pages that describe the recording engine
 say so in their first paragraph: [recording](recording.md),
 [operator guide](operator-guide.md), [patches](patches.md) and
 [forked volumes](forks.md).
@@ -99,9 +99,9 @@ say so in their first paragraph: [recording](recording.md),
 | producer | Whoever queues patches: iac, an operator or CI | iac changing an agent's prompt file | Recording engine only; M6 | [patches](patches.md) |
 | patch queue | A volume's queued patches, applied in order at its next mount, holding back one that cannot land whole | patch 3 held, patch 4 applied | Recording engine only; M6 | [patches](patches.md), [runbook](runbooks/patch-queue.md) |
 | `patch submit` | The command a producer runs in its own git repository to queue a patch: it pushes one numbered `inbox/<n>` ref | `agentfs patch submit --volume demo --put config/app.yaml=./app.yaml -m "Raise the limit"` | Recording engine only; M6 | [submitting](patches.md#submitting) |
-| restore | Put a file, or the whole tree, back as it was in a commit, as a new recorded change | `agentfs --state S restore notes.md <commit>` | Recording engine only; refused on tree volumes; M6 | [recovery and undo](runbooks/recovery-and-undo.md) |
-| revert | Undo one commit's changes, as a new recorded change | `agentfs --state S revert <commit>` | Recording engine only; refused on tree volumes; M6 | [recovery and undo](runbooks/recovery-and-undo.md) |
-| milestones (M1 to M9) | The steps of the plan from two engines to one. M1 to M4, M7 and M8 are built; M5 (alarms, telemetry), M6 (patches, restore, revert) and M9 (deleting the recording engine) are not | "patches are M6" | Plan | [milestones](target-architecture/future/one-engine.md#milestones) |
+| restore | Put a file, or the whole tree, back as it was in a commit, as a new recorded change on a stopped tree volume | `agentfs --state S restore notes.md <commit>` | Built | [recovery and undo](runbooks/recovery-and-undo.md) |
+| revert | Undo one commit's changes on a stopped tree volume: a fork made at the commit, landed by the fork rules, or lost whole and kept | `agentfs --state S revert <commit>` | Built | [recovery and undo](runbooks/recovery-and-undo.md) |
+| milestones (M1 to M9) | The steps of the plan from two engines to one. M1 to M4, M7 and M8 are built; M5 (alarms, telemetry), M6 (patches; its restore and revert are built) and M9 (deleting the recording engine) are not | "patches are M6" | Plan | [milestones](target-architecture/future/one-engine.md#milestones) |
 
 ## When a collision happens
 
@@ -173,13 +173,13 @@ same way: one side's bytes, never a mix.
 | agentfs (automatic) | Land and sync forks | the take worker | Lands each fork save in the root and syncs the root into forks; decides collisions | Built ([takes](trees.md#takes)) |
 | agentfs (automatic) | Push | one mirror per remote | Pushes what is built, in the background. A failed push is a `tree PushFailed` stderr line and is retried after 60 s, doubling up to 15 min; the volume keeps serving. Not yet an alarm (M5) | Built ([when a tree volume pushes](remotes.md#when-a-tree-volume-pushes)) |
 | Anyone with the state area or the remote | Read history | `git --git-dir S/history.git log root`, or the remote's `refs/agentfs/<volume>/v0/root` | Commits name their writer, tree, volume and pod in trailers. Files sit under hashed paths, so `git log -- files/<aa>/<bb>/<path>` | Built ([what a commit holds](trees.md#what-a-commit-holds), [trailers](trees.md#volume-identity-and-trailers)) |
-| Operator | Get a file back today | `git show <commit>:files/<aa>/<bb>/<path>`, then copy it in through a view | The copy is a new save; nothing in history is removed | Built, manual ([recovery runbook](runbooks/recovery-and-undo.md#9-restoring-a-file-on-a-tree-volume), [nested repositories](runbooks/nested-repositories.md)) |
-| Operator | Restore | `agentfs --state S restore PATH COMMIT` | Will record PATH as it was in COMMIT, as a new change on the root. Today it exits 1 on a tree volume | Not built (M6) |
-| Operator | Revert | `agentfs --state S revert COMMIT` | Will undo one commit's changes as a new change, which loses whole if the files changed again since. Today it exits 1 on a tree volume | Not built (M6) |
+| Operator | Restore | `agentfs --state S restore PATH COMMIT` on a stopped volume | Records PATH as COMMIT holds it, as one new commit at the root's head; a database group's member is refused. Exits 75 while anything holds the volume | Built ([recovery runbook](runbooks/recovery-and-undo.md)) |
+| Operator | Revert | `agentfs --state S revert COMMIT` on a stopped volume | Undoes one commit's changes on a fork made at it, landed by the fork rules: it lands, or loses whole when a later commit wrote a line it writes, kept under `refs/collisions/root/` | Built ([recovery runbook](runbooks/recovery-and-undo.md)) |
+| Operator | Get a database back | `git show` of each member of a point, then copy them in through a view | The copies are new saves; nothing in history is removed | Built, manual ([recovery runbook](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume), [nested repositories](runbooks/nested-repositories.md)) |
 | iac or another producer | Queue a patch | `agentfs patch submit --volume V ...` in the producer's repository | On a recording volume, pushes a numbered `inbox/<n>` ref. Against a tree volume's remote it refuses and pushes nothing; a configured patch source is logged as not built at every boot. M6 will apply patches at mount, keeping the agent's own edits | Not built on tree volumes (M6) |
 | Library integrator | Run a volume in your own program | the crate `agentfs`: `agentfs::service` (`init`, `Domains::stage`, `bind`, `fork`, `end_keyed`, `observe_takes`) | The same volume the binary runs, with its domains, take worker and mirrors | Built ([library](library/agentfs.md), [service](library/service.md)) |
 
-What M6 will build, command by command, is in
+What M6 will build next, the patch queue, is in
 [M6: patches, restore and revert](target-architecture/future/m6-patches-restore-revert.md).
 
 ## What is not built yet
@@ -187,7 +187,7 @@ What M6 will build, command by command, is in
 On tree volumes, these are not built. Each configured setting for one is
 logged at every boot and counted by `agentfs.not_built`.
 
-- The patch queue, `restore` and `revert` (M6).
+- The patch queue, and restoring a database group whole (M6).
 - Alarms for pushes, liveness and wider telemetry (M5).
 - Git LFS, forked volumes that publish a change for review, unlinked forks,
   forks of forks, landing approvals and the sandbox overlay

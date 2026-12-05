@@ -34,7 +34,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agentfs_contracts::TreeId;
-use agentfs_contracts::caps::{LaunchCap, LaunchScope, Minter};
+use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::clients::{Access, Binding, ClientError, ClientId, ClientSet};
 use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
@@ -120,13 +120,13 @@ type TakesGauge = std::sync::Arc<dyn Fn() -> tree_actor::TakeFailureCounts + Sen
 type CollisionsGauge = std::sync::Arc<dyn Fn() -> tree_actor::CollisionCounts + Send + Sync>;
 
 /// Says another process holds the state area, and answers its exit status.
-fn busy() -> ExitCode {
+pub(crate) fn busy() -> ExitCode {
     eprintln!("error: {}", VolumeError::Busy);
     ExitCode::from(EXIT_BUSY)
 }
 
 /// Says the state area holds another format, and answers exit 1.
-fn other_format(state: &Path) -> ExitCode {
+pub(crate) fn other_format(state: &Path) -> ExitCode {
     eprintln!(
         "error: {} holds another format, such as a recording state area: it is never converted \
          or overwritten; move it with {UPGRADE_RUNBOOK}",
@@ -258,7 +258,7 @@ pub enum OnStaleMount {
     Recover,
 }
 
-fn context(pod: &PodArgs) -> Result<PodContext> {
+pub(crate) fn context(pod: &PodArgs) -> Result<PodContext> {
     pod.context().context("reading the pod flags")
 }
 
@@ -276,7 +276,7 @@ fn no_volume() -> ExitCode {
 /// # Errors
 ///
 /// The state area cannot be read.
-fn found(state: &Path) -> Result<std::result::Result<VolumeIdentity, ExitCode>> {
+pub(crate) fn found(state: &Path) -> Result<std::result::Result<VolumeIdentity, ExitCode>> {
     Ok(match TreeStateArea::at(state).inspect()? {
         Found::Nothing => Err(no_volume()),
         Found::Other => Err(other_format(state)),
@@ -304,7 +304,7 @@ fn guard(name: &VolumeName, wanted: &str) -> Result<()> {
 
 /// The volume's own launcher, the CLI, at `at`: its capability minted from
 /// `minter`, which it then carries for Clients.
-fn root_launcher(minter: Minter, at: PodContext) -> Result<Launcher> {
+pub(crate) fn root_launcher(minter: Minter, at: PodContext) -> Result<Launcher> {
     let cap = LaunchCap::mint(&minter, LauncherId::parse("cli")?, LaunchScope::Root);
     Ok(launcher(minter, cap, at))
 }
@@ -646,8 +646,9 @@ impl Mount {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        let by = IntegratorCap::mint(&minter);
         let launcher = root_launcher(minter, self.at.clone())?;
-        let staged = serving::stage::<MountTrigger>(state, launcher, &self.settings)?;
+        let staged = serving::stage::<MountTrigger>(state, launcher, &by, &self.settings)?;
         let mut staged = match staged {
             Ok(staged) => staged,
             Err(code) => return Ok(code),

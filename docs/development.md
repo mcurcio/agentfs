@@ -347,7 +347,7 @@ Every push runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
   and `agentfs`'s libraries, and `agentfs`'s doctest.
 - **test:** the workspace tests under nextest's `ci` profile, then the
   doctests with `cargo test --doc`, with default and all features. They
-  include `restore` and `revert` without a mount
+  include `restore` and `revert` on a stopped tree volume
   ([`cli_restore.rs`](../crates/agentfs-cli/tests/cli/cli_restore.rs)), and the
   `.gitmodules` checks against the runner's `git` (the parser against
   `git config --list`, the checks against `git fsck`), Git LFS through the
@@ -426,7 +426,7 @@ tests the container image on every push:
   server. It checks root and uid 10000 writers (one through a `subPath` of
   the FUSE mount), operator rules, the invisible state area, authors and
   pod, namespace and node trailers in commits pushed over HTTP with the
-  credential Secret, a restore through `kubectl exec`, the final commit
+  credential Secret, the final commit
   and final push when the pod is deleted, in-place recovery after `kill
   -9` of the daemon (`ENOTCONN` for the workload, the kubelet restarting
   the sidecar, which stacks over the dead mount, both writers carrying on
@@ -525,7 +525,7 @@ them to where they run. The CI jobs are described above.
 | Remotes: interval pushes reach two remotes, and an unreachable remote, a refused push and a non-fast-forward each raise an alarm while the filesystem keeps working | the unit tests of `push.rs`, `cli_push.rs`, the `crash` job's diverged remote |
 | Pre-commit checks: a path git's fsck or a remote limit would refuse is not recorded, and raises an alarm | the unit tests of `checks.rs` (the recording engine) |
 | Shared repositories: two volumes push on their own refs without contending, a rival writer is detected as divergence, identities follow the templates | the unit tests of `push.rs`, `crates/agentfs-cli/tests/cli/cli_identity.rs` |
-| Recovery: a file and a whole commit are restored, and the restore is recorded | `crates/agentfs-cli/tests/cli/cli_restore.rs` |
+| Recovery: a file and a whole commit are restored on a stopped tree volume, each recorded; a killed revert is finished once, by the next run or the next mount's boot | `crates/agentfs-cli/tests/cli/cli_restore.rs`, `cli_mount.rs`, `crates/agentfs-service/tests/recover.rs`; `ci/e2e-trees-tracer.sh` (workflow `image`) |
 | Telemetry: the metrics are exported and move as expected | `cli_telemetry.rs` without a collector; `ci/e2e-telemetry.sh` (a tree mount's `agentfs.not_built`) against a real collector. The export of these counters is not tested, though the behaviour each counts is: `agentfs.history_service.superseded` and `.resyncs`, `agentfs.fuse.create_as_caller_fallbacks` and `.racy_rechecks`, `agentfs.reconcile.records` and `.failures` |
 | Performance of tree views is recorded for the many-file create and the other release workloads on XFS and ext4 | `ci/e2e-trees-tracer.sh --figures` in the `image` workflow ([performance.md](performance.md#tree-views-release-build)) |
 | LFS content is readable through `git clone` plus `git lfs pull` | `crates/agentfs-cli/tests/cli/cli_lfs.rs` |

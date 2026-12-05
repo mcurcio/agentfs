@@ -1,7 +1,8 @@
 //! What `mount` and `host` share once their flags are read (docs/trees.md,
 //! "Volume lifecycle"): the volume staged and its domains restored as one
 //! launcher through the service (`agentfs_service::Domains`), whose take
-//! worker lands the forks, the view host started and its page dropper given
+//! worker lands the forks, what a kill left of a restore or a revert
+//! finished before any view is bound, the view host started and its page dropper given
 //! to that worker, the domains settled at each landing and failed take,
 //! each view's client detached as its view ends (a view at a mounted point
 //! holding a mirrored remote's credential refused before it mounts), the drain at a stop (every client of the launcher ended, every
@@ -16,6 +17,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use agentfs_contracts::caps::IntegratorCap;
 use agentfs_contracts::clients::{Binding, ClientId};
 use agentfs_contracts::views::{MountOptions, MountPoint, ViewError, ViewId, Views};
 use agentfs_contracts::volume::VolumeError;
@@ -51,9 +53,12 @@ pub(super) struct Staged<T> {
 /// Stages the volume as `launcher` with the operator settings read at boot
 /// ([`Domains::stage`]: it recovers it, and never creates one; the lag
 /// gate's overlay limit is set before any view opens; Trees and Clients
-/// are restored on one store), then installs the stop on SIGTERM and
-/// SIGINT. `Err` holds the exit status of a refusal: busy (75) or another
-/// format (1).
+/// are restored on one store), finishes what a kill left of an integrator's
+/// change as `by`, before any view is bound
+/// ([`Domains::finish_integrations`]: a failure is the line `tree
+/// IntegrationFailed: <error>` and never fails the boot), then installs the
+/// stop on SIGTERM and SIGINT. `Err` holds the exit status of a refusal:
+/// busy (75) or another format (1).
 ///
 /// # Errors
 ///
@@ -61,9 +66,10 @@ pub(super) struct Staged<T> {
 pub(super) fn stage<T: Send + 'static>(
     state: &Path,
     launcher: Launcher,
+    by: &IntegratorCap,
     settings: &OperatorSettings,
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
-    let domains = match Domains::stage(state, launcher, settings) {
+    let mut domains = match Domains::stage(state, launcher, settings) {
         Ok(domains) => domains,
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(Err(busy())),
         Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
@@ -72,6 +78,9 @@ pub(super) fn stage<T: Send + 'static>(
         Err(ServiceError::Volume(e)) => bail!("opening tree state: {e}"),
         Err(e) => return Err(e.into()),
     };
+    if let Err(e) = domains.finish_integrations(by) {
+        eprintln!("tree IntegrationFailed: {e}");
+    }
     let (sender, triggers) = mpsc::channel();
     stop_on_signals(sender.clone())?;
     Ok(Ok(Staged {

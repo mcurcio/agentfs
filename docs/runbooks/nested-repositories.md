@@ -3,9 +3,11 @@
 A tree volume records a git repository nested in it as it is written, its
 `.git` included ([trees](../trees.md#nested-repositories)). Each history
 commit holds the repository as it stood after one of git's calls: a clone,
-a commit, a `git gc`. `restore` is not built on tree volumes, so a
-repository is brought back by laying it out from a history commit with
-`git` alone, into a fresh directory, and checking it with `git fsck`.
+a commit, a `git gc`. This runbook brings a repository back by laying it
+out from a history commit with `git` alone, into a fresh directory, and
+checking it with `git fsck`, with the volume mounted. `agentfs revert`
+refuses a commit that changes a nested repository's objects or locks
+([recovery](recovery-and-undo.md)).
 
 The same procedure reads any tree file out of history; what is particular
 to a nested repository is that git refuses to hold a path named `.git` in a

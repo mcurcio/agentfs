@@ -441,11 +441,12 @@ Agentfs-Pid: 4711
 - Grouped commits carry one `Agentfs-Uid` and `Agentfs-Pid` line per distinct
   writer. A pid of 0 (an operator outside the daemon's pid namespace) is unknown
   and gets no `Agentfs-Pid` line.
-- **Restores and reverts** are commits of their own, never grouped with workload
-  changes. The subject is `restore <path> from <short id>` or
-  `revert <short id>: <subject>`; the trailers are `Agentfs-Trigger: restore`
-  and `Agentfs-Restore: <commit>` or `Agentfs-Revert: <commit>`; author and ids
-  are the operator's.
+- **Restores and reverts** written by the library (`agentfs_core::restore`, which
+  no command runs: `agentfs restore` and `revert` run on tree volumes) are
+  commits of their own, never grouped with workload changes. The subject is
+  `restore <path> from <short id>` or `revert <short id>: <subject>`; the
+  trailers are `Agentfs-Trigger: restore` and `Agentfs-Restore: <commit>` or
+  `Agentfs-Revert: <commit>`; author and ids are the operator's.
 - **Patches** are commits of their own too, authored by the patch's author and
   committed by the replica. The last paragraph carries `Agentfs-Trigger: patch`,
   `Agentfs-Patch: <patch commit>` and `Agentfs-Inbox: <n>`. Only that paragraph
@@ -520,16 +521,9 @@ written):
 **Cache.** `<state>/lfs/objects/aa/bb/<oid>`, git-lfs's layout. `agentfs lfs
 fetch` fills it from the remotes: the objects the branch head references, those
 of given revisions, or every object of the branch (`--all`); `--dry-run` reports
-what is missing without contacting a server. Restores, reverts, patch applies and
-`lfs fetch` hold the cache lock shared while they use it. Endpoints, credentials
+what is missing without contacting a server. Patch applies and `lfs fetch` hold
+the cache lock shared while they use it. Endpoints, credentials
 and transfers are in [remotes.md](remotes.md#git-lfs-transfers).
-
-**Restore and revert are LFS-aware.** A pointer at a managed path is checked out
-as its object's content, from the cache or downloaded from the remotes in name
-order. Every object a plan writes is fetched during the check, before anything is
-written, so a missing one names its path and refuses the restore
-(`lfs_object`). The root `.gitattributes` is compared and written without the
-managed block. A dry run downloads and writes nothing.
 
 **Retention.** LFS objects cannot be pruned from most LFS servers, and pruned
 pointers break clones. agentfs never deletes anything on a server and never
@@ -581,9 +575,9 @@ the WAL. Two databases in one directory are two groups.
 - A rename, unlink, link or size change of a member is not recorded on its own:
   it marks the group changed, and the next capture records it, at most one
   interval later.
-- During `restore` or `revert` through the mount, a group the operation changes
-  is held back and captured once, whole, when it ends, so a restore never
-  records a mix of two versions.
+- During an operation of the library's restore (`agentfs_core::restore`) through
+  a mount, a group it changes is held back and captured once, whole, when it
+  ends, so it never records a mix of two versions.
 - `agentfs record <path>` records a member's whole group in one record; use it
   with the workload stopped.
 
@@ -614,11 +608,11 @@ versions.
 
 **Guarantee and limits.** See [guarantees.md](guarantees.md#files-changed-in-place).
 
-- `agentfs restore` and `agentfs revert` expand groups: restoring `app.db`
-  restores its `-wal` or `-journal` from the same commit, in one operation. A
-  member the plan cannot account for refuses the operation. Restoring a live
-  database needs the workload stopped
-  ([runbooks/recovery-and-undo.md](runbooks/recovery-and-undo.md#7-restoring-a-database)).
+- The library's restore (`agentfs_core::restore`) expands groups: restoring
+  `app.db` restores its `-wal` or `-journal` from the same commit, in one
+  operation. A member the plan cannot account for refuses the operation. On a
+  recording volume, a version comes back with git and `record`
+  ([operator guide](operator-guide.md#12-recovery-and-undo)).
 - A hard link to a member under a name outside the class is an ordinary file,
   and the class is per mount: a passthrough handle opened under a non-class name
   is not held by the gate.

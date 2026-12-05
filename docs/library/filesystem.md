@@ -458,8 +458,8 @@ outside stops the daemon, which unmounts the other.
 
 ## The `agentfs` command
 
-The binary runs two engines. `init`, `mount`, `host`, `fork end` and `verify` run
-the tree views ([below](#tree-views), and [trees](../trees.md)), and `probe`
+The binary runs two engines. `init`, `mount`, `host`, `fork end`, `verify`,
+`restore` and `revert` run the tree views ([below](#tree-views), and [trees](../trees.md)), and `probe`
 reads no state area: `mount` is the sidecar's,
 Docker's and the command line's launcher, and `host` is the CSI driver's
 ([csi](../csi.md)). The other commands run the recording engine, on recording
@@ -467,7 +467,7 @@ state areas only, which no launcher makes: on a volume `init` made they refuse.
 `agentfs --help` says so too. No flag selects an engine. Every recording command refuses a tree volume before it reads
 or writes anything (`` `agentfs push` runs on the recording engine only; <state>
 is a tree volume, where it is not built yet ``, exit 1), and `init` and `mount`
-refuse a recording state area, naming the
+and `restore` and `revert` refuse a recording state area, naming the
 [upgrading runbook](../runbooks/upgrading-the-sidecar.md).
 
 ### Commands
@@ -487,8 +487,8 @@ refuse a recording state area, naming the
 | `push` | Recording engine. Pushes once to every remote (or those named with `--remote`). With a daemon running, asks it over the control socket |
 | `status` | Recording engine. Read only: the head, the last committed sequence, the backlog, the lock holder, the LFS threshold and each remote's state. Takes no lock |
 | `probe` | Reports whether a mount point holds a live agentfs mount, a tree view or a front. Takes no lock and reads no state area |
-| `restore` | Recording engine. Writes a path back as it was in a commit |
-| `revert` | Recording engine. Undoes a commit's changes |
+| `restore` | Writes a path, or `.` for the whole tree, back as a commit holds it, at the root's head of a stopped tree volume, as one commit ([recovery runbook](../runbooks/recovery-and-undo.md)) |
+| `revert` | Undoes a commit's changes on a stopped tree volume: a fork made at the commit, landed by the fork rules ([recovery runbook](../runbooks/recovery-and-undo.md)) |
 | `checkpoint` | Recording engine. Cuts a checkpoint on the change line |
 | `patch` | Recording engine. The patch queue |
 | `lfs` | Recording engine. The local LFS object cache |
@@ -505,8 +505,8 @@ Nested commands:
 | `start` | `accept` |
 | `serve-git` | `admit` and `arrived`, the git hooks, hidden from help |
 
-A finished fork is read-only: `run`, `record`, `restore`, `revert` and `patch`
-`apply` refuse it; its front mounts read-only.
+A finished fork is read-only: `run`, `record` and `patch apply` refuse it; its
+front mounts read-only.
 
 Details worth knowing before you script them:
 
@@ -515,17 +515,20 @@ Details worth knowing before you script them:
 - `probe MOUNTPOINT [--allow-stale]` exits 0 for a live agentfs mount; 1 for a
   stale one (0 with `--allow-stale`), for nothing, and for another
   filesystem. It is the startup and readiness probe.
-- `restore PATH COMMIT` and `revert COMMIT` take `--force` and `--dry-run`.
-  Through the history service, they go over the control socket. With nothing
-  running they write `--root` directly. Exit 0 done, 1 refused (with a reason
-  and a hint) or failed, 75 busy. A restore or revert is recorded as one
-  commit.
+- `restore PATH|. COMMIT` and `revert COMMIT` take `--writer LABEL` (default
+  `operator`) and `--dry-run`, and run on a stopped tree volume only: each
+  opens it with nothing serving it (`Domains::open`) and makes one call of
+  the [service](service.md#restores-and-reverts), written by a client of the
+  launcher `integrator`. Exit 0 recorded, landed or already done; 1 refused,
+  failed, lost or undecided; 75 while anything holds the volume. `mount` and
+  `host` finish what a kill left of either before they bind any view
+  (`tree IntegrationFailed: <error>` when that fails; the boot goes on).
 - `patch apply` with nothing running fetches and applies the queue under the
   lock. With a daemon running it asks the daemon, which judges without landing
   and says so (exit 75, "workload attached; lands at next mount").
 - `lfs fetch` takes no state-area lock, holds the cache lock shared, and exits
   1 unless every object is cached afterwards. `lfs prune` takes the cache lock
-  exclusive and exits 75 while restores or fetches hold it.
+  exclusive and exits 75 while patch applies or fetches hold it.
 - `fork finish` exits 0 when published, 1 when pending at the timeout or
   refused, 75 when busy. `fork status` reads state with no lock and no
   network. `fork list` reads published changes on a fork remote from a
@@ -538,10 +541,10 @@ Details worth knowing before you script them:
 `run`, `serve-history`, `record`, `flush`, `patch apply`, `fork create`, `fork
 finish` and `fork abandon` take the state-area lock. They exit **75**
 (`EX_TEMPFAIL`) while another process holds it, unless `--wait-lock DURATION`
-(`AGENTFS_WAIT_LOCK`) says to wait. `push`, `restore` and `revert` take it only
-in direct mode, with no daemon answering. Fronts take no lock. `init`, `mount`
-and `fork end` hold a tree volume's own lock (`actor.lock`) and exit 75 at once
-while another process holds it; they refuse `--wait-lock`.
+(`AGENTFS_WAIT_LOCK`) says to wait. `push` takes it only in direct mode, with
+no daemon answering. Fronts take no lock. `init`, `mount`, `fork end`,
+`restore` and `revert` hold a tree volume's own lock (`actor.lock`) and exit
+75 at once while another process holds it; they refuse `--wait-lock`.
 
 | Code | Meaning |
 |---|---|
@@ -583,23 +586,18 @@ KiB, read within 10 s.
 
 | `op` | Request fields | Reply |
 |---|---|---|
-| `restore`, `revert` | `path` (restore only), `commit`, `force`, `dry_run` | `ok`, `refused` or `busy` |
 | `push` | `remotes` (optional), `timeout_ms` (optional) | `pushed` |
 | `receive_fork` | `path`: a finished fork's state area | `received` |
 | `apply` | none | `attached`: the queue judged, not applied, since this daemon holds the volume |
 | `checkpoint` | `message` (optional) | `checkpoint` (`change` and `marker`, both `null` when nothing is new) |
 | `judge` | none | `judged`: the queue judged and the integrator notified; nothing landed |
 
-A reply is `{"ok":{...}}`, `{"pushed":{...}}`, `{"received":{...}}`,
+A reply is `{"pushed":{...}}`, `{"received":{...}}`,
 `{"attached":{...}}`, `{"checkpoint":{...}}`, `{"judged":{...}}`,
 `{"refused":{"kind":...,"message":...,"hint":...}}`, `{"busy":"..."}` or
 `{"error":"..."}`.
 
-One restore or revert runs at a time; a second gets `busy`. Pushes run beside
-them and each other.
-`serve-history` writes it into the backing tree after calling every live front
-to settle, report open files and drop caches. `run` serves no mount, so it
-answers `restore` and `revert` with `busy`. A daemon from before a newer operation answers `{"error":"malformed
+Requests run beside each other. A daemon from before a newer operation answers `{"error":"malformed
 request: unknown variant ..."}`, and the command then falls back to its direct
 path, which the lock refuses with exit 75.
 
@@ -705,11 +703,13 @@ so the volume's lease is free once the parent has reaped it
 clients of other launchers it waits for: only their own launcher ends them.
 The last view ending does not stop the host.
 
-**Boot.** As `mount`'s, under `--launcher ID`: the volume found (exit 1 for
-another format, 75 while another process holds it) and checked against
-`--volume`, the operator settings read and each key not built logged and
-counted by `agentfs.not_built`, the volume staged and its domains restored as
-that launcher, and the view host started. It then writes `Hello` and reads
+**Boot.** As `mount`'s, under `--launcher ID` (`integrator`, agentfs's own,
+exits 2 before anything is read): the volume found (exit 1 for another
+format, 75 while another process holds it) and checked against `--volume`,
+the operator settings read and each key not built logged and counted by
+`agentfs.not_built`, the volume staged and its domains restored as that
+launcher, what a kill left of a restore or a revert finished, and the view
+host started. It then writes `Hello` and reads
 requests. `--namespace`, `--pod`, `--pod-uid` and `--node` are its own
 events' pod context and its telemetry resource's; each view's writer carries
 the pod context its `open` names.

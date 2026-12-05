@@ -3002,3 +3002,21 @@ S1b's code, docs and tests are done and green but for one gate; the run stopped 
   finishing revert forks") makes `finish_integrations` see an unwritten fork with no client and leave it (the
   test's `[(key, Landed)]` match fails), not `ForkTaken`. `take_until_quiet`'s frozen signature has no room for an
   engine failure: a stopped actor ends it with `Ok` and the next recording call answers `Stopped` (said in its doc).
+
+## 2026-12-05, M6 S1c (m6-slices.md §S1c): mechanical edits outside the owned files, and two page notes
+
+Not blocking; S1c landed with these.
+
+- **Mechanical edits:** S1c removes `control::Reply::Ok` (the outcome of the removed restore and revert control
+  ops), so the `Reply::Ok(_)` match arms in `crates/agentfs-cli/src/checkpoint_cmd.rs`, `patch_cmd.rs` and
+  `fork_cmd.rs` were deleted; nothing else in those files changed. `docs/trees.md` outside its Limits section: the
+  nested-repository paragraph said "`restore` is not built on tree volumes"; it now says `agentfs restore` refuses
+  a commit that changes a nested repository's objects or locks.
+- **`mount` has no `--launcher`:** the page says `--launcher integrator` is refused with exit 2. Only `host` takes
+  the flag (it is refused there, before anything opens, naming the reserved launcher); on `mount` the flag is
+  clap's unknown-argument error, also exit 2. `cli_mount::the_integrator_launcher_is_refused` covers both.
+- **Revert output the page leaves open:** a second revert of one commit is told apart by reading the revert key's
+  fork phase (`Domains::keyed`, Ended or Dropped) before the call, and prints `already reverted at <oid>`.
+  `Integrated::Lost` prints one line per path and the kept collision ref, exit 1; `Waiting` exits 1.
+- **Left for another slice:** `AGENTS.md`'s Layout row for `crates/agentfs-cli` still lists `restore` and `revert`
+  among the recording engine's one-shot commands (not an S1c file).

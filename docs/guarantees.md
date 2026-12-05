@@ -145,16 +145,14 @@ stopped workload. See [recording.md](recording.md#files-changed-in-place-the-fsy
 
 ## Recovery is safe by default
 
-`agentfs restore` and `agentfs revert` check everything before they write. They
-never overwrite a change that is not in history, even with `--force`; they
-refuse paths agentfs would not record; and they refuse to write over untracked
-files. `--force` overrides only refusals where nothing is lost. Each path is
-re-checked just before it changes.
-
-One window remains: a workload that opens and writes a file between that
-re-check and the write, without closing it, has those writes replaced before
-they are recorded. Nothing unrecorded is lost only while the workload is
-paused. See [runbooks/recovery-and-undo.md](runbooks/recovery-and-undo.md).
+`agentfs restore` and `agentfs revert` run only on a stopped tree volume: while
+anything holds it they exit 75 and record nothing, so no workload write can
+race them. Every check runs before anything is recorded, and a refusal records
+nothing. Each adds commits and removes none. A revert never overwrites a line
+written after the commit it undoes: it lands by the fork rules, or loses whole
+and is kept under `refs/collisions/root/`. A kill at any point loses nothing,
+and the next run or the next mount finishes it, writing it at most once. See
+[runbooks/recovery-and-undo.md](runbooks/recovery-and-undo.md).
 
 ## Secrets
 
@@ -196,10 +194,6 @@ Accepted residuals of several pods on one volume:
 - **Clock steps.** A late record frozen before a backward step of the wall
   clock, and racing writes after it, are ordered by `ctime`, which the step
   makes arbitrary for up to its length.
-- **Live restores.** A pod that opens a file for writing between the service's
-  per-path question and the write is not seen. A restore stopped at shutdown
-  leaves the one path it was writing, if that outlasts `--shutdown-grace`,
-  written and unrecorded.
 - **Attribution.** A pod's late record (a close, or a sweep while it holds the
   file open) of a path another pod is writing may capture that pod's
   intermediate state, such as an empty file between its `O_TRUNC` and its write,

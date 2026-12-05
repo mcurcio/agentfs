@@ -11,7 +11,7 @@
 //!   endpoints confirm they hold ([`agentfs_core::lfs::prune`]); only an
 //!   operator runs it, and nothing on a server is ever deleted. It takes
 //!   the cache lock exclusive for the deletions, waiting `--wait-lock` for
-//!   restores and fetches holding it, and exits 75 if they still do.
+//!   patch applies and fetches holding it, and exits 75 if they still do.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -53,8 +53,8 @@ pub enum LfsCommand {
     /// Delete from the local cache the LFS objects every remote's LFS
     /// endpoints confirm they hold (never anything on a server). Refuses
     /// when a remote is misconfigured or has no LFS endpoint. Waits
-    /// --wait-lock for restores and fetches using the cache; exit 75 if
-    /// they still do.
+    /// --wait-lock for patch applies and fetches using the cache; exit 75
+    /// if they still do.
     Prune {
         /// Report what would be deleted; delete nothing.
         #[arg(long)]
@@ -104,7 +104,7 @@ fn prune_cmd(
     }
     let Some(report) = prune::apply(state, &plan, wait_lock)? else {
         eprintln!(
-            "error: the LFS cache is in use (a restore, revert, patch apply or fetch holds \
+            "error: the LFS cache is in use (a patch apply or fetch holds \
              {}/lock); nothing was pruned. Retry, or wait longer with --wait-lock",
             state.lfs().display()
         );

@@ -1,21 +1,18 @@
 //! The control socket of a running daemon.
 //!
-//! `agentfs mount`, `agentfs run` and `agentfs serve-history` listen on
-//! `<state>/meta/control/agentfs.sock` while they hold the state-area
-//! lock, so that `agentfs push` can ask them to commit and push now, and
-//! `agentfs restore` and `agentfs revert` can ask a mount to write through
-//! its own mount (`run` and `serve-history` answer those `busy`). The
-//! directory is `0700` and the socket `0600`, and each connection's peer
-//! credentials (`SO_PEERCRED`) must be root or the daemon's own user.
+//! `agentfs run` and `agentfs serve-history` (the recording engine's
+//! daemons) listen on `<state>/meta/control/agentfs.sock` while they hold
+//! the state-area lock, so that `agentfs push` can ask them to commit and
+//! push now. The directory is `0700` and the socket `0600`, and each
+//! connection's peer credentials (`SO_PEERCRED`) must be root or the
+//! daemon's own user.
 //!
 //! Both ends address the socket as `/proc/self/fd/<dir fd>/agentfs.sock`,
 //! so a long state-area path never hits the 108-byte `sun_path` limit.
 //!
 //! **Protocol v1**, JSON lines, one request per connection:
 //!
-//! - request: `{"v":1,"op":"restore"|"revert","path":...,"commit":...,
-//!   "force":false,"dry_run":false}` (`path` for restore only), or
-//!   `{"v":1,"op":"push","remotes":[...],"timeout_ms":N}` (both
+//! - request: `{"v":1,"op":"push","remotes":[...],"timeout_ms":N}` (both
 //!   optional), or `{"v":1,"op":"receive_fork","path":...}` (a finished
 //!   fork's state area, F8 S3), or `{"v":1,"op":"apply"}` (`agentfs patch
 //!   apply`, bead agentfs-mia.5), or `{"v":1,"op":"checkpoint",
@@ -24,8 +21,7 @@
 //!   `agentfs serve-git`, bead agentfs-mia.9), at most [`MAX_REQUEST`]
 //!   bytes, read within
 //!   [`READ_TIMEOUT`];
-//! - reply: `{"ok":{...}}` (a restore or revert), `{"pushed":{...}}` (a
-//!   push), `{"received":{"change":...}}` (a fork received into this
+//! - reply: `{"pushed":{...}}` (a push), `{"received":{"change":...}}` (a fork received into this
 //!   local-only volume's history), `{"attached":{"message":...,
 //!   "verdicts":[[n,{...}],...]}}` (an apply: the queue was judged, not
 //!   applied, since this daemon holds the volume),
@@ -33,11 +29,9 @@
 //!   new), `{"judged":{"verdicts":[[n,{...}],...]}}` (a judge: the
 //!   queue was judged and the integrator notified, nothing landed),
 //!   `{"refused":{"kind":...,"message":...,"hint":...}}`,
-//!   `{"busy":"..."}` (another restore is running, or this daemon serves
-//!   no restores) or `{"error":"..."}`.
+//!   `{"busy":"..."}` or `{"error":"..."}`.
 //!
-//! One restore or revert runs at a time; a second gets `busy`. Pushes run
-//! beside them and each other. `push` was added to v1 with optional
+//! Requests run beside each other. `push` was added to v1 with optional
 //! fields only: a daemon from before it answers `{"error":"malformed
 //! request: unknown variant ..."}`, and `agentfs push` then falls back to
 //! pushing directly (which the lock refuses with exit 75). `apply` was
@@ -71,8 +65,6 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
-    Restore,
-    Revert,
     /// Commit and push now: every daemon serves it.
     Push,
     /// Receive a finished fork into this local-only volume's history (F8
@@ -90,26 +82,13 @@ pub enum Op {
     Judge,
 }
 
-impl Op {
-    /// Restores and reverts write through the mount: one at a time.
-    fn exclusive(self) -> bool {
-        matches!(self, Self::Restore | Self::Revert)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub v: u32,
     pub op: Op,
+    /// Receive fork: the finished fork's state area.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Restore and revert: the commit. Empty for a push.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub commit: String,
-    #[serde(default)]
-    pub force: bool,
-    #[serde(default)]
-    pub dry_run: bool,
     /// Push: the remotes to push (every remote when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remotes: Vec<String>,
@@ -132,9 +111,6 @@ impl Request {
             v: PROTOCOL_VERSION,
             op: Op::Push,
             path: None,
-            commit: String::new(),
-            force: false,
-            dry_run: false,
             remotes,
             timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
             no_fetch: false,
@@ -149,9 +125,6 @@ impl Request {
             v: PROTOCOL_VERSION,
             op: Op::ReceiveFork,
             path: Some(from),
-            commit: String::new(),
-            force: false,
-            dry_run: false,
             remotes: Vec::new(),
             timeout_ms: None,
             no_fetch: false,
@@ -167,9 +140,6 @@ impl Request {
             v: PROTOCOL_VERSION,
             op: Op::Apply,
             path: None,
-            commit: String::new(),
-            force: false,
-            dry_run: false,
             remotes: Vec::new(),
             timeout_ms: None,
             no_fetch: !fetch,
@@ -183,9 +153,6 @@ impl Request {
             v: PROTOCOL_VERSION,
             op: Op::Judge,
             path: None,
-            commit: String::new(),
-            force: false,
-            dry_run: false,
             remotes: Vec::new(),
             timeout_ms: None,
             no_fetch: false,
@@ -199,9 +166,6 @@ impl Request {
             v: PROTOCOL_VERSION,
             op: Op::Checkpoint,
             path: None,
-            commit: String::new(),
-            force: false,
-            dry_run: false,
             remotes: Vec::new(),
             timeout_ms: None,
             no_fetch: false,
@@ -241,28 +205,9 @@ pub struct PushReply {
     pub still_running: Vec<String>,
 }
 
-/// A finished restore or revert.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Outcome {
-    /// `<action> <path>` per step.
-    pub plan: Vec<String>,
-    pub written: usize,
-    pub removed: usize,
-    /// The operation's commit, if one was made.
-    pub commit: Option<String>,
-    pub dry_run: bool,
-    /// A dry run: LFS objects the plan writes that are not in the local
-    /// cache (a restore downloads them), and their total size.
-    #[serde(default)]
-    pub lfs_uncached: usize,
-    #[serde(default)]
-    pub lfs_uncached_bytes: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
-    Ok(Outcome),
     Pushed(PushReply),
     /// The fork's change (or its finish, when it changed nothing), now in
     /// this volume's history.
@@ -312,7 +257,7 @@ struct InFlight {
     done: Condvar,
 }
 
-/// The listening control socket of a running mount.
+/// The listening control socket of a running daemon.
 pub struct Server {
     dir: OwnedFd,
     /// Stops the listener the accept loop owns; dropping the server stops
@@ -329,7 +274,6 @@ impl Server {
         let (dir_fd, listener) = local_socket::bind_private(dir, CONTROL_SOCKET)?;
         let stopper = listener.stopper()?;
         let in_flight = Arc::new(InFlight::default());
-        let busy = Arc::new(Mutex::new(()));
         let euid = rustix::process::geteuid().as_raw();
         let accept = {
             let in_flight = in_flight.clone();
@@ -346,12 +290,11 @@ impl Server {
                             .count
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-                        let (handler, busy, flight) =
-                            (handler.clone(), busy.clone(), in_flight.clone());
+                        let (handler, flight) = (handler.clone(), in_flight.clone());
                         let spawned = std::thread::Builder::new()
-                            .name("agentfs-restore".into())
+                            .name("agentfs-control-request".into())
                             .spawn(move || {
-                                serve_one(stream, &handler, &busy, euid);
+                                serve_one(stream, &handler, euid);
                                 let mut count = flight
                                     .count
                                     .lock()
@@ -444,7 +387,7 @@ pub fn read_request(reader: impl Read) -> Result<Request, String> {
     serde_json::from_slice(&line).map_err(|e| format!("malformed request: {e}"))
 }
 
-fn serve_one(mut stream: UnixStream, handler: &Handler, busy: &Mutex<()>, euid: u32) {
+fn serve_one(mut stream: UnixStream, handler: &Handler, euid: u32) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let peer = match local_socket::peer(&stream) {
         Ok(peer) => peer,
@@ -459,7 +402,7 @@ fn serve_one(mut stream: UnixStream, handler: &Handler, busy: &Mutex<()>, euid: 
             &Reply::Refused {
                 kind: "permission".into(),
                 message: format!(
-                    "uid {} may not use this mount's control socket (root or uid {euid} only)",
+                    "uid {} may not use this daemon's control socket (root or uid {euid} only)",
                     peer.uid
                 ),
                 hint: None,
@@ -474,22 +417,8 @@ fn serve_one(mut stream: UnixStream, handler: &Handler, busy: &Mutex<()>, euid: 
             return;
         }
     };
-    // Pushes run beside a restore and each other: the service's push
-    // loops serialize them.
-    let _running = if request.op.exclusive() {
-        match busy.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(_) => {
-                write_reply(
-                    &mut stream,
-                    &Reply::Busy("another restore or revert is running on this mount".into()),
-                );
-                return;
-            }
-        }
-    } else {
-        None
-    };
+    // Requests run beside each other: the service's push loops serialize
+    // pushes.
     let reply = handler(request, peer);
     write_reply(&mut stream, &reply);
 }
@@ -497,8 +426,8 @@ fn serve_one(mut stream: UnixStream, handler: &Handler, busy: &Mutex<()>, euid: 
 /// Why the client could not get a reply.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    /// No mount is listening: no socket, or a stale one.
-    #[error("no mount is running")]
+    /// No daemon is listening: no socket, or a stale one.
+    #[error("no daemon is running")]
     NotRunning,
     #[error("{0}")]
     Io(#[from] io::Error),
@@ -506,8 +435,8 @@ pub enum ClientError {
     Protocol(String),
 }
 
-/// Sends `request` to the mount listening in `dir` and waits for its
-/// reply, however long the restore takes.
+/// Sends `request` to the daemon listening in `dir` and waits for its
+/// reply, however long the request takes.
 pub fn call(dir: &Path, request: &Request) -> Result<Reply, ClientError> {
     let dir_fd = match local_socket::open_dir(dir) {
         Ok(fd) => fd,
@@ -533,7 +462,7 @@ pub fn call(dir: &Path, request: &Request) -> Result<Reply, ClientError> {
     BufReader::new(&stream).read_until(b'\n', &mut reply)?;
     if reply.is_empty() {
         return Err(ClientError::Protocol(
-            "the mount closed the connection without a reply".into(),
+            "the daemon closed the connection without a reply".into(),
         ));
     }
     serde_json::from_slice(&reply).map_err(|e| ClientError::Protocol(format!("bad reply: {e}")))
@@ -544,47 +473,56 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn request() -> Request {
-        Request {
-            v: PROTOCOL_VERSION,
-            op: Op::Restore,
-            path: Some("a/b".into()),
-            commit: "HEAD~1".into(),
-            force: false,
-            dry_run: true,
-            remotes: Vec::new(),
-            timeout_ms: None,
-            no_fetch: false,
-            message: None,
-        }
+    /// A checkpoint request: its message says how the test handler serves
+    /// it (`slow` waits for the test's word).
+    fn request(message: &str) -> Request {
+        Request::checkpoint(Some(message.into()))
+    }
+
+    /// A handler that answers each checkpoint with its message and the
+    /// peer's uid, and holds a `slow` one until `release` is sent, saying
+    /// on `started` that it holds it; a push answers at once.
+    fn handler() -> (
+        Handler,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started, holding) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let started = Mutex::new(started);
+        let handler: Handler = Arc::new(move |request: Request, peer: Peer| match request.op {
+            Op::Push => Reply::Pushed(PushReply {
+                pid: 1,
+                ..PushReply::default()
+            }),
+            _ => {
+                let message = request.message.unwrap_or_default();
+                if message == "slow" {
+                    let _ = started.lock().unwrap().send(());
+                    let _ = wait.lock().unwrap().recv();
+                }
+                Reply::Checkpoint {
+                    change: Some(format!("{message} by {}", peer.uid)),
+                    marker: None,
+                }
+            }
+        });
+        (handler, release, holding)
     }
 
     #[test]
     fn protocol_round_trips() {
-        let r = request();
+        let r = Request::receive_fork("/a/b".into());
         let json = serde_json::to_string(&r).unwrap();
-        assert_eq!(
-            json,
-            r#"{"v":1,"op":"restore","path":"a/b","commit":"HEAD~1","force":false,"dry_run":true}"#
-        );
+        assert_eq!(json, r#"{"v":1,"op":"receive_fork","path":"/a/b"}"#);
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), r);
-        let revert: Request =
-            serde_json::from_str(r#"{"v":1,"op":"revert","commit":"abc"}"#).unwrap();
-        assert_eq!(
-            (revert.op, revert.path, revert.force),
-            (Op::Revert, None, false)
-        );
+        // The recording engine's restore and revert are gone from the
+        // protocol: an older client's request is malformed.
+        let old = read_request(&br#"{"v":1,"op":"restore","commit":"x"}"#[..]).unwrap_err();
+        assert!(old.contains("unknown variant"), "{old}");
 
         for reply in [
-            Reply::Ok(Outcome {
-                plan: vec!["write a".into()],
-                written: 1,
-                removed: 0,
-                commit: Some("c".into()),
-                dry_run: false,
-                lfs_uncached: 1,
-                lfs_uncached_bytes: 2,
-            }),
             Reply::Refused {
                 kind: "unrecorded".into(),
                 message: "m".into(),
@@ -625,10 +563,7 @@ mod tests {
     fn push_requests_round_trip() {
         let all = Request::push(Vec::new(), Duration::from_secs(120));
         let json = serde_json::to_string(&all).unwrap();
-        assert_eq!(
-            json,
-            r#"{"v":1,"op":"push","force":false,"dry_run":false,"timeout_ms":120000}"#
-        );
+        assert_eq!(json, r#"{"v":1,"op":"push","timeout_ms":120000}"#);
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), all);
         let some = Request::push(vec!["a".into(), "b".into()], Duration::from_millis(5));
         let json = serde_json::to_string(&some).unwrap();
@@ -637,13 +572,8 @@ mod tests {
         // The minimal form a hand-written client sends.
         let bare: Request = serde_json::from_str(r#"{"v":1,"op":"push"}"#).unwrap();
         assert_eq!(
-            (
-                bare.op,
-                bare.commit.as_str(),
-                bare.remotes.len(),
-                bare.timeout_ms
-            ),
-            (Op::Push, "", 0, None)
+            (bare.op, bare.remotes.len(), bare.timeout_ms),
+            (Op::Push, 0, None)
         );
         assert!(
             serde_json::to_string(&Reply::Pushed(PushReply::default()))
@@ -658,13 +588,8 @@ mod tests {
     fn apply_requests_round_trip() {
         let apply = Request::apply(true);
         let json = serde_json::to_string(&apply).unwrap();
-        assert_eq!(
-            json,
-            r#"{"v":1,"op":"apply","force":false,"dry_run":false}"#
-        );
+        assert_eq!(json, r#"{"v":1,"op":"apply"}"#);
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), apply);
-        let bare: Request = serde_json::from_str(r#"{"v":1,"op":"apply"}"#).unwrap();
-        assert_eq!(bare, apply);
         let no_fetch = Request::apply(false);
         let json = serde_json::to_string(&no_fetch).unwrap();
         assert!(json.contains(r#""no_fetch":true"#), "{json}");
@@ -687,13 +612,9 @@ mod tests {
     fn judge_requests_round_trip() {
         let judge = Request::judge();
         let json = serde_json::to_string(&judge).unwrap();
-        assert_eq!(
-            json,
-            r#"{"v":1,"op":"judge","force":false,"dry_run":false}"#
-        );
-        let bare: Request = serde_json::from_str(r#"{"v":1,"op":"judge"}"#).unwrap();
+        assert_eq!(json, r#"{"v":1,"op":"judge"}"#);
+        let bare: Request = serde_json::from_str(&json).unwrap();
         assert_eq!(bare, judge);
-        assert!(!Op::Judge.exclusive());
         let judged = Reply::Judged {
             verdicts: vec![(2, agentfs_core::patch::Verdict::Ready)],
         };
@@ -706,10 +627,7 @@ mod tests {
     fn checkpoint_requests_round_trip() {
         let checkpoint = Request::checkpoint(Some("intent".into()));
         let json = serde_json::to_string(&checkpoint).unwrap();
-        assert_eq!(
-            json,
-            r#"{"v":1,"op":"checkpoint","force":false,"dry_run":false,"message":"intent"}"#
-        );
+        assert_eq!(json, r#"{"v":1,"op":"checkpoint","message":"intent"}"#);
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), checkpoint);
         let bare: Request = serde_json::from_str(r#"{"v":1,"op":"checkpoint"}"#).unwrap();
         assert_eq!(bare, Request::checkpoint(None));
@@ -722,48 +640,18 @@ mod tests {
         assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), cut);
     }
 
-    /// A push is served while a restore holds the daemon.
+    /// A push is served while a slow request holds its own connection.
     #[test]
-    fn pushes_run_beside_a_restore() {
+    fn requests_run_beside_each_other() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("control");
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
-        let handler: Handler = Arc::new(move |request: Request, _| match request.op {
-            Op::Push => Reply::Pushed(PushReply {
-                pid: 1,
-                ..PushReply::default()
-            }),
-            _ => {
-                if request.commit == "slow" {
-                    let _ = wait.lock().unwrap().recv();
-                }
-                Reply::Ok(Outcome::default())
-            }
-        });
+        let (handler, release, holding) = handler();
         let server = Server::start(&dir, handler).unwrap();
         let slow = {
             let dir = dir.clone();
-            std::thread::spawn(move || {
-                let slow = Request {
-                    commit: "slow".into(),
-                    ..request()
-                };
-                // A probe below may hold the daemon when it arrives.
-                loop {
-                    match call(&dir, &slow) {
-                        Ok(Reply::Busy(_)) => std::thread::sleep(Duration::from_millis(1)),
-                        other => return other,
-                    }
-                }
-            })
+            std::thread::spawn(move || call(&dir, &request("slow")))
         };
-        // Wait until the slow restore holds the daemon.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !matches!(call(&dir, &request()).unwrap(), Reply::Busy(_)) {
-            assert!(Instant::now() < deadline, "never busy");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        holding.recv().unwrap();
         let push = Request::push(Vec::new(), Duration::from_secs(1));
         for _ in 0..2 {
             assert_eq!(
@@ -774,8 +662,12 @@ mod tests {
                 })
             );
         }
+        assert!(matches!(
+            call(&dir, &request("quick")).unwrap(),
+            Reply::Checkpoint { .. }
+        ));
         release.send(()).unwrap();
-        assert!(matches!(slow.join().unwrap(), Ok(Reply::Ok(_))));
+        assert!(matches!(slow.join().unwrap(), Ok(Reply::Checkpoint { .. })));
         assert!(server.shutdown(Duration::from_secs(5)));
     }
 
@@ -820,37 +712,15 @@ mod tests {
     fn a_stopping_server_refuses_connects_while_a_child_holds_its_listener() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("control");
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
-        let handler: Handler = Arc::new(move |request: Request, _| {
-            if request.commit == "slow" {
-                let _ = wait.lock().unwrap().recv();
-            }
-            Reply::Ok(Outcome::default())
-        });
+        let (handler, release, holding) = handler();
         let server = Server::start(&dir, handler).unwrap();
         let forked = dup_of_listener(&socket_address(&server.dir));
         let slow = {
             let dir = dir.clone();
-            std::thread::spawn(move || {
-                let slow = Request {
-                    commit: "slow".into(),
-                    ..request()
-                };
-                loop {
-                    match call(&dir, &slow) {
-                        Ok(Reply::Busy(_)) => std::thread::sleep(Duration::from_millis(1)),
-                        other => return other,
-                    }
-                }
-            })
+            std::thread::spawn(move || call(&dir, &request("slow")))
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !matches!(call(&dir, &request()).unwrap(), Reply::Busy(_)) {
-            assert!(Instant::now() < deadline, "never busy");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // The slow restore holds the shutdown in its grace wait, with the
+        holding.recv().unwrap();
+        // The slow request holds the shutdown in its grace wait, with the
         // socket file still in place.
         let stopping = std::thread::spawn(move || server.shutdown(Duration::from_secs(30)));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -869,19 +739,19 @@ mod tests {
         }
         assert!(dir.join(CONTROL_SOCKET).exists());
         assert!(matches!(
-            call(&dir, &request()),
+            call(&dir, &request("late")),
             Err(ClientError::NotRunning)
         ));
         release.send(()).unwrap();
-        assert!(matches!(slow.join().unwrap(), Ok(Reply::Ok(_))));
+        assert!(matches!(slow.join().unwrap(), Ok(Reply::Checkpoint { .. })));
         assert!(stopping.join().unwrap());
         drop(forked);
     }
 
     #[test]
     fn requests_are_checked() {
-        let line = format!("{}\n", serde_json::to_string(&request()).unwrap());
-        assert_eq!(read_request(line.as_bytes()).unwrap(), request());
+        let line = format!("{}\n", serde_json::to_string(&request("m")).unwrap());
+        assert_eq!(read_request(line.as_bytes()).unwrap(), request("m"));
         let v2 = line.replace(r#""v":1"#, r#""v":2"#);
         assert!(
             read_request(v2.as_bytes())
@@ -894,14 +764,14 @@ mod tests {
                 .contains("malformed")
         );
         let huge = format!(
-            r#"{{"v":1,"op":"restore","commit":"{}"}}"#,
+            r#"{{"v":1,"op":"checkpoint","message":"{}"}}"#,
             "x".repeat(MAX_REQUEST)
         );
         assert!(read_request(huge.as_bytes()).unwrap_err().contains("over"));
     }
 
     #[test]
-    fn serves_one_request_at_a_time() {
+    fn serves_requests_on_a_private_socket() {
         // A deep directory: the socket path itself would be over 108 bytes.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp
@@ -909,19 +779,9 @@ mod tests {
             .join("x".repeat(60))
             .join("y".repeat(60))
             .join("control");
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
-        let handler: Handler = Arc::new(move |request: Request, peer: Peer| {
-            if request.commit == "slow" {
-                let _ = wait.lock().unwrap().recv();
-            }
-            Reply::Ok(Outcome {
-                plan: vec![format!("{} by {}", request.commit, peer.uid)],
-                ..Outcome::default()
-            })
-        });
+        let (handler, _release, _holding) = handler();
         assert!(matches!(
-            call(&dir, &request()),
+            call(&dir, &request("m")),
             Err(ClientError::NotRunning)
         ));
         let server = Server::start(&dir, handler).unwrap();
@@ -935,47 +795,15 @@ mod tests {
             0o700
         );
         let me = rustix::process::geteuid().as_raw();
-        match call(&dir, &request()).unwrap() {
-            Reply::Ok(o) => assert_eq!(o.plan, [format!("HEAD~1 by {me}")]),
+        match call(&dir, &request("m")).unwrap() {
+            Reply::Checkpoint { change, .. } => assert_eq!(change, Some(format!("m by {me}"))),
             other => panic!("{other:?}"),
         }
-
-        let slow = {
-            let dir = dir.clone();
-            std::thread::spawn(move || {
-                let slow = Request {
-                    commit: "slow".into(),
-                    ..request()
-                };
-                // It can arrive while one of the probes below is served,
-                // and be the one told busy: then it asks again.
-                loop {
-                    match call(&dir, &slow) {
-                        Ok(Reply::Busy(_)) => std::thread::sleep(Duration::from_millis(1)),
-                        other => return other,
-                    }
-                }
-            })
-        };
-        // Wait until the slow request holds the daemon.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match call(&dir, &request()).unwrap() {
-                Reply::Busy(_) => break,
-                Reply::Ok(_) => {}
-                other => panic!("{other:?}"),
-            }
-            assert!(Instant::now() < deadline, "never busy");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        release.send(()).unwrap();
-        assert!(matches!(slow.join().unwrap(), Ok(Reply::Ok(_))));
 
         // A bad request gets an error reply, not a hang.
         let fd = local_socket::open_dir(&dir).unwrap();
         let mut raw = UnixStream::connect(socket_address(&fd)).unwrap();
-        raw.write_all(b"{\"v\":9,\"op\":\"revert\",\"commit\":\"x\"}\n")
-            .unwrap();
+        raw.write_all(b"{\"v\":9,\"op\":\"push\"}\n").unwrap();
         let mut reply = String::new();
         BufReader::new(&raw).read_line(&mut reply).unwrap();
         assert!(reply.contains("not supported"), "{reply}");
@@ -983,7 +811,7 @@ mod tests {
         assert!(server.shutdown(Duration::from_secs(5)));
         assert!(!dir.join(CONTROL_SOCKET).exists());
         assert!(matches!(
-            call(&dir, &request()),
+            call(&dir, &request("m")),
             Err(ClientError::NotRunning)
         ));
         // A stale socket file (a crashed daemon) is not running either,
@@ -1006,12 +834,12 @@ mod tests {
             io::ErrorKind::ConnectionRefused
         );
         assert!(matches!(
-            call(&dir, &request()),
+            call(&dir, &request("m")),
             Err(ClientError::NotRunning)
         ));
         let server = Server::start(&dir, Arc::new(|_, _| Reply::Error("second".into()))).unwrap();
         assert_eq!(
-            call(&dir, &request()).unwrap(),
+            call(&dir, &request("m")).unwrap(),
             Reply::Error("second".into())
         );
         server.shutdown(Duration::from_secs(1));
