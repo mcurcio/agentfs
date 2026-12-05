@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use agentfs_contracts::caps::IntegratorCap;
-use agentfs_contracts::patches::{PatchNumber, QueueStop, Verdict};
+use agentfs_contracts::patches::{PatchNumber, QueueCounts, QueueStop, Verdict};
 use agentfs_engine::operator_settings::PatchSettings;
 use agentfs_transport::git_remote::FetchedInbox;
 
@@ -36,6 +36,9 @@ pub struct QueueRun {
     pub fetch: Fetch,
     pub verdicts: Vec<(PatchNumber, Verdict)>,
     pub stopped: Option<QueueStop>,
+    /// How the queue stands after the run (`agentfs_patches::counts` of
+    /// the row and the inbox): what the patch gauges read.
+    pub counts: QueueCounts,
 }
 
 impl QueueRun {

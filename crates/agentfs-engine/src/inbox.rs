@@ -9,8 +9,8 @@
 
 use std::path::Path;
 
-use agentfs_contracts::patches::InboxPatch;
-use agentfs_contracts::replication::Prefix;
+use agentfs_contracts::patches::{InboxPatch, PatchNumber};
+use agentfs_contracts::replication::{CommitId, Prefix};
 
 use crate::tree_actor::{ApplyPlan, PlanError, Recording};
 
@@ -83,6 +83,22 @@ impl InboxRepo {
     /// [`InboxError`].
     pub fn patches(&self) -> Result<Vec<InboxPatch>, InboxError> {
         unimplemented!("M6 slice S3b: InboxRepo::patches")
+    }
+
+    /// One tip read as patch `number`'s facts, as [`InboxRepo::patches`]
+    /// reads each ref's tip: the one reader of a patch, which `serve-git`'s
+    /// `pre-receive` also runs on a pushed tip before it is admitted
+    /// (M6 slice S4).
+    ///
+    /// # Errors
+    ///
+    /// [`InboxError`]: the tip is not a commit this repository can read.
+    #[expect(
+        unused_variables,
+        reason = "the interface of M6 slice S3b; its body lands with the slice"
+    )]
+    pub fn read_patch(&self, number: PatchNumber, tip: CommitId) -> Result<InboxPatch, InboxError> {
+        unimplemented!("M6 slice S3b: InboxRepo::read_patch")
     }
 
     /// The Apply plan of `patch`: every `files/` and `dirs/` entry its tip

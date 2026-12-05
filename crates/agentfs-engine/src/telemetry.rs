@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
+use agentfs_contracts::patches::QueueCounts;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Meter;
 
@@ -206,6 +207,20 @@ pub fn observe_unverified(meter: &Meter, counts: Weak<dyn Fn() -> UnverifiedCoun
             }
         })
         .build();
+}
+
+/// Registers a tree volume's patch queue on `meter` (docs/patches.md; M6
+/// slice S3c), read from `counts` at each collection while it lives:
+/// `agentfs.patch.queue_depth` (gauge, unit `{patch}`), the patches still
+/// queued; `agentfs.patch.held` (gauge, unit `{patch}`), the patches held;
+/// `agentfs.patch.blocked` (gauge, 0 or 1), whether the last run stopped.
+/// Each always observed, zero included. Call once per served volume.
+#[expect(
+    unused_variables,
+    reason = "the interface of M6 slice S3c; its body lands with the slice"
+)]
+pub fn observe_patches(meter: &Meter, counts: Weak<dyn Fn() -> QueueCounts + Send + Sync>) {
+    unimplemented!("M6 slice S3c: telemetry::observe_patches")
 }
 
 /// Registers a tree volume's failed takes on `meter` (docs/trees.md,

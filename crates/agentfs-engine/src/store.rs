@@ -18,9 +18,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agentfs_contracts::audit::{Audited, Principal, Stamp, UnixNanos};
 use agentfs_contracts::clients::{AttachmentEndReason, ClientId, Ordinal};
 use agentfs_contracts::name::{ForkKey, LauncherId};
+use agentfs_contracts::patches::{PatchesEvent, PatchesRow};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{
-    ClientRow, ClientStore, ForkStore, NewClient, QueueFacts, StoreError, TreeClients, VolumeStore,
+    ClientRow, ClientStore, ForkStore, NewClient, PatchStore, QueueFacts, StoreError, TreeClients,
+    VolumeStore,
 };
 use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::{ForkId, TreeId};
@@ -46,8 +48,8 @@ const VOLUME_STAGED: &str = "VolumeStaged";
 const VOLUME_DRAINING: &str = "VolumeDraining";
 const VOLUME_RELEASED: &str = "VolumeReleased";
 
-/// The domains' stores over one served volume: Volume's, Trees' and Clients'
-/// rows and the queue facts.
+/// The domains' stores over one served volume: Volume's, Trees', Clients'
+/// and Patches' rows and the queue facts.
 #[derive(Clone)]
 pub struct TreeStore {
     recording: Arc<Recording>,
@@ -582,6 +584,32 @@ impl VolumeStore for TreeStore {
             self.log_left();
         }
         Ok(())
+    }
+}
+
+/// The Patches domain's row on `refs/agentfs/patches` (`Chain::Patches`,
+/// M6 slice S3b): one step per judgement or stop, the row alone, stamped
+/// as every row is; `crate::patch_store::read_built` reads what history
+/// built of it.
+impl PatchStore for TreeStore {
+    fn load(&self) -> Result<Option<Audited<PatchesRow>>, StoreError> {
+        unimplemented!("M6 slice S3b: PatchStore::load")
+    }
+
+    /// `PatchJudged` or `QueueStopped` as the event commit's kind; its
+    /// detail the number, tip and verdict, or the stop.
+    #[expect(
+        unused_variables,
+        reason = "the interface of M6 slice S3b; its body lands with the slice"
+    )]
+    fn record(
+        &mut self,
+        row: PatchesRow,
+        event: &PatchesEvent,
+        by: &Principal,
+        at: &PodContext,
+    ) -> Result<Audited<PatchesRow>, StoreError> {
+        unimplemented!("M6 slice S3b: PatchStore::record")
     }
 }
 

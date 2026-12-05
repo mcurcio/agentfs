@@ -13,4 +13,4 @@ extern crate alloc;
 
 mod run;
 
-pub use run::{Next, PatchRun, Take, fork_key};
+pub use run::{Next, PatchRun, Take, counts, fork_key};

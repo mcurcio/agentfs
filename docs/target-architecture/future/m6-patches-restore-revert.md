@@ -46,7 +46,7 @@ write, not a landing, it is outside the crossing rules (R17.3, R17.4), so `resto
 repository gained after C.
 
 **A rerun finishes the job.** After a kill the key finds the fork: open, `integrate` rebinds its client (as a mount
-rebinds a view's) and writes the Apply unless the fork's head moved past B; ended, it reads the outcome. A second
+rebinds a view's) and writes the Apply while the fork holds none (`Recording::outcome` is `Unwritten`; a start holding a lock is one agentfs commit past B); ended, it reads the outcome. A second
 `revert C` prints the first one's outcome and records nothing; a rerun restore writes what still differs. **One
 authority** says whether a change is in: the take of its fork's entry, read through the key by `Recording::outcome`;
 the Patches row records it afterwards and is rewritten from the take when behind. **The root's queue is taken until

@@ -31,6 +31,10 @@ pub enum LaunchScope {
     Root,
     /// Only forks it created; never the root, the volume or another's fork.
     ForksItCreates,
+    /// The integrator's ([`IntegratorCap`], its one user): the forks it
+    /// created, and a client on the root (a restore's write, on a stopped
+    /// volume); never the volume or another's fork.
+    Integrator,
 }
 
 /// A launcher's capability. Until view profiles are built every launcher's

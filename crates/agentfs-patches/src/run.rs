@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use agentfs_contracts::name::ForkKey;
 use agentfs_contracts::patches::{
     HoldReason, InboxPatch, PatchAccept, PatchAuthor, PatchNumber, PatchRecord, PatchesEvent,
-    PatchesRow, QueueStop, StopReason, Unfit, Verdict,
+    PatchesRow, QueueCounts, QueueStop, StopReason, Unfit, Verdict,
 };
 use agentfs_contracts::paths::TreeName;
 use agentfs_contracts::replication::CommitId;
@@ -49,6 +49,19 @@ pub fn fork_key(number: PatchNumber, tip: CommitId) -> ForkKey {
     // Invariant: `patch/`, ten digits, `/` and forty hex digits are 57 bytes
     // of printable ASCII, inside every bound `ForkKey::parse` checks.
     ForkKey::parse(&format!("patch/{number}/{tip}")).expect("a patch's fork key is a fork key")
+}
+
+/// How the queue stands for `row` and the inbox's patches: what the
+/// gauges read (M6 slice S3c). `queued` counts the inbox's numbers whose
+/// tip the row holds no final verdict for (none, `Held { NotJudged }`,
+/// `Waiting`); `held` the row's `Held` records whose tip is the inbox's
+/// tip for that number; `blocked` whether `row.stopped` is set.
+#[expect(
+    unused_variables,
+    reason = "the interface of M6 slice S3c; its body lands with the slice"
+)]
+pub fn counts(row: &PatchesRow, inbox: &[InboxPatch]) -> QueueCounts {
+    unimplemented!("M6 slice S3c: agentfs_patches::counts")
 }
 
 /// One run: the row as it was when the run began, the inbox's patches, and

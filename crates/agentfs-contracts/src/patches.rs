@@ -243,6 +243,21 @@ pub struct PatchesRow {
     pub stopped: Option<QueueStop>,
 }
 
+/// How the queue stands after a run, what the gauges
+/// `agentfs.patch.queue_depth`, `agentfs.patch.held` and
+/// `agentfs.patch.blocked` read (docs/telemetry.md).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct QueueCounts {
+    /// Inbox patches whose tip has no final verdict in the row (none,
+    /// `not_judged`, or waiting behind a barrier).
+    pub queued: u64,
+    /// Patches held for their tip as the inbox lists it (`not_judged`
+    /// among them).
+    pub held: u64,
+    /// The row's last run stopped (a gap, or a failure).
+    pub blocked: bool,
+}
+
 /// Published by the Patches domain, each once its row step is durable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchesEvent {
