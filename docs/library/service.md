@@ -57,6 +57,14 @@ LaunchScope::Root)`. Volume refuses a fork launcher (VO6).
   Nothing ties it to `state`, so a caller that passes another volume's
   settings gets that volume's overlay limit and remotes.
 
+- `Domains::open(state, launcher)` opens the volume with nothing serving
+  it: it takes the state area's lock and holds it until the `Domains` is
+  dropped (`Volume(Busy)` while another holds it), recovers the volume, and
+  restores Trees and Clients as the launcher. It stages nothing, so it
+  judges no release, and starts no take worker and no mirror: the calls
+  that need takes make them ([Restores and
+  reverts](#restores-and-reverts)). `restore` and `revert` run on it.
+
 A `Domains` is not `Send`: its services and their queue are shared on one
 thread. Its calls:
 
@@ -79,6 +87,11 @@ thread. Its calls:
 | `stop_mirrors(grace)` | The stop's last push (below); answers `mirrors()` |
 | `credentials_under(at)` | A mirrored remote's credential file at or under the mount point `at`, both resolved (`CredentialUnderView`: the remote, the key and the path), if any |
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
+| `take_until_quiet()` | The root's and the forks' takes, on this thread, until none can land now ([below](#restores-and-reverts)) |
+| `integrate(by, writer, key, base, plan, source)` | An integrator's change on the keyed fork `key` made at `base` (below); answers `Integrated` |
+| `finish_integrations(by)` | What a kill left of the integrator's work finished from the keys alone (below) |
+| `resolve(rev)`, `plan_restore(scope, from)`, `plan_revert(commit)` | A commit on the root's line; a restore's or a revert's plan, what a dry run prints |
+| `restore(by, writer, scope, from)`, `revert(by, writer, commit)` | A restore at the root's head; a revert on its keyed fork (below) |
 
 ## Reading history and landing forks
 
@@ -116,6 +129,74 @@ built; `settle_mirrors` waits for the records appended, and the mirrors.
 A take the worker has not made yet is not waited for. A consumer's own
 `Recording::take_next` takes in turn with the worker: takes run one at a
 time per volume ([takes](../trees.md#takes)).
+
+## Restores and reverts
+
+An integrator's change is a restore, a revert or a patch: one Apply step
+written for someone outside the mount ([the engine](engine.md)). Its writer
+is a client of the launcher `integrator`, made with the `IntegratorCap` the
+caller's composition root mints beside its own `LaunchCap`
+(`IntegratorCap::mint(&minter)`) and passes as `by`. That launcher's scope,
+`LaunchScope::Integrator`, lets its clients attach on the root and on the
+forks it created (C2 in the [domain invariants](domains.md#domain-invariants)).
+The calls run on a volume no view serves: `Domains::open`, or a stage before
+any view is bound.
+
+- `take_until_quiet()` settles history, then takes (`Recording::progress`)
+  until no take can land now: the queues are empty, or every entry left
+  waits (held, or refused by the rules). It calls `settle()` after each
+  landing. It takes on the caller's thread whether or not a take worker
+  runs: takes run one at a time per volume. It never waits on a timer, and
+  never for an empty queue, which a held entry would never give. It answers
+  `TakeFailing { tree, entry, reason }` when a take failed and an entry of
+  the root's queue is failing; a fork's failing sync alone is no error.
+- `integrate(by, writer, key, base, plan, source)` takes until quiet (a
+  `TakeFailing` refuses it, nothing recorded), then finds the keyed fork
+  `key` of the root, or makes it at `base` (`Trees::create_at`; a `base`
+  off the root's line is `NotOnLine`). While the fork holds no Apply
+  (`Recording::outcome(fork, base)` is `Unwritten`), its one writer writes
+  `plan` as one Apply step authored as `source`: the integrator's client a
+  kill left attached to the fork, rebound whatever its label, else a new
+  read-write client labelled `writer`. Then each integrator's client on the
+  fork is detached, the key is ended, the takes run until quiet again, and
+  the outcome is read from history: `Landed { at }`, `Lost { kept, paths }`
+  (kept under `refs/collisions/root/<kept>`), `Waiting { failing }` (its
+  landing not decided; `failing` when the root's take failed after the
+  Apply), or `Unchanged` (the plan wrote nothing). A key whose fork has
+  ended answers that fork's outcome and records nothing. The writer of an
+  integrator's fork ends only here, after its Apply returned, so a
+  `ClientError::ForkTaken` on an open fork that holds no Apply is an error,
+  never read as `Unchanged`.
+- `finish_integrations(by)` finishes what a kill left: each open fork
+  `revert/<C>` the integrator made is finished as `revert C` would, when
+  it holds its Apply or an integrator's client is attached to it; one with
+  neither is left open for the next `revert C`. Then each integrator's
+  client on the root (a restore's) is ended, so none blocks a drain. A
+  fork `patch/...` is left to the patch run. It answers each fork it
+  finished with its outcome.
+- `restore(by, writer, scope, from)` finishes integrations and takes until
+  quiet (a `TakeFailing` is the line `tree TakeFailing: tree=<t>
+  entry=<e>: <reason>; the restore goes on`). It plans against the root as
+  it then is (`plan_restore`): an empty plan is `Restored::AlreadyMatches`,
+  with no client attached. Otherwise an integrator's read-write client on
+  the root, labelled `writer`, writes the plan as one Apply step and is
+  detached; the answer is `Restored::Recorded { commit, plan }`. No fork,
+  nothing judged.
+- `revert(by, writer, commit)` finishes integrations, takes until quiet (a
+  `TakeFailing` refuses it: `RecoverError::TakeFailing`), plans
+  (`plan_revert`), and integrates the plan under `revert_key(commit)`,
+  `revert/<C>`, at `commit` with `Source::Revert { commit }`. A second
+  revert of one commit answers the first one's outcome and records nothing.
+- `resolve(rev)` is the commit `rev` names (`Recording::resolve`), refused
+  with `UnknownCommit`, or `NotOnLine` when it is not on the root's line.
+
+A plan's refusals are `RecoverError::Refused(PlanRefusal)`, nothing
+recorded. A kill at any point leaves what the next call finishes: the fork
+by its key, a left client rebound, the Apply written at most once. A
+revert's fork is made at its commit and its Apply written there because
+nothing lands in the root between the quiet queue and the Apply: no client
+is bound while it runs. A caller that integrates beside bound writers would
+first have to make the fork's create and its Apply one journal step.
 
 ## Mirrors
 
@@ -161,7 +242,10 @@ none. Bounds: `stop_mirrors` takes at most the build, plus `grace`, plus
 **Features.** `https` and `ssh` turn on the transport's features of the
 same names; without them an `https://` or SSH remote is left out at boot.
 `failpoints`, for test builds only, lets a test drive the takes through
-`AGENTFS_TAKE_GATE` ([configuration](../configuration.md)).
+`AGENTFS_TAKE_GATE` ([configuration](../configuration.md)), and turns on the
+service's failpoints `service.integrate_attached` (after an integration's
+writer is attached or rebound) and `service.integrate_applied` (after its
+Apply is recorded).
 
 ## Errors
 
@@ -177,7 +261,11 @@ same names; without them an `https://` or SSH remote is left out at boot.
 - `MirrorThread`: a mirror's thread could not be started.
 - `TakeThread`: the take worker's thread could not be started.
 
-`bind`, `fork` and `end_keyed` answer their domain's error. A staged volume
+`bind`, `fork` and `end_keyed` answer their domain's error. `integrate`
+and `finish_integrations` answer `IntegrateError` (`NotOnLine`,
+`TakeFailing`, Trees', Clients' and the engine's); `restore`, `revert` and
+the plans answer `RecoverError` (`Refused`, `TakeFailing`, `Integrate`,
+Clients' and the engine's). A staged volume
 is always served: that is an invariant, not an error.
 
 The service reports a failure its caller cannot act on as the tree library

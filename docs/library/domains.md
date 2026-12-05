@@ -80,7 +80,8 @@ a client ended in an earlier run answers `UnknownClient`.
 started at `base`, a commit of the root's first-parent line, for the
 integrator launcher alone: `by` is an `IntegratorCap`
 (`agentfs_contracts::caps`), whose launcher is `integrator`
-(`IntegratorCap::LAUNCHER`). An open fork under `key` is returned as it is,
+(`IntegratorCap::LAUNCHER`) and whose scope is `LaunchScope::Integrator`
+(C2). An open fork under `key` is returned as it is,
 whatever `base`; an ended one is `Ended`. A `base` off the root's line is
 `TreeError::NotOnLine(base)`, asked of the store's `on_line` before any step,
 so nothing is written and no fork number is taken. Otherwise the store's
@@ -153,7 +154,7 @@ workspace only: a consumer's build does not read it.
 | # | Invariant | Enforced by |
 |---|---|---|
 | C1 | Only Clients mints a `ClientCap`, so only Clients makes a client writer | private fields; `ClientCap::mint` takes the composition root's `Minter`; in this workspace only, clippy bans `Minter::new` outside it; a consumer of the library is its own composition root ([the library](agentfs.md#the-consumer-api)) |
-| C2 | A `ForksItCreates` launcher reaches only the forks it created, never the root | `ClientsService` checks the launcher against Trees' `facts(fork)` before any row |
+| C2 | A `ForksItCreates` launcher reaches only the forks it created, never the root; the `Integrator` launcher (`IntegratorCap`'s, the one `LaunchScope::Integrator`) reaches the forks it created and the root (a restore's writer), never another launcher's fork; a `Root` launcher reaches every open tree | `ClientsService::attach` checks the launcher's scope, and a fork against Trees' `facts(fork)`, before any row |
 | C3 | A read-only client has no `ClientCap`: its session writes nothing | the session's authority is `Read` for a read-only grant |
 | C4 | A fork has at most one read-write client, for life | the writer claim in the fork's clients row, kept after its client ends and released only at `ForkDropped` |
 | C5 | A session binds one client, and the client acts only through it: its calls name no tree and no writer | `agentfs_engine::session` owns the `ClientCap` |
@@ -163,4 +164,4 @@ workspace only: a consumer's build does not read it.
 | VO3 | A move and its event are one unit | one row step, its event commit built from it |
 | VO4 | The release verdict reads only facts asked at judgement time; nothing polls | the verdict is pure over `ReleaseFacts`; no clock in the domain |
 | VO5 | A volume's id never changes, and an `ensure` with another name at the same location writes nothing | `decide_ensure` answers `SpecMismatch` before any write |
-| VO6 | A fork launcher cannot `ensure`, stage or unstage the volume | `LaunchCap` with `may: Root`, else `NotPermitted` |
+| VO6 | A fork launcher or the integrator cannot `ensure`, stage or unstage the volume | `LaunchCap` with `may: Root`, else `NotPermitted` |
