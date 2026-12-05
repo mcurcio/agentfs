@@ -3020,3 +3020,46 @@ Not blocking; S1c landed with these.
   `Integrated::Lost` prints one line per path and the kept collision ref, exit 1; `Waiting` exits 1.
 - **Left for another slice:** `AGENTS.md`'s Layout row for `crates/agentfs-cli` still lists `restore` and `revert`
   among the recording engine's one-shot commands (not an S1c file).
+
+## 2026-12-05, M6 S3c (m6-slices.md §S3c): the recording engine's patch commands are exercised by files S3c does not own
+
+S3c stopped before landing. Its library half is done and green: `wip/m6-S3c` (see the report for the sha).
+
+- **The rule:** S3c moves the recording engine's patch commands out of `patch_cmd.rs` and puts `patch apply`, `status`
+  and `submit` on tree volumes; `control.rs` loses `Op::Apply`; the not-built table narrows (`patchRemote`,
+  `patchFetchTimeout`, `patchAccept = cleanMerge` built). The design's goal "No command serves both engines" and
+  S1c's precedent make each of the three refuse a recording state area.
+- **Why it cannot land in the owned files:** recording-engine tests and code outside the list run those commands on
+  recording state areas, and stop working with them. Not mechanical: each is a behaviour test to delete or rewrite,
+  or a behaviour to remove.
+  - `crates/agentfs-cli/tests/crash_daemon.rs` (`patch submit` then `patch apply` killed at points),
+    `tests/cli/cli_checkpoint.rs` (`submit_put` and `patch apply` build its commits), `tests/cli/cli_history.rs`
+    (`patch status` after `serve-history`), `tests/cli/serve_git_edges.rs` (`patch apply`),
+    `tests/cli/cli_serve_git.rs` (recording `patch submit --remote`, `patch approve`, `patch apply`: S4's file), and
+    `ci/crash-tests.sh` ("`serve-history` with fronts and `patch apply`, killed").
+  - `crates/agentfs-cli/src/serve_git.rs`: `POST /agentfs/apply` sends `Request::apply` and then runs `agentfs
+    patch apply --root` on a recording area (S4's file); `src/push_now.rs` dispatches `Op::Apply` to `serve_apply`.
+  - `crates/agentfs-cli/tests/launcher_mount.rs` asserts `not built: agentfs.patchremote (patches)`, and
+    `tests/cli/deploy_examples.rs` counts it among the examples' gaps: both change with the narrowed table.
+  - `patch approve` (recording only; approvals are deferred to landing-approvals.md) is not named on the page: does
+    it go with `submit`, or stay until S4?
+- **A frozen type changes:** `ServiceError` has no variant for "a row that could not be read or recorded, or an inbox
+  that could not be opened", which `run_patches`' committed doc promises. The wip adds `ServiceError::Patches(StoreError)`
+  and `ServiceError::Inbox(InboxError)` in `crates/agentfs-service/src/error.rs` (not an S3c file).
+- **Smallest fix (for the re-cut):** split S3c at the library | CLI seam, as S1b was:
+  1. **S3c (library), landable from the wip tree as it is:** `agentfs_patches::counts`,
+     `telemetry::observe_patches` (and its unit test in `crates/agentfs-engine/src/telemetry/tests.rs`),
+     `Domains::run_patches` with `tests/patches.rs` (8 tests: lands keeping the agent's line, conflict held and the
+     next lands, gap stops, a second run records nothing, `--replace`d held patch lands, parent off the line held,
+     interrupted mid-patch converges with the ref moved, fetch and failed fetch), the two `ServiceError` variants,
+     docs/library/{service,engine}.md and docs/architecture.md's patches rows. Both mutation probes turn a test red
+     (judge a held patch again: `a_second_run_with_the_same_inbox_records_nothing`; skip finishing open patch forks:
+     `a_run_interrupted_mid_patch_converges_on_one_change`).
+  2. **S3d (CLI):** the boot run, the three commands, the not-built narrowing, gauges, `recording_patches.rs`, and
+     the files above, with an owner of the recording-engine tests' fate (delete with the commands, as S1c deleted
+     restore's in `cli_history.rs` and `cli_lfs.rs`, or keep a recording-only `patch` until M9 at the cost of the
+     "No command serves both engines" goal) and of `patch approve`.
+- **Page notes:** `QueueStop` needs a number when the run fails before its walk (finishing or the root's take): the wip
+  stops at the patch the walk would act on first, else the number after the inbox's last. A run that ends with no
+  verdict leaves a stale `row.stopped` from an earlier failed run in place (no event clears it), so `blocked` stays 1
+  until the next verdict: say whether a cleared stop needs its own event.
