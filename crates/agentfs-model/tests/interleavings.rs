@@ -2555,16 +2555,6 @@ const NESTED_DIRS: [&str; 6] = [
 /// The object names a nested run writes or moves a file to.
 const OBJECTS: [&str; 3] = ["cd", "ef", "01"];
 
-/// The name a tree gives the objects and the branch it makes: its own, since
-/// git names an object by its bytes and the run's bytes differ by tree. Two
-/// trees making one new name apart is coherence finding 53 (MODEL.md), open.
-fn own_name(w: &World, c: &Client) -> String {
-    match c {
-        Client::Fork(f) | Client::Outside(f) => w.forks[f].writer.clone(),
-        Client::Root(_) => "m".into(),
-    }
-}
-
 /// The file identity at `p` in `c`'s view.
 fn file_at(w: &World, c: &Client, p: &str) -> Option<&'static str> {
     PATHS
@@ -2653,26 +2643,23 @@ fn nested(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
                 let tmp = format!("r/.git/objects/ab/tmp_obj_{}", k.next_name);
                 k.next_name += 1;
                 let obj = OBJECTS[k.rng.below(OBJECTS.len())];
-                let to = format!("r/.git/objects/ab/{}{obj}", own_name(w, &c));
+                let to = format!("r/.git/objects/ab/{obj}");
                 tally.git_objects +=
                     usize::from(k.git_write(w, &c, &tmp, &to, false, tally).map_err(e)?);
             }
             2 => {
-                let to = format!("r/.git/refs/heads/{}", own_name(w, &c));
+                let to = "r/.git/refs/heads/main".to_string();
                 tally.git_refs += usize::from(
                     k.git_write(w, &c, &format!("{to}.lock"), &to, true, tally)
                         .map_err(e)?,
                 );
             }
             3 => {
-                // Only the root makes the index; a fork replaces the one it has.
                 let to = "r/.git/index";
-                if matches!(c, Client::Root(_)) || file_at(w, &c, to).is_some() {
-                    tally.git_index_swaps += usize::from(
-                        k.git_write(w, &c, &format!("{to}.lock"), to, true, tally)
-                            .map_err(e)?,
-                    );
-                }
+                tally.git_index_swaps += usize::from(
+                    k.git_write(w, &c, &format!("{to}.lock"), to, true, tally)
+                        .map_err(e)?,
+                );
             }
             4 | 5 => {
                 // The index or a ref rewritten in place.
@@ -2998,4 +2985,74 @@ fn random_interleavings_git_merge_base() {
         merge: MergeRule::GitMergeBase,
         ..Policies::default()
     });
+}
+
+/// Finding 53, decided (the owner, 2026-12-04, asked whether a fork sees its own
+/// commit: "ok"; MODEL.md, rule 17): the fork and the root each write
+/// `refs/heads/main` as git does, through `main.lock` renamed onto it. The
+/// root takes the fork's create and write of the lock, which carry nothing
+/// (R17.4), and the fork syncs before the root takes its rename: the fork goes
+/// on showing its own ref, its own bytes, and the root's is hidden from it while
+/// they clash. Its rename then loses to the root's ref (R11.2), and the next sync
+/// shows the root's.
+#[test]
+fn f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands() {
+    let mut w = Checked::new(Policies::default(), TreeNames::new());
+    let m1 = Client::Root("m1".into());
+    for d in NESTED_DIRS {
+        w.mkdir(&m1, d, Meta::dir(0o755, 0, 0));
+    }
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    let (lock, main) = ("r/.git/refs/heads/main.lock", "r/.git/refs/heads/main");
+    for (who, bytes) in [(&c, "fork\n"), (&m1, "root\n")] {
+        let h = w.create(who, lock).expect("an unborn identity left");
+        w.write(h, Write::Append(bytes.into()));
+        w.close(h);
+        w.rename(who, lock, main);
+    }
+    let step = |w: &mut Checked, s: Step| {
+        w.note_step(&s);
+        if let Err(e) = w.step_checked(&s).and_then(|_| w.check()) {
+            panic!("{e}\nlog:\n  {}", w.log.join("\n  "));
+        }
+    };
+    let at = |w: &Checked, t: TreeId| {
+        w.shown().trees[&t]
+            .get(main)
+            .map(|b| String::from_utf8(b.clone()).expect("ASCII"))
+    };
+    // The fork's three landings: the lock's create, its write, its rename.
+    assert_eq!(w.queue(TreeId::ROOT).len(), 3);
+    step(&mut w, Step::Next(TreeId::ROOT));
+    step(&mut w, Step::Next(TreeId::ROOT));
+    let mut synced = 0;
+    while !w.queue(f).is_empty() {
+        step(&mut w, Step::Next(f));
+        synced += 1;
+        assert_eq!(
+            at(&w, f).as_deref(),
+            Some("fork\n"),
+            "its own, until its rename lands"
+        );
+        assert_eq!(at(&w, TreeId::ROOT).as_deref(), Some("root\n"));
+    }
+    assert!(synced > 0, "the fork synced the root's head");
+    assert_eq!(w.queue(TreeId::ROOT).len(), 1, "the rename has not landed");
+    step(&mut w, Step::Next(TreeId::ROOT));
+    assert!(
+        w.collisions.iter().any(|x| x.by == By::File),
+        "the fork's rename lost to the root's ref: {:?}",
+        w.collisions
+    );
+    while let Some(s) = w.pending().into_iter().next() {
+        step(&mut w, s);
+    }
+    if let Err(e) = w.converged() {
+        panic!("{e}\nlog:\n  {}", w.log.join("\n  "));
+    }
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(at(&w, t).as_deref(), Some("root\n"), "{t:?}");
+        assert_eq!(w.shown().trees[&t].get(lock), None, "{t:?}");
+    }
 }
