@@ -55,7 +55,8 @@ pub(super) struct Staged<T> {
     triggers: mpsc::Receiver<Trigger<T>>,
 }
 
-/// Stages the volume as `launcher` with the operator settings read at boot
+/// Installs the stop on SIGTERM and SIGINT, then stages the volume as
+/// `launcher` with the operator settings read at boot
 /// ([`Domains::stage`]: it recovers it, and never creates one; the lag
 /// gate's overlay limit is set before any view opens; Trees and Clients
 /// are restored on one store), finishes what a kill left of an integrator's
@@ -63,8 +64,10 @@ pub(super) struct Staged<T> {
 /// ([`Domains::finish_integrations`]: a failure is the line `tree
 /// IntegrationFailed: <error>` and never fails the boot), runs the patch
 /// queue as `by` (`crate::patch_cmd::at_boot`, which never fails the boot
-/// either), then installs the stop on SIGTERM and SIGINT. `Err` holds the exit status of a refusal:
-/// busy (75) or another format (1).
+/// either). A stop while it boots waits in the channel for the loop, so
+/// the boot ends and the volume drains, never killed by the signal's
+/// default. `Err` holds the exit status of a refusal: busy (75) or another
+/// format (1).
 ///
 /// # Errors
 ///
@@ -75,6 +78,8 @@ pub(super) fn stage<T: Send + 'static>(
     by: &IntegratorCap,
     settings: &OperatorSettings,
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
+    let (sender, triggers) = mpsc::channel();
+    stop_on_signals(sender.clone())?;
     let mut domains = match Domains::stage(state, launcher, settings) {
         Ok(domains) => domains,
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(Err(busy())),
@@ -88,8 +93,6 @@ pub(super) fn stage<T: Send + 'static>(
         eprintln!("tree IntegrationFailed: {e}");
     }
     let patches = crate::patch_cmd::at_boot(&mut domains, by, state, settings);
-    let (sender, triggers) = mpsc::channel();
-    stop_on_signals(sender.clone())?;
     Ok(Ok(Staged {
         domains,
         patches,
@@ -99,8 +102,8 @@ pub(super) fn stage<T: Send + 'static>(
 }
 
 /// Sends a [`Trigger::Stop`] at each SIGTERM or SIGINT, from a thread of its
-/// own: installed once the volume is staged and its domains restored, so a
-/// signal while it boots waits in the channel for the loop.
+/// own: installed before the volume is staged, so a signal while it boots
+/// waits in the channel for the loop.
 fn stop_on_signals<T: Send + 'static>(sender: mpsc::Sender<Trigger<T>>) -> Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGINT]).context("installing signal handlers")?;
     std::thread::Builder::new()
