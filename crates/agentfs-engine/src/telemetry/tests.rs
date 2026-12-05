@@ -132,3 +132,45 @@ fn unverified_saves_are_observed_by_verdict_zeros_included() {
     assert_eq!(point("unresolved"), Some(2));
     assert_eq!(point("mismatch_confirmed"), Some(1));
 }
+
+/// Both take figures are observed at every collection, zeros included, read
+/// from the counts as they are then.
+#[test]
+fn failed_takes_are_observed_zero_included() {
+    let metrics = MetricReader::new();
+    let counts = Arc::new(std::sync::Mutex::new(TakeFailureCounts::default()));
+    let read = Arc::clone(&counts);
+    let gauge: Arc<dyn Fn() -> TakeFailureCounts + Send + Sync> =
+        Arc::new(move || *read.lock().unwrap());
+    observe_takes(&metrics.meter(scope()), Arc::downgrade(&gauge));
+    assert_eq!(metrics.gauge_u64(names::TAKES_FAILING, &[]), Some(0));
+    assert_eq!(metrics.sum(names::TAKES_FAILED, &[]), Some(0));
+    *counts.lock().unwrap() = TakeFailureCounts {
+        failing: 1,
+        failed: 3,
+    };
+    assert_eq!(metrics.gauge_u64(names::TAKES_FAILING, &[]), Some(1));
+    assert_eq!(metrics.sum(names::TAKES_FAILED, &[]), Some(3));
+}
+
+/// The three patch gauges are observed at every collection, zeros
+/// included, read from the counts as they are then.
+#[test]
+fn the_patch_queue_is_observed_zero_included() {
+    let metrics = MetricReader::new();
+    let counts = Arc::new(std::sync::Mutex::new(QueueCounts::default()));
+    let read = Arc::clone(&counts);
+    let gauge: Arc<dyn Fn() -> QueueCounts + Send + Sync> = Arc::new(move || *read.lock().unwrap());
+    observe_patches(&metrics.meter(scope()), Arc::downgrade(&gauge));
+    assert_eq!(metrics.gauge_u64(names::PATCH_QUEUE_DEPTH, &[]), Some(0));
+    assert_eq!(metrics.gauge_u64(names::PATCH_HELD, &[]), Some(0));
+    assert_eq!(metrics.gauge_u64(names::PATCH_BLOCKED, &[]), Some(0));
+    *counts.lock().unwrap() = QueueCounts {
+        queued: 3,
+        held: 1,
+        blocked: true,
+    };
+    assert_eq!(metrics.gauge_u64(names::PATCH_QUEUE_DEPTH, &[]), Some(3));
+    assert_eq!(metrics.gauge_u64(names::PATCH_HELD, &[]), Some(1));
+    assert_eq!(metrics.gauge_u64(names::PATCH_BLOCKED, &[]), Some(1));
+}

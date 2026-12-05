@@ -66,8 +66,7 @@ course. The front re-exports neither agentfs-core nor agentfs-fuse until M9.
   and its rank `umbrella` then uses `filesystem`. That is why no rank uses `umbrella` (a rank using it under
   `filesystem` would then be a cycle) and why it is listed after `kubernetes`. The deletion also ends:
   - the tree path's two reads of the recording engine at launch: `crates/agentfs-cli/src/otel.rs` builds core's
-    `telemetry::Telemetry` (with `OtelAlarmLog`) at every `otel::init`, a tree mount's included, so a tree process's
-    meter also carries the recording engine's `agentfs.nested.gitdir_heuristic`; and `daemon.rs` names core's
+    `telemetry::Telemetry` (with `OtelAlarmLog`) at every `otel::init`, a tree mount's included; and `daemon.rs` names core's
     `service::Stop` in `Daemon::watch`, the recording mount's (a tree mount's hold uses `start` and `wait` only);
   - the binary-local `otel::Identity`, which replaces core's `identity::Context` there;
   - agentfs-repo's `NOT_REEXPORTED` exception for agentfs-core, and `ci/check-deps.sh`'s refusal of the recording

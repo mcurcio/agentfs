@@ -23,7 +23,7 @@ use agentfs_contracts::pod::{PodContext, WriterAt};
 use agentfs_contracts::ports::{SessionAuthority, SessionBinder};
 use agentfs_engine::session::{Sessions, TreeSession};
 use agentfs_engine::tree_actor::{
-    Closing, PathStep, Recording, RenameMode, SaveToDecide, Saved, Took,
+    Closing, Error, PathStep, Recording, RenameMode, SaveToDecide, Saved, Took,
 };
 use trees::{ATTRS, fanned, identity, rowless_fork, writer};
 
@@ -525,6 +525,60 @@ fn a_client_end_saves_its_open_after_a_save_in_flight() {
     let subjects = root_subjects(tmp.path());
     assert!(subjects[0].contains(" by b"), "{subjects:?}");
     assert!(subjects[1].contains(" by a"), "{subjects:?}");
+}
+
+/// A RELEASE that reaches a view after its client's end (the kernel sends
+/// it late, as at a mount's stop) finds its open already saved by that
+/// end: nothing is left to do, so it answers unchanged, never NotFound,
+/// and saves nothing twice.
+#[test]
+fn a_release_after_the_client_end_finds_its_open_saved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rec, mut sessions) = serve(tmp.path());
+    let (a_id, a) = bound(&mut sessions, "a");
+    save(&a, "f", b"0000");
+    save(&a, "g", b"0000");
+    let late = written(&a, "f", 0, b"AAAA");
+    let synced = written(&a, "g", 0, b"GGGG");
+    sessions.unbind(a_id);
+    assert_eq!(read(&rec, ROOT, "f"), b"AAAA", "the end saved the open");
+    let begun = a.start_close(late).unwrap();
+    assert!(
+        matches!(begun, Closing::Saved(Saved::Unchanged)),
+        "a late release has nothing to save"
+    );
+    assert_eq!(a.close(synced).unwrap(), Saved::Unchanged);
+    rec.settle().unwrap();
+    let subjects = root_subjects(tmp.path());
+    // The root's commit, each file's create and first save, then the end's
+    // save of each: the late releases add none.
+    assert_eq!(subjects.len(), 7, "{subjects:?}");
+    assert_eq!(read(&rec, ROOT, "g"), b"GGGG");
+}
+
+/// A session still bound answers `NotFound` for a handle it does not own,
+/// another client's open or one never made, at both halves of a RELEASE:
+/// only an unbound session's late release is answered unchanged.
+#[test]
+fn a_bound_sessions_release_of_a_handle_it_does_not_own_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rec, mut sessions) = serve(tmp.path());
+    let a = client(&mut sessions, "a");
+    let b = client(&mut sessions, "b");
+    save(&a, "f", b"0000");
+    let others = written(&b, "f", 0, b"BBBB");
+    for handle in [others, u64::MAX] {
+        assert!(
+            matches!(a.start_close(handle), Err(Error::NotFound)),
+            "start_close of {handle}"
+        );
+        assert!(
+            matches!(a.close(handle), Err(Error::NotFound)),
+            "close of {handle}"
+        );
+    }
+    b.close(others).unwrap();
+    assert_eq!(read(&rec, ROOT, "f"), b"BBBB");
 }
 
 /// A failed save of a file is never saved ahead of an earlier-begun save

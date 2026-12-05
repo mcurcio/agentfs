@@ -516,3 +516,143 @@ fn finding_51_a_sync_after_a_lost_save_fast_forwards() {
     assert_eq!(w.take_next(TreeId::new(1)).unwrap(), Took::Waiting);
     passes(&w);
 }
+
+/// Rule 16 on the library: a rollback transaction's point at its journal's
+/// unlink, a WAL commit's at its fsync, another writer's point first, and a
+/// crash with a hot journal, whose restart records the journal beside its
+/// database. Each group compared after every call, model and library.
+#[test]
+fn group_points_replay_the_same_on_the_library() {
+    let mut w = world();
+    let m2 = Client::Root("m2".into());
+    let db = w.open_member(&m1(), "q.db");
+    let j = w.open_member(&m1(), "q.db-journal");
+    w.member_write(j, 0, b"old");
+    w.member_fsync(j);
+    w.member_write(db, 0, b"new1");
+    w.member_fsync(db);
+    w.close_member(j);
+    w.unlink_member(&m1(), "q.db-journal");
+    let other = w.open_member(&m2, "q.db");
+    w.member_write(other, 4, b"m2");
+    w.close_member(other);
+    let r = w.open_member(&m1(), "r.db");
+    let wal = w.open_member(&m1(), "r.db-wal");
+    w.member_write(wal, 0, b"frame");
+    w.member_fsync(wal);
+    assert!(w.rename_member(&m1(), "r.db-wal", "a").is_err(), "EXDEV");
+    // Changed since its point, so the recovery records r.db too: a group
+    // unchanged at a recovery is `an_unchanged_group_at_recovery_commits_nothing`'s.
+    w.member_write(wal, 5, b"+");
+    let j = w.open_member(&m1(), "q.db-journal");
+    w.member_write(j, 0, b"hot");
+    w.member_fsync(j);
+    w.member_write(db, 0, b"half");
+    World::crash(&mut w);
+    let _ = r;
+    let calls = w
+        .trace()
+        .iter()
+        .filter(|r| matches!(r.call, RecordedCall::Group(_)))
+        .count();
+    assert!(calls > 10, "group calls are recorded: {calls}");
+    passes(&w);
+}
+
+/// Rule 16's one writer a point (R16.1): an unlink by another writer than
+/// the writer of the group's change since its last point points that
+/// change first, holding the member it removes; a rename the same. Model
+/// and library compared after every call.
+#[test]
+fn an_unlink_or_a_rename_by_another_writer_points_first() {
+    let mut w = world();
+    let m2 = Client::Root("m2".into());
+    let db = w.open_member(&m1(), "q.db");
+    let wal = w.open_member(&m1(), "q.db-wal");
+    w.member_write(wal, 0, b"frame");
+    w.close_member(wal);
+    w.member_write(db, 0, b"page");
+    w.unlink_member(&m2, "q.db-wal");
+    w.member_write(db, 4, b"more");
+    w.rename_member(&m2, "q.db", "q.db-journal").unwrap();
+    w.close_member(db);
+    passes(&w);
+}
+
+/// Rule 16's recovery (8c): a recovery commits a point of a group only if
+/// its members differ from what history holds of it (R8.2), so a group
+/// unchanged since its last point keeps that point and its writer; a group
+/// written since is recorded whole, named by the volume. Model and library
+/// compared after every call.
+#[test]
+fn an_unchanged_group_at_recovery_commits_nothing() {
+    let mut w = world();
+    let db = w.open_member(&m1(), "q.db");
+    w.member_write(db, 0, b"one");
+    w.member_fsync(db);
+    let r = w.open_member(&m1(), "r.db");
+    w.member_write(r, 0, b"two");
+    w.member_fsync(r);
+    w.member_write(r, 3, b"+");
+    World::crash(&mut w);
+    passes(&w);
+}
+
+/// Rule 3e on a group: a member renamed from one group into another, on
+/// the model and on the library, each group compared after every call.
+/// The compare reads what each tree shows, which two commits would show
+/// too; that the library makes one step of both is
+/// `a_rename_between_two_groups_makes_one_point_of_both`'s
+/// (crates/agentfs-engine/tests/it/tree_groups.rs).
+#[test]
+fn a_rename_across_two_groups_is_one_point_on_the_library() {
+    let mut w = world();
+    let q = w.open_member(&m1(), "q.db");
+    w.member_write(q, 0, b"q");
+    let wal = w.open_member(&m1(), "q.db-wal");
+    w.member_write(wal, 0, b"frame");
+    w.member_fsync(wal);
+    w.close_member(wal);
+    w.close_member(q);
+    let r = w.open_member(&m1(), "r.db");
+    w.member_write(r, 0, b"r");
+    w.close_member(r);
+    w.rename_member(&m1(), "q.db-wal", "r.db-wal").unwrap();
+    passes(&w);
+}
+
+/// A group trace replays on a mount only when each tree's group calls are
+/// one writer's: a view writes as its one client, so the model's point before
+/// another writer's change has no counterpart there. The one writer is what a
+/// mount's points read as.
+#[test]
+fn a_group_trace_is_mountable_with_one_writer_a_tree() {
+    let mut w = world();
+    let db = w.open_member(&m1(), "q.db");
+    w.member_write(db, 0, b"one");
+    w.close_member(db);
+    let one = w.trace().to_vec();
+    assert!(agentfs_conformance::mountable(&one));
+    assert_eq!(
+        agentfs_conformance::group_writers(&one),
+        std::collections::BTreeMap::from([(TreeId::ROOT, "m1".to_owned())])
+    );
+    let other = w.open_member(&Client::Root("m2".into()), "q.db");
+    w.member_write(other, 0, b"two");
+    w.close_member(other);
+    assert!(!agentfs_conformance::mountable(w.trace()));
+}
+
+/// A member renamed within its group with nothing written since the last
+/// point: the rename's point copies it whole, as its pieces are kept by
+/// path (it held none at its new name before).
+#[test]
+fn a_member_renamed_with_nothing_written_keeps_its_bytes() {
+    let mut w = world();
+    let db = w.open_member(&m1(), "q.db");
+    w.member_write(db, 0, b"page");
+    w.member_fsync(db);
+    w.rename_member(&m1(), "q.db", "q.db-journal").unwrap();
+    w.close_member(db);
+    passes(&w);
+}

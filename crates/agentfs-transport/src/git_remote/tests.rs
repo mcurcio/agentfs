@@ -257,16 +257,61 @@ fn an_unreachable_remote_is_a_failure() {
 }
 
 #[test]
+fn stale_locks_are_cleared_only_under_the_prefix_of_a_local_remote() {
+    let p = pair();
+    let a = commit(&p.store, None, "a");
+    let mut git = GitRemote::bind(
+        &p.store_path,
+        &p.remote_path.with_extension("scratch"),
+        &spec(&format!("file://{}", p.remote_path.display())),
+    )
+    .unwrap();
+    git.push(&[ff(root_ref(), a)]).unwrap();
+    let plant = |name: &str| {
+        let lock = p.remote_path.join(name);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        lock
+    };
+    let ours = [
+        "refs/agentfs/vol/v0/root.lock",
+        "refs/agentfs/vol/v0/rows/clients/root.lock",
+        "refs/notes/agentfs/vol/v0/verify.lock",
+    ];
+    for name in ours {
+        plant(name);
+    }
+    let theirs = [
+        plant("refs/agentfs/other/v0/root.lock"),
+        plant("refs/heads/main.lock"),
+        plant("packed-refs.lock"),
+    ];
+    let cleared = git.clear_stale_locks(&prefix());
+    let mut removed = cleared.removed.clone();
+    removed.sort();
+    assert_eq!(removed, ours.map(str::to_owned));
+    assert!(cleared.not_removed.is_empty(), "{:?}", cleared.not_removed);
+    for lock in theirs {
+        assert!(lock.exists(), "{lock:?}");
+    }
+    assert_eq!(remote_ref(&p.remote_path, root_ref().as_str()), Some(a));
+    assert!(git.clear_stale_locks(&prefix()).removed.is_empty());
+    // A network remote has none to clear.
+    let http = GitRemote::bind(&p.store_path, &p.remote_path, &spec("http://h/r.git")).unwrap();
+    assert!(http.clear_stale_locks(&prefix()).removed.is_empty());
+}
+
+#[test]
 fn check_refuses_secrets_in_urls_and_binds_every_transport() {
     for url in [
         "/srv/r.git",
         "file:///srv/r.git",
         "http://git.example/r.git",
-        "https://git.example/r.git",
         "git://host/r.git",
     ] {
         assert_eq!(check(&spec(url)), Ok(()), "{url}");
     }
+    // https binds with its feature (`check_refuses_each_connection_rule`).
     for url in [
         "http://user@git.example/r.git",
         "https://tok@git.example/r.git",
@@ -278,10 +323,10 @@ fn check_refuses_secrets_in_urls_and_binds_every_transport() {
             "{url}"
         );
     }
-    let mut with_files = spec("https://git.example/r.git");
+    let mut with_files = spec("http://git.example/r.git");
     with_files.files.credentials = Some("/run/secrets/origin".into());
     assert_eq!(check(&with_files), Ok(()));
-    let mut proxied = spec("https://git.example/r.git");
+    let mut proxied = spec("http://git.example/r.git");
     proxied.proxy = Some(ProxySpec {
         url: "http://proxy:3128".into(),
         key: "http.proxy".into(),
@@ -346,13 +391,15 @@ fn check_refuses_each_connection_rule() {
         (
             ssh_spec(ssh, &[hosts]),
             ConnectionError::SshNoIdentity {
-                remote: "remote.origin".into(),
+                key: "remote.origin.agentfsSshKey".into(),
+                agent: "remote.origin.agentfsSshAgent".into(),
             },
         ),
         (
             ssh_spec(ssh, &[key, hosts, ("agentfsSshAgent", "/a")]),
             ConnectionError::SshKeyAndAgent {
-                remote: "remote.origin".into(),
+                key: "remote.origin.agentfsSshAgent".into(),
+                ssh_key: "remote.origin.agentfsSshKey".into(),
             },
         ),
         (
@@ -366,7 +413,7 @@ fn check_refuses_each_connection_rule() {
             ),
             ConnectionError::SshPassphraseWithoutKey {
                 key: "remote.origin.agentfsSshKeyPassphrase".into(),
-                remote: "remote.origin".into(),
+                ssh_key: "remote.origin.agentfsSshKey".into(),
             },
         ),
         (
@@ -393,6 +440,20 @@ fn check_refuses_each_connection_rule() {
             key: "remote.origin.pushurl".into()
         })
     );
+    // An https URL needs the `https` feature: without it the remote is
+    // refused at its check, never retried as unreachable.
+    let https = spec("https://h/r.git");
+    if cfg!(feature = "https") {
+        assert_eq!(check(&https), Ok(()));
+    } else {
+        assert_eq!(
+            connection(https),
+            ConnectionError::HttpsUnsupported {
+                key: "remote.origin.url".into()
+            }
+        );
+    }
+    assert_eq!(check(&spec("http://h/r.git")), Ok(()));
     let complete = ssh_spec(ssh, &[key, hosts]);
     if cfg!(feature = "ssh") {
         assert_eq!(check(&complete), Ok(()));

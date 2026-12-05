@@ -65,6 +65,9 @@ thiserror = "2.0.21"
 tiny_http = "0.12.0"
 # serve-git's pre-receive hook reads the pushed (quarantined) objects.
 git2 = { version = "0.21.0", default-features = false }
+# serve-git's scratch repositories, each made under a new name created
+# exclusively and removed when dropped.
+tempfile = "3.27.0"
 
 [dev-dependencies]
 # The engine's test-only surface: the store read by cli_verify.rs and the
@@ -87,7 +90,6 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 # The fake gRPC collector.
 tonic = { version = "0.14", default-features = false, features = ["server", "router"] }
 prost = "0.14"
-tempfile = "3.27.0"
 # A port that refuses connections and that no other test can be handed
 # (agentfs-core/tests/support/closed_port.rs).
 socket2 = "0.6.5"
@@ -105,4 +107,4 @@ otlp-tls = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:rustls-
 # set by AGENTFS_FAILPOINTS. `--version` says `+failpoints`. Never in a
 # release or image. The engine's test-util is for the compaction gate
 # (`launcher::upkeep`).
-failpoints = ["agentfs-core/failpoints", "agentfs-engine/failpoints", "agentfs-engine/test-util", "agentfs-failpoints/failpoints", "agentfs-fuse/failpoints"]
+failpoints = ["agentfs-core/failpoints", "agentfs-engine/failpoints", "agentfs-engine/test-util", "agentfs-failpoints/failpoints", "agentfs-fuse/failpoints", "agentfs-service/failpoints"]

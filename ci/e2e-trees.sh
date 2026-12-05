@@ -53,29 +53,42 @@ start() {
 # The first mount writes its metrics file: trees-untracked.py's early-fork
 # waits on it for the fork to take the root's changes.
 start --metrics-output "$work/metrics.json"
-python3 - "$work/main" "$work/fork" <<'PY'
+python3 - "$work/main" "$work/fork" "$work/metrics.json" "$work/mount.log" <<'PY'
+import importlib.util
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
 
-main, fork_view = map(Path, sys.argv[1:])
+main, fork_view, metrics, mount_log = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location(
+    "figures", Path("ci/trees-figures.py").resolve())
+figures = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(figures)
 
 def saved(path, expected):
     assert path.read_bytes() == expected, (path, expected)
 
 def delivered(path, expected):
-    # Queue delivery is asynchronous; own-tree close assertions above are immediate.
-    until = time.monotonic() + 10
-    while time.monotonic() < until:
-        try:
-            if path.read_bytes() == expected:
-                return
-        except FileNotFoundError:
-            pass
-        time.sleep(0.01)
-    raise AssertionError((path, expected, path.read_bytes()))
+    # Queue delivery is asynchronous; own-tree close assertions above are
+    # immediate. Wait on the mount's metrics, rewritten at each built event,
+    # until every queue is taken and history is built: a failed take fails
+    # here at once, with the metrics.
+    figures.at_rest(str(metrics), 120)
+    assert path.read_bytes() == expected, (path, expected, path.read_bytes())
+
+def orphans():
+    return mount_log.read_text(errors="replace").count("tree OrphanDropped:")
+
+def dropped(before):
+    # A close reaches the view as an asynchronous RELEASE: wait for its
+    # outcome line, so the count is exact before anything else writes.
+    deadline = time.monotonic() + 60
+    while orphans() < before + 1:
+        assert time.monotonic() < deadline, "no OrphanDropped for an old handle"
+        time.sleep(0.05)
+    assert orphans() == before + 1, mount_log.read_text(errors="replace")
 
 for label, root in (("main-", main), ("fork-", fork_view)):
     p = root / (label + "a")
@@ -99,14 +112,18 @@ for label, root in (("main-", main), ("fork-", fork_view)):
     os.replace(tmp, p)
     old.write(b"BAD")
     os.fsync(old.fileno())
+    before = orphans()
     old.close()
+    dropped(before)
     saved(p, b"replacement")
 
     old = p.open("r+b", buffering=0)
     p.unlink()
     p.write_bytes(b"new-object")
     old.write(b"BAD")
+    before = orphans()
     old.close()
+    dropped(before)
     saved(p, b"new-object")
 
     # A rename of the open object follows it, even though its bytes save later.
@@ -169,6 +186,8 @@ for _ in $(seq 1 200); do
 done
 test -f "$work/ack"
 # A database written when the view host dies: the next fork copies it as left.
+# The log exists before the job, so the wait below never greps a missing file.
+: >"$work/writer.log"
 python3 ci/trees-untracked.py writer "$work/main/busy.db" >"$work/writer.log" 2>&1 &
 writer=$!
 for _ in $(seq 1 200); do
@@ -177,7 +196,7 @@ for _ in $(seq 1 200); do
     sleep 0.1
 done
 grep -q writing "$work/writer.log"
-tree_kill_mount "$pid" "$work/mount.log" "$work/main" "$work/fork"
+tree_kill_mount "$pid" "$work/mount.log" "$work/state" "$work/main" "$work/fork"
 pid=
 kill "$client"
 wait "$client" 2>/dev/null || true
@@ -196,7 +215,7 @@ start
 # touch and touch -d set a file's times and build no commit: after a kill and
 # the next init's build, the head has not moved, and the times survive.
 "${as_root[@]}" python3 ci/trees-posix.py touch "$work/main"
-tree_kill_mount "$pid" "$work/mount.log" "$work/main" "$work/fork"
+tree_kill_mount "$pid" "$work/mount.log" "$work/state" "$work/main" "$work/fork"
 pid=
 "$bin" --state "$work/state" init --volume t
 test "$(git --git-dir="$work/state/history.git" rev-parse root)" = "$head"
@@ -214,10 +233,16 @@ fusermount3 -u "$work/main"
 fusermount3 -u "$work/fork"
 tree_wait_exit "$pid"
 pid=
-# Both roots replace and unlink an open object. Check the actual RELEASE
-# outcomes after unmounting, and verify no orphan bytes entered history.
-test "$(grep -c 'tree OrphanDropped:' "$work/mount.log")" -eq 4
-if git --git-dir="$work/state/history.git" log --all -p --format= | grep '^+.*BAD' >/dev/null; then
+# Both roots replace and unlink an open object; the first block counted each
+# one's OrphanDropped as its RELEASE arrived. The count is not taken again
+# here: git in trees-untracked.py's nested repository opens lock files
+# (HEAD.lock, packed-refs.lock, AUTO_MERGE.lock, objects/maintenance.lock,
+# git init's probe file), closes them with no write and unlinks them. The
+# kernel sends RELEASE asynchronously, so when the unlink is handled first the
+# open's object has no name and its empty close is an OrphanDropped too; how
+# many depends on that race. Verify no orphan bytes entered history (outside
+# the keyed files, whose zlib bytes a patch may print as text).
+if git --git-dir="$work/state/history.git" log --all -p --format= -- . ':!keyed-*' | grep '^+.*BAD' >/dev/null; then
     echo "orphan bytes entered history" >&2
     exit 1
 fi

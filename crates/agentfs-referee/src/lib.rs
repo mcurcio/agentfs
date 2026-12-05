@@ -15,6 +15,7 @@
 extern crate alloc;
 
 mod ancestry;
+pub mod crossing;
 mod entries;
 mod names;
 mod placing;
@@ -36,7 +37,9 @@ use serde::{Deserialize, Serialize};
 pub use ancestry::Broken;
 pub use entries::{Cause, Record, with_directories};
 pub use undecided::{Landed, Undecided, ended_files, undecided};
-pub use values::{MergeFileIdentity, NameHistory, NameVersion, NameVersions};
+pub use values::{
+    MergeFileIdentity, NameHistory, NameVersion, NameVersions, Opaque, OpaqueHistory, Value,
+};
 pub use version::{EventNumber, LineVersion, Lines, NotALineVersion, Versions};
 
 /// Why the landing rules could not decide: the history they were given is
@@ -69,11 +72,35 @@ pub struct Snapshot<L = Lines> {
     pub dirs: BTreeMap<String, Meta>,
 }
 
+/// One file as the landing rules read it: its object, its value and its
+/// metadata. Its value is flattened, so a lines file's JSON keeps today's
+/// `"lines": ...` field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File<L = Lines> {
     pub object: u64,
-    pub lines: L,
+    #[serde(flatten)]
+    pub value: Value<L>,
     pub meta: Meta,
+}
+
+impl<L> File<L> {
+    /// The file's line map: [`Error::Format`] for an opaque file, which the
+    /// rules do not decide yet.
+    pub(crate) fn lines(&self) -> Result<&L> {
+        match &self.value {
+            Value::Lines(lines) => Ok(lines),
+            Value::Opaque(_) => Err(Error::Format),
+        }
+    }
+
+    /// The file's line map, to change.
+    #[cfg(test)]
+    pub(crate) fn lines_mut(&mut self) -> &mut L {
+        match &mut self.value {
+            Value::Lines(lines) => lines,
+            Value::Opaque(_) => panic!("an opaque file has no lines"),
+        }
+    }
 }
 
 /// A file's lines one by one, every version with its ancestor: what the rules read.
@@ -83,26 +110,31 @@ pub(crate) type Expanded = agentfs_lines::Expanded<LineVersion>;
 pub(crate) type ByLine = Snapshot<Expanded>;
 
 impl Snapshot {
-    /// The snapshot line by line: a take's cost, its files' line counts.
-    pub(crate) fn by_line(&self) -> ByLine {
-        Snapshot {
+    /// The snapshot line by line: a take's cost, its files' line counts. An
+    /// opaque file stays as it is.
+    pub(crate) fn by_line(&self) -> Result<ByLine> {
+        Ok(Snapshot {
             files: self
                 .files
                 .iter()
                 .map(|(id, f)| {
-                    (
+                    let value = match &f.value {
+                        Value::Lines(lines) => Value::Lines(lines.expand()),
+                        Value::Opaque(opaque) => Value::Opaque(opaque.clone()),
+                    };
+                    Ok((
                         *id,
                         File {
                             object: f.object,
-                            lines: f.lines.expand(),
+                            value,
                             meta: f.meta,
                         },
-                    )
+                    ))
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             names: self.names.clone(),
             dirs: self.dirs.clone(),
-        }
+        })
     }
 }
 
@@ -114,11 +146,15 @@ impl ByLine {
                 .files
                 .into_iter()
                 .map(|(id, f)| {
+                    let value = match f.value {
+                        Value::Lines(lines) => Value::Lines(Lines::from_expanded(&lines)?),
+                        Value::Opaque(opaque) => Value::Opaque(opaque),
+                    };
                     Ok((
                         id,
                         File {
                             object: f.object,
-                            lines: Lines::from_expanded(&f.lines)?,
+                            value,
                             meta: f.meta,
                         },
                     ))
@@ -142,6 +178,11 @@ pub enum Version {
     },
     /// An entry rules 13 and 14 judged: a file's path, or a directory's and a `/`.
     Entry { path: String },
+    /// A member's opaque value: the point that wrote it (R16.2).
+    Opaque {
+        file: MergeFileIdentity,
+        version: EventNumber,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +192,8 @@ pub enum CollisionKind {
     Whole,
     /// Rule 13 or 14: its cause; the collision's `lost` and `winner` are the entry.
     Entry(Cause),
+    /// R16.2: a member's point lost to the upstream's, which neither saw.
+    Opaque,
 }
 
 /// One decision of a landing. In `Agentfs-Collisions` a line or name decision is
@@ -227,17 +270,19 @@ pub type PriorDecisions = BTreeMap<Version, Version>;
 
 /// Rule 3 at the upstream's queue: one change (`incoming`, made on `base`) into the upstream's
 /// head. Verdicts, names (R11.2), placing (R3e.1, R10.4, R10.8), whole (R3e). A transaction's
-/// commit and a landing alike.
+/// commit and a landing alike. What never crosses is taken out of the change first (R17.3,
+/// R17.4, [`crossing`]).
 pub fn land(
     upstream: &Snapshot,
     base: &Snapshot,
     incoming: &Snapshot,
     prior: &PriorDecisions,
 ) -> Result<Decision> {
+    let (base, incoming) = crossing::landing(base, incoming)?;
     let decision = land_by_line(
-        &upstream.by_line(),
-        &base.by_line(),
-        &incoming.by_line(),
+        &upstream.by_line()?,
+        &base.by_line()?,
+        &incoming.by_line()?,
         prior,
     )?;
     Ok(Decision {
@@ -256,6 +301,7 @@ fn land_by_line(
         mut candidates,
         applied_names,
         files,
+        opaque,
     } = verdicts::verdicts(upstream, base, incoming, prior)?;
     names::displace(upstream, base, incoming, &applied_names, &mut candidates)?;
     // Rules 13 and 14: the change's metadata and directories against the upstream's.
@@ -285,17 +331,26 @@ fn land_by_line(
             let file = incoming.files.get(&id).ok_or(Error::Format)?;
             entry.insert(File {
                 object: file.object,
-                lines: Expanded::default(),
+                value: Value::Lines(Expanded::default()),
                 meta: file.meta,
             });
         }
         applied.names.insert(id, name);
     }
+    // R16.2: each member's value that lands, whole.
+    applied.files.extend(opaque);
     let empty = Expanded::default();
     for (id, verdicts) in files {
         let file = incoming.files.get(&id).ok_or(Error::Format)?;
         let theirs = upstream.files.get(&id);
-        let placed = placing::place(theirs.map_or(&empty, |f| &f.lines), &file.lines, &verdicts)?;
+        let placed = placing::place(
+            match theirs {
+                Some(f) => f.lines()?,
+                None => &empty,
+            },
+            file.lines()?,
+            &verdicts,
+        )?;
         for (lost, winner) in placed.joins {
             let lost = Version::Line {
                 file: id,
@@ -315,7 +370,7 @@ fn land_by_line(
             id,
             File {
                 object: theirs.map_or(file.object, |f| f.object),
-                lines: placed.lines,
+                value: Value::Lines(placed.lines),
                 meta: theirs.map_or(file.meta, |f| f.meta),
             },
         );
@@ -333,28 +388,69 @@ pub fn consulted(base: &Snapshot, incoming: &Snapshot) -> Result<BTreeSet<queue:
 
 /// A sync never decides (R3a): the upstream's snapshot with the fork's undecided versions kept
 /// (R3d). Placing over every file either side holds, then names; a live name with no placed file
-/// is [`Error::Format`]. `last_lines` holds the upstream's last lines of each file it ended that
-/// the fork keeps under an undecided name: until the upstream decides, that file reads as any
-/// other (R3a, R3d, finding 44).
+/// is [`Error::Format`]. `last` holds the upstream's last value of each file it ended that the
+/// fork keeps under an undecided name: until the upstream decides, that file reads as any other
+/// (R3a, R3d, finding 44). A member is not placed: a group the fork holds an undecided point of
+/// shows the fork's members, every one and only those (its names kept, the upstream's other
+/// members of it hidden); any other member shows the upstream's value (R16.2). The upstream's
+/// files that never cross are hidden and the fork's kept first (R17.3, R17.4, [`crossing`]).
 pub fn sync(
     upstream: &Snapshot,
     fork: &Snapshot,
     undecided: &Undecided,
-    last_lines: &BTreeMap<MergeFileIdentity, Lines>,
+    last: &BTreeMap<MergeFileIdentity, Value>,
 ) -> Result<Synced> {
-    let (upstream, fork) = (upstream.by_line(), fork.by_line());
-    let last_lines = last_lines
+    let upstream = &crossing::syncing(upstream, fork)?;
+    let kept = kept_groups(upstream, fork, undecided)?;
+    let in_kept = |name: Option<&NameHistory>| -> Result<bool> {
+        Ok(match name {
+            Some(name) => name
+                .path()?
+                .is_some_and(|p| kept.contains(&queue::group(p))),
+            None => false,
+        })
+    };
+    let mut upstream = upstream.clone();
+    let mut own_names = undecided.names.clone();
+    for (id, name) in &fork.names {
+        if in_kept(Some(name))? {
+            own_names.insert((*id, name.head));
+        }
+    }
+    let hidden: Vec<MergeFileIdentity> = upstream
+        .names
         .iter()
-        .map(|(id, lines)| (*id, lines.expand()))
+        .filter(|(id, _)| !fork.names.contains_key(id))
+        .map(|(id, name)| Ok((*id, in_kept(Some(name))?)))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(id, hide)| hide.then_some(id))
+        .collect();
+    for id in hidden {
+        upstream.names.remove(&id);
+        upstream.files.remove(&id);
+    }
+    let (upstream, fork) = (upstream.by_line()?, fork.by_line()?);
+    let last_lines = last
+        .iter()
+        .filter_map(|(id, value)| match value {
+            Value::Lines(lines) => Some((*id, lines.expand())),
+            Value::Opaque(_) => None,
+        })
         .collect();
     let mut placed = placing::sync_files(
-        &upstream,
-        &fork,
+        &lines_only(&upstream),
+        &lines_only(&fork),
         &undecided.lines,
         &undecided.metas,
         &last_lines,
     )?;
-    let mut names = names::sync_names(&upstream, &fork, &undecided.names)?;
+    for (id, file) in sync_members(&upstream, &fork, &undecided.metas, |id| {
+        in_kept(fork.names.get(&id))
+    })? {
+        placed.insert(id, file);
+    }
+    let mut names = names::sync_names(&upstream, &fork, &own_names)?;
     let mut files = BTreeMap::new();
     for (id, name) in &names {
         if !name.is_ended()? {
@@ -368,6 +464,116 @@ pub fn sync(
     })
 }
 
+/// The groups whose members' values a sync keeps as the fork holds them: each of a member with
+/// an undecided point (R16.2), by its lock key.
+fn kept_groups(
+    upstream: &Snapshot,
+    fork: &Snapshot,
+    undecided: &Undecided,
+) -> Result<BTreeSet<queue::Key>> {
+    let mut kept = BTreeSet::new();
+    for id in undecided.opaque.keys() {
+        let path = fork
+            .names
+            .get(id)
+            .ok_or(Error::Format)?
+            .path()?
+            .ok_or(Error::Format)?;
+        kept.insert(queue::group(path));
+    }
+    // A point that removed members is undecided by their ended names: its group is kept too
+    // (G6: an undecided removal keeps the group absent). A member the upstream still holds.
+    for (id, _) in &undecided.names {
+        let Some(name) = fork.names.get(id) else {
+            continue;
+        };
+        let member = upstream
+            .files
+            .get(id)
+            .is_some_and(|file| matches!(file.value, Value::Opaque(_)));
+        if fork.files.contains_key(id) || !member {
+            continue;
+        }
+        if let Some(path) = last_path(name)? {
+            kept.insert(queue::group(path));
+        }
+    }
+    Ok(kept)
+}
+
+/// The last path a name had before it ended.
+fn last_path(name: &NameHistory) -> Result<Option<&str>> {
+    let mut at = Some(name.head);
+    while let Some(event) = at {
+        let version = name.versions.get(&event).ok_or(Error::Format)?;
+        if let Some(path) = &version.path {
+            return Ok(Some(path));
+        }
+        at = version.over;
+    }
+    Ok(None)
+}
+
+/// A snapshot without its members: what placing reads.
+fn lines_only(snapshot: &ByLine) -> ByLine {
+    Snapshot {
+        files: snapshot
+            .files
+            .iter()
+            .filter(|(_, file)| matches!(file.value, Value::Lines(_)))
+            .map(|(id, file)| (*id, file.clone()))
+            .collect(),
+        names: snapshot.names.clone(),
+        dirs: snapshot.dirs.clone(),
+    }
+}
+
+/// Each member either side holds, as a sync shows it: the fork's where its group is kept
+/// (`kept`), else the upstream's value on the fork's object, or the fork's own where the
+/// upstream has none. Metadata as a lines file's (rule 13).
+fn sync_members(
+    upstream: &ByLine,
+    fork: &ByLine,
+    own_meta: &BTreeSet<MergeFileIdentity>,
+    kept: impl Fn(MergeFileIdentity) -> Result<bool>,
+) -> Result<BTreeMap<MergeFileIdentity, File<Expanded>>> {
+    let is_member = |file: &&File<Expanded>| matches!(file.value, Value::Opaque(_));
+    let ids: BTreeSet<_> = upstream
+        .files
+        .iter()
+        .chain(fork.files.iter())
+        .filter(|(_, file)| is_member(file))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut out = BTreeMap::new();
+    for id in ids {
+        let file = match (upstream.files.get(&id), fork.files.get(&id)) {
+            (_, Some(own)) if kept(id)? => own.clone(),
+            (Some(theirs), Some(own)) => File {
+                object: own.object,
+                value: theirs.value.clone(),
+                meta: if own_meta.contains(&id) {
+                    own.meta
+                } else {
+                    theirs.meta
+                },
+            },
+            (Some(theirs), None) => File {
+                object: fork
+                    .names
+                    .get(&id)
+                    .map_or(theirs.object, |ended| ended.head.object()),
+                value: theirs.value.clone(),
+                meta: theirs.meta,
+            },
+            (None, Some(own)) => own.clone(),
+            (None, None) => return Err(Error::Format),
+        };
+        out.insert(id, file);
+    }
+    Ok(out)
+}
+
 /// A sync's result: the fork's snapshot, and the first entry it left out because the
 /// rules do not decide it ([`entries::sync`]).
 pub struct Synced {
@@ -376,7 +582,8 @@ pub struct Synced {
 }
 
 /// A step's lock keys (R9, R9.1): every file whose name head, lines or metadata differ, and each
-/// path it had or has; every directory added, removed or changed.
+/// path it had or has; every directory added, removed or changed. A member's change is its
+/// group's key alone, for each path it had or has ([`queue::group`], R16.3): a group is one lock.
 pub fn touches(before: &Snapshot, after: &Snapshot) -> BTreeSet<queue::Key> {
     let ids: BTreeSet<_> = before
         .names
@@ -391,9 +598,22 @@ pub fn touches(before: &Snapshot, after: &Snapshot) -> BTreeSet<queue::Key> {
         let old = before.names.get(&id);
         let new = after.names.get(&id);
         if old.map(|h| h.head) == new.map(|h| h.head)
-            && before.files.get(&id).map(|file| (&file.lines, file.meta))
-                == after.files.get(&id).map(|file| (&file.lines, file.meta))
+            && before.files.get(&id).map(|file| (&file.value, file.meta))
+                == after.files.get(&id).map(|file| (&file.value, file.meta))
         {
+            continue;
+        }
+        let member = before
+            .files
+            .get(&id)
+            .or_else(|| after.files.get(&id))
+            .is_some_and(|file| matches!(file.value, Value::Opaque(_)));
+        if member {
+            for history in [old, new].into_iter().flatten() {
+                if let Ok(Some(path)) = history.path() {
+                    keys.insert(queue::group(path));
+                }
+            }
             continue;
         }
         keys.insert(queue::Key::File(id));
@@ -532,14 +752,282 @@ mod tests {
             key,
             File {
                 object: id,
-                lines,
+                value: Value::Lines(lines),
                 meta: TEST_FILE,
             },
         );
     }
     fn edit(snapshot: &mut Snapshot, id: u64, bytes: &[u8], seq: u64) {
         let file = snapshot.files.get_mut(&MergeFileIdentity(id)).unwrap();
-        file.lines = test_bytes::save(&file.lines, bytes, seq);
+        let saved = test_bytes::save(file.lines().unwrap(), bytes, seq);
+        *file.lines_mut() = saved;
+    }
+    /// A member at `path` whose value is the point `version`, written over `over`.
+    fn member(snapshot: &mut Snapshot, id: u64, path: &str, version: u64, over: Option<u64>) {
+        let key = MergeFileIdentity(id);
+        snapshot
+            .names
+            .entry(key)
+            .or_insert_with(|| NameHistory::created(EventNumber::new(id), path.into()));
+        let opaque = match (snapshot.files.get(&key), over) {
+            (
+                Some(File {
+                    value: Value::Opaque(old),
+                    ..
+                }),
+                Some(over),
+            ) => {
+                assert_eq!(old.version, EventNumber::new(over));
+                old.written_over(EventNumber::new(version))
+            }
+            _ => Opaque::first(EventNumber::new(version)),
+        };
+        snapshot.files.insert(
+            key,
+            File {
+                object: id,
+                value: Value::Opaque(opaque),
+                meta: TEST_FILE,
+            },
+        );
+    }
+
+    /// A point of a group: every member present written at `version`.
+    fn point(snapshot: &mut Snapshot, ids: &[u64], version: u64) {
+        for id in ids {
+            let key = MergeFileIdentity(*id);
+            let Some(File {
+                value: Value::Opaque(old),
+                ..
+            }) = snapshot.files.get(&key)
+            else {
+                panic!("no member {id}");
+            };
+            let over = old.version.get();
+            let path = snapshot.names[&key].path().unwrap().unwrap().to_owned();
+            member(snapshot, *id, &path, version, Some(over));
+        }
+    }
+
+    /// A group `x.db` (1) and `x.db-wal` (2) at point 10, beside a lines file (3).
+    fn grouped() -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        member(&mut snapshot, 1, "x.db", 10, None);
+        member(&mut snapshot, 2, "x.db-wal", 10, None);
+        file(&mut snapshot, 3, "notes", b"one\n");
+        snapshot
+    }
+
+    fn opaque_of(snapshot: &Snapshot, id: u64) -> EventNumber {
+        match &snapshot.files[&MergeFileIdentity(id)].value {
+            Value::Opaque(opaque) => opaque.version,
+            Value::Lines(_) => panic!("{id} is no member"),
+        }
+    }
+
+    /// R16.2: a fork's point lands whole over an upstream whose group is
+    /// the one it was written over, a new member and all.
+    #[test]
+    fn a_forks_point_lands_whole_over_an_unchanged_group() {
+        let base = grouped();
+        let mut fork = base.clone();
+        point(&mut fork, &[1, 2], 20);
+        member(&mut fork, 4, "x.db-journal", 20, None);
+        let decision = judge(&base, &base, &fork, &PriorDecisions::new()).unwrap();
+        assert!(decision.collisions.is_empty());
+        for id in [1, 2, 4] {
+            assert_eq!(opaque_of(&decision.snapshot, id), EventNumber::new(20));
+        }
+        // The upstream already holding it, or a later point over it: dropped.
+        let decision = judge(&fork, &base, &fork, &PriorDecisions::new()).unwrap();
+        assert!(decision.collisions.is_empty());
+        assert_eq!(opaque_of(&decision.snapshot, 1), EventNumber::new(20));
+    }
+
+    /// R16.2: both changed the group without seeing each other: the
+    /// upstream's wins whole, every member of the fork's point recorded
+    /// lost; the fork's line edit in the same change loses with it (3e).
+    #[test]
+    fn both_changed_the_upstreams_group_wins_whole() {
+        let base = grouped();
+        let mut upstream = base.clone();
+        point(&mut upstream, &[1, 2], 15);
+        let mut fork = base.clone();
+        point(&mut fork, &[1], 20);
+        member(&mut fork, 2, "x.db-wal", 20, Some(10));
+        edit(&mut fork, 3, b"two\n", 20);
+        let decision = judge(&upstream, &base, &fork, &PriorDecisions::new()).unwrap();
+        assert_eq!(opaque_of(&decision.snapshot, 1), EventNumber::new(15));
+        assert_eq!(opaque_of(&decision.snapshot, 2), EventNumber::new(15));
+        assert_eq!(
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(3)]
+                    .lines()
+                    .unwrap()
+            ),
+            b"one\n"
+        );
+        let opaque: Vec<_> = decision
+            .collisions
+            .iter()
+            .filter(|c| c.kind == CollisionKind::Opaque)
+            .map(|c| (c.lost.clone(), c.winner.clone()))
+            .collect();
+        let v = |file, version| Version::Opaque {
+            file: MergeFileIdentity(file),
+            version: EventNumber::new(version),
+        };
+        assert_eq!(opaque, vec![(v(1, 20), v(1, 15)), (v(2, 20), v(2, 15))]);
+        // A collision's stored text names the member's version.
+        let text =
+            serde_json::to_string(&decision.collisions[decision.collisions.len() - 1]).unwrap();
+        assert_eq!(
+            text,
+            r#"{"lost":{"Opaque":{"file":2,"version":20}},"winner":{"Opaque":{"file":2,"version":15}},"kind":"Opaque"}"#
+        );
+    }
+
+    /// Rule 3e for groups (rule16-fix M6): one change holding the points of
+    /// two groups lands or loses whole; one group's loss keeps the other's
+    /// point out too.
+    #[test]
+    fn a_change_holding_two_groups_lands_or_loses_whole() {
+        let mut base = grouped();
+        member(&mut base, 5, "y.db", 11, None);
+        let mut fork = base.clone();
+        point(&mut fork, &[1, 2, 5], 20);
+        let landed = judge(&base, &base, &fork, &PriorDecisions::new()).unwrap();
+        assert!(landed.collisions.is_empty());
+        assert_eq!(opaque_of(&landed.snapshot, 5), EventNumber::new(20));
+        let mut upstream = base.clone();
+        point(&mut upstream, &[5], 15);
+        let lost = judge(&upstream, &base, &fork, &PriorDecisions::new()).unwrap();
+        assert_eq!(opaque_of(&lost.snapshot, 1), EventNumber::new(10));
+        assert_eq!(opaque_of(&lost.snapshot, 5), EventNumber::new(15));
+        assert_eq!(lost.collisions.len(), 3);
+    }
+
+    /// A member's removal or edit against the other side's change it never
+    /// saw loses: the fork's point that ended a member the upstream wrote
+    /// again, and a fork's point of a member the upstream ended.
+    #[test]
+    fn a_members_removal_against_an_unseen_point_loses() {
+        let base = grouped();
+        let mut upstream = base.clone();
+        point(&mut upstream, &[1, 2], 15);
+        let mut fork = base.clone();
+        point(&mut fork, &[1], 20);
+        unlink(&mut fork, 2, 20, None);
+        let decision = judge(&upstream, &base, &fork, &PriorDecisions::new()).unwrap();
+        assert!(decision.snapshot.files.contains_key(&MergeFileIdentity(2)));
+        assert!(
+            decision
+                .collisions
+                .iter()
+                .any(|c| c.kind == CollisionKind::Opaque)
+        );
+
+        let mut upstream = base.clone();
+        point(&mut upstream, &[1], 15);
+        unlink(&mut upstream, 2, 15, None);
+        let mut fork = base.clone();
+        point(&mut fork, &[1, 2], 20);
+        let decision = judge(&upstream, &base, &fork, &PriorDecisions::new()).unwrap();
+        assert!(!decision.snapshot.files.contains_key(&MergeFileIdentity(2)));
+        assert!(!decision.collisions.is_empty());
+    }
+
+    /// R16.3: a member's change is its group's key alone, for every member
+    /// and path, never a per-file key; a lines file keeps its own.
+    #[test]
+    fn a_members_change_touches_its_group_alone() {
+        let base = grouped();
+        let mut after = base.clone();
+        point(&mut after, &[2], 20);
+        assert_eq!(
+            touches(&base, &after),
+            [queue::Key::Group("x.db".into())].into_iter().collect()
+        );
+        member(&mut after, 4, "x.db-journal", 20, None);
+        edit(&mut after, 3, b"two\n", 20);
+        assert_eq!(
+            touches(&base, &after),
+            [
+                queue::Key::File(MergeFileIdentity(3)),
+                queue::Key::Name("notes".into()),
+                queue::Key::Group("x.db".into()),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    struct LandedBelow(u64);
+    impl Landed for LandedBelow {
+        type Error = Error;
+        fn landed(&mut self, save: EventNumber) -> Result<bool> {
+            Ok(save.get() < self.0)
+        }
+        fn record_landed(&mut self, _: Record<'_>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    /// R16.2 at a sync: a group the fork holds an undecided point of shows
+    /// the fork's members, every one and only those; a decided one shows
+    /// the upstream's, its new members included.
+    #[test]
+    fn a_sync_keeps_the_forks_undecided_group_whole() {
+        let base = grouped();
+        let mut upstream = base.clone();
+        point(&mut upstream, &[1, 2], 15);
+        member(&mut upstream, 4, "x.db-journal", 15, None);
+        let mut fork = base.clone();
+        point(&mut fork, &[1, 2], 20);
+        let open = undecided(&fork, &upstream, &mut LandedBelow(16)).unwrap();
+        assert_eq!(
+            open.opaque.keys().copied().collect::<Vec<_>>(),
+            [MergeFileIdentity(1), MergeFileIdentity(2)]
+        );
+        let synced = sync(&upstream, &fork, &open, &BTreeMap::new())
+            .unwrap()
+            .snapshot;
+        assert_eq!(opaque_of(&synced, 1), EventNumber::new(20));
+        assert_eq!(opaque_of(&synced, 2), EventNumber::new(20));
+        assert!(!synced.files.contains_key(&MergeFileIdentity(4)));
+        assert!(!synced.names.contains_key(&MergeFileIdentity(4)));
+
+        let decided = undecided(&fork, &upstream, &mut LandedBelow(u64::MAX)).unwrap();
+        assert!(decided.opaque.is_empty());
+        let mut seen = upstream.clone();
+        point(&mut seen, &[1, 2, 4], 25);
+        let synced = sync(&seen, &fork, &decided, &BTreeMap::new())
+            .unwrap()
+            .snapshot;
+        for id in [1, 2, 4] {
+            assert_eq!(opaque_of(&synced, id), EventNumber::new(25));
+        }
+    }
+
+    /// G6: a fork's undecided point that removed its group keeps it absent,
+    /// even where the upstream made a new member of it since.
+    #[test]
+    fn a_sync_keeps_the_forks_undecided_removal() {
+        let base = grouped();
+        let mut upstream = base.clone();
+        point(&mut upstream, &[1, 2], 15);
+        member(&mut upstream, 4, "x.db-journal", 15, None);
+        let mut fork = base.clone();
+        unlink(&mut fork, 1, 20, None);
+        unlink(&mut fork, 2, 20, None);
+        let open = undecided(&fork, &upstream, &mut LandedBelow(16)).unwrap();
+        let synced = sync(&upstream, &fork, &open, &BTreeMap::new())
+            .unwrap()
+            .snapshot;
+        for id in [1, 2, 4] {
+            assert!(!synced.files.contains_key(&MergeFileIdentity(id)), "{id}");
+        }
+        assert!(synced.files.contains_key(&MergeFileIdentity(3)));
     }
     fn rename(snapshot: &mut Snapshot, id: u64, path: &str, seq: u64) {
         snapshot
@@ -638,7 +1126,11 @@ mod tests {
             Some("renamed")
         );
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"ONE\ntwo\n"
         );
     }
@@ -672,7 +1164,11 @@ mod tests {
         let decision = judge(&parent, &base, &child, &BTreeMap::new()).unwrap();
         assert!(!decision.collisions.is_empty());
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"one\nPARENT\n"
         );
     }
@@ -752,7 +1248,7 @@ mod tests {
         );
         assert_eq!(decision.snapshot.files[&renamed].object, 3);
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&renamed].lines),
+            test_bytes::of_map(decision.snapshot.files[&renamed].lines().unwrap()),
             b""
         );
         assert_eq!(
@@ -776,7 +1272,11 @@ mod tests {
             Some("a")
         );
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(2)].lines),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(2)]
+                    .lines()
+                    .unwrap()
+            ),
             b"parent\n"
         );
         assert!(
@@ -862,7 +1362,11 @@ mod tests {
         assert_eq!(decision.collisions.len(), 1);
         assert_eq!(decision.collisions[0].kind, CollisionKind::Line);
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"one\nPARENT\n"
         );
     }
@@ -881,7 +1385,11 @@ mod tests {
         assert!(decision.collisions.is_empty());
         assert_eq!(decision.snapshot.files[&MergeFileIdentity(1)].object, 1);
         assert_eq!(
-            test_bytes::of_map(&decision.snapshot.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(
+                decision.snapshot.files[&MergeFileIdentity(1)]
+                    .lines()
+                    .unwrap()
+            ),
             b"PARENT\nCHILD\n"
         );
         assert!(!decision.snapshot.files.contains_key(&MergeFileIdentity(3)));
@@ -926,7 +1434,10 @@ mod sync_tests {
             &upstream.stored_snapshot(),
             &fork.stored_snapshot(),
             &undecided,
-            last_lines,
+            &last_lines
+                .iter()
+                .map(|(id, lines)| (*id, Value::Lines(lines.clone())))
+                .collect(),
         )
         .map(|synced| synced.snapshot)
     }
@@ -961,10 +1472,10 @@ mod sync_tests {
                 identity,
                 File {
                     object: id,
-                    lines: Expanded {
+                    value: Value::Lines(Expanded {
                         lines: vec![line],
                         ancestors: [(v(version), None)].into_iter().collect(),
-                    },
+                    }),
                     meta: TEST_FILE,
                 },
             )]
@@ -982,7 +1493,7 @@ mod sync_tests {
             .files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .lines[0]
             .version = v("parent");
         test_bytes::set(
@@ -990,7 +1501,7 @@ mod sync_tests {
                 .files
                 .get_mut(&MergeFileIdentity(1))
                 .unwrap()
-                .lines
+                .lines_mut()
                 .lines[0],
             b"parent\n",
         );
@@ -998,13 +1509,13 @@ mod sync_tests {
             .files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .ancestors
             .insert(v("parent"), Some(v("base")));
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .lines[0]
             .version = v("fork");
         test_bytes::set(
@@ -1012,14 +1523,14 @@ mod sync_tests {
                 .files
                 .get_mut(&MergeFileIdentity(1))
                 .unwrap()
-                .lines
+                .lines_mut()
                 .lines[0],
             b"fork\n",
         );
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .ancestors
             .insert(v("fork"), Some(v("base")));
         let kept = sync(
@@ -1031,7 +1542,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&kept.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(kept.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"fork\n"
         );
         let decided = sync(
@@ -1043,7 +1554,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&decided.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(decided.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"parent\n"
         );
     }
@@ -1055,13 +1566,13 @@ mod sync_tests {
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .lines
             .push(test_bytes::line(v("insert"), v("insert"), b"own\n"));
         fork.files
             .get_mut(&MergeFileIdentity(1))
             .unwrap()
-            .lines
+            .lines_mut()
             .ancestors
             .insert(v("insert"), None);
         let result = sync(
@@ -1073,7 +1584,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&result.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"own\n"
         );
         let result = sync(
@@ -1085,7 +1596,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&result.files[&MergeFileIdentity(1)].lines),
+            test_bytes::of_map(result.files[&MergeFileIdentity(1)].lines().unwrap()),
             b"partial"
         );
     }
@@ -1097,12 +1608,12 @@ mod sync_tests {
         let key = MergeFileIdentity(1);
         let mut parent = file(1, "a", "base", b"old\n");
         let mut fork = parent.clone();
-        let lines = &mut parent.files.get_mut(&key).unwrap().lines;
+        let lines = parent.files.get_mut(&key).unwrap().lines_mut();
         lines
             .lines
             .push(test_bytes::line(v("later"), v("later"), b"later\n"));
         lines.ancestors.insert(v("later"), None);
-        let lines = &mut fork.files.get_mut(&key).unwrap().lines;
+        let lines = fork.files.get_mut(&key).unwrap().lines_mut();
         lines.lines[0].version = v("own");
         test_bytes::set(&mut lines.lines[0], b"own");
         lines.ancestors.insert(v("own"), Some(v("base")));
@@ -1115,7 +1626,10 @@ mod sync_tests {
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(test_bytes::of_map(&kept.files[&key].lines), b"own");
+        assert_eq!(
+            test_bytes::of_map(kept.files[&key].lines().unwrap()),
+            b"own"
+        );
         let decided = sync(
             &parent,
             &kept,
@@ -1125,7 +1639,7 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(
-            test_bytes::of_map(&decided.files[&key].lines),
+            test_bytes::of_map(decided.files[&key].lines().unwrap()),
             b"old\nlater\n"
         );
     }

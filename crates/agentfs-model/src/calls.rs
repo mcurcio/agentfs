@@ -168,6 +168,24 @@ pub trait TreeCalls {
     /// Every entry, by path, with its metadata: each file, link and directory,
     /// the root directory excluded.
     fn entries(&self, t: TreeId) -> Result<Vec<(String, Meta)>, CallError>;
+    /// Rule 16: an open of a group's name (`O_CREAT|O_RDWR`): a free name makes
+    /// the member (or a `-shm`, untracked).
+    fn open_member(&mut self, c: &Caller, path: &str) -> Result<Self::Open, CallError>;
+    /// `pwrite(2)` through a member open.
+    fn member_write(&mut self, h: Self::Open, at: u64, bytes: &[u8]) -> Result<(), CallError>;
+    /// `ftruncate(2)` through a member open.
+    fn member_truncate(&mut self, h: Self::Open, len: u64) -> Result<(), CallError>;
+    /// `fsync(2)` of a member open.
+    fn member_fsync(&mut self, h: Self::Open) -> Result<(), CallError>;
+    /// `close(2)` of a member open.
+    fn close_member(&mut self, h: Self::Open) -> Result<(), CallError>;
+    /// `unlink(2)` of a group's name.
+    fn unlink_member(&mut self, c: &Caller, path: &str) -> Result<(), CallError>;
+    /// `rename(2)` with a group's name on either side: errno `EXDEV` across forms.
+    fn rename_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError>;
+    /// `link(2)` with a group's name on either side: errno `EXDEV` once both
+    /// names pass the kernel's own checks (`ENOENT`, `EEXIST`).
+    fn link_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError>;
 }
 
 /// One call. `h` is the model's number for an open: [`replay`] keeps the map.
@@ -249,6 +267,14 @@ pub enum RecordedCall {
         target: String,
         meta: Meta,
     },
+    /// Rule 16: a group call ([`crate::groups::Call`]), each member call
+    /// `World::group_calls` makes, in order. A fork's, a crash's and a
+    /// restart's group calls are the effects of the trace's own [`Fork`] and
+    /// [`Crash`], never recorded as calls of their own.
+    ///
+    /// [`Fork`]: RecordedCall::Fork
+    /// [`Crash`]: RecordedCall::Crash
+    Group(crate::groups::Call),
     /// Something phase 1 does not build happened in this trace.
     OutOfScope(&'static str),
 }
@@ -334,6 +360,22 @@ pub trait History<T: ?Sized> {
     /// Tree `t`'s head: its `Agentfs-Cause` trailer and its number of parents
     /// (R6.1, R6.2).
     fn head(&mut self, system: &T, t: TreeId) -> Result<(String, usize), CallError>;
+    /// Group `group` as tree `t`'s head holds it; `None` before any point.
+    fn group(
+        &mut self,
+        system: &T,
+        t: TreeId,
+        group: &str,
+    ) -> Result<Option<GroupShown>, CallError>;
+}
+
+/// One group as a tree's head holds it (rule 16): the writer of the point that
+/// recorded it, and every recorded member's bytes there, by name. A `-shm` is
+/// never one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupShown {
+    pub writer: String,
+    pub members: BTreeMap<String, Vec<u8>>,
 }
 
 /// What the trees show: each tree's files by path, its directories and the
@@ -348,6 +390,10 @@ pub struct Shown {
     pub collisions: Vec<ShownCollision>,
     /// Every loss by rules 13 and 14 so far ([`gather_entry_collisions`]).
     pub entry_collisions: Vec<EntryCollision>,
+    /// Rule 16, once the trace made a group call: each tree's groups as its
+    /// head holds them ([`History::group`]), each group with a point. Empty
+    /// before the first group call.
+    pub groups: BTreeMap<TreeId, BTreeMap<String, GroupShown>>,
 }
 
 /// One loss by rule 13 or 14 in one tree: its cause and the entry it is about,
@@ -420,7 +466,9 @@ pub enum Scope {
 }
 
 /// A trace is out of phase 1 if it used transactions, `Client::Outside`,
-/// nested forks, `Step::Drop` or a policy other than the default.
+/// nested forks, `Step::Drop` or a policy other than the default. Groups are
+/// in, with their forks, landings and syncs (rule 16). The library replays the
+/// model's scaled byte trigger, [`crate::groups::POINT_AFTER`], as its own.
 pub fn scope_of(trace: &[Recorded]) -> Scope {
     trace
         .iter()
@@ -584,8 +632,123 @@ fn render_call(c: &RecordedCall) -> String {
             path_text(target),
             meta.text()
         ),
+        RecordedCall::Group(g) => render_group(g),
         RecordedCall::OutOfScope(why) => format!("out {why}"),
     }
+}
+
+/// A group call's text: `g-<call>` and its fields, names and bytes in hex.
+fn render_group(c: &crate::groups::Call) -> String {
+    use crate::groups::Call;
+    match c {
+        Call::Open {
+            id,
+            tree: t,
+            writer,
+            path,
+        } => format!(
+            "g-open {id} {} {} {}",
+            tree(*t),
+            hex(writer.as_bytes()),
+            path_text(path)
+        ),
+        Call::Write { id, at, bytes } => format!("g-write {id} {at} {}", hex(bytes)),
+        Call::Truncate { id, len } => format!("g-truncate {id} {len}"),
+        Call::Fsync { id } => format!("g-fsync {id}"),
+        Call::Close { id } => format!("g-close {id}"),
+        Call::Unlink {
+            tree: t,
+            writer,
+            path,
+        } => format!(
+            "g-unlink {} {} {}",
+            tree(*t),
+            hex(writer.as_bytes()),
+            path_text(path)
+        ),
+        Call::Rename {
+            tree: t,
+            writer,
+            from,
+            to,
+            exdev,
+        } => format!(
+            "g-rename {} {} {} {} {}",
+            tree(*t),
+            hex(writer.as_bytes()),
+            path_text(from),
+            path_text(to),
+            u8::from(*exdev)
+        ),
+        Call::Link { tree: t, from, to } => {
+            format!("g-link {} {} {}", tree(*t), path_text(from), path_text(to))
+        }
+        Call::Fork { upstream, fork } => format!("g-fork {} {}", tree(*upstream), tree(*fork)),
+        Call::Crash => "g-crash".into(),
+        Call::Recover { tree: t } => format!("g-recover {}", tree(*t)),
+    }
+}
+
+fn parse_group(f: &[&str]) -> Option<Result<crate::groups::Call, CallError>> {
+    use crate::groups::Call;
+    let id = |s: &str| -> Result<u32, CallError> {
+        s.parse()
+            .map_err(|_| CallError::new(format!("bad member open {s:?}")))
+    };
+    let size = |s: &str| number(s).map(|n| n as usize);
+    let text = |s: &str| String::from_utf8(unhex(s)?).map_err(|e| CallError::new(e.to_string()));
+    let call = || -> Result<Call, CallError> {
+        Ok(match f {
+            ["g-open", i, t, w, p] => Call::Open {
+                id: id(i)?,
+                tree: parse_tree(t)?,
+                writer: text(w)?,
+                path: parse_path(p)?,
+            },
+            ["g-write", i, at, b] => Call::Write {
+                id: id(i)?,
+                at: size(at)?,
+                bytes: unhex(b)?,
+            },
+            ["g-truncate", i, n] => Call::Truncate {
+                id: id(i)?,
+                len: size(n)?,
+            },
+            ["g-fsync", i] => Call::Fsync { id: id(i)? },
+            ["g-close", i] => Call::Close { id: id(i)? },
+            ["g-unlink", t, w, p] => Call::Unlink {
+                tree: parse_tree(t)?,
+                writer: text(w)?,
+                path: parse_path(p)?,
+            },
+            ["g-rename", t, w, a, b, x] => Call::Rename {
+                tree: parse_tree(t)?,
+                writer: text(w)?,
+                from: parse_path(a)?,
+                to: parse_path(b)?,
+                exdev: match *x {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(CallError::new(format!("bad exdev {x:?}"))),
+                },
+            },
+            ["g-link", t, a, b] => Call::Link {
+                tree: parse_tree(t)?,
+                from: parse_path(a)?,
+                to: parse_path(b)?,
+            },
+            ["g-fork", u, k] => Call::Fork {
+                upstream: parse_tree(u)?,
+                fork: parse_tree(k)?,
+            },
+            ["g-crash"] => Call::Crash,
+            ["g-recover", t] => Call::Recover {
+                tree: parse_tree(t)?,
+            },
+            _ => return Err(CallError::new(format!("bad group call {f:?}"))),
+        })
+    };
+    f.first().is_some_and(|w| w.starts_with("g-")).then(call)
 }
 
 fn parse_meta(s: &str) -> Result<Meta, CallError> {
@@ -595,6 +758,9 @@ fn parse_meta(s: &str) -> Result<Meta, CallError> {
 fn parse_call(s: &str) -> Result<RecordedCall, CallError> {
     let f: Vec<&str> = s.split(' ').collect();
     let bad = || CallError::new(format!("bad call {s:?}"));
+    if let Some(group) = parse_group(&f) {
+        return group.map(RecordedCall::Group);
+    }
     Ok(match f.as_slice() {
         ["fork", id] => RecordedCall::Fork { id: fork_id(id)? },
         ["open", c, p, h] => RecordedCall::OpenWrite {
@@ -716,6 +882,19 @@ fn render_shown(s: &Shown) -> String {
             path_text(&c.path)
         ));
     }
+    for (t, groups) in &s.groups {
+        for (g, shown) in groups {
+            out.push_str(&format!(
+                " g {} {} {}",
+                tree(*t),
+                path_text(g),
+                hex(shown.writer.as_bytes())
+            ));
+            for (p, b) in &shown.members {
+                out.push_str(&format!(" {}={}", path_text(p), hex(b)));
+            }
+        }
+    }
     out
 }
 
@@ -751,6 +930,22 @@ fn parse_shown(s: &str) -> Result<Shown, CallError> {
                             .insert(p, parse_meta(m)?);
                     }
                 }
+            }
+            "g" => {
+                let t = parse_tree(f.next().ok_or_else(bad)?)?;
+                let group = parse_path(f.next().ok_or_else(bad)?)?;
+                let writer = String::from_utf8(unhex(f.next().ok_or_else(bad)?)?)
+                    .map_err(|e| CallError::new(e.to_string()))?;
+                let mut members = BTreeMap::new();
+                while let Some(x) = f.next_if(|x| x.contains('=')) {
+                    let (p, b) = x.split_once('=').ok_or_else(bad)?;
+                    members.insert(parse_path(p)?, unhex(b)?);
+                }
+                shown
+                    .groups
+                    .entry(t)
+                    .or_default()
+                    .insert(group, GroupShown { writer, members });
             }
             "e" => {
                 let t = parse_tree(f.next().ok_or_else(bad)?)?;
@@ -871,6 +1066,23 @@ fn read_trees<T: TreeCalls>(t: &T, trees: &[TreeId]) -> Result<Trees, CallError>
     Ok((out, metas))
 }
 
+/// Every group of every tree in `trees` with a point, as `history` reads it.
+fn read_groups<T, H: History<T>>(
+    system: &T,
+    history: &mut H,
+    trees: &[TreeId],
+) -> Result<BTreeMap<TreeId, BTreeMap<String, GroupShown>>, CallError> {
+    let mut out: BTreeMap<TreeId, BTreeMap<String, GroupShown>> = BTreeMap::new();
+    for t in trees {
+        for g in crate::groups::GROUPS {
+            if let Some(shown) = history.group(system, *t, g)? {
+                out.entry(*t).or_default().insert(g.to_owned(), shown);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The first tree the trace lists that `got` shows otherwise.
 fn compare_trees(got: &Shown, want: &Shown) -> Result<(), String> {
     for (id, files) in &want.trees {
@@ -924,7 +1136,67 @@ fn compare_trees(got: &Shown, want: &Shown) -> Result<(), String> {
             got.entry_collisions, want.entry_collisions
         ));
     }
+    if got.groups != want.groups {
+        return Err(format!(
+            "groups: the system holds {:?}, the trace {:?}",
+            got.groups, want.groups
+        ));
+    }
     Ok(())
+}
+
+/// The caller of a group call made in tree `t` by `writer`: the root's client
+/// of that name, or the fork's one writer.
+fn group_caller(t: TreeId, writer: &str) -> Caller {
+    match t {
+        TreeId::ROOT => Caller::Root(writer.to_owned()),
+        f => Caller::Fork(f),
+    }
+}
+
+/// Makes group call `call` of `t`; `members` maps the trace's member opens to
+/// the system's. A fork's, a crash's and a restart's group calls make no call:
+/// the trace's own [`RecordedCall::Fork`] and [`RecordedCall::Crash`] did.
+fn make_group_call<T: TreeCalls>(
+    call: &crate::groups::Call,
+    t: &mut T,
+    members: &mut BTreeMap<u32, T::Open>,
+) -> Result<Result<(), CallError>, String> {
+    use crate::groups::Call;
+    let open = |members: &BTreeMap<u32, T::Open>, id: u32| {
+        members
+            .get(&id)
+            .copied()
+            .ok_or_else(|| format!("no member open {id}"))
+    };
+    Ok(match call {
+        Call::Open {
+            id,
+            tree,
+            writer,
+            path,
+        } => t.open_member(&group_caller(*tree, writer), path).map(|o| {
+            members.insert(*id, o);
+        }),
+        Call::Write { id, at, bytes } => t.member_write(open(members, *id)?, *at as u64, bytes),
+        Call::Truncate { id, len } => t.member_truncate(open(members, *id)?, *len as u64),
+        Call::Fsync { id } => t.member_fsync(open(members, *id)?),
+        Call::Close { id } => {
+            let closed = t.close_member(open(members, *id)?);
+            members.remove(id);
+            closed
+        }
+        Call::Unlink { tree, writer, path } => t.unlink_member(&group_caller(*tree, writer), path),
+        Call::Rename {
+            tree,
+            writer,
+            from,
+            to,
+            ..
+        } => t.rename_member(&group_caller(*tree, writer), from, to),
+        Call::Link { tree, from, to } => t.link_member(&group_caller(*tree, ""), from, to),
+        Call::Fork { .. } | Call::Crash | Call::Recover { .. } => Ok(()),
+    })
 }
 
 /// Makes one call of `t`: the call as the system answered it (a fork's number, a
@@ -933,6 +1205,7 @@ fn make_call<T: TreeCalls>(
     want: &RecordedCall,
     t: &mut T,
     opens: &mut BTreeMap<u64, Option<T::Open>>,
+    members: &mut BTreeMap<u32, T::Open>,
     trees: &mut Vec<TreeId>,
 ) -> Result<(RecordedCall, Result<(), CallError>), String> {
     let open = |opens: &BTreeMap<u64, Option<T::Open>>, h: u64| {
@@ -1001,6 +1274,7 @@ fn make_call<T: TreeCalls>(
         RecordedCall::Crash => {
             let crashed = t.crash();
             opens.clear();
+            members.clear();
             crashed
         }
         RecordedCall::Mkdir { caller, path, meta } => t.mkdir(caller, path, meta),
@@ -1012,6 +1286,7 @@ fn make_call<T: TreeCalls>(
             target,
             meta,
         } => t.symlink(caller, path, target, meta),
+        RecordedCall::Group(call) => make_group_call(call, t, members)?,
         RecordedCall::OutOfScope(why) => return Err(format!("out of scope: {why}")),
     };
     Ok((want.clone(), result))
@@ -1066,17 +1341,25 @@ pub fn replay<T: TreeCalls, H: History<T>, S: Sink + ?Sized>(
     each: &mut dyn FnMut(&T, &Recorded) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut opens: BTreeMap<u64, Option<T::Open>> = BTreeMap::new();
+    let mut members: BTreeMap<u32, T::Open> = BTreeMap::new();
     let mut trees = vec![TreeId::ROOT];
+    let mut grouped = false;
     for (i, want) in trace.iter().enumerate() {
         let at = |e: &dyn fmt::Display| format!("call {i} ({}): {e}", render_call(&want.call));
-        let (call, result) =
-            make_call(&want.call, system, &mut opens, &mut trees).map_err(|e| at(&e))?;
-        let shown = read_trees(system, &trees).and_then(|(trees, entries)| {
+        let (call, result) = make_call(&want.call, system, &mut opens, &mut members, &mut trees)
+            .map_err(|e| at(&e))?;
+        grouped |= matches!(call, RecordedCall::Group(_));
+        let shown = read_trees(system, &trees).and_then(|(trees_shown, entries)| {
             Ok(Shown {
-                trees,
+                trees: trees_shown,
                 entries,
                 collisions: history.collisions(system)?,
                 entry_collisions: history.entry_collisions(system)?,
+                groups: if grouped {
+                    read_groups(system, history, &trees)?
+                } else {
+                    BTreeMap::new()
+                },
             })
         });
         let head = match call {
@@ -1134,6 +1417,7 @@ mod tests {
                 whole: true,
             }],
             entry_collisions: Vec::new(),
+            groups: BTreeMap::new(),
         };
         let calls = vec![
             RecordedCall::Fork { id: TreeId::new(1) },
@@ -1272,6 +1556,7 @@ mod tests {
                     path: "e/".into(),
                 },
             ],
+            groups: BTreeMap::new(),
         };
         let trace: Vec<Recorded> = calls
             .into_iter()
@@ -1288,6 +1573,94 @@ mod tests {
         assert_eq!(parse(&text).unwrap(), trace);
         assert_eq!(scope_of(&trace), Scope::Phase1);
         assert!(parse_call("out directories").is_err(), "a call now");
+    }
+
+    /// Every group call prints and parses back to itself, and so do the groups
+    /// a tree shows, an emptied group's included.
+    #[test]
+    fn group_calls_and_groups_read_back_as_they_were_written() {
+        use crate::groups::Call;
+        let (root, fork) = (TreeId::ROOT, TreeId::new(1));
+        let calls = [
+            Call::Open {
+                id: 3,
+                tree: root,
+                writer: "m 1".into(),
+                path: "q.db".into(),
+            },
+            Call::Write {
+                id: 3,
+                at: 9,
+                bytes: vec![0, 255],
+            },
+            Call::Truncate { id: 3, len: 0 },
+            Call::Fsync { id: 3 },
+            Call::Close { id: 3 },
+            Call::Unlink {
+                tree: fork,
+                writer: "c1".into(),
+                path: "q.db-journal".into(),
+            },
+            Call::Rename {
+                tree: root,
+                writer: "m1".into(),
+                from: "q.db-wal".into(),
+                to: "a".into(),
+                exdev: true,
+            },
+            Call::Link {
+                tree: root,
+                from: "r.db".into(),
+                to: "x".into(),
+            },
+            Call::Fork {
+                upstream: root,
+                fork,
+            },
+            Call::Crash,
+            Call::Recover { tree: fork },
+        ];
+        let shown = Shown {
+            groups: BTreeMap::from([(
+                root,
+                BTreeMap::from([
+                    (
+                        "q.db".to_owned(),
+                        GroupShown {
+                            writer: "m1".into(),
+                            members: BTreeMap::from([
+                                ("q.db".to_owned(), vec![0, 1]),
+                                ("q.db-journal".to_owned(), Vec::new()),
+                            ]),
+                        },
+                    ),
+                    (
+                        "r.db".to_owned(),
+                        GroupShown {
+                            writer: "m2".into(),
+                            members: BTreeMap::new(),
+                        },
+                    ),
+                ]),
+            )]),
+            ..Shown::default()
+        };
+        let trace: Vec<Recorded> = calls
+            .into_iter()
+            .map(|c| Recorded {
+                call: RecordedCall::Group(c),
+                failed: Some(Failed { errno: Some(18) }),
+                shown: Some(shown.clone()),
+                head: None,
+            })
+            .collect();
+        let text = render(&trace);
+        assert!(text.starts_with("g-open 3 t0 "), "{text}");
+        assert_eq!(parse(&text).unwrap(), trace);
+        assert!(parse_call("g-rename t0 x x x 2").is_err());
+        assert!(parse_call("g-nothing").is_err());
+        assert_eq!(scope_of(&trace), Scope::Phase1);
+        assert!(parse_call("out group-fork").is_err());
     }
 
     #[test]
@@ -1391,6 +1764,30 @@ mod tests {
         fn entries(&self, _: TreeId) -> Result<Vec<(String, Meta)>, CallError> {
             Ok(vec![("a".into(), Meta::FILE)])
         }
+        fn open_member(&mut self, c: &Caller, path: &str) -> Result<u64, CallError> {
+            self.open_write(c, path)
+        }
+        fn member_write(&mut self, _: u64, _: u64, _: &[u8]) -> Result<(), CallError> {
+            Ok(())
+        }
+        fn member_truncate(&mut self, _: u64, _: u64) -> Result<(), CallError> {
+            Ok(())
+        }
+        fn member_fsync(&mut self, _: u64) -> Result<(), CallError> {
+            Ok(())
+        }
+        fn close_member(&mut self, _: u64) -> Result<(), CallError> {
+            Ok(())
+        }
+        fn unlink_member(&mut self, _: &Caller, _: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+        fn rename_member(&mut self, _: &Caller, _: &str, _: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+        fn link_member(&mut self, _: &Caller, _: &str, _: &str) -> Result<(), CallError> {
+            Ok(())
+        }
     }
 
     /// No collisions; every head a sync's merge.
@@ -1405,6 +1802,14 @@ mod tests {
         }
         fn head(&mut self, _: &Scripted, _: TreeId) -> Result<(String, usize), CallError> {
             Ok(("Sync".into(), 2))
+        }
+        fn group(
+            &mut self,
+            _: &Scripted,
+            _: TreeId,
+            _: &str,
+        ) -> Result<Option<GroupShown>, CallError> {
+            Ok(None)
         }
     }
 

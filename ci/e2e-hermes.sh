@@ -15,12 +15,13 @@
 #      files keep their owners, in Hermes and in the history;
 #   2. a skill Hermes creates with its own skill tool is recorded as its
 #      user;
-#   3. secrets, sessions, logs and databases written during the run, by
-#      Hermes and by the tool container, are in the tree but never in the
-#      history (run after 5, so it covers the tool container's writes too);
-#   4. the remote (mirrored, `alarms`) and the patch source (not built)
-#      of the Hermes settings are logged at every boot of agentfs, which
-#      serves anyway, and
+#   3. everything in Hermes' home is recorded: logs and session files
+#      written during the run, by Hermes and by the tool container, .env,
+#      an auth.json and the databases; a database's -shm never (run after
+#      5, so it covers the tool container's writes too);
+#   4. the remote (mirrored, `alarms`) of the Hermes settings is logged
+#      at every boot of agentfs, its patch source never as not built, and
+#      agentfs serves anyway, and
 #      Hermes' files are as it left them after agentfs restarts with
 #      nothing attached;
 #   5. a tool container's edit, made through Hermes' terminal tool, reaches
@@ -29,8 +30,8 @@
 #      container's write to /opt/data stays in the tool container, never
 #      in Hermes' files nor the history; upstream still binds Hermes'
 #      skills read-only and the tool container's persistent home from
-#      Hermes' home (sandboxes/, never recorded); Hermes' own edits are
-#      still recorded.
+#      Hermes' home (sandboxes/, recorded like the rest of Hermes' home);
+#      Hermes' own edits are still recorded.
 #
 #   ci/e2e-hermes.sh            run the checks
 #   ci/e2e-hermes.sh diagnose   print Hermes' own logs, the tool containers
@@ -112,7 +113,7 @@ hermes_check_skill create-skill
 
 hermes_check_tool_edit
 
-hermes_check_exclusions
+hermes_check_recorded
 
 step "4. a restart with nothing attached: not built is logged again"
 soul=$(in_hermes "cat $HERMES_DIR/SOUL.md")
@@ -154,8 +155,9 @@ home=$(in_hermes "find $HERMES_DIR/sandboxes -name agentfs-home.txt")
 [ -n "$home" ] || fail "the tool container's home file is not under Hermes' sandboxes/: $mounts"
 assert_eq "Written in tool container $tool." "$(in_hermes "cat $home")" \
   "the tool container's home is in Hermes' home (${home#"$HERMES_DIR"/})"
+wait_content history "${home#"$HERMES_DIR"/}" "Written in tool container $tool."
 hermes_check_skill recovered-skill
-never_recorded history '^skills/agentfs-unmounted/|^sandboxes/' "the tool container's writes"
+never_recorded history '^skills/agentfs-unmounted/' "the tool container's write to its own /opt/data"
 
 step "clean up"
 dc down -v

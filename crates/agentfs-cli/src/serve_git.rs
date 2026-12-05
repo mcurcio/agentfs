@@ -1,5 +1,5 @@
-//! `agentfs serve-git`: the volume's history repository as a git server for
-//! patch pushes (bead agentfs-mia.9).
+//! `agentfs serve-git`: a tree volume as a git server for its patch queue
+//! (docs/patches.md, "Serving the queue over git").
 //!
 //! The owner, 2026-10-28: "agentfs should be a legitimate git server, and
 //! its up to the specific use case to wire up the relationship of the
@@ -10,42 +10,43 @@
 //!   (`tiny_http`). Only the smart endpoints are served
 //!   (`GET /info/refs?service=...`, `POST /git-upload-pack`, `POST
 //!   /git-receive-pack`), never dumb HTTP, which would hand out every
-//!   object. Every pusher speaks plain git: `agentfs patch submit` and
-//!   `patch approve` work against its URL unchanged.
+//!   object. Every pusher speaks plain git.
+//! - **One producer contract.** A fetch lists what a plain git remote
+//!   carrying the volume and holding its inbox lists to `patch submit`
+//!   ([`inbox::producer_refs`]): the root's head, the Patches row and every
+//!   patch in the inbox, under the volume's prefix, read only. Each fetch
+//!   request is served from a scratch repository under `serve-git/` holding
+//!   just those refs, read from `history.git` and `inbox.git` at that
+//!   request, whose objects are theirs through alternates ([`Scratch`]):
+//!   made under a new name, written with no fsync and removed when the
+//!   request ends, so nothing is cached; a start sweeps what a killed
+//!   process left ([`sweep`]). Only the engine writes
+//!   `history.git`: nothing here does. Listing names does not limit
+//!   objects: a pusher can fetch any object of either repository whose id
+//!   it knows (gitnamespaces(7) "SECURITY"). Every client is a pusher the
+//!   operator configured, and the threat is mistakes, not malice, so this
+//!   is kept.
+//! - **Pushes** go into `<state>/inbox.git` ([`InboxRepo`]), which borrows
+//!   `history.git`'s objects as an alternate, so a push sends only new
+//!   objects.
 //! - **The patch source.** It refuses to start while
-//!   `agentfs.patchRemote` names a remote: the queue's fetch would prune
-//!   what pushers wrote. It never takes the state-area lock; git writes
-//!   the refs (with its lock files), as a push to a `file://` remote does.
-//! - **Refs.** Fetches and pushes are shown only the branch and
-//!   `refs/agentfs/<volume>/{inbox,applied,approved}/*` and its `status`
-//!   (`transfer.hideRefs`); `held/*`, other volumes' refs, `HEAD` and the
-//!   rest are not listed. That hides names, not objects: under any
-//!   protocol a pusher can read a hidden object whose id it knows, by
-//!   fetching it by id (protocol v2's upload-pack serves it) or by pushing
-//!   a patch whose tree names it and fetching that (receive-pack's
-//!   connectivity check finds the object already there; v0 too)
-//!   (git-config(1) `transfer.hideRefs`, gitnamespaces(7) "SECURITY"). Every client is a
-//!   pusher the operator configured, and the threat is mistakes, not
-//!   malice, so this is kept; data no pusher may read
-//!   belongs in another repository.
-//! - **Pushers.** Every request authenticates as a pusher of the volume's
-//!   config ([`agentfs_core::patch::admit`]): HTTP Basic with the pusher's
-//!   name and token, or a bearer token; otherwise 401. git runs with the
-//!   pusher's name as `REMOTE_USER`.
+//!   `agentfs.patchRemote` names a remote: that remote's inbox, not
+//!   pushers, would be the queue. It takes no lock: git writes the inbox's
+//!   refs with its own lock files, as a push to a `file://` remote does.
+//! - **Pushers.** Every request authenticates as an `[agentfsPusher]` of the
+//!   operator settings ([`agentfs_core::patch::admit`]): HTTP Basic with the
+//!   pusher's name and token, or a bearer token; otherwise 401. git runs
+//!   with the pusher's name as `REMOTE_USER`.
 //! - **Admit before keeping.** `git receive-pack` runs with
-//!   `core.hooksPath` set to agentfs's own hooks under the state area
-//!   (`meta/serve-git/hooks`, `0700`, written at each start): `pre-receive`
-//!   is [`admit_hook`], which refuses the whole push unless the pusher's
-//!   rights allow every update and every offered tip is a patch the queue
-//!   could land; git then discards the quarantined objects.
-//! - **Arrival.** `post-receive` is [`arrived_hook`]: the queue is judged
-//!   and the integrator notified, never landed (the owner, 2026-10-29: "No
-//!   live landing yet"). Through a running daemon's control socket
-//!   (`judge`), else under the state-area lock taken without waiting; when
-//!   another command holds the lock, that command's own run judges.
-//! - **Integrator.** `POST /agentfs/apply`, for a pusher with the
-//!   `integrator` right, is `agentfs patch apply`: a running daemon judges
-//!   and answers 409 with its reply; otherwise `agentfs patch apply` runs.
+//!   `core.hooksPath` set to agentfs's own hooks in the state area
+//!   (`serve-git/hooks`, `0700`, written at each start): `pre-receive` is
+//!   [`admit_hook`], which refuses the whole push unless every update is a
+//!   create of `inbox/<n>`, or an update of one not landed, by a pusher
+//!   with `offer` (and `barrier` for a barrier), whose tip reads as a patch
+//!   ([`InboxRepo::read_patch`] with no unfit reason). It reads the pushed
+//!   objects while git still holds them in quarantine; a refused push's
+//!   objects are discarded. It judges and lands nothing: the next patch run
+//!   does (`agentfs patch apply`, or a boot).
 //!
 //! Costs: plain HTTP only (TLS belongs to a fronting proxy), one volume per
 //! process, no SSH transport. Request bodies are spooled to a file under
@@ -56,78 +57,86 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use git2::Repository;
-use serde::Serialize;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-use agentfs_core::config::Settings;
-use agentfs_core::identity::IdentityRenderer;
-use agentfs_core::lock::{LockError, StateLock};
-use agentfs_core::patch::admit::{self, Pusher, RefUpdate, Right};
-use agentfs_core::patch::{Verdict, applied_prefix, approved_prefix, inbox_prefix, status_ref};
-use agentfs_core::volume::StateDir;
+use agentfs_contracts::patches::{HoldReason, InboxPatch, PatchNumber, Unfit, Verdict};
+use agentfs_contracts::replication::{CommitId, Prefix};
+use agentfs_core::patch::admit::{self, Pusher, Right};
+use agentfs_engine::inbox::{self, InboxRepo};
+use agentfs_engine::operator_settings::{self, OperatorSettings};
+use agentfs_engine::patch_store;
 use agentfs_git::git_cli;
+use agentfs_os::file_lock::{FileLock, Mode};
 
-use crate::control::{self, ClientError, Reply, Request};
 use crate::daemon::Daemon;
-use crate::patch_cmd::{self, Applier};
-use crate::{EXIT_LOCKED, Pod, Session};
+use crate::launcher;
 
 /// How long a stopping `serve-git` waits for requests in progress.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-/// agentfs's own git hooks, under the state area's `meta/`.
-const HOOKS_DIR: &str = "serve-git/hooks";
+/// serve-git's own directory in the state area: its hooks, spooled request
+/// bodies and the pre-receive hook's scratch repositories.
+const DIR: &str = "serve-git";
 
-/// Where request bodies are spooled, under `meta/`.
-const SPOOL_DIR: &str = "serve-git";
+/// Its git hooks, under [`DIR`].
+const HOOKS: &str = "hooks";
+
+/// The volume's history repository in the state area, whose objects
+/// fetches read.
+const HISTORY: &str = "history.git";
+
+/// The all-zero object id git gives a created or deleted ref's other side.
+const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// One repository `serve-git` hands to `git http-backend`.
+struct Repo {
+    dir: PathBuf,
+    /// `-c` settings for `git http-backend`.
+    config: Vec<String>,
+}
 
 /// Who `serve-git`'s requests are answered with.
 struct Backend {
     git: PathBuf,
-    git_dir: PathBuf,
     /// The state area, absolute.
-    state: StateDir,
-    root: Option<PathBuf>,
-    exe: PathBuf,
-    /// `-c` settings for `git http-backend`.
-    config: Vec<String>,
-    /// Passed to git, and so to the hooks and `patch apply`.
-    env: Vec<(String, String)>,
-    spooled: AtomicU64,
+    state: PathBuf,
+    /// The volume's prefix, under which a fetch lists its refs.
+    prefix: Prefix,
+    /// A fetch's `-c` settings, for its scratch repository.
+    fetch: Vec<String>,
+    /// Pushes: `inbox.git`.
+    push: Repo,
+    /// Numbers spooled bodies apart.
+    scratch: AtomicU64,
 }
 
 /// `agentfs serve-git --listen ADDR` (see the module docs): serves until
 /// SIGINT or SIGTERM, then waits up to `shutdown_grace` for requests in
-/// progress.
-pub(crate) fn serve(
-    state: &StateDir,
-    root: Option<&Path>,
-    listen: &str,
-    pod: &Pod,
-    shutdown_grace: Duration,
-) -> Result<ExitCode> {
-    crate::refuse_finished(state)?;
+/// progress. Exit 1, before it listens, for a state area that holds no
+/// tree volume, a patch remote, pushers it cannot read or no `git`.
+pub(crate) fn serve(state: &Path, listen: &str, shutdown_grace: Duration) -> Result<ExitCode> {
     let daemon = Daemon::start()?;
-    let state = StateDir::new(
-        state
-            .root()
-            .canonicalize()
-            .with_context(|| format!("the state area {}", state.root().display()))?,
-    );
-    let settings = Settings::load(&state.git())
-        .with_context(|| format!("reading {}", state.git().display()))?;
-    if let Some(remote) = settings.patch_remote() {
+    let identity = match launcher::found(state)? {
+        Ok(identity) => identity,
+        Err(code) => return Ok(code),
+    };
+    let state = state
+        .canonicalize()
+        .with_context(|| format!("the state area {}", state.display()))?;
+    let patches = OperatorSettings::read(&state)
+        .context("reading the operator settings")?
+        .patches()?;
+    if let Some(remote) = patches.remote {
         bail!(
             "serve-git is the volume's patch source, but agentfs.patchRemote is the remote {:?} \
-             (its fetch would prune what pushers write): set agentfs.patchRemote = none",
-            remote.name
+             (its inbox would be the queue): set agentfs.patchRemote = none",
+            remote.name.as_str()
         );
     }
     pushers(&state)?;
@@ -137,7 +146,13 @@ pub(crate) fn serve(
             git_cli::GIT_PATH
         )
     })?;
+    let prefix = Prefix::of(&identity.name);
+    let inbox = InboxRepo::ensure(&state, &prefix).context("opening the inbox")?;
     let hooks = install_hooks(&state)?;
+    let swept = sweep(&state);
+    if swept > 0 {
+        eprintln!("serve-git: removed {swept} scratch entr(ies) a stopped process left in {DIR}/");
+    }
     let server = Server::http(listen).map_err(|e| anyhow!("listening on {listen}: {e}"))?;
     let address = server
         .server_addr()
@@ -145,13 +160,14 @@ pub(crate) fn serve(
         .map_or_else(|| listen.to_owned(), |a| a.to_string());
     let backend = Arc::new(Backend {
         git,
-        git_dir: state.git(),
-        config: git_config(&settings.volume, &settings.branch_ref, &hooks),
-        env: child_env(pod),
-        root: root.map(Path::to_path_buf),
-        exe: std::env::current_exe().context("finding the agentfs binary")?,
+        fetch: fetch_config(),
+        push: Repo {
+            dir: inbox.path().to_owned(),
+            config: push_config(&hooks),
+        },
         state,
-        spooled: AtomicU64::new(0),
+        prefix,
+        scratch: AtomicU64::new(0),
     });
     println!("serve-git: listening on http://{address}/");
     io::stdout().flush()?;
@@ -205,67 +221,52 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The volume's pushers, read now.
-fn pushers(state: &StateDir) -> Result<Vec<Pusher>> {
-    let path = state.git().join("config");
+/// The volume's pushers, read now from the operator settings
+/// (`<state>/config`); none when the file does not exist.
+fn pushers(state: &Path) -> Result<Vec<Pusher>> {
+    let path = state.join(operator_settings::FILE);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
     let config =
         git2::Config::open(&path).with_context(|| format!("reading {}", path.display()))?;
     Ok(admit::pushers(&config)?)
 }
 
-/// The `-c` settings `git http-backend` runs with: agentfs's hooks, the
-/// visible refs, smart HTTP only, durable objects and refs before a push
-/// is acknowledged, and no gc (agentfs repacks).
-fn git_config(volume: &str, branch_ref: &str, hooks: &Path) -> Vec<String> {
-    let mut config = vec![
-        format!("core.hooksPath={}", hooks.display()),
-        "core.fsync=committed".to_owned(),
-        "receive.autogc=false".to_owned(),
-        "http.receivepack=true".to_owned(),
-        "http.uploadpack=true".to_owned(),
+/// The `-c` settings every `git http-backend` runs with: smart HTTP only,
+/// and no gc (the engine repacks `history.git`; the inbox is small).
+fn common_config() -> Vec<String> {
+    vec![
         "http.getanyfile=false".to_owned(),
-        // Hide everything, then show the volume's own (the last match
-        // wins; a pattern matches a ref or a prefix ending at `/`).
-        "transfer.hideRefs=refs".to_owned(),
+        "receive.autogc=false".to_owned(),
+        "gc.auto=0".to_owned(),
+    ]
+}
+
+/// A fetch's settings: upload-pack only, on a scratch repository that
+/// holds only the refs it shows; its `HEAD`, which names no ref of the
+/// volume, is hidden.
+fn fetch_config() -> Vec<String> {
+    let mut config = common_config();
+    config.extend([
+        "http.uploadpack=true".to_owned(),
+        "http.receivepack=false".to_owned(),
         "transfer.hideRefs=HEAD".to_owned(),
-    ];
-    for visible in [
-        branch_ref.to_owned(),
-        inbox_prefix(volume),
-        applied_prefix(volume),
-        approved_prefix(volume),
-        status_ref(volume),
-    ] {
-        config.push(format!(
-            "transfer.hideRefs=!{}",
-            visible.trim_end_matches('/')
-        ));
-    }
+    ]);
     config
 }
 
-/// The pod's flags as environment variables, so the hooks and `patch
-/// apply` see the same pod; and the telemetry variables, so they export
-/// where this process does.
-fn child_env(pod: &Pod) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = [
-        ("AGENTFS_NAMESPACE", &pod.args.namespace),
-        ("AGENTFS_POD", &pod.args.pod),
-        ("AGENTFS_POD_UID", &pod.args.pod_uid),
-        ("AGENTFS_NODE", &pod.args.node),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.clone()))
-    .collect();
-    if let Some(replica) = &pod.replica {
-        env.push(("AGENTFS_REPLICA".into(), replica.clone()));
-    }
-    for (name, value) in std::env::vars() {
-        if name.starts_with("OTEL_") {
-            env.push((name, value));
-        }
-    }
-    env
+/// A push's settings: receive-pack only, agentfs's hooks, and objects and
+/// refs durable before the push is acknowledged.
+fn push_config(hooks: &Path) -> Vec<String> {
+    let mut config = common_config();
+    config.extend([
+        "http.uploadpack=false".to_owned(),
+        "http.receivepack=true".to_owned(),
+        format!("core.hooksPath={}", hooks.display()),
+        "core.fsync=committed".to_owned(),
+    ]);
+    config
 }
 
 /// `'...'` for sh.
@@ -273,38 +274,42 @@ fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-/// Writes `pre-receive` and `post-receive` into `meta/serve-git/hooks`
-/// (`0700`), each replaced whole; returns the directory.
-fn install_hooks(state: &StateDir) -> Result<PathBuf> {
-    let dir = state.meta().join(HOOKS_DIR);
+/// serve-git's directory under the state area (`0700`), made when missing.
+fn own_dir(state: &Path, under: &str) -> io::Result<PathBuf> {
+    let dir = state.join(DIR).join(under);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+        .create(&dir)?;
+    fs::set_permissions(state.join(DIR), fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Writes `pre-receive` into `serve-git/hooks` (`0700`), replaced whole;
+/// returns the directory.
+fn install_hooks(state: &Path) -> Result<PathBuf> {
+    let dir = own_dir(state, HOOKS).with_context(|| format!("creating {DIR}/{HOOKS}"))?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     let exe = std::env::current_exe().context("finding the agentfs binary")?;
-    for (hook, command) in [("pre-receive", "admit"), ("post-receive", "arrived")] {
-        let script = format!(
-            "#!/bin/sh\n# Written by agentfs serve-git at each start (bead agentfs-mia.9).\nexec \
-             {} --state {} serve-git {command}\n",
-            sh_quote(&exe.to_string_lossy()),
-            sh_quote(&state.root().to_string_lossy()),
-        );
-        let path = dir.join(hook);
-        let tmp = dir.join(format!(".{hook}.tmp"));
-        let _ = fs::remove_file(&tmp);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.write_all(script.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
-    }
+    let script = format!(
+        "#!/bin/sh\n# Written by agentfs serve-git at each start.\nexec {} --state {} serve-git \
+         admit\n",
+        sh_quote(&exe.to_string_lossy()),
+        sh_quote(&state.to_string_lossy()),
+    );
+    let path = dir.join("pre-receive");
+    let tmp = dir.join(".pre-receive.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    file.write_all(script.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
     Ok(dir)
 }
 
@@ -353,30 +358,33 @@ fn handle(backend: &Backend, request: tiny_http::Request) {
         .split('&')
         .find_map(|pair| pair.strip_prefix("service="));
     let method = request.method().clone();
-    let result = match (&method, path) {
-        (Method::Get, "/info/refs")
-            if matches!(service, Some("git-upload-pack" | "git-receive-pack")) =>
-        {
-            cgi(backend, request, pusher, path, query)
-        }
-        (Method::Post, "/git-upload-pack" | "/git-receive-pack") => {
-            cgi(backend, request, pusher, path, query)
-        }
-        (Method::Post, "/agentfs/apply") if pusher.rights.contains(&Right::Integrator) => {
-            let (status, body) = apply(backend);
-            request.respond(
-                Response::from_data(body)
-                    .with_status_code(status)
-                    .with_header(content_type("application/json")),
-            )
-        }
-        (Method::Post, "/agentfs/apply") => request.respond(plain(
-            403,
-            format!(
-                "{} may not apply the queue (Integrator right needed)",
-                pusher.name
+    let result = match (&method, path, service) {
+        (Method::Get, "/info/refs", Some("git-upload-pack"))
+        | (Method::Post, "/git-upload-pack", _) => match Scratch::fetch(backend) {
+            Ok(view) => cgi(
+                backend,
+                view.path(),
+                &backend.fetch,
+                request,
+                pusher,
+                path,
+                query,
             ),
-        )),
+            Err(e) => {
+                eprintln!("serve-git: {e}");
+                request.respond(plain(500, "the volume's refs could not be read"))
+            }
+        },
+        (Method::Get, "/info/refs", Some("git-receive-pack"))
+        | (Method::Post, "/git-receive-pack", _) => cgi(
+            backend,
+            &backend.push.dir,
+            &backend.push.config,
+            request,
+            pusher,
+            path,
+            query,
+        ),
         _ => request.respond(plain(404, "not found")),
     };
     if let Err(e) = result {
@@ -387,13 +395,13 @@ fn handle(backend: &Backend, request: tiny_http::Request) {
 /// Copies the request body to an unlinked file under the state area, read
 /// back from its start: git's stdin.
 fn spool(backend: &Backend, request: &mut tiny_http::Request) -> io::Result<(File, u64)> {
-    let dir = backend.state.meta().join(SPOOL_DIR);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let n = backend.spooled.fetch_add(1, Ordering::Relaxed);
+    let dir = own_dir(&backend.state, "")?;
+    let n = backend.scratch.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("body-{}-{n}", std::process::id()));
+    // A leftover of this pid's (a killed earlier process) is no body of
+    // this request's: `create_new` refuses it, and a start sweeps it. Made
+    // and unlinked under the making lock, so a sweep never meets it named.
+    let making = making(&backend.state)?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -401,14 +409,18 @@ fn spool(backend: &Backend, request: &mut tiny_http::Request) -> io::Result<(Fil
         .mode(0o600)
         .open(&path)?;
     let _ = fs::remove_file(&path);
+    drop(making);
     let len = io::copy(request.as_reader(), &mut file)?;
     file.rewind()?;
     Ok((file, len))
 }
 
-/// Runs `git http-backend` for one request and streams its answer.
+/// Runs `git http-backend` on the repository `dir` with the `-c` settings
+/// `config` for one request and streams its answer.
 fn cgi(
     backend: &Backend,
+    dir: &Path,
+    config: &[String],
     mut request: tiny_http::Request,
     pusher: &Pusher,
     path: &str,
@@ -421,19 +433,18 @@ fn cgi(
             return request.respond(plain(500, "the request could not be read"));
         }
     };
-    let mut cmd = git_cli::command(&backend.git, &backend.git_dir);
+    let mut cmd = git_cli::command(&backend.git, dir);
     cmd.env_remove("GIT_DIR");
-    for setting in &backend.config {
+    for setting in config {
         cmd.arg("-c").arg(setting);
     }
     cmd.arg("http-backend")
-        .envs(backend.env.iter().map(|(k, v)| (k, v)))
         .env("GATEWAY_INTERFACE", "CGI/1.1")
         .env("SERVER_PROTOCOL", "HTTP/1.1")
         .env("REQUEST_METHOD", request.method().as_str())
         .env("PATH_INFO", path)
         .env("QUERY_STRING", query)
-        .env("GIT_PROJECT_ROOT", &backend.git_dir)
+        .env("GIT_PROJECT_ROOT", dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("REMOTE_USER", &pusher.name)
         .env("CONTENT_LENGTH", len.to_string())
@@ -548,65 +559,10 @@ fn read_cgi_head(reader: &mut impl BufRead) -> io::Result<CgiHead> {
     }
 }
 
-/// What `POST /agentfs/apply` answers when `patch apply` ran.
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ApplyRun {
-    /// `agentfs patch apply`'s exit status and what it printed.
-    Ran { exit: i32, output: String },
-}
-
-/// `POST /agentfs/apply`: `agentfs patch apply` (a running daemon first).
-/// Its status and JSON body: a daemon's reply (409 when attached), or the
-/// command's run (200 exit 0, 422 exit 1, 409 exit 75, else 500).
-fn apply(backend: &Backend) -> (u16, Vec<u8>) {
-    let json = |reply: &Reply| serde_json::to_vec(reply).unwrap_or_default();
-    match control::call(&backend.state.control_dir(), &Request::apply(true)) {
-        Ok(reply @ (Reply::Attached { .. } | Reply::Busy(_))) => return (409, json(&reply)),
-        // A daemon from before `apply`: the command's lock path refuses.
-        Ok(Reply::Error(m)) if m.contains("unknown variant") => {}
-        Ok(reply) => return (500, json(&reply)),
-        Err(ClientError::NotRunning | ClientError::Protocol(_)) => {}
-        Err(ClientError::Io(e)) => {
-            return (500, json(&Reply::Error(format!("the control socket: {e}"))));
-        }
-    }
-    let mut cmd = Command::new(&backend.exe);
-    cmd.arg("--state").arg(backend.state.root());
-    if let Some(root) = &backend.root {
-        cmd.arg("--root").arg(root);
-    }
-    cmd.args(["patch", "apply"])
-        .envs(backend.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null());
-    let (status, run) = match cmd.output() {
-        Ok(out) => {
-            let exit = out.status.code().unwrap_or(-1);
-            let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
-            output.push_str(&String::from_utf8_lossy(&out.stderr));
-            let status = match exit {
-                0 => 200,
-                1 => 422,
-                e if e == i32::from(EXIT_LOCKED) => 409,
-                _ => 500,
-            };
-            (status, ApplyRun::Ran { exit, output })
-        }
-        Err(e) => (
-            500,
-            ApplyRun::Ran {
-                exit: -1,
-                output: format!("running agentfs patch apply: {e}"),
-            },
-        ),
-    };
-    (status, serde_json::to_vec(&run).unwrap_or_default())
-}
-
-/// The `pre-receive` hook (`serve-git admit`): exit 0 admits the push;
-/// 1 refuses it whole, with the reason on stderr, which git relays to the
-/// pusher.
-pub(crate) fn admit_hook(state: &StateDir) -> Result<ExitCode> {
+/// The `pre-receive` hook (`serve-git admit`), run by `git receive-pack` in
+/// the inbox: exit 0 admits the push; 1 refuses it whole, with the reason
+/// on stderr, which git relays to the pusher.
+pub(crate) fn admit_hook(state: &Path) -> Result<ExitCode> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     Ok(match admit_push(state, &input) {
@@ -618,7 +574,34 @@ pub(crate) fn admit_hook(state: &StateDir) -> Result<ExitCode> {
     })
 }
 
-fn admit_push(state: &StateDir, input: &str) -> Result<(), String> {
+/// One line of the hook's input, `<old> <new> <ref>`; `None` for the
+/// all-zero id of a created ref's old side or a deleted ref's new side.
+#[derive(Debug, PartialEq, Eq)]
+struct RefUpdate {
+    old: Option<CommitId>,
+    new: Option<CommitId>,
+    name: String,
+}
+
+impl RefUpdate {
+    fn parse(line: &str) -> Option<Self> {
+        let side = |word: &str| -> Option<Option<CommitId>> {
+            if word == ZERO {
+                Some(None)
+            } else {
+                word.parse().ok().map(Some)
+            }
+        };
+        let mut words = line.split_whitespace();
+        let old = side(words.next()?)?;
+        let new = side(words.next()?)?;
+        let name = words.next()?.to_owned();
+        words.next().is_none().then_some(Self { old, new, name })
+    }
+}
+
+/// Judges a whole push (all or nothing; see the module docs).
+fn admit_push(state: &Path, input: &str) -> Result<(), String> {
     let user = std::env::var("REMOTE_USER")
         .map_err(|_| "no authenticated pusher (REMOTE_USER is not set)".to_owned())?;
     let pushers = pushers(state).map_err(|e| format!("{e:#}"))?;
@@ -626,87 +609,316 @@ fn admit_push(state: &StateDir, input: &str) -> Result<(), String> {
         .iter()
         .find(|p| p.name == user)
         .ok_or_else(|| format!("{user} is not a pusher of this volume"))?;
-    let settings = Settings::load(&state.git()).map_err(|e| e.to_string())?;
+    let identity = match launcher::found(state) {
+        Ok(Ok(identity)) => identity,
+        Ok(Err(_)) => return Err(format!("{} holds no tree volume", state.display())),
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    let prefix = Prefix::of(&identity.name);
     let updates = input
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| RefUpdate::parse(l).ok_or_else(|| format!("bad hook input {l:?}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let repo = Repository::open_bare(state.git()).map_err(|e| e.to_string())?;
-    // The pushed objects, still quarantined.
-    if let Some(quarantine) =
-        std::env::var_os("GIT_QUARANTINE_PATH").or_else(|| std::env::var_os("GIT_OBJECT_DIRECTORY"))
-    {
-        repo.odb()
-            .and_then(|odb| odb.add_disk_alternate(&quarantine.to_string_lossy()))
-            .map_err(|e| format!("reading the pushed objects: {e}"))?;
-    }
-    admit::admit(
-        &repo,
-        &settings.volume,
-        &settings.branch_ref,
-        pusher,
-        &updates,
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// The `post-receive` hook (`serve-git arrived`): judges and notifies,
-/// never lands. Always exit 0: a push git already kept is never failed
-/// afterwards. A judging failure is printed (the pusher sees it); a
-/// notify failure raises `NotifyFailed` ([`patch_cmd::judge`]).
-pub(crate) fn arrived_hook(state: &StateDir, pod: &Pod) -> Result<ExitCode> {
-    // git writes the updates to stdin; they are not needed.
-    let _ = io::copy(&mut io::stdin(), &mut io::sink());
-    match control::call(&state.control_dir(), &Request::judge()) {
-        Ok(Reply::Judged { verdicts }) => print_verdicts(&verdicts),
-        Ok(Reply::Error(m)) if m.contains("unknown variant") => {
-            eprintln!("agentfs: the running daemon cannot judge yet; its next run judges the push")
+    let landed = patch_store::read_built(state)
+        .map_err(|e| format!("reading the patch queue's row: {e}"))?
+        .map(|row| row.value)
+        .unwrap_or_default();
+    let mut pushed: Option<(Scratch, InboxRepo)> = None;
+    for update in &updates {
+        let Some(new) = update.new else {
+            return Err(format!("deleting {} is not allowed", update.name));
+        };
+        let Some(number) = update
+            .name
+            .strip_prefix(prefix.inbox_refs().as_str())
+            .and_then(|n| n.parse::<PatchNumber>().ok())
+        else {
+            return Err(format!(
+                "{} is not a ref pushers write: only {}<n>, ten digits from 0000000001",
+                update.name,
+                prefix.inbox_refs()
+            ));
+        };
+        need(pusher, Right::Offer, &format!("offer patch {number}"))?;
+        if landed
+            .patches
+            .get(&number)
+            .is_some_and(|record| matches!(record.verdict, Verdict::Landed { .. }))
+        {
+            return Err(format!(
+                "patch {number} has landed: its number is not used again"
+            ));
         }
-        Ok(other) => eprintln!("agentfs: judging through the daemon: {other:?}"),
-        Err(ClientError::NotRunning | ClientError::Protocol(_)) => judge_locked(state, pod),
-        Err(ClientError::Io(e)) => eprintln!("agentfs: the daemon's control socket: {e}"),
+        let reader = match &pushed {
+            Some(reader) => reader,
+            None => {
+                let scratch = Scratch::pushed(state)?;
+                let inbox = InboxRepo::reading(scratch.path(), &prefix);
+                pushed.insert((scratch, inbox))
+            }
+        };
+        let patch = reader
+            .1
+            .read_patch(number, new)
+            .map_err(|e| format!("patch {number}: its tip cannot be read as a commit: {e}"))?;
+        if let Some(unfit) = &patch.unfit {
+            return Err(format!("patch {number}: {}", unfit_reason(unfit)));
+        }
+        if patch.barrier {
+            need(
+                pusher,
+                Right::Barrier,
+                &format!("offer barrier patch {number}"),
+            )?;
+        }
+        // Replacing a barrier, whatever with, removes it; a tip that cannot
+        // be read counts as one.
+        if let Some(old) = update.old
+            && reader
+                .1
+                .read_patch(number, old)
+                .map_or(true, |old: InboxPatch| old.barrier)
+        {
+            need(
+                pusher,
+                Right::Barrier,
+                &format!("replace barrier patch {number}"),
+            )?;
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-fn print_verdicts(verdicts: &[(u64, Verdict)]) {
-    for (n, verdict) in verdicts {
-        let (label, detail) = patch_cmd::verdict_parts(verdict);
-        eprintln!("agentfs: patch {n} {label}{detail}");
+/// `Ok` when `pusher` holds `right`, else why the push is refused.
+fn need(pusher: &Pusher, right: Right, what: &str) -> Result<(), String> {
+    if pusher.rights.contains(&right) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} may not {what} (the `{}` right is needed)",
+            pusher.name,
+            right.as_str()
+        ))
     }
 }
 
-/// No daemon: judges under the state-area lock, taken without waiting;
-/// another holder's own run judges.
-fn judge_locked(state: &StateDir, pod: &Pod) {
-    let _lock = match StateLock::acquire(state, "serve-git arrived", Duration::ZERO) {
+/// Why an unfit tip is refused, in the queue's words (the hold it would
+/// get).
+fn unfit_reason(unfit: &Unfit) -> String {
+    match unfit {
+        Unfit::MergeCommit => format!(
+            "{}: a patch has one parent",
+            HoldReason::MergeCommit.as_str()
+        ),
+        Unfit::TooLarge { paths } => format!(
+            "{}: {paths} paths differ from its parent, more than {}",
+            HoldReason::TooLarge.as_str(),
+            agentfs_contracts::patches::MAX_PATCH_PATHS
+        ),
+        Unfit::Unsupported { paths } if paths.is_empty() => format!(
+            "{}: a patch has a parent on the root's line",
+            HoldReason::Unsupported.as_str()
+        ),
+        Unfit::Unsupported { paths } => format!(
+            "{}: outside the volume's layout: {}",
+            HoldReason::Unsupported.as_str(),
+            paths.join(", ")
+        ),
+    }
+}
+
+/// The kinds of scratch [`Scratch`] makes under `serve-git/`, and the
+/// spooled bodies: each entry is named `<kind>-<pid>-...` by the process
+/// that made it, so a start sweeps what dead processes left ([`sweep`]).
+const SCRATCH_KINDS: [&str; 3] = ["fetch", "admit", "body"];
+
+/// A bare repository made for one request under `serve-git/`, named
+/// `<kind>-<pid>-<random>` and created exclusively, so it is new by
+/// construction (never a leftover's), locked as live ([`LIVE_LOCK`]) while
+/// it lives and removed when dropped. Its objects are other repositories'
+/// through alternates; nothing in it is kept, so it is made with no fsync.
+/// A fetch lists the producer's refs from one; a push's admission reads the
+/// pushed tip through one.
+struct Scratch {
+    /// First, so the repository is removed while still locked.
+    dir: tempfile::TempDir,
+    _live: FileLock,
+}
+
+impl Scratch {
+    /// A new scratch repository of `kind`, its alternates `alternates`
+    /// (absolute) in that order.
+    fn make(state: &Path, kind: &str, alternates: &[PathBuf]) -> Result<Self, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("a scratch repository: {e}");
+        let parent = own_dir(state, "").map_err(|e| failed(&e))?;
+        let making = making(state).map_err(|e| failed(&e))?;
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{kind}-{}-", std::process::id()))
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .map_err(|e| failed(&e))?;
+        let live = FileLock::open(&dir.path().join(LIVE_LOCK))
+            .and_then(|file| FileLock::wait(file, Mode::Exclusive))
+            .map_err(|e| failed(&e))?;
+        drop(making);
+        // A bare repository as git lays one out, written with plain file
+        // writes: libgit2 here fsyncs everything it writes, and nothing of
+        // this repository is kept.
+        let mut text = String::new();
+        for alternate in alternates {
+            text.push_str(&alternate.to_string_lossy());
+            text.push('\n');
+        }
+        let info = dir.path().join("objects").join("info");
+        fs::create_dir_all(&info).map_err(|e| failed(&e))?;
+        fs::create_dir(dir.path().join("refs")).map_err(|e| failed(&e))?;
+        fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").map_err(|e| failed(&e))?;
+        fs::write(info.join("alternates"), text).map_err(|e| failed(&e))?;
+        Ok(Self { dir, _live: live })
+    }
+
+    /// `refs` written as the repository's `packed-refs`, sorted, its one
+    /// file of refs.
+    fn list(&self, mut refs: Vec<(String, CommitId)>) -> io::Result<()> {
+        refs.sort();
+        let mut text = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for (name, tip) in refs {
+            text.push_str(&format!("{tip} {name}\n"));
+        }
+        fs::write(self.path().join("packed-refs"), text)
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The repository a push's tips are read through: its alternates are
+    /// the push's quarantined objects (`GIT_QUARANTINE_PATH`), the inbox's
+    /// objects and `history.git`'s, so [`InboxRepo::read_patch`] reads a tip
+    /// git has not kept yet.
+    fn pushed(state: &Path) -> Result<Self, String> {
+        let mut alternates = Vec::new();
+        if let Some(quarantine) = std::env::var_os("GIT_QUARANTINE_PATH")
+            .or_else(|| std::env::var_os("GIT_OBJECT_DIRECTORY"))
+        {
+            let quarantine = PathBuf::from(quarantine);
+            alternates.push(if quarantine.is_absolute() {
+                quarantine
+            } else {
+                // receive-pack runs its hooks in the inbox.
+                state.join("inbox.git").join(quarantine)
+            });
+        }
+        alternates.push(state.join("inbox.git").join("objects"));
+        alternates.push(state.join(HISTORY).join("objects"));
+        Self::make(state, "admit", &alternates)
+            .map_err(|e| format!("reading the pushed objects: {e}"))
+    }
+
+    /// What one fetch request is served from: the refs a producer reads
+    /// ([`inbox::producer_refs`]), read now, over the inbox's and
+    /// `history.git`'s objects.
+    fn fetch(backend: &Backend) -> Result<Self, String> {
+        let state = &backend.state;
+        let view = Self::make(
+            state,
+            "fetch",
+            &[
+                state.join("inbox.git").join("objects"),
+                state.join(HISTORY).join("objects"),
+            ],
+        )?;
+        let refs = inbox::producer_refs(state, &backend.prefix)
+            .map_err(|e| format!("reading the volume's refs: {e}"))?;
+        view.list(
+            refs.into_iter()
+                .map(|(name, tip)| (name.as_str().to_owned(), tip))
+                .collect(),
+        )
+        .map_err(|e| format!("a scratch repository: {e}"))?;
+        Ok(view)
+    }
+}
+
+/// The lock under `serve-git/` a [`sweep`] holds alone and the making of
+/// each scratch entry holds shared ([`making`]): a sweep never meets an
+/// entry made but not locked yet.
+const SWEEP_LOCK: &str = "sweep.lock";
+
+/// The lock file in each scratch repository, held by the process that made
+/// it for as long as it lives: a sweep that can take it knows its maker is
+/// gone, in whatever process or container (pid namespace) that ran.
+const LIVE_LOCK: &str = "live.lock";
+
+/// The making of a scratch entry, held shared until the entry is locked as
+/// live (or, a spooled body, unlinked).
+fn making(state: &Path) -> io::Result<FileLock> {
+    let dir = own_dir(state, "")?;
+    FileLock::wait(FileLock::open(&dir.join(SWEEP_LOCK))?, Mode::Shared)
+}
+
+/// Removes each scratch entry under `serve-git/` (a [`SCRATCH_KINDS`]
+/// name) whose maker is gone: what a killed request or hook left. Liveness
+/// is the entry's [`LIVE_LOCK`], never a process id: a live entry, another
+/// `serve-git`'s on the same state area in another container included, is
+/// kept. A spooled body lives unlinked, so a named one is a leftover. An
+/// entry that cannot be removed is a warning, and the start goes on.
+/// Answers how many it removed.
+fn sweep(state: &Path) -> usize {
+    let warn = |what: &dyn std::fmt::Display, e: &io::Error| {
+        eprintln!("serve-git: warning: sweeping {DIR}/: {what}: {e}");
+    };
+    let alone = own_dir(state, "")
+        .and_then(|dir| FileLock::open(&dir.join(SWEEP_LOCK)))
+        .and_then(|file| FileLock::wait(file, Mode::Exclusive));
+    let _alone = match alone {
         Ok(lock) => lock,
-        Err(LockError::Busy { holder, .. }) => {
-            eprintln!("agentfs: the volume is in use ({holder}); its run judges the push");
-            return;
-        }
         Err(e) => {
-            eprintln!("agentfs: judging the push: {e}");
-            return;
+            warn(&SWEEP_LOCK, &e);
+            return 0;
         }
     };
-    if let Err(e) = (|| -> Result<()> {
-        let session = Session::start(state, pod)?;
-        let settings = Settings::load(&state.git())?;
-        let committer =
-            IdentityRenderer::new(settings.identity.clone(), &pod.context(&settings.volume))?
-                .committer()
-                .clone();
-        let applier =
-            Applier::with_identity(committer, session.events.clone(), session.telemetry());
-        let judged = patch_cmd::judge(state, &applier);
-        session.finish();
-        print_verdicts(&judged?);
-        Ok(())
-    })() {
-        eprintln!("agentfs: judging the push: {e:#}");
+    let entries = match fs::read_dir(state.join(DIR)) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn(&"reading it", &e);
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn(&"reading it", &e);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name
+            .split_once('-')
+            .is_some_and(|(kind, _)| SCRATCH_KINDS.contains(&kind))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let gone = match entry.file_type().map(|kind| kind.is_dir()) {
+            Ok(true) => match FileLock::try_take(&path.join(LIVE_LOCK), Mode::Exclusive) {
+                Ok(Some(_dead)) => fs::remove_dir_all(&path),
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            },
+            Ok(false) => fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        match gone {
+            Ok(()) => removed += 1,
+            Err(e) => warn(&name, &e),
+        }
     }
+    removed
 }
 
 #[cfg(test)]
@@ -736,26 +948,58 @@ mod tests {
         assert!(read_cgi_head(&mut &b"Status: soon\r\n\r\n"[..]).is_err());
     }
 
+    /// A fetch hides only its scratch repository's `HEAD` and takes no
+    /// push; a push runs agentfs's hooks and no upload-pack.
     #[test]
-    fn only_the_volumes_refs_are_shown() {
-        let config = git_config("v", "refs/heads/agentfs/v", Path::new("/h"));
-        let hide: Vec<&str> = config
+    fn a_fetch_hides_head_and_takes_no_push() {
+        let hide: Vec<String> = fetch_config()
             .iter()
             .filter_map(|c| c.strip_prefix("transfer.hideRefs="))
+            .map(str::to_owned)
             .collect();
-        assert_eq!(
-            hide,
-            [
-                "refs",
-                "HEAD",
-                "!refs/heads/agentfs/v",
-                "!refs/agentfs/v/inbox",
-                "!refs/agentfs/v/applied",
-                "!refs/agentfs/v/approved",
-                "!refs/agentfs/v/status",
-            ]
-        );
-        assert!(config.contains(&"core.hooksPath=/h".to_owned()));
+        assert_eq!(hide, ["HEAD"]);
+        assert!(fetch_config().contains(&"http.receivepack=false".to_owned()));
+        let push = push_config(Path::new("/h"));
+        assert!(push.contains(&"core.hooksPath=/h".to_owned()));
+        assert!(push.contains(&"http.uploadpack=false".to_owned()));
+    }
+
+    #[test]
+    fn hook_input_parses() {
+        let tip = "1".repeat(40);
+        let created = RefUpdate::parse(&format!("{ZERO} {tip} refs/x")).unwrap();
+        assert_eq!(created.old, None);
+        assert_eq!(created.new, Some(tip.parse().unwrap()));
+        assert_eq!(created.name, "refs/x");
+        let deleted = RefUpdate::parse(&format!("{tip} {ZERO} refs/x")).unwrap();
+        assert_eq!(deleted.new, None);
+        assert!(RefUpdate::parse(&format!("{tip} {tip}")).is_none());
+        assert!(RefUpdate::parse(&format!("{tip} {tip} refs/x extra")).is_none());
+        assert!(RefUpdate::parse("nothex nothex refs/x").is_none());
+    }
+
+    /// A start sweeps only the scratch entries it can lock: a live scratch
+    /// repository is kept whatever pid its name carries (this process's
+    /// own here, as two servers in two containers, each PID 1, would
+    /// share); a dead one's and a leftover body are removed, whatever pid
+    /// theirs carry (1 is alive here).
+    #[test]
+    fn the_sweep_keeps_what_is_alive() {
+        let state = tempfile::tempdir().unwrap();
+        let live = Scratch::make(state.path(), "fetch", &[]).unwrap();
+        let dir = state.path().join(DIR);
+        let dead = dir.join("admit-1-dead");
+        fs::create_dir_all(dead.join("objects")).unwrap();
+        let body = dir.join(format!("body-{}-7", std::process::id()));
+        fs::write(&body, "x").unwrap();
+        fs::write(dir.join("unrelated"), "kept").unwrap();
+        assert_eq!(sweep(state.path()), 2);
+        assert!(live.path().join("HEAD").exists());
+        assert!(!dead.exists());
+        assert!(!body.exists());
+        assert!(dir.join("unrelated").exists());
+        drop(live);
+        assert_eq!(sweep(state.path()), 0);
     }
 
     #[test]

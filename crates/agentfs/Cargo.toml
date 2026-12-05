@@ -17,6 +17,7 @@ rank = "umbrella"
 agentfs-clients = { version = "0.1.0", path = "../agentfs-clients" }
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
+agentfs-patches = { version = "0.1.0", path = "../agentfs-patches" }
 agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }
 agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
 agentfs-service = { version = "0.1.0", path = "../agentfs-service" }

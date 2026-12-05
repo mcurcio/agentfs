@@ -273,6 +273,50 @@ pub struct BuiltSnapshot {
 /// [`Objects`].
 pub(in crate::tree_actor) type BuiltObjects = imbl::OrdMap<TreeId, Objects>;
 
+/// A tree's head as built with that head's object numbers: the only input
+/// that gives a snapshot's files their tree's objects
+/// ([`super::format::read_tree`]). Only history makes one, from one point's
+/// pointers and every tree's objects at that same point, choosing the tree's
+/// own: a tree's map never meets another tree's commit or another point's.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tree_actor) struct TreeAt<'a> {
+    head: Oid,
+    objects: &'a Objects,
+}
+
+impl<'a> TreeAt<'a> {
+    /// `tree`'s branch in `pointers`, with its objects in `objects`, every
+    /// tree's at the same point as `pointers`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::tree_actor::Error::NotFound`] for no branch of `tree`.
+    pub(in crate::tree_actor::history) fn of(
+        pointers: &Pointers,
+        objects: &'a BuiltObjects,
+        tree: TreeId,
+    ) -> crate::tree_actor::Result<Self> {
+        static NONE: LazyLock<Objects> = LazyLock::new(Objects::new);
+        let head = pointers
+            .get(&super::refs::branch(tree))
+            .ok_or(crate::tree_actor::Error::NotFound)?;
+        Ok(Self {
+            head,
+            objects: objects.get(&tree).unwrap_or(&NONE),
+        })
+    }
+
+    /// The tree's head commit.
+    pub(in crate::tree_actor) fn head(self) -> Oid {
+        self.head
+    }
+
+    /// Its object numbers, by identity.
+    pub(in crate::tree_actor::history) fn objects(self) -> &'a Objects {
+        self.objects
+    }
+}
+
 impl BuiltSnapshot {
     /// The built point this snapshot is at.
     pub fn at(&self) -> RecordNo {
@@ -306,10 +350,39 @@ impl BuiltSnapshot {
         &self.owners
     }
 
-    /// `tree`'s object numbers as built; none for a tree not built.
-    pub(in crate::tree_actor) fn objects(&self, tree: TreeId) -> &Objects {
-        static NONE: LazyLock<Objects> = LazyLock::new(Objects::new);
-        self.objects.get(&tree).unwrap_or(&NONE)
+    /// `tree`'s head as built, with its object numbers at this point.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::tree_actor::Error::NotFound`] for a tree not built.
+    pub(in crate::tree_actor) fn tree_at(
+        &self,
+        tree: TreeId,
+    ) -> crate::tree_actor::Result<TreeAt<'_>> {
+        TreeAt::of(&self.pointers, &self.objects, tree)
+    }
+
+    /// Whether `commit` is on the root's line as built: the first-parent
+    /// chain of the root's head, its landing merges included and a fork's
+    /// own commits not (docs/trees.md, "Forks made at a commit"). The line
+    /// only grows, so a `true` stays true.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the store.
+    pub(in crate::tree_actor) fn on_root_line(
+        &self,
+        commit: Oid,
+    ) -> crate::tree_actor::Result<bool> {
+        let repo = self.repo();
+        let mut at = self.head(TreeId::Root);
+        while let Some(oid) = at {
+            if oid == commit {
+                return Ok(true);
+            }
+            at = repo.read_commit(oid)?.parents.first().copied();
+        }
+        Ok(false)
     }
 
     /// `tree`'s queue as built: each entry's ref and commit, in queue order.
@@ -616,16 +689,18 @@ impl History {
     /// bytes it adds for the builder to write: the builder's event, and the
     /// gate's count. `None` (rows alone) adds to no tree's lag. `ends` is
     /// the write-open the step ends (`Change::saved_open`), kept for the
-    /// compactor until the step is built.
+    /// compactor until the step is built. `group`: a point's group, whose
+    /// lag is its own.
     pub(in crate::tree_actor) fn appended_step(
         &self,
         step: RecordNo,
         cost: Option<(TreeId, u64)>,
         ends: Option<u64>,
+        group: Option<String>,
     ) {
         let mut state = self.state();
         if let Some((tree, bytes)) = cost {
-            state.gate.appended(tree, step, bytes);
+            state.gate.appended(tree, group, step, bytes);
         }
         if let Some(handle) = ends {
             state.ended.push_back((step, handle));
@@ -717,13 +792,16 @@ impl History {
     }
 
     /// The builder's wait for work: the record to build through, once one is
-    /// wanted past the built point and, after a failure, asked again since
-    /// `seen` requests. `None` when it should stop.
-    pub(in crate::tree_actor) fn next_work(&self, seen: &mut u64) -> Option<RecordNo> {
+    /// wanted past the built point and, after a failure or a batch that
+    /// stopped `short` of a rename whose file's earlier save is not
+    /// appended yet, asked again since `seen` requests (a step appended, a
+    /// want, a stop). `None` when it should stop: at a stop, such a builder
+    /// makes one more batch and exits without building through `wanted`.
+    pub(in crate::tree_actor) fn next_work(&self, seen: &mut u64, short: bool) -> Option<RecordNo> {
         let mut state = self.state();
         loop {
             if state.wanted > state.built {
-                if state.failed.is_none() || state.requests > *seen {
+                if (state.failed.is_none() && !short) || state.requests > *seen {
                     *seen = state.requests;
                     #[cfg(test)]
                     {
@@ -952,6 +1030,35 @@ impl History {
                 return Err(WaitError::Stopped);
             }
             waited.get_or_insert((cause, Instant::now()));
+            state = self.wait(state);
+        }
+    }
+
+    /// The lag gate of a member call of `group` in `tree`: returns once the
+    /// group's own points' lag is under the limit or the builder has
+    /// failed, on a built or failed event (never a timer).
+    ///
+    /// # Errors
+    ///
+    /// [`WaitError::Stopped`] at shutdown.
+    pub(in crate::tree_actor) fn admit_group(
+        &self,
+        tree: TreeId,
+        group: &str,
+    ) -> Result<(), WaitError> {
+        let mut state = self.state();
+        let mut waited: Option<Instant> = None;
+        loop {
+            if state.gate.admits_group(tree, group) {
+                if let Some(since) = waited {
+                    crate::tree_actor::stages::gate_waited(super::lag::GateCause::Lag, since);
+                }
+                return Ok(());
+            }
+            if state.stopped || state.stopping {
+                return Err(WaitError::Stopped);
+            }
+            waited.get_or_insert_with(Instant::now);
             state = self.wait(state);
         }
     }
@@ -1187,15 +1294,16 @@ impl History {
         }
     }
 
-    /// The builder's trees at the built point, with the point, once the
-    /// built point is past `since`: shared, O(1).
+    /// The builder's trees at the built point, with the point and each
+    /// tree's object numbers there (a tree no batch has moved since open has
+    /// none), once the built point is past `since`: shared, O(1).
     pub(in crate::tree_actor) fn built_trees(
         &self,
         since: RecordNo,
-    ) -> Option<(RecordNo, imbl::OrdMap<TreeId, Tree>)> {
+    ) -> Option<(RecordNo, imbl::OrdMap<TreeId, Tree>, BuiltObjects)> {
         let state = self.state();
         let trees = state.trees.as_ref().filter(|_| state.built > since)?;
-        Some((state.built, trees.clone()))
+        Some((state.built, trees.clone(), state.objects.clone()))
     }
 
     /// Each tree's lag, the oldest unbuilt step's age and the builder's health.

@@ -60,16 +60,14 @@ drain_queue() {
 # A mount of the root alone, killed once its client's attach is built and the
 # mount is at rest (`tree_at_rest`): the volume stays staged (a stage then writes nothing), the
 # client attached (a mount then rebinds it) and every pointer switched (a mount
-# then appends no switch record before its own first step is built). Returns
-# once the killed process's lease is free.
+# then appends no switch record before its own first step is built).
 leave_root_attached() {
   local before
   before=$(tree_git_root_clients "$work/state/history.git")
   start '' root
   tree_git_wait_root_attached "$work/state/history.git" "$before"
   tree_at_rest "$work/metrics.json"
-  tree_kill_mount "$pid" "$work/mount.log" "$work/main"; pid=
-  flock "$work/state/actor.lock" true
+  tree_kill_mount "$pid" "$work/mount.log" "$work/state" "$work/main"; pid=
 }
 points=(tree.wal_before_header tree.wal_after_payload tree.wal_before_fsync tree.wal_after_fsync tree.before_step tree.build_before_batch tree.build_after_pack tree.build_after_built_log tree.build_after_ref_copy)
 for point in "${points[@]}"; do
@@ -142,8 +140,7 @@ PY
   # Wait for the requested failpoint, and require evidence that it fired.
   for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
   if kill -0 "$pid" 2>/dev/null; then echo "$point did not fire" >&2; exit 1; fi
-  status=0; tree_wait_exit "$pid" 60 || status=$?; pid=
-  [ "$status" = 137 ] || { echo "agentfs exited with status $status, not the failpoint's SIGKILL" >&2; cat "$work/mount.log" >&2; exit 1; }
+  tree_killed "$pid" "$work/mount.log" "$work/state" "$work/main"; pid=
   wait "$client" 2>/dev/null || true
   grep -F "agentfs failpoint $point triggered (kill)" "$work/mount.log" >/dev/null || { cat "$work/mount.log" >&2; exit 1; }
   # The kill met the call its count names: the receipt holds every call that
@@ -158,7 +155,6 @@ PY
   got=$(tr '\n' ' ' < "$work/receipt" | sed 's/ $//')
   [ "$meets" != close ] || got=${got% close}
   [ "$got" = "$want" ] || { echo "$spec met the wrong call: receipt '$got', expected '$want'" >&2; cat "$work/mount.log" >&2; exit 1; }
-  tree_unmount_dead "$work/main"
   "$bin" --state "$work/state" init --volume t
   gitdir=$work/state/history.git
   [ "$(tree_git_file "$gitdir" root baseline)" = baseline ]
@@ -185,9 +181,8 @@ for point in tree.after_ref_rebuild; do
   printf saved > "$work/main/kept"
   fusermount3 -u "$work/main"; fusermount3 -u "$work/fork"
   tree_wait_exit "$pid"; pid=
-  status=0
-  AGENTFS_FAILPOINTS="$point=kill" "$bin" --state "$work/state" init --volume t >"$work/open.log" 2>&1 || status=$?
-  [ "$status" = 137 ] || { echo "$point did not kill: $status" >&2; cat "$work/open.log" >&2; exit 1; }
+  AGENTFS_FAILPOINTS="$point=kill" "$bin" --state "$work/state" init --volume t >"$work/open.log" 2>&1 & pid=$!
+  tree_killed "$pid" "$work/open.log" "$work/state"; pid=
   grep -F "agentfs failpoint $point triggered (kill)" "$work/open.log" >/dev/null
   "$bin" --state "$work/state" init --volume t
   gitdir=$work/state/history.git
@@ -219,9 +214,8 @@ for gap in covered written renamed dir_synced before_unlink; do
     [ "$reached" != "$gap" ] || break
     echo go >&8
   done
-  tree_kill_mount "$pid" "$work/mount.log" "$work/main"; pid=
+  tree_kill_mount "$pid" "$work/mount.log" "$work/state" "$work/main"; pid=
   exec 7<&- 8>&-
-  flock "$work/state/actor.lock" true
   "$bin" --state "$work/state" init --volume t
   gitdir=$work/state/history.git
   [ "$(tree_git_file "$gitdir" root kept)" = saved ]
@@ -234,9 +228,8 @@ for gap in covered written renamed dir_synced before_unlink; do
 done
 # A first init killed before its `format` starts over.
 rm -rf "$work/state"
-status=0
-AGENTFS_FAILPOINTS=tree.init_before_format=kill "$bin" --state "$work/state" init --volume t >"$work/open.log" 2>&1 || status=$?
-[ "$status" = 137 ] || { echo "tree.init_before_format did not kill: $status" >&2; cat "$work/open.log" >&2; exit 1; }
+AGENTFS_FAILPOINTS=tree.init_before_format=kill "$bin" --state "$work/state" init --volume t >"$work/open.log" 2>&1 & pid=$!
+tree_killed "$pid" "$work/open.log" "$work/state"; pid=
 [ -e "$work/state/initializing" ]
 "$bin" --state "$work/state" init --volume t
 [ ! -e "$work/state/initializing" ]
@@ -267,7 +260,7 @@ for _ in $(seq 1 200); do
   kill -0 "$client"; sleep .1
 done
 [ -f "$work/orphan-receipt" ]
-tree_kill_mount "$pid" "$work/mount.log" "$work/main" "$work/fork"; pid=
+tree_kill_mount "$pid" "$work/mount.log" "$work/state" "$work/main" "$work/fork"; pid=
 kill "$client"; wait "$client" 2>/dev/null || true
 "$bin" --state "$work/state" init --volume t
 gitdir=$work/state/history.git
@@ -275,7 +268,7 @@ gitdir=$work/state/history.git
 git --git-dir="$gitdir" rev-list --all > "$work/orphan-commits"
 while read -r commit; do
   prefix=
-  if git --git-dir="$gitdir" show -s --format=%B "$commit" | grep -Fx 'Agentfs-Format: envelope-2' >/dev/null; then prefix=:files; fi
+  if tree_git_is_envelope "$gitdir" "$commit"; then prefix=:files; fi
   if git --git-dir="$gitdir" grep -F 'ORPHAN-BAD' "$commit$prefix" >/dev/null; then
     echo "orphan bytes entered history at $commit" >&2; exit 1
   else

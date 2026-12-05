@@ -52,18 +52,34 @@ pub const POINTS: &[&str] = &[
     "tree.segment_after_create",
     "tree.wal_after_fsync",
     "tree.before_step",
+    // An Apply step recorded, its database groups not yet laid out in the
+    // untracked area.
+    "tree.apply_before_lay",
     "tree.replace_before_step",
+    "tree.point_copy",
+    "tree.point_before_step",
     "tree.close_decide",
     "tree.pending_fold",
     "tree.untrack_after_place",
     "tree.fork_copy_file",
     "tree.fork_after_copy",
+    // Queue takes (docs/trees.md, "Takes"): a decision, and the trial apply
+    // before a take's record.
+    "tree.take_decide",
+    "tree.take_apply",
+    "tree.take_place",
     // The tree builder, behind the call path (docs/trees.md).
     "tree.build_before_batch",
     "tree.build_replay_skew",
     "tree.build_after_pack",
     "tree.build_after_built_log",
     "tree.build_after_ref_copy",
+    // An integrator's change on its keyed fork (agentfs_service::Domains::
+    // integrate): its writer attached or rebound, and its Apply recorded;
+    // a patch's integration returned, before its verdict's row step.
+    "service.integrate_attached",
+    "service.integrate_applied",
+    "service.patch_integrated",
     // The recording engine, and its FUSE layer and daemon.
     //
     // The synchronous step.

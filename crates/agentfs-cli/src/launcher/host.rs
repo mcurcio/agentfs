@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 use agentfs_contracts::TreeId;
-use agentfs_contracts::caps::{LaunchCap, LaunchScope, Minter};
+use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::{Access, ClientError, ClientSet};
 use agentfs_contracts::host::{
     Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, Resources, TreeRef,
@@ -51,11 +51,16 @@ const EXIT_USAGE: u8 = 2;
 /// once it has exited.
 const EXIT_LEFT_OPEN: u8 = 3;
 
+/// What `host --launcher integrator` says: that launcher is agentfs's own.
+const RESERVED: &str = "--launcher integrator is reserved: it is the launcher of agentfs's own \
+     restores, reverts and patches; give the host another launcher id";
+
 /// `agentfs host`'s flags.
 #[derive(clap::Args)]
 pub struct HostArgs {
     /// The launcher its clients and forks are recorded under (a launcher
-    /// id): what a restarted host rebinds by.
+    /// id): what a restarted host rebinds by. `integrator` is reserved
+    /// (exit 2).
     #[arg(long)]
     pub launcher: String,
     /// A guard: refuse, before any write, a state area whose volume has
@@ -106,6 +111,10 @@ fn control_channel() -> Option<UnixStream> {
 ///
 /// A refusal or failure, before or while serving.
 pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
+    if args.launcher == IntegratorCap::LAUNCHER {
+        eprintln!("error: {RESERVED}");
+        return Ok(ExitCode::from(EXIT_USAGE));
+    }
     let Some(control) = control_channel() else {
         eprintln!(
             "error: agentfs host is run by a launcher that controls it over its standard input, \
@@ -123,13 +132,14 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     let boot = settings::at_boot(state, &[])?;
     let otel = crate::otel::init(volume.name.as_str(), &Identity::of_pod(&args.pod));
     telemetry::observe_process(otel.meter(), &boot.not_built);
+    let by = IntegratorCap::mint(&minter);
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);
-    let staged = match serving::stage::<Line>(state, launcher, &boot.settings)? {
+    let staged = match serving::stage::<Line>(state, launcher, &by, &boot.settings)? {
         Ok(staged) => staged,
         Err(code) => return Ok(code),
     };
-    let _gauge = super::observe_unverified(otel.meter(), &staged.domains)?;
+    let _gauges = super::observe_volume(otel.meter(), &staged.domains, staged.patches)?;
     let (mut serving, sender) = Serving::start(staged, state, None)?;
     let mut driver = HostDriver {
         control: control.try_clone().context("cloning the control channel")?,
@@ -530,6 +540,9 @@ fn tree_refusal(refusal: &TreeError) -> Reply {
         // A row that could not be recorded: nothing more is, until the
         // volume is reopened.
         TreeError::NotPermitted | TreeError::Io(_) | TreeError::Stopped => RefusalKind::Stopped,
+        // `Trees::create_at`'s alone, which only the integrator calls: a
+        // host's create never answers it.
+        TreeError::NotOnLine(_) => RefusalKind::Stopped,
     };
     refused(kind, refusal)
 }

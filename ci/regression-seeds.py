@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Measures the cover behind crates/agentfs-model/tests/regression-seeds.txt (VERIFYING.md,
-"Tiers") and prints the two lines it should hold. Run it through ci/model-docker.sh:
+"Tiers") and prints the three lines it should hold. Run it through ci/model-docker.sh:
 
     ci/model-docker.sh -- python3 ci/regression-seeds.py --work /work/cover [--must 24]
 
@@ -10,11 +10,16 @@ that waited, crashes in a transaction, rename-overs, ...) and, for the two phase
 generators, its trace. The `random` line is a greedy set cover of every (generator,
 counter) pair any seed of the sweep reached in random_interleavings_full_lineage,
 _adjacent_lines and _phase1_scope, plus the seeds --must names (a planted bug only a seed
-catches, from planted/run.py's log of that bug), plus a cover of the counters the mountable
+catches, from planted/run.py's log of that bug; --must-groups for the `groups` line), plus a cover of the counters the mountable
 seeds of _phase1_scope reach (lib.rs's `mountable`: one fork before any call, no open that
 both appends and writes at an offset), so that real mounts replay seeds too. The `rounds`
-line is the same over random_interleavings_rounds and _rounds_phase1_scope. A cover of
-counters keeps every tally floor of the tests met, since each floor is a counter above 0.
+line is the same over random_interleavings_rounds and _rounds_phase1_scope, and the `groups`
+line over the database groups generator, random_interleavings_groups (MODEL.md, rule 16),
+and the `nested` line over the nested repositories generator, random_interleavings_nested
+(rule 17).
+A cover of counters keeps every tally floor of the tests met, since each floor is a counter
+above 0. --only measures some of the lines, each its own cover, so a change
+to one generator need not run the others.
 """
 
 import argparse
@@ -29,6 +34,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODEL = ROOT / "crates/agentfs-model"
 RANDOM = ["full_lineage", "adjacent_lines", "phase1_scope"]
 ROUNDS = ["rounds", "rounds_phase1_scope"]
+GROUPS = ["groups"]
+NESTED = ["nested"]
 
 
 def binary():
@@ -36,7 +43,8 @@ def binary():
         ["cargo", "test", "--locked", "-p", "agentfs-model", "--test", "interleavings", "--no-run"],
         cwd=ROOT, capture_output=True, text=True, check=True,
     ).stderr
-    return re.search(r"Executable tests/interleavings\.rs \((.+)\)", out).group(1)
+    # Relative to the root when cargo's target is under it; the runs start in the crate.
+    return str(ROOT / re.search(r"Executable tests/interleavings\.rs \((.+)\)", out).group(1))
 
 
 def run(bin, work, test, seed):
@@ -87,30 +95,46 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True, type=pathlib.Path)
     ap.add_argument("--must", default="", help="random seeds to keep, comma separated")
+    ap.add_argument("--must-groups", default="", help="groups seeds to keep, comma separated")
     ap.add_argument("--seeds", type=int, default=64)
     ap.add_argument("--rounds", type=int, default=16)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("--only", default="random,rounds,groups,nested", help="the lines to measure")
     args = ap.parse_args()
+    only = set(args.only.split(","))
     args.work.mkdir(parents=True, exist_ok=True)
     if any(args.work.iterdir()):
         sys.exit(f"{args.work} is not empty")
     bin = binary()
-    jobs = [(t, s) for t in RANDOM for s in range(1, args.seeds + 1)]
-    jobs += [(t, s) for t in ROUNDS for s in range(1, args.rounds + 1)]
+    jobs = [(t, s) for t in RANDOM for s in range(1, args.seeds + 1) if "random" in only]
+    jobs += [(t, s) for t in ROUNDS for s in range(1, args.rounds + 1) if "rounds" in only]
+    jobs += [(t, s) for t in GROUPS for s in range(1, args.seeds + 1) if "groups" in only]
+    jobs += [(t, s) for t in NESTED for s in range(1, args.seeds + 1) if "nested" in only]
     runs, mounts = {}, {}
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for test, seed, counters, mounted in pool.map(lambda j: run(bin, args.work, *j), jobs):
             runs[test, seed] = counters
             mounts[test, seed] = mounted
-    random = cover(runs, RANDOM, range(1, args.seeds + 1), {int(s) for s in args.must.split(",") if s})
-    rounds = cover(runs, ROUNDS, range(1, args.rounds + 1), set())
+    lines = []
+    if "random" in only:
+        random = cover(runs, RANDOM, range(1, args.seeds + 1), {int(s) for s in args.must.split(",") if s})
+        lines.append(("random", random, "phase1_scope", args.seeds))
+    if "rounds" in only:
+        rounds = cover(runs, ROUNDS, range(1, args.rounds + 1), set())
+        lines.append(("rounds", rounds, "rounds_phase1_scope", args.rounds))
     # The mount tier's own cover, among the mountable seeds alone.
-    for chosen, test, last in ((random, "phase1_scope", args.seeds),
-                               (rounds, "rounds_phase1_scope", args.rounds)):
+    for _, chosen, test, last in lines:
         mountable_seeds = [s for s in range(1, last + 1) if mounts[test, s]]
         chosen |= cover(runs, [test], mountable_seeds, chosen & set(mountable_seeds))
-    print("random " + " ".join(map(str, sorted(random))))
-    print("rounds " + " ".join(map(str, sorted(rounds))))
+    for kind, chosen, _, _ in lines:
+        print(f"{kind} " + " ".join(map(str, sorted(chosen))))
+    if "groups" in only:
+        groups = cover(runs, GROUPS, range(1, args.seeds + 1),
+                       {int(s) for s in args.must_groups.split(",") if s})
+        print("groups " + " ".join(map(str, sorted(groups))))
+    if "nested" in only:
+        nested = cover(runs, NESTED, range(1, args.seeds + 1), set())
+        print("nested " + " ".join(map(str, sorted(nested))))
 
 
 if __name__ == "__main__":

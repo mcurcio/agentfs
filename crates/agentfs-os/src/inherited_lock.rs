@@ -65,7 +65,12 @@ pub struct InheritedLock {
     lock: FileLock,
     /// `true` once [`InheritedLock::end_children`] has run: no child starts
     /// after it. A spawn holds the read side across its start, so the end,
-    /// which takes the write side, never misses a child mid-spawn.
+    /// which takes the write side, never misses a child mid-spawn. A child
+    /// stopped between its fork and its exec (a SIGSTOP from outside the
+    /// process, or an exec that never returns) holds its spawn, which waits
+    /// for that exec, and so the end, until it goes on: its pid is not known
+    /// before the spawn returns, so the end could not kill it. Nothing in
+    /// agentfs stops a child there.
     ended: RwLock<bool>,
     /// A pidfd of each child started through the lock that may not have
     /// exited yet; those that have are dropped at the next spawn.

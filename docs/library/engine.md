@@ -24,9 +24,9 @@ module; [trees](../trees.md) says what a tree view does and promises.
 |---|---|---|
 | Git-backed tree views | `tree_actor`, `state_area` | `TreeActor`, `TreeStateArea` (the Volume domain's `StateArea` port; its `inspect` reads what a state area holds) |
 | The domains' rows over a tree volume | `store`, `tree_actor` | `TreeStore` (the `VolumeStore`, `ForkStore`, `ClientStore` and `QueueFacts` ports), `Chain`, `RowDomain`, `RowWrite`, `RowEvent` |
-| Line identity across saves | `agentfs_lines`, a leaf the library crate does not re-export: depend on `agentfs-lines` by name | `LineMap` (runs of lines, never bytes), `LineMap::align` (git's histogram diff over two `Image`s, read a line at a time), `LineMap::align_bytes_with`, `histogram_with` and `histogram_files_with` (the diff's `git` child started by the spawner passed: the tree engine passes `TreeGit::start`, a holder of the lease counted by `agentfs_git::git_cli`), `LineMap::append`, `LineMap::expand` (line by line, for the landing rules), `pieces` (where a merged file's lines are in its sources): the line-map library, generic over the caller's numbered version (`Id`) |
+| Line identity across saves | `agentfs_lines`, a leaf the library crate does not re-export: depend on `agentfs-lines` by name | `LineMap` (runs of lines, never bytes), `LineMap::align` (git's histogram diff over two `Image`s, read a line at a time), `LineMap::align_bytes_with`, `histogram_with` and `histogram_files_with` (the diff's `git` child started by the spawner passed: the tree engine passes `TreeGit::start`, a holder of the lease counted by `agentfs_git::git_cli`), `LineMap::append`, `LineMap::expand` (line by line, for the landing rules), `pieces` (where a merged file's lines are in its sources): the line-map library, generic over the caller's numbered version (`Id`). The tree engine reaches it through its lines store (`agentfs_forms::keep::Lines`, [forms](forms.md#the-stores)) and the store's ports, never directly |
 | The landing rules the engine's takes carry out | `agentfs_referee`, which the library crate does not re-export: the engine is its one user ([page](referee.md)) | `land`, `sync`, `undecided` through the `Landed` port, `touches`, the queue's `eligible` and `cut`, and the values they read (`EventNumber`, `LineVersion`, `MergeFileIdentity`, `NameHistory`) |
-| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, on a `Meter` the caller makes |
+| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, `observe_takes`, `observe_collisions`, `observe_patches`, on a `Meter` the caller makes ([telemetry](#telemetry)) |
 
 ## Git-backed tree views
 
@@ -98,7 +98,21 @@ adapter below; `read` reads a saved file whole into memory and `files` lists the
 checkout as built, never bytes in memory), which a reader reads with
 `FileMap::read` or `reader` with the actor unlocked and keeps across later
 saves, and `read_open` gives a write-open's; `take_next` and `progress`
-move queued changes between a tree and its upstream. `drain_changed` returns
+move queued changes between a tree and its upstream, one take at a time per
+volume (a take begun beside another, the service's take worker's among
+them, waits for it; a fork dropped meanwhile makes it `Took::Empty`). Each returns a failed
+take (`progress` passes over a sync that waits, `Error::Unruled`), its entry
+still queued; `TreeActor::take_failures()` (`TakeFailures::counts`: `failing`,
+`failed`) counts them for gauges without the actor's lock and
+`TakeFailures::failing` names each failing entry;
+`TreeActor::collisions()` (`Collisions::counts`, by tree) counts the
+landings that dropped a fork's save, each also a `tree Collision` line
+([collisions](../trees.md#collisions)); and
+`Recording::progress` passes a failed tree to the next, answering
+`Progress::Failed` when one failed and none landed
+([trees](../trees.md#takes)). `QueueFacts::failing` answers the trees with a
+failing entry, which a stop's drain does not wait for. A file a take adds to a tree is on a number the
+take's step gives it, never its source tree's. `drain_changed` returns
 the objects queue takes changed, each with its `TreeId`. A close that leaves
 the bytes as they were commits nothing. `Error::errno()` maps each error to the errno a file call answers
 with. The behaviour, the state format and the current limits are in
@@ -116,7 +130,8 @@ lock (`ActorGuard`'s drop) reports every tree's overlay to the gate.
 gives a tree's overlay as last reported, in estimated bytes (0 before any
 report), and `History::lag()` the lags and the builder's health.
 
-How an open volume keeps its journal is an option of its open, `Upkeep`,
+How an open volume keeps its journal, and its database groups' byte
+trigger, is an option of its open, `Upkeep`,
 fixed for the life of the open and stored nowhere:
 `TreeActor::{create_with, open_with}`, `Recording::{create_with, open_with}`
 and `TreeStateArea::with_upkeep` take one, and `create`, `open` and
@@ -127,6 +142,7 @@ build](#test-builds)'s; `TreeStateArea` creates in every build.
 |---|---|---|
 | `segment_bytes` | 64 MiB | The next frame starts a new segment once the current one has a record and the frame would take it past this |
 | `compact_from` | 64 MiB | The floor of compaction's due length. Unread with a gate |
+| `point_after` | 64 MiB (`agentfs_forms`'s `POINT_AFTER`) | A group's byte trigger: a point before the write that takes the bytes written to its members since its last point past this. Another value is a test's parameter: the model's replay sets its own (24 bytes), on the library and, through a test build's `AGENTFS_POINT_AFTER` ([configuration](../configuration.md)), on mounts |
 | `gate` | none | Crate-private, set by `Upkeep::gated`. A `CompactGate`: the compactor then compacts at every built event, and calls `at(gap)` at each of a compaction's five gaps (`Gap`), with no lock held. `Err` fails the compaction there |
 
 In a [test build](#test-builds), `Upkeep::gated(gate)` is one frame per
@@ -165,6 +181,34 @@ flags stand. The notes refs are `tree_actor::VERIFY_REF` and
 git's layout (`notes`, `note`, `note_tip`, `write_note`, the last a
 compare-and-swap of the notes ref).
 
+### Tree names and keyed entries
+
+A path a tree holds is a tree name (`agentfs_contracts::paths::TreeName`):
+`RepoPath`'s rules, each component at most 255 bytes, but any spelling of
+`.git` allowed, so a nested repository's git directory is recorded
+([nested repositories](../trees.md#nested-repositories)). Any other path
+is refused as `Error::Name` (`EINVAL`). `paths::stored_at(&name)` is the one
+judge of how history stores it: `StoredAt::Named(RepoPath)` where git
+accepts every component, `StoredAt::Keyed(TreeName)` where it refuses one
+(`paths::is_dotgit`, as git's fsck). The engine's `history::format` places
+every file entry through one function, `entry_path`: a named path under
+`files/`, `lines/` or `pieces/`, a keyed one under `keyed-files/`,
+`keyed-lines/` or `keyed-pieces/` by its path's blob id, the path in the
+keyed leaf's JSON ([trees](../trees.md#what-a-commit-holds)). Every
+history reader (replay, snapshots, checkouts, `verify_flagged`) reads keyed
+entries, and a keyed entry at a path git accepts, a named one at a path it
+refuses, a path held both ways or a key that is not its path's is
+`Error::Format`. A commit is `Agentfs-Format: envelope-4` exactly where its
+tree holds a keyed entry, else `envelope-3` where it holds pieces, else
+`envelope-2`; a release that knows only the earlier formats refuses it.
+
+A rename is built after its file's earlier saves: the builder commits each
+save of the file begun before the rename (a directory's, every file under
+it) just ahead of the rename, at its own event and date and the old name,
+and passes over it at its own record; a batch never ends between the two,
+or a restart would build the save again
+([trees](../trees.md#pending-saves)).
+
 ### Operator settings
 
 `operator_settings` reads and writes a tree volume's operator settings:
@@ -197,9 +241,29 @@ its `git` children read.
   A `remote.<name>.url` is judged by `remotes()`: `Alarms` for a mirrored
   remote's, `Push` for a left-out one's. Nothing configured is silently
   ignored.
+- `agentfs_contracts::settings::DELETED_KEYS` lists the keys agentfs no
+  longer has, each a `DeletedKey { key, why }`, the one table both engines
+  refuse ([configuration](../configuration.md#deleted-keys)): today
+  `agentfs.nested`, since nested repositories are recorded as written. `read` refuses settings that set
+  one, at any value, in the file or an include, as
+  `SettingsError::Deleted { key, why }`, naming the key as written, so a
+  mount or host exits before staging and nothing starts or stops recording
+  silently.
 - `overlay_limit()` gives `agentfs.overlayLimit`, the last value set, as a
   positive size, or `DEFAULT_OVERLAY_LIMIT` (32 MiB) unset; any other value is
   `SettingsError::BadValue { key, value, expected }`.
+- `patches()` gives the patch queue's settings (`PatchSettings`):
+  `remote`, the remote `agentfs.patchRemote` names, bound as `remotes()`
+  binds a mirrored one (`none`: no remote; unset: the only remote, when
+  exactly one is configured and it binds; else none); `fetch_timeout`,
+  `agentfs.patchFetchTimeout` (30 s unset; `0` or `off`: `None`, the fetch
+  skipped); `accept`, `agentfs.patchAccept` (`cleanMerge` unset, or
+  `approval` or `command`). A timeout that is no duration, an accept that is
+  none of the three, or a patch remote naming no remote the settings bind is
+  `SettingsError::BadValue`. `patchRemote` and `patchFetchTimeout` are
+  built (`BUILT_PATCH_KEYS`), and `patchAccept` is built at `cleanMerge`:
+  `not_built()` reports it as `Patches` at any other value, since the queue
+  holds every patch `not_judged` under it.
 
 `classify(key, value)` is the one table. It compares the key lower-cased, and
 the first match wins:
@@ -207,10 +271,11 @@ the first match wins:
 | Key | Capability |
 |---|---|
 | `include.path`, `includeIf.<condition>.path` | none: structure |
-| `agentfs.nested` = `exclude` (any case) | none: tree volumes build it |
 | `agentfs.overlayLimit` | none: tree volumes build it |
 | `agentfs.lfsThreshold`, `lfs.*`, `remote.<name>.lfsurl`, `remote.<name>.lfspushurl`, `remote.<name>.agentfsLfsCredentials`, `remote.<name>.agentfsMaxLfsObjectSize` | `Lfs` |
-| `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
+| `BUILT_PATCH_KEYS`: `agentfs.patchRemote`, `agentfs.patchFetchTimeout` | none: tree volumes build them |
+| `agentfs.patchAccept` | none at `cleanMerge` (the last value set), else `Patches` |
+| every other `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
 | `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, and `http.proxy` | none: tree volumes build them |
 | `remote.<name>.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
 | `remote.<name>.url` | by `remotes()`: `Alarms` or `Push` |
@@ -231,23 +296,44 @@ Paths nest: `a/b/f` is file `f` in directory `a/b`, and `""` is the root
 directory, wherever a call reads an entry (`node`, `children`, `set_meta`,
 `set_times`). Each component is at most 255 bytes (`Error::NameTooLong`).
 
+A consumer makes these calls through a bound client's session guard
+(`TreeSession::lock`, [sessions](#sessions)), every name reached through
+`agentfs::` ([the consumer API](agentfs.md#the-consumer-api)). Here
+`session` is a `TreeSession` from `Domains::sessions().session(id)`;
+`agentfs-service`'s test
+`the_engine_pages_directory_example_runs_through_a_session` runs it:
+
 ```rust
-use agentfs_contracts::clients::FileOwner;
-use agentfs_contracts::TreeId;
-use agentfs_contracts::meta::{Attrs, Perm};
-use agentfs_engine::tree_actor::{RenameMode, SetTime};
+use agentfs::contracts::clients::FileOwner;
+use agentfs::contracts::meta::{Attrs, Perm};
+use agentfs::engine::tree_actor::{PathStep, RenameMode, SetTime};
 
 let me = FileOwner { uid: 1000, gid: 1000 };
 let exec = Attrs { perm: Perm::from_mode(0o755), owner: me };
-v.mkdir(TreeId::Root, "bin", exec, &by)?;
-let h = v.write_open(TreeId::Root, "bin/run.sh", &by, Some(exec))?; // created 0755
-v.write(h, 0, b"#!/bin/sh\necho hi\n", false)?;
-v.close(h)?;
-v.rename(TreeId::Root, "bin", "tools", RenameMode::Replace, &by)?;      // everything under it moves
-v.symlink(TreeId::Root, "run", "tools/run.sh", me, &by)?;
-v.set_times(TreeId::Root, "run", None, Some(SetTime::At(0)), &by)?;  // no commit
-for entry in v.children(TreeId::Root, "", 0, 100)? { /* name, number, kind */ }
+let h = {
+    let mut g = session.lock()?;
+    g.mkdir("bin", exec)?;
+    let h = g.write_open("bin/run.sh", Some(exec))?; // created 0755
+    g.write(h, 0, b"#!/bin/sh\necho hi\n", false)?;
+    h
+};
+session.close(h)?; // with the guard dropped
+let mut g = session.lock()?;
+// A step that meets a pending save answers `WaitFor` with nothing done:
+// retry it once `Recording::when_saved_then` calls back.
+let moved = g.rename("bin", "tools", RenameMode::Replace)?; // everything under it moves
+assert!(matches!(moved, PathStep::Done(())));
+g.symlink("run", "tools/run.sh", me)?;
+let timed = g.set_times("run", None, Some(SetTime::At(0)))?; // no commit
+assert!(matches!(timed, PathStep::Done(())));
+for entry in g.children("", 0, 100)? { /* name, number, kind */ }
 ```
+
+The bullets below name the engine's own calls, which also take the tree and
+the writer (`tree`, `by`); the guard's calls of the same names take neither,
+since the session holds both. `RenameMode` has no default: `Replace` is
+`rename(2)`, `NoReplace` is `RENAME_NOREPLACE`.
+
 
 - `write_open(tree, path, by, create)` creates a missing file when `create`
   gives its `Attrs` (permission bits and owner, `agentfs_contracts::meta`); `anonymous_open(tree, by,
@@ -344,13 +430,18 @@ the decision refuses the take, which is decided again.
 ### Rules and the untracked area
 
 The Rules domain is its own pure crate, `agentfs-rules`: no I/O, built once.
-`RuleSet::build(&RuleTexts { exclude, attributes }, Nested::Exclude)` takes the
+`RuleSet::build(&RuleTexts { exclude, attributes })` takes the
 bytes of `info/exclude` and `info/attributes` and refuses a rule tree volumes do
 not build (`RulesError::NotBuilt` for an `agentfs.<name>` attribute or
 `filter=lfs`, `RulesError::BadValue` for `agentfs=<value>`, each with its line).
-`place(path, kind, PathFacts { parent_untracked, inside_repository })` answers
-`Placement::Tracked` or `Placement::Untracked(reason)` for a new name, the
-built-ins first; `never_records(path)` says whether `-agentfs` marks it.
+`place(path, kind, PathFacts { parent_untracked })` answers
+`Placement::Tracked(form)` or `Placement::Untracked(reason)` for a new name,
+the built-ins first: a new file under a `.git` (`paths::within_git_dir`) or
+one `info/attributes` marks `-merge` or `binary` is `Form::WHOLE`, a group's
+member its group's form, every other tracked name, directories and links
+included, `Form::LINES` ([forms](forms.md)). The order is: an untracked
+parent, a FIFO or socket, `-agentfs`, `info/exclude`, a group's `-shm`,
+then tracked; `never_records(path)` says whether `-agentfs` marks it.
 `OperatorRules` is the operator layer alone: `ignored(path, is_dir)` gives the
 `info/exclude` pattern that excludes a new path and `attributes(path)` what
 `info/attributes` sets ([trees](../trees.md#rules-and-the-untracked-area)).
@@ -362,8 +453,15 @@ fails the open with `Error::Rules` (`EINVAL`). `TreeActor::rules()`,
 that makes a name (`write_open` with a create, `mkdir`, `symlink`,
 `first_link`, and `rename` onto a name with no entry) refuses one the rules
 place untracked with `Error::Untracked { path, reason }` (`EXDEV`), before
-anything is journaled; a name that is not git-safe is refused first, as
-`Error::Name`. Rules decide only for new names: a path with an entry stays
+anything is journaled; a path that is no tree name is refused first, as
+`Error::Name`. A name the rules track keeps the form they answered for its
+life: the shape holds it per object, a create, a first link and a replace
+record it (skipped where it is `Form::LINES`, so their bytes are today's),
+and the checkpoint and built log keep each file's that is not. A view never
+sees a form: `SessionGuard::serving(path, kind, facts)` answers where a
+name's bytes are served (`Serving::Journal` for a tracked entry or a name the
+rules track, `Serving::Untracked` for one they place in the untracked area),
+and the FUSE view routes each call by that alone. Rules decide only for new names: a path with an entry stays
 recorded, except that an open moves each tracked file or link `-agentfs` now
 marks into its tree's untracked area and records its unlink as writer `agentfs`
 (placed first, so a crash between the two places it again at the next open).
@@ -417,16 +515,73 @@ once a journal fsync has failed, never that fsync's own error. `durable_all`
 blocks the caller until every record so far is durable: what a view waits for
 before a change outside the journal destroys bytes a record carries.
 
+A member's calls ([members and points](../trees.md#members-and-points)) go
+through `TreeSession::member(at)`, `at` a `MemberAt` (`Name(path)`, or
+`Rename { from, to }`), which holds the gates of `at`'s groups in key order
+(each after its group's own lag) and gives a `MemberCall` for one call.
+`SessionGuard::is_member(path)` says whether a call at a name is a member's:
+a name of an adopted group, present or free, or a free name of a group a
+file there would adopt; `false` for a group that cannot be adopted, whose
+names stay untracked. The tracked half never presents a member: `node`,
+`node_at` and `children` answer as if its name were not the tree's.
+
+| `MemberCall` | Does |
+|---|---|
+| `create(mode, owner)` | A free name, in this order: the group's record (`Entry::Group`) appended and made durable when this file adopts the group; a write of `0..0` asked; the area's file made (`O_CREAT \| O_EXCL \| O_RDWR`); the open's descriptor and its handle. `Exists` for a taken name, `Invalid` for a group not adoptable |
+| `opened()` | A write-open of an existing member: its handle. The group's first write-open reads the `-journal`'s first byte in the area (SQLite's hot journal test) for the trigger |
+| `writing(handle, range)`, `truncating(handle, to)` | Before the view's write or cut through its descriptor: a point due before it is copied first |
+| `wrote(handle, zeroes_first)` | After the view's write, every write: `zeroes_first` when it began at offset 0 with a zero byte; a `-journal`'s header zeroed while in use is its transaction's commit, a point after the write |
+| `truncated(handle, to)` | After the cut |
+| `synced(handle)` | After the view's `fsync(2)`: a point due is appended. No wait for the disk: the view answers the FSYNC through `durable_all_then` |
+| `closed(handle)` | RELEASE: `closed` of the object the open was made on, never looked up by its path; the group's last write-open makes a point |
+| `unlink()` | Another writer's change pointed first, the area's unlink of the call's name, then its report |
+| `rename()` | A `Rename` call: the joined group adopted first, durably, when this adopts it; another writer's change of either group pointed first; the area's rename; then its report in each group it leaves or joins: within one group its point; between two, one step holding both groups' points (`Change::Point` lists each group), the moved file keeping its object |
+
+Every report through a handle names the object fixed at its open. A report
+that makes a point copies and records it before it returns; a copy's failure
+is the call's (EIO).
+
+A view does not call `member` on its own thread: `member_then(at, job)`
+queues `job` on the group's worker, a thread named `tree-group` per tree and
+group that runs its queue's jobs in arrival order (the first group in key
+order for a rename of two). `Ok`: `job` runs once there, never inline, with
+the call held or the error that refused it. `Err` (`Invalid`, `Stopped`):
+`job` is dropped unrun and the caller answers. A worker starts at a submit
+when none runs and ends once its queue is empty and its group has no
+write-open, so threads are bounded by the groups with a member open. Lock
+order inside a job: the gates, then the actor, then the view's handles; no
+`MemberCall` method is called under a view's lock. A client's end
+(`Sessions::unbind`) closes each of its member write-opens by a job on its
+group's worker. The volume's stop closes every group's queue first, so its
+stop's point follows every member call; a fork's drop closes the fork's, and
+is `Busy` while the fork has a member write-open.
+
+Every wait for the disk takes a receipt, `tree_actor::Recorded`: proof the
+journal appended through a record, minted only by the journal (an append,
+`Durability::last()`), so no wait names a number of its own
+choosing ([forms](forms.md#the-receipt) says what it does not prove). `Durability::make_durable(through)` and
+the deferred waits take one; `TreeActor::durable_through(open)`, which an
+FSYNC, an `msync(MS_SYNC)` and an `O_SYNC` write wait on, asks the triggers
+and gives the receipt of every record appended so far, so a chmod or a
+`futimens` of the file is covered; FSYNCDIR and a read-only descriptor's
+fsync wait on `Durability::last()` ([forms](forms.md#the-receipt)).
+
 A RELEASE goes in two halves ([pending saves](../trees.md#pending-saves)).
 `TreeSession::start_close(handle)` begins the close under the lock and gives a
 `tree_actor::Closing`: `Saved(saved)` when it saved at once, or
-`Decide(SaveToDecide)`, a pending save. `SaveToDecide::finish()` decides it with
+`Decide(SaveToDecide)`, a pending save. Every close (`close`, `close_with`,
+`start_close_with`, recovery's) begins by asking the file's trigger and
+recording what it answers ([forms](forms.md#the-one-asker)). `SaveToDecide::finish()` decides it with
 the lock released and lands it under the lock, after any earlier-begun save of
 the same file; dropped unfinished, a panic included, it stays pending as a failed
 close (counted in `failed_saves`). `close(handle)` and `Recording::close_with` are
 both halves on the caller's thread, for the CLI, tests and recovery;
 `Recording::start_close_with(handle, check)` is the first half with a check run
-under the same hold, which `TreeSession::start_close` uses.
+under the same hold, which `TreeSession::start_close` uses. Once the session is
+unbound, its client's end has closed its opens as saves, so
+`TreeSession::start_close` answers `Saved(Unchanged)` and `TreeSession::close`
+`Unchanged`, with nothing done: a RELEASE that reaches a view after the end
+is not a failure.
 `SessionGuard::open_map(path)` is what an open reads: the file as this client's
 pending saves leave it (their own calls and the page-write pieces their saves
 take, replayed on the saved map in close order), else the saved map; never
@@ -460,10 +615,12 @@ file itself goes first. `pending_save(path)` names the file's pending save, if
 any, for a caller that reads the file to put it elsewhere (a move out of the
 tree). Once the actor stops, a `finish` queued behind another save of its file
 and a `settle` wake and answer `Error::Stopped`. `Recording::settle` waits until
+every member call queued before it on a group's worker has run (a RELEASE's
+`closed`, which may make the group's point, among them), then until
 no save begun before it is pending (a close whose close record is below the
 journal's next record when it starts; one begun after it, of any file, does not
 hold it), then until history is built through every record by then; it is never called from a
-thread that finishes saves. `TreeActor::metrics()` counts them in
+thread that finishes saves or a group's worker. `TreeActor::metrics()` counts them in
 `pending_saves`, `oldest_pending_save_ns` and `failed_saves`
 ([telemetry](../telemetry.md#pending-saves)).
 
@@ -475,6 +632,84 @@ with a save in flight begun before the end is saved when that save lands, after
 it. A failure (of an append or a save) is logged and an unsaved close stays
 pending, saved at its tree's next step. Lock order: the actor, then the bindings.
 
+### Restores, reverts and patches
+
+A restore, a revert and a patch are each one Apply step
+([the Apply step](../trees.md#the-apply-step)). `Recording` reads their plans
+from history, on a stopped volume (it settles the builder first):
+
+| Call | Does |
+|---|---|
+| `resolve(rev)` | A commit of history by a 40-hex id or any revision `git rev-parse` reads; one that is not agentfs's (no envelope and a parent) is `UnknownCommit` |
+| `head_commit(tree)` | The tree's head commit in history |
+| `plan_restore(tree, scope, from)` | An `ApplyPlan` writing `from`'s entries under `scope` (`RestoreScope::Whole` or a path) over the tree's head: each file and directory as `from` holds it, each entry the head holds there that `from` lacks removed, missing parent directories added. A database group with a member in the scope on either side is one `ApplyEntry::Group` at `from`, where `from` and the head hold its members differently (their pieces or metadata). Removes come first (deepest first), then directories (parents first), then files, then groups |
+| `plan_revert(commit)` | An `ApplyPlan` undoing `commit`'s change over its first parent, against the root's head; a group `commit` changed a member of is one `ApplyEntry::Group` at that parent |
+| `outcome(fork, base)` | A fork's `ForkOutcome` from history alone, so it answers after the fork dropped: `Waiting` (its entry is in the root's queue; `failing` when that take fails), `Lost` (its change kept under `refs/collisions/root/<n>`, with the paths its collisions name), `Landed` (the commit of the root's line that brought it) or `Unwritten` |
+| `at_start(fork, base)` | Whether a fork made at `base` still stands at its start: its head is `base`, or the one commit its start made leaving out lock files. A fork that took a sync, or anything else, has moved: the service writes no integrator's Apply over it (rules ledger, R18) |
+
+A plan is refused with a `PlanRefusal` (`PlanError::Refused`), and nothing is
+recorded: `UnknownCommit`, `NotOnLine` (a revert's commit off the root's
+first-parent line), `RootCommit`, `NothingAt` (a scope neither side holds),
+`Untracked` (a path the operator's rules keep untracked), `GroupMember` (a
+file history keeps whole outside any group, or a group's member in a patch,
+which writes no group), `NestedObjects` (a revert
+changing a path the crossing rules never carry whole: a nested repository's
+objects or locks), `NotADirectory` (a patch's file under a path held as a
+file) and `RevertsNothing`. An `ApplyPlan` names its volume's
+state area and is applied only there (`Invalid`).
+
+`SessionGuard::apply(plan, source)` records the plan as one Apply step,
+`Source` naming what it applies (`Restore`, `Revert` or `Patch`), the plan's
+writer the commit's. It waits (`WaitFor`) while any entry's path has a
+pending save; it skips each entry already as planned and answers
+`Applied::Unchanged` when nothing is left, else `Applied::Recorded { step }`.
+The step is checked on a copy of the tree before it is recorded, so a refused
+step leaves the tree as it was. A `Group` entry reads every member at its
+point from its pieces and writes them whole: the record lists them as a
+point's members (`Change::Apply`'s `groups`), and once it is recorded the
+members are placed in the tree's untracked area and the group's trigger
+starts over; a group the point lacks has each member removed. A group
+already as its point holds it, in the area and the tree, is skipped; a
+group with a member write-open refuses the step (`Busy`).
+
+A patch's plan comes from the volume's inbox (`inbox::InboxRepo`,
+`<state>/inbox.git`: a bare repository whose objects are `history.git`'s
+through an alternate, holding the patches under the volume's prefix exactly
+as a remote names them, `refs/agentfs/<volume>/v0/inbox/<n>`). Nothing in it
+writes `history.git`.
+
+| Call | Does |
+|---|---|
+| `InboxRepo::ensure(state, prefix)` | The inbox, made when missing (under a temporary name, fsynced, renamed) |
+| `InboxRepo::open(state, prefix)` | The inbox read only, `None` when there is none yet: what `patch status` reads with no lock |
+| `patches()` | Every ref under `inbox/` named by a patch number (any other name is left out), in number order, each read by `read_patch` |
+| `read_patch(number, tip)` | The one reader of a patch, from its commit alone (`InboxPatch`): its one parent (`base`), author, `Agentfs-Barrier: yes` trailer, whether it changes nothing (`empty`), and why it is unfit: `MergeCommit`, `TooLarge` (more than `MAX_PATCH_PATHS` changed paths), `Unsupported` (no parent, or each changed path outside `files/` and `dirs/`, keyed, misplaced, of a mode no file has, or the root directory's record) |
+| `plan(patch, &recording)` | The patch's `ApplyPlan`: every `files/` and `dirs/` entry its tip changed from its parent, written over the parent's version of those paths. A file keeps the parent's owner and permissions, the owner's execute bit as its git mode says; a new file takes its directory's owner, `0644` or `0755`. Each directory a new file needs that neither the parent nor the patch holds is made, `0755`, owned as the directory above it (a git tree holds no directory records). Its blobs are read from the inbox when the step is applied. `NotOnLine`, `Untracked`, `GroupMember` and `NotADirectory` (a file under a path the parent keeps, or the patch writes, as a file) refuse it; an unfit patch is `Invalid` |
+
+`layout` spells the volume's layout for a producer: `file_entry(path)`
+(`files/<aa>/<bb>/<path>`, `KeyedPath` for a path history keys),
+`file_mode(meta)`, `dir_entry(path)` and `dir_record(path, meta)`.
+
+`inbox::producer_refs(state, prefix)` reads, with no lock, what a producer
+reads of the volume, named as a plain git remote that carries the volume and
+holds its inbox names it: the root's head and the Patches row as
+`history.git` built them (`refs/agentfs/<volume>/v0/root`,
+`refs/agentfs/<volume>/v0/rows/patches`) and each patch in the inbox, landed
+or queued (`refs/agentfs/<volume>/v0/inbox/<n>`). A ref not built yet, or an
+inbox not made yet, is left out. `serve-git` lists exactly these to a fetch.
+`cli_serve_git.rs` holds what a fetch lists to the commits `history.git` and
+`inbox.git` name, over git's protocol v2 and v0.
+`InboxRepo::reading(path, prefix)` reads any bare repository as an inbox,
+nothing made: `serve-git`'s hook reads a pushed tip through a scratch
+repository whose alternates hold the push's quarantined objects.
+
+A revert's or a patch's change is made in a keyed fork of the root started at
+the commit it was written against (the store's `create_at`, below; the actor's
+crate-private `TreeActor::fork_at_with(base, rows)`). Every fork's start leaves
+out each lock and temporary object of a nested repository: if its start holds
+one, the fork's first commit is one `Sync` commit removing it
+([forks made at a commit](../trees.md#forks-made-at-a-commit)).
+
 ### The domains' store
 
 The Volume, Clients and Trees domains keep their records as rows on the
@@ -482,8 +717,14 @@ volume's one tree actor, through the ports in `agentfs_contracts::ports`;
 their services, rows, events and invariants are on [the shared kernel and
 the domains](domains.md). `store::TreeStore::new(recording)` implements the
 ports over a served volume (`Arc<Recording>`): Trees' `ForkStore` (`load`,
-`create`, `end`, `drop_fork`), Clients' `ClientStore`, Volume's `VolumeStore`
-and `QueueFacts`. Each write is one journal step, the same commit point as a
+`create`, `create_at`, `on_line`, `end`, `drop_fork`; `create_at` makes a keyed
+fork of the root at a commit of the root's line, and `on_line` says whether a
+commit is on it), Clients' `ClientStore`, Volume's `VolumeStore`, Patches'
+`PatchStore` (the queue's row on `refs/agentfs/patches`, one row step per
+`PatchJudged`, `QueueStopped` or `QueueCleared`, the event's detail the
+number, tip and verdict, the stop as JSON, or nothing) and `QueueFacts`. `patch_store::read_built(state)`
+reads that row as `history.git` built it, with no lock, as `patch status`
+does: `None` before any run, and it trails the journal while history lags. Each write is one journal step, the same commit point as a
 save: a fork's branch and its row are one record, or a row step holds rows
 alone. The store makes it durable (one group-commit fsync, outside the
 actor's lock) before it returns. Each row is the domain's value with its
@@ -491,7 +732,7 @@ audit stamps (`agentfs_contracts::audit::Audited`): the store sets `created`
 at a row's first write and keeps it, and sets `changed` at every write.
 
 The actor names the chains but not their meaning: a row names its chain
-(`tree_actor::Chain`: `Volume`, `Trees(fork)` or `Clients(tree)`), whose ref
+(`tree_actor::Chain`: `Volume`, `Trees(fork)`, `Clients(tree)` or `Patches`), whose ref
 form the actor checks, and its event (`RowEvent`: a kind such as
 `ForkCreated`, a detail, the principal as `Agentfs-By` text, and its pod
 context); what a row holds is the store's. `TreeActor::row(chain)` and
@@ -526,12 +767,41 @@ its `IoKind` for every adapter (`store::io_kind`).
 
 The tree engine's instruments are `telemetry`'s, registered on a `Meter` the
 caller makes (the `agentfs` binary's, the API's no-op meter when metrics are
-off, which drops them): `telemetry::observe_process(&meter, &not_built)` once
-per process, for `agentfs.not_built` and the latency figures, and
-`telemetry::observe_unverified(&meter, counts)` once per served volume, for
-`agentfs.history.unverified`, read from `counts` while it lives. The library
-uses the OpenTelemetry API only and starts no exporter. The signal names are
-in [telemetry](../telemetry.md).
+off, which drops them). The library uses the OpenTelemetry API only and
+starts no exporter: nothing is registered unless the caller registers it,
+the binary's `mount` and `host` included. The signal names are in
+[telemetry](../telemetry.md).
+
+| Call | When | Instruments |
+|---|---|---|
+| `observe_process(&meter, &not_built)` | Once per process | `agentfs.not_built` and the latency figures |
+| `observe_unverified(&meter, counts)` | Once per served volume | `agentfs.history.unverified` |
+| `observe_takes(&meter, counts)` | Once per served volume | `agentfs.takes.failing`, `agentfs.takes.failed` |
+| `observe_patches(&meter, counts)` | Once per served volume | `agentfs.patch.queue_depth`, `agentfs.patch.held`, `agentfs.patch.blocked` (0 or 1), from a `QueueCounts` (`QueueRun::counts`) |
+| `observe_collisions(&meter, volume, counts)` | Once per served volume | `agentfs.takes.collided`, by `volume` (the name passed) and `tree` |
+
+Each `counts` is a `Weak` of a function the caller keeps alive as long as
+the instruments should read it; each collection calls it and reads nothing
+once it is gone. The functions read handles the actor gives once, which
+are then read without its lock: `verification()`, `take_failures()` and
+`collisions()` on the guard of `Recording::actor()`, and the volume's
+name, `identity().name`. A library consumer reaches them as
+`agentfs::engine::telemetry` and through `Domains::sessions().recording()`,
+and makes the `Meter` with its own dependency on the `opentelemetry` API
+crate at the version the engine uses (0.33): another version's `Meter` is
+another type. The binary registers them this way at `mount` and `host`:
+
+```rust
+let (takes, collisions, volume) = {
+    let actor = domains.sessions().recording().actor()?;
+    (actor.take_failures(), actor.collisions(), actor.identity().name.as_str().to_owned())
+};
+let failed: Arc<dyn Fn() -> TakeFailureCounts + Send + Sync> = Arc::new(move || takes.counts());
+telemetry::observe_takes(&meter, Arc::downgrade(&failed));
+let collided: Arc<dyn Fn() -> CollisionCounts + Send + Sync> = Arc::new(move || collisions.counts());
+telemetry::observe_collisions(&meter, &volume, Arc::downgrade(&collided));
+// Keep `failed` and `collided` while the volume is served.
+```
 
 ## Errors
 
@@ -555,8 +825,9 @@ its build would (`ok   library features`). With it:
   `Recording::{create_with, open_with}`, `TreeGit::{open_with_lease,
   init_with_lease}`, and `tree_actor::CompactGate`.
 - Present only with it: `TreeActor::{create, open}`, `Recording::{create,
-  open}`, `TreeGit::{open, init}`,
-  `Upkeep::gated`, `tree_actor::COMPACT_GATE_VAR`, `ChannelGate` and
+  open, kill}` (`kill`: every call answers `Stopped` and the drop makes no
+  stop's point and no clean stop's mark, as a kill leaves a volume), `TreeGit::{open, init}`,
+  `Upkeep::gated`, `tree_actor::{COMPACT_GATE_VAR, POINT_AFTER_VAR}`, `ChannelGate` and
   `Gap`, `TreeGit::head`, and `tree_git::run_git_from(dir)`, which points
   every git the engine starts as a lease holder at `dir` (its `PATH` and
   `GIT_EXEC_PATH`), once per process.
@@ -584,11 +855,12 @@ consumer's `main` is its composition root and mints.
   layer](filesystem.md#tree-views).
 - It has no command line, takes no signals and starts no OpenTelemetry
   exporter. The `agentfs` binary does those.
-- It opens no remote: it does not push, fetch or apply the patch queue. It
-  reads which remotes a volume mirrors (`OperatorSettings::remotes`) and what
-  they carry (`built_refs::BuiltRefs`); the service's mirrors push
-  ([service](service.md#mirrors)). The patch queue's settings are reported as
-  not built (`agentfs.not_built`).
+- It opens no remote: it does not push, fetch or run the patch queue. It
+  reads which remotes a volume mirrors (`OperatorSettings::remotes`), the
+  patch queue's settings (`OperatorSettings::patches`) and what they carry
+  (`built_refs::BuiltRefs`); the service's mirrors push
+  ([service](service.md#mirrors)), and the transport fetches the inbox
+  (`GitRemote::fetch_inbox`, [transport](transport.md#the-inbox-fetch)).
 - It does not share the recording engine's state format, and neither engine
   depends on the other.
 - Its public types may change between versions; the Rust API is not

@@ -12,5 +12,23 @@
 # scenario catches (crash_relinks_a_dead_open, caught by oracle_orphans at seeds 24, 36 and
 # 40). A change to the generator moves what each seed draws: run the script again and the
 # corpus on this tier, never keep a list because it passes.
+#
+# The `groups` line (MODEL.md, rule 16) was measured the same way at seeds 1..64 on
+# 2026-12-02 by `ci/regression-seeds.py --only groups --must-groups 2,6,12,14,36`, over
+# random_interleavings_groups. Its must seeds keep, for each corpus bug of rule 16, a seed
+# whose random run alone (scenarios aside) catches it by a named check, so the invariants'
+# own catching power is measured: 2 for rename_point_per_group, sync_overwrites_r and
+# unadopted_keeps_its_record; 6 for unlink_no_point_first; 12 for no_fork_point and
+# point_names_two_writers; 14 for bytes_point_in_use; 36 for group_lands_when_its_change_lost.
 random 1 3 9 12 24 32 36 45 63
 rounds 1 3 6 9 11 12
+groups 2 4 6 12 14 36
+# The `nested` line (MODEL.md, rule 17) was measured the same way, a cover of the run's
+# tally counters at seeds 1..64 on 2026-12-05 (3 and 24), over random_interleavings_nested
+# without its own-name steering (`ci/regression-seeds.py --only nested` measures it again);
+# seed 24 is the one that ends with a fork's own object delete its upstream still holds.
+# Seeds 21, 46 and 62 are kept for finding 53 (a fork sees its own commit): each makes two
+# trees write one new name in a `.git` apart; the library's replay of 21 and 62 tells a sync
+# that keeps the fork's file only while its name is undecided from one that keeps it while
+# any version of it is.
+nested 3 21 24 46 62

@@ -1,7 +1,7 @@
 # The e2e-csi driver overlay (ci/k8s-csi/driver) with a `hermes` profile
 # for ci/e2e-hermes-kind.sh csi: the Hermes rule files
 # (deploy/examples/hermes) and hermes.config, Hermes' operator settings
-# with a remote and a patch source, both logged as not built. Build with
+# with a remote (logged as mirrored, `alarms`) and a patch source. Build with
 # --load-restrictor LoadRestrictionsNone.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

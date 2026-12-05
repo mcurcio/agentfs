@@ -2575,3 +2575,567 @@ The frozen pages of `.claude/handoff/crate-split-ab-pages.md` were wrong in plac
 - **Answer to the open owner question above (cost).** The owner, 2026-11-29 (OWNER-GUIDANCE.md): "Yes, undo the new requirement. And if we want to cover future errors, we can add integration regression tests that verify the git processes *dont* fork." The filter and `PR_SET_NO_NEW_PRIVS` are removed from `agentfs_os::inherited_lock`; the no-fork property is proved by `crates/agentfs-engine/tests/tree_no_fork.rs` instead (exit-3 pages, erratum 5). Not covered there: a non-git helper a git starts and waits for before it exits (neither the wrapper nor the subreaper sees it), and the TreeGit starts the tested path does not run (`merge-base`, `for-each-ref`, `check-ref-format`, `rev-parse`).
 ## 2026-11-29, the no-fork test sees every fork
 - **Correction to the entry above ("Not covered there").** The shell wrapper of `crates/agentfs-engine/tests/tree_no_fork.rs` and the subreaper saw only a git run by name and a process still alive at the volume's close: a short-lived helper, or a git run by absolute path (git's own `/bin/sh` for an alias), escaped, as a review's probes showed. The wrapper is now the test-built binary `agentfs-no-fork-git`: it installs a seccomp filter under which every fork notifies the test (`SECCOMP_RET_USER_NOTIF`), which records it and lets it go on, then execs the real git. Test only: no release installs a filter. `merge-base --is-ancestor` (a fork's sync) and `for-each-ref` (`verify_flagged`) are now on the tested path; `TreeGit::head` (`check-ref-format`, `rev-parse`) had no production caller and is now a test build's only. Both multi-pack-index writes run one command; the test drives the roll-up's.
+## 2026-12-01, storage forms R0 to R2 and DB1, review fix round 1: where the built code and the fix round left the forms pages
+- **0.8 a is answered A, and the pages still say B.** OWNER-GUIDANCE, 2026-12-01: "A makes sense" (one point per rollback transaction). DB1 modelled A only (MODEL.md rule 16, ledger R16.1), not "both answers of 0.8 a as `Policies` settings, B the default" (forms-pages §4). §0.8 a ("DB2 builds B unless"), §4's settings and §5.4's acceptance ("three or four points per transaction, bar 3 per point") are superseded: DB2 builds A, one point per rollback transaction. database-groups.md's trigger table and G3 now say so. `journal_mode=persist` (a zeroed header, a `-journal` never empty) is caught only by the other triggers under A; whether a zeroed header reads as not hot, and its model run, are DB2's before its `AtPoints`.
+- **The receipt proves less than §0.3, §0.4 and §2 say.** No journal reader mints a `Recorded` (only an append and `Durability::last()`), and a call that skips its own append still gets `last()`'s, which `make_durable` clamps to what is appended as before. The compactor's `JournalCompaction::wait_durable(RecordNo)` was a wait on a number of the caller's choosing reachable from all of `tree_actor`; it now waits on `Durability::last()` and proves `min(built, mark)` (`the_compactors_wait_covers_every_record_appended`). forms.md, engine.md and `Recorded`'s doc state the narrower guarantee: no wait names a number of its own choosing; that a change is appended before its call returns is held by the call paths and their tests, not the compiler.
+- **§2's `Answered::Nothing(Recorded)` is `Answered::Nothing`.** Every write and truncate asked through it locked the durability state and cloned the open's `WriterAt`; now a write's ask borrows the writer and mints nothing, and `durable_through` takes `Durability::last()` itself. `DueOf.by` (dead until DB2) is removed; DB2 adds the writer back where a point names it.
+- **§3's `Store` contract, as built after the fix round.** `empty()` added (an object's value before its first save, in place of the engine's `no_lines()`); `check_out(to, out)` without `from` (the checkout port owns what the checkout holds and writes what differs); `bytes` and `Commit::blob` give `Box<dyn Image + Send + Sync>` (a take's images cross threads); `Stores` gains `of_value` (a decided value's store), `remove_gone` (every store removes a name gone from a tree, whose prior value a commit built from the tree after the step does not hold) and `check_out` (every store); `FileValue::taken(value)` loses its `Kept` argument and `Kept` its `Default` (DB3's `TakeRecord.kept` carries a record that holds more than the value). A take reads each source's bytes through `Store::bytes` (`file_of` gives the value and the name).
+- **The forms-only check matched text.** `Keep::`/`When::` missed an alias and every hard-coded lines pick. It now refuses the identifiers `When`, `Keep`, `Kept` and the texts `Value::Lines`, `LINES.keep`, `no_lines` in engine code, each planted in its fixture.
+- **Not built, owned by DB2:** a take does not ask Rules for the form of a name it adds or moves (`TakeRecord.forms` stays empty, takes.rs). With lines the only form every answer is lines; DB2's second form makes it a behaviour.
+## 2026-12-01, agentfs-ei0: where the built code left the fix page (.claude/handoff/ei0-fix.md)
+- **§2's failure test counted wrong.** `progress()` runs `take_one` again, so a second attempt counts: `{failing: 1, failed: 2}` after it, `{0, 2}` once it lands (review finding 1). `a_failed_take_is_counted_named_and_cleared` asserts after each call, for both `tree.take_decide` and a second failpoint, `tree.take_apply`, before the trial apply (finding 8; both in `POINTS`, finding 9).
+- **§3's failures are kept by queue entry, not by tree** (finding 2). `TakeFailures::failed(tree, entry, error)` and `cleared(entry)`; `cleared` runs on the entry's own take and in `TreeActor::apply_pointers` for every pointer removed, so an entry that lands, a dropped fork's entries and any removed entry stop failing, and another entry's take never hides it. `failing` counts trees with a failing entry. The `tree TakeFailed` line is written when an entry starts failing or its error changes, not at every retry (finding 10); the counter counts every attempt.
+- **§3's `DecidedFile::{Held, New}` and `numbered(self, step)` are `DecidedFile { value, meta }` and `numbered(self, step, held: &Objects)`** (finding 4): a decision carries no object at all, and the land classifies against the tree's shape under the lock (`history::objects_of`), so the record equals the shape and the decision's built snapshot is no second judge. Probe: an empty `held` gives a held file a new object, caught by `a_take_keeps_the_object_of_a_file_its_tree_holds` (added; none of §2's tests caught it).
+- **§3's `TreeAt::of(pointers, objects: &Objects, tree)` takes the point's whole `BuiltObjects`** and picks the tree's map itself (finding 7); `read_trees` takes `BuiltObjects`.
+- **§3's `decide` gains `deciding: &mut Option<String>`**, the entry a failure is charged to.
+- **§7's prediction held in kind, not in place:** 6 of 20 conformance texts changed, in `checkpoint` lines only (no `entry` or `built` line differed), each changed token a minted number replacing one old number.
+- **§8's probes "decide_sync reads through the upstream's map" and "record_take appends the record unnumbered" cannot be written:** `read_snapshot` is private and the one map reader takes a `TreeAt` of a head, and the record is the one numbered value every reader reads.
+- **Not done: §6** (model scenarios, their traces and digest lines). Its "why conformance never made it" stays a hypothesis (finding 5): the digests need `ci/model-digest.sh record` through `ci/model-docker.sh`, and this container has no docker; no sweep or tally was run. **Not done: removing `File::object` from the referee** (finding 3); `placing.rs`'s comment and MODEL.md finding 39 now say the engine does not read it. **Unowned: a stop's drain still waits on a failing take** (finding 6); the alert text and the runbook say so.
+## 2026-12-01, agentfs-ei0, review fix round 1
+- **A take visited every name of its tree under the lock** (review): `record_take` classified through `history::objects_of` of the whole shape, O(n log n) in the tree's files per take. It now moves the map forward (`history::objects_after`) from the builder's objects at the built point the actor's shape rests on (`TakeObjects`, rebased in `TreeActor::rebuild`; `History::built_trees` returns the point's `BuiltObjects` with its trees), or from the shape its last take classified since: a take costs what its tree changed since the built point. Proved by `a_landing_never_visits_every_name_of_its_tree` (fails with the old line) and by the unit tests' check at every take that the map equals the shape's. Not done: a release figure with a take (the tracer's `take` holds are 0 in every workload).
+- **A partial take's clear had no test** (review): `a_failed_sync_is_cleared_by_a_take_cut_short` (fails with `take_one`'s clear removed).
+- **Still unowned, for beads the orchestrator files (a fix agent cannot):** (a) §6, the model scenarios, their traces and digest lines, and a test of the "why conformance never made it" hypothesis: the digests are recorded only through `ci/model-docker.sh`, and this container has no docker; (b) removing `File::object` from the referee; (c) an end for a stop's drain while a take keeps failing. agentfs-ei0's acceptance item 5 is not met until (a) lands.
+## 2026-12-01, DB2b (forms pages §5.7): the engine half landed; views, conformance, CI and the tracer not built; where the page was wrong or silent
+- **Landed (one commit):** Rules accept `agentfs.commit=fsync` and `agentfs.group=sqlite` (a group of one without the kind; `-shm` `Untracked::Rebuilt`; `RulesError::Group` for a kind no group has or `agentfs.group` without `agentfs.commit=fsync`; both refused in a macro). The engine records points: `tree_actor/groups.rs` (each group's gate outside the actor's lock), `tree_actor/points.rs` (`PointStart`, the copy in batches of at most `COPY_BATCH` through the untracked area, `point_bytes`, `point_finish`, `point_here` for a stop and a recovery), `Entry::PointBytes`, `Change::Point`, the three folds, the checkpoint's `point_bytes`, the builder's `pieces/` through `Stores` (a piece fed as its own blob), `envelope-3` exactly where the tree holds a member (`Message::with_pieces`), `Point by <writer>`, the lag keyed by `(TreeId, Option<group>)` with `History::admit_group`, the recovery point after an unclean stop (`<state>/clean-stop`), and `TreeSession::member` / `MemberCall`. Tests: `crates/agentfs-engine/tests/it/tree_groups.rs` (rollback, WAL, hot journal, truncates and holes, recovery, two failpoints) and `points::tests::a_copy_holds_only_its_group` (the gate test, a held copy).
+- **Not built (the slice is not done):** the views (`agentfs-fuse` still answers EINVAL for `Serving::Reported`), conformance (`git_history.rs` reading `pieces/`), the model's group calls (`calls.rs`, `world.rs`), `ci/e2e-trees-groups.sh`, `ci/trees-groups.py`, the power-loss leg, `image.yml`'s tracer job, bars 1 to 6 and the 1 GiB and `auto_vacuum=FULL` runs, `docs/guarantees.md`. One pass could not clear §5's whole DB2b; the page allows no further split, so the rest needs a re-cut.
+- **§5.2's `MemberCall::writing(handle, what: Written)` cannot be called by a view:** `Written` is `agentfs_forms::when`'s, and the views' check refuses `agentfs_forms`. Built as `writing(handle, range)` and `truncating(handle, to)`. `closed(handle, last)` is `closed(handle)`: a view cannot know other views' opens, so the engine counts the group's write-opens. `opened()` is added: every report names a handle, and §5.2 has no call that makes one.
+- **§5.2's `Change::Point`:** `by` is the step's own (`Entry::Step.by`), not repeated; added `form` (a new member's), `point` (the id, its first record's number: an empty `PointBytes` appended when the point begins) and `dropped` (points whose copy failed or a kill cut short: their batches are never read, and the builder and the fold forget them). `PointMember` gains `meta` (the leaf's third element). `RecordError::Copy` is not added: a copy's failure is the engine's `Error` (an I/O error, EIO).
+- **Gap, needs the architect: how a member's name enters the tree.** The pages do not say. Built: at its first point; until then only the actor's memory knows it (numbered `Taken::Member`, `(1<<63)|(1<<61)|…`). So a kill before a group's first point leaves its files unknown at open (no recovery point for them), and a view cannot tell such a file from an unadopted untracked one. Recording the member's create as a step (`Change::Create` already carries a `form`) would close it; it changes the numbering and the views' routing.
+- **Gap, needs the views' slice: the views run one FUSE thread** (`config.n_threads = Some(1)`). A member call that waits at its gate or copies a point blocks that view's other calls: "only the group's calls wait" holds across views and in the library (the gate test), not within one view, unless member calls go to a worker as closes do (the save worker).
+- **Outside §5.3's owned paths, needed:** `crates/agentfs-failpoints/src/lib.rs` (`tree.point_copy`, `tree.point_before_step` in `POINTS`; `every_hit_is_listed` requires it). `on_forking` asks no group: a fork's point is DB3's.
+- **Not run here:** the model's regression tier through `ci/model-docker.sh` (no docker in this container); conformance's regression tier was not changed or run; FUSE, power loss and the bars are CI's and not built.
+## 2026-12-01, DB2d (db2-recut §4): blocked, its dependency DB2c landed only its engine half
+- **DB2d depends on DB2c whole; 99c37b1 is DB2c1 only.** Its message says "The views still refuse members (EINVAL): DB2c2", and the tree confirms it: `crates/agentfs-fuse/src/tree_view.rs` answers `Serving::Reported => return Err(Errno::EINVAL)`, no view calls `member_then`, `is_member` or `MemberAt`, and `ci/e2e-trees-groups.sh`, `ci/trees-groups.py` and `image.yml`'s `trees-groups` job do not exist. The brief and the run's notes call DB2c landed at 99c37b1; §2's table lets DB2c split at DB2c1/DB2c2 and DB2d start after DB2c, not after DB2c1.
+- **What of DB2d this leaves unbuildable.** DB2d2 entirely: the power-loss `groups` leg (SQLite at `FULL` through a mount), bars 1-6, the 1 GiB and `auto_vacuum=FULL` figures and the member round trip all run through a view that serves members, and §4 extends DB2c2's `ci/trees-groups.py` and `ci/e2e-trees-groups.sh` (`bars`), which are not there. DB2d1's `Mounted` half: once `World::group_call` records `RecordedCall::Group` instead of `out_of_scope("policy")`, phase-1.yml's "replay on mounts" (`ci/e2e-tree-replay.sh`, `mountable`) replays the group seeds on a view that answers EINVAL, so CI goes red; DB2d1 is not "green alone" as §2 requires.
+- **What could land before DB2c2 (not done here, the frame needs the orchestrator's word):** DB2d1's library half alone (`calls.rs`'s `RecordedCall::Group`, the member calls in `TreeCalls`, `GroupShown`, `History::group`; `world.rs` recording them; conformance's `Library`, `EngineHistory::group` and `Invariants::after`; the `git_history` test), with `mountable` refusing a trace that holds a group call until DB2c2's views land. That `mountable` arm is a design choice the page does not make. The model's digest reads only git (`digest.rs`), so recording group calls in the trace does not move it.
+- **Needed:** DB2c2 (§3.2, the views, the tracer, its docs) landed first, then DB2d as cut; or a re-cut that moves DB2d1's library half ahead of DB2c2 with the `mountable` arm above.
+## 2026-12-02, rule 16 fix pass, review round: the engine half of rule16-fix.md §4, and what is still unbuilt
+- **The fix pass had changed only the model**, so the library replay differed at 9 traces and `group_points_replay_the_same_on_the_library` failed (ci red from f0521a6). Built now, in forms and engine: rule D (`GroupState.in_use`; the trigger gains `opened`, with the engine reading the `-journal`'s first byte in the area at a group's first write-open, and `wrote`, after a write, with the view's `zeroes_first`; `MemberCall::wrote`, called by the FUSE view and the library harness); 8b (an unlink or a rename asks `writing` of `0..0` first, so another writer's change points before it); an unlink that leaves no write-open is the group's last close (`Unlinked.last`); a rename within one group makes no point while in use, across two always (`Renamed.across`); no fork or byte-trigger point while in use. docs/library/forms.md, engine.md and trees.md say so.
+- **Two harness defects, not the engine's:** the library's `crash` dropped the volume, a clean stop whose points name the last writer; it now kills it (`Recording::kill`, test-util), so the recovery point is the volume's. The mounted reader mapped `agentfs` to the view's writer, which only matched the old model; it no longer does. A group whose head holds no member reads as no group (unadopted), as the model says.
+- **A pre-existing engine bug the new replay found:** a member renamed with nothing written since the last point was recorded at its new name with no pieces (`member q.db-journal of 4 bytes holds pieces []`): pieces are kept by path. A member at another path than at the last point is now copied whole (`a_member_renamed_with_nothing_written_keeps_its_bytes`).
+- **Still unbuilt, each held open deliberately:** (8c) a recovery commits a point of every group whole, also of one unchanged since its last point; the model commits none there (R8.2). The engine keeps no member bytes to compare (a laid-out member is `FileMap::as_before`, in the actor and the builder), so the check needs the head's pieces read from history. Held by `crates/agentfs-conformance/open-findings.txt` (`rule16-8c`, one trace) and the replay test `an_unchanged_group_at_recovery_differs_on_the_library_until_8c`; owner: DB2c. (M6) a rename across two groups is two `Point` steps, one per group (`Change::Point` carries one group), where the model makes one commit holding both; per call the trees show the same, so no replay sees it; landing whole is DB3a's referee, and fork traces stay `group-fork`. (§10) a directory rename's group list (DB2c2, FUSE), `POINT_AFTER` as a test parameter (`point-after` stays excluded).
+- **Closes the 2026-12-01 entry's `journal_mode=persist` item** ("whether a zeroed header reads as not hot ... DB2's before its AtPoints"): decided by rule D, MODEL.md rule 16 ("in use"); a zeroed header while in use is the commit, one point; built in `agentfs-forms` `at_points.rs`.
+- **Cp2 fixed in the pages:** "another writer than the last point's" is "another writer than the writer of the group's change since its last point" (database-groups.md, trees.md, forms.md).
+- **§9 (transactions across attached databases) is an owner question; nothing of it is built.**
+## 2026-12-02, rule 16 fix pass, review round: the model's G6 and floors
+- **G6 skipped a removal** (`v.is_none()`), so a sync replacing a fork's undecided removal passed every check. A removal is now a version to keep; `r16_2_a_sync_keeps_the_forks_undecided_removal`, corpus bug `sync_overwrites_removal`. With it `landing_drops_a_members_removal` is caught first by G6, not G2 (matrix.tsv).
+- **The floors now count what they claim** (rule16-fix.md §5): a rollback transaction counts by mode only where the call that should end its journal's use did (unlink of the `-journal`, cut to nothing, a write leaving byte 0 zero) and made a point; WAL commits are fsync points of a `-wal`, checkpoints fsync points of a database whose point holds its `-wal`; `crashes_in_use` counts recovery points holding a `-journal`. The review's plant f1 (persist closes instead of zeroing) now fails the floor (`rollback_txns_persist: 0`). Its plant f2 (the WAL arm's fsync removed) still meets `wal_commits` (3 over the regression seeds): the generator's random fsync of an open `-wal` makes real WAL fsync points, which is what the floor claims to count.
+- **Not explained: one red of `e2e (database groups in the image, ext4)` at 50d732a**, which changed only digests: "the bare remote holds the root" got an older commit than the git server after the clean stop's last push. The same job passed at ab067e4, 12c5150 and b542a78; its diagnose step found no container or state to read. Not investigated further in this pass; a test that fails only sometimes is a broken test or a product bug in the stop's last push to two remotes, and needs its mechanism found.
+## 2026-12-02, rule 16 fix pass, engine round 2: 8c, point-after, M6, -mj*, the rule files' durability
+- **Built (a298349, 4404c6a, 113703b, 1793381):** (8c) a recovery commits a group's point only where its files differ from history (`TreeActor::group_unchanged`, `Store::holds`); open finding `rule16-8c` closed, its trace replays on the library. (§10) `POINT_AFTER` is a test parameter (`AtPoints::with_point_after`, `Upkeep::point_after`, a failpoints build's `AGENTFS_POINT_AFTER`); conformance's library and mounted harnesses set the model's 24 bytes and the model no longer marks `point-after`: every group trace is in scope but `group-fork`'s (the two `transaction` traces of rule 16 are fork traces too). (M6) a rename between two groups is one `Point` step holding both (`Change::Point { groups }`), the moved file keeping its object and identity; a failed step records neither. (M3) a unit test pins `-mj*` as a member whose unlink is no commit. trees.md and the operator guide say the rule files must be synced before the mount.
+- **Where the decision page was silent, decided here (convention-consistent, revisable):** (a) 8c compares against history's *built* head, the only copy of a member's bytes the engine keeps; a group whose last point is not built yet at the kill makes a recovery point even if unchanged (a redundant commit named by the volume, never a lost one). The model compares with the head's point; the library and mounted harnesses settle after every call, so no replay sees the difference. (b) A two-group point's lag counts in the joined group alone (`Change::group` is the last group). (c) `Change::Point`'s record changed shape with no `FORMAT` bump: groups are unreleased, so only a volume made by an earlier build of this branch with a group point fails to open.
+- **Risk for CI, not seen locally:** `ci/trees-groups.py check --recovered` requires a new `Point by agentfs` after each kill. With 8c a kill that leaves every group as its last point makes none. The e2e kills while writers run (an OFF database is dirty), so it should hold; if `e2e (database groups in the image)` reds on "no recovery point", that requirement must become "a recovery point wherever a group differs".
+- **Not built, still open:** the referee's half of M6 (a change with two groups lands or loses whole) is DB3a's, and fork traces stay `group-fork`; §9 (transactions across attached databases) is the owner's question; a directory rename's group list (DB2c2, FUSE). Mounted replay, power loss and the e2e legs are CI-only: NOT RUN here.
+## 2026-12-02, owner answers "1 a, 2a": stale ref locks and transactions across attached databases
+- **Closes rule16-fix.md §9 and the open items "§9 (transactions across attached databases) is an owner question" of the two 2026-12-02 rule 16 entries above:** the owner chose A. The cost is stated in docs/guarantees.md ("Tree views"), docs/trees.md ("Members and points") and database-groups.md's costs: one database per transaction is safe after a kill; across attached databases a kill mid-commit may leave a point that restores torn, and a fork or a restore at another path never finds the named super-journal. Nothing is built.
+- **Stale ref locks on a local remote (answer 1 a), built in 8e24225:** a mirror removes the `.lock` files under its volume's own prefix on a path or `file://` remote before its first push. This is one mechanism by which a later push of the root is refused after a kill (`tree PushRefused ... failed to lock file`), reproduced in `crates/agentfs-service/tests/mirrors.rs`. Whether it explains the unexplained step-6 red of `e2e (database groups in the image, ext4)` at 50d732a (entry above) is not proven: step 6 now prints each run's `final push:`, `tree Push*` and `tree RefLock*` lines when a remote lacks the root, so the next red says.
+## 2026-12-02, DB3a (forms-pages §6 as db2-recut §5 amends it): the library half landed; where the pages were wrong or silent
+- **Landed:** 1b5b864 (referee: the opaque verdict, `Version::Opaque`, `CollisionKind::Opaque`, `Undecided::opaque`, `queue::Key::Group` from `touches`, a sync keeping an undecided group whole, rule 3e making a change with two groups land or lose whole), f0bbe9e (`Pieces::assemble`), 056f5a8 (a fork's point: gates of the shape's and the folded groups in `GroupKey` order before the actor's lock, the set checked again under it; `on_forking` now asks the groups and its answers are copied, before they were dropped), 76ef29f (takes and syncs writing members: a member write-open holds `Key::Group`, `TakeRecord.forms` and `.kept`, members placed in the untracked area from the take's bytes by a rename, the builder installing a taken member from `kept`), 9b80e52 (conformance), 2f699b9 (the take's wait). `AtPoints::forking` was already built (DB2).
+- **The referee cannot name a group from a snapshot:** a member's leaf records no group kind, and `Opaque` is frozen without one. `queue::Key::Group(String)` is `queue::group(path)`: the shortest main path any `GroupKind` gives the name. A real group is never split; a `commit=fsync` file whose name looks like a SQLite suffix (`x-wal`) shares a key with a group `x`, a cost (they wait for each other). Verdicts need no group: a point writes every member of its group, so a change (one commit) holds one point and rule 3e (`whole.rs`) makes it lose whole.
+- **db2-recut §5 "waits for the group's idle event (no write-open, an empty queue)" is wrong as written:** a member opened between the decision and the land held the volume's one take thread until the program closed its database (Hermes: for life). Built: the take waits only for the group's queued member calls, holds the gate, and a write-open refuses the land through the group's lock key, so the take waits in its queue (P1). `a_takes_wait_is_for_queued_calls_not_opens`.
+- **forms-pages §6's `TakeRecord.kept: Vec<(MergeFileIdentity, Kept)>` contradicted the forms-only check** (`agentfs-repo` refused the identifier `Kept` in engine code, R2 fix round). Decided: `Kept` leaves `DISPATCH_ONLY` (its field is private and only the forms crate makes one, so the compiler already keeps the engine from making or matching a store's record); `crates/agentfs-repo/tests/repo/crates.rs` edited, outside §6's owned paths. `Kept` serializes as the leaf's fourth element; `FileValue::kept`, `FileValue::taken_kept` added.
+- **The engine's points had `Agentfs-Cause: Direct`; git-model.md §3 says `Point`.** Found by the group-fork replay (the model's head is `Point`). Fixed; `direct_event` (a step's owner commit) reads both. trees.md's trailer list says so.
+- **An opaque value did not read back from a journal record:** `File` flattens its value, serde's buffered read hands `OpaqueHistory`'s map keys over as strings, and the history's keys are numbers. Never reached before a take carried a member. Its reader takes both (`an_opaque_files_history_reads_back_flattened`).
+- **Decided where the pages were silent:** (a) a fork's point is copied under the actor's lock (`point_here`, as the stop's), its gates held: other files' calls wait for that copy at a fork, a cost; (b) a take places its members after its record, under the lock with the gates held; a failed placement is said (`tree TakeAreaFailed`), not the take's, and the group's next point records what the area holds; (c) a take numbers a new member with the actor's own mint (`TreeActor::mint_member`); (d) `TakeRecord.forms` lists the members a take adds or moves; (e) a take's group trigger starts over (its next point copies every member).
+- **The views' invalidation (db2-recut §5) is not an `agentfs-fuse` change:** a take replaces a member's area file by a rename, so the view's next lookup (zero TTLs) finds the new inode and no old page is served for it. What was wrong was the engine's: it pushed member objects into `changed`, which made the view invalidate a tracked inode no member has. It no longer does. Untested on a mount (FUSE, CI only); a read-only open of the old file keeps the old bytes, as a rename-over does on any file system.
+- **Conformance scope:** the model no longer marks `group-fork`; 12 rule 16 scenario traces joined the library replay (126 scenarios and 25 seeds pass, 0 mismatched, locally). Still excluded: rule 16's two transaction scenarios (`r16_a_point_inside_a_transaction_commits_on_the_forks_branch_at_once`, `r16_a_transactions_rollback_keeps_a_members_point`), with every transaction trace (no transaction in phase 1); the `groups` seeds that forked, by `drop` or `nested-fork` as before. 9b80e52's message says "the groups seeds that keep their forks" joined: wrong, they stay out by those reasons.
+- **Not run here:** the mounted replay (phase-1.yml), which now replays group fork traces through views (FUSE, CI only: a red there is DB3a's); the model's digest and corpus through `ci/model-docker.sh` (no docker; the model's regression tier ran directly, 214 passed; the digest reads git only and the change touched only traces); the full model run (DB3b's).
+
+## 2026-12-02, DB3b (forms-pages §6 as db2-recut §5 amends it): the consumer half landed; where the pages were wrong or silent
+- **Landed:** 2fb38c6 (the Hermes example's databases as groups, its rule tests, `ci/hermes/lib.sh`, the kind CSI restart, the forks e2e's group landing), c2e5975 (docs moved, `storage-forms.md` and `database-groups.md` deleted).
+- **The no-secret check could not see a member:** `ci/hermes/lib.sh`'s `recorded_paths` read only `files/`, and a member has no `files/` entry, so a `.env` recorded as a member would have passed. It now reads `lines/`, which every file, link and member has. Probed locally on a synthetic history laid out as trees.md says (no FUSE here): `.env` in it fails the check, without it passes. The rules-level probe (`.env agentfs.commit=fsync` in the attributes) fails `hermes_example`. The e2e itself is CI-only.
+- **"The migration Job adopts each database whole by moving its files out and back in":** the §10 import already is that move (the root's files moved to `/data/import`, copied back through the mount), so the block is unchanged and the doc says it adopts. A volume migrated under the older rules needs the adoption move: documented (deployment.md §10, recording-failures.md §11), not tested.
+- **Decided where the pages were silent:** a profile's databases are let through and recorded too (untested: no profile in CI); `*.db-shm -agentfs` stays (else a `-shm` under `skills/` would be a lines file); `*.sqlite*` stays out (the spec names Hermes' `.db` databases); the shared reader is `tree_git_restore_group` in `ci/tree-git-test-lib.sh` (outside §6's owned paths, so the forks e2e and the Hermes checks share it); the forks profile gained `cifork.attributes` (outside the owned paths); the CSI restart scales Hermes to zero to compare the volume's files with the last point while no host serves it, then back up.
+- **database-groups.md's cost "0.4-0.6x the changed bytes" was the panel's estimate on another layout;** the built bars measure about 0.9x. trees.md states the measured figure.
+- **Stale claims outside the owned paths, fixed:** recording-failures.md §11 said the views refuse members with `EINVAL` (built in DB2c); forms.md said the views refuse `Serving::Reported` and takes leave `forms` empty (built in DB2c and DB3a); AGENTS.md called `agentfs-forms` a skeleton.
+- **Done check:** what the grep still names is test fixtures and current examples (`state.db`, `*.db -agentfs` in rules tests), the runbook anchor `#11-a-database-groups-point-or-adoption`, OWNER-GUIDANCE.md's dated records (deleted pages stay named there, as `memory-and-stalls.md` does), and "the storage-forms slice pages" (the handoff, MODEL.md and the corpus). No stale claim.
+- **Not run here:** the full model run (a manual `phase-1.yml` and `planted/run.py --sweep` through `ci/model-docker.sh`: no docker daemon, and a manual workflow is the owner's to start); the `journal_mode=persist` scenario db2-recut §5 assigns DB3b already exists (`r16_1_a_persist_transaction_makes_one_point_at_its_header_zeroed`). The mdBook build, `hermes.yml`, `docker.yml`, `image.yml`'s forks job: CI only.
+
+## 2026-12-02, DB3 review fix round: where forms-pages §6 contradicts itself on Hermes, and the DB3b entry was wrong
+- **forms-pages §6 contradicts itself on the Hermes example (P0, stopped, the owner's to answer):** it says the databases are recorded (`agentfs.commit=fsync agentfs.group=sqlite`, let through the allowlist) and that sessions stay `-agentfs`. Upstream Hermes keeps its sessions in `state.db` (and its responses in `response_store.db`), so on Hermes they are the same file. 2fb38c6 and c2e5975 recorded them, which records every conversation, tool outputs included, and pushes it to the example's remote. The owner's 2026-11-30 Q3 covered only the secrets beside the databases (`.env`, `auth.json`); database-groups.md never told him `state.db` holds the sessions. Undone until he answers: the Hermes example's rules, rule tests, `ci/hermes/lib.sh`, `ci/e2e-hermes-kind.sh` (its CSI restart's database check), deployment.md §10 and the AGENTS.md `hermes.yml` row are back to leaving every database out; deployment.md says why and links database groups. Kept: `recorded_paths` reading `lines/` (a member has no `files/` entry), `tree_git_restore_group` and the forks e2e's group landing on a plain volume. The question for the owner (a security trade-off): may Hermes' session store (`state.db`, `response_store.db`, each profile's databases) be recorded in history and pushed to its remotes?
+- **The DB3b entry's "a manual workflow is the owner's to start" was wrong:** nothing in OWNER-GUIDANCE.md or AGENTS.md reserves `phase-1.yml`'s manual run (AGENTS.md documents `gh workflow run phase-1.yml` as the full sweep, run once at the end). It was dispatched through REST on this branch in the fix round. `planted/run.py --sweep` needs docker (`ci/model-docker.sh`), which this container lacks and no workflow runs: still NOT RUN; DB3 is not done until it has run with its floors met.
+- **The DB3b entry's "No stale claim" was wrong:** README.md's tree-volume rows and supported-configurations.md §1.5 still called database groups not built and refused. Fixed, and `agentfs-repo`'s `not_built_rows_name_no_built_attribute` now asks the rules' own parser whether an attribute a not-built row names is accepted.
+- **deployment.md's adoption step for a volume migrated under older rules (scale Hermes to zero, then move files through the mount) could not work:** with Hermes at zero there is no mount in either shape. Moot now that the example records no database; the general procedure (recording-failures.md §11) moves the files through a live mount.
+- **db2-recut §5's "a group is one lock" was built on one side only (P0):** the referee's `touches` gave a member's change `Key::Group`, and a decision read it, but the engine's steps touched only `File` and `Name` for a member, so a point the upstream made while a landing of its group was decided was overwritten. Fixed in the engine's shape (`Shape::name_keys`): every step that changes a member touches its group's key at each path it had or has. Tests: a point made while a landing or a sync is decided is not lost.
+- **The DB3a erratum's "the take waits in its queue" relied on a wake that never came:** a member's last close that changes nothing appends no record, and the take worker woke only on built or failed events. The last write-open of a group ending (close, dropped open, a rename to another group) now wakes it (`Recording::member_open_ended`). A tracked file's close always appends its save record, so it had no gap.
+- **The DB3a erratum's (b), "a failed placement is said ... the group's next point records what the area holds", missed the crash:** a stop between the take's record and its members placed left the area's old bytes, and the open's recovery point recorded them as a revert. Decided: before its record a take notes its groups durably (`<state>/untracked/.placing/<tree>.json`) and drops the note once placement ends; at open, before any close or recovery point, each noted group is laid out from history's built head (`TreeActor::relay_placings`). Kept as before: a placement that fails while the volume runs is said, and the next point records what the area holds (its note is dropped then, so a later open never overwrites a workload's unpointed writes). Test with `tree.take_place=kill@1` and `@2` (none placed; the database placed and its `-wal` not).
+- **Tests added for the gates the review found unexercised:** a take waits for its group's member call in progress and those queued (Probe F turns it red), a fork's step waits for its upstream's member call mid-write and its point holds the write whole (Probe G turns it red).
+
+## 2026-12-03, the Hermes session-store question answered: the example records its databases again
+- **Answered:** the DB3 review fix round's P0 (may Hermes' session store, `state.db`, `response_store.db` and each profile's databases, be recorded in history and pushed to its remotes?) is answered yes: OWNER-GUIDANCE.md, 2026-12-03 ("A. Agentfs is a file system ..."). cfe5fcf is reversed by hand: the example's rules, its rule tests, `ci/hermes/lib.sh`, `ci/e2e-hermes-kind.sh` (the CSI restart's `database_at_its_last_point`), deployment.md §10 and the AGENTS.md `hermes.yml` row record the databases as groups again. Kept from cfe5fcf: `recorded_paths` reading `lines/`, `tree_git_restore_group`, the forks e2e's group landing; the `.env` and `auth.json` `-agentfs` lines are unchanged. deployment.md §10 and the example's README now say the databases hold the sessions and are pushed to the volume's remotes.
+- **The fix round's last bullet is live again, and fixed:** the restored adoption step for a volume migrated under older rules said "scale Hermes to zero, move the files through the mount", which has no mount. It now runs the move in a Job shaped like the migration Job (`agentfs mount -- ...` with Hermes at zero). Documented, not tested (deployment.md §10 lists it under "Not tested").
+
+## 2026-12-03, the Hermes example records everything: where the brief was wrong, and the gap it leaves
+- **The brief's "the `-shm` line is redundant: agentfs itself never records `-shm`" holds only for a group's `-shm`:** `RuleSet::place` (crates/agentfs-rules/src/set.rs, `group_of`) makes a `-shm` untracked (`Untracked::Rebuilt`) only when an `agentfs.commit=fsync agentfs.group=sqlite` line matches it; any other `-shm` is a lines file. The example's attributes now say `*.db-*`, `*.sqlite-*` and `*.sqlite3-*` beside `*.db`, `*.sqlite` and `*.sqlite3`, so every database's `-shm` is in its group and the product's own rule keeps it out, with no `-agentfs` line. The rules tests assert `Untracked::Rebuilt` for each.
+- **Checkpoints are recordable:** upstream Hermes keeps them in one bare git store, `GIT_DIR=$HERMES_HOME/checkpoints/store` (`git init --bare`, upstream `agent/checkpoints/manager.py`; older per-project stores `checkpoints/<hash>/` are bare too). No path component is `.git` and no directory holds a `.git` entry, so the tree engine records them as ordinary files; the rules tests place `checkpoints/store/{HEAD,config,objects/..,refs/hermes/..}` tracked.
+- **Product gap against "record everything" (not fixed: a product change):** a nested repository's files are never recorded on a tree volume. `RuleSet::place` sends any path with a `.git` component to the untracked area (crates/agentfs-rules/src/set.rs, the `component == ".git"` arm) and, with `Nested::Exclude`, every name made inside a directory that holds a `.git` entry (the `inside_repository` arm, facts from crates/agentfs-fuse/src/tree_view.rs `inside_repository` and crates/agentfs-engine/src/tree_actor/untrack.rs); the engine builds the rule set with `Nested::Exclude` whatever `agentfs.nested` says (crates/agentfs-engine/src/tree_actor/mod.rs, `read_rules`: "`agentfs.nested` is not read yet"). git itself refuses `.git` in a tree, so even `nested = working-tree` (not built on tree volumes) would record a nested repository's working files but never its git directory. So a skill Hermes clones with git is in the volume but not in history, and is lost with the volume. The example, docs and CI say so plainly (the kind suite asserts `skills/agentfs-cloned/` stays out); recording it needs an owner decision (build `nested = working-tree` on tree volumes, or store a nested git directory under another name).
+- **Upgrading a volume that ran the older rules is manual:** what the allowlist left out sits in the untracked area, and a new file under an untracked directory (`logs/`, `sessions/`, `checkpoints/`) stays untracked too, until moved out of the mount and back in. deployment.md §10 says so and how; not exercised in CI (every CI volume is fresh or migrated under these rules).
+- **Large files:** tree volumes have no LFS (`filter=lfs` and `agentfs.*` other than the group attributes refuse the volume), so the example adds none; logs grow history with every save and a checkpoint store (capped at 500 MB by Hermes' `checkpoints.max_total_size_mb`, files over 10 MB skipped) is recorded as binary files. deployment.md §10 points at trees.md "Large files".
+
+## 2026-12-03, nested S2 (nested-slices.md §S2): the builder's "Wait" needs History, which S2 does not own
+
+S2 stopped before any code: its rule **Wait** cannot be built in its owned files.
+
+- **The rule:** "Where `saves_ahead` answers `None`, the batch ends before the rename (built point = rename's record - 1) and the builder waits for the next durable advance: an event, never a timer."
+- **Why the owned files cannot hold it:** the builder's wait for work is `History::next_work` (crates/agentfs-engine/src/tree_actor/history/built.rs). It returns at once whenever `wanted > built` and no batch failed (`state.failed.is_none() || state.requests > *seen`). A batch that ends short of the rename leaves `wanted > built`, so `Builder::run` (builder.rs) would start the next batch at once and spin, appending and fsyncing an empty built-log entry each time, until the save worker appends the save: a poll, which the rule forbids. No other History wait wakes on a new step (`wait_epoch` and `wait_batch_end` move only on built or failed events), and reporting the short batch through `failed_event` would log `HistoryBuildFailed`, open the lag gate and fail `wait_built` callers. The stop has the same need: acceptance 5 drops the actor with the save never appended, so `History::stop` must let a builder that waits for a save end without building through `wanted`, which `next_work` lets only a failed builder do today.
+- **Smallest fix (for the re-cut):** add built.rs to S2's owned files and give `next_work` the builder's short end: `next_work(&self, seen: &mut u64, short: bool)`, returning only once `state.requests > *seen` when `short` (as after a failure), and breaking on `stopping` then, as it does for a failed builder. Lag needs nothing: the unbuilt steps already count.
+- **A smaller gap to settle in the same re-cut (not blocking):** a save built ahead reads the page writes the builder holds when it builds it. A `PageWrite` of the same file recorded between the rename and the save step is not yet held, so the save's replay can disagree with its recorded layout and the commit is flagged (`Agentfs-Unverified`), never wrong: the recorded layout still lays it, finding those frames by record. Either `saves_ahead` also returns the file's `PageWrite` frames up to the save, or the page says the flag is expected there.
+
+## 2026-12-03, nested S2 re-cut (nested-slices.md §S2): the `atomic_save` figure needs the tracer, which S2 does not own
+
+The builder half of S2 landed (26f6a7d: build ahead, the short wait in `History::next_work`, no built point between, reached in order; acceptance 1-6 and a page-write test in `crates/agentfs-engine/tests/it/tree_rename_order.rs`). The release figure stopped before any code.
+
+- **The rule:** "Release figure `atomic_save` in `ci/trees-figures.py` [...] A bar in `ci/trees-budget.json` that warns, never gates; its row in `docs/performance.md`."
+- **Why the owned files cannot hold it:** `ci/e2e-trees-tracer.sh` (image.yml's tracer, step 4 and step 5) asserts the report's workload names exactly: `assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m"` and the same list with `restart long_history`. A new workload in `WORKLOADS` adds `atomic_save` to the report, so both asserts fail and image.yml goes red. Run only under `--probe` (a leg) it would have no bar and never run in CI; run only under `--only` it would not be a release figure. The tracer is not in S2's owned files.
+- **Smallest fix (for the re-cut):** add `ci/e2e-trees-tracer.sh` to S2's owned files for those two lists (and, optionally, a check that `fig-atomic` is in history at `root` once `atomic_save` drained, as the other workloads have).
+- **A finding on mutation probe (b), not blocking:** with `MAX_BATCH_STEPS = 1`, the read-on past the cap and the empty-`ahead` check removed, so a batch ends between a rename and its save built ahead, acceptance 4 (and every other S2 test) still passes. The hazard the page names ("the actor's move onto the built point would hand it a saved map that already holds a save still pending live") does not arise today: a save is built ahead only once its step is durable, so it is no longer pending live, and `Files::rebuilt` keeps the actor's own map of any file changed after the built point (the save's step is after it). The code keeps the rule anyway (a batch that builds ahead ends at or after the save's record, and one that would stop short inside it is built again ending before the earlier rename); the page's reason, and probe (b) as a test of it, need restating.
+
+## 2026-12-03, nested S4 and S6 (nested-slices.md §S4, §S6): the crossing rules also recognise bare repositories
+
+The owner approved R17 to R17.4 and, as general guidance, that the crossing rules recognise a bare repository (a
+directory holding `HEAD`, `objects/` and `refs/`) as they recognise a `.git` ("that generally sounds correct",
+OWNER-GUIDANCE.md 2026-12-03).
+
+- **What changes on the S4 page:** a path alone cannot say it is inside a bare repository, so the committed
+  `crossing(path: &str) -> Crossing` gains the snapshot's view: a path is within a git directory when a component is
+  `.git` (case-insensitively, as git refuses it) or an ancestor directory holds `HEAD`, a directory `objects/` and a
+  directory `refs/` in the snapshot judged (base or incoming for a landing; either side for a sync). The S4
+  implementer chooses the smallest public shape (for example `crossing(path, is_git_dir: impl Fn(&str) -> bool)` with a
+  private helper over `Snapshot`) and keeps `land`, `sync`, `undecided` and `touches` signatures unchanged.
+- **Acceptance added to S4:** 5. In a bare repository `c/` (`c/HEAD`, `c/objects/ab/cd`, `c/refs/heads/main`), a
+  fork's delete of `c/objects/ab/cd` does not land, and its `c/objects/ab/tmp_obj_1` and `c/packed-refs.lock` never
+  land; a folder holding only `HEAD` and `objects/` (no `refs/`) is not a repository, and its deletes cross.
+  Mutation probe (d): drop the bare-repository test: acceptance 5 fails.
+- **S5 is unchanged:** placement (lines or whole) is not part of this answer; a bare repository is kept whole only
+  where `info/attributes` says so (S7's `checkpoints/** binary` for Hermes).
+- **S6:** the model's reimplemented crossing recognises bare repositories the same way, with a scenario
+  `r17_3_a_bare_repositorys_object_deletes_never_cross`; R17.3 and R17.4's ledger rows say "a `.git`, or a bare
+  repository (`HEAD`, `objects/` and `refs/`)".
+- **`agentfs.nested` in `agentfs-core`:** not in S4 to S8. Its recording engine builds `working-tree` and
+  `exclude` (`crates/agentfs-core/src/nested.rs`, `config.rs`), so deleting the key there changes that engine's
+  recording of nested repositories, not only a setting; it is sized separately after S8.
+
+## 2026-12-04, nested end review (nested-slices.md §S4, §S5, §S6): what the review found wrong in the pages
+
+The end review's fix round. Each item says what the page says, what was built and why.
+
+- **S4 `syncing` contradicted the approved R17.3 (applied).** The page's `syncing` kept only a fork's live file the
+  upstream lacks; R17.3 ("each tree prunes its own objects", approved) and the model also keep a fork's own delete
+  of an object the upstream still holds. The library followed the page, so the sync after a fork's landing brought
+  the pruned object back (MODEL.md finding 52). `syncing` now shows such a file ended, as the fork holds it
+  (`crossing::tests::a_forks_object_delete_stays_its_own_after_the_sync`); finding 52 is fixed and its three traces
+  are off `open-findings.txt`. The row decides, not the page.
+- **S4 and S6: the innermost git directory judges, and the root can be one (applied).** "The outermost of the path's
+  first `.git` and its ancestors" left a submodule's git directory (`.git/modules/<name>`, holding `HEAD`, `objects/`
+  and `refs/`) without R17.3 or R17.4, and a volume whose root is a bare repository too. The referee and the model
+  both judge a path by the innermost `.git` or bare-repository directory above it, the root included
+  (`a_submodules_git_directory_judges_its_own_files`, `a_root_that_is_a_bare_repository_is_a_git_directory`;
+  scenarios `r17_3_a_submodules_object_deletes_never_cross`, `r17_3_a_root_that_is_a_bare_repository`).
+- **S5's order put a group before a git directory (applied).** The page's `place` judged "a group's member or
+  `-shm`" before "a file within a git directory". The crossing rules judge a git directory's files one at a time,
+  so a database group there (an operator's `*.db agentfs.commit=fsync`) would cross a member at a time, against
+  R16.2 ("a group lands whole"); R17.1 says a file inside a `.git` is kept whole. `place` now keeps every file within
+  a `.git` whole first (`a_file_within_a_git_directory_is_never_a_groups_member`). A group inside a bare repository
+  (outside any `.git`) is not covered: Rules cannot see a bare repository, and the referee cannot tell a member's
+  opaque value from a whole file's. Open, for a later slice.
+- **The last nested erratum's "`.git` (case-insensitively)" is wrong; S4 is exact.** Git names its directory `.git`
+  on Linux, and nested-slices.md section 0.3, the code and the crossing test use an exact component; `.GIT` crosses
+  as any path. Case-insensitive spellings are only keyed for storage (`stored_at`), not git directories.
+- **S4's private helpers' shapes.** Built: `landing(base, incoming) -> Result<(Snapshot, Snapshot)>` (both sides
+  with what never crosses taken out) and `syncing(upstream, fork) -> Result<Snapshot>` (only the upstream's side
+  changes). The page's `landing -> Snapshot` and `syncing -> (Snapshot, Snapshot)` were swapped and infallible.
+- **A spec gap for the owner (not applied): a lock the fork's take copied.** R17.4 rests on "a lock is one
+  process's, in one tree". A fork made while its upstream's git holds `index.lock` copies the lock; the upstream's
+  removal never syncs, so git in the fork refuses that lock until someone removes it by hand. docs/trees.md says so.
+  Two options for an R17.4 amendment: a take copies no `Never` file, or a fork's `Never` file unchanged since its base
+  follows the upstream at a sync.
+- **Finding 53 stays open for the owner.** A fork and its upstream each making one new name in a `.git` (both commit
+  on `refs/heads/main`): the fork's file shows no bytes until its rename lands. docs/trees.md says what the library
+  does; the nested generator keeps its `own_name` steering until the owner decides which tree's file the fork shows.
+- **S2's reason for "no built point between" is wrong; the rule holds for another (applied).** The page says a built
+  point between a rename and its save built ahead "would hand the actor a saved map that already holds a save still
+  pending live"; the S2 re-cut erratum showed that does not arise. The real hazard is a restart: builder state rebuilt
+  at a built point (`BuildState::at`) starts with nothing built ahead, so a built point between the rename and the
+  save's record builds that save again from its own record, one `Agentfs-Event` twice on the branch.
+  `tree_rename_order::a_restart_never_builds_a_save_built_ahead_twice` (failpoints) fails without the rule; the
+  builder's comment, docs/trees.md and docs/library/engine.md give this reason. The S2 re-cut erratum's last bullet is
+  applied.
+- **NTFS stream spellings (applied).** `is_dotgit` missed git's `is_ntfs_dotgit` rule that a `:` ends a name
+  (`.git:x`, `git~1:y`), so such a path was a named entry fsck's `hasDotgit` refuses; they are keyed now. A history
+  that recorded one as a named entry reads as a format error; agentfs is prerelease and migrates nothing.
+- **`agentfs.nested` in `agentfs-core` is still unowned (not applied).** The owner answered yes to deleting it from the
+  recording engine too (OWNER-GUIDANCE.md, 2026-12-03); the S4/S6 erratum sized it "separately after S8", and no bead
+  owns it. It is not a fix-round change: that engine refuses every `.git` path (`RepoPath`), so deleting the key means
+  designing how it records a nested repository (keyed entries, as tree volumes do), its config, `nested.rs`, the
+  history service's wire and docs. A bead must be cut for it.
+- **Clones through a view are untested (docs narrowed).** No CI step runs `git clone`, `git clone --bare` or a
+  `git init` at a tree's root through a mount; docs/development.md and docs/trees.md no longer claim them. A tracer
+  step for them is left for a later slice.
+
+## 2026-12-04: `agentfs.nested` deleted from the recording engine (option A)
+
+- **The "`agentfs.nested` in `agentfs-core` is still unowned" bullet above is now owned and applied.** The main session
+  chose option A over B (keyed storage in the recording engine, thousands of lines M9 deletes) and C (bring M9 forward,
+  which reorders the owner's milestone plan). A: `agentfs.nested` is refused by name in the recording engine from the
+  one deleted-keys table, moved down from `agentfs-engine` to `agentfs_contracts::settings::DELETED_KEYS` and used by
+  both engines; `nested.rs`, `SkipReason::Nested`, the committer's bare-repository recheck, the
+  `agentfs.nested.gitdir_heuristic` counter and its alert, the history service wire's `NestedKind`, `View` and `views`
+  (fields reserved in the protobuf), `crates/agentfs-fuse/src/views.rs`, `front --workload-mount` and
+  docs/runbooks/worktree-heuristic.md are deleted. A nested repository's working files and a bare repository's files
+  are recorded as ordinary files; every `.git` path, root and nested, raises `PathRefused` once per `.git` per mount.
+  The bullet's premise that deleting the key "means designing how it records a nested repository (keyed entries)" was
+  option B's; A records `.git` contents nowhere in that engine until M9 deletes it, and says so loudly.
+- **What A gives up, found in the code (not in the design's cost list).** With nested detection gone, the sandbox
+  overlay's gate can no longer meet a rules error: its rules read no file (a volume reading tree rule files has no
+  gate), and the only I/O was the nested probe. `Hidden::RulesError`, `Denial::RulesError` and the overlay's `EIO`
+  answer stay, failing closed, but are now reachable only through the mapping: `visibility::a13_rules_errors_fail_closed`
+  injects the error there, and the overlay's end-to-end `rules_errors_answer_eio_through_the_overlay` test and b10's
+  "a rules error" case are deleted. A bare repository's `config` (credentials in a remote URL included) is now recorded
+  unless the operator excludes it; docs/recording.md says so. docs/recording.md's claim that a nested repository's
+  `index.lock` bounds a commit group under `working-tree` had no code behind it; it is deleted with the setting.
+
+## 2026-12-04, consumer review of b606d34: where the library and docs were wrong
+
+- **`Domains::settle_mirrors` did not wait for the build with zero remotes** (service.md claimed it did). Fixed: it
+  waits for every record appended (`BuiltRefs::built_all`) with or without mirrors; `at_most` bounds the mirrors'
+  wait only. Test: `agentfs-service` `mirrors::zero_remotes_is_a_volume` reads the save with `git` right after it.
+- **The service runs no take worker** (unowned design item). A library consumer's fork never lands unless it runs
+  `Recording::progress` itself; only the binary's view host has a take worker. The docs now say so and give the loop
+  (service.md "Reading history and landing forks", backed by `volume::a_forks_change_lands_through_the_callers_take_loop`).
+  Whether the service should own the take loop (principle 10: the lowest layer that can own it) is an architecture
+  question left open: the worker also drops the kernel's pages, a view-layer effect, and `Domains` is not `Send`.
+- **trees.md "The library"** presented `TreeActor::create/open` and `Recording::open`, which are `test-util` only, as the
+  consumer's API; rewritten around the service. engine.md's directories example used the engine's tree-and-writer calls
+  and crate names a consumer of `agentfs` cannot reach; rewritten on the session guard and run as
+  `the_engine_pages_directory_example_runs_through_a_session`.
+- **configuration.md's "For SQLite" line** carried `agentfs.coalesce=30s`, which tree volumes (every launcher) refuse,
+  under a header naming the recording engine's `<state>/git/info/attributes`; split per engine.
+- **An `https://` remote in a build without `https`** was mirrored and retried for ever as `unreachable`, while the
+  service and remotes pages said it is left out at boot. Fixed in the transport's one check (`HttpsUnsupported`), for
+  both engines.
+- **Owner's call, not acted on:** a fork's lost save (a same-line or whole-database collision) leaves only
+  `refs/collisions/*` and a trailer; nothing on stderr and no metric.
+
+## 2026-12-04, M6 S1b (m6-slices.md §S1b): Clients refuses the integrator's client on the root
+
+S1b stopped before any code: `Domains::restore` cannot attach its writer as the page says in the owned files.
+
+- **The rule:** "`restore`: [...] Attach an integrator client on the root, `apply` at the head, end the client";
+  `Domains::restore`'s committed doc: "an integrator's client labelled `writer`, attached to the root"; and
+  `finish_integrations`: "each integrator client attached to the root (a restore's) is ended". The design page's
+  table: "restore | `Restore by <writer>` on the root; the integrator client's attach and end".
+- **Why the owned files cannot hold it:** `IntegratorCap::mint` makes its `LaunchCap` with
+  `LaunchScope::ForksItCreates` (crates/agentfs-contracts/src/caps.rs), and Clients' C2 check
+  (`ClientsService::check_tree`, crates/agentfs-clients/src/service.rs) answers `NotPermitted` to any attach of a
+  `ForksItCreates` launcher on the root ("a `ForksItCreates` launcher reaches only the forks it created"). So
+  `self.clients().attach(Grant::live_read_write(TreeId::Root, ..), writer, at, session, by.launch())` is refused
+  every time. S1a's engine tests never met it: `tree_apply.rs` binds a hand-minted `ClientCap` on the root, past
+  Clients. The other ways round it break a rule: attaching as the domains' own launcher (`cli`, `Root` scope) makes
+  the commit `Restore by cli/<writer>` and leaves a killed restore's client to whichever launcher is `cli`, not to
+  `finish_integrations`; minting a `Root`-scoped `integrator` cap in the service breaks "the service mints none";
+  binding a session without Clients leaves the attach and end unrecorded.
+- **Smallest fix (for the re-cut):** an owner-traceable amendment of C2 in the Clients domain: the integrator
+  launcher (`IntegratorCap::LAUNCHER`, or a third `LaunchScope`, e.g. `Integrator`, that `IntegratorCap::mint` uses)
+  may attach a read-write client on the root as well as on the forks it created. Files: crates/agentfs-contracts/
+  src/caps.rs (if a scope is added), crates/agentfs-clients/src/service.rs (`check_tree` and a test that the
+  integrator attaches on the root while another `ForksItCreates` launcher still may not), docs/library/domains.md
+  (C2). Whoever owns it lands it before S1b reruns; S1b's page needs no other change for it.
+- **Two more page faults found while reading, for the same re-cut (not blocking alone):**
+  1. *"write the Apply only if the fork's head is still `base`"* (S1b invariants, and its first mutation probe)
+     is wrong with S1a's lock rule (departure 13): a fork made at a `base` holding a nested repository's lock files
+     gets one agentfs commit removing them at its creation, so its head is past `base` before any Apply, and the
+     check would skip the Apply and report the lock commit's outcome. The committed doc of `Domains::integrate`
+     already says the right test ("Unless the fork holds its Apply already (`Recording::outcome`)": write only while
+     `outcome(fork, base)` is `Unwritten`); the page and the probe should say that, and the probe becomes "write the
+     Apply even when `outcome` is not `Unwritten`".
+  2. *`take_until_quiet`*: the page says "`Recording::progress` until `Waiting` or nothing queued; a take that
+     fails twice for one entry is `TakeFailing`"; the committed doc says "until `Empty`, waiting on
+     `Recording::wait_for_work` while one waits" and "a take failed". Waiting for `Empty` hangs for ever on a root
+     entry that is held or refused (`Progress::Waiting` with everything built: no built or failed event will come
+     with nothing else running). The page's version is the workable one (settle, then stop at a `Waiting` that
+     settling does not change); the doc comment should be cut to match.
+- **Process, for the orchestrator:** the slice order section says S1b, S3b and F53 share a compile closure and
+  "each runs in its own worktree [...] run them in one checkout only in sequence"; this run's brief starts them
+  concurrently in one checkout. A sibling's half-edited engine or referee file breaks S1b's build and gates.
+
+## 2026-12-04, M6 S3b (m6-slices.md §S3b): `PatchStore for TreeStore` cannot be written in the owned files
+
+S3b stopped before any code: the page's file list cannot hold `impl PatchStore for TreeStore`.
+
+- **The rule:** "`PatchStore for TreeStore`" in `crates/agentfs-engine/src/patch_store.rs`, with "`PatchStore::record`:
+  one journal step of the row (audit stamps by the store), durable before it returns"; `store.rs`'s module doc:
+  "The audit stamps' one home". `crates/agentfs-engine/src/store.rs` is not in S3b's owned files (and `lib.rs`,
+  which declares `patch_store` as a top-level module, is not either).
+- **Why the owned files cannot hold it:** `patch_store` is a sibling module of `store`, and everything a row step
+  needs is private to `store.rs`: `TreeStore`'s only field `recording: Arc<Recording>` (no accessor), and the
+  helpers `TreeStore::write`, `write_row`, `load`/`load_rows`, `stamped`, `stamp`, `row_write`, `principal`,
+  `event_at`, `store_error`. No public trait method of `TreeStore` writes or reads an arbitrary chain. So `load`
+  and `record` cannot reach the actor at all, and writing the stamping again in `patch_store.rs` would break the
+  stamps' one home even if they could.
+- **Smallest fix (for the re-cut):** add `crates/agentfs-engine/src/store.rs` to S3b's owned files for a
+  visibility change only: `pub(crate)` on `TreeStore::write_row` and on a one-row loader (e.g. a
+  `pub(crate) fn load_row<T>(&self, chain: Chain) -> Result<Option<T>, StoreError>` over `actor.row(chain)`),
+  so `patch_store.rs` keeps the row step and the stamps in `store.rs`. Alternatively make `patch_store` a child
+  module of `store` (then `lib.rs` and `store.rs` are both needed). The rest of S3b's list looked workable on a
+  read: `Chain::Patches` and `RowDomain::Patches` are matched only in owned files (`rows.rs`, `history/refs.rs`,
+  `built_refs.rs`); `inbox.rs` needs a `pub(crate)` constructor of `ApplyPlan` and the planner's `layout`/`plan`
+  from `tree_actor/apply.rs` (owned); `fetch.rs` is a child of `git_remote` and reaches its private items.
+- **Docs outside the list, for the same re-cut:** `docs/architecture.md` (rows for `git_remote/fetch.rs` and
+  `layout.rs`) says "M6 slice S3b writes its body"/"its bodies"; the slice that lands the bodies should own that
+  page to drop those words, and `crates/agentfs-engine/src/lib.rs` if its doc names the slice.
+- **Process, for the orchestrator:** as S1b's entry says, S1b, S3b and F53 share a compile closure and the page
+  says to run them in their own worktrees; this run started S3b in the shared checkout.
+
+## 2026-12-05, M6 F53 (m6-slices.md §F53): the model's checker must change too, and `check.rs` is not in the slice's files
+
+F53 stopped after its code was proven in a private worktree. Nothing landed. The work is on `wip/m6-F53`, owned files
+only, so it lacks the `check.rs` change quoted below.
+
+- **The rule:** "a sync keeps the fork's own file (its own bytes) until its rename lands". The acceptance asks that
+  "the nested generator without `own_name` passes the regression tier" and that "the conformance replay
+  (`cargo nextest run -p agentfs-conformance`) agree[s]". Owned in the model: `src/referee/**`, `src/world.rs`,
+  `src/world/**`, `tests/interleavings.rs` and `tests/regression-seeds.txt`.
+- **What was built and passes:** the nested generator without `own_name`, and without the "only the root makes the
+  index" steering (MODEL.md gives the same reason for it: finding 53). `World::crossing_sync` drops the `shown` test
+  from its R17.4 keep, so the fork keeps its own file even where the upstream made the same name. A file the fork
+  never had, which the lock rule's clause would show, stays hidden while a kept file holds its path; without that,
+  seed 46 fails `d1_entries`. The scenario `f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands` (in
+  `tests/interleavings.rs`, because `tests/scenarios.rs` is not owned either) passes on the model and replays on the
+  library. The mutation probe fails it: putting the `shown` test back gives `no_silent_loss: line c1.2 of g left T1`.
+  **The library needs no change.** Its referee already keeps the fork's file there.
+- **Where the page's rule is wrong.** The page keeps the fork's file "until its rename lands". The library keeps it
+  until **every** version of it is decided. In a `.git` the file is kept whole (R17.1): an undecided save is a
+  point, and `agentfs_referee::sync` keeps the point's name (R16.2 `kept_groups`). Seeds 21 and 62 of the nested
+  generator hit this. At 62 the fork's lock rename loses to the root's ref (R11.2), the fork then rewrites the ref
+  in place (`n10`), and the sync comes before that save lands. Under the page's rule the model hides the fork's
+  file and shows the root's `n12`. The library shows the fork's `n10`. The replay on the library mismatches at
+  call 58. The library is right by R17.1 ("a sync keeps the fork's undecided version") and by the owner's "a fork
+  sees its own commit". With the page's rule the model also passed all 64 seeds, so only the replay finds it.
+- **The model's half, and why the owned files cannot hold it:** `World::crossing_sync` keeps the file while any of
+  its records (name or line) is undecided, not only its name. The model's checker in `crates/agentfs-model/src/check.rs`
+  has its own copy of that test (`sync_crosses`). It must change the same way, and `syncs_deliver` must count the
+  file as keeping its name, or it reports `left i[i] at i, which T0 already took`. With both changes, nested seeds
+  1 to 64 pass on the model and all 64 replay on the library: 0 mismatched. The `check.rs` change, as tested:
+
+  ```diff
+  @@ fn sync_crosses
+  -        || (unborn(&u)
+  -            && !unborn(&o)
+  -            && !o
+  -                .path()
+  -                .is_some_and(|x| PATHS.iter().any(|f| w.file(up, f).path() == Some(x)))
+  -            && !w.is_ancestor(&w.origin_of(ours, p, &o.name.id), up)))
+  +        || keeps_its_own(w, up, ours, p))
+  +}
+  +
+  +/// Finding 53 (R17.1, R17.4): file `p` the upstream at `up` never had, which
+  +/// the fork at `ours` made where it never crosses and moved, holding a version
+  +/// the upstream has not decided: a sync keeps it as the fork holds it, at its
+  +/// own name, the upstream's file there hidden while they clash.
+  +fn keeps_its_own(w: &World, up: &str, ours: &str, p: &str) -> bool {
+  +    let (u, o) = (w.file(up, p), w.file(ours, p));
+  +    let unborn = |c: &Content| c.name.id == p && !c.name.live();
+  +    unborn(&u)
+  +        && !unborn(&o)
+  +        && o.records()
+  +            .any(|r| !w.is_ancestor(&w.origin_of(ours, p, &r.id), up))
+   }
+  @@ fn syncs_deliver, after the `kept` set is first collected
+  +            // excuse: R17.4 finding 53: a file the fork made at a lock keeps its own name while undecided
+  +            if let Some(b) = (result != up)
+  +                .then(|| commit_parents(w.repo(), result).first().cloned())
+  +                .flatten()
+  +            {
+  +                kept.extend(
+  +                    PATHS
+  +                        .iter()
+  +                        .copied()
+  +                        .filter(|q| keeps_its_own(w, up, &b, q)),
+  +                );
+  +            }
+  ```
+- **Smallest fix (for the re-cut):** add `crates/agentfs-model/src/check.rs` to F53's files, and
+  `crates/agentfs-model/tests/scenarios.rs` if the scenario should sit with the R17 scenarios. Restate the rule as
+  "a sync keeps the fork's own file, its own bytes at its own name, while any version of it is undecided (its rename
+  or a later save), even where the upstream made the same name; the upstream's file there is hidden from the fork
+  while they clash". `agentfs-referee` needs no change; the slice's `lib.rs`, `crossing.rs` and `names.rs` can stay
+  as they are. Still to do in the re-run: the docs (the ledger's R17.4 amendment, git-model.md §7, MODEL.md finding
+  53 and rule 17's text, docs/trees.md), the nested line of `regression-seeds.txt` (the generator moved: run
+  `ci/regression-seeds.py --only nested`), and the gates.
+- **Process:** S1b and S3b had already stopped (their entries above), so this run had the checkout alone. Its code
+  was built and tested in a private worktree with its own target directory.
+
+## 2026-12-05, M6 S1b re-cut (m6-slices.md §S1b): the service may not depend on `agentfs-failpoints` (ranks)
+
+S1b's code, docs and tests are done and green but for one gate; the run stopped before landing. Work:
+`wip/m6-S1b` at 663cad2 (its tree is this run's work on ef8e8fa; its second parent keeps the earlier run's tip).
+
+- **The rule:** S1b's owned files: "`crates/agentfs-service/Cargo.toml` (`agentfs-failpoints`, and `failpoints =
+  ["agentfs-engine/failpoints", "agentfs-failpoints/failpoints"]`)", and `Domains::integrate` calls
+  `agentfs_failpoints::hit("service.integrate_attached")` and `hit("service.integrate_applied")`.
+- **Why it cannot land in the owned files:** `agentfs-failpoints` is rank `leaf`; `agentfs-service` is rank
+  `service`, whose `uses` (root `Cargo.toml`, `[workspace.metadata.agentfs] ranks`, and docs/architecture.md
+  "Ranks") are `shared-kernel, domain, transport, engine`. `cargo nextest run -p agentfs-repo` fails
+  `crates::dependencies_follow_the_ranks`: "agentfs-service -> agentfs-failpoints (service does not use leaf)".
+  The checker has no optional-dependency exception, and the engine re-exports nothing of the failpoints crate. The
+  root `Cargo.toml` is not in S1b's files.
+- **Smallest fix (for the re-cut), either:**
+  1. Add `leaf` to the `service` rank's `uses` in the root `Cargo.toml` and in docs/architecture.md's Ranks table
+     (one word each; `filesystem` and `kubernetes` already use `leaf`). Then the wip tree lands as it is: give S1b
+     the root `Cargo.toml` and run the gates. Every other gate passed on it (below).
+  2. Or drop the two service failpoints: the tests build what a kill leaves as their own composition root (the
+     keyed fork through `TreesService::create_at` on the engine's store, as `tests/support/recover.rs`'s `fork_at`
+     already does; the integrator's client bound on it through `Domains::open` with the integrator's launcher, as
+     `left_integrator_client` already does; for "after its Apply", that client's session's `apply` of
+     `plan_revert(C)`), then drop the domains. No dependency, no POINTS change, no `failpoints` feature change.
+     Option 1 keeps the page as written; option 2 is smaller in code.
+- **Gates on the wip tree:** `cargo fmt --all --check` pass; `cargo clippy -p agentfs-contracts -p agentfs-clients
+  -p agentfs-trees -p agentfs-volume -p agentfs-engine -p agentfs-service -p agentfs-cli --all-targets -- -D
+  warnings` pass (also `-p agentfs-service --features failpoints`); `cargo nextest run -p agentfs-contracts -p
+  agentfs-clients -p agentfs-trees -p agentfs-volume -p agentfs-failpoints` 81/81; `cargo nextest run -p
+  agentfs-service --features failpoints` 51/51 (the 13 of `tests/recover.rs` among them); `cargo nextest run -p
+  agentfs-repo` fails on the rank only. The four mutation probes each turn a test red (the first one at the
+  content check: a second Apply after the fork synced overwrites the agent's later line, R18's hazard).
+- **Page faults found on the way (not blocking):** `take_until_quiet_returns_while_a_root_entry_waits` uses a
+  fork's landing held by the root's open write of the file (`Progress::Waiting`), not a database group's point
+  (R16.3): the same `Waiting` path, without the group setup. The fourth probe ("end every integrator client before
+  finishing revert forks") makes `finish_integrations` see an unwritten fork with no client and leave it (the
+  test's `[(key, Landed)]` match fails), not `ForkTaken`. `take_until_quiet`'s frozen signature has no room for an
+  engine failure: a stopped actor ends it with `Ok` and the next recording call answers `Stopped` (said in its doc).
+
+## 2026-12-05, M6 S1c (m6-slices.md §S1c): mechanical edits outside the owned files, and two page notes
+
+Not blocking; S1c landed with these.
+
+- **Mechanical edits:** S1c removes `control::Reply::Ok` (the outcome of the removed restore and revert control
+  ops), so the `Reply::Ok(_)` match arms in `crates/agentfs-cli/src/checkpoint_cmd.rs`, `patch_cmd.rs` and
+  `fork_cmd.rs` were deleted; nothing else in those files changed. `docs/trees.md` outside its Limits section: the
+  nested-repository paragraph said "`restore` is not built on tree volumes"; it now says `agentfs restore` refuses
+  a commit that changes a nested repository's objects or locks.
+- **`mount` has no `--launcher`:** the page says `--launcher integrator` is refused with exit 2. Only `host` takes
+  the flag (it is refused there, before anything opens, naming the reserved launcher); on `mount` the flag is
+  clap's unknown-argument error, also exit 2. `cli_mount::the_integrator_launcher_is_refused` covers both.
+- **Revert output the page leaves open:** a second revert of one commit is told apart by reading the revert key's
+  fork phase (`Domains::keyed`, Ended or Dropped) before the call, and prints `already reverted at <oid>`.
+  `Integrated::Lost` prints one line per path and the kept collision ref, exit 1; `Waiting` exits 1.
+- **Left for another slice:** `AGENTS.md`'s Layout row for `crates/agentfs-cli` still lists `restore` and `revert`
+  among the recording engine's one-shot commands (not an S1c file).
+
+## 2026-12-05, M6 S3c (m6-slices.md §S3c): the recording engine's patch commands are exercised by files S3c does not own
+
+S3c stopped before landing. Its library half is done and green: `wip/m6-S3c` (see the report for the sha).
+
+- **The rule:** S3c moves the recording engine's patch commands out of `patch_cmd.rs` and puts `patch apply`, `status`
+  and `submit` on tree volumes; `control.rs` loses `Op::Apply`; the not-built table narrows (`patchRemote`,
+  `patchFetchTimeout`, `patchAccept = cleanMerge` built). The design's goal "No command serves both engines" and
+  S1c's precedent make each of the three refuse a recording state area.
+- **Why it cannot land in the owned files:** recording-engine tests and code outside the list run those commands on
+  recording state areas, and stop working with them. Not mechanical: each is a behaviour test to delete or rewrite,
+  or a behaviour to remove.
+  - `crates/agentfs-cli/tests/crash_daemon.rs` (`patch submit` then `patch apply` killed at points),
+    `tests/cli/cli_checkpoint.rs` (`submit_put` and `patch apply` build its commits), `tests/cli/cli_history.rs`
+    (`patch status` after `serve-history`), `tests/cli/serve_git_edges.rs` (`patch apply`),
+    `tests/cli/cli_serve_git.rs` (recording `patch submit --remote`, `patch approve`, `patch apply`: S4's file), and
+    `ci/crash-tests.sh` ("`serve-history` with fronts and `patch apply`, killed").
+  - `crates/agentfs-cli/src/serve_git.rs`: `POST /agentfs/apply` sends `Request::apply` and then runs `agentfs
+    patch apply --root` on a recording area (S4's file); `src/push_now.rs` dispatches `Op::Apply` to `serve_apply`.
+  - `crates/agentfs-cli/tests/launcher_mount.rs` asserts `not built: agentfs.patchremote (patches)`, and
+    `tests/cli/deploy_examples.rs` counts it among the examples' gaps: both change with the narrowed table.
+  - `patch approve` (recording only; approvals are deferred to landing-approvals.md) is not named on the page: does
+    it go with `submit`, or stay until S4?
+- **A frozen type changes:** `ServiceError` has no variant for "a row that could not be read or recorded, or an inbox
+  that could not be opened", which `run_patches`' committed doc promises. The wip adds `ServiceError::Patches(StoreError)`
+  and `ServiceError::Inbox(InboxError)` in `crates/agentfs-service/src/error.rs` (not an S3c file).
+- **Smallest fix (for the re-cut):** split S3c at the library | CLI seam, as S1b was:
+  1. **S3c (library), landable from the wip tree as it is:** `agentfs_patches::counts`,
+     `telemetry::observe_patches` (and its unit test in `crates/agentfs-engine/src/telemetry/tests.rs`),
+     `Domains::run_patches` with `tests/patches.rs` (8 tests: lands keeping the agent's line, conflict held and the
+     next lands, gap stops, a second run records nothing, `--replace`d held patch lands, parent off the line held,
+     interrupted mid-patch converges with the ref moved, fetch and failed fetch), the two `ServiceError` variants,
+     docs/library/{service,engine}.md and docs/architecture.md's patches rows. Both mutation probes turn a test red
+     (judge a held patch again: `a_second_run_with_the_same_inbox_records_nothing`; skip finishing open patch forks:
+     `a_run_interrupted_mid_patch_converges_on_one_change`).
+  2. **S3d (CLI):** the boot run, the three commands, the not-built narrowing, gauges, `recording_patches.rs`, and
+     the files above, with an owner of the recording-engine tests' fate (delete with the commands, as S1c deleted
+     restore's in `cli_history.rs` and `cli_lfs.rs`, or keep a recording-only `patch` until M9 at the cost of the
+     "No command serves both engines" goal) and of `patch approve`.
+- **Page notes:** `QueueStop` needs a number when the run fails before its walk (finishing or the root's take): the wip
+  stops at the patch the walk would act on first, else the number after the inbox's last. A run that ends with no
+  verdict leaves a stale `row.stopped` from an earlier failed run in place (no event clears it), so `blocked` stays 1
+  until the next verdict: say whether a cleared stop needs its own event.
+
+## 2026-12-05, M6 S3d (m6-slices.md §S3c, the CLI half): mechanical edits outside the owned files, and page notes
+
+S3d landed; nothing here stopped it.
+
+- **Mechanical edits outside the owned list:**
+  - `crates/agentfs-cli/src/recovery.rs`: `open` made `pub(crate)`, so `patch apply` opens the volume as restore and revert do.
+  - `crates/agentfs-cli/src/checkpoint_cmd.rs` and `fork_cmd.rs`: the `Reply::Attached` match arms, gone with `Op::Apply`.
+  - `crates/agentfs-cli/src/serve_history.rs`: it calls `recording_patches` (`queue_at_start`, `Applier`) in place of `patch_cmd`.
+  - `crates/agentfs-cli/tests/cli/{cli_checkpoint,cli_history,cli_serve_git,serve_git_edges}.rs` and `tests/crash_daemon.rs`: the recording-engine patch-command tests are deleted (orchestrator decision 1); the rest of each file is kept.
+  - `crates/agentfs-engine/src/operator_settings.rs` test `every_built_key_has_a_row_in_the_configuration_reference`: it now accepts, and requires, rows for `agentfs.patchRemote`, `agentfs.patchFetchTimeout` and `agentfs.patchAccept` in the tree operator-settings table.
+  - Wording only: `ci/hermes/k8s/{csi-driver,sidecar}/kustomization.yaml`, `ci/e2e-hermes.sh`, `ci/e2e-hermes-kind.sh` (comments and one step title), `docs/library/kubernetes.md`, `docs/csi.md`, `docs/guarantees.md`, `docs/remotes.md` (the `approved/<n>` row no longer names `patch approve`).
+- **Page notes:**
+  - `patch status` reads through a new service function, `agentfs_service::queue_status(state, volume)`, rather than adding an `agentfs-patches` dependency to the CLI.
+  - A second `patch apply` that judges nothing exits 0 even while patches stay held: `held_or_stopped` reads only this run's verdicts (the library's contract).
+  - Gauges registered inside a short `mount` die before its last OTLP flush, so `cli_telemetry` checks the patch gauges on `host` with a periodic export.
+  - The boot fetch can hold a boot for up to `agentfs.patchFetchTimeout` (30 s) when the patch remote does not answer. A refused connection fails fast; an address that drops packets waits the whole timeout. The Hermes examples name `patchRemote = origin`, which no git server answers in CI.
+  - `agentfs-core` still has `patch::submit::{submit, approve}`, `admit`'s `POST /agentfs/apply` right, and the "applies no patches" refusal. No CLI command reaches them now. They are dead library code until M9 (not S3d's files).
+  - `docs/target-architecture/future/m6-patches-restore-revert.md` still says a tree volume logs `patchremote` as not built. S5 closes that page.
+
+## 2026-12-05, M6 S4 (m6-slices.md §S4): mechanical edits outside the owned files, gaps found, and docs left for their owners
+
+Not a stop: S4 is implemented as its page says. Recorded so the next slice and the review see them.
+
+- **Mechanical edits outside the owned files** (removing `Op::Judge` removes `Reply::Judged` and the handler's `applier`, so every match arm and caller of them goes):
+  - `crates/agentfs-cli/src/push_now.rs`: the `Op::Judge` arm, the `applier` parameter of `handler`, the `Applier` re-export and the `judge` paragraph of its module doc.
+  - `crates/agentfs-cli/src/serve_history.rs`: the `Applier` it built for that handler.
+  - `crates/agentfs-cli/src/checkpoint_cmd.rs`, `crates/agentfs-cli/src/fork_cmd.rs`: the `Reply::Judged` arm of a match.
+- **Design gap: `InboxRepo::read_patch` cannot see a push's quarantined objects.** The page says the hook reads the pushed tip through `read_patch`, and must see the quarantine. `InboxRepo` opens `<state>/inbox.git` with libgit2's `open_bare`, which ignores `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` (only `open_from_env` reads them). S4 works around it in its own file: the hook makes a scratch inbox with `InboxRepo::ensure(<state>/serve-git/admit-<pid>, prefix)`, rewrites its `objects/info/alternates` to the quarantine, the inbox's objects and `history.git`'s, reads the tip there, and removes it. A mutation probe (no quarantine alternate) fails `cli_serve_git::patch_submit_and_a_plain_push_both_land_at_the_next_apply` with "object not found". The clean fix is the engine's: an `InboxRepo` reader over extra object directories (an `S5` or M9 erratum point; not S4's files).
+- **Design gap: `patch submit` and `serve-git`'s refs do not meet.** `serve-git`'s fetch shows only `refs/heads/root` and `refs/agentfs/patches` (frozen), while `patch submit` fetches `refs/agentfs/<volume>/v0/root` and lists `inbox/*` with `ls-remote` (S3c). So against `serve-git`, `patch submit` needs `--on`, sees no queued number (it pushes to `0000000001`), and `--replace N` / `--skip N` say "not queued". The acceptance holds (the test submits first, with `--on`); docs/patches.md says the limit. A fix is the owner's design call: show the inbox to fetches (a second repository's refs cannot be shown by `transfer.hideRefs`), or teach `patch submit` the served names.
+- **Bug found in S3c's `patch submit` (not fixed: `patch_cmd.rs` is not S4's):** a submitter that loses the race for a number never tries the next one. `push` matches "stale info" or "rejected" in the error, but `Producer::git` puts only stderr in it, and with `--porcelain` git prints `[rejected] (stale info)` on stdout; stderr says only `failed to push some refs`. Seen against `serve-git` (submit to a taken number exits 1). The retry path has no test.
+- **Not built, still logged:** `agentfs_engine::operator_settings::classify` still logs `agentfsPusher.*` as `not built (patches)` at every boot; `serve-git` now reads them. The docs say so ("`mount` and `host` do not read these sections"). Narrowing the not-built table is `operator_settings.rs`'s owner's.
+- **Docs that still describe the recording engine's `serve-git`, outside S4's files:** `docs/runbooks/patch-queue.md` (its "Serving the queue over git (`serve-git`)" section under recording state areas; a refused push on a tree volume has no procedure there), `docs/operator-guide.md` (lines on `serve-git`'s judging and its hook through the control socket), `docs/library/core.md` (`patch::admit` serving `serve-git`), `docs/README.md` (the runbook row's "a refused push to `serve-git`"), `docs/remotes.md` (the `approved/<n>` row: "through `agentfs serve-git`"). `crates/agentfs-cli/Cargo.toml`'s comment on `git2` names the hook reading quarantined objects; it now reads the pushers' config only.
+- **Decisions:** `serve-git` lost its pod flags (nothing it runs commits); it joins the tree commands that refuse `--root` and a nonzero `--wait-lock`; a recording state area is refused through `launcher::found` (exit 1, the upgrading runbook). The ref names it shows (`refs/heads/root`, `refs/agentfs/patches`) are constants in `serve_git.rs` naming git-model.md §4, since the engine's `refs.rs` keeps them `pub(in crate::tree_actor)`. The pushers are parsed with `agentfs_core::patch::admit::{pushers, authenticate}` (reused, not copied; M9 must move them below the CLI). `approve` and `integrator` rights parse and grant nothing.
+
+## 2026-12-05, M6 S5 (m6-slices.md §S5): mechanical edits outside the owned files, and page notes
+
+- **Two engine files outside S5's list, each a dispatch of the new record field to code that exists:** an Apply step now carries its groups in its own record (`Change::Apply`'s `groups: Vec<PointGroup>`, serde-defaulted, the members' bytes whole after the files' in the step's chunk records), so `tree_actor/tree.rs` (the shape applies an Apply step's groups with the point's own `point`, after its entries) and `tree_actor/journal/fold.rs` (an Apply step's members keep their length only, and its groups' trigger state starts over, as at a point) each gained a few lines. No behaviour of theirs changed for any other step. The builder's point code is factored into `members_before`, `members_after` and `lay_members`, shared by the point and the Apply step.
+- **A group its point lacks is written as removes:** the frozen order (removes, dirs, files and groups) puts a group after the removes of its directory, so a group the point lacks is recorded as one `Remove` per member at the head of the step's entries, never as an empty group; its members leave the untracked area after the record.
+- **`PlanRefusal::GroupMember` now also names a file history keeps by pieces outside any group** (no `files/` blob and no group by the tree's forms), besides a patch's member; its message is unchanged (no public item changed).
+- **A failed placement keeps the step's note** (`tree ApplyAreaFailed`), unlike a take's, which drops it while the volume runs: an Apply step runs with nothing serving the volume, so the next open, before any view, lays the group out from history.
+- **Page notes:** the page's file list named `docs/library/agentfs.md` and the engine's `inbox.rs`, `layout.rs`, `operator_settings.rs`, `patch_store.rs`, `store.rs`, `telemetry.rs`, the patches crate, the service's `domains.rs`, `integrate.rs`, `patches.rs` and transport's `fetch.rs` for links or comments naming the design page or "M6 slice"; none held one any more, so they are untouched. `docs/architecture.md` held no M6 note; its `apply.rs` and `points.rs` rows now name the group's write. `OWNER-GUIDANCE.md`'s 2026-12-04 entries still name the deleted page in their "Applies to" (plain text, not links); it is the owner's record, outside S5's files, and left as written. The design page's deferred rows that had no other home (a patch writing a member or a keyed path, `patchIntegrate = rebase`, a restore inside a CSI fork claim) moved to one-engine.md's M6 paragraph.
+
+## 2026-12-05, M6 fix round (one fix agent, after the end review): what changed against the frozen pages
+
+Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
+
+- **R18 guard (S1b erratum, page fault 1, superseded).** The S1b erratum replaced "write the Apply only while the
+  fork's head is still `base`" with "while `outcome(fork, base)` is `Unwritten`". That lost R18's protection: a fork
+  left without its Apply by a kill takes a sync of the root's later lines, still reads `Unwritten`, and the Apply
+  then lands over those lines (proved by `an_unwritten_revert_fork_that_took_a_sync_is_never_written` and
+  `a_patch_fork_that_took_a_sync_before_its_apply_is_held`, both red with the guard off). Now both checks hold:
+  `Unwritten` and `Recording::at_start` (head is `base`, or the start's one lock-removing commit). A moved fork is
+  `IntegrateError::Moved`: a revert is refused and its fork left open (a rerun refuses again; the operator restores
+  the paths instead), a patch is held `conflict` with its key ended. The real fix, `create_at` and the Apply in one
+  journal step, is not built.
+- **S4 erratum applied:** `patch submit` reads the refused lease from git's porcelain stdout (`--quiet` dropped);
+  `a_lost_race_for_a_number_is_a_refused_lease` drives a real remote. `[agentfsPusher]` is quiet at boot.
+- **S3c page note answered:** a run that reaches its end with no stop records `QueueCleared` (a new `PatchesEvent`
+  variant, an engine row kind) so a cleared failure no longer leaves `agentfs.patch.blocked` at 1. `judged` answers no
+  row for an unchanged verdict, so `approval`/waiting patches add no row step per boot.
+- **Patch forks ended before their verdict** are judged from history before the walk (failpoint
+  `service.patch_integrated`); **unwritten open patch forks** are ended when the inbox no longer names their tip and
+  left open while `patchAccept` holds patches. `TreesService::all()` was added (outside any slice's list).
+- **Code against docs/patches.md:** a patch writing a *new* name the rules make a group member landed as a plain file;
+  `plan` now refuses it `GroupMember` (held `unsupported`). Restore leaves nested locks out on both sides.
+- **Refuted (finding on `group_writes`):** the `Error::Exists` and `Error::IsADirectory` branches are not reachable
+  through any plan: `ApplyPlan` has no public constructor, and `plan` removes every held entry of another kind or not
+  wanted before the group is written, so `removed` always holds the path. They stay as invariant checks, untested.
+- **Left, not built:** the area-already-holds skip and the fold.rs replay probes still lack a test; `Waiting` patches
+  still land through live takes after the boot binds views; `--replace N` of a landed number is not refused by
+  `patch submit`; the patch's author is not in history (docs now say so); the library calls are not typestate-gated;
+  Apply holds bytes in memory; S3's FUSE acceptance (a kill with a view open, then a mount landing a patch) and S5's
+  Hermes `state.db` restore in `ci/` have no test; S1c's redundant boot `finish_integrations` is kept untested;
+  serve-git vs `patch submit` needs the owner's call (one-engine.md now says half delivered); OWNER-GUIDANCE
+  "Applies to" lines need the owner's say-so; the end-of-M6 full model sweep has not run.

@@ -73,6 +73,7 @@ where
             state,
             attached: self.clients.attached_any(),
             queued: self.area.queued()?,
+            failing: self.area.failing()?,
             settlement: Settlement::NoRemotes,
         })
     }
@@ -230,6 +231,8 @@ mod tests {
         /// Each step's `at`.
         ats: Vec<Option<PodContext>>,
         queued: Vec<TreeId>,
+        /// The queued trees whose take is failing.
+        failing: Vec<TreeId>,
         /// The actor stopped: the queues cannot be read.
         stopped: bool,
     }
@@ -305,6 +308,13 @@ mod tests {
                 return Err(StoreError::Stopped);
             }
             Ok(self.queued.clone())
+        }
+
+        fn failing(&self) -> Result<Vec<TreeId>, StoreError> {
+            if !self.opened || self.stopped {
+                return Err(StoreError::Stopped);
+            }
+            Ok(self.failing.clone())
         }
     }
 

@@ -1,0 +1,272 @@
+//! The Patches domain's contract (docs/patches.md): the queue's values, its row
+//! on `refs/agentfs/patches` and the events that move it. A patch is one
+//! commit in the volume's layout whose parent is on the root's line; it is
+//! taken as a keyed fork made at that parent, holding one Apply step, and
+//! landed by the ordinary fork rules. The order and the verdicts are
+//! `agentfs-patches`'s; the row's step is the store's (`ports::PatchStore`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::TreeName;
+use crate::replication::CommitId;
+
+/// The most paths one patch may change.
+pub const MAX_PATCH_PATHS: usize = 4096;
+
+/// A patch's number in the inbox, from 1: ten zero-padded digits in a ref
+/// name (`inbox/0000000001`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct PatchNumber(u64);
+
+/// Digits of a patch number in a ref name.
+pub const PATCH_DIGITS: usize = 10;
+
+impl PatchNumber {
+    /// The first number a queue takes.
+    pub const FIRST: Self = Self(1);
+
+    /// `None` for 0 or a number past ten digits.
+    pub const fn new(n: u64) -> Option<Self> {
+        if n == 0 || n > 9_999_999_999 {
+            None
+        } else {
+            Some(Self(n))
+        }
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Ten digits, zero-padded.
+impl fmt::Display for PatchNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:0width$}", self.0, width = PATCH_DIGITS)
+    }
+}
+
+/// A ref's last component that is no patch number: anything but exactly ten
+/// ASCII digits naming at least 1.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a patch number: ten digits, at least 0000000001")]
+pub struct NotAPatchNumber(pub String);
+
+/// Exactly ten ASCII digits, at least 1.
+impl FromStr for PatchNumber {
+    type Err = NotAPatchNumber;
+
+    fn from_str(text: &str) -> Result<Self, NotAPatchNumber> {
+        let refused = || NotAPatchNumber(text.to_owned());
+        if text.len() != PATCH_DIGITS || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(refused());
+        }
+        text.parse::<u64>()
+            .ok()
+            .and_then(Self::new)
+            .ok_or_else(refused)
+    }
+}
+
+impl TryFrom<u64> for PatchNumber {
+    type Error = NotAPatchNumber;
+
+    fn try_from(n: u64) -> Result<Self, NotAPatchNumber> {
+        Self::new(n).ok_or_else(|| NotAPatchNumber(n.to_string()))
+    }
+}
+
+impl From<PatchNumber> for u64 {
+    fn from(n: PatchNumber) -> Self {
+        n.0
+    }
+}
+
+/// A patch tip's author, as git records it: the Apply step's commit is
+/// authored by it, committed by agentfs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PatchAuthor {
+    pub name: String,
+    pub email: String,
+    /// Seconds since the Unix epoch.
+    pub seconds: i64,
+    /// The author's offset from UTC, in minutes.
+    pub offset_minutes: i32,
+}
+
+/// Why a patch cannot be applied whatever the volume holds: read from its
+/// commit alone, by the inbox's reader.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Unfit {
+    /// More than one parent.
+    MergeCommit,
+    /// More than [`MAX_PATCH_PATHS`] paths differ from its parent.
+    TooLarge { paths: u64 },
+    /// No parent, or an entry outside `files/` and `dirs/`, or a keyed path
+    /// (`keyed-*`): each such path named.
+    Unsupported { paths: Vec<String> },
+}
+
+/// One patch as the volume's inbox holds it: the facts the queue's order is
+/// decided from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InboxPatch {
+    pub number: PatchNumber,
+    pub tip: CommitId,
+    /// The tip's one parent, the commit it was written against; `None` for
+    /// a root commit or a merge commit (then `unfit` says which).
+    pub base: Option<CommitId>,
+    pub author: PatchAuthor,
+    /// The tip carries `Agentfs-Barrier: yes`: held, it holds every later
+    /// patch until it is replaced or skipped.
+    pub barrier: bool,
+    /// It differs from its parent nowhere (`patch submit --skip`).
+    pub empty: bool,
+    pub unfit: Option<Unfit>,
+}
+
+/// `agentfs.patchAccept`: whether a patch the landing rules would land may
+/// land. Only `CleanMerge` is built; under the others every patch is held
+/// `NotJudged` until landing approvals are built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PatchAccept {
+    CleanMerge,
+    Approval,
+    Command,
+}
+
+/// Why a patch is held: not landed, the queue going on past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    /// The landing rules' loss: a line it writes was written over since its
+    /// parent. Final for its tip.
+    Conflict,
+    /// Its parent is not on the root's line (Trees refused the fork's
+    /// start). Final for its tip.
+    ParentNotInHistory,
+    MergeCommit,
+    TooLarge,
+    /// [`Unfit::Unsupported`], or an entry the volume's rules refuse (a group
+    /// member, an untracked path). Final for its tip.
+    Unsupported,
+    /// `agentfs.patchAccept` is `approval` or `command`, which are not built.
+    /// Judged again at every run.
+    NotJudged,
+}
+
+impl HoldReason {
+    /// As `patch status` and the docs name it: `conflict`, `parent_not_in_history`,
+    /// `merge_commit`, `too_large`, `unsupported`, `not_judged`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conflict => "conflict",
+            Self::ParentNotInHistory => "parent_not_in_history",
+            Self::MergeCommit => "merge_commit",
+            Self::TooLarge => "too_large",
+            Self::Unsupported => "unsupported",
+            Self::NotJudged => "not_judged",
+        }
+    }
+}
+
+/// What the queue decided about one patch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Verdict {
+    /// In the root: at the fast-forward or landing merge `at`.
+    Landed { at: CommitId },
+    /// Not landed; the paths involved (a conflict's lost paths, an
+    /// unsupported patch's), if any.
+    Held {
+        reason: HoldReason,
+        paths: Vec<TreeName>,
+    },
+    /// Behind held barrier `behind`, until its producer replaces or skips
+    /// it. Judged again at every run.
+    Waiting { behind: PatchNumber },
+    /// The same tip as patch `of`: consumed, the row only, no commit.
+    Duplicate { of: PatchNumber },
+    /// It changes nothing (`--skip`): consumed, the row only, no commit.
+    Skipped,
+}
+
+impl Verdict {
+    /// `landed`, `held`, `waiting`, `duplicate` or `skipped`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Landed { .. } => "landed",
+            Self::Held { .. } => "held",
+            Self::Waiting { .. } => "waiting",
+            Self::Duplicate { .. } => "duplicate",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// One patch's record in the row: the tip judged and its verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PatchRecord {
+    pub tip: CommitId,
+    pub verdict: Verdict,
+}
+
+/// Why a run stopped, the rest left queued.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopReason {
+    /// The number is missing while later ones are queued.
+    Gap,
+    /// A step the run needed failed: an Apply, a take, a fetch or the row.
+    Failed { detail: String },
+}
+
+/// Where a run stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct QueueStop {
+    pub at: PatchNumber,
+    pub reason: StopReason,
+}
+
+/// The Patches domain's row, `refs/agentfs/patches`: every patch judged and
+/// where the last run stopped. Never shrinks: a patch's record is replaced
+/// only by a later judgement of the same number.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchesRow {
+    pub patches: BTreeMap<PatchNumber, PatchRecord>,
+    pub stopped: Option<QueueStop>,
+}
+
+/// How the queue stands after a run, what the gauges
+/// `agentfs.patch.queue_depth`, `agentfs.patch.held` and
+/// `agentfs.patch.blocked` read (docs/telemetry.md).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct QueueCounts {
+    /// Inbox patches whose tip has no final verdict in the row (none,
+    /// `not_judged`, or waiting behind a barrier).
+    pub queued: u64,
+    /// Patches held for their tip as the inbox lists it (`not_judged`
+    /// among them).
+    pub held: u64,
+    /// The row's last run stopped (a gap, or a failure).
+    pub blocked: bool,
+}
+
+/// Published by the Patches domain, each once its row step is durable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchesEvent {
+    PatchJudged {
+        number: PatchNumber,
+        tip: CommitId,
+        verdict: Verdict,
+    },
+    QueueStopped(QueueStop),
+    /// A run reached its end with no stop while the row held one: the stop
+    /// is cleared.
+    QueueCleared,
+}

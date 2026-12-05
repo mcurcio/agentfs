@@ -98,7 +98,7 @@ and rm (1 run). Where the two jobs differ, the cell gives both:
 | Workload | XFS plain | XFS agentfs | ext4 plain | ext4 agentfs | Catch-up (XFS; ext4) | Records |
 |---|---|---|---|---|---|---|
 | close4k: write 4 KiB and `close`, 2,000 times over 50 files (p50) | 32–36 µs | 1.76–1.77 ms | 7–12 µs | 1.76–3.29 ms | 0.7 s; 0.6–0.8 s | 2,000 |
-| clone: `git clone` of git.git v2.47.0 (4,524 files), `agentfs.nested=working-tree` | 0.76–0.78 s | 11.9–12.1 s | 0.59–0.69 s | 9.4–14.3 s | 0.4–0.7 s; 0.4 s | 4,524–4,525 |
+| clone: `git clone` of git.git v2.47.0 (4,524 files) | 0.76–0.78 s | 11.9–12.1 s | 0.59–0.69 s | 9.4–14.3 s | 0.4–0.7 s; 0.4 s | 4,524–4,525 |
 | npm: 30,000 small files into an excluded `node_modules/` | 1.08–1.10 s | 20.2 s | 0.30–0.45 s | 14.5–18.5 s | 0 s | 0 |
 | create: 100,000 files of 64 bytes | 3.6–3.7 s | 225–229 s | 1.3–1.9 s | 176–292 s | 461–464 s; 157–217 s | 100,004–100,009 |
 | mvdir: `mv` of the directory holding those 100,000 files | 0.5 ms | 24 ms | 0.8 ms | 23 ms | 7.9 s; 3.4 s | 1 |
@@ -122,8 +122,10 @@ What the numbers mean:
   they match.
 - **A git clone** writes each working-tree file once and closes it: one
   boundary, and one record, per file. Creating a file records nothing by
-  itself. Its `.git` directory is never recorded
-  (`nested=working-tree`); the 55–82 commits per clone came out at the
+  itself. Its `.git` directory is never recorded (measured with the
+  deleted `nested=working-tree`, which recorded the same files as today's
+  default; [recording](recording.md#nested-repositories)); the 55–82
+  commits per clone came out at the
   default `commitWindow` of 200 ms.
 - **Excluded paths** (`info/exclude`) are decided at once and nothing is
   frozen or journaled (the benchmark checked that the workload added no
@@ -305,7 +307,7 @@ of its measured parts.
 
 ## Tree views, release build
 
-The `image` workflow runs four flat workloads through a tree view of the
+The `image` workflow runs seven flat workloads through a tree view of the
 built image, on its release build, with the state area on a fresh loop
 filesystem: once on ext4 and once on XFS (`ci/e2e-trees-tracer.sh
 --figures`, driving `ci/trees-figures.py`). Each figure is held to the
@@ -326,6 +328,7 @@ must exit 1, and the tracer runs it before the figures.
 | `write_1g` | The same run's last 64 writes, against 32 files of 1 MiB written in one write each | 300 s | Median within 1.5 times a 1 MiB file's write |
 | `close_frag` | Writes a 64 MiB file, then 200,000 64-byte writes at random offsets in one open, and closes it | 300 s | The longest hold of the volume's actor lock at most 50 ms (read alone, `--only close_frag`) |
 | `write_1m` | 1,000,000 sequential 64-byte appends in one open, then the close | 300 s | The view's peak through the save and its build at most 256 MiB over its memory before |
+| `atomic_save` | git's lock-then-rename 200 times: writes a 4 KiB `fig-atomic.lock`, closes it and renames it onto `fig-atomic`; each loop timed to the `stat` after its rename | 60 s | p50 7 ms and p99 20 ms a loop (twice `close_4k`'s), and `drain_s` within 60 s: history builds each rename after its file's save ([trees](trees.md#pending-saves)) |
 | `restart` | Stops the view and mounts it again on the state the run left (about 50,000 files) | | Mounted within 15 s, peak from start to mount under 256 MiB |
 | `long_history` | 2,000 more creates on the restarted view | 120 s | Mean ms a create within 1.2 times `create`'s first 2,000 |
 
@@ -842,6 +845,57 @@ cffc114. Two cells for one figure are two runs. All times in ms.
 - **The `close` lock kind's longest share rose in one run.** It read 59 to
   337 ms after, against 33 to 196 ms before; one run each does not say
   whether a land under the lock grew or a run met more contention.
+
+## Database groups, bars
+
+A database's files are recorded at points ([trees](trees.md#members-and-points)). `ci/e2e-trees-groups.sh bars`
+(the `image` workflow's `trees-groups-bars` job, the release image, ext4) runs `ci/trees-groups.py bars` on one SQLite
+database at `synchronous=FULL` through a view, on a volume of its own: 100 MiB of 4 KiB pages filled in 4 MiB
+transactions, then 1,000 transactions that each update 18 rows (about 20 pages). Each run is in `delete` mode and in
+WAL mode. A missed bar is a warning. A sampled point that differs from what the view showed fails the job.
+
+| # | Bar | What is measured |
+|---|---|---|
+| 1 | history a point adds at most 2x its changed pieces' bytes plus 8 KiB as built, 1.0x plus 8 KiB after a repack | the on-disk bytes of the objects the 1,000 transactions' points added, wherever the engine's roll-ups put them, against the bytes of every piece those points changed; the repacked figure from a mirror repacked whole before and after |
+| 2 | WAL mode at most 2x bar 1 | WAL's as-built bytes a point against `delete`'s |
+| 3 | a 20-piece point under 50 ms | a transaction's `COMMIT` round trip, which holds its point and SQLite's own fsyncs, p50 and p99 |
+| 4 | a full repack under 512 MiB and 60 s | `git repack -adf` of the mirror under the engine's 64m limits: seconds and the peak resident memory |
+| 5 | pushing the last 100 points at most 1.5x the history they added | a thin pack of them (`git pack-objects --revs --thin`, standing in for agentfs-transport's push) against the on-disk bytes of the objects they added |
+| 6 | every sampled point byte-identical through the reader; a VACUUM's points at most 1.2x the compressed database (2.5x in WAL mode) | at 20 moments, once history is at rest, each member read through the view against the head's point read from `pieces/`; the on-disk bytes a VACUUM's points added, after every other row is deleted, against the database's zlib size |
+
+The job also prints a member's 4 KiB write round trip and a write with its `fsync`, p50 and p99, and two runs with
+figures and no bar: `auto_vacuum=FULL` (200 transactions) and 1 GiB (100 transactions, without the VACUUM, whose
+rewrite does not fit the job's 4 GiB filesystem). Each run's JSON is the job's `trees-groups-bars` artifact.
+
+Two CI jobs (the push's and the pull request's `image` runs of one commit, a release image on ext4), each figure as
+"first; second":
+
+| Figure | `delete` | WAL |
+|---|---|---|
+| points a transaction | 1.0; 1.0 | 1.035; 1.035 |
+| changed piece bytes a point | 77,824 | 142,156 |
+| history a point as built (bar 1: 2x plus 8 KiB) | 69,439; 68,366 | 128,004; 128,018 |
+| history a point after a repack (bar 1: 1.0x plus 8 KiB) | 69,400; 69,401 | 125,231; 125,222 |
+| WAL as built against `delete` (bar 2: 2x) | | 1.84x; 1.87x |
+| `COMMIT` p50 / p99 (bar 3: 50 ms) | 11.1 / 16.8 ms; 10.9 / 16.4 ms | 4.3 / 114.1 ms; 4.3 / 112.6 ms (missed) |
+| full repack (bar 4: 60 s, 512 MiB) | 12.1 s, 408 MiB; 12.1 s, 403 MiB | 25.4 s, 553 MiB; 25.4 s, 546 MiB (missed) |
+| last 100 points' thin pack against what they added (bar 5: 1.5x) | 6,954,263 / 8,554,446; 6,950,106 / 7,545,124 | 10,647,698 / 11,244,142; 10,652,818 / 11,252,634 |
+| sampled moments byte-identical (bar 6) | 20 of 20; 20 of 20 | 20 of 20; 20 of 20 |
+| VACUUM's points against the compressed database (bar 6: 1.2x, 2.5x) | 15,824,445 / 45,176,287; 15,824,611 / 45,176,143 | 46,612,228 / 45,176,350; 46,612,410 / 45,176,394 |
+| a member's 4 KiB write p50 / p99 | 0.053 / 0.104 ms; 0.051 / 0.082 ms | 0.054 / 0.096 ms; 0.051 / 0.081 ms |
+| a member's write and `fsync` p50 / p99 | 1.70 / 16.9 ms; 1.77 / 20.7 ms | 1.79 / 16.0 ms; 1.78 / 15.7 ms |
+
+WAL misses two bars in both jobs. Bar 3: its p50 is 4.3 ms, but about one `COMMIT` in a hundred takes over 100 ms.
+Bar 4: the repack's resident memory is about 550 MiB. `auto_vacuum=FULL` (no bar): 1.0 points a transaction; 78,844
+and 73,708 bytes a point as built; `COMMIT` p50 / p99 11.1 / 20.0 ms and 10.9 / 19.2 ms; a VACUUM's points
+30,551,329 and 30,551,335 bytes against 45,177,425 and 45,177,428 compressed.
+
+A third job, of a later commit, ran on a faster runner. `delete`: `COMMIT` p50 / p99 4.1 / 8.7 ms, repack 9.4 s and
+415 MiB. WAL: `COMMIT` 2.0 / 55.2 ms, bar 3 missed again; repack 19.8 s and 403 MiB, bar 4 met. So bar 4's WAL miss
+depends on the runner; bar 3's showed in all three jobs. Its 1 GiB run (100 transactions, `delete`): filled in 13.2 s; 1.0
+points a transaction; 127,025 bytes a point as built for 77,824 changed piece bytes; `COMMIT` p50 / p99 6.3 / 9.7 ms;
+20 of 20 sampled moments byte-identical; a member's 4 KiB write 0.040 / 0.057 ms, with its `fsync` 0.47 / 8.6 ms.
+The 1 GiB run took about 3.3 minutes of the job.
 
 ## Performance budget
 

@@ -1,0 +1,14 @@
+[package]
+name = "agentfs-patches"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The patches domain of agentfs: the patch queue's order and verdicts, pure, over the values in agentfs-contracts"
+
+[package.metadata.agentfs]
+rank = "domain"
+
+[dependencies]
+agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }

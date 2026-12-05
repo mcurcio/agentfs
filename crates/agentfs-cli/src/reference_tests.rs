@@ -157,9 +157,10 @@ fn every_environment_variable_is_documented() {
         .chain(crate::otel::ENV_VARS.iter().copied())
         .chain(crate::otel::SDK_ENV_VARS.iter().copied())
         .chain(std::iter::once(agentfs_failpoints::ENV_VAR))
-        .chain(std::iter::once(
+        .chain([
             agentfs_engine::tree_actor::COMPACT_GATE_VAR,
-        ))
+            agentfs_engine::tree_actor::POINT_AFTER_VAR,
+        ])
         .filter(|var| !spans.iter().any(|s| s == var))
         .collect();
     assert!(

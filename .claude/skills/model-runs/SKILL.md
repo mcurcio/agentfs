@@ -22,7 +22,10 @@ Every model job in a container goes through `ci/model-docker.sh -- COMMAND`, nev
 Give each copy of the tree (a mutant probe) its own fresh `MODEL_TARGET_VOLUME`. Every copy mounts at `/src`, so two
 copies sharing a target look like one tree to cargo, which keeps the first one's build when the second's files are
 older than it: two mutant probes once reported the same 170 differing digests because the second ran the first's
-binary. Volumes can be renamed for a run (`MODEL_WORK_VOLUME`, `MODEL_TARGET_VOLUME`, `MODEL_CARGO_VOLUME`) when someone watches
+binary. The same holds without docker: a target directory that builds from more than one copy of the tree (a
+worktree, a scratch copy, a planted mutant) can hand one copy's binary to another, because dep-info paths are
+relative; a reviewer's or a verifier's last build is a clean one (`cargo clean -p <crate>` first), and a test that
+names a path of another copy (a `cargo metadata` of a scratch tree, say) is such a stale binary, not a bug. Volumes can be renamed for a run (`MODEL_WORK_VOLUME`, `MODEL_TARGET_VOLUME`, `MODEL_CARGO_VOLUME`) when someone watches
 a particular one. Copy logs out of `/work` before you finish: the volume is not on the host.
 
 ## The regression tier and the full sweep

@@ -7,6 +7,7 @@
 //! the world, the mirror and git but writes none of them.
 
 mod lineage;
+mod points;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
@@ -15,10 +16,12 @@ use std::path::Path;
 use lineage::Lineage;
 
 use crate::calls::{Client, TreeId, TxnId};
-use crate::content::{Content, Line, PATHS, State, is_root, writer_of};
+use crate::content::{Content, Line, PATHS, State, UNBORN, is_root, writer_of};
 use crate::entries::{self, Entries, Key, Raw};
 use crate::git::{git, try_git};
+use crate::groups;
 use crate::mirror::Mirror;
+use crate::nested::{self, Crossing};
 use crate::queue::{Entry, Take, name_key};
 use crate::recording::{Kind, Target};
 use crate::service::{HistoryService, Step};
@@ -156,6 +159,8 @@ struct Checker {
     met: Met,
     /// The heads invariant D1 has held for (commits never change).
     d1_held: BTreeSet<String>,
+    /// Rule 16: the members as the workload's calls left them, the checks' own.
+    members: points::Oracle,
 }
 
 /// How many of each of the world's records the checks have read.
@@ -202,6 +207,21 @@ impl Checker {
         named("no_joined_lines", no_joined_lines(w))?;
         named("d1_entries", self.d1_entries(w))?;
         named("entries_whole", self.entries_whole(w))?;
+        // Rule 16, by the checks' own member oracle (`points`).
+        if let Err((check, e)) = self.members.check(w) {
+            let e = Err(e);
+            return match check {
+                points::Check::G1 => named("g1_point_is_one_instant", e),
+                points::Check::G2 => named("g2_no_part_of_a_group", e),
+                points::Check::G3 => named("g3_every_trigger_covered", e),
+                points::Check::G4 => named("g4_point_one_writer", e),
+                points::Check::G5 => named("group_upstream_wins", e),
+                points::Check::G6 => named("group_sync_keeps_undecided", e),
+                points::Check::G7 => named("group_recorded", e),
+                points::Check::G8 => named("group_one_point_per_transaction", e),
+                points::Check::Locks => named("group_locks", e),
+            };
+        }
         Ok(())
     }
 
@@ -316,7 +336,7 @@ fn entry_lost(w: &World, c: &Collision) -> Result<(), String> {
                 && entries::parent(lost) == d
                 && !t.at(lost).is_empty()
         }
-        By::Line | By::File | By::Whole => false,
+        By::Line | By::File | By::Whole | By::Group => false,
     };
     if real {
         Ok(())
@@ -500,8 +520,19 @@ fn prefix_cut(
         files.extend(
             decisions_in(w.repo(), &["-1", c])
                 .into_iter()
+                .filter(|(_, x)| x.by != By::Group.word())
                 .map(|(_, x)| x.path),
         );
+        // R16.3: a group whose version the commit gives the fork, one of whose
+        // members is open there.
+        let raw = |at: &str| entries::read_raw_where(w.repo(), at, groups::is_record);
+        let group = groups::changed(&raw(c), &raw(ours))
+            .into_iter()
+            .map(groups::key)
+            .find(|k| open.contains(k));
+        if group.is_some() {
+            return group;
+        }
         files.into_iter().find(|f| {
             let (now, was) = (w.file(c, f), w.file(ours, f));
             now != was
@@ -642,7 +673,8 @@ pub fn change_files(w: &World, commit: &str) -> BTreeSet<String> {
     lock_keys(w, &format!("{commit}^1"), commit)
 }
 
-/// The files that differ from `a` to `b`, and each one's name on each side (R9.1).
+/// The files that differ from `a` to `b`, and each one's name on each side (R9.1);
+/// and each group whose version differs, one key for all its members (R16.3).
 fn lock_keys(w: &World, a: &str, b: &str) -> BTreeSet<String> {
     let files = diff_files(w, a, b);
     let names: Vec<String> = files
@@ -650,15 +682,19 @@ fn lock_keys(w: &World, a: &str, b: &str) -> BTreeSet<String> {
         .flat_map(|f| [name_key(&w.file(a, f)), name_key(&w.file(b, f))])
         .flatten()
         .collect();
-    files.into_iter().chain(names).collect()
+    let raw = |at: &str| entries::read_raw_where(w.repo(), at, groups::is_record);
+    let groups = groups::changed(&raw(a), &raw(b))
+        .into_iter()
+        .map(groups::key);
+    files.into_iter().chain(names).chain(groups).collect()
 }
 
-/// The files (by identity) that differ from `a` to `b`: records of directories and
-/// metadata are not files, and lock nothing.
+/// The files (by identity) that differ from `a` to `b`: records of directories,
+/// metadata and groups are not files.
 fn diff_files(w: &World, a: &str, b: &str) -> BTreeSet<String> {
     git(w.repo(), &["diff-tree", "-r", "--name-only", a, b])
         .lines()
-        .filter(|n| !entries::is_record(n))
+        .filter(|n| !entries::is_record(n) && !groups::is_record(n))
         .map(str::to_string)
         .collect()
 }
@@ -671,7 +707,8 @@ fn diff_files(w: &World, a: &str, b: &str) -> BTreeSet<String> {
 fn check_converged(s: &HistoryService) -> Result<(), String> {
     named("check_converged", drained(s))?;
     named("losers_pushed", losers_pushed(s, s.mirror()))?;
-    named("check_converged", trees_equal_root(s))
+    named("check_converged", trees_equal_root(s))?;
+    named("check_converged", points::converged(s))
 }
 
 fn drained(w: &HistoryService) -> Result<(), String> {
@@ -701,6 +738,11 @@ fn trees_equal_root(w: &World) -> Result<(), String> {
             ));
         }
         for p in PATHS {
+            // excuse: R17.3 each tree prunes its own objects: one side's delete stays its own
+            // excuse: R17.4 each tree keeps its own locks and temporary objects
+            if !sync_crosses(w, &w.head(TreeId::ROOT), &w.head(t), p) {
+                continue;
+            }
             let (mine, root) = (w.file(&w.head(t), p), w.file(&w.head(TreeId::ROOT), p));
             if mine != root {
                 return Err(format!(
@@ -710,6 +752,47 @@ fn trees_equal_root(w: &World) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// R17.3 and R17.4 at a sync, read from git: whether file `p` (its identity)
+/// crosses between the upstream at `up` and a fork at `ours`. Not when either
+/// holds it at a path that never crosses (a lock, a temporary object); nor
+/// when one side holds it live under a git directory's `objects/` and the
+/// other deleted it there (or, the upstream, never had it).
+fn sync_crosses(w: &World, up: &str, ours: &str, p: &str) -> bool {
+    let bare = w.bare_in(&[up, ours]);
+    let (u, o) = (w.file(up, p), w.file(ours, p));
+    let at = |c: &Content| c.path().map(|x| nested::crossing(x, &bare));
+    let (never, objects) = (Some(Crossing::Never), Some(Crossing::KeepsDeletes));
+    let unborn = |c: &Content| c.name.id == p && !c.name.live();
+    let ended = |c: &Content| !c.name.live() && !unborn(c);
+    !(at(&u) == never
+        || at(&o) == never
+        || (at(&o) == objects && u.path().is_none())
+        || (at(&u) == objects && ended(&o))
+        || keeps_its_own(w, up, ours, p))
+}
+
+/// Finding 53 (R17.1, R17.4): file `p` the upstream at `up` never had, which
+/// the fork at `ours` made where it never crosses and moved, holding a version
+/// the upstream has not decided: a sync keeps it as the fork holds it, at its
+/// own name, the upstream's file there hidden while they clash.
+fn keeps_its_own(w: &World, up: &str, ours: &str, p: &str) -> bool {
+    let (u, o) = (w.file(up, p), w.file(ours, p));
+    let unborn = |c: &Content| c.name.id == p && !c.name.live();
+    unborn(&u)
+        && !unborn(&o)
+        && o.records()
+            .any(|r| !w.is_ancestor(&w.origin_of(ours, p, &r.id), up))
+}
+
+/// Whether tree `t`'s upstream never had file `f`: it is unborn there, so a
+/// fork made it where it never crosses (R17.4) and nothing of it landed.
+fn never_had(w: &World, t: TreeId, f: &str) -> bool {
+    w.upstream_of(t).is_some_and(|u| {
+        let c = w.file(&w.head(u), f);
+        c.name.id == f && !c.name.live()
+    })
 }
 
 type Views = BTreeMap<TreeId, BTreeMap<String, Content>>;
@@ -820,6 +903,8 @@ impl Checker {
                 && d.by != By::Whole
                 // excuse: R13 a loss by rule 13 or 14 is real when git shows its cause
                 && (d.by.of_entry()
+                    // excuse: R16.2 a group's loss is real when git shows its two versions
+                    || d.by == By::Group
                     || d.lost
                         .iter()
                         .zip(&d.won)
@@ -851,7 +936,10 @@ impl Checker {
                                 By::Whole => self.really_collided(w, c),
                                 By::Line | By::File => self.concurrent(x, won),
                                 // A loss by rule 13 or 14 names an entry, never a line.
-                                By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone => false,
+                                By::Metadata
+                                | By::DirectoryNotEmpty
+                                | By::DirectoryGone
+                                | By::Group => false,
                             }
                     })
         })
@@ -948,6 +1036,10 @@ impl Checker {
                 if self.hidden_by_r10_6(w, *t, &e.path, &e.line, &e.token) {
                     continue;
                 }
+                // excuse: R17.4 a file the fork made where it never crosses, ended there, is the upstream's: never had
+                if !files[&e.path].name.live() && never_had(w, *t, &e.path) {
+                    continue;
+                }
                 return Err(format!("line {} of {} left {t:?}", e.line, e.path));
             };
             // excuse: R3b a collision names it lost
@@ -971,6 +1063,10 @@ impl Checker {
     fn no_flicker(&mut self, w: &World, now: &Views) -> Result<(), String> {
         let mut left = Vec::new();
         for (t, p, l, a, b) in moves(&self.views, now) {
+            // excuse: R17.4 a file the fork made where it never crosses shows the upstream's: never had
+            if b.id == *p && !b.live() && never_had(w, t, p) {
+                continue;
+            }
             // excuse: R3a the upstream's queue decided against a: the line takes that decision
             if self
                 .left
@@ -1026,6 +1122,11 @@ impl Checker {
                 Self::recorded(w, c)?;
                 continue;
             }
+            if c.by == By::Group {
+                // R16.2's cause is judged from git by `group_upstream_wins`.
+                Self::recorded(w, c)?;
+                continue;
+            }
             let (r, win, lose) = (
                 w.file(&c.result, &c.path),
                 w.file(&c.winner, &c.path),
@@ -1051,8 +1152,10 @@ impl Checker {
                 By::File => pairs.any(|(x, y)| self.concurrent(x, y)),
                 // excuse: R3e a line lost with its change needs a real collision of that change
                 By::Whole => self.really_collided(w, c),
-                By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone => {
-                    unreachable!("a loss by rule 13 or 14 is read by entry_lost")
+                By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone | By::Group => {
+                    unreachable!(
+                        "a loss by rule 13, 14 or 16 is read by entry_lost or group_upstream_wins"
+                    )
                 }
             };
             if !real {
@@ -1125,9 +1228,48 @@ impl Checker {
                     l.tree, !lost
                 ));
             }
+            // Rule 3e for groups (R16.2), read from git: each group the change
+            // made a point of is the change's in the result if it won, the
+            // tree's own if it lost, with every group and line it holds.
+            if !w.group_calls().is_empty() {
+                let raw = |at: &str| entries::read_raw_where(w.repo(), at, groups::is_record);
+                let (b, c, before, r) = (raw(&l.base), raw(u), raw(&l.before), raw(&l.result));
+                for g in groups::changed(&b, &c) {
+                    let want = if lost { &before } else { &c };
+                    if groups::version(&r, g) != groups::version(want, g) {
+                        return Err(format!(
+                            "{u:.7} {} in {:?}, but {g} is {:?} in {:.7}: a partial change",
+                            if lost { "lost" } else { "won" },
+                            l.tree,
+                            groups::version(&r, g),
+                            l.result
+                        ));
+                    }
+                }
+            }
+            let bare = w.bare_in(&[&l.base, u]);
+            let cross = |at: &str, f: &str| {
+                w.file(at, f)
+                    .path()
+                    .map(|p| (p.to_string(), nested::crossing(p, &bare)))
+            };
             for e in w.edits(&l.base, u) {
                 let (r, b) = (w.file(&l.result, &e.path), w.file(&l.before, &e.path));
                 let ends = |v: &Line| self.lineage.descends(&v.id, &e.token);
+                let (from, to) = (cross(&l.base, &e.path), cross(u, &e.path));
+                let never = |x: &Option<(String, Crossing)>| {
+                    x.as_ref().is_some_and(|(_, c)| *c == Crossing::Never)
+                };
+                // excuse: R17.4 a lock or a temporary object carries nothing, unless renamed where it crosses
+                if never(&to) || (never(&from) && to.is_none()) {
+                    continue;
+                }
+                // excuse: R17.3 a delete under objects/ never lands, where no other file took the path
+                if let (Some((p, Crossing::KeepsDeletes)), None) = (&from, &to)
+                    && w.lookup(u, p).is_none()
+                {
+                    continue;
+                }
                 if !lost {
                     if !r.member(&e.line).is_some_and(ends) {
                         return Err(format!(
@@ -1277,6 +1419,11 @@ fn remote_entry_lost(remote: &Path, c: &Decision) -> Result<(), String> {
             entries::value_text(e.value(&k)) == lost
         }
         "directory-gone" => !e.at(lost).is_empty(),
+        "group" => {
+            let raw = entries::read_raw_where(remote, r, groups::is_record);
+            // `-`: no version, an unadopted group (`groups::land`'s text).
+            groups::version(&raw, &c.path).as_deref().unwrap_or("-") == lost
+        }
         _ => true,
     };
     let by = git(
@@ -1573,6 +1720,18 @@ impl Checker {
                     !decided(id) || held_back(id)
                 })
                 .collect();
+            // excuse: R17.4 finding 53: a file the fork made at a lock stays its own while any version is undecided
+            if let Some(b) = (result != up)
+                .then(|| commit_parents(w.repo(), result).first().cloned())
+                .flatten()
+            {
+                kept.extend(
+                    PATHS
+                        .iter()
+                        .copied()
+                        .filter(|q| keeps_its_own(w, up, &b, q)),
+                );
+            }
             loop {
                 let more: Vec<&str> = PATHS
                     .iter()
@@ -1590,7 +1749,15 @@ impl Checker {
                 }
                 kept.extend(more);
             }
+            let before = (result != up)
+                .then(|| commit_parents(w.repo(), result).first().cloned())
+                .flatten();
             for p in PATHS {
+                // excuse: R17.3 a delete under objects/ never syncs, either side's
+                // excuse: R17.4 a lock or temporary object never syncs, either side's
+                if before.as_ref().is_some_and(|b| !sync_crosses(w, up, b, p)) {
+                    continue;
+                }
                 let (u, r) = (w.file(up, p), w.file(result, p));
                 let clash = u.path().is_some_and(|path| {
                     PATHS.iter().any(|q| {
@@ -1819,7 +1986,7 @@ impl Checker {
                 let (base, now) = (w.file(&s.before, &p), w.file(&s.after, &p));
                 save_aligned(&base, &now).map_err(|e| format!("t{} staged {p}: {e}", s.txn))?;
                 if let Some(calls) = &s.calls {
-                    appends_exact(&base, &now, calls)
+                    appends_exact(&base, &now, calls, w.kept_whole().contains(&p))
                         .map_err(|e| format!("t{} staged {p}: {e}", s.txn))?;
                 }
             }
@@ -1966,7 +2133,8 @@ impl Checker {
                     save_aligned(&base, &now)
                         .map_err(|e| format!("{commit}: save of {path}: {e}"))?;
                     if let Some(calls) = w.save_calls().get(commit) {
-                        appends_exact(&base, &now, calls)
+                        let whole = w.kept_whole().contains(path.as_str());
+                        appends_exact(&base, &now, calls, whole)
                             .map_err(|e| format!("{commit}: save of {path}: {e}"))?;
                     }
                 }
@@ -1979,9 +2147,14 @@ impl Checker {
                 if !parents.is_empty() && first.records().any(|l| *l == rec) {
                     continue;
                 }
+                // excuse: R17.4 a new fork's start holds a lock as the fork never had it: unborn
+                let unheld = cause.trim() == "Sync"
+                    && writers[0] == "agentfs"
+                    && UNBORN.contains(&path.as_str())
+                    && is_root(&rec.id);
                 let bad = match parents.len() {
                     0 => false,
-                    1 => writer_of(&rec.id) != writers[0],
+                    1 => writer_of(&rec.id) != writers[0] && !unheld,
                     _ => !parents
                         .iter()
                         .any(|p| w.file(p, &path).records().any(|l| *l == rec)),
@@ -2098,11 +2271,13 @@ pub fn save_aligned(base: &Content, now: &Content) -> Result<(), String> {
 /// last line, not a new line ("foo" and an append of "bar" is one line,
 /// "foobar"). A save with any other call is a rewrite, aligned as a whole
 /// (finding 37; the owner, 2026-11-07, "2. B"), so only its bytes are checked
-/// here.
+/// here. A file kept whole (`whole`, R17.1) is one line, every save of it a
+/// version of that line: its bytes are checked, and that it is one line.
 fn appends_exact(
     base: &Content,
     now: &Content,
     calls: &[crate::recording::Write],
+    whole: bool,
 ) -> Result<(), String> {
     use crate::recording::Write;
     let k = calls
@@ -2125,6 +2300,16 @@ fn appends_exact(
             "its bytes {:?} are not its earlier calls' {b0:?} and then its appends' {tail:?}",
             now.bytes()
         ));
+    }
+    if whole {
+        // excuse: R17.1 a file kept whole is one line, whose version holds every byte
+        return match (base.lines.as_slice(), now.lines.as_slice()) {
+            ([b], [n]) if n.line == b.line && n.live() => Ok(()),
+            _ => Err(format!(
+                "a file kept whole is not one line: {:?}",
+                now.lines
+            )),
+        };
     }
     if k != 0 {
         return Ok(());
@@ -2326,6 +2511,7 @@ impl Checker {
                     ));
                 }
             }
+            let bare = w.bare_in(&[base, u]);
             for p in PATHS {
                 let b = w.file(&l.before, p);
                 let edits: Vec<_> = w
@@ -2334,6 +2520,15 @@ impl Checker {
                     .filter(|e| e.path == p)
                     .collect();
                 if edits.is_empty() {
+                    continue;
+                }
+                let never = |at: &str| {
+                    w.file(at, p)
+                        .path()
+                        .is_some_and(|x| nested::crossing(x, &bare) == Crossing::Never)
+                };
+                // excuse: R17.4 a lock or temporary object never lands, and one renamed where it crosses is new there
+                if never(base) || never(u) {
                     continue;
                 }
                 let unlinks = edits.iter().any(|e| e.line == b.name.line && e.gone);

@@ -234,6 +234,14 @@ impl Watch {
         }
     }
 
+    /// Every git reported until `wanted` is, added to `seen`, unless one in
+    /// `seen` is already.
+    fn since(&self, seen: &mut Vec<Started>, wanted: impl Fn(&Started) -> bool, what: &str) {
+        if !seen.iter().any(&wanted) {
+            seen.extend(self.until(wanted, what));
+        }
+    }
+
     /// Every git reported since the last drain, and every fork their
     /// filters notified. A socket's datagrams keep their order, so every
     /// report sent before the test's end mark comes before it; a fork is
@@ -475,11 +483,12 @@ fn put(v: &mut TreeActor, path: &str, bytes: &[u8]) {
 /// A volume's life through the gits the engine starts as a holder: its
 /// `init`; creates and a rewrite, each settled (`fast-import`; the
 /// rewrite's alignment, `diff`); a repack's roll-up (`pack-objects`,
-/// `multi-pack-index write`) and the expiry at the run after it; a file git
+/// `multi-pack-index write`), whose expiry is the reopen's; a file git
 /// streams checked out into a fork (`cat-file blob`), whose change lands
 /// beside one of the root's, and the fork's sync to that landing (`merge-base
 /// --is-ancestor`);
-/// a reopen's recovery (`cat-file --batch-check`, `rev-list`, `log`) and a
+/// a reopen's expiry (`multi-pack-index expire`) and recovery (`cat-file
+/// --batch-check`, `rev-list`, `log`) and a
 /// read; then `verify_flagged` on the closed volume (`for-each-ref`).
 /// Returns every git reported and every fork.
 fn a_volumes_life(watch: &mut Watch, state: &Path) -> (Vec<Started>, Vec<Fork>) {
@@ -489,20 +498,18 @@ fn a_volumes_life(watch: &mut Watch, state: &Path) -> (Vec<Started>, Vec<Fork>) 
     put(&mut v, "a", b"one\n2\nthree\n");
     v.settle().unwrap();
     let mut seen = watch.until(|s| s.command() == "diff", "alignment's git diff");
-    // Each settle builds a batch, its own pack: two of a size roll up.
+    // Each settle builds a batch, its own pack: two of a size roll up at
+    // the first run that finds them, before the diff or after it. Its
+    // expiry waits for a built event after the roll-up's run ended, which
+    // the test cannot see, so the reopen's start expires it.
     put(&mut v, "b", b"b\n");
     v.settle().unwrap();
-    seen.extend(watch.until(|s| s.command() == "pack-objects", "roll-up"));
-    seen.extend(watch.until(
+    watch.since(&mut seen, |s| s.command() == "pack-objects", "roll-up");
+    watch.since(
+        &mut seen,
         |s| s.named() == "git multi-pack-index write",
         "roll-up's index",
-    ));
-    put(&mut v, "c", b"c\n");
-    v.settle().unwrap();
-    seen.extend(watch.until(
-        |s| s.named() == "git multi-pack-index expire",
-        "expiry after the roll-up",
-    ));
+    );
     // A file git streams (over agentfs_engine::tree_git::STREAMED_BLOB),
     // checked out into a fork, whose change then lands.
     let big = vec![b'x'; 9 << 20];

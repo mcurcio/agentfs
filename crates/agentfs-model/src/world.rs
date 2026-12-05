@@ -19,6 +19,7 @@
 //! | 13. Metadata | [`World::set_meta`] writes a record ([`entries`]); `resolve` asks `entries::land` before the referee, and a loss there loses the change whole; `adopt` keeps the fork's undecided records (`entries::sync`) |
 //! | 14. Directories | [`World::mkdir`], [`World::rmdir`], and [`World::rename`] of a directory (one commit moving every entry under it); judged and synced as rule 13 |
 //! | 15. Links | [`World::symlink`]: a file whose bytes are its target, made by one commit |
+//! | 16. Database groups | `points` (this module's own): a member's calls ([`World::open_member`], [`World::member_write`], [`World::member_fsync`], ...) and the points they make, each a commit on the tree's head before the call returns; `resolve` asks [`groups::land`] and `adopt` [`groups::sync`], a group one version; [`World::write_open`] and the take's keys hold a group's one lock key; [`World::create_fork`] makes the upstream's point first, unless its `-journal` is in use; [`World::recover`] the restart's, every group whole, named by the volume; [`World::rename`] onto a member's name fails with `EXDEV` |
 //!
 //! No clock: commits carry a fixed date (`git.rs`) and order comes only
 //! from the queues and from git history.
@@ -30,13 +31,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::calls::{
-    CallError, Caller, Client, EntryCollision, HandleId, History, Recorded, RecordedCall, Shown,
-    ShownCollision, Took, TreeCalls, TreeId, TxnId, gather_collisions, gather_entry_collisions,
-    out_of_scope, shown_entries,
+    CallError, Caller, Client, EntryCollision, GroupShown, HandleId, History, Recorded,
+    RecordedCall, Shown, ShownCollision, Took, TreeCalls, TreeId, TxnId, gather_collisions,
+    gather_entry_collisions, out_of_scope, shown_entries,
 };
 use crate::content::{self, Content, Edit, Layout, Line, PATHS, UNBORN};
 use crate::entries::{self, Entries, Meta, Raw, Writes};
 use crate::git::{git, git_in, try_git};
+use crate::groups::{self, Groups};
+use crate::nested::{self, Crossing};
 use crate::program;
 pub use crate::program::LineEdit;
 use crate::queue::{
@@ -44,6 +47,9 @@ use crate::queue::{
 };
 use crate::recording::{self, Files, Handle, Kind, Recording, Save, Saved, Target, Write};
 use crate::referee::{self, Incoming, Lost};
+
+mod points;
+pub use points::Exdev;
 
 /// The design choice under rules 2 and 3: how a sync builds the fork's
 /// new version.
@@ -170,6 +176,11 @@ pub enum By {
     /// Rule 14: the change puts an entry into a directory the upstream no longer
     /// has and did not make it. Its one line is `dir`, its lost the entry's path.
     DirectoryGone,
+    /// R16.2: the change's point of a group lands over a version of it the
+    /// upstream no longer holds, so the upstream's version wins whole. Its `path`
+    /// is the group, its one line `group`, its lost and won the two versions
+    /// ([`groups::Loss`]).
+    Group,
 }
 
 impl By {
@@ -184,6 +195,7 @@ impl By {
             By::Metadata | By::DirectoryNotEmpty | By::DirectoryGone => {
                 self.cause().map_or("", entries::Cause::word)
             }
+            By::Group => "group",
         }
     }
 
@@ -198,7 +210,7 @@ impl By {
             By::Metadata => Some(entries::Cause::Metadata),
             By::DirectoryNotEmpty => Some(entries::Cause::DirectoryNotEmpty),
             By::DirectoryGone => Some(entries::Cause::DirectoryGone),
-            By::Line | By::File | By::Whole => None,
+            By::Line | By::File | By::Whole | By::Group => None,
         }
     }
 
@@ -556,6 +568,8 @@ pub struct World {
     /// This world's name for its trace and digest files, taken at the first
     /// ask ([`World::run_name`]).
     run_name: OnceCell<String>,
+    /// Rule 16: every tree's members, their opens, and the group calls made.
+    groups: Groups,
 }
 
 /// The trailer naming the open a save came from (git-model.md §3).
@@ -637,6 +651,7 @@ impl World {
             entries_used: false,
             records: RefCell::new(BTreeMap::new()),
             run_name: OnceCell::new(),
+            groups: Groups::default(),
         };
         let files = PATHS
             .iter()
@@ -834,6 +849,7 @@ impl World {
                     .flat_map(move |f| [name_key(&self.file(&at, &f)), Some(f)])
             })
             .flatten()
+            .chain(self.groups.open_keys(t))
             .collect()
     }
 
@@ -1004,6 +1020,9 @@ impl World {
             to: c.to_string(),
             collisions,
         });
+        if self.groups.used {
+            self.follow_groups(t);
+        }
     }
 
     fn tree_of(&self, c: &str) -> String {
@@ -1039,6 +1058,13 @@ impl World {
     /// absence), found as [`origin_in`] finds a version's.
     fn record_decided(&self, ours: &str, up: &str, name: &str) -> bool {
         let mine = self.records(ours).get(name).cloned();
+        self.decided_by(ours, up, |c| self.records(c).get(name).cloned() == mine)
+    }
+
+    /// Whether the upstream at `up` has taken the commit that wrote what the fork
+    /// at `ours` holds (`same` says a commit holds it too): the first commit back
+    /// through parents holding it, found as [`origin_in`] finds a version's.
+    fn decided_by(&self, ours: &str, up: &str, same: impl Fn(&str) -> bool) -> bool {
         let parents = |c: &str| {
             if let Some(v) = self.parents.borrow().get(c) {
                 return v.clone();
@@ -1047,9 +1073,7 @@ impl World {
             self.parents.borrow_mut().insert(c.to_string(), v.clone());
             v
         };
-        let origin = origin_in(ours, parents, |c| {
-            self.records(c).get(name).cloned() == mine
-        });
+        let origin = origin_in(ours, parents, same);
         self.is_ancestor(&origin, up)
     }
 
@@ -1072,7 +1096,7 @@ impl World {
 
     /// The commit that wrote version `id` of file `p`, from commit `at`,
     /// which holds it ([`origin_in`]). Cached: a version is written once.
-    fn origin_of(&self, at: &str, p: &str, id: &str) -> String {
+    pub(crate) fn origin_of(&self, at: &str, p: &str, id: &str) -> String {
         if let Some(o) = self.origins.borrow().get(id) {
             return o.clone();
         }
@@ -1122,6 +1146,11 @@ impl World {
         chain
     }
 
+    /// R17.1: the files kept whole, by identity, each fixed at its create.
+    pub fn kept_whole(&self) -> &BTreeSet<String> {
+        self.recording.whole()
+    }
+
     /// The writer a commit names.
     pub fn writer_of_commit(&self, c: &str) -> String {
         self.trailer(c, "Agentfs-Writer")
@@ -1168,6 +1197,9 @@ impl World {
     /// ([`referee::land`]) for one change into the upstream's head `ours`, its
     /// tree built here.
     fn resolve(&self, ours: &str, incoming: &[Incoming], tip: &str) -> Merged {
+        // R17.3 and R17.4: what never crosses is taken out before any rule runs.
+        let crossing = self.crossing_landing(ours, tip, incoming);
+        let incoming = crossing.as_slice();
         // Rules 13 and 14 over the change's own edit, against its first parent.
         let (entry_losses, records) = if self.entries_used {
             let base = self.first_parent(tip);
@@ -1181,10 +1213,22 @@ impl World {
         } else {
             (Vec::new(), Writes::new())
         };
+        // R16.2: each group the change made a point of, one version.
+        let (group_losses, group_writes) = if self.groups.used {
+            let base = self.first_parent(tip);
+            groups::land(
+                &self.group_raw(&base),
+                &self.group_raw(tip),
+                &self.group_raw(ours),
+            )
+        } else {
+            (Vec::new(), Writes::new())
+        };
+        let lost_already = !entry_losses.is_empty() || !group_losses.is_empty();
         let referee::Plan {
             files,
             mut collisions,
-        } = referee::land(self, ours, incoming, tip, !entry_losses.is_empty());
+        } = referee::land(self, ours, incoming, tip, lost_already);
         collisions.extend(entry_losses.into_iter().map(|l| Lost {
             path: l.path,
             lines: vec![if l.cause == entries::Cause::Metadata {
@@ -1197,9 +1241,17 @@ impl World {
             by: By::of(l.cause),
             loser: tip.to_string(),
         }));
+        collisions.extend(group_losses.into_iter().map(|l| Lost {
+            path: l.group,
+            lines: vec!["group".to_string()],
+            lost: vec![l.lost],
+            won: vec![l.won],
+            by: By::Group,
+            loser: tip.to_string(),
+        }));
         // Rule 3e: the change's records land with it, or not at all.
         let records = if collisions.is_empty() {
-            records
+            records.into_iter().chain(group_writes).collect()
         } else {
             Writes::new()
         };
@@ -1232,6 +1284,189 @@ impl World {
             .collect()
     }
 
+    /// The bare repositories of the commits judged together
+    /// ([`nested::bare_dirs`], each commit on its own).
+    pub fn bare_in(&self, ats: &[&str]) -> BTreeSet<String> {
+        let mut bare = BTreeSet::new();
+        for at in ats {
+            let files: Vec<String> = PATHS
+                .iter()
+                .filter_map(|f| self.file(at, f).path().map(str::to_string))
+                .collect();
+            let dirs: Vec<String> = if self.entries_used {
+                self.entries(at).dirs.into_keys().collect()
+            } else {
+                Vec::new()
+            };
+            bare.extend(nested::bare_dirs(
+                files.iter().map(String::as_str),
+                dirs.iter().map(String::as_str),
+            ));
+        }
+        bare
+    }
+
+    /// R17.3 and R17.4, a landing's change `incoming` (commit `tip` over its first
+    /// parent) into the upstream at `ours`, with what never crosses taken out: a
+    /// file at a path that never crosses in its first parent or in `tip` carries
+    /// nothing, unless it moved from such a path onto one that crosses (git's lock
+    /// renamed into place), when it is new there and carries every version the
+    /// upstream lacks; a file under a git directory's `objects/` that `tip` no
+    /// longer holds live, where no other file took its path, keeps the upstream's.
+    fn crossing_landing(&self, ours: &str, tip: &str, incoming: &[Incoming]) -> Vec<Incoming> {
+        let base = self.first_parent(tip);
+        let bare = self.bare_in(&[&base, tip]);
+        let cross = |c: &Content| c.path().map(|p| nested::crossing(p, &bare));
+        let files: BTreeSet<&str> = incoming.iter().map(|i| i.path.as_str()).collect();
+        let taken: BTreeSet<String> = PATHS
+            .iter()
+            .filter_map(|f| self.file(tip, f).path().map(str::to_string))
+            .collect();
+        let mut dropped = BTreeSet::new();
+        let mut new_there = Vec::new();
+        for p in files {
+            let (b, t) = (self.file(&base, p), self.file(tip, p));
+            let (from, to) = (cross(&b), cross(&t));
+            let never = Some(Crossing::Never);
+            if from == never && to.is_some() && to != never {
+                let cur = self.file(ours, p);
+                dropped.insert(p);
+                new_there.extend(t.records().filter(|r| !cur.holds(&r.id)).map(|r| Incoming {
+                    path: p.to_string(),
+                    version: r.clone(),
+                    origin: self.origin_of(tip, p, &r.id),
+                }));
+            } else if from == never || to == never {
+                assert!(
+                    from.is_none() || from == never,
+                    "a rename of {p} onto a path that never crosses: not modelled"
+                );
+                dropped.insert(p);
+            } else if from == Some(Crossing::KeepsDeletes)
+                && to.is_none()
+                && !b.path().is_some_and(|x| taken.contains(x))
+            {
+                // R17.3: its delete stays in the fork.
+                dropped.insert(p);
+            }
+        }
+        incoming
+            .iter()
+            .filter(|i| !dropped.contains(i.path.as_str()))
+            .cloned()
+            .chain(new_there)
+            .collect()
+    }
+
+    /// R17.3 and R17.4, a sync's `tree` of the upstream's `up` into the fork at
+    /// `ours`, with what never crosses kept as the fork holds it: each file at a
+    /// path that never crosses in either; each file the fork holds live under a
+    /// git directory's `objects/` that the upstream does not, where no file of the
+    /// upstream took its path; each file there the fork deleted; and each file the
+    /// fork made at a lock whose move has not landed, with its own bytes, even
+    /// where the upstream made the same name meanwhile (finding 53: the
+    /// upstream's file there is hidden while they clash, as rule 11's names hide
+    /// a file the fork never had). A kept file keeps the fork's directories
+    /// above it.
+    fn crossing_sync(&self, ours: &str, up: &str, tree: String) -> String {
+        let bare = self.bare_in(&[up, ours]);
+        if bare.is_empty()
+            && !PATHS.iter().any(|f| {
+                [ours, up]
+                    .iter()
+                    .any(|at| self.file(at, f).path().is_some_and(nested::kept_whole))
+            })
+        {
+            return tree;
+        }
+        let cross = |c: &Content| c.path().map(|p| nested::crossing(p, &bare));
+        let never = Some(Crossing::Never);
+        let shown: BTreeSet<String> = PATHS
+            .iter()
+            .map(|f| self.file(up, f))
+            .filter(|c| cross(c) != never)
+            .filter_map(|c| c.path().map(str::to_string))
+            .collect();
+        let mut files = BTreeMap::new();
+        let mut records = Writes::new();
+        let now = self.entries_used.then(|| self.entries(&tree));
+        let mine = self.entries_used.then(|| self.records(ours));
+        let mut never_had = Vec::new();
+        for f in PATHS {
+            let (theirs, own) = (self.file(up, f), self.file(ours, f));
+            // A file the fork never had, because its start left out a lock
+            // there ([`World::without_locks`]), shows the upstream's once that
+            // file is where it crosses, unless a file the fork keeps holds
+            // that path (below).
+            if own.name.id == f
+                && !own.name.live()
+                && cross(&theirs).is_some_and(|c| c != Crossing::Never)
+            {
+                never_had.push((f, theirs, own));
+                continue;
+            }
+            let keeps_deletes = Some(Crossing::KeepsDeletes);
+            let kept = cross(&theirs) == never
+                || cross(&own) == never
+                || (cross(&own) == keeps_deletes
+                    && theirs.path().is_none()
+                    && !own.path().is_some_and(|p| shown.contains(p)))
+                // The fork pruned it: its own delete stays (R17.3).
+                || (cross(&theirs) == keeps_deletes && !own.name.live() && own.name.id != f)
+                // The upstream never had it: the fork made it where it never
+                // crosses, and its move to where it does, or its delete, has
+                // not landed yet (R17.4).
+                // Its own bytes, where the upstream made the same name too
+                // (finding 53), while any version of it is undecided (R17.1).
+                || (theirs.name.id == f
+                    && !theirs.name.live()
+                    && own.name.id != f
+                    && own
+                        .records()
+                        .any(|r| !self.is_ancestor(&self.origin_of(ours, f, &r.id), up)));
+            if !kept || self.file(&tree, f) == own {
+                continue;
+            }
+            if let (Some(p), Some(now), Some(mine)) = (own.path(), &now, &mine) {
+                let mut d = entries::parent(p);
+                while !d.is_empty() && !now.is_dir(d) {
+                    let name = entries::dir_name(d);
+                    records.insert(name.clone(), mine.get(&name).cloned());
+                    d = entries::parent(d);
+                }
+            }
+            files.insert(f.to_string(), own);
+        }
+        // A file the fork never had stays hidden while a file the sync shows
+        // holds its path (finding 53).
+        let held = |files: &BTreeMap<String, Content>, f: &str, p: &str| {
+            PATHS.iter().any(|g| {
+                *g != f
+                    && files
+                        .get(*g)
+                        .cloned()
+                        .unwrap_or_else(|| self.file(&tree, g))
+                        .path()
+                        == Some(p)
+            })
+        };
+        for (f, theirs, own) in never_had {
+            // Hidden as rule 11's names hide it ([`referee::sync`]): the
+            // upstream's file under the fork's name, none.
+            let mut shown = theirs;
+            if shown.path().is_some_and(|p| held(&files, f, p)) {
+                shown.name = own.name;
+            }
+            if self.file(&tree, f) != shown {
+                files.insert(f.to_string(), shown);
+            }
+        }
+        if files.is_empty() {
+            return tree;
+        }
+        self.tree_writing(Some(&tree), &files, &records)
+    }
+
     /// [`MergeRule::PerLine`]'s sync: the referee's plan ([`referee::sync`]),
     /// its tree built here over `up`.
     fn adopt(&self, ours: &str, up: &str) -> String {
@@ -1251,6 +1486,18 @@ impl World {
             })
         } else {
             Writes::new()
+        };
+        // R16.2: the fork's undecided group versions stay.
+        let records = if self.groups.used {
+            let mine = self.group_raw(ours);
+            let decided = |g: &str| {
+                let v = groups::version(&mine, g);
+                self.decided_by(ours, up, |c| groups::version(&self.group_raw(c), g) == v)
+            };
+            let kept = groups::sync(&mine, &self.group_raw(up), decided);
+            records.into_iter().chain(kept).collect()
+        } else {
+            records
         };
         let tree = if files.is_empty() && records.is_empty() {
             self.tree_of(up)
@@ -1279,6 +1526,10 @@ impl World {
     /// `ours`, on git's merge base, a conflicting hunk keeping the fork's
     /// side.
     fn git_merge(&self, ours: &str, up: &str) -> String {
+        assert!(
+            !self.groups.used,
+            "git's merge of a group's records is not modelled: rule 16 runs per line"
+        );
         let o = try_git(
             &self.repo,
             &[
@@ -1395,7 +1646,10 @@ impl World {
     pub fn create_fork(&mut self, upstream: TreeId) -> TreeId {
         let id = TreeId::new(self.next_fork);
         self.next_fork += 1;
+        // R16.4: the fork starts from a point of each group, taken at its step.
+        let forking = self.forking(upstream, id);
         let head = self.head(upstream);
+        let head = self.without_locks(&head, id).unwrap_or(head);
         self.forks.insert(
             id,
             Fork {
@@ -1409,12 +1663,45 @@ impl World {
             },
         );
         self.set_head(id, &head, Vec::new());
+        self.forked(forking);
         self.note(format!("create f{id} over {upstream:?}"));
         self.trace_call(match self.upstream_of(upstream) {
             None => RecordedCall::Fork { id },
             Some(_) => out_of_scope("nested-fork"),
         });
         id
+    }
+
+    /// R17.4, a new fork's start: a new fork never holds a file that never
+    /// crosses (a lock, a temporary object). If the upstream's head `head`
+    /// holds one, the fork's first head is one `Sync` commit on `head`, by
+    /// the volume, without them: each such file as the fork never had it
+    /// (unborn), as a sync keeps a file the upstream never had. None if
+    /// `head` holds none. Only a create makes a file at such a path in the
+    /// model: files `a` to `d` start outside every git directory, and a rename
+    /// of one onto a lock is not modelled.
+    fn without_locks(&self, head: &str, fork: TreeId) -> Option<String> {
+        let bare = self.bare_in(&[head]);
+        let locks: BTreeMap<String, Content> = PATHS
+            .iter()
+            .filter(|f| {
+                self.file(head, f)
+                    .path()
+                    .is_some_and(|p| nested::crossing(p, &bare) == Crossing::Never)
+            })
+            .map(|f| {
+                assert!(
+                    UNBORN.contains(f),
+                    "file {f} renamed onto a lock path before a fork: not modelled"
+                );
+                (f.to_string(), Content::root(f))
+            })
+            .collect();
+        if locks.is_empty() {
+            return None;
+        }
+        let tree = self.tree_with(Some(head), &locks);
+        Some(self.commit(&[head], &tree, "agentfs", "Sync", &self.names.name(fork)))
     }
 
     /// Rule 1: open `p` for writing, write line `slot` (a program's byte
@@ -1693,7 +1980,14 @@ impl World {
     /// rename-over: the same save unlinks that file (its name line deleted,
     /// naming the file that replaced it). Done at once, as [`World::unlink`].
     /// The file keeps its identity, so its opens and lines follow it.
+    ///
+    /// A rename onto a database group's name is across storage forms: it fails
+    /// with `EXDEV` and changes nothing ([`World::rename_member`]).
     pub fn rename(&mut self, c: &Client, from: &str, to: &str) {
+        if groups::form(to) != groups::Form::Lines {
+            let _ = self.rename_member(c, from, to);
+            return;
+        }
         let at = self.target_head(self.target_of(c));
         if self.entries_used {
             let e = self.entries(&at);
@@ -2313,6 +2607,7 @@ impl World {
             let _ = self.rollback(f);
         }
         self.release(&[Client::Fork(f), Client::Outside(f)]);
+        self.end_member_opens(&[Client::Fork(f), Client::Outside(f)]);
         self.forks.get_mut(&f).expect("fork").life = Life::Ended;
         self.wake(f);
         self.note(format!("end f{f}"));
@@ -2328,6 +2623,7 @@ impl World {
     pub fn end_root_client(&mut self, writer: &str) {
         let muted = std::mem::replace(&mut self.trace_mute, true);
         self.release(&[Client::Root(writer.to_string())]);
+        self.end_member_opens(&[Client::Root(writer.to_string())]);
         self.recording.end_root_client(writer);
         self.wake(TreeId::ROOT);
         self.note(format!("end root client {writer}"));
@@ -2371,6 +2667,9 @@ impl World {
     /// and found again at the next take.
     pub fn crash(&mut self) {
         let replay = self.crash_down();
+        for t in self.live_trees() {
+            self.recover(t);
+        }
         let forks: Vec<TreeId> = self.forks.keys().copied().collect();
         for f in forks {
             while self.apply_deferred(f).is_some() {}
@@ -2403,6 +2702,9 @@ impl World {
             .map(|h| h.id)
             .collect();
         self.trace_call(RecordedCall::Crash);
+        // Rule 16: member opens die too; the restart's recovery points
+        // ([`World::recover`]) come before any call.
+        self.crash_groups();
         replay
     }
 
@@ -2598,15 +2900,18 @@ impl World {
     fn changed(&self, ours: &str, tree: &str) -> BTreeSet<String> {
         git(&self.repo, &["diff-tree", "-r", "--name-only", ours, tree])
             .lines()
-            .filter(|p| !entries::is_record(p))
+            .filter(|p| !entries::is_record(p) && !groups::is_record(p))
             .map(str::to_string)
             .collect()
     }
 
     /// What going from `ours` to `tree` locks (R9, R9.1): each file it changes, and
-    /// that file's name on each side, because two files can compete for a name.
+    /// that file's name on each side, because two files can compete for a name; and
+    /// each group whose version it changes, one key for all its members (R16.3).
     fn changed_keys(&self, ours: &str, tree: &str) -> BTreeSet<String> {
-        self.keys_of(self.changed(ours, tree), ours, tree)
+        let mut keys = self.keys_of(self.changed(ours, tree), ours, tree);
+        keys.extend(self.group_keys(ours, tree));
+        keys
     }
 
     /// `files` as lock keys: each file, and its name in `ours` and in `tree`.
@@ -2634,7 +2939,8 @@ impl World {
     fn land(&mut self, x: TreeId, from: TreeId, tip: &str, m: Merged) {
         let ours = self.head(x);
         let base = self.first_parent(tip);
-        let incoming = self.edit_of(&base, tip);
+        // R17.3 and R17.4: only what crosses enters the upstream.
+        let incoming = self.crossing_landing(&ours, tip, &self.edit_of(&base, tip));
         let carried: Vec<&str> = incoming.iter().map(|i| i.version.id.as_str()).collect();
         let won = m.collisions.is_empty();
         self.note(format!(
@@ -2643,13 +2949,11 @@ impl World {
         for i in &incoming {
             self.entered.push((x, i.edit()));
         }
-        if base == ours {
-            // Made on the upstream's current version: every line replaces
-            // the upstream's, so nothing collides.
-            assert!(
-                won && m.tree == self.tree_of(tip),
-                "a fast-forward is a plain replacement"
-            );
+        // Made on the upstream's current version: every line replaces the
+        // upstream's, so nothing collides; a fast-forward unless the crossing
+        // rules took something out (R17.3, R17.4), when it is a landing.
+        if base == ours && m.tree == self.tree_of(tip) {
+            assert!(won, "a fast-forward is a plain replacement");
             self.set_head(x, tip, Vec::new());
             self.fast_forwards += 1;
             self.landed(x, &ours, tip, tip, won);
@@ -2724,14 +3028,15 @@ impl World {
         if self.is_ancestor(up, ours) {
             return None;
         }
-        Some(if self.is_ancestor(ours, up) {
+        let tree = if self.is_ancestor(ours, up) {
             self.tree_of(up)
         } else {
             match self.policies.merge {
                 MergeRule::PerLine => self.adopt(ours, up),
                 MergeRule::GitMergeBase => self.git_merge(ours, up),
             }
-        })
+        };
+        Some(self.crossing_sync(ours, up, tree))
     }
 
     /// Rule 3, upstream into fork: the upstream's decided version `up`, read
@@ -2783,6 +3088,7 @@ impl World {
         assert!(self.droppable(f), "drop f{f} when ready");
         self.update_ref(&["-d", &self.names.branch(f)]);
         self.queues.forget(f);
+        self.forget_groups(f);
         self.forks.get_mut(&f).expect("fork").life = Life::Dropped;
         self.note(format!("drop f{f}"));
     }
@@ -2979,7 +3285,7 @@ impl World {
         let collisions = gather_collisions(
             self.collisions
                 .iter()
-                .filter(|c| !c.by.of_entry())
+                .filter(|c| !c.by.of_entry() && c.by != By::Group)
                 .map(|c| {
                     let lost = self.file(&c.loser, &c.path);
                     let path = self
@@ -2991,9 +3297,12 @@ impl World {
                     ShownCollision {
                         tree: c.tree,
                         path,
+                        // R17.1: a file kept whole is one value, which a
+                        // record shows no line of (as a member's).
                         lost_bytes: c
                             .lost
                             .iter()
+                            .filter(|_| !self.kept_whole().contains(&c.path))
                             .filter_map(|t| lost.lines.iter().find(|l| l.id == *t))
                             .filter_map(|l| l.text())
                             .map(|t| t.as_bytes().to_vec())
@@ -3002,12 +3311,41 @@ impl World {
                     }
                 }),
         );
+        // Rule 16: none until a group call was made.
+        let groups = if self.groups.used {
+            self.live_trees()
+                .into_iter()
+                .map(|t| (t, self.shown_groups(t)))
+                .filter(|(_, g)| !g.is_empty())
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Shown {
             trees,
             entries,
             collisions,
             entry_collisions,
+            groups,
         }
+    }
+
+    /// Tree `t`'s groups as its head holds them: each with a point.
+    fn shown_groups(&self, t: TreeId) -> BTreeMap<String, GroupShown> {
+        let raw = self.group_raw(&self.head(t));
+        groups::GROUPS
+            .into_iter()
+            .filter_map(|g| {
+                let p = groups::Point::read(&raw, g)?;
+                Some((
+                    g.to_string(),
+                    GroupShown {
+                        writer: p.writer,
+                        members: p.members,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Tree `t`'s entries as [`Shown::entries`] keeps them.
@@ -3158,6 +3496,12 @@ impl TreeCalls for World {
         if self.client_lookup(&client, from).is_none() && !self.client_dir(&client, from) {
             return Err(no_such("rename", from));
         }
+        if groups::form(to) != groups::Form::Lines {
+            return Err(CallError {
+                errno: Some(points::EXDEV),
+                message: format!("rename of {from} to {to}: across storage forms"),
+            });
+        }
         World::rename(self, &client, from, to);
         Ok(())
     }
@@ -3286,6 +3630,62 @@ impl TreeCalls for World {
         let e = World::entries(self, &self.head(t));
         Ok(e.files.into_values().chain(e.dirs).collect())
     }
+
+    fn open_member(&mut self, c: &Caller, path: &str) -> Result<HandleId, CallError> {
+        if groups::of(path).is_none() {
+            return Err(CallError::new(format!("{path} is no group's name")));
+        }
+        Ok(World::open_member(self, &client_of(c), path))
+    }
+
+    fn member_write(&mut self, h: HandleId, at: u64, bytes: &[u8]) -> Result<(), CallError> {
+        World::member_write(self, h, at as usize, bytes);
+        Ok(())
+    }
+
+    fn member_truncate(&mut self, h: HandleId, len: u64) -> Result<(), CallError> {
+        World::member_truncate(self, h, len as usize);
+        Ok(())
+    }
+
+    fn member_fsync(&mut self, h: HandleId) -> Result<(), CallError> {
+        World::member_fsync(self, h);
+        Ok(())
+    }
+
+    fn close_member(&mut self, h: HandleId) -> Result<(), CallError> {
+        World::close_member(self, h);
+        Ok(())
+    }
+
+    fn unlink_member(&mut self, c: &Caller, path: &str) -> Result<(), CallError> {
+        let client = client_of(c);
+        let errno = self.unlink_member_errno(&client, path);
+        World::unlink_member(self, &client, path);
+        errno.map_or(Ok(()), |n| Err(errno_error("unlink", path, n)))
+    }
+
+    fn rename_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        let client = client_of(c);
+        let errno = self.rename_member_errno(&client, from, to);
+        let _ = World::rename_member(self, &client, from, to);
+        errno.map_or(Ok(()), |n| Err(errno_error("rename", from, n)))
+    }
+
+    fn link_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        let client = client_of(c);
+        let errno = self.link_member_errno(&client, from, to);
+        let _ = World::link(self, &client, from, to);
+        Err(errno_error("link", from, errno))
+    }
+}
+
+/// A group call's failure, as a program reads it.
+fn errno_error(what: &str, path: &str, errno: i32) -> CallError {
+    CallError {
+        errno: Some(errno),
+        message: format!("{what} of {path}: errno {errno}"),
+    }
 }
 
 /// The model's own history, for [`crate::calls::replay`] driving a world: its
@@ -3303,6 +3703,10 @@ impl History<World> for ModelHistory {
 
     fn head(&mut self, w: &World, t: TreeId) -> Result<(String, usize), CallError> {
         Ok(w.head_shape(t))
+    }
+
+    fn group(&mut self, w: &World, t: TreeId, g: &str) -> Result<Option<GroupShown>, CallError> {
+        Ok(w.shown_groups(t).remove(g))
     }
 }
 

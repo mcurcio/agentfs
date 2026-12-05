@@ -11,6 +11,7 @@ use crate::engine_names::EngineNames;
 use crate::git_history::{Commit, Git, Version, all_decisions, content, descends};
 use agentfs_model::calls::{Caller, Meta, Recorded, RecordedCall, Took, TreeCalls, TreeId};
 use agentfs_model::check::save_aligned;
+use agentfs_model::nested::{self, Crossing};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -24,6 +25,31 @@ struct OracleTree {
     /// engine's (git-model §7): a file that stays keeps its object, and one a
     /// take brings is on an object no open holds.
     identities: BTreeMap<String, u64>,
+}
+
+impl OracleTree {
+    /// A new fork of this tree (R17.4 at a fork's start): its names less each
+    /// path that never crosses (a lock, a temporary object) among the git
+    /// directories found by name and the bare repositories `bare`, as the
+    /// library's new fork never holds one.
+    fn new_fork(&self, bare: &BTreeSet<String>) -> Self {
+        let crosses = |p: &String| nested::crossing(p, bare) != Crossing::Never;
+        Self {
+            names: self
+                .names
+                .iter()
+                .filter(|(p, _)| crosses(p))
+                .map(|(p, o)| (p.clone(), *o))
+                .collect(),
+            bytes: self.bytes.clone(),
+            identities: self
+                .identities
+                .iter()
+                .filter(|(p, _)| crosses(p))
+                .map(|(p, i)| (p.clone(), *i))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -199,8 +225,11 @@ impl Invariants {
                         self.names.forks()
                     ));
                 }
+                // R17.4 at a fork's start: the root's names less each one that
+                // never crosses, judged against the root's head.
+                let head = self.head(TreeId::ROOT)?;
                 let root = self.trees.get(&TreeId::ROOT).cloned().unwrap_or_default();
-                self.trees.insert(*id, root);
+                self.trees.insert(*id, root.new_fork(&bare_of(&[&head])));
             }
             RecordedCall::OpenWrite { caller, path, h } => {
                 self.opened(caller, path, *h, Vec::new())?;
@@ -289,6 +318,9 @@ impl Invariants {
                     self.close_in_oracle(h)?;
                 }
             }
+            // Rule 16: a member is no tracked file of the oracle's; the replay
+            // compares each group's points (`Shown::groups`).
+            RecordedCall::Group(_) => {}
             RecordedCall::OutOfScope(why) => return Err(format!("out of scope: {why}")),
         }
         Ok(())
@@ -374,9 +406,21 @@ impl Invariants {
         let base = self.commit(incoming.parents.first().ok_or("a landing of a root")?)?;
         let (lost, entries) = all_decisions(c)?;
         let tree = c.trailers("Agentfs-Tree").join("");
+        // R17.3 and R17.4, judged here from the paths: a file at a path that
+        // never crosses in the change's base or in the change carries nothing,
+        // unless it moved from one onto a path that crosses.
+        let bare = bare_of(&[&base, &incoming]);
+        let crossing =
+            |at: &Commit, file: u64| at.name_path(file).map(|p| nested::crossing(p, &bare));
+        let never = Some(Crossing::Never);
         // What the incoming change itself wrote: versions its base lacks.
         let mut written = Vec::new();
         for (file, map) in &incoming.maps {
+            let (from, to) = (crossing(&base, *file), crossing(&incoming, *file));
+            // excuse: R17.4 a lock or temporary object never lands
+            if to == never || (from == never && to.is_none()) {
+                continue;
+            }
             for (version, identity, _) in &map.lines {
                 if !base.holds_line(*file, version) {
                     written.push((*file, version.clone(), identity.clone()));
@@ -414,7 +458,17 @@ impl Invariants {
                     .iter()
                     .any(|l| l.1 == *identity && descends(m, &l.0, version))
             });
-            if !names.contains(&line) && !held_before {
+            // R17.1: a file kept whole loses as one value, `o<e>`.
+            let whole = version
+                .strip_prefix('o')
+                .and_then(|e| e.parse().ok())
+                .is_some_and(|version| {
+                    names.contains(&Version::Opaque {
+                        file: *file,
+                        version,
+                    })
+                });
+            if !names.contains(&line) && !whole && !held_before {
                 return Err(format!(
                     "changes_whole: {oid:.7} lost, no collision names {version} of file {file}"
                 ));
@@ -580,14 +634,27 @@ impl Invariants {
         let root_entries = entries(TreeId::ROOT)?;
         let ids: Vec<TreeId> = self.trees.keys().copied().collect();
         for id in ids {
-            if entries(id)? != root_entries {
+            let paths = t.paths(id).map_err(|e| e.to_string())?;
+            let mine = entries(id)?;
+            // excuse: R17.3 each tree prunes its own objects: one side's delete stays its own
+            // excuse: R17.4 each tree keeps its own locks and temporary objects
+            let apart = apart(&[(&paths, &mine), (&root_paths, &root_entries)]);
+            let (mine, root_entries) = (without(&mine, &apart), without(&root_entries, &apart));
+            let (paths, root_paths): (Vec<String>, Vec<String>) = (
+                paths.into_iter().filter(|p| !apart.contains(p)).collect(),
+                root_paths
+                    .iter()
+                    .filter(|p| !apart.contains(*p))
+                    .cloned()
+                    .collect(),
+            );
+            if mine != root_entries {
                 return Err(format!(
                     "converged: {id:?}'s entries differ from the root's: {}, the root {}",
-                    print_meta(&entries(id)?),
+                    print_meta(&mine),
                     print_meta(&root_entries)
                 ));
             }
-            let paths = t.paths(id).map_err(|e| e.to_string())?;
             if paths != root_paths {
                 return Err(format!(
                     "converged: {id:?} has {paths:?}, the root {root_paths:?}"
@@ -680,6 +747,53 @@ const WRITER_TRAILERS: [&str; 5] = [
 
 /// git-model §3: a landing merge names the writer whose save it lands. Its writer and
 /// pod trailers are its second parent's, each one alike.
+/// R17.3 and R17.4 once writes stop: the paths two trees (each its file paths
+/// and entries) need not agree on: each at a path that never crosses, and each
+/// under a git directory's `objects/` that one tree holds and the other not.
+fn apart(trees: &[(&Vec<String>, &BTreeMap<String, Meta>); 2]) -> BTreeSet<String> {
+    let mut bare = BTreeSet::new();
+    for (paths, entries) in trees {
+        let dirs = entries
+            .iter()
+            .filter(|(_, m)| m.kind == agentfs_model::calls::Kind::Dir)
+            .map(|(p, _)| p.as_str());
+        bare.extend(nested::bare_dirs(paths.iter().map(String::as_str), dirs));
+    }
+    let [(a, _), (b, _)] = trees;
+    a.iter()
+        .chain(b.iter())
+        .filter(|p| match nested::crossing(p, &bare) {
+            Crossing::Never => true,
+            Crossing::KeepsDeletes => a.contains(p) != b.contains(p),
+            Crossing::Crosses => false,
+        })
+        .cloned()
+        .collect()
+}
+
+/// `entries` without the paths in `apart`.
+fn without(entries: &BTreeMap<String, Meta>, apart: &BTreeSet<String>) -> BTreeMap<String, Meta> {
+    entries
+        .iter()
+        .filter(|(p, _)| !apart.contains(*p))
+        .map(|(p, m)| (p.clone(), *m))
+        .collect()
+}
+
+/// The bare repositories of the commits judged together, each on its own
+/// ([`nested::bare_dirs`]).
+fn bare_of(commits: &[&Commit]) -> BTreeSet<String> {
+    let mut bare = BTreeSet::new();
+    for c in commits {
+        let files: Vec<&str> = c.names.keys().filter_map(|f| c.name_path(*f)).collect();
+        bare.extend(nested::bare_dirs(
+            files.iter().copied(),
+            c.dirs.keys().map(String::as_str),
+        ));
+    }
+    bare
+}
+
 fn landing_names_its_writer(oid: &str, c: &Commit, inv: &mut Invariants) -> Result<(), String> {
     if c.trailers("Agentfs-Cause") != ["Landing"] {
         return Ok(());
@@ -905,6 +1019,49 @@ mod tests {
         assert!(error.contains("one_object_one_file"), "{error}");
     }
 
+    /// R17.4 at a fork's start (the owner, 2026-12-04, asked whether a new fork
+    /// never copies git lock files: "ok"): the oracle's new fork holds none of
+    /// the root's locks or temporary objects, in a `.git` or a bare repository,
+    /// and every other name.
+    #[test]
+    fn a_new_fork_in_the_oracle_holds_no_lock() {
+        let paths = [
+            "a",
+            "r/.git/HEAD",
+            "r/.git/index.lock",
+            "r/.git/refs/heads/main",
+            "r/.git/refs/heads/main.lock",
+            "r/.git/objects/ab/cd",
+            "r/.git/objects/ab/tmp_obj_1",
+            "b.lock",
+            "objects/ab/tmp_obj_2",
+        ];
+        let root = OracleTree {
+            names: (1..).zip(paths).map(|(o, p)| (p.to_owned(), o)).collect(),
+            bytes: BTreeMap::new(),
+            identities: (1..).zip(paths).map(|(i, p)| (p.to_owned(), i)).collect(),
+        };
+        let held = |t: &OracleTree| t.names.keys().cloned().collect::<Vec<_>>();
+        let fork = root.new_fork(&BTreeSet::new());
+        let kept = [
+            "a",
+            "b.lock",
+            "objects/ab/tmp_obj_2",
+            "r/.git/HEAD",
+            "r/.git/objects/ab/cd",
+            "r/.git/refs/heads/main",
+        ];
+        assert_eq!(held(&fork), kept);
+        assert_eq!(fork.identities.keys().collect::<Vec<_>>(), kept);
+        assert_eq!(
+            fork.names["a"], root.names["a"],
+            "a kept file keeps its object"
+        );
+        let bare_root = root.new_fork(&BTreeSet::from([String::new()]));
+        assert!(!bare_root.names.contains_key("b.lock"));
+        assert!(!bare_root.names.contains_key("objects/ab/tmp_obj_2"));
+    }
+
     /// What [`Invariants::drained`] reads of the trees; the other calls never run here.
     struct Shows(BTreeMap<TreeId, BTreeMap<String, Vec<u8>>>);
 
@@ -977,6 +1134,30 @@ mod tests {
                 .get(&t)
                 .map(|f| f.keys().map(|p| (p.clone(), Meta::FILE)).collect())
                 .unwrap_or_default())
+        }
+        fn open_member(&mut self, _: &Caller, _: &str) -> Result<u64, CallError> {
+            unreachable!("drained only reads")
+        }
+        fn member_write(&mut self, _: u64, _: u64, _: &[u8]) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn member_truncate(&mut self, _: u64, _: u64) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn member_fsync(&mut self, _: u64) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn close_member(&mut self, _: u64) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn unlink_member(&mut self, _: &Caller, _: &str) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn rename_member(&mut self, _: &Caller, _: &str, _: &str) -> Result<(), CallError> {
+            unreachable!("drained only reads")
+        }
+        fn link_member(&mut self, _: &Caller, _: &str, _: &str) -> Result<(), CallError> {
+            unreachable!("drained only reads")
         }
     }
 

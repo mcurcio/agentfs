@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use agentfs_engine::tree_actor::{self, Outcome};
 use anyhow::{Context, Result};
 
-use super::busy;
+use super::{busy, no_volume};
 use crate::pod_args::PodArgs;
 
 /// The exit status while a flag stands.
@@ -56,7 +56,12 @@ pub fn verify(state: &Path, args: VerifyArgs) -> Result<ExitCode> {
     let report = match tree_actor::verify_flagged(state, &at, tree_actor::release()) {
         Ok(report) => report,
         Err(tree_actor::Error::LeaseHeld) => return Ok(busy()),
-        Err(e) => return Err(e).context("verifying the flagged saves"),
+        Err(tree_actor::Error::NotCreated) => return Ok(no_volume()),
+        Err(_) if !state.join("history.git").is_dir() => return Ok(no_volume()),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("verifying the flagged saves of {}", state.display()));
+        }
     };
     for checked in &report.checked {
         println!(

@@ -105,7 +105,7 @@ capabilities bound to it.
 
 | Capability | Minted by | Held by | It can never |
 |---|---|---|---|
-| `LaunchCap { launcher, may: Root \| ForksItCreates, view_profiles }` | the composition root, from deployment config | a launcher | (fork launcher) attach to the root or a fork it did not create, widen a view profile, `ensure`, stage or unstage the volume |
+| `LaunchCap { launcher, may: Root \| ForksItCreates \| Integrator, view_profiles }` | the composition root, from deployment config; `Integrator` only inside `IntegratorCap` | a launcher | (fork launcher) attach to the root or a fork it did not create; (integrator) attach to a fork it did not create; (both) widen a view profile, `ensure`, stage or unstage the volume |
 | `ClientCap` | `Clients::attach`, `rebind` (read-write grants only) | the client's session, in the history service | save into another tree or as another writer |
 | `PinCap` | the composition root | Clients | (anyone else) pin a snapshot |
 | `StartCap` | the composition root | Volume (lent to Replication's `fetch_start`) | (anyone else) set where the root's line starts |
@@ -132,7 +132,7 @@ line) and `VolumeDraining` (pushes skip their spacing); CSI consuming `VolumeRel
 | `TreeMoved{tree, from, to, paths, collisions}` (design choice: the git model's actor publishes it once the branch, index and working tree have moved) | the tree's actor | Views of that tree; Replication; Volume | a view's cache; a push; release |
 | `TakeWaiting{tree, files}` / `TakeReleased{tree}` (design choice: a take waiting for open files, git-model §6) | the tree's actor | Telemetry only | none: the operator sees which file holds which changes back |
 | `OrphanDropped{tree, path, writer, bytes}` (design choice: calls on an object no path names at close, git-model §7) | the tree's actor | Telemetry only | none |
-| `ViewCaughtUp{view, tree, to}` (until built, the view host's `HostEvent::Landed` triggers the settle and the re-judgement) | Views | anyone who must see a move in that view | "visible in view V" |
+| `ViewCaughtUp{view, tree, to}` (until built, the service's take worker's `TakeEvent::Landed` triggers the settle and the re-judgement) | Views | anyone who must see a move in that view | "visible in view V" |
 | `StartLineChanged{state}` | Volume | Telemetry | the start-line alarm |
 | `PushSettled{remote, outcome}` | Replication | Volume | release |
 | `ServiceReady{volume}` | the history service, once every domain restored and every judge re-published its state | view hosts, launchers | blocked file calls; a launcher's rebind |
@@ -178,8 +178,6 @@ is built, the behaviour in the right column stands.
 | Slice | What stands until it is built |
 |---|---|
 | [Landing approvals and timing on trees](future/landing-approvals.md) | every landing is accepted when its queue takes it |
-| [Integrator patches, restore and revert on trees](future/integrator-patches.md) | no source other than a fork's commits and syncs enters a queue |
-| [Files changed while open, database groups](future/files-open-groups.md) | a file held open saves nothing until its close and holds back the incoming changes to it |
 | [Large and binary files on trees](future/large-and-binary-files.md) | binary files beyond NUL bytes are not modelled |
 | [Space limits and history truncation](future/space-limits.md) | not modelled; [trees](domains/trees.md) §4 proposes a per-tree quota |
 

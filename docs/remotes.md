@@ -18,7 +18,7 @@ operator settings, `<state>/config` and its includes
 ([configuration](configuration.md#tree-volumes-the-operator-settings-file)).
 Each remote gets the volume's history under a prefix of its own, so several
 volumes share one repository without meeting, and, where the operator names
-one, the root as a plain branch such as `main`. A ref is only ever created
+one, the root's history on a branch such as `main`. A ref is only ever created
 or fast-forwarded: agentfs never forces a push and never deletes a ref on a
 remote.
 
@@ -40,8 +40,12 @@ remote.
   pushed to), a URL with a password or an `http(s)` URL with a user (a
   token belongs in `agentfsCredentials`), a proxy with a user or password,
   an `https://` or SOCKS proxy (a bad `http.proxy` leaves out every
-  remote), or a URL or credential the transport refuses. The URL and proxy
-  are shown without their password.
+  remote), or a URL or credential the transport refuses, an `https://` or
+  SSH URL in a binary built without its feature among them. The URL and
+  proxy are shown without their password. A section missing a key it needs
+  prints `<key>: <why>`, with no value: an SSH remote with neither identity
+  names `remote.<name>.agentfsSshKey`, its why naming
+  `remote.<name>.agentfsSshAgent`. Each line names its key once.
 - **Zero remotes is a volume like any other.** No mirror runs, nothing
   waits and nothing alarms.
 - **Read at boot.** A remote added, changed or removed takes effect at the
@@ -69,7 +73,7 @@ deleted). With `P` = `refs/agentfs/<volume>/v0/` and `N` =
 |---|---|---|
 | `P root` | the root's line, `refs/heads/root` in the volume | create or fast-forward |
 | `P collisions/<tree>/<loser>` | one losing change, named by its tree and losing commit ([trees](trees.md#what-a-tree-does)) | create only |
-| `P rows/volume`, `P rows/trees/fork/<n>`, `P rows/clients/<tree>` | the volume's rows, each a chain of event commits | create or fast-forward |
+| `P rows/volume`, `P rows/trees/fork/<n>`, `P rows/clients/<tree>`, `P rows/patches` | the volume's rows, each a chain of event commits; `rows/patches` is the patch queue's verdicts, one `PatchJudged`, `QueueStopped` or `QueueCleared` commit each, which a producer fetches to learn them ([patches](patches.md#refs-status-and-the-patch-remote)) | create or fast-forward |
 | `N verify`, `N verify-evidence` | the notes on saves history could not check ([trees](trees.md#when-history-cannot-check-a-save)) | create or fast-forward |
 | `P diverged/root/<found>`, `P diverged/rows/<row>/<found>`, `N diverged/verify/<found>`, `N diverged/verify-evidence/<found>` | this volume's value of a ref another writer moved to `<found>` ([A diverged ref](#a-diverged-ref)) | create or fast-forward |
 | `refs/heads/<agentfsRootBranch>` | the root again, where the key is set ([The published branch](#the-published-branch)) | create or fast-forward |
@@ -98,12 +102,20 @@ volume's history below the value is a fast-forward; anything else stops the
 push before any ref or object is sent. Smart HTTP and SSH servers compare
 and swap; libgit2's local and `file://` transports do not, so a writer
 racing between the negotiation and the update there can be overwritten.
+They also run no server side: libgit2 writes the remote's objects and refs
+itself, so its hooks (`pre-receive`, `update`) and `receive.*` settings never
+apply, and a branch they protect is moved anyway. Put a remote whose policy
+must hold behind smart HTTP or SSH.
 
 ### The published branch
 
 `remote.<name>.agentfsRootBranch = main` also pushes the root to
 `refs/heads/main` on that remote, created or fast-forwarded like the
-prefix's root. It is a short branch name by git's rules; `HEAD`, a leading
+prefix's root. Its commits are the volume's own: each holds agentfs's
+layout (`files/`, `lines/`, `names/`, `dirs/`, [trees](trees.md#what-a-commit-holds)),
+so a checkout of the branch shows that layout, not the files; read a file
+out as [recovery](runbooks/recovery-and-undo.md#9-restoring-a-file-on-a-tree-volume)
+does. It is a short branch name by git's rules; `HEAD`, a leading
 `-`, `refs/...`, `agentfs` and `agentfs/...` (which would meet a recording
 volume's `refs/heads/agentfs/<volume>`) leave the remote out. With none set,
 that remote gets the prefix only, and a forge lists no branch for the
@@ -129,6 +141,17 @@ Each mirrored remote has one thread (`tree-mirror-<remote>`), which waits
 on the volume's built events: it reads only what history has built, so a
 remote never delays a save, a landing or another remote.
 
+- **At its start**, before its first attempt, a mirror on a path or
+  `file://` remote removes every ref lock (`*.lock`) under the volume's own
+  prefix, `refs/agentfs/<volume>/v0/` and `refs/notes/agentfs/<volume>/v0/`.
+  Only a push killed inside its ref update leaves one there
+  ([At a tree volume's stop](#at-a-tree-volumes-stop)), because only this
+  volume writes its prefix and its state lock admits one process. Each
+  removal is a `tree RefLockRemoved` line. Locks on the published branch,
+  under another volume's prefix and `packed-refs.lock` are other writers'
+  too, and stay for an operator
+  ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)).
+  A network remote's server updates its refs whole and leaves none.
 - **An attempt is due** as soon as the volume starts, with whatever is
   built, and then whenever the root or the collision refs changed since the last
   attempt. The rows and notes go with the next attempt, and with the stop's
@@ -220,7 +243,8 @@ then each remote not settled through it gets one last attempt, all within
 `--push-grace` (default 5 s; `0s` skips it), never retried. At the deadline
 every attempt is cancelled: one still negotiating sends nothing, and a push
 to a local path or `file://` remote already updating it is waited for up to
-10 s more, because exiting inside it leaves a ref lock
+10 s more, because exiting inside it leaves a ref lock: one under the
+volume's prefix is removed at the next start, any other stays for an operator
 ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)).
 A network attempt still sending is left on its thread, which touches nothing
 of the volume. Each remote's result is printed:
@@ -236,7 +260,18 @@ holds what is built`, `not attempted within the push grace`, `cancelled at
 the push grace's end; nothing was sent`, `still running at the push grace's
 end; abandoned`, `still updating the local remote 10s after the push
 grace's end; abandoned, and a ref lock may remain in the remote` and
-`skipped (no push grace)`. A stop takes at most the last build, plus
+`skipped (stopped without a last push)`. The last is every remote's line
+at a stop with no grace, whatever its mirror was doing: `--push-grace 0`,
+or a start refused after the volume was staged (a fork key already ended,
+a fork taken, for two); a library caller that drops its `Domains` without
+`stop_mirrors` gets it too. No last attempt is made, but a mirror runs
+from the stage, so an attempt may have begun before the stop. The stop
+cancels it as at any stop: one still negotiating sends nothing, a local
+update is waited for at most 10 s, and a network attempt already sending
+is left on its thread and may still reach the remote before the process
+exits. A view refused for a credential under its mount point is
+refused before the volume is staged: `mount` starts no mirror, attempts no
+push and prints no `final push:` line. A stop takes at most the last build, plus
 `--push-grace`, plus 10 s; a pod's `terminationGracePeriodSeconds` should
 exceed it.
 
@@ -245,15 +280,17 @@ exceed it.
 Until alarms are built for tree volumes, each mirror prints a stderr line
 when an attempt's result differs from the last one's in what an operator
 sees (another outcome, a new divergence, refusal or holder), never at every
-attempt:
+attempt, and one for each stale lock it handles at its start:
 
 | Line | Means |
 |---|---|
 | `tree PushFailed: <remote>: <kind>: <message>; retry in <delay>` | No result; `kind` is `unreachable`, `auth`, `untrusted_host`, `refused`, `local` or `non_fast_forward` (as for the [recording engine](#when-a-push-is-rejected)) |
 | `tree PushDiverged: <remote>: <ref> holds <found>; saved as <save>` | Another writer moved `<ref>` ([A diverged ref](#a-diverged-ref)); `; left as it is` for one only reported |
-| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused that ref: a hook, a protected branch |
+| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused that ref: a hook, a protected branch. Only a smart HTTP or SSH server refuses: a path or `file://` remote runs no hooks ([how a push is made](#the-layout-on-a-remote)) |
 | `tree PushHeldBy: <remote>: <ref> holds volume <uuid>'s history; nothing is pushed there` | [Held by another volume](#held-by-another-volume) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again, after any of the others |
+| `tree RefLockRemoved: <remote>: <lock>: left by a push that was killed; removed` | At the mirror's start, a ref lock under the volume's prefix on a path or `file://` remote was removed (`<lock>` under the remote's git directory, such as `refs/agentfs/<volume>/v0/root.lock`) |
+| `tree RefLockNotRemoved: <remote>: <path>: <error>` | That removal, or listing the prefix's directories, failed; the ref's pushes stay refused ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)) |
 
 ### What tree volumes' pushes do not do
 
@@ -273,7 +310,11 @@ attempt:
   many volumes costs more per attempt over time. A forge's rate limit is
   met as `PushFailed` and the retry schedule.
 - **One pack per push**, built in the serving process: a first push of a
-  large history holds its pack in memory while it is built.
+  large history holds its pack in memory while it is built. agentfs never
+  repacks a remote. A forge maintains its own repositories; a path or
+  `file://` remote, or a self-hosted git server, collects one pack per push
+  (hundreds after a few busy mounts) until its owner runs
+  `git --git-dir <remote> gc` there, which is safe beside pushes.
 - **A host that refuses refs outside `refs/heads/`** refuses every prefix
   ref (`PushRefused`), so the remote is never settled, while the published
   branch still updates. No forge is tested
@@ -536,7 +577,7 @@ by the operator) and owns a branch and a ref namespace in it:
 | `refs/agentfs/<volume>/applied/<n>` | The patch commit applied as `<n>`; pushed before `inbox/<n>` is deleted on the remote |
 | `refs/agentfs/<volume>/status` | The queue's status for iac: a parentless commit with `status.json`, force-pushed |
 | `refs/agentfs/<volume>/held/<n>` | Local only, never pushed: marks a set-aside patch number so its inbox entry is not treated as stale |
-| `refs/agentfs/<volume>/approved/<n>` | Written by `agentfs patch approve` on the patch remote: names the tip of patch `n`, for the `approval` acceptance rule |
+| `refs/agentfs/<volume>/approved/<n>` | Written by an approver's push to the remote: names the tip of patch `n`, for the `approval` acceptance rule |
 | `refs/agentfs/<volume>/change-line` | The checkpoints `agentfs checkpoint` cuts and the patches they merged; pushed in place of the branch to a remote with `agentfsPush = changeLine` |
 | `refs/agentfs/<volume>/diverged/<timestamp>` | A saved divergence |
 | `refs/agentfs/<volume>/accepted/<tip>` | A start-branch tip the operator accepted; created once, never moved |

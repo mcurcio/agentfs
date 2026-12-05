@@ -10,8 +10,31 @@ there are releases.
 Nothing has been released yet. `main` has the following, built since the
 design was reviewed on 2026-10-12.
 
+### Fixed
+
+- **A killed push no longer stops a local remote's pushes for good.** A
+  tree volume's process killed inside libgit2's ref update on a path or
+  `file://` remote left `<ref>.lock`, and every later push of that ref was
+  refused (`tree PushRefused: <remote>: <ref>: failed to lock file`). A
+  mirror now removes the ref locks under the volume's own prefix when it
+  starts, before its first push, with a `tree RefLockRemoved` line each.
+  Locks on the published branch and `packed-refs.lock` stay for an operator
+  (docs/runbooks/stuck-pushes.md).
+
+- **A fork's change could stop landing in its root for good.** When a fork
+  replaced a new file with another by rename while its root's landings lagged,
+  the root gave two files one object, refused the landing, retried it forever,
+  held every later change from that fork behind it, and never finished a stop's
+  drain. A take now numbers the files it adds from the receiving tree and never
+  reads another tree's object map.
+
 ### Changed
 
+- **A tree volume's stop does not wait for a take that keeps failing.** The
+  release no longer waits on a tree whose queue take is failing (a failed
+  builder's included): the volume is released with that tree's entries still
+  queued, each named on stderr (`tree DrainLeft`), and the next start decides
+  them again.
 - **A remote a tree volume cannot push to is left out, saying why**
   (`warning: remote <name> is left out: <key> = "<value>": <why>`): a bad
   name, a relative credential path, a bad `agentfsRootBranch`,
@@ -141,6 +164,11 @@ design was reviewed on 2026-10-12.
   workflows. The recording engine is covered by its Rust tests.
 
 ### Added
+
+- **Failed takes are visible.** A take that fails writes `tree TakeFailed`
+  when it starts failing; the metrics `agentfs.takes.failing` and
+  `agentfs.takes.failed` and the example alert `AgentfsTakeFailing` report it,
+  and the recording-failures runbook says what to do.
 
 - **Tree volumes push to their remotes.** Every launcher of a tree volume
   (`agentfs mount` and `agentfs host`, so the sidecar, the Docker examples,

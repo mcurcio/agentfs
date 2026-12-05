@@ -8,12 +8,15 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
 use agentfs_contracts::TreeId;
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::name::WriterLabel;
 use agentfs_contracts::pod::PodContext;
 use agentfs_engine::tree_actor::{
     Error, Gap, RecordNo, RenameMode, Saved, Took, TreeActor, Upkeep,
 };
-use trees::{ATTRS, checkout, fanned, new_actor, reopen, reopen_after_kill, rowless_fork, writer};
+use trees::{
+    ATTRS, checkout, fanned, new_actor, reopen, reopen_after_kill, rowless_fork, stderr_of, writer,
+};
 
 const ROOT: TreeId = TreeId::Root;
 use agentfs_engine::tree_git::TreeGit;
@@ -424,6 +427,61 @@ fn queued_same_source_keeps_order_and_collision_remains_in_history() {
     assert!(collisions.iter().any(|(_, oid)| *oid == losing));
 }
 
+/// A collision that drops a fork's save is said where the take decides it,
+/// once: a `tree Collision` line naming the tree it landed in, the fork,
+/// the ref that keeps the fork's commit and the decisions' kinds, and one
+/// more `agentfs.takes.collided` for the volume and that tree.
+#[test]
+fn a_lines_collision_is_said_and_counted() {
+    use agentfs_engine::telemetry;
+    use agentfs_engine::tree_actor::CollisionCounts;
+    use agentfs_test_metrics::MetricReader;
+    use opentelemetry::InstrumentationScope;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    let metrics = MetricReader::new();
+    let collisions = v.collisions();
+    let counts: std::sync::Arc<dyn Fn() -> CollisionCounts + Send + Sync> =
+        std::sync::Arc::new(move || collisions.counts());
+    telemetry::observe_collisions(
+        &metrics.meter(InstrumentationScope::builder("agentfs").build()),
+        "test",
+        std::sync::Arc::downgrade(&counts),
+    );
+    let collided = |tree: &str| {
+        metrics.sum(
+            "agentfs.takes.collided",
+            &[("volume", "test"), ("tree", tree)],
+        )
+    };
+    put(&mut v, ROOT, "a", b"base\n");
+    let fork = rowless_fork(&mut v);
+    let held = v.write_open(ROOT, "a", &writer("parent"), None).unwrap();
+    put(&mut v, fork, "a", b"child\n");
+    let losing = v.head(fork).unwrap();
+    while v.progress().unwrap() {}
+    v.truncate(held, 0).unwrap();
+    v.write(held, 0, b"parent\n", false).unwrap();
+    v.close(held).unwrap();
+    assert_eq!(collided("root"), None, "nothing collided yet");
+    let ((), said) = stderr_of(|| while v.progress().unwrap() {});
+    assert_eq!(v.read(ROOT, "a").unwrap(), b"parent\n");
+    let lines: Vec<&str> = said
+        .lines()
+        .filter(|line| line.starts_with("tree Collision: "))
+        .collect();
+    assert_eq!(
+        lines,
+        [format!(
+            "tree Collision: tree=root from={fork} kept=refs/collisions/root/{losing} kinds=Line: \
+             the fork's save lost to the upstream's"
+        )],
+        "{said}"
+    );
+    assert_eq!(collided("root"), Some(1));
+}
+
 #[test]
 fn create_rename_and_unlink_versions_sync_and_land() {
     let tmp = tempfile::tempdir().unwrap();
@@ -490,9 +548,7 @@ fn single_actor_and_invalid_names_fail_before_recording() {
         TreeActor::open(tmp.path(), &PodContext::default()),
         Err(Error::LeaseHeld)
     ));
-    for path in [
-        "../a", "a//b", "a/", ".git", "d/.git", ".GiT", "git~1", "", "/tmp",
-    ] {
+    for path in ["../a", "a//b", "a/", "", "/tmp"] {
         assert!(matches!(
             v.write_open(ROOT, path, &writer("writer"), Some(ATTRS)),
             Err(Error::Name)
@@ -501,6 +557,20 @@ fn single_actor_and_invalid_names_fail_before_recording() {
     // A writer that would forge a trailer is no writer: refused before any call.
     assert!(WriterLabel::parse("w\nAgentfs-Writer: fake").is_err());
     assert_eq!(trees::journal_len(tmp.path()), journal);
+    // A `.git` is a tree name, recorded (keyed: tree_keyed.rs): a gitfile
+    // and a nested repository's files whole, its directory as any.
+    put(&mut v, ROOT, ".git", b"gitdir: elsewhere\n");
+    v.mkdir(ROOT, "d", ATTRS, &writer("writer")).unwrap();
+    v.mkdir(ROOT, "d/.git", ATTRS, &writer("writer")).unwrap();
+    put(&mut v, ROOT, "d/.git/HEAD", b"ref: refs/heads/main\n");
+    assert!(trees::journal_len(tmp.path()) > journal, "recorded");
+    assert_eq!(v.form_at(ROOT, ".git"), Some(Form::WHOLE));
+    assert_eq!(v.form_at(ROOT, "d/.git"), Some(Form::LINES));
+    assert_eq!(v.form_at(ROOT, "d/.git/HEAD"), Some(Form::WHOLE));
+    assert_eq!(
+        v.read(ROOT, "d/.git/HEAD").unwrap(),
+        b"ref: refs/heads/main\n"
+    );
 }
 
 #[test]
@@ -2142,13 +2212,16 @@ fn a_failed_take_stays_queued_for_the_next_event() {
     let fork = rowless_fork(&mut v);
     put(&mut v, fork, "a", b"sandbox");
     let guard = agentfs_failpoints::configure("tree.before_step=error").unwrap();
-    assert!(!v.progress().unwrap());
+    // The failed take is returned and counted, its entry still queued.
+    assert!(v.progress().is_err());
+    assert_eq!(v.take_failures().counts().failing, 1);
     drop(guard);
     assert!(!v.is_stopped());
     assert!(matches!(v.read(ROOT, "a"), Err(Error::NotFound)));
     assert!(v.progress().unwrap());
     while v.progress().unwrap() {}
     assert_eq!(v.read(ROOT, "a").unwrap(), b"sandbox");
+    assert_eq!(v.take_failures().counts().failing, 0);
 }
 
 #[cfg(feature = "failpoints")]

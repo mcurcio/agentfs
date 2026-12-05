@@ -32,6 +32,7 @@ use crate::patch::accept::AcceptMode;
 use crate::patch::integrate::IntegrateMode;
 use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::replication::{CredentialFiles, ProxySpec, RemoteSpec};
+use agentfs_contracts::settings::DELETED_KEYS;
 use agentfs_transport::remote_url::{self, Transport};
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +41,13 @@ pub enum ConfigError {
     Git(#[from] git2::Error),
     #[error("agentfs.volume is not set")]
     MissingVolume,
+    /// A key agentfs no longer has ([`DELETED_KEYS`]), set at any value in
+    /// the config or an include: the volume refuses to open.
+    #[error("{key} is deleted: {why}")]
+    Deleted {
+        key: &'static str,
+        why: &'static str,
+    },
     #[error(
         "{key}: {value:?} is not a duration (use e.g. {})",
         agentfs_contracts::units::DURATION_EXAMPLES
@@ -178,7 +186,6 @@ pub const KEYS: &[&str] = &[
     "agentfs.volume",
     "agentfs.branch",
     "agentfs.respectTreeRules",
-    "agentfs.nested",
     "agentfs.commitWindow",
     "agentfs.pushInterval",
     "agentfs.sweepInterval",
@@ -278,13 +285,6 @@ pub(crate) mod reads {
     pub(crate) fn take() -> BTreeSet<String> {
         READ.with(|r| std::mem::take(&mut *r.borrow_mut()))
     }
-}
-
-/// How nested repositories are handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Nested {
-    Exclude,
-    WorkingTree,
 }
 
 /// One push remote.
@@ -528,7 +528,6 @@ pub struct Settings {
     /// Full ref name of the volume's history branch.
     pub branch_ref: String,
     pub respect_tree_rules: bool,
-    pub nested: Nested,
     pub commit_window: Duration,
     pub push_interval: Duration,
     /// `agentfs.sweepInterval`: how often the FUSE layer's sweep records
@@ -1146,6 +1145,7 @@ impl Settings {
     }
 
     pub fn from_config(config: &git2::Config) -> Result<Self, ConfigError> {
+        refuse_deleted(config)?;
         let includes = includes(config)?;
         let volume = string(config, "agentfs.volume")?.ok_or(ConfigError::MissingVolume)?;
         validate_name("agentfs.volume", &volume)?;
@@ -1238,17 +1238,6 @@ impl Settings {
         Ok(Self {
             branch_ref,
             respect_tree_rules: boolean(config, "agentfs.respectTreeRules")?.unwrap_or(false),
-            nested: match string(config, "agentfs.nested")?.as_deref() {
-                None | Some("exclude") => Nested::Exclude,
-                Some("working-tree") => Nested::WorkingTree,
-                Some(other) => {
-                    return Err(ConfigError::BadChoice {
-                        key: "agentfs.nested".into(),
-                        value: other.into(),
-                        allowed: "exclude, working-tree",
-                    });
-                }
-            },
             commit_window: duration(config, "agentfs.commitWindow")?
                 .unwrap_or(Duration::from_millis(200)),
             sweep_interval: sweep_interval(config)?,
@@ -1653,6 +1642,20 @@ pub(crate) fn subsections(
     Ok(names)
 }
 
+/// Refuses `config` if it sets a deleted key ([`DELETED_KEYS`], the table
+/// tree volumes refuse too) at any value, in the file or an include.
+fn refuse_deleted(config: &git2::Config) -> Result<(), ConfigError> {
+    for deleted in DELETED_KEYS {
+        if is_set(config, deleted.key)? {
+            return Err(ConfigError::Deleted {
+                key: deleted.key,
+                why: deleted.why,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Whether `key` is set in `config`, read without noting it: a check that
 /// a fragment leaves a key alone, not a read of the setting.
 fn is_set(config: &git2::Config, key: &str) -> Result<bool, git2::Error> {
@@ -1890,7 +1893,7 @@ mod tests {
             format!(
                 "[include]\n\tpath = {}\n\
                  [agentfs]\n\tvolume = v\n\tbranch = b\n\trespectTreeRules = true\n\
-                 \tnested = working-tree\n\tcommitWindow = 50ms\n\tpushInterval = 5m\n\
+                 \tcommitWindow = 50ms\n\tpushInterval = 5m\n\
                  \tsweepInterval = 5s\n\trepackInterval = 2h\n\tpatchRemote = web\n\
                  \tpatchFetchTimeout = 10s\n\tlfsThreshold = 8m\n\
                  [agentfs \"identity\"]\n\tcommitterName = c\n\tcommitterEmail = c@e\n\
@@ -1956,7 +1959,6 @@ mod tests {
         let s = Settings::from_config(&c).unwrap();
         assert_eq!(s.branch_ref, "refs/heads/agentfs/hermes");
         assert!(!s.respect_tree_rules);
-        assert_eq!(s.nested, Nested::Exclude);
         assert_eq!(s.commit_window, Duration::from_millis(200));
         assert_eq!(s.push_interval, Duration::from_secs(60));
         assert_eq!(s.sweep_interval, Duration::from_secs(30));
@@ -1968,13 +1970,12 @@ mod tests {
     fn overrides() {
         let (_d, c) = config_with(
             "[agentfs]\n\tvolume = v\n\tbranch = custom\n\trespectTreeRules = true\n\
-             \tnested = working-tree\n\tcommitWindow = 50ms\n\tpushInterval = 5m\n\tsweepInterval = 5s\n\
+             \tcommitWindow = 50ms\n\tpushInterval = 5m\n\tsweepInterval = 5s\n\
              [agentfs \"identity\"]\n\tcommitterName = bot {replica}\n",
         );
         let s = Settings::from_config(&c).unwrap();
         assert_eq!(s.branch_ref, "refs/heads/custom");
         assert!(s.respect_tree_rules);
-        assert_eq!(s.nested, Nested::WorkingTree);
         assert_eq!(s.commit_window, Duration::from_millis(50));
         assert_eq!(s.push_interval, Duration::from_secs(300));
         assert_eq!(s.sweep_interval, Duration::from_secs(5));
@@ -1993,7 +1994,7 @@ mod tests {
             Settings::from_config(&c),
             Err(ConfigError::BadDuration { .. })
         ));
-        let (_d, c) = config_with("[agentfs]\n\tvolume = v\n\tnested = maybe\n");
+        let (_d, c) = config_with("[agentfs]\n\tvolume = v\n\tpatchAccept = maybe\n");
         assert!(matches!(
             Settings::from_config(&c),
             Err(ConfigError::BadChoice { .. })
@@ -2187,8 +2188,8 @@ mod tests {
             "[agentfs]\n\tvolume = v\n\
              [remote \"zeta\"]\n\turl = /srv/zeta.git\n\tagentfsMaxBlobSize = 100m\n\
              \tagentfsMaxPushSize = 2g\n\tagentfsMaxLfsObjectSize = 5g\n\
-             [remote \"alpha\"]\n\turl = https://example.com/a.git\n\
-             \tpushurl = https://push.example.com/a.git\n\
+             [remote \"alpha\"]\n\turl = http://example.com/a.git\n\
+             \tpushurl = http://push.example.com/a.git\n\
              \tagentfsCredentials = /run/secrets/alpha\n\
              [remote \"nourl\"]\n\tpushurl = /nowhere\n\
              [remote \"a.b\"]\n\turl = file:///srv/ab.git\n",
@@ -2197,8 +2198,8 @@ mod tests {
         let names: Vec<&str> = s.remotes.pushed().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["a.b", "alpha", "zeta"]);
         let alpha = &s.remotes.pushed()[1];
-        assert_eq!(alpha.url, "https://example.com/a.git");
-        assert_eq!(alpha.push_url(), "https://push.example.com/a.git");
+        assert_eq!(alpha.url, "http://example.com/a.git");
+        assert_eq!(alpha.push_url(), "http://push.example.com/a.git");
         assert_eq!(
             alpha.credentials.as_deref(),
             Some(Path::new("/run/secrets/alpha"))
@@ -2372,11 +2373,11 @@ mod tests {
             // A key or known_hosts on a non-ssh remote.
             (
                 "\turl = https://h/r\n\tagentfsSshKey = /k\n",
-                "remote.r.agentfsSshKey applies only to ssh remotes",
+                "remote.r.agentfsSshKey: applies only to ssh remotes",
             ),
             (
                 "\turl = /srv/r.git\n\tagentfsKnownHosts = /kh\n",
-                "remote.r.agentfsKnownHosts applies only to ssh remotes",
+                "remote.r.agentfsKnownHosts: applies only to ssh remotes",
             ),
             // pushurl wins: a non-ssh push URL takes no ssh keys.
             (
@@ -2387,26 +2388,26 @@ mod tests {
             // An ssh remote missing either file.
             (
                 "\turl = ssh://h/r\n\tagentfsKnownHosts = /kh\n",
-                "remote.r.agentfsSshKey or remote.r.agentfsSshAgent must be set",
+                "remote.r.agentfsSshKey: must be set for an ssh remote, or else remote.r.agentfsSshAgent",
             ),
             // A key and an agent, or a passphrase without a key.
             (
                 "\turl = ssh://h/r\n\tagentfsSshKey = /k\n\tagentfsSshAgent = /a.sock\n\
                  \tagentfsKnownHosts = /kh\n",
-                "are both set",
+                "remote.r.agentfsSshAgent: is set as well as remote.r.agentfsSshKey",
             ),
             (
                 "\turl = ssh://h/r\n\tagentfsSshAgent = /a.sock\n\
                  \tagentfsSshKeyPassphrase = /p\n\tagentfsKnownHosts = /kh\n",
-                "remote.r.agentfsSshKeyPassphrase needs remote.r.agentfsSshKey",
+                "remote.r.agentfsSshKeyPassphrase: needs remote.r.agentfsSshKey",
             ),
             (
                 "\turl = https://h/r\n\tagentfsSshAgent = /a.sock\n",
-                "remote.r.agentfsSshAgent applies only to ssh remotes",
+                "remote.r.agentfsSshAgent: applies only to ssh remotes",
             ),
             (
                 "\turl = /srv/r.git\n\tagentfsSshKeyPassphrase = /p\n",
-                "remote.r.agentfsSshKeyPassphrase applies only to ssh remotes",
+                "remote.r.agentfsSshKeyPassphrase: applies only to ssh remotes",
             ),
             (
                 "\turl = ssh://h/r\n\tagentfsSshAgent = agent.sock\n\tagentfsKnownHosts = /kh\n",
@@ -2414,7 +2415,7 @@ mod tests {
             ),
             (
                 "\turl = git@h:r\n\tagentfsSshKey = /k\n",
-                "remote.r.agentfsKnownHosts must be set",
+                "remote.r.agentfsKnownHosts: must be set",
             ),
             // Tokens and passwords are not for ssh.
             (
@@ -2707,19 +2708,60 @@ mod tests {
         (dir, settings)
     }
 
+    /// `agentfs.nested` is deleted, as on tree volumes: a config that sets
+    /// it at any value, in the file or an include, refuses to open, naming
+    /// the key; the same table refuses it there
+    /// (`agentfs_contracts::settings::DELETED_KEYS`).
+    #[test]
+    fn a_deleted_key_is_refused_at_any_value() {
+        for value in ["exclude", "working-tree", "x"] {
+            let (_d, c) = config_with(&format!("[agentfs]\n\tvolume = v\n\tNested = {value}\n"));
+            let refused = Settings::from_config(&c).expect_err(value);
+            assert!(
+                matches!(
+                    refused,
+                    ConfigError::Deleted {
+                        key: "agentfs.nested",
+                        ..
+                    }
+                ),
+                "{refused}"
+            );
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("agentfs.nested is deleted: "),
+                "{refused}"
+            );
+        }
+        let (_d, refused) = with_include(
+            "[agentfs]\n\tvolume = v\n[include]\n\tpath = FRAGMENT\n",
+            "[agentfs]\n\tnested = exclude\n",
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(ConfigError::Deleted {
+                    key: "agentfs.nested",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+
     #[test]
     fn included_fragments_supply_settings_and_remotes() {
         let (dir, s) = with_include(
             "[agentfs]\n\tvolume = v\n[include]\n\tpath = FRAGMENT\n",
-            "[agentfs]\n\tpushInterval = 7s\n\tnested = working-tree\n\
-             [remote \"origin\"]\n\turl = https://git.example/r.git\n\
+            "[agentfs]\n\tpushInterval = 7s\n\
+             [remote \"origin\"]\n\turl = http://git.example/r.git\n\
              \tagentfsCredentials = /run/secrets/agentfs/origin\n",
         );
         let s = s.unwrap();
         assert_eq!(s.push_interval, Duration::from_secs(7));
-        assert_eq!(s.nested, Nested::WorkingTree);
         assert_eq!(s.remotes.pushed().len(), 1);
-        assert_eq!(s.remotes.pushed()[0].url, "https://git.example/r.git");
+        assert_eq!(s.remotes.pushed()[0].url, "http://git.example/r.git");
         assert_eq!(s.includes, [dir.path().join("fragment")]);
         // No includes: an empty list.
         let (_d, c) = config_with("[agentfs]\n\tvolume = v\n");

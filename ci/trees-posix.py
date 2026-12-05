@@ -18,7 +18,6 @@ and gid 10000.
     trees-posix.py touched MOUNT   the times touch set, after a restart
 """
 import errno
-import hashlib
 import json
 import os
 import stat
@@ -28,18 +27,8 @@ import tempfile
 import time
 from pathlib import Path
 
-
-def key(path):
-    """`git hash-object --stdin` of the path."""
-    data = path.encode()
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
-def fanned(path):
-    """`<aa>/<bb>/<path>`: `aa` and `bb` hex digits 1-2 and 3-4 of `git
-    hash-object --stdin` of the path."""
-    hexa = key(path)
-    return f"{hexa[:2]}/{hexa[2:4]}/{path}"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tree_git_read import fanned, is_envelope, key  # noqa: E402
 
 
 def dir_record(path):
@@ -264,7 +253,7 @@ def history(git_dir):
         return subprocess.check_output(["git", "--git-dir=" + str(git_dir), *args], text=True)
 
     head = git("rev-parse", "root").strip()
-    assert "Agentfs-Format: envelope-2" in git("show", "-s", "--format=%B", head)
+    assert is_envelope(git("show", "-s", "--format=%B", head).encode())
     modes = {}
     for line in git("ls-tree", "-r", "--full-tree", head).splitlines():
         meta, path = line.split("\t", 1)

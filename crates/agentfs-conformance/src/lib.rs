@@ -28,9 +28,11 @@ pub use git_history::EngineHistory;
 pub use library::Library;
 pub use mounted::Mounted;
 
+use agentfs_model::calls::TreeId;
 use agentfs_model::calls::{Caller, Kind, Meta, Recorded, RecordedCall, Sink, TreeCalls, replay};
 use agentfs_model::world::{ModelHistory, Policies, TreeNames, World};
 use invariants::Invariants;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Each file's object as the real system numbers it, by path: the library's
@@ -48,10 +50,10 @@ pub trait Objects {
 fn against_real<T: TreeCalls + Objects>(
     trace: &[Recorded],
     t: &mut T,
+    mut history: EngineHistory,
     repo: &Path,
     sink: &mut dyn Sink,
 ) -> Result<(), String> {
-    let mut history = EngineHistory::new(repo, EngineNames::new())?;
     let mut invariants = Invariants::new(repo, EngineNames::new())?;
     replay(trace, t, &mut history, sink, &mut |t, r| {
         invariants.after(t, r)
@@ -64,9 +66,18 @@ pub fn against_library(trace: &[Recorded], sink: &mut dyn Sink) -> Result<(), St
     // A mismatch to read: `PHASE1_REPLAY_KEEP=DIR` leaves the state there.
     let state = std::env::var_os("PHASE1_REPLAY_KEEP")
         .map_or_else(|| dir.path().join("state"), PathBuf::from);
-    let mut library = Library::new(&state, EngineNames::new()).map_err(|e| e.to_string())?;
+    let grouped = trace
+        .iter()
+        .any(|r| matches!(r.call, RecordedCall::Group(_)));
+    let mut library = if grouped {
+        Library::grouped(&state, EngineNames::new())
+    } else {
+        Library::new(&state, EngineNames::new())
+    }
+    .map_err(|e| e.to_string())?;
     let repo = library.repo();
-    against_real(trace, &mut library, &repo, sink)
+    let history = EngineHistory::new(&repo, EngineNames::new())?;
+    against_real(trace, &mut library, history, &repo, sink)
 }
 
 /// The trace against a new real mount, `bin` a failpoints build of agentfs;
@@ -76,16 +87,21 @@ pub fn against_mount(trace: &[Recorded], bin: &Path, sink: &mut dyn Sink) -> Res
     let with_fork = trace
         .iter()
         .any(|r| matches!(r.call, RecordedCall::Fork { .. }));
+    let grouped = trace
+        .iter()
+        .any(|r| matches!(r.call, RecordedCall::Group(_)));
     let mut mounted = Mounted::new(
         bin,
         dir.path(),
         EngineNames::new(),
         with_fork,
+        grouped,
         opens_that_append(trace),
     )
     .map_err(|e| e.to_string())?;
     let repo = mounted.repo();
-    let result = against_real(trace, &mut mounted, &repo, sink);
+    let history = EngineHistory::new(&repo, EngineNames::new())?.viewed(group_writers(trace));
+    let result = against_real(trace, &mut mounted, history, &repo, sink);
     let log = mounted.log_text();
     let finished = mounted.finish().map_err(|e| e.to_string());
     result
@@ -103,13 +119,17 @@ pub fn against_model(trace: &[Recorded], sink: &mut dyn Sink) -> Result<(), Stri
     })
 }
 
-/// Whether a trace fits "the root and one fork" on a real mount: at most one
-/// fork, made before the first client call, no open that both appends and
+/// Whether a trace fits "the root and one fork" on a real mount: one writer
+/// of each tree's group calls ([`group_writers`]), at most one fork, made
+/// before the first client call, no open that both appends and
 /// writes at an offset, and no call of rules 13 to 15 that Linux cannot make in
 /// one system call ([`one_syscall`]). Linux has no descriptor that both appends
 /// and writes at an offset: `pwrite` on an `O_APPEND` file appends, and the view
 /// reads `O_APPEND` when the file opens.
 pub fn mountable(trace: &[Recorded]) -> bool {
+    if one_group_writer(trace).is_none() {
+        return false;
+    }
     let (mut forks, mut called) = (0, false);
     for (i, r) in trace.iter().enumerate() {
         match r.call {
@@ -128,6 +148,38 @@ pub fn mountable(trace: &[Recorded]) -> bool {
         }
     }
     !one_open_mixes_append_and_offset(trace)
+}
+
+/// The writer of each tree's group calls, when each tree's are one writer's;
+/// `None` when a tree's are two writers'.
+fn one_group_writer(trace: &[Recorded]) -> Option<BTreeMap<TreeId, String>> {
+    use agentfs_model::groups::Call;
+    let mut writers: BTreeMap<TreeId, String> = BTreeMap::new();
+    for r in trace {
+        let RecordedCall::Group(
+            Call::Open { tree, writer, .. }
+            | Call::Unlink { tree, writer, .. }
+            | Call::Rename { tree, writer, .. },
+        ) = &r.call
+        else {
+            continue;
+        };
+        if writers.entry(*tree).or_insert_with(|| writer.clone()) != writer {
+            return None;
+        }
+    }
+    Some(writers)
+}
+
+/// Each tree's one writer of group calls, for a trace [`mountable`] admits.
+/// A view writes as its one client (`<label>#<n>@<launcher>/<tree>`), never
+/// as the trace's writer, so two writers' calls are one client's there, and
+/// the model's point before another writer's change is not made: such a
+/// trace is the library's. With one writer, a point a view's client or
+/// agentfs (a restart's recovery point) names reads as that writer
+/// ([`EngineHistory::viewed`]).
+pub fn group_writers(trace: &[Recorded]) -> BTreeMap<TreeId, String> {
+    one_group_writer(trace).unwrap_or_default()
 }
 
 /// Who the mount harness is: root, which owns what it makes, as the model's

@@ -4,6 +4,7 @@
 
 # Using agentfs
 
+- [User guide: terms and actions](user-guide.md)
 - [Guarantees and limits](guarantees.md)
 - [How agentfs records changes](recording.md)
 - [Remotes and pushing](remotes.md)
@@ -23,6 +24,7 @@
 - [The library: agentfs-core](library/core.md)
 - [The library: agentfs-engine](library/engine.md)
 - [The library: agentfs-transport](library/transport.md)
+- [The tree engine's storage forms: agentfs-forms](library/forms.md)
 - [The tree engine's landing rules: agentfs-referee](library/referee.md)
 - [The filesystem: agentfs-fuse and agentfs-cli](library/filesystem.md)
 - [The Kubernetes adapter: agentfs-csi](library/kubernetes.md)
@@ -51,7 +53,7 @@
 - [The start branch moved](runbooks/start-branch-moved.md)
 - [A fork's publish is refused](runbooks/fork-refused.md)
 - [A moved directory could not be reconciled](runbooks/reconcile-failed.md)
-- [Worktree paths found by the heuristic](runbooks/worktree-heuristic.md)
+- [Restoring a nested repository](runbooks/nested-repositories.md)
 
 # How it works
 
@@ -81,8 +83,6 @@
   - [Nested forks](target-architecture/future/nested-forks.md)
   - [Tree-view telemetry](target-architecture/future/tree-view-telemetry.md)
   - [Landing approvals](target-architecture/future/landing-approvals.md)
-  - [Integrator patches](target-architecture/future/integrator-patches.md)
-  - [Open files and groups](target-architecture/future/files-open-groups.md)
   - [Large and binary files](target-architecture/future/large-and-binary-files.md)
   - [Space limits](target-architecture/future/space-limits.md)
   - [Line map and renames](target-architecture/future/line-map-and-renames.md)

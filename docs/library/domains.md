@@ -26,6 +26,27 @@ store](engine.md#the-domains-store) says how a row is kept, and the
 the domains do not do yet is on their design pages ([target
 architecture](../target-architecture/README.md)).
 
+## Rules
+
+The Rules domain (`agentfs-rules`) places each new name of a tree, from the
+operator's `info/exclude` and `info/attributes` alone
+([trees](../trees.md#rules-and-the-untracked-area)). `RuleSet::place(path,
+kind, facts)` takes the first of these that matches: the name's directory
+is untracked; a FIFO or a socket; `-agentfs`; a pattern of `info/exclude`;
+a database group's `-shm`. Each answers `Placement::Untracked` with its
+reason. Anything else is tracked, with its form: a group's member its
+group's; a new file under a `.git` (`agentfs_contracts::paths::within_git_dir`,
+a component exactly `.git`) or one `info/attributes` marks `-merge` or
+`binary` `Form::WHOLE`; any other `Form::LINES` ([forms](forms.md)). A
+nested repository has no rule of its own: its files are placed as any
+file's ([nested repositories](../trees.md#nested-repositories)).
+
+The paths a tree holds are the kernel's `agentfs_contracts::paths::TreeName`:
+`RepoPath`'s rules with any spelling of `.git` allowed. `stored_at` says
+whether history keeps a name's entries under the name or under its key
+(`StoredAt::Named`, `StoredAt::Keyed`), and `is_dotgit` is git's own test of
+a component it refuses.
+
 ## Rows and domain events
 
 Each domain keeps its records as rows through the ports in
@@ -45,7 +66,7 @@ tree left empty. `release_claim` removes a dropped fork's writer claim with
 
 `TreesService` (`agentfs-trees`) answers a second keyed `create` with its open
 fork and ends forks (`end`, `end_keyed`) through Trees' `ForkStore` (`load`,
-`create`, `end`, `drop_fork`). `settle(clients)` is its one judgement from
+`create`, `create_at`, `on_line`, `end`, `drop_fork`). `settle(clients)` is its one judgement from
 facts asked now: every open unkeyed fork no client is attached to (asked of
 Clients' `attached_any`) ends, and every ended fork the store lets go drops.
 It runs at boot after Clients' `reconcile`, at each `LastDetached` and after
@@ -55,13 +76,28 @@ boot and at the drain) also releases the claim of every fork Trees reports
 dropped. `detach` is idempotent within a run: rows are removed at an end, so
 a client ended in an earlier run answers `UnknownClient`.
 
+`TreesService::create_at(key, base, by, at)` makes a keyed fork of the root
+started at `base`, a commit of the root's first-parent line, for the
+integrator launcher alone: `by` is an `IntegratorCap`
+(`agentfs_contracts::caps`), whose launcher is `integrator`
+(`IntegratorCap::LAUNCHER`) and whose scope is `LaunchScope::Integrator`
+(C2). An open fork under `key` is returned as it is,
+whatever `base`; an ended one is `Ended`. A `base` off the root's line is
+`TreeError::NotOnLine(base)`, asked of the store's `on_line` before any step,
+so nothing is written and no fork number is taken. Otherwise the store's
+`create_at` writes the fork and its row (`ForkCreated`, landing automatic) as
+one step, as `create` does ([forks made at a
+commit](../trees.md#forks-made-at-a-commit)).
+
 Volume's `VolumeStore` (`load`, `record`) keeps the volume's lifecycle row:
 one row step per move, `VolumeStaged`,
 `VolumeDraining` (detail `Stop`) or `VolumeReleased` (detail `Keep`). Its
 `StateArea` port makes and opens the volume, and `QueueFacts` reports what
-the queues hold. `VolumeService` (`agentfs-volume`) stages the volume (`stage`
-opens the state area), unstages it, and on each `rejudge` while it drains
-records the release once no client is attached and no queue holds an entry;
+the queues hold (`queued`) and which trees' takes are failing (`failing`).
+`VolumeService` (`agentfs-volume`) stages the volume (`stage` opens the state
+area), unstages it, and on each `rejudge` while it drains records the release
+once no client is attached and no queue holds an entry of a tree whose take is
+not failing;
 `ClientsService::on_volume_draining` and `on_volume_staged` refuse and allow
 attaches meanwhile ([trees](../trees.md#volume-lifecycle)). Its
 `release_verdict` judges a row or a queue it cannot read as `Staged`: never a
@@ -109,6 +145,27 @@ version. An attempt's `Outcome` is `Pushed { root_held, diverged, refused }`,
 `HeldBy { holder }`, `Failed { kind, message, retry_in }` or `Cancelled`;
 `root_held` is settlement: the prefix's root holds the carried root.
 
+## Patches
+
+`agentfs_patches::PatchRun` is one run of a volume's patch queue
+([patches](../patches.md)), pure over the values in
+`agentfs_contracts::patches`. It reads no store and makes no fork: the
+service's `run_patches` ([the patch queue](service.md#the-patch-queue))
+drives it, takes each patch through `integrate`, and records each verdict
+it returns on the row `refs/agentfs/patches` (`PatchStore`).
+
+| Call | What it does |
+|---|---|
+| `PatchRun::new(row, inbox, accept)` | A run over the inbox's patches (`InboxPatch`, sorted by number) from the row as recorded (`PatchesRow`), under `agentfs.patchAccept` |
+| `next_action()` | The next action, in number order from 1: `Next::Take` (a patch to take as the keyed fork `fork_key(n, tip)`, `patch/<n>/<tip>`, at its parent), `Next::Decide` (a verdict with no fork: a duplicate, skipped, held for an unfit commit, waiting behind a held barrier, held `not_judged` under `approval` or `command`), `Next::Stop` (a gap) or `Next::Done`. A number whose row holds a final verdict for the tip the inbox holds now, or `landed` for any tip, is passed over |
+| `judged(n, tip, verdict)`, `stopped(stop)`, `cleared()` | The row's next value and the event to record (`PatchJudged`, `QueueStopped`, `QueueCleared`); `judged` answers no row when the row already holds that verdict at that tip and no stop, `stopped` answers `None` when the row already holds that stop, and `cleared`, for a run that reached its end with no stop, `None` when the row holds no stop |
+| `counts(row, inbox)` | How the queue stands (`QueueCounts`: `queued`, `held`, `blocked`), which the patch gauges read |
+
+A verdict is final for its tip: landed, duplicate, skipped and held for any
+reason but `not_judged` are never judged again while the inbox holds that
+tip; `waiting` and `not_judged` are judged at every run. Only a held
+barrier holds later patches.
+
 ## Domain invariants
 
 The Volume, Clients and Trees domains hold these, and the code cites them by
@@ -118,7 +175,7 @@ workspace only: a consumer's build does not read it.
 | # | Invariant | Enforced by |
 |---|---|---|
 | C1 | Only Clients mints a `ClientCap`, so only Clients makes a client writer | private fields; `ClientCap::mint` takes the composition root's `Minter`; in this workspace only, clippy bans `Minter::new` outside it; a consumer of the library is its own composition root ([the library](agentfs.md#the-consumer-api)) |
-| C2 | A `ForksItCreates` launcher reaches only the forks it created, never the root | `ClientsService` checks the launcher against Trees' `facts(fork)` before any row |
+| C2 | A `ForksItCreates` launcher reaches only the forks it created, never the root; the `Integrator` launcher (`IntegratorCap`'s, the one `LaunchScope::Integrator`) reaches the forks it created and the root (a restore's writer), never another launcher's fork; a `Root` launcher reaches every open tree | `ClientsService::attach` checks the launcher's scope, and a fork against Trees' `facts(fork)`, before any row |
 | C3 | A read-only client has no `ClientCap`: its session writes nothing | the session's authority is `Read` for a read-only grant |
 | C4 | A fork has at most one read-write client, for life | the writer claim in the fork's clients row, kept after its client ends and released only at `ForkDropped` |
 | C5 | A session binds one client, and the client acts only through it: its calls name no tree and no writer | `agentfs_engine::session` owns the `ClientCap` |
@@ -128,4 +185,4 @@ workspace only: a consumer's build does not read it.
 | VO3 | A move and its event are one unit | one row step, its event commit built from it |
 | VO4 | The release verdict reads only facts asked at judgement time; nothing polls | the verdict is pure over `ReleaseFacts`; no clock in the domain |
 | VO5 | A volume's id never changes, and an `ensure` with another name at the same location writes nothing | `decide_ensure` answers `SpecMismatch` before any write |
-| VO6 | A fork launcher cannot `ensure`, stage or unstage the volume | `LaunchCap` with `may: Root`, else `NotPermitted` |
+| VO6 | A fork launcher or the integrator cannot `ensure`, stage or unstage the volume | `LaunchCap` with `may: Root`, else `NotPermitted` |

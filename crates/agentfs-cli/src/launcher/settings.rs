@@ -1,6 +1,7 @@
 //! The operator settings at every mount (docs/trees.md, "Operator
-//! settings"): `<state>/config` read with its includes followed; an include
-//! a view would show the workload is refused; a missing include is warned
+//! settings"): `<state>/config` read with its includes followed, a deleted
+//! key (`agentfs.nested`) refused; an include a view would show the workload
+//! is refused; a missing include is warned
 //! of; each key whose capability tree volumes do not build yet is logged,
 //! one line per key, and counted by the `agentfs.not_built` gauge; each
 //! remote left out of the mirrors is warned of, with the key and why; the
@@ -29,7 +30,8 @@ pub(super) struct BootSettings {
 ///
 /// # Errors
 ///
-/// Settings that cannot be read, an include under a view's mount point
+/// Settings that cannot be read or set a deleted key (`agentfs.nested`),
+/// an include under a view's mount point
 /// (the workload could edit the operator's settings), or a built key with a
 /// value it refuses.
 pub(super) fn at_boot(state: &Path, views: &[&Path]) -> Result<BootSettings> {
@@ -69,17 +71,50 @@ pub(super) fn at_boot(state: &Path, views: &[&Path]) -> Result<BootSettings> {
         settings,
     };
     for remote in &boot.left_out {
-        eprintln!(
-            "warning: remote {} is left out: {} = {:?}: {}",
-            remote.remote, remote.key, remote.value, remote.why
-        );
+        eprintln!("{}", left_out_line(remote));
     }
     Ok(boot)
+}
+
+/// A left-out remote's warning: `<key> = "<value>"`, or the key alone
+/// when nothing is set there (a section missing a key it needs).
+fn left_out_line(remote: &LeftOut) -> String {
+    if remote.value.is_empty() {
+        format!(
+            "warning: remote {} is left out: {}: {}",
+            remote.remote, remote.key, remote.why
+        )
+    } else {
+        format!(
+            "warning: remote {} is left out: {} = {:?}: {}",
+            remote.remote, remote.key, remote.value, remote.why
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_left_out_remote_names_its_value_only_when_one_is_set() {
+        let mut remote = LeftOut {
+            remote: "s".into(),
+            key: "remote.s.agentfsRootBranch".into(),
+            value: "a b".into(),
+            why: "bad".into(),
+        };
+        assert_eq!(
+            left_out_line(&remote),
+            "warning: remote s is left out: remote.s.agentfsRootBranch = \"a b\": bad"
+        );
+        remote.key = "remote.s".into();
+        remote.value = String::new();
+        assert_eq!(
+            left_out_line(&remote),
+            "warning: remote s is left out: remote.s: bad"
+        );
+    }
 
     #[test]
     fn a_bad_overlay_limit_fails_at_boot() {
@@ -92,6 +127,24 @@ mod tests {
         let refused = at_boot(state.path(), &[]).err().expect("refused");
         assert!(
             refused.to_string().contains("agentfs.overlaylimit"),
+            "{refused:#}"
+        );
+    }
+
+    /// `agentfs.nested` is deleted on tree volumes: a mount or host whose
+    /// settings set it fails at boot, before the volume is staged, naming
+    /// the key.
+    #[test]
+    fn a_deleted_key_fails_at_boot() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state.path().join(agentfs_engine::operator_settings::FILE),
+            "[agentfs]\n\tnested = exclude\n",
+        )
+        .unwrap();
+        let refused = at_boot(state.path(), &[]).err().expect("refused");
+        assert!(
+            format!("{refused:#}").contains("agentfs.nested is deleted"),
             "{refused:#}"
         );
     }

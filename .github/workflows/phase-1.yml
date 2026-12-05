@@ -74,13 +74,13 @@ jobs:
           AGENTFS_MODEL_SWEEP: ${{ env.SWEEP }}
       - run: cargo build --locked -p agentfs-conformance --bin phase1-replay
       - name: replay on a fresh model
-        run: target/debug/phase1-replay model "$RUNNER_TEMP/traces" --min-scenarios 94 --min-seeds "$MIN_SEEDS"
+        run: target/debug/phase1-replay model "$RUNNER_TEMP/traces" --min-scenarios 103 --min-seeds "$MIN_SEEDS"
       - name: replay on the library
-        run: target/debug/phase1-replay library "$RUNNER_TEMP/traces" --min-scenarios 94 --min-seeds "$MIN_SEEDS"
+        run: target/debug/phase1-replay library "$RUNNER_TEMP/traces" --min-scenarios 103 --min-seeds "$MIN_SEEDS"
       - run: cargo build --locked -p agentfs-cli --features failpoints
       # As root: the model's entries are root's, and the harness chowns.
       - name: replay on mounts
-        run: sudo env "PATH=$PATH" ci/e2e-tree-replay.sh "$RUNNER_TEMP/traces" 79 "$MIN_MOUNTED_SEEDS" "$RUNNER_TEMP/recorded"
+        run: sudo env "PATH=$PATH" ci/e2e-tree-replay.sh "$RUNNER_TEMP/traces" 87 "$MIN_MOUNTED_SEEDS" "$RUNNER_TEMP/recorded"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -231,6 +231,14 @@ jobs:
         env:
           AGENTFS_BIN: ${{ github.workspace }}/target/debug/agentfs
           POWER_LOSS_DIR: ${{ runner.temp }}/tree-power-loss
+      # SQLite databases through the mount, a database group each: at each
+      # COMMIT's mark every row committed before it is in a point.
+      - name: replay each database groups mark
+        if: ${{ !cancelled() }}
+        run: sudo env PATH="$PATH" REPLAY_LOG="$REPLAY_LOG" AGENTFS_BIN="$AGENTFS_BIN" POWER_LOSS_DIR="$POWER_LOSS_DIR" ci/power-loss-trees.sh "${{ matrix.fs }}" flush groups
+        env:
+          AGENTFS_BIN: ${{ github.workspace }}/target/debug/agentfs
+          POWER_LOSS_DIR: ${{ runner.temp }}/tree-power-loss-groups
       - name: pack files sync before their built-log entry
         if: matrix.fs == 'ext4'
         run: sudo env PATH="$PATH" AGENTFS_BIN="$AGENTFS_BIN" TMPDIR="$RUNNER_TEMP" ci/trees-object-dir-syncs.sh
@@ -244,6 +252,9 @@ jobs:
             ${{ runner.temp }}/tree-power-loss-artifacts/**/*.tsv
             ${{ runner.temp }}/tree-power-loss-artifacts/**/*.log
             ${{ runner.temp }}/tree-power-loss-artifacts/**/external-receipts
+            ${{ runner.temp }}/tree-power-loss-groups-artifacts/**/*.tsv
+            ${{ runner.temp }}/tree-power-loss-groups-artifacts/**/*.log
+            ${{ runner.temp }}/tree-power-loss-groups-artifacts/**/external-receipts
 
   measure-harness:
     name: phase 1 measurement harness (kill leaves a report)

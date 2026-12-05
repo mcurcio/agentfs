@@ -1,8 +1,8 @@
 //! Git LFS through the binary: `record` stores large files as
 //! pointers with a managed `.gitattributes` block, `push` uploads the
 //! objects to local and `file://` remotes before their refs, a failed
-//! upload pushes no ref, `restore` brings LFS content back from the cache
-//! or a remote, and `status` shows each remote's LFS endpoint.
+//! upload pushes no ref, `lfs fetch` and `lfs prune` keep the local cache,
+//! and `status` shows each remote's LFS endpoint.
 //!
 //! Ordinary clones are checked with the `git` binary. When `git-lfs` is on
 //! PATH (it is in CI) a clone also runs `git lfs pull` and compares the
@@ -279,58 +279,6 @@ fn large_files_reach_local_and_file_remotes_as_lfs() {
     assert_eq!(git_ok(&clone, &["status", "--porcelain"]), "");
 }
 
-#[test]
-fn restore_brings_lfs_content_back_from_the_cache_or_a_remote() {
-    let v = Volume::new();
-    let remote = v.dir.path().join("remote.git");
-    bare(&remote);
-    v.config(&[("remote.origin.url", remote.to_str().unwrap())]);
-    v.write("big.bin", LARGE, false);
-    v.ok(&["record", "big.bin"]);
-    v.ok(&["push"]);
-    let c1 = git_ok(&v.state().join("git"), &["rev-parse", "agentfs/demo"]);
-    let c1 = c1.trim();
-    fs::remove_file(v.tree().join("big.bin")).unwrap();
-    v.ok(&["record", "big.bin"]);
-
-    let out = v.ok(&["restore", "big.bin", c1]);
-    assert!(out.contains("write"), "{out}");
-    assert_eq!(fs::read_to_string(v.tree().join("big.bin")).unwrap(), LARGE);
-
-    // Again, with the cache lost: the object comes from the remote.
-    fs::remove_file(v.tree().join("big.bin")).unwrap();
-    v.ok(&["record", "big.bin"]);
-    fs::remove_dir_all(v.state().join("lfs/objects")).unwrap();
-    // A dry run downloads nothing, and says what a real run would.
-    let out = v.ok(&["restore", "--dry-run", "big.bin", c1]);
-    assert!(
-        out.contains(&format!(
-            "1 LFS object(s), {} bytes, not in the local cache",
-            LARGE.len()
-        )),
-        "{out}"
-    );
-    assert!(out.contains("nothing written"), "{out}");
-    let cached = fs::read_dir(v.state().join("lfs/objects"))
-        .map(|d| d.count())
-        .unwrap_or(0);
-    assert_eq!(cached, 0, "a dry run downloaded objects");
-    assert!(!v.tree().join("big.bin").exists());
-    v.ok(&["restore", "big.bin", c1]);
-    assert_eq!(fs::read_to_string(v.tree().join("big.bin")).unwrap(), LARGE);
-
-    // Nowhere to get it from: refused before anything is written.
-    fs::remove_file(v.tree().join("big.bin")).unwrap();
-    v.ok(&["record", "big.bin"]);
-    fs::remove_dir_all(v.state().join("lfs/objects")).unwrap();
-    fs::remove_dir_all(remote.join("lfs")).unwrap();
-    let out = v.run(&["restore", "big.bin", c1]);
-    assert_eq!(out.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("LFS object"), "{err}");
-    assert!(!v.tree().join("big.bin").exists());
-}
-
 /// An HTTP server that answers every request with 401, counting them.
 fn refusing_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -430,9 +378,15 @@ fn status_shows_derived_endpoints_and_why_there_is_none() {
     let v = Volume::new();
     let remote = v.dir.path().join("remote.git");
     bare(&remote);
+    // An https remote needs the `https` feature (else it is left out).
+    let web = if cfg!(feature = "https") {
+        "https://git.example/acme/r"
+    } else {
+        "http://git.example/acme/r"
+    };
     v.config(&[
         ("remote.local.url", remote.to_str().unwrap()),
-        ("remote.web.url", "https://git.example/acme/r"),
+        ("remote.web.url", web),
         ("remote.web.agentfsCredentials", "/run/secrets/git"),
         ("remote.git.url", "git://git.example/acme/r.git"),
     ]);
@@ -485,8 +439,16 @@ fn status_shows_derived_endpoints_and_why_there_is_none() {
         status.contains("proxy: http://proxy.example:3128 (http.proxy), LFS only"),
         "{status}"
     );
+    // libgit2 proxies only an https remote's git connection.
+    let web_scope = if cfg!(feature = "https") {
+        "git and LFS"
+    } else {
+        "LFS only"
+    };
     assert!(
-        status.contains("proxy: http://web-proxy.example:8080 (remote.web.proxy), git and LFS"),
+        status.contains(&format!(
+            "proxy: http://web-proxy.example:8080 (remote.web.proxy), {web_scope}"
+        )),
         "{status}"
     );
     // local and web (and ssh, in an ssh build); git turns it off.
@@ -594,18 +556,9 @@ fn lfs_fetch_brings_back_what_commits_reference() {
         v.run(&["lfs", "fetch", "no-such-rev"]).status.code(),
         Some(1)
     );
-    // A restore after a fetch downloads nothing more: the objects are
-    // cached, and a's are gone too.
+    // A fetch brings back the head's objects.
     v.ok(&["lfs", "fetch"]);
-    fs::remove_dir_all(a.join("lfs")).unwrap();
-    fs::remove_dir_all(b.join("lfs")).unwrap();
-    fs::remove_file(v.tree().join("two.bin")).unwrap();
-    v.ok(&["record", "two.bin"]);
-    v.ok(&["restore", "two.bin", "agentfs/demo~1"]);
-    assert_eq!(
-        fs::read_to_string(v.tree().join("two.bin")).unwrap(),
-        format!("{LARGE} two")
-    );
+    assert!(v.cached(&new_one).is_file() && v.cached(&two).is_file());
 }
 
 #[test]
@@ -640,14 +593,6 @@ fn lfs_prune_keeps_what_a_remote_lacks_and_fetch_brings_objects_back() {
     assert!(out.contains("pruned 1 object(s)"), "{out}");
     assert!(!v.cached(&one).exists());
     assert!(v.cached(&two).is_file());
-
-    // A restore of a pruned object downloads it again.
-    fs::remove_file(v.tree().join("one.bin")).unwrap();
-    v.ok(&["record", "one.bin"]);
-    v.ok(&["restore", "one.bin", "agentfs/demo~1"]);
-    assert!(v.cached(&one).is_file());
-    v.ok(&["lfs", "prune"]);
-    assert!(!v.cached(&one).exists());
 
     // A new remote after a prune: its first push needs objects the cache
     // no longer has, and says how to get them back.
@@ -693,7 +638,7 @@ fn lfs_prune_waits_for_the_cache_lock() {
     v.ok(&["record", "one.bin"]);
     v.ok(&["push"]);
     let one = oid_at(&v, "agentfs/demo", "one.bin");
-    // A restore (here, the test) holds the cache lock shared.
+    // A fetch (here, the test) holds the cache lock shared.
     let lock = agentfs_core::lfs::lock::CacheLock::shared(&v.state().join("lfs")).unwrap();
     let out = v.run(&["--wait-lock", "300ms", "lfs", "prune"]);
     assert_eq!(out.status.code(), Some(75));

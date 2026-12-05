@@ -18,10 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agentfs_contracts::audit::{Audited, Principal, Stamp, UnixNanos};
 use agentfs_contracts::clients::{AttachmentEndReason, ClientId, Ordinal};
 use agentfs_contracts::name::{ForkKey, LauncherId};
+use agentfs_contracts::patches::{PatchesEvent, PatchesRow};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{
-    ClientRow, ClientStore, ForkStore, NewClient, QueueFacts, StoreError, TreeClients, VolumeStore,
+    ClientRow, ClientStore, ForkStore, NewClient, PatchStore, QueueFacts, StoreError, TreeClients,
+    VolumeStore,
 };
+use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::{ForkId, TreeId};
 use agentfs_contracts::trees::{ForkFacts, ForkPhase, ForkSettings};
 use agentfs_contracts::volume::{IoKind, VolumeEvent, VolumeState};
@@ -45,8 +48,8 @@ const VOLUME_STAGED: &str = "VolumeStaged";
 const VOLUME_DRAINING: &str = "VolumeDraining";
 const VOLUME_RELEASED: &str = "VolumeReleased";
 
-/// The domains' stores over one served volume: Volume's, Trees' and Clients'
-/// rows and the queue facts.
+/// The domains' stores over one served volume: Volume's, Trees', Clients'
+/// and Patches' rows and the queue facts.
 #[derive(Clone)]
 pub struct TreeStore {
     recording: Arc<Recording>,
@@ -65,6 +68,24 @@ impl TreeStore {
     ) -> Result<R, StoreError> {
         let written = {
             let mut actor = self.recording.actor().map_err(|e| store_error(&e))?;
+            step(&mut actor, now()).map_err(|e| store_error(&e))?
+        };
+        self.recording.durable_all().map_err(|e| store_error(&e))?;
+        Ok(written)
+    }
+
+    /// [`TreeStore::write`] with the gate of every group of `tree` held
+    /// before the actor's lock: a fork of `tree`, whose point copies them.
+    fn write_holding<R>(
+        &self,
+        tree: TreeId,
+        step: impl FnOnce(&mut TreeActor, UnixNanos) -> Result<R, tree_actor::Error>,
+    ) -> Result<R, StoreError> {
+        let written = {
+            let (_gates, mut actor) = self
+                .recording
+                .actor_holding_groups(tree)
+                .map_err(|e| store_error(&e))?;
             step(&mut actor, now()).map_err(|e| store_error(&e))?
         };
         self.recording.durable_all().map_err(|e| store_error(&e))?;
@@ -262,7 +283,7 @@ impl ForkStore for TreeStore {
         at: &PodContext,
     ) -> Result<Audited<ForkFacts>, StoreError> {
         let by = Principal::Launcher(created_by.clone());
-        self.write(|actor, now| {
+        self.write_holding(upstream, |actor, now| {
             let mut created = None;
             #[expect(clippy::disallowed_methods, reason = "the store's own fork step")]
             actor.fork_with(upstream, |fork, _| {
@@ -291,6 +312,53 @@ impl ForkStore for TreeStore {
         })
     }
 
+    /// The root's first-parent line as built, after a settle
+    /// (`Recording::on_line`).
+    fn on_line(&self, commit: CommitId) -> Result<bool, StoreError> {
+        self.recording.on_line(commit).map_err(|e| store_error(&e))
+    }
+
+    /// `TreeActor::fork_at_with`: the fork's row as `create` writes it, its
+    /// key set, its launcher `created_by` and automatic landing.
+    fn create_at(
+        &mut self,
+        key: ForkKey,
+        base: CommitId,
+        created_by: &LauncherId,
+        at: &PodContext,
+    ) -> Result<Audited<ForkFacts>, StoreError> {
+        let by = Principal::Launcher(created_by.clone());
+        let base = git2::Oid::from_bytes(base.as_bytes())
+            .map_err(|e| StoreError::Refused(e.to_string()))?;
+        self.write_holding(TreeId::Root, |actor, now| {
+            let mut created = None;
+            actor.fork_at_with(base, |fork, _| {
+                let id = fork.fork().ok_or(tree_actor::Error::Format)?;
+                let facts = ForkFacts {
+                    fork: id,
+                    upstream: TreeId::Root,
+                    created_by: created_by.clone(),
+                    key: Some(key),
+                    settings: ForkSettings {
+                        landing: agentfs_contracts::trees::Landing::Automatic,
+                    },
+                    phase: ForkPhase::Open,
+                };
+                let audited = stamped(None, facts, &by, now)?;
+                let write = row_write(
+                    Chain::Trees(id),
+                    &audited,
+                    (FORK_CREATED, format!("{fork} of {}", TreeId::Root)),
+                    &by,
+                    at,
+                )?;
+                created = Some(audited);
+                Ok(vec![write])
+            })?;
+            created.ok_or(tree_actor::Error::Format)
+        })
+    }
+
     fn end(
         &mut self,
         fork: ForkId,
@@ -308,7 +376,8 @@ impl ForkStore for TreeStore {
 
     /// The branch, its queue and the row's `Dropped` are one step
     /// (`TreeActor::drop_fork`): the actor, the one judge, refuses it,
-    /// `Busy`, while anything holds the fork.
+    /// `Busy`, while anything holds the fork, a member write-open among
+    /// them. Then, unlocked, its groups take no more member calls.
     fn drop_fork(&mut self, fork: ForkId) -> Result<(), StoreError> {
         self.write(|actor, now| {
             let at = event_at(actor, None);
@@ -322,7 +391,9 @@ impl ForkStore for TreeStore {
             )?;
             #[expect(clippy::disallowed_methods, reason = "the store's own drop step")]
             actor.drop_fork(fork.into(), |_| Ok(vec![write]))
-        })
+        })?;
+        self.recording.close_groups(fork.into());
+        Ok(())
     }
 }
 
@@ -507,13 +578,76 @@ impl VolumeStore for TreeStore {
                 (VOLUME_RELEASED, format!("{disposition:?}"))
             }
         };
+        let released = event.0 == VOLUME_RELEASED;
         self.write_row(Chain::Volume, state, event, by, at)?;
+        if released {
+            self.log_left();
+        }
         Ok(())
     }
 }
 
-/// The actor's queue facts, from the journal's pointers: never a wait for
-/// history. A stopped actor answers `Stopped`, never an empty queue.
+/// The Patches domain's row on `refs/agentfs/patches` (`Chain::Patches`):
+/// one step per judgement or stop, the row alone, stamped as every row is;
+/// `crate::patch_store::read_built` reads what history built of it.
+impl PatchStore for TreeStore {
+    fn load(&self) -> Result<Option<Audited<PatchesRow>>, StoreError> {
+        Ok(TreeStore::load(self, RowDomain::Patches)?
+            .into_iter()
+            .next())
+    }
+
+    /// `PatchJudged` or `QueueStopped` as the event commit's kind; its
+    /// detail the number, tip and verdict, or the stop.
+    fn record(
+        &mut self,
+        row: PatchesRow,
+        event: &PatchesEvent,
+        by: &Principal,
+        at: &PodContext,
+    ) -> Result<Audited<PatchesRow>, StoreError> {
+        /// The kinds of the events on the patch queue's chain.
+        const PATCH_JUDGED: &str = "PatchJudged";
+        const QUEUE_STOPPED: &str = "QueueStopped";
+        const QUEUE_CLEARED: &str = "QueueCleared";
+        let damaged = |e: serde_json::Error| StoreError::Damaged(format!("the patches event: {e}"));
+        let event = match event {
+            PatchesEvent::PatchJudged {
+                number,
+                tip,
+                verdict,
+            } => {
+                let verdict = serde_json::to_string(verdict).map_err(damaged)?;
+                (PATCH_JUDGED, format!("{number} {tip} {verdict}"))
+            }
+            PatchesEvent::QueueStopped(stop) => {
+                (QUEUE_STOPPED, serde_json::to_string(stop).map_err(damaged)?)
+            }
+            PatchesEvent::QueueCleared => (QUEUE_CLEARED, String::new()),
+        };
+        self.write_row(Chain::Patches, row, event, by, Some(at))
+    }
+}
+
+impl TreeStore {
+    /// Names each failing entry a release left queued, one
+    /// `tree DrainLeft` line each: the next start decides it again
+    /// (docs/trees.md, "Volume lifecycle").
+    fn log_left(&self) {
+        let Ok(actor) = self.recording.actor() else {
+            return;
+        };
+        for (entry, tree, error) in actor.take_failures().failing() {
+            eprintln!(
+                "tree DrainLeft: tree={tree} entry={entry}: {error}; it stays queued and is decided again at the next start"
+            );
+        }
+    }
+}
+
+/// The actor's queue facts, from the journal's pointers and its failed
+/// takes: never a wait for history. A stopped actor answers `Stopped`, never
+/// an empty queue.
 impl QueueFacts for TreeStore {
     fn queued(&self) -> Result<Vec<TreeId>, StoreError> {
         Ok(self
@@ -521,6 +655,19 @@ impl QueueFacts for TreeStore {
             .actor()
             .map_err(|e| store_error(&e))?
             .queued())
+    }
+
+    fn failing(&self) -> Result<Vec<TreeId>, StoreError> {
+        let actor = self.recording.actor().map_err(|e| store_error(&e))?;
+        let mut trees: Vec<TreeId> = actor
+            .take_failures()
+            .failing()
+            .into_iter()
+            .map(|(_, tree, _)| tree)
+            .collect();
+        trees.sort_unstable();
+        trees.dedup();
+        Ok(trees)
     }
 }
 

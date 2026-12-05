@@ -5,15 +5,17 @@
 //! harness runs as root, so it may give an entry any owner.
 //!
 //! The process is a failpoints build with `AGENTFS_TAKE_GATE` set: it takes
-//! nothing by itself. Each take runs at the trace's point and answers on a fifo,
+//! nothing by itself, and its inbox is empty, so the boot's patch run takes
+//! nothing either (docs/library/service.md). Each take runs at the trace's point and answers on a fifo,
 //! so a take crosses FUSE at that point and needs no poll. Cost: this replay never
 //! exercises automatic takes (R1); the mounted P1 and P2 cases cover those.
 
 use crate::compact_turns::{Turns, answer_fifos, end_fifos};
 use crate::engine_names::EngineNames;
-use crate::library::{fail, seed};
+use crate::library::{GROUP_RULES, fail, seed};
 use agentfs_contracts::TreeId as EngineTree;
 use agentfs_model::calls::{CallError, Caller, Kind, Meta, Took, TreeCalls, TreeId};
+use agentfs_model::groups;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -116,7 +118,9 @@ pub struct Mounted {
 
 impl Mounted {
     /// Seeds a volume under `work`, forks if the trace does (`mountable` puts that
-    /// fork before any client call) and mounts it, its trees named by `names`.
+    /// fork before any client call), writes the group rules into its git
+    /// directory if the trace makes group calls (`grouped`; the mount reads
+    /// them when it opens) and mounts it, its trees named by `names`.
     /// `appends`: for each open the trace makes, in order, whether it appends
     /// ([`crate::opens_that_append`]).
     pub fn new(
@@ -124,6 +128,7 @@ impl Mounted {
         work: &Path,
         mut names: EngineNames,
         with_fork: bool,
+        grouped: bool,
         appends: Vec<bool>,
     ) -> Result<Self, CallError> {
         let (state, root, fork_view, gate, compact_gate) = (
@@ -157,6 +162,12 @@ impl Mounted {
                 names.forked(keyed_fork(&recording)?)?;
             }
             // Every record durable and built, and the lease free, at the drop.
+        }
+        if grouped {
+            let info = state.join("history.git/info");
+            std::fs::create_dir_all(&info)
+                .and_then(|()| std::fs::write(info.join("attributes"), GROUP_RULES))
+                .map_err(|e| io_fail("the group rules", &e))?;
         }
         for fifo in [
             gate.join("go"),
@@ -249,6 +260,11 @@ impl Mounted {
                 agentfs_engine::tree_actor::COMPACT_GATE_VAR,
                 &self.compact_gate,
             )
+            // The model's group byte trigger, as the library replays it.
+            .env(
+                agentfs_engine::tree_actor::POINT_AFTER_VAR,
+                agentfs_model::groups::POINT_AFTER.to_string(),
+            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| io_fail("mount log", &e))?)
             .stderr(log);
@@ -324,11 +340,13 @@ impl Mounted {
 
     /// `RELEASE` is a background request, sent in order before `close` returns.
     /// This mount's one serving thread answers in order, so a synchronous request
-    /// answered means the release was begun: its close is under way, its save
-    /// pending on the view's save worker. The stat only orders that start before
-    /// the gate's next line; `settle` then waits for the save itself
-    /// (`Recording::settle` waits for every close begun before it, this one
-    /// included; a failed save is not waited for). Events only: no poll.
+    /// answered means the release was begun: a tree file's close is under way,
+    /// its save pending on the view's save worker; a group member's `closed` is
+    /// queued on its group's worker. The stat only orders that start before the
+    /// gate's next line; `settle` then waits for the close itself
+    /// (`Recording::settle` waits for every member call queued before it, then
+    /// for every save begun before it, this one included; a failed save is not
+    /// waited for). Events only: no poll.
     fn released(&self) -> Result<(), CallError> {
         for root in self.mountpoints() {
             std::fs::metadata(&root).map_err(|e| io_fail("stat", &e))?;
@@ -388,7 +406,9 @@ impl Mounted {
     }
 
     /// Every entry of tree `t` under the root directory, by path, with its
-    /// `lstat(2)`.
+    /// `lstat(2)`; a group's names left out, as the model's trees and the
+    /// library's tracked files leave them: its members are compared through
+    /// history (`Shown::groups`), and its `-shm` is an untracked file.
     fn walk(&self, t: TreeId) -> Result<Vec<(String, std::fs::Metadata)>, CallError> {
         let (mut out, mut dirs) = (Vec::new(), vec![String::new()]);
         while let Some(dir) = dirs.pop() {
@@ -406,6 +426,9 @@ impl Mounted {
                     .map_err(|e| io_fail("stat", &e))?;
                 if meta.is_dir() {
                     dirs.push(path.clone());
+                }
+                if groups::form(&path) != groups::Form::Lines {
+                    continue;
                 }
                 out.push((path, meta));
             }
@@ -695,6 +718,74 @@ impl TreeCalls for Mounted {
                 Ok((p, meta))
             })
             .collect()
+    }
+
+    /// `open(2)` with `O_CREAT | O_RDWR`: the view makes or opens the member
+    /// on its group's worker.
+    fn open_member(&mut self, c: &Caller, path: &str) -> Result<RawFd, CallError> {
+        let file = c_path(&self.at(c, path))?;
+        // SAFETY: `file` is a valid C string; the mode argument is read for O_CREAT.
+        let fd = unsafe {
+            libc::open(
+                file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR,
+                0o644 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(last_error("open"));
+        }
+        self.opens.insert(fd, c.clone());
+        self.settle()?;
+        Ok(fd)
+    }
+
+    fn member_write(&mut self, fd: RawFd, at: u64, bytes: &[u8]) -> Result<(), CallError> {
+        // SAFETY: `fd` is an open this harness holds; `bytes` is valid for its length.
+        let n = unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), at as libc::off_t) };
+        if n < 0 {
+            return Err(last_error("pwrite"));
+        }
+        if n as usize != bytes.len() {
+            return Err(CallError::new(format!(
+                "pwrite wrote {n} of {}",
+                bytes.len()
+            )));
+        }
+        self.settle()
+    }
+
+    fn member_truncate(&mut self, fd: RawFd, len: u64) -> Result<(), CallError> {
+        // SAFETY: `fd` is an open this harness holds.
+        if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+            return Err(last_error("ftruncate"));
+        }
+        self.settle()
+    }
+
+    fn member_fsync(&mut self, fd: RawFd) -> Result<(), CallError> {
+        // SAFETY: `fd` is an open this harness holds.
+        if unsafe { libc::fsync(fd) } != 0 {
+            return Err(last_error("fsync"));
+        }
+        self.settle()
+    }
+
+    fn close_member(&mut self, fd: RawFd) -> Result<(), CallError> {
+        self.close_fd(fd)
+    }
+
+    fn unlink_member(&mut self, c: &Caller, path: &str) -> Result<(), CallError> {
+        TreeCalls::unlink(self, c, path)
+    }
+
+    fn rename_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        TreeCalls::rename(self, c, from, to)
+    }
+
+    fn link_member(&mut self, c: &Caller, from: &str, to: &str) -> Result<(), CallError> {
+        std::fs::hard_link(self.at(c, from), self.at(c, to)).map_err(|e| io_fail("link", &e))?;
+        self.settle()
     }
 }
 

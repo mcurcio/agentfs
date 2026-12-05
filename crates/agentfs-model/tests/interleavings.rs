@@ -35,6 +35,7 @@
 use agentfs_model::calls::{Client, HandleId, TreeId};
 use agentfs_model::check::{Checked, change_files};
 use agentfs_model::content::{BLANK, Content, FILES, Layout, PATHS, UNBORN};
+use agentfs_model::entries::Meta;
 use agentfs_model::git::{git, with_reversed_dates};
 use agentfs_model::program;
 use agentfs_model::queue::{Entry, NAME_KEY, name_key};
@@ -164,6 +165,53 @@ struct Tally {
     unlinked_edits: usize,
     git_takes: usize,
     git_takes_total: usize,
+    /// Rule 16 (the groups generator), counted from the calls as made and git
+    /// once a schedule completed: points made; those made before another
+    /// writer's change, at a restart (in a fork too), at a fork's step; points
+    /// at each call that ends a rollback transaction (the journal's unlink, its
+    /// cut, its header zeroed), at more than `POINT_AFTER` bytes, at a last
+    /// close, at a rename (and those holding two groups); rollback transactions
+    /// in each journal mode whose journal left use at the call that should end
+    /// it, with a point there; WAL commits (fsync points of a `-wal`) and
+    /// checkpoints (fsync points of a database whose point holds its `-wal`);
+    /// recovery points holding a `-journal`, and forks made while a journal was
+    /// in use; groups that lost whole; queue
+    /// steps that waited for a group's open member, and for that key alone;
+    /// renames and links that failed with `EXDEV`.
+    points: usize,
+    writer_points: usize,
+    recovery_points: usize,
+    fork_recovery_points: usize,
+    fork_points: usize,
+    unlink_points: usize,
+    cut_points: usize,
+    zero_points: usize,
+    point_after_points: usize,
+    last_close_points: usize,
+    rename_points: usize,
+    cross_group_renames: usize,
+    rollback_txns_delete: usize,
+    rollback_txns_truncate: usize,
+    rollback_txns_persist: usize,
+    rollback_txns_exclusive: usize,
+    wal_commits: usize,
+    wal_checkpoints: usize,
+    crashes_in_use: usize,
+    fork_steps_in_use: usize,
+    group_collisions: usize,
+    group_waits: usize,
+    group_waits_by_key_alone: usize,
+    exdevs: usize,
+    /// The nested generator's git calls (MODEL.md, rule 17): an object written
+    /// through `tmp_obj_*`, a ref and the index through their `.lock`, an index
+    /// rewritten in place, and an object `git gc` deletes; and, once
+    /// the queues drain, a fork's own object delete its upstream still holds.
+    git_objects: usize,
+    git_refs: usize,
+    git_index_swaps: usize,
+    git_rewrites: usize,
+    git_gc_deletes: usize,
+    git_kept_deletes: usize,
 }
 
 /// The regression seeds of `kind` (`random` or `rounds`) in `regression-seeds.txt`.
@@ -627,6 +675,9 @@ fn take(w: &mut Checked, o: &mut Oracle, s: &Step, tally: &mut Tally) -> Result<
                     .flat_map(move |f| [name_key(&r.file(&at, &f)), Some(f)])
             })
             .flatten()
+            // R16.3: each group a member of which is open in the tree, by the
+            // model's reading (`group_locks` checks the takes by the checks' own).
+            .chain(r.member_open_keys(*t))
             .collect(),
         _ => BTreeSet::new(),
     };
@@ -834,6 +885,12 @@ fn crash_checked(w: &mut World, o: &mut Oracle, during: Option<HandleId>) -> Res
         return Err(format!(
             "oracle_crash: f{f}'s transaction outlived the crash"
         ));
+    }
+    // Rule 16: the restart's recovery points, before any call (`World::crash`'s
+    // order), each tree's observed on its own.
+    for t in w.live_trees() {
+        w.recover(t);
+        gitledger::observe(w)?;
     }
     dropped(w, n, expect)?;
     o.reload(w);
@@ -1998,6 +2055,712 @@ fn rounds_as(
     }
     tally_run(w, tally);
     Ok(())
+}
+
+/// The names the groups generator calls on: both groups' members, a `-shm` and a
+/// super-journal (`-mj1`). Renames and links across forms name a tracked file
+/// (`a`, `x`) where they make them.
+const MEMBER_NAMES: [&str; 8] = [
+    "q.db",
+    "q.db-wal",
+    "q.db-journal",
+    "q.db-shm",
+    "q.db-mj1",
+    "r.db",
+    "r.db-wal",
+    "r.db-journal",
+];
+
+/// The tree a client's member calls go to.
+fn tree_of_client(c: &Client) -> TreeId {
+    match c {
+        Client::Root(_) => TreeId::ROOT,
+        Client::Fork(f) | Client::Outside(f) => *f,
+    }
+}
+
+/// The second generator (rule 16, MODEL.md): database groups on the root and its
+/// forks (nested ones included), each call one step and checked: member opens
+/// (`O_CREAT`), writes at any offset (holes included), truncates (to nothing
+/// included), fsyncs, closes, unlinks, renames between members and across forms
+/// (`EXDEV`), links (`EXDEV`), a tracked file's rename onto a member's name
+/// (`EXDEV`); whole SQLite transactions in rollback mode (`delete`, `truncate`,
+/// `persist`, EXCLUSIVE locking, `synchronous=FULL`'s zeroed header first, a hot
+/// journal rolled back at open), some cut by a crash or a fork's step while the
+/// journal is in use, and in WAL mode (a commit, a checkpoint); tracked files' saves
+/// between them; queue steps, so points land, lose and sync and takes wait for a
+/// group's open member; client deaths, and crashes with their recovery points.
+/// Writes stop, every open closes, the queues drain, every fork ends and converges.
+fn groups(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, String)> {
+    gitledger::enable(true);
+    gitledger::observe(w).map_err(|e| (0, e))?;
+    let mut k = Calls::new(seed);
+    // Each rollback transaction's call that should end its journal's use, by
+    // its mode: the tally counts it only if that call is a leaving call and
+    // made a point.
+    let mut leaving: Vec<(Txn, usize)> = Vec::new();
+    let last_call = |w: &Checked| w.group_calls().len() - 1;
+    k.o.reload(w);
+    for step in 0..STEPS {
+        let e = |e| (step, e);
+        let mut clients: Vec<Client> = k.root_clients.iter().cloned().map(Client::Root).collect();
+        clients.extend(live_clients(w).into_iter().map(Client::Fork));
+        let opens: Vec<u32> = w.member_opens().map(|o| o.id).collect();
+        let name = MEMBER_NAMES[k.rng.below(MEMBER_NAMES.len())];
+        let c = k.rng.pick(&clients).expect("the root's clients");
+        match k.rng.below(24) {
+            0 => {
+                let forks = live_clients(w);
+                if forks.len() < 4 {
+                    let upstream = match k.rng.pick(&forks) {
+                        Some(f) if k.rng.below(3) == 0 => {
+                            tally.nested += 1;
+                            f
+                        }
+                        _ => TreeId::ROOT,
+                    };
+                    w.create_fork(upstream);
+                    k.o.reload(w);
+                    tally.forks += 1;
+                }
+            }
+            1 | 2 => {
+                w.open_member(&c, name);
+            }
+            3..=6 => {
+                if let Some(h) = k.rng.pick(&opens) {
+                    // Now and then a run of bytes, so `POINT_AFTER` is reached.
+                    let n = if k.rng.below(5) == 0 {
+                        agentfs_model::groups::POINT_AFTER
+                    } else {
+                        4
+                    };
+                    let bytes = k.rng.raw(n);
+                    let at = k.rng.below(10);
+                    w.member_write(h, at, bytes.as_bytes());
+                }
+            }
+            7 => {
+                if let Some(h) = k.rng.pick(&opens) {
+                    let len = if k.rng.below(3) == 0 {
+                        0
+                    } else {
+                        k.rng.below(8)
+                    };
+                    w.member_truncate(h, len);
+                }
+            }
+            8 | 9 => {
+                if let Some(h) = k.rng.pick(&opens) {
+                    w.member_fsync(h);
+                }
+            }
+            10 | 11 => {
+                if let Some(h) = k.rng.pick(&opens) {
+                    w.close_member(h);
+                }
+            }
+            12 => w.unlink_member(&c, name),
+            13 => {
+                let to = match k.rng.below(4) {
+                    0 => "a",
+                    _ => MEMBER_NAMES[k.rng.below(MEMBER_NAMES.len())],
+                };
+                if to != name {
+                    tally.exdevs += usize::from(w.rename_member(&c, name, to).is_err());
+                }
+                // A tracked file's rename onto a member's name: across forms.
+                let f = FILES[k.rng.below(FILES.len())];
+                if k.rng.below(4) == 0
+                    && let Some(p) = w.client_path(&c, f)
+                {
+                    w.rename(&c, &p, name);
+                    tally.exdevs += 1;
+                }
+            }
+            14 if k.rng.below(3) == 0 => {
+                let to = if k.rng.below(2) == 0 { "x" } else { "q.db-wal" };
+                tally.exdevs += usize::from(w.link(&c, name, to).is_err());
+            }
+            15 => {
+                // One SQLite transaction in rollback mode, checked after every
+                // call: its journal mode (`delete`, `truncate`, `persist`,
+                // EXCLUSIVE locking, `delete` at `synchronous=FULL` with the
+                // header's magic zeroed first, or a hot journal rolled back at
+                // the next open), and sometimes a crash or a fork's step while the
+                // journal is in use.
+                let g = if k.rng.below(2) == 0 { "q.db" } else { "r.db" };
+                let jn = format!("{g}-journal");
+                let mode = k.rng.below(6);
+                let cut = k.rng.below(6);
+                let db = w.open_member(&c, g);
+                let j = w.open_member(&c, &jn);
+                checkg(w, &mut k.o).map_err(e)?;
+                let old = k.rng.raw(3);
+                let at = k.rng.below(4);
+                let header = |w: &mut Checked, k: &mut Calls| {
+                    if mode == 4 {
+                        w.member_write(j, 0, b"\0\0");
+                        w.member_write(j, 2, old.as_bytes());
+                        w.member_fsync(j);
+                        checkg(w, &mut k.o)?;
+                        w.member_write(j, 0, b"JJ");
+                    } else {
+                        w.member_write(j, 0, old.as_bytes());
+                    }
+                    w.member_fsync(j);
+                    checkg(w, &mut k.o)?;
+                    let new = k.rng.raw(3);
+                    w.member_write(db, at, new.as_bytes());
+                    w.member_fsync(db);
+                    checkg(w, &mut k.o)
+                };
+                header(w, &mut k).map_err(e)?;
+                if mode == 5 || cut == 0 {
+                    tally.crashes += 1;
+                    crash_checked(w, &mut k.o, None).map_err(e)?;
+                    if mode == 5 {
+                        // The next open finds the journal hot: SQLite plays it
+                        // back into the database, then deletes it.
+                        let db = w.open_member(&c, g);
+                        checkg(w, &mut k.o).map_err(e)?;
+                        if let Some(back) = w.member_bytes(tree_of_client(&c), &jn) {
+                            w.member_write(db, at, &back[..back.len().min(3)]);
+                        }
+                        w.member_fsync(db);
+                        w.unlink_member(&c, &jn);
+                        leaving.push((Txn::Delete, last_call(w)));
+                        checkg(w, &mut k.o).map_err(e)?;
+                        w.close_member(db);
+                    }
+                } else {
+                    if cut == 1 && live_clients(w).len() < 4 {
+                        w.create_fork(tree_of_client(&c));
+                        k.o.reload(w);
+                        tally.forks += 1;
+                        tally.fork_steps_in_use += 1;
+                        checkg(w, &mut k.o).map_err(e)?;
+                    }
+                    match mode {
+                        1 => {
+                            w.member_truncate(j, 0);
+                            leaving.push((Txn::Truncate, last_call(w)));
+                            w.close_member(j);
+                        }
+                        2 => {
+                            w.member_write(j, 0, b"\0");
+                            leaving.push((Txn::Persist, last_call(w)));
+                            w.close_member(j);
+                        }
+                        3 => {
+                            // EXCLUSIVE locking: the journal kept, its header
+                            // zeroed at each commit, deleted at the close.
+                            w.member_write(j, 0, b"\0");
+                            leaving.push((Txn::Exclusive, last_call(w)));
+                            checkg(w, &mut k.o).map_err(e)?;
+                            header(w, &mut k).map_err(e)?;
+                            w.member_write(j, 0, b"\0");
+                            leaving.push((Txn::Exclusive, last_call(w)));
+                            checkg(w, &mut k.o).map_err(e)?;
+                            w.close_member(j);
+                            w.unlink_member(&c, &jn);
+                        }
+                        _ => {
+                            w.close_member(j);
+                            w.unlink_member(&c, &jn);
+                            leaving.push((Txn::Delete, last_call(w)));
+                        }
+                    }
+                    checkg(w, &mut k.o).map_err(e)?;
+                    if k.rng.below(2) == 0 {
+                        w.close_member(db);
+                    }
+                }
+            }
+            16 => {
+                // One commit in WAL mode, sometimes a checkpoint after it, the
+                // database left open half the time.
+                let g = if k.rng.below(2) == 0 { "q.db" } else { "r.db" };
+                let db = w.open_member(&c, g);
+                let wal = w.open_member(&c, &format!("{g}-wal"));
+                let frame = k.rng.raw(4);
+                let at = k.rng.below(6);
+                w.member_write(wal, at, frame.as_bytes());
+                w.member_fsync(wal);
+                checkg(w, &mut k.o).map_err(e)?;
+                if k.rng.below(2) == 0 {
+                    let page = k.rng.raw(3);
+                    w.member_write(db, 0, page.as_bytes());
+                    w.member_fsync(db);
+                    checkg(w, &mut k.o).map_err(e)?;
+                }
+                w.close_member(wal);
+                if k.rng.below(2) == 0 {
+                    w.close_member(db);
+                }
+            }
+            17 | 18 => {
+                let f = FILES[k.rng.below(FILES.len())];
+                if let Some(p) = w.client_path(&c, f) {
+                    let slot = k.rng.below(HOT_SLOTS);
+                    k.save(w, &c, &p, slot, tally).map_err(e)?;
+                }
+            }
+            19 if k.rng.below(3) == 0 => {
+                tally.crashes += 1;
+                crash_checked(w, &mut k.o, None).map_err(e)?;
+            }
+            20 if k.rng.below(3) == 0 => {
+                if k.rng.below(2) == 0 {
+                    let i = k.rng.below(k.root_clients.len());
+                    end_checked(w, &mut k.o, &Client::Root(k.root_clients[i].clone()))
+                        .map_err(e)?;
+                    tally.root_deaths += 1;
+                    k.root_clients[i] = format!("m{}", k.next_root_client);
+                    k.next_root_client += 1;
+                } else if let Some(f) = k.rng.pick(&live_clients(w)) {
+                    end_checked(w, &mut k.o, &Client::Fork(f)).map_err(e)?;
+                }
+            }
+            _ => {
+                if let Some(s) = k.rng.pick(&pending_of(w, EVERYTHING)) {
+                    take(w, &mut k.o, &s, tally).map_err(e)?;
+                    let waits_on_a_group = w
+                        .waits()
+                        .values()
+                        .flat_map(|m| m.values())
+                        .any(|x| x.files.iter().any(|f| f.starts_with("group:")));
+                    tally.group_waits += usize::from(waits_on_a_group);
+                    let by_key_alone = w.waits().values().flat_map(|m| m.values()).any(|x| {
+                        !x.files.is_empty() && x.files.iter().all(|f| f.starts_with("group:"))
+                    });
+                    tally.group_waits_by_key_alone += usize::from(by_key_alone);
+                }
+            }
+        }
+        checkg(w, &mut k.o).map_err(e)?;
+    }
+    // Writes stop: every member closes (each group's last close a point), the
+    // queues drain, every fork ends and converges.
+    let opens: Vec<u32> = w.member_opens().map(|o| o.id).collect();
+    for h in opens {
+        w.close_member(h);
+        checkg(w, &mut k.o).map_err(|e| (STEPS, e))?;
+    }
+    drain(w, &mut k.o, tally, STEPS, EVERYTHING)?;
+    for f in live_clients(w) {
+        end_checked(w, &mut k.o, &Client::Fork(f)).map_err(|e| (STEPS + 1, e))?;
+    }
+    drain(w, &mut k.o, tally, STEPS + 1, EVERYTHING)?;
+    if gitledger::takes() != w.landings.len() {
+        return Err((
+            STEPS + 1,
+            format!(
+                "ledger: git showed {} takes, the model recorded {}",
+                gitledger::takes(),
+                w.landings.len()
+            ),
+        ));
+    }
+    tally_groups(w, &leaving, tally);
+    Ok(())
+}
+
+/// A rollback transaction's journal mode, as the groups generator made it.
+#[derive(Clone, Copy, Debug)]
+enum Txn {
+    Delete,
+    Truncate,
+    Persist,
+    Exclusive,
+}
+
+/// What a finished groups run met, read from git and the calls as made.
+/// `leaving`: each rollback transaction's call that should end its journal's
+/// use, counted by its mode only where it did (an unlink of the `-journal`, a
+/// cut to nothing, or a write leaving its first byte zero) and made a point.
+fn tally_groups(w: &World, leaving: &[(Txn, usize)], tally: &mut Tally) {
+    use agentfs_model::groups::{self, Call};
+    let point = |c: &str| {
+        let cause = git(
+            w.repo(),
+            &[
+                "log",
+                "-1",
+                "--format=%(trailers:key=Agentfs-Cause,valueonly,separator=)",
+                c,
+            ],
+        );
+        cause == "Point"
+    };
+    let opened = |id: &u32| {
+        w.group_calls().iter().find_map(|m| match &m.call {
+            Call::Open {
+                id: o,
+                writer,
+                path,
+                ..
+            } if o == id => Some((writer.clone(), path.clone())),
+            _ => None,
+        })
+    };
+    for made in w.group_calls() {
+        let caller = match &made.call {
+            Call::Open { writer, .. }
+            | Call::Unlink { writer, .. }
+            | Call::Rename { writer, .. } => Some(writer.clone()),
+            Call::Write { id, .. } | Call::Truncate { id, .. } => opened(id).map(|o| o.0),
+            _ => None,
+        };
+        for m in &w.moves()[made.moves.0..made.moves.1] {
+            if !point(&m.to) {
+                continue;
+            }
+            tally.points += 1;
+            let writer = w.writer_of_commit(&m.to);
+            let other = caller.as_ref().is_some_and(|c| *c != writer);
+            tally.writer_points += usize::from(other);
+            let before = m
+                .from
+                .as_deref()
+                .map(|c| w.group_raw(c))
+                .unwrap_or_default();
+            let gs = groups::changed(&before, &w.group_raw(&m.to)).len();
+            let after = w.group_raw(&m.to);
+            let holds = |suffix: &str| {
+                groups::changed(&before, &after).iter().any(|g| {
+                    groups::Point::read(&after, g)
+                        .is_some_and(|p| p.members.contains_key(&format!("{g}{suffix}")))
+                })
+            };
+            match &made.call {
+                Call::Recover { tree } => {
+                    tally.recovery_points += 1;
+                    tally.fork_recovery_points += usize::from(*tree != TreeId::ROOT);
+                    tally.crashes_in_use += usize::from(holds("-journal"));
+                }
+                Call::Fsync { id } if !other => match opened(id).map(|o| o.1) {
+                    Some(p) if p.ends_with("-wal") => tally.wal_commits += 1,
+                    Some(p) if groups::of(&p).is_some_and(|(g, _)| g == p) && holds("-wal") => {
+                        tally.wal_checkpoints += 1;
+                    }
+                    _ => {}
+                },
+                Call::Fork { .. } => tally.fork_points += 1,
+                Call::Unlink { path, .. } if !other && path.ends_with("-journal") => {
+                    tally.unlink_points += 1;
+                }
+                Call::Truncate { len: 0, .. } if !other => tally.cut_points += 1,
+                Call::Write { at: 0, bytes, .. } if !other && bytes.first() == Some(&0) => {
+                    tally.zero_points += 1;
+                }
+                Call::Write { .. } if !other => tally.point_after_points += 1,
+                Call::Close { .. } => tally.last_close_points += 1,
+                Call::Rename { .. } if !other => {
+                    tally.rename_points += 1;
+                    tally.cross_group_renames += usize::from(gs == 2);
+                }
+                _ => {}
+            }
+        }
+    }
+    let pointed = |made: &groups::Made| {
+        w.moves()[made.moves.0..made.moves.1]
+            .iter()
+            .any(|m| point(&m.to))
+    };
+    for (txn, i) in leaving {
+        let made = &w.group_calls()[*i];
+        let left = match (txn, &made.call) {
+            (Txn::Delete, Call::Unlink { path, .. }) => path.ends_with("-journal"),
+            (Txn::Truncate, Call::Truncate { len: 0, .. }) => true,
+            (Txn::Persist | Txn::Exclusive, Call::Write { at: 0, bytes, .. }) => {
+                bytes.first() == Some(&0)
+            }
+            _ => false,
+        };
+        if !left || !pointed(made) {
+            continue;
+        }
+        match txn {
+            Txn::Delete => tally.rollback_txns_delete += 1,
+            Txn::Truncate => tally.rollback_txns_truncate += 1,
+            Txn::Persist => tally.rollback_txns_persist += 1,
+            Txn::Exclusive => tally.rollback_txns_exclusive += 1,
+        }
+    }
+    tally.group_collisions += w.collisions.iter().filter(|c| c.by == By::Group).count();
+}
+
+/// Rule 16: every invariant, G1 to G8 among them, on the groups generator, with
+/// the floors its tally must meet across the regression seeds or the sweep.
+#[test]
+fn random_interleavings_groups() {
+    let seeds = seeds_of("groups", SEEDS);
+    let mut tally = Tally::default();
+    let failures: Vec<String> = seeds
+        .iter()
+        .filter_map(|seed| run_seed_of(groups, *seed, Policies::default(), &mut tally).err())
+        .collect();
+    eprintln!("groups, {} seeds: {tally:?}", seeds.len());
+    assert!(
+        failures.is_empty(),
+        "{} of {} seeds failed:\n\n{}",
+        failures.len(),
+        seeds.len(),
+        failures.join("\n\n")
+    );
+    if floors_apply(SEEDS) {
+        assert!(
+            tally.points > 0
+                && tally.writer_points > 0
+                && tally.recovery_points > 0
+                && tally.fork_recovery_points > 0
+                && tally.fork_points > 0
+                && tally.unlink_points > 0
+                && tally.cut_points > 0
+                && tally.zero_points > 0
+                && tally.point_after_points > 0
+                && tally.last_close_points > 0
+                && tally.rename_points > 0
+                && tally.cross_group_renames > 0
+                && tally.rollback_txns_delete > 0
+                && tally.rollback_txns_truncate > 0
+                && tally.rollback_txns_persist > 0
+                && tally.rollback_txns_exclusive > 0
+                && tally.wal_commits > 0
+                && tally.wal_checkpoints > 0
+                && tally.crashes_in_use > 0
+                && tally.fork_steps_in_use > 0
+                && tally.group_collisions > 0
+                && tally.group_waits > 0
+                && tally.group_waits_by_key_alone > 0
+                && tally.exdevs > 0,
+            "rule 16 not met in {} seeds: {tally:?}",
+            seeds.len()
+        );
+    }
+}
+
+/// The nested repository the nested generator's root makes first.
+const NESTED_DIRS: [&str; 6] = [
+    "r",
+    "r/.git",
+    "r/.git/objects",
+    "r/.git/objects/ab",
+    "r/.git/refs",
+    "r/.git/refs/heads",
+];
+
+/// The object names a nested run writes or moves a file to.
+const OBJECTS: [&str; 3] = ["cd", "ef", "01"];
+
+/// The file identity at `p` in `c`'s view.
+fn file_at(w: &World, c: &Client, p: &str) -> Option<&'static str> {
+    PATHS
+        .into_iter()
+        .find(|f| w.client_path(c, f).as_deref() == Some(p))
+}
+
+/// `c`'s live paths that `keep` holds.
+fn paths_of(w: &World, c: &Client, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    PATHS
+        .iter()
+        .filter_map(|f| w.client_path(c, f))
+        .filter(|p| keep(p))
+        .collect()
+}
+
+impl Calls {
+    /// A file git writes through a temporary name, as `c`: create `tmp`, write,
+    /// close, then rename it to `to` (over the file there, if `over`). An object
+    /// that is there already is not written again: git unlinks its temporary
+    /// file. Each create takes an unborn identity; none left: nothing.
+    fn git_write(
+        &mut self,
+        w: &mut World,
+        c: &Client,
+        tmp: &str,
+        to: &str,
+        over: bool,
+        tally: &mut Tally,
+    ) -> Result<bool, String> {
+        if self.creates >= UNBORN.len() || file_at(w, c, tmp).is_some() {
+            return Ok(false);
+        }
+        let Some(h) = w.create(c, tmp) else {
+            return Ok(false);
+        };
+        self.creates += 1;
+        tally.creates += 1;
+        self.o.opened(w, h);
+        self.o.check(w)?;
+        let text = self.text(tally);
+        self.o.write(w, h, Write::Append(format!("{text}\n")));
+        close_checked(w, &mut self.o, h, tally)?;
+        if over || file_at(w, c, to).is_none() {
+            self.o.path_call(w, c, tmp, Some(to))?;
+            Ok(true)
+        } else {
+            tally.unlinks += 1;
+            self.o.path_call(w, c, tmp, None)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Git's own calls on a nested repository (MODEL.md, rule 17), in phase 1's
+/// scope: the root makes the repository's directories, then the root's clients
+/// and forks of the root write objects through `tmp_obj_*` and refs and the
+/// index through their `.lock`, rewrite the index and refs in place, delete
+/// objects as `git gc` does and save any file, among queue steps. A run makes three creates at most (the unborn
+/// identities). Its own generator, so the other runs' draws do not change.
+fn nested(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, String)> {
+    gitledger::enable(true);
+    gitledger::observe(w).map_err(|e| (0, e))?;
+    let mut k = Calls::new(seed);
+    let m1 = Client::Root(k.root_clients[0].clone());
+    for d in NESTED_DIRS {
+        w.mkdir(&m1, d, Meta::dir(0o755, 0, 0));
+    }
+    k.o.reload(w);
+    checkg(w, &mut k.o).map_err(|e| (0, e))?;
+    for step in 0..STEPS {
+        let e = |e| (step, e);
+        let mut clients: Vec<Client> = k.root_clients.iter().cloned().map(Client::Root).collect();
+        clients.extend(live_clients(w).into_iter().map(Client::Fork));
+        let c = k.rng.pick(&clients).expect("the root's clients");
+        let slot = k.rng.below(HOT_SLOTS);
+        match k.rng.below(16) {
+            0 => {
+                if live_clients(w).len() < 3 {
+                    w.create_fork(TreeId::ROOT);
+                    k.o.reload(w);
+                    tally.forks += 1;
+                }
+            }
+            1 => {
+                let tmp = format!("r/.git/objects/ab/tmp_obj_{}", k.next_name);
+                k.next_name += 1;
+                let obj = OBJECTS[k.rng.below(OBJECTS.len())];
+                let to = format!("r/.git/objects/ab/{obj}");
+                tally.git_objects +=
+                    usize::from(k.git_write(w, &c, &tmp, &to, false, tally).map_err(e)?);
+            }
+            2 => {
+                let to = "r/.git/refs/heads/main".to_string();
+                tally.git_refs += usize::from(
+                    k.git_write(w, &c, &format!("{to}.lock"), &to, true, tally)
+                        .map_err(e)?,
+                );
+            }
+            3 => {
+                let to = "r/.git/index";
+                tally.git_index_swaps += usize::from(
+                    k.git_write(w, &c, &format!("{to}.lock"), to, true, tally)
+                        .map_err(e)?,
+                );
+            }
+            4 | 5 => {
+                // The index or a ref rewritten in place.
+                let at = paths_of(w, &c, |p| {
+                    p.starts_with("r/.git/") && !p.starts_with("r/.git/objects/")
+                });
+                if let Some(p) = k.rng.pick(&at) {
+                    let h = w.open_trunc(&c, &p);
+                    k.o.calls.insert(h, vec![Write::Truncate(0)]);
+                    k.o.opened(w, h);
+                    let t = k.text(tally);
+                    k.o.write(w, h, Write::Append(format!("{t}\n")));
+                    close_checked(w, &mut k.o, h, tally).map_err(e)?;
+                    tally.git_rewrites += 1;
+                }
+            }
+            6 | 7 => {
+                let objects = paths_of(w, &c, |p| p.starts_with("r/.git/objects/"));
+                if let Some(p) = k.rng.pick(&objects) {
+                    tally.git_gc_deletes += 1;
+                    k.o.path_call(w, &c, &p, None).map_err(e)?;
+                }
+            }
+            8..=10 => {
+                let all = paths_of(w, &c, |_| true);
+                if let Some(p) = k.rng.pick(&all) {
+                    k.save(w, &c, &p, slot, tally).map_err(e)?;
+                }
+            }
+            _ => {
+                if let Some(s) = k.rng.pick(&pending_of(w, PHASE_1)) {
+                    take(w, &mut k.o, &s, tally).map_err(e)?;
+                }
+            }
+        }
+        checkg(w, &mut k.o).map_err(e)?;
+    }
+    drain(w, &mut k.o, tally, STEPS, PHASE_1)?;
+    // Converged, a fork still has its own object deletes (R17.3).
+    let root = w.head(TreeId::ROOT);
+    for f in live_clients(w) {
+        let head = w.head(f);
+        tally.git_kept_deletes += PATHS
+            .iter()
+            .filter(|p| {
+                let (up, own) = (w.file(&root, p), w.file(&head, p));
+                up.path().is_some_and(|x| x.starts_with("r/.git/objects/"))
+                    && !own.name.live()
+                    && own.name.id != **p
+            })
+            .count();
+    }
+    for f in live_clients(w) {
+        end_checked(w, &mut k.o, &Client::Fork(f)).map_err(|e| (STEPS + 1, e))?;
+    }
+    drain(w, &mut k.o, tally, STEPS + 1, PHASE_1)?;
+    if gitledger::takes() != w.landings.len() {
+        return Err((
+            STEPS + 1,
+            format!(
+                "ledger: git showed {} takes, the model recorded {}",
+                gitledger::takes(),
+                w.landings.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Git's calls on a nested repository ([`nested`]) at the `nested` line's
+/// seeds, every invariant on: a delete under `objects/` and a lock never
+/// cross, a file inside the `.git` is kept whole.
+#[test]
+fn random_interleavings_nested() {
+    let seeds = seeds_of("nested", SEEDS);
+    let mut tally = Tally::default();
+    let failures: Vec<String> = seeds
+        .iter()
+        .filter_map(|seed| run_seed_of(nested, *seed, Policies::default(), &mut tally).err())
+        .collect();
+    eprintln!("nested, {} seeds: {tally:?}", seeds.len());
+    assert!(
+        failures.is_empty(),
+        "{} of {} seeds failed:\n\n{}",
+        failures.len(),
+        seeds.len(),
+        failures.join("\n\n")
+    );
+    if floors_apply(SEEDS) {
+        assert!(
+            tally.forks > 0
+                && tally.git_objects > 0
+                && tally.git_refs > 0
+                && tally.git_index_swaps > 0
+                && tally.git_rewrites > 0
+                && tally.git_gc_deletes > 0
+                && tally.git_kept_deletes > 0,
+            "rule 17 not met in {} seeds: {tally:?}",
+            seeds.len()
+        );
+    }
 }
 
 /// Rounds of [`rounds`].

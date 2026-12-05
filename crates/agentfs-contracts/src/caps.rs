@@ -31,6 +31,10 @@ pub enum LaunchScope {
     Root,
     /// Only forks it created; never the root, the volume or another's fork.
     ForksItCreates,
+    /// The integrator's ([`IntegratorCap`], its one user): the forks it
+    /// created, and a client on the root (a restore's write, on a stopped
+    /// volume); never the volume or another's fork.
+    Integrator,
 }
 
 /// A launcher's capability. Until view profiles are built every launcher's
@@ -52,6 +56,38 @@ impl LaunchCap {
 
     pub fn may(&self) -> LaunchScope {
         self.may
+    }
+}
+
+/// The integrator launcher's capability (launcher `integrator`): the
+/// launcher of every integrator's client, a restore's, a revert's and a
+/// patch's, minted by the composition root beside its own launcher's
+/// (docs/library/service.md). Only it may create a keyed fork at a commit
+/// ([`crate::trees::Trees::create_at`]), so no view's launcher can make one.
+/// Its launcher's scope is [`LaunchScope::Integrator`]: its clients attach
+/// on the forks it created and on the root (a restore's writer), never on
+/// another launcher's fork, and it never stages or unstages the volume.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IntegratorCap {
+    launch: LaunchCap,
+}
+
+impl IntegratorCap {
+    /// The integrator's launcher id; no other launcher may take it (the
+    /// `agentfs host --launcher` flag refuses it).
+    pub const LAUNCHER: &'static str = "integrator";
+
+    pub fn mint(minter: &Minter) -> Self {
+        let launcher = LauncherId::parse(Self::LAUNCHER)
+            .expect("`integrator` is a safe launcher name (LauncherId::parse's rule)");
+        Self {
+            launch: LaunchCap::mint(minter, launcher, LaunchScope::Integrator),
+        }
+    }
+
+    /// As a launcher: what its clients attach, detach and end keyed forks with.
+    pub fn launch(&self) -> &LaunchCap {
+        &self.launch
     }
 }
 

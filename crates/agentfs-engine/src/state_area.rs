@@ -181,4 +181,8 @@ impl QueueFacts for TreeStateArea {
     fn queued(&self) -> Result<Vec<TreeId>, StoreError> {
         self.store().ok_or(StoreError::Stopped)?.queued()
     }
+
+    fn failing(&self) -> Result<Vec<TreeId>, StoreError> {
+        self.store().ok_or(StoreError::Stopped)?.failing()
+    }
 }

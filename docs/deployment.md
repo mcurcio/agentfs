@@ -222,8 +222,8 @@ mount point: a view over one is refused. At a stop the sidecar gives each
 remote one last push within `--push-grace` (5 s).
 
 **What is not built yet.** Tree volumes do not build push alarms, push
-intervals and limits, the patch queue or LFS yet. A key of one of them
-(`agentfs.pushInterval`, `agentfs.patch*`, `lfs.*`, ...) does nothing, and
+intervals and limits, landing approvals or LFS yet. A key of one of them
+(`agentfs.pushInterval`, `agentfs.patchAccept = approval`, `lfs.*`, ...) does nothing, and
 a mirrored remote's `url` is logged because its failures are not alarmed:
 the sidecar serves anyway, and logs each such key at every boot, one line
 per key:
@@ -231,13 +231,13 @@ per key:
 ```text
 not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
 not built: agentfs.pushinterval (push): tree volumes do not build this push setting: a mirrored remote is pushed to without it, and a left-out remote's url pushes nothing
-not built: agentfs.patchremote (patches): queued patches are not applied
+not built: agentfs.patchaccept (patches): tree volumes do not build this patch setting: the queue runs without it, and a patch an approval or a command would accept is held not_judged
 ```
 
 and exports the `agentfs.not_built` gauge, by `capability`
 ([telemetry](telemetry.md)); the `AgentfsNotBuilt` alert fires on it
-(below). `agentfs.nested = exclude` is built and not listed: nested
-repositories stay out of history.
+(below). `agentfs.nested` is deleted on tree volumes: a config that sets
+it refuses the mount, naming the key; nested repositories are recorded.
 
 **Rules.** The ConfigMap keys `exclude` and `attributes` are mounted
 read-only over `/data/state/history.git/info/exclude` and
@@ -313,10 +313,13 @@ A commit keeps a file's bytes at `files/<aa>/<bb>/<path>`, where `aa` and
 ([what a commit holds](trees.md#what-a-commit-holds)), so `git log --
 files/<aa>/<bb>/<path>` is one file's history.
 
-**Not built on tree volumes yet:** `status`, `push`, `restore`, `revert`,
-`flush` and the other commands of the recording engine refuse a tree
-volume with a message naming what is not built. Undo is reading the old
-bytes from history and writing them back through the mount.
+**Not built on tree volumes yet:** `status`, `push`, `flush` and the other
+commands of the recording engine refuse a tree volume with a message naming
+what is not built. Undo is `agentfs restore` or `agentfs revert` with the
+sidecar stopped, in a one-off Job on the same claim
+([recovery](runbooks/recovery-and-undo.md#2-stop-the-volume) gives its
+shape), never beside the running sidecar, which holds the volume (exit
+75).
 
 - **Upgrading agentfs:** change the image tag; the rollout (Recreate)
   stops the old pod, whose sidecar drains, and the new pod mounts the
@@ -349,8 +352,8 @@ The CSI Helm chart installs the same `PrometheusRule` with
 `alerts.enabled=true` (off by default; [helm.md](helm.md#3-values)).
 
 For the sidecar, alert on `AgentfsNotBuilt` and `AgentfsHistoryUnverified`:
-the sidecar's mount exports `agentfs.not_built`, `agentfs.history.unverified`
-and the count of failed exports, as each CSI volume's `agentfs host` does
+the sidecar's mount exports `agentfs.not_built`, `agentfs.history.unverified`,
+`agentfs.takes.failing` and the count of failed exports, as each CSI volume's `agentfs host` does
 ([csi.md](csi.md#9-operations)). The other rules are on the recording
 engine's metrics, which no launcher emits any more.
 
@@ -358,6 +361,7 @@ engine's metrics, which no launcher emits any more.
 |---|---|---|
 | `AgentfsNotBuilt` | warning | a tree volume's operator settings name a key whose capability is not built yet (`agentfs.not_built`), for as long as the key stays |
 | `AgentfsHistoryUnverified` | warning | a tree volume's history has commits flagged `Agentfs-Unverified` that no later check has verified or acknowledged (`agentfs.history.unverified`, read at each start; [trees](trees.md#when-history-cannot-check-a-save)) |
+| `AgentfsTakeFailing` | critical | a tree volume's queue take has failed for 5 minutes (`agentfs.takes.failing`): later fork changes wait behind it, and a stop leaves its entries queued for the next start ([trees](trees.md#takes)) |
 | `AgentfsTelemetryExportFailing` | warning | a telemetry export failed in the last 15 minutes |
 | `AgentfsRecordFailed` | critical | a record failed in the last 10 minutes (`agentfs.record.failures`) |
 | `AgentfsCommitsFailing` | critical | commits failed in every 5 minutes for 10 minutes while the journal holds records |
@@ -368,7 +372,6 @@ engine's metrics, which no launcher emits any more.
 | `AgentfsPushDiverged` | critical | a remote has diverged |
 | `AgentfsRemoteMisconfigured` | warning | a remote section is invalid, so never pushed |
 | `AgentfsPatchQueueBlocked` | warning | the patch queue is blocked |
-| `AgentfsWorktreeHeuristic` | info | a worktree's gitdir was found by the suffix heuristic in the last hour |
 
 The thresholds and windows are examples. Logged alarms (the sidecar's
 `tree HistoryBuildFailed`, `tree HistoryLagging`, ...) need a log-based
@@ -555,9 +558,10 @@ it, into that namespace.
 
 ## 10. Hermes
 
-Hermes is an example consumer: an agent whose definitions (skills,
-persona, profiles) are worth recording, next to state that is not
-(secrets, databases, sessions, logs, checkpoints).
+Hermes is an example consumer: an agent that edits its own definitions
+(skills, persona, profiles) and settings, and keeps its sessions,
+databases, logs and checkpoints beside them. The example records every
+file in Hermes' home.
 
 ### What is recorded
 
@@ -565,23 +569,63 @@ The operator files are in [`deploy/examples/hermes`](../deploy/examples/hermes).
 The rule files become `/data/state/history.git/info/exclude` and
 `info/attributes`:
 
-- [`exclude`](../deploy/examples/hermes/exclude) is an allowlist: every
-  new path at the top of Hermes' home is excluded except `skills/`,
-  `SOUL.md`, `config.yaml` and `profiles/`; inside each profile, only
-  `SOUL.md`, `config.yaml`, `profile.yaml` and `skills/`.
-- [`attributes`](../deploy/examples/hermes/attributes) marks secrets
-  (`.env`, `auth.json`), databases (`*.db`, `*.sqlite*` and their
-  journals), `sessions/`, `logs/` and `checkpoints/` `-agentfs`
-  everywhere: never recorded, and a tracked path they mark leaves history
-  when the volume opens. Upstream Hermes v0.22.5 keeps its sessions in
-  `state.db`, not `sessions/`; both are covered.
+- [`exclude`](../deploy/examples/hermes/exclude) excludes nothing. It holds
+  only comments, so that it replaces the sidecar's default `exclude`, whose
+  `*.log` and `tmp/` would leave Hermes' logs out.
+- [`attributes`](../deploy/examples/hermes/attributes) makes each SQLite
+  database (`*.db`, `*.sqlite` and `*.sqlite3`: `state.db` and
+  `response_store.db` among them) a database group
+  (`agentfs.commit=fsync agentfs.group=sqlite`): the database and its
+  journals are recorded whole at each of its commits, one point a
+  transaction in Hermes' `delete` journal mode
+  ([members and points](trees.md#members-and-points)). Its lines take each
+  database's `-shm` into the group too, so it is never recorded: SQLite
+  rebuilds it. Its `checkpoints/** binary` line keeps each file of Hermes'
+  checkpoints (bare git repositories) whole, never merged by lines.
 - [`config`](../deploy/examples/hermes/config), the operator settings,
-  keeps nested repositories out (`nested = exclude`, built), and names a
-  remote and a patch source (`patchRemote`), which the sidecar logs as not
-  built at every boot.
+  names a remote and a patch source (`patchRemote`): each boot fetches
+  the patches iac queued there and lands them before Hermes sees its
+  files ([patches](patches.md)).
 
-What the rules leave out stays in the volume, in its untracked area:
-Hermes reads and writes it like any other file. `crates/agentfs-cli/tests/cli/deploy_examples.rs`
+So every file in Hermes' home is recorded and pushed to every remote the
+volume pushes to: its skills, persona, profiles and settings; its `.env`
+and `auth.json` (its API keys and login tokens), at the top of its home,
+in each profile and under `skills/`; its sessions (upstream Hermes v0.22.5
+keeps the conversations, tool output included, in `state.db`) and its
+stored responses (`response_store.db`); its logs, memories, cron jobs and
+checkpoints (bare git repositories under `checkpoints/`, each file kept
+whole); the tool containers' homes under `sandboxes/`; and a nested
+repository (a skill cloned with git), its `.git` kept whole
+([rules](trees.md#rules-and-the-untracked-area)). One thing stays in the
+volume's untracked area, never in history: a database's `-shm`.
+
+To keep something out, mark it `-agentfs` in `info/attributes`. For
+example, Hermes' secrets and its logs:
+
+```gitattributes
+.env -agentfs
+**/.env -agentfs
+auth.json -agentfs
+**/auth.json -agentfs
+logs/** -agentfs
+**/logs/** -agentfs
+```
+
+A file these lines mark that is already in history leaves it when the
+volume next opens; removing it from the remotes' past commits is a
+[history rewrite](runbooks/history-rewrite.md).
+
+Every file Hermes writes is a save in history, so history grows with
+Hermes' logs and checkpoints. Tree volumes have no LFS, so a large file
+costs what [trees](trees.md#limits) says under "Large files".
+
+Hermes reads and writes what stays untracked like any other file. A
+database's files are ordinary files in the untracked area too, and only
+its points reach history. Hermes holds `state.db` open for its life, so a
+fork's point of it lands in the volume only once Hermes exits (the landing
+stall, [trees](trees.md#members-and-points)). To read a database back from
+history, or put one back, see
+[restoring a database](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume). `crates/agentfs-cli/tests/cli/deploy_examples.rs`
 checks these files against a representative layout in every CI run,
 through the tree engine's own rule set. Check the profile layout against
 the Hermes version you run.
@@ -632,8 +676,7 @@ Starting from Hermes' own workload:
   `attachments/`, `composer-pastes/`), and the tool container's home and
   `/workspace` (`container_persistent`, default true) read-write from
   `$HERMES_HOME/sandboxes/`, all resolved by the docker-in-docker
-  daemon, so those writes land in the volume (never recorded under these
-  rules).
+  daemon, so those writes land in the volume and are recorded.
 - **Root init.** Hermes' start-up runs as root; root reads and writes the
   mount like any other directory, and files keep their owners, in Hermes
   and in history.
@@ -662,11 +705,9 @@ mkdir -p /data/state/history.git/info
 cp /etc/agentfs/exclude /data/state/history.git/info/exclude
 cp /etc/agentfs/attributes /data/state/history.git/info/attributes
 mkdir -p /mnt/hermes
-# The import, through the mount. Each nested repository's .git first, so
-# the files beside it are made inside a repository and stay untracked.
+# The import, through the mount.
 agentfs --state /data/state mount /mnt/hermes -- sh -ec '
   cd /data/import
-  find . -name .git -prune -print0 | xargs -0 -r cp -a --parents -t /mnt/hermes
   cp -a . /mnt/hermes/'
 ```
 
@@ -677,17 +718,35 @@ opens. `mount -- COMMAND` runs the copy once the view is up and drains
 when it exits ([running a command](trees.md#running-a-command-in-the-mount)),
 so the Job ends with the import recorded and its history built. `cp -a`
 keeps each file's owner and mode, and history records them; the volume
-root takes `/data/import`'s, which the block sets from `/data`.
+root takes `/data/import`'s, which the block sets from `/data`. The import
+adopts each database whole: its files are moved out of the volume's root
+into `/data/import` and copied back in through the mount, so the first
+file of each group makes the group's record and its last close the group's
+first point, every member whole ([trees](trees.md#members-and-points)).
 
 The block is not resumable: give the Job `backoffLimit: 0`, so a failure
 stops it instead of a retry stopping at `mkdir import`. After a failure,
 `/data/import` holds the original files. Move a partial `/data/state`
 aside (`mv /data/state /data/state.failed`; never into `/data/import`),
 fix the cause from the Job's log, and run the block again from its
-`agentfs ... init` line. Files the
-rules leave out (`.env`, the databases, sessions, logs, nested
-repositories) are copied into the volume's untracked area, never into
-history.
+`agentfs ... init` line. Every file
+is recorded, `.env`, `auth.json`, sessions, logs and nested repositories
+among them.
+
+A volume migrated under older Hermes rules holds what they left out (its
+databases, sessions, logs, checkpoints, memories, `sandboxes/` and the
+rest) in its untracked area, and a file made later under an untracked
+directory is untracked too. With these rules installed, each open names
+them as `tree Unadopted` (an untracked directory once) and records nothing
+of them until each is moved out of the mount and back in
+([rules and the untracked area](trees.md#rules-and-the-untracked-area)).
+Scale Hermes to zero, and run a Job shaped like the migration Job above
+(the same image, privileges, claim and ConfigMap) whose
+`agentfs --state /data/state mount /mnt/hermes -- sh -ec '...'` moves each
+path the open named out of the mount and back in, every file of a
+database together
+([adopting a database](runbooks/recording-failures.md#11-a-database-groups-point-or-adoption));
+then scale Hermes up again.
 
 Then check the history, and remove the import:
 
@@ -701,12 +760,17 @@ through the mount.
 
 ### Restarts and patches
 
-The patch queue is not built on tree volumes yet: iac's patches to
-Hermes' files are not applied. The Hermes settings name the patch source
-(`agentfs.patchRemote`), so every boot of the sidecar logs `not built:
-agentfs.patchremote (patches): queued patches are not applied` and the
-`AgentfsNotBuilt` alert fires, instead of the queue being silently
-ignored.
+iac changes Hermes' files with patches: `agentfs patch submit --volume
+hermes --put <path>=<file>` in iac's own repository, against the patch
+remote (`agentfs.patchRemote`). Each boot of the sidecar fetches the
+inbox and lands the queued patches before the view is bound, keeping
+Hermes' own edits to the same files unless they change the same lines; a
+patch that cannot land whole is held (`tree PatchHeld` on stderr, the
+`agentfs.patch.held` gauge) and the sidecar serves anyway
+([patch queue runbook](runbooks/patch-queue.md)). A patch queued while
+Hermes runs lands at the next restart of the pod. A fetch that fails is
+`tree PatchFetchFailed` on stderr, and the boot goes on with what was
+fetched before.
 
 A restart of the sidecar alone under running Hermes (a crash, or a
 SIGTERM to it) is §7's: after a crash the restarted sidecar stacks over
@@ -734,17 +798,23 @@ that:
   user's;
 - a tool container's edit, made through Hermes' terminal tool, reaches
   the Hermes container and is recorded as root's;
-- `.env`, `state.db` (which holds the sessions), `response_store.db`,
-  `logs/`, and an `auth.json` and a log a tool container writes inside
-  `skills/`, are in the tree but never in history;
+- Hermes' `logs/` and session files, a log a tool container writes
+  inside `skills/`, `.env`, and an `auth.json` a tool container writes
+  inside `skills/` are recorded; a database's `-shm` never is;
+- `state.db` (which holds the sessions) and `response_store.db` are
+  recorded as database groups: each restored from the root's last point
+  with the reader of the
+  [runbook](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume)
+  passes `integrity_check`;
 - the remote (mirrored, its pushes failing on stderr: no git server
-  answers it in CI) and the patch source are logged as not built at each boot,
+  answers it in CI) is logged as not built at each boot, the patch source
+  is not, and its failed fetch is a `tree PatchFetchFailed` line,
   across a restart of agentfs with Hermes and docker-in-docker stopped,
   after which Hermes reads the files it had;
 - with `terminal.docker_volumes` emptied, a tool container's write to
   `/opt/data` stays in the tool container, reaching neither Hermes nor
   history; Hermes' `skills/` is read-only there; a file in the tool
-  container's home lands in Hermes' `sandboxes/` and is never recorded;
+  container's home lands in Hermes' `sandboxes/` and is recorded;
   Hermes' own edits are still recorded.
 
 The `hermes` workflow runs [`ci/e2e-hermes-kind.sh`](../ci/e2e-hermes-kind.sh)
@@ -755,8 +825,9 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   and rule files, `subPath` mounts and their liveness probes,
   docker-in-docker as a native sidecar. First upstream Hermes runs on the
   plain volume, then the migration Job above runs as written: the import
-  records Hermes' files with their owners, and `.env`, the databases, the
-  logs and a nested repository are in the volume but not in history. Then
+  records Hermes' files with their owners, `.env` among them, and adopts
+  each database whole (each restored from history passes
+  `integrity_check`), its logs and a nested repository. Then
   a SIGTERM to the sidecar alone: the pod turns NotReady, the sidecar
   waits for the `subPath` binds until it is killed, its restart logs the
   not built lines again, and Hermes' liveness probe restarts it onto the
@@ -769,22 +840,27 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
 - **csi**: Hermes and docker-in-docker in one pod on a claim of the CSI
   driver ([csi.md](csi.md)), with a `hermes` profile holding these
   rules: the volume's `agentfs host` in the node plugin, the import
-  recorded, the remote and the patch source logged as not built, then a
-  pod restart onto a new host where Hermes reads what it had and records
-  a new skill. The claim is `ReadWriteOncePod` with `strategy:
+  recorded, the remote logged as not built and the patch source not, then a
+  restart onto a new host: with Hermes scaled to zero, `state.db` and its
+  journals in the volume are its group's last point in history, which
+  passes `integrity_check`; scaled back up, a new host serves the volume,
+  where Hermes reads what it had and records a new skill. The claim is `ReadWriteOncePod` with `strategy:
   Recreate`: one pod per claim.
 
-Not tested: a profile's files, a real model, tool containers given only
-part of the volume, docker-in-docker without the mount, the fence pod
-across a restart of the sidecar alone, and Hermes' file tools under the
-fence's `HERMES_WRITE_SAFE_ROOT`.
+Not tested: a profile's files, a profile's databases, a real model, tool
+containers given only part of the volume, docker-in-docker without the
+mount, the fence pod across a restart of the sidecar alone, Hermes' file
+tools under the fence's `HERMES_WRITE_SAFE_ROOT`, adopting the databases of
+a volume migrated under older rules, and a database put back from history
+into Hermes' volume. A fork's database landing whole is tested on a plain
+source volume (`ci/e2e-csi-forks.sh`), not on Hermes.
 
 ## 11. Limitations
 
 - `linux/amd64` images only.
-- Push alarms, push intervals and limits, the patch queue and LFS are not
+- Push alarms, push intervals and limits, landing approvals and LFS are not
   built on tree volumes yet: their settings are logged and gauged (§4), and
-  a failed push is a stderr line, not an alarm. `status`, `restore`, `revert` and `flush` refuse a tree volume
+  a failed push is a stderr line, not an alarm. `status`, `push` and `flush` refuse a tree volume
   (§6).
 - Recording's cost per save is in [performance.md](performance.md); keep
   bulk trees such as `node_modules/` off the mount, or out of history

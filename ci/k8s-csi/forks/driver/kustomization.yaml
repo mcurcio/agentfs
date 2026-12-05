@@ -1,7 +1,7 @@
 # The CI overlay for the fork claim jobs (ci/e2e-csi-forks.sh,
 # ci/e2e-csi-fork-of-fork.sh): the e2e-csi driver overlay, a `cifork`
-# profile, and a provisioner that retries CreateVolume and DeleteVolume
-# within 20 seconds.
+# profile whose SQLite databases are database groups, and a provisioner
+# that retries CreateVolume and DeleteVolume within 20 seconds.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -16,6 +16,7 @@ configMapGenerator:
       disableNameSuffixHash: true
     files:
       - profiles/cifork.config
+      - profiles/cifork.attributes
 
 patches:
   # csi-provisioner, the node plugin's second container.

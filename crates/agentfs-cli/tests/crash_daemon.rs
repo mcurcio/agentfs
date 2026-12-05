@@ -1,17 +1,15 @@
 //! Crash injection through the `agentfs` binary (the
-//! crash model of docs/architecture.md): `record`, `push`, `run`,
-//! `serve-history` with `record --history-service` fronts, and `patch
-//! apply`, each killed (SIGKILL to itself) at a failpoint, then recovered
+//! crash model of docs/architecture.md): `record`, `push`, `run` and
+//! `serve-history` with `record --history-service` fronts, each killed (SIGKILL to itself) at a failpoint, then recovered
 //! by the next command and checked against the oracle of
 //! `agentfs-core/tests/support/crash_oracle.rs`. The engine's own matrix
 //! is `agentfs-core/tests/crash_points.rs`; this file covers what only a
 //! process shows: the state lock released by the kernel, the history
-//! service and its fronts, the commit and push loops of `run`, the patch
-//! queue.
+//! service and its fronts, the commit and push loops of `run`.
 //!
 //! Built only with the `failpoints` feature: `cargo test -p agentfs-cli
 //! --features failpoints --test crash_daemon`. No FUSE and no root. Skipped, with a message, when
-//! `git` is not installed (the patch queue and fsck need it).
+//! `git` is not installed (fsck needs it).
 
 #![cfg(feature = "failpoints")]
 
@@ -553,71 +551,4 @@ fn history_service_and_front_killed_around_the_reply() {
         assert_eq!(changed, 1, "{name} changed by {changed} commits");
     }
     s.check();
-}
-
-/// `patch apply` killed after writing the patched tree, after recording
-/// it, after its commit, and after the queue status: the next apply
-/// finishes the patch exactly once and the push carries the queue.
-#[test]
-fn patch_apply_killed_at_every_step() {
-    if !have_git() {
-        return;
-    }
-    for point in [
-        "patch.after_tree_write",
-        "patch.after_record",
-        "patch.after_commit",
-        "queue.after_status",
-    ] {
-        let s = Setup::new();
-        s.write("a.txt", "a0\n");
-        s.ok(&["record", "a.txt"]);
-        s.ok(&["push"]);
-        let producer = s.dir.path().join("producer");
-        let mut clone = Command::new("git");
-        clone
-            .args(["clone", "--quiet"])
-            .arg(format!("file://{}", s.remote().display()))
-            .arg(&producer);
-        s.hermetic(&mut clone);
-        let out = clone.output().unwrap();
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        let put = s.dir.path().join("a1");
-        fs::write(&put, "a1\n").unwrap();
-        let mut submit = Command::new(env!("CARGO_BIN_EXE_agentfs"));
-        submit
-            .args(["patch", "submit", "--volume", "demo", "--repo"])
-            .arg(&producer)
-            .arg("--put")
-            .arg(format!("a.txt={}", put.display()))
-            .args(["-m", "one"]);
-        s.hermetic(&mut submit);
-        let out = submit.output().unwrap();
-        assert!(out.status.success(), "{point}: {}", text(&out.stderr));
-
-        s.killed(&format!("{point}=kill@1"), point, &["patch", "apply"]);
-        s.ok(&["patch", "apply"]);
-        assert_eq!(fs::read_to_string(s.tree().join("a.txt")).unwrap(), "a1\n");
-        assert_eq!(s.committed("a.txt").as_deref(), Some("a1\n"), "{point}");
-        let repo = Repository::open_bare(s.git_dir()).unwrap();
-        let applies = crash_oracle::first_parent(&repo, BRANCH)
-            .into_iter()
-            .filter(|oid| {
-                repo.find_commit(*oid)
-                    .unwrap()
-                    .message()
-                    .unwrap_or("")
-                    .contains("Agentfs-Inbox: 1\n")
-            })
-            .count();
-        assert_eq!(applies, 1, "{point}: patch 1 applied {applies} times");
-        s.ok(&["push"]);
-        s.check_remote();
-        assert!(
-            s.remote_ref("refs/agentfs/demo/applied/0000000001")
-                .is_some()
-        );
-        assert_eq!(s.remote_ref("refs/agentfs/demo/inbox/0000000001"), None);
-        s.check();
-    }
 }

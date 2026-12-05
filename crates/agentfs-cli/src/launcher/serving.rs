@@ -1,9 +1,12 @@
 //! What `mount` and `host` share once their flags are read (docs/trees.md,
 //! "Volume lifecycle"): the volume staged and its domains restored as one
-//! launcher through the service (`agentfs_service::Domains`), the view host
-//! started, each view's client detached as its view ends (a view at a
-//! mounted point holding a mirrored remote's credential refused before it
-//! mounts), the drain at a stop (every client of the launcher ended, every
+//! launcher through the service (`agentfs_service::Domains`), whose take
+//! worker lands the forks, what a kill left of a restore, a revert or a
+//! patch finished and the patch queue run before any view is bound
+//! (`crate::patch_cmd::at_boot`), the view host started and its page dropper given
+//! to that worker, the domains settled at each landing and failed take,
+//! each view's client detached as its view ends (a view at a mounted point
+//! holding a mirrored remote's credential refused before it mounts), the drain at a stop (every client of the launcher ended, every
 //! view closed) until Volume releases, and the mirrors' last push within
 //! the push grace. One channel
 //! carries every trigger of the loop; a [`Driver`] adds the command's own.
@@ -15,24 +18,29 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use agentfs_contracts::caps::IntegratorCap;
 use agentfs_contracts::clients::{Binding, ClientId};
+use agentfs_contracts::patches::QueueCounts;
 use agentfs_contracts::views::{MountOptions, MountPoint, ViewError, ViewId, Views};
 use agentfs_contracts::volume::VolumeError;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_fuse::tree_view::{HostEvent, ViewHost};
-use agentfs_service::{CredentialUnderView, Domains, Launcher, ServiceError, Unstaged};
+use agentfs_service::{CredentialUnderView, Domains, Launcher, ServiceError, TakeEvent, Unstaged};
 use anyhow::{Context as _, Result, bail};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use super::{busy, other_format};
 
-/// Every trigger of the loop, on its one channel: the view host's events, a
-/// stop (SIGTERM or SIGINT, or the command's own), and the command's own
-/// triggers.
+/// Every trigger of the loop, on its one channel: the view host's events,
+/// the take worker's landings and failed takes, a stop (SIGTERM or SIGINT,
+/// or the command's own), and the command's own triggers.
 pub(super) enum Trigger<T> {
     Host(HostEvent),
+    /// The service's take worker landed a take, or failed one
+    /// (`TakeEvent::Landed`, `TakeEvent::Failed`).
+    Took,
     Stop,
     Own(T),
 }
@@ -40,15 +48,25 @@ pub(super) enum Trigger<T> {
 /// A volume staged and its domains restored, before its view host starts.
 pub(super) struct Staged<T> {
     pub(super) domains: Domains,
+    /// How the patch queue stood after the boot's run: what the patch
+    /// gauges read until the next boot.
+    pub(super) patches: QueueCounts,
     pub(super) sender: mpsc::Sender<Trigger<T>>,
     triggers: mpsc::Receiver<Trigger<T>>,
 }
 
-/// Stages the volume as `launcher` with the operator settings read at boot
+/// Installs the stop on SIGTERM and SIGINT, then stages the volume as
+/// `launcher` with the operator settings read at boot
 /// ([`Domains::stage`]: it recovers it, and never creates one; the lag
 /// gate's overlay limit is set before any view opens; Trees and Clients
-/// are restored on one store), then installs the stop on SIGTERM and
-/// SIGINT. `Err` holds the exit status of a refusal: busy (75) or another
+/// are restored on one store), finishes what a kill left of an integrator's
+/// change as `by`, before any view is bound
+/// ([`Domains::finish_integrations`]: a failure is the line `tree
+/// IntegrationFailed: <error>` and never fails the boot), runs the patch
+/// queue as `by` (`crate::patch_cmd::at_boot`, which never fails the boot
+/// either). A stop while it boots waits in the channel for the loop, so
+/// the boot ends and the volume drains, never killed by the signal's
+/// default. `Err` holds the exit status of a refusal: busy (75) or another
 /// format (1).
 ///
 /// # Errors
@@ -57,9 +75,12 @@ pub(super) struct Staged<T> {
 pub(super) fn stage<T: Send + 'static>(
     state: &Path,
     launcher: Launcher,
+    by: &IntegratorCap,
     settings: &OperatorSettings,
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
-    let domains = match Domains::stage(state, launcher, settings) {
+    let (sender, triggers) = mpsc::channel();
+    stop_on_signals(sender.clone())?;
+    let mut domains = match Domains::stage(state, launcher, settings) {
         Ok(domains) => domains,
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(Err(busy())),
         Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
@@ -68,18 +89,21 @@ pub(super) fn stage<T: Send + 'static>(
         Err(ServiceError::Volume(e)) => bail!("opening tree state: {e}"),
         Err(e) => return Err(e.into()),
     };
-    let (sender, triggers) = mpsc::channel();
-    stop_on_signals(sender.clone())?;
+    if let Err(e) = domains.finish_integrations(by) {
+        eprintln!("tree IntegrationFailed: {e}");
+    }
+    let patches = crate::patch_cmd::at_boot(&mut domains, by, state, settings);
     Ok(Ok(Staged {
         domains,
+        patches,
         sender,
         triggers,
     }))
 }
 
 /// Sends a [`Trigger::Stop`] at each SIGTERM or SIGINT, from a thread of its
-/// own: installed once the volume is staged and its domains restored, so a
-/// signal while it boots waits in the channel for the loop.
+/// own: installed before the volume is staged, so a signal while it boots
+/// waits in the channel for the loop.
 fn stop_on_signals<T: Send + 'static>(sender: mpsc::Sender<Trigger<T>>) -> Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGINT]).context("installing signal handlers")?;
     std::thread::Builder::new()
@@ -133,11 +157,17 @@ pub(super) struct Serving<T> {
     triggers: mpsc::Receiver<Trigger<T>>,
     /// [`Self::leave`] was asked: the loop ends with the views left mounted.
     left: bool,
+    /// [`Self::stop`] has run: the drain was asked for.
+    stop_asked: bool,
 }
 
 impl<T: Send + 'static> Serving<T> {
     /// Starts the view host over the staged volume, its events sent on the
-    /// loop's channel. Answers the channel's sender too.
+    /// loop's channel, and observes the service's take worker
+    /// ([`Domains::observe_takes`], which settles the domains): each take's
+    /// changed files have their kernel pages dropped
+    /// ([`ViewHost::page_dropper`]), then its landing or failure is a
+    /// [`Trigger::Took`]. Answers the channel's sender too.
     ///
     /// # Errors
     ///
@@ -148,9 +178,10 @@ impl<T: Send + 'static> Serving<T> {
         metrics_output: Option<&Path>,
     ) -> Result<(Self, mpsc::Sender<Trigger<T>>)> {
         let Staged {
-            domains,
+            mut domains,
             sender,
             triggers,
+            ..
         } = staged;
         let notify = {
             let sender = sender.clone();
@@ -161,6 +192,15 @@ impl<T: Send + 'static> Serving<T> {
         };
         let host = ViewHost::new(domains.sessions().clone(), state, metrics_output, notify)
             .context("serving tree views")?;
+        let drop_pages = host.page_dropper();
+        let took = sender.clone();
+        domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| match event {
+            TakeEvent::Changed(changed) => drop_pages(changed),
+            // The receiver goes only once the loop has ended.
+            TakeEvent::Landed | TakeEvent::Failed => {
+                let _ = took.send(Trigger::Took);
+            }
+        }));
         Ok((
             Self {
                 domains,
@@ -168,6 +208,7 @@ impl<T: Send + 'static> Serving<T> {
                 views: BTreeMap::new(),
                 triggers,
                 left: false,
+                stop_asked: false,
             },
             sender,
         ))
@@ -227,6 +268,7 @@ impl<T> Serving<T> {
     /// is closed then, or at once when the actor has stopped, as it records
     /// nothing more. Every unstage goes through here.
     pub(super) fn stop(&mut self) {
+        self.stop_asked = true;
         let views: Vec<ClientId> = self.views.values().cloned().collect();
         let unstaged = self.domains.unstage(&views);
         if unstaged == Unstaged::Draining || self.domains.stopped() {
@@ -241,6 +283,11 @@ impl<T> Serving<T> {
     /// stacks over it (docs/csi.md, "Recovery").
     pub(super) fn leave(&mut self) {
         self.left = true;
+    }
+
+    /// Whether a stop has asked for the drain already ([`Self::stop`]).
+    pub(super) fn stop_asked(&self) -> bool {
+        self.stop_asked
     }
 
     /// Whether [`Self::leave`] ended the loop.
@@ -307,14 +354,16 @@ impl<T> Serving<T> {
                     }
                     driver.view_ended(self, view);
                 }
-                Trigger::Host(HostEvent::Landed) => self.domains.settle(),
+                // A failed take re-judges too: a drain does not wait for a
+                // failing tree.
+                Trigger::Took => self.domains.settle(),
                 Trigger::Own(own) => driver.own(self, own),
             }
         }
     }
 
     /// Once the loop has ended: the view host's workers stopped and joined,
-    /// then the mirrors' stop before the domains drop
+    /// then the take worker's and the mirrors' stop before the domains drop
     /// ([`Domains::stop_mirrors`]): every record appended built, one last
     /// push within `push_grace` to each mirrored remote that does not hold
     /// it, a `final push:` line per remote.

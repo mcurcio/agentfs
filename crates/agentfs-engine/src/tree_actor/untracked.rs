@@ -36,6 +36,19 @@ pub(in crate::tree_actor) const UNTRACKED: &str = "untracked";
 /// a fork's copy is made before it is published.
 const STAGING: &str = ".staging";
 
+/// Where a take notes, durably, the groups whose members it places in a
+/// tree's area, until they are placed ([`Areas::note_placing`]).
+const PLACING: &str = ".placing";
+
+/// A take's note: the groups of `tree` whose members it places from its
+/// record. Present at an open, the area may hold them part placed or not at
+/// all; the open lays each out again from history ([`Areas::placings`]).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::tree_actor) struct Placing {
+    pub(in crate::tree_actor) tree: TreeId,
+    pub(in crate::tree_actor) groups: Vec<String>,
+}
+
 /// A tree's untracked area, `<state>/untracked/<tree>/` (mode 0700, made on
 /// first use): the tree's files the rules leave out, reached only beneath it
 /// (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
@@ -124,6 +137,17 @@ impl UntrackedArea {
             Err(e) if confined::is_gone(&e) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// `path` opened for reading beneath the area, never through a link: a
+    /// point's copy reads a member through it.
+    ///
+    /// # Errors
+    ///
+    /// The open's failure.
+    pub(in crate::tree_actor) fn open_file(&self, path: &str) -> io::Result<OwnedFd> {
+        self.dir
+            .open_at(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
     }
 
     /// `dir`'s entries sorted by name, without `.` and `..`; names that are
@@ -220,6 +244,72 @@ impl AreaWrite<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A new regular file at `path`, opened `O_RDWR`, with exactly
+    /// `mode`'s permission bits, given to `owner` when this process may
+    /// give files away: a member's create (`O_CREAT | O_EXCL`), never
+    /// through a link. The containers above `path` must exist.
+    ///
+    /// # Errors
+    ///
+    /// `EEXIST` for a taken name; the open's, chmod's or chown's failure.
+    pub fn create_file(&self, path: &str, mode: u32, owner: (u32, u32)) -> io::Result<OwnedFd> {
+        let (parent, name) = self.area.parent(path)?;
+        let mode = Mode::from_raw_mode(mode & 0o7777);
+        let fd = rustix::fs::openat(
+            &parent,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )?;
+        let made = (|| -> io::Result<()> {
+            // The umask does not apply.
+            rustix::fs::fchmod(&fd, mode)?;
+            if confined::can_chown() {
+                rustix::fs::fchown(
+                    &fd,
+                    Some(rustix::fs::Uid::from_raw(owner.0)),
+                    Some(rustix::fs::Gid::from_raw(owner.1)),
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = made {
+            let _ = rustix::fs::unlinkat(&parent, name.as_str(), AtFlags::empty());
+            return Err(e);
+        }
+        Ok(fd)
+    }
+
+    /// Unlinks the file at `path`, never a directory.
+    ///
+    /// # Errors
+    ///
+    /// The unlink's failure (`ENOENT`, `EISDIR`, ...).
+    pub fn unlink_file(&self, path: &str) -> io::Result<()> {
+        let (parent, name) = self.area.parent(path)?;
+        Ok(rustix::fs::unlinkat(
+            &parent,
+            name.as_str(),
+            AtFlags::empty(),
+        )?)
+    }
+
+    /// Renames `from` to `to`, replacing a non-directory there.
+    ///
+    /// # Errors
+    ///
+    /// The rename's failure.
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from_parent, from_name) = self.area.parent(from)?;
+        let (to_parent, to_name) = self.area.parent(to)?;
+        Ok(rustix::fs::renameat(
+            &from_parent,
+            from_name.as_str(),
+            &to_parent,
+            to_name.as_str(),
+        )?)
     }
 
     /// Puts `len` bytes of `src` at `path` with `meta`'s mode and owner (a
@@ -424,6 +514,67 @@ impl Areas {
     /// Removes `tree`'s area, if it has one.
     pub(in crate::tree_actor) fn remove(&self, tree: TreeId) -> io::Result<()> {
         remove_all(&self.path(tree))
+    }
+
+    fn placing_path(&self, tree: TreeId) -> PathBuf {
+        self.root
+            .join(PLACING)
+            .join(format!("{}.json", tree.to_string().replace('/', "-")))
+    }
+
+    /// Notes, durably, before a take's record, that it places `groups`'
+    /// members in `tree`'s area.
+    ///
+    /// # Errors
+    ///
+    /// A failed write or fsync: the take is not recorded.
+    pub(in crate::tree_actor) fn note_placing(
+        &self,
+        tree: TreeId,
+        groups: Vec<String>,
+    ) -> io::Result<()> {
+        create_dir_durably(&self.root.join(PLACING))?;
+        fsutil::write_json_atomic(&self.placing_path(tree), &Placing { tree, groups })
+    }
+
+    /// `tree`'s take has placed its members, or said why it could not: its
+    /// note goes, durably, before any call may change them again.
+    ///
+    /// # Errors
+    ///
+    /// A failed remove or fsync.
+    pub(in crate::tree_actor) fn placed(&self, tree: TreeId) -> io::Result<()> {
+        match std::fs::remove_file(self.placing_path(tree)) {
+            Ok(()) => sync_dir(&self.root.join(PLACING)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// At open: every take's note left (the stop came between a take's note
+    /// and its members placed); a note's unfinished write is removed.
+    ///
+    /// # Errors
+    ///
+    /// A failed read; a note that does not parse.
+    pub(in crate::tree_actor) fn placings(&self) -> io::Result<Vec<Placing>> {
+        let dir = self.root.join(PLACING);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut placings = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension() != Some(OsStr::new("json")) {
+                std::fs::remove_file(&path)?;
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            placings.push(serde_json::from_slice(&bytes).map_err(io::Error::other)?);
+        }
+        Ok(placings)
     }
 
     /// At open: removes every copy a crash cut short, and every fork's area

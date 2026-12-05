@@ -158,20 +158,30 @@ fn global_and_system_git_config_are_ignored() {
     assert_eq!(v.head_paths(), ["A.TXT"]);
 }
 
+/// A `.git` path is refused (an alarm, and said on stdout); a nested
+/// repository's working files and a bare repository's files are recorded.
 #[test]
-fn dotgit_paths_and_nested_repositories_are_skipped() {
+fn dotgit_paths_are_refused_and_repositories_recorded() {
     let v = Volume::new();
     v.file("sub/.git/config", "[core]\n");
+    v.file("sub/.git/HEAD", "ref: refs/heads/main\n");
     v.file("sub/file", "x");
+    v.file("store/HEAD", "ref: refs/heads/main\n");
     v.file("top", "t");
-    let stdout = v.record(&["sub/.git/config", "sub/file", "top"]);
+    let out = v.run(&["record", "sub/.git/config", "sub/file", "store/HEAD", "top"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(stdout.contains("skipped sub/.git/config: "), "{stdout}");
+    // The alarm, on stderr.
+    let alarms = stderr(&out);
     assert!(
-        stdout.contains("skipped sub/file: inside nested repository sub (.git directory)"),
-        "{stdout}"
+        alarms.contains("alarm: path refused at record: sub/.git/config"),
+        "{alarms}"
     );
-    assert!(stdout.contains("recorded top as seq 0"), "{stdout}");
-    assert_eq!(v.head_paths(), ["top"]);
+    assert!(stdout.contains("recorded sub/file as seq "), "{stdout}");
+    assert!(stdout.contains("recorded store/HEAD as seq "), "{stdout}");
+    assert!(stdout.contains("recorded top as seq "), "{stdout}");
+    assert_eq!(v.head_paths(), ["store/HEAD", "sub/file", "top"]);
 }
 
 #[test]

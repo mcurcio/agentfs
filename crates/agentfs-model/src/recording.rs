@@ -260,6 +260,9 @@ pub(crate) struct Recording {
     /// The root's clients that ended (rule 9: their end event released their
     /// locks).
     ended_root: BTreeSet<String>,
+    /// R17.1: the files kept whole, by identity: each created inside a `.git`
+    /// ([`crate::nested::kept_whole`]), fixed at its create.
+    whole: BTreeSet<String>,
 }
 
 impl Recording {
@@ -274,7 +277,13 @@ impl Recording {
             orphans: Vec::new(),
             save_calls: BTreeMap::new(),
             ended_root: BTreeSet::new(),
+            whole: BTreeSet::new(),
         }
+    }
+
+    /// R17.1: the files kept whole, by identity.
+    pub(crate) fn whole(&self) -> &BTreeSet<String> {
+        &self.whole
     }
 
     /// A new open (or a path call, rule 11) of `file` at `target`, holding its object there.
@@ -663,12 +672,30 @@ impl Recording {
             over: Some(cur.name.id.clone()),
             state: State::Live(p.to_string()),
         };
-        let set = vec![Edit {
+        let mut set = vec![Edit {
             path: f.clone(),
             line: f.clone(),
             token: id,
             gone: false,
         }];
+        // R17.1: a file kept whole is one line, made empty here, so every save
+        // of it is a version of that line and none is ever a line of its own.
+        if crate::nested::kept_whole(p) {
+            self.whole.insert(f.clone());
+            let id = self.token(writer, txn);
+            n.lines = vec![Line {
+                id: id.clone(),
+                line: id.clone(),
+                over: None,
+                state: State::Live(String::new()),
+            }];
+            set.push(Edit {
+                path: f.clone(),
+                line: id.clone(),
+                token: id,
+                gone: false,
+            });
+        }
         Some(Save {
             target,
             writer: writer.to_string(),
@@ -780,6 +807,9 @@ impl Recording {
         txn: Option<TxnId>,
         reserved: &mut Vec<String>,
     ) -> (Vec<Line>, Vec<Edit>) {
+        if self.whole.contains(p) {
+            return self.rewrite_whole(cur, p, calls, writer, txn, reserved);
+        }
         let mut lines = Vec::new();
         let mut set = Vec::new();
         for r in self.replay(cur, calls) {
@@ -811,6 +841,46 @@ impl Recording {
             }
         }
         (lines, set)
+    }
+
+    /// R17.1, [`Recording::rewrite`] of a file kept whole: its one line, a new
+    /// version of it holding the bytes the calls leave, written over the version
+    /// at `cur`; nothing if the bytes did not change.
+    fn rewrite_whole(
+        &mut self,
+        cur: &Content,
+        p: &str,
+        calls: &[Write],
+        writer: &str,
+        txn: Option<TxnId>,
+        reserved: &mut Vec<String>,
+    ) -> (Vec<Line>, Vec<Edit>) {
+        let [old] = cur.lines.as_slice() else {
+            panic!("{p} is kept whole, so one line: {:?}", cur.lines)
+        };
+        let before = cur.bytes();
+        let after = Write::apply_all(&before, calls);
+        if after == before {
+            return (cur.lines.clone(), Vec::new());
+        }
+        let text = after.strip_suffix('\n').unwrap_or(&after);
+        let id = match reserved.iter().position(|t| t == text) {
+            Some(i) => reserved.remove(i),
+            None => self.token(writer, txn),
+        };
+        let line = Line {
+            id: id.clone(),
+            line: old.line.clone(),
+            over: Some(old.id.clone()),
+            state: State::Live(after),
+        };
+        let set = vec![Edit {
+            path: p.to_string(),
+            line: old.line.clone(),
+            token: id,
+            gone: false,
+        }];
+        (vec![line], set)
     }
 
     /// Rules 8 and 10: an open's byte calls on `cur` (the head at close),

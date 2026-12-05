@@ -1,7 +1,8 @@
 //! `ensure` on a real state area (docs/trees.md, "Volume identity"): one id
 //! however often it runs, and every refusal made before any write. The
 //! lifecycle over it (docs/trees.md, "Volume lifecycle"): each move one
-//! journal step with its row, and a drain that waits for the queues.
+//! journal step with its row, and a drain that waits for the queues but
+//! not for a failing take.
 #![cfg_attr(
     not(feature = "failpoints"),
     allow(unused_imports, dead_code, reason = "some tests need failpoints")
@@ -257,11 +258,11 @@ fn a_rule_not_built_refuses_stage_naming_it() {
     volume(&root).ensure(spec("t"), &at, &root_cap()).unwrap();
     let info = root.join("history.git/info");
     fs::create_dir_all(&info).unwrap();
-    fs::write(info.join("attributes"), "*.db agentfs.group=x\n").unwrap();
+    fs::write(info.join("attributes"), "*.db agentfs.size=x\n").unwrap();
     assert_eq!(
         volume(&root).stage(&at, &root_cap()),
         Err(VolumeError::RulesRefused(
-            "info/attributes line 1: agentfs.group=x is not built for tree volumes".into()
+            "info/attributes line 1: agentfs.size=x is not built for tree volumes".into()
         ))
     );
 }
@@ -402,25 +403,23 @@ fn the_lifecycle_is_a_chain_of_events() {
     assert_eq!(volume.stage(&at, &root_cap()), Ok(VolumeState::Staged));
 }
 
-/// Principle 5 and the drain's wait: with the builder failing, a queued
-/// landing cannot be taken, so the drain waits (`Draining`, nothing
-/// released) while recording goes on; cleared, the landing is taken and
-/// the re-judgement releases.
+/// A volume of `root`, staged, with a fork whose save queued one landing in
+/// the root: the volume, its events, its recording and the fork.
 #[cfg(feature = "failpoints")]
-#[test]
-fn a_drain_goes_on_while_the_builder_fails() {
+fn staged_with_a_landing(
+    root: &Path,
+) -> (
+    VolumeService<TreeStateArea, NoClients, Events>,
+    Events,
+    Arc<Recording>,
+) {
     use agentfs_contracts::TreeId;
     use agentfs_contracts::ports::ForkStore;
     use agentfs_contracts::trees::{ForkSettings, Landing};
-    use agentfs_engine::tree_actor::Progress;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("state");
     let at = PodContext::default();
-    volume(&root).ensure(spec("t"), &at, &root_cap()).unwrap();
-    let held = agentfs_failpoints::configure("tree.build_before_batch=error@*").unwrap();
     let events = Events::default();
-    let mut volume = volume_with(&root, events.clone());
+    let mut volume = volume_with(root, events.clone());
     assert_eq!(volume.stage(&at, &root_cap()), Ok(VolumeState::Staged));
     let recording = volume.area().recording().unwrap();
     let mut store = TreeStore::new(Arc::clone(&recording));
@@ -445,25 +444,89 @@ fn a_drain_goes_on_while_the_builder_fails() {
         actor.write(h, 0, b"landing\n", false).unwrap();
         actor.close(h).unwrap();
     }
-    assert_eq!(recording.progress().unwrap(), Progress::Waiting);
-    assert_eq!(
-        volume.unstage(&root_cap()),
-        Ok(VolumeState::Draining(Drain::Stop))
-    );
+    (volume, events, recording)
+}
+
+/// The owner, 2026-12-01: "Don't wait indefinitely". A take that fails does
+/// not hold the drain: the stop releases with the entry still queued, the
+/// next start decides it again, and with the failure gone it lands.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failing_take_does_not_hold_the_drain() {
+    use agentfs_contracts::TreeId;
+    use agentfs_engine::tree_actor::Progress;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("state");
+    let at = PodContext::default();
+    volume(&root).ensure(spec("t"), &at, &root_cap()).unwrap();
+    let failing = agentfs_failpoints::configure("tree.take_decide=error@*").unwrap();
+    let (mut volume, events, recording) = staged_with_a_landing(&root);
+    recording.settle().unwrap();
+    assert_eq!(recording.progress().unwrap(), Progress::Failed);
+    assert_eq!(recording.actor().unwrap().queued(), [TreeId::Root]);
     assert_eq!(
         volume.release_verdict(),
-        ReleaseVerdict::Wait(vec![Blocker::QueuesNotEmpty(vec![TreeId::Root])])
+        ReleaseVerdict::Wait(vec![Blocker::Staged])
     );
-    assert_eq!(volume.rejudge(), Ok(VolumeState::Draining(Drain::Stop)));
-    assert!(
-        !events
-            .0
-            .borrow()
-            .contains(&Event::Volume(VolumeEvent::VolumeReleased(
-                Disposition::Keep
-            )))
+    // The stop's drain judges at once, and does not wait for the root.
+    assert_eq!(
+        volume.unstage(&root_cap()),
+        Ok(VolumeState::Released(Disposition::Keep))
     );
-    // Recording goes on while the drain waits.
+    assert_eq!(
+        events.0.borrow().last(),
+        Some(&Event::Volume(VolumeEvent::VolumeReleased(
+            Disposition::Keep
+        )))
+    );
+    drop(recording);
+    drop(volume);
+    drop(failing);
+
+    // The next start: the entry is still queued, and lands.
+    let mut volume = volume_with(&root, Events::default());
+    assert_eq!(volume.stage(&at, &root_cap()), Ok(VolumeState::Staged));
+    let recording = volume.area().recording().unwrap();
+    assert_eq!(recording.actor().unwrap().queued(), [TreeId::Root]);
+    recording.settle().unwrap();
+    assert_eq!(recording.progress().unwrap(), Progress::Landed);
+    // The landing's sync back into the fork, then nothing.
+    loop {
+        recording.settle().unwrap();
+        match recording.progress().unwrap() {
+            Progress::Landed => {}
+            Progress::Empty => break,
+            other => panic!("every entry is built and nothing is open: {other:?}"),
+        }
+    }
+    assert_eq!(
+        fs::read(trees::checkout(&root, "root", "f")).unwrap(),
+        b"landing\n"
+    );
+    assert_eq!(
+        volume.unstage(&root_cap()),
+        Ok(VolumeState::Released(Disposition::Keep))
+    );
+}
+
+/// A failed builder fails the take waiting on it, so it does not hold the
+/// drain either: the stop releases with the landing queued while recording
+/// goes on; the next start builds it, and it lands.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_builder_does_not_hold_the_drain() {
+    use agentfs_contracts::TreeId;
+    use agentfs_engine::tree_actor::Progress;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("state");
+    let at = PodContext::default();
+    volume(&root).ensure(spec("t"), &at, &root_cap()).unwrap();
+    let held = agentfs_failpoints::configure("tree.build_before_batch=error@*").unwrap();
+    let (mut volume, events, recording) = staged_with_a_landing(&root);
+    assert_eq!(recording.progress().unwrap(), Progress::Failed);
+    // Recording goes on while the builder fails.
     {
         let mut actor = recording.actor().unwrap();
         let h = actor
@@ -472,17 +535,14 @@ fn a_drain_goes_on_while_the_builder_fails() {
         actor.write(h, 0, b"saved\n", false).unwrap();
         actor.close(h).unwrap();
     }
-    drop(held);
-    loop {
-        recording.settle().unwrap();
-        match recording.progress().unwrap() {
-            Progress::Landed => {}
-            Progress::Empty => break,
-            Progress::Waiting => panic!("every entry is built and nothing is open"),
-        }
-    }
+    // The root's save queues its sync in the fork: a take that fails too.
+    assert_eq!(recording.progress().unwrap(), Progress::Failed);
     assert_eq!(
-        volume.rejudge(),
+        recording.actor().unwrap().take_failures().counts().failing,
+        2
+    );
+    assert_eq!(
+        volume.unstage(&root_cap()),
         Ok(VolumeState::Released(Disposition::Keep))
     );
     assert_eq!(
@@ -490,5 +550,30 @@ fn a_drain_goes_on_while_the_builder_fails() {
         Some(&Event::Volume(VolumeEvent::VolumeReleased(
             Disposition::Keep
         )))
+    );
+    assert_eq!(recording.actor().unwrap().queued().len(), 2);
+    drop(recording);
+    drop(volume);
+    drop(held);
+
+    let mut volume = volume_with(&root, Events::default());
+    assert_eq!(volume.stage(&at, &root_cap()), Ok(VolumeState::Staged));
+    let recording = volume.area().recording().unwrap();
+    loop {
+        recording.settle().unwrap();
+        match recording.progress().unwrap() {
+            Progress::Landed => {}
+            Progress::Empty => break,
+            other => panic!("every entry is built and nothing is open: {other:?}"),
+        }
+    }
+    recording.settle().unwrap();
+    assert_eq!(
+        fs::read(trees::checkout(&root, "root", "during")).unwrap(),
+        b"saved\n"
+    );
+    assert_eq!(
+        fs::read(trees::checkout(&root, "root", "f")).unwrap(),
+        b"landing\n"
     );
 }

@@ -473,8 +473,6 @@ impl pb::history_server::History for Svc {
         self.shared.registry.admit(conn.id, front.clone())?;
         let (shared, admitted) = (self.shared.clone(), front.clone());
         blocking(move || shared.reclaim(&admitted)).await?;
-        // Its workloads' views of the tree, for nested repositories.
-        crate::nested::add_views(front.views.iter().cloned());
         Ok(Response::new(pb::Welcome {
             protocol_version: PROTOCOL_VERSION,
             volume: self.shared.admission.volume.clone(),
@@ -828,7 +826,6 @@ mod tests {
                 instance: 1,
                 pid: 1,
                 version: String::new(),
-                views: Vec::new(),
             }),
         }
     }
@@ -903,7 +900,6 @@ mod tests {
             instance,
             pid: 1,
             version: String::new(),
-            views: Vec::new(),
         };
         let ids: Vec<u64> = (0..=MAX_CONNECTIONS)
             .map(|n| {

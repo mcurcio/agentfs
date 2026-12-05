@@ -9,36 +9,111 @@ use agentfs_contracts::replication::RemoteSpec;
 use crate::remote_url::{self, Transport};
 
 /// Why a remote's URL, credential files and keys do not fit its transport.
-/// Each message names the key to change.
+/// Each names the key to change ([`ConnectionError::key`]) and why
+/// ([`ConnectionError::reason`]); it displays as `<key>: <reason>`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}: {}", self.key(), self.reason())]
 pub enum ConnectionError {
-    #[error("{key} applies only to ssh remotes, and this remote pushes to a non-ssh URL")]
-    SshOnly { key: String },
-    #[error("{key} must be set for an ssh remote: an absolute path")]
-    SshNeeds { key: String },
-    #[error(
-        "{remote}.agentfsSshKey or {remote}.agentfsSshAgent must be set for an ssh remote: an \
-         absolute path"
-    )]
-    SshNoIdentity { remote: String },
-    #[error(
-        "{remote}.agentfsSshKey and {remote}.agentfsSshAgent are both set; an ssh remote uses \
-         one of them"
-    )]
-    SshKeyAndAgent { remote: String },
-    #[error("{key} needs {remote}.agentfsSshKey: it is the passphrase of that key")]
-    SshPassphraseWithoutKey { key: String, remote: String },
-    #[error("{key}: ssh remotes authenticate with agentfsSshKey, not agentfsCredentials")]
-    SshCredentials { key: String },
-    #[error(
-        "{key}: an ssh URL must not carry a password; ssh remotes authenticate with agentfsSshKey"
-    )]
-    SshPassword { key: String },
-    #[error("{key}: {value:?} is not a valid ssh URL (it needs a host, and a numeric port if any)")]
-    SshUrl { key: String, value: String },
-    #[error("{key}: ssh remotes need agentfs built with the `ssh` cargo feature")]
-    SshUnsupported { key: String },
+    SshOnly {
+        key: String,
+    },
+    SshNeeds {
+        key: String,
+    },
+    /// Neither identity is set: `key` is the remote's `agentfsSshKey`,
+    /// `agent` its `agentfsSshAgent`.
+    SshNoIdentity {
+        key: String,
+        agent: String,
+    },
+    /// Both identities are set: `key` is the remote's `agentfsSshAgent`,
+    /// `ssh_key` its `agentfsSshKey`.
+    SshKeyAndAgent {
+        key: String,
+        ssh_key: String,
+    },
+    /// `ssh_key` is the remote's `agentfsSshKey`.
+    SshPassphraseWithoutKey {
+        key: String,
+        ssh_key: String,
+    },
+    SshCredentials {
+        key: String,
+    },
+    SshPassword {
+        key: String,
+    },
+    SshUrl {
+        key: String,
+        value: String,
+    },
+    SshUnsupported {
+        key: String,
+    },
+    HttpsUnsupported {
+        key: String,
+    },
 }
+
+impl ConnectionError {
+    /// The key to change: `remote.<name>.<variable>`.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::SshOnly { key }
+            | Self::SshNeeds { key }
+            | Self::SshNoIdentity { key, .. }
+            | Self::SshKeyAndAgent { key, .. }
+            | Self::SshPassphraseWithoutKey { key, .. }
+            | Self::SshCredentials { key }
+            | Self::SshPassword { key }
+            | Self::SshUrl { key, .. }
+            | Self::SshUnsupported { key }
+            | Self::HttpsUnsupported { key } => key,
+        }
+    }
+
+    /// Why [`Self::key`] is refused, without the key itself.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::SshOnly { .. } => {
+                "applies only to ssh remotes, and this remote pushes to a non-ssh URL".to_owned()
+            }
+            Self::SshNeeds { .. } => "must be set for an ssh remote: an absolute path".to_owned(),
+            Self::SshNoIdentity { agent, .. } => {
+                format!("must be set for an ssh remote, or else {agent}: an absolute path")
+            }
+            Self::SshKeyAndAgent { ssh_key, .. } => {
+                format!("is set as well as {ssh_key}; an ssh remote uses one of them")
+            }
+            Self::SshPassphraseWithoutKey { ssh_key, .. } => {
+                format!("needs {ssh_key}: it is the passphrase of that key")
+            }
+            Self::SshCredentials { .. } => {
+                "ssh remotes authenticate with agentfsSshKey, not agentfsCredentials".to_owned()
+            }
+            Self::SshPassword { .. } => {
+                "an ssh URL must not carry a password; ssh remotes authenticate with agentfsSshKey"
+                    .to_owned()
+            }
+            Self::SshUrl { value, .. } => format!(
+                "{value:?} is not a valid ssh URL (it needs a host, and a numeric port if any)"
+            ),
+            Self::SshUnsupported { .. } => {
+                "ssh remotes need agentfs built with the `ssh` cargo feature".to_owned()
+            }
+            Self::HttpsUnsupported { .. } => {
+                "https remotes need agentfs built with the `https` cargo feature".to_owned()
+            }
+        }
+    }
+}
+
+/// Whether this build pushes to `https://` remotes (the `https` feature,
+/// which cargo unifies across a build): without it [`check_keyed`] refuses
+/// them.
+pub const HTTPS: bool = cfg!(feature = "https");
 
 /// [`check_keyed`], naming the push URL's key `remote.<name>.url`.
 ///
@@ -62,7 +137,8 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
     let key = |k: &str| format!("remote.{}.{k}", spec.name.as_str());
     let url = spec.push_url.as_str();
     let files = &spec.files;
-    if remote_url::transport(url) != Transport::Ssh {
+    let transport = remote_url::transport(url);
+    if transport != Transport::Ssh {
         for (k, set) in [
             ("agentfsSshKey", files.ssh_key.is_some()),
             ("agentfsKnownHosts", files.known_hosts.is_some()),
@@ -75,6 +151,11 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
             if set {
                 return Err(ConnectionError::SshOnly { key: key(k) });
             }
+        }
+        if transport == Transport::Https && !HTTPS {
+            return Err(ConnectionError::HttpsUnsupported {
+                key: url_key.to_owned(),
+            });
         }
         return Ok(());
     }
@@ -94,16 +175,25 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
             key: key("agentfsCredentials"),
         });
     }
-    let section = format!("remote.{}", spec.name.as_str());
     match (files.ssh_key.is_some(), files.ssh_agent.is_some()) {
-        (false, false) => return Err(ConnectionError::SshNoIdentity { remote: section }),
-        (true, true) => return Err(ConnectionError::SshKeyAndAgent { remote: section }),
+        (false, false) => {
+            return Err(ConnectionError::SshNoIdentity {
+                key: key("agentfsSshKey"),
+                agent: key("agentfsSshAgent"),
+            });
+        }
+        (true, true) => {
+            return Err(ConnectionError::SshKeyAndAgent {
+                key: key("agentfsSshAgent"),
+                ssh_key: key("agentfsSshKey"),
+            });
+        }
         _ => {}
     }
     if files.ssh_key_passphrase.is_some() && files.ssh_key.is_none() {
         return Err(ConnectionError::SshPassphraseWithoutKey {
             key: key("agentfsSshKeyPassphrase"),
-            remote: section,
+            ssh_key: key("agentfsSshKey"),
         });
     }
     if files.known_hosts.is_none() {

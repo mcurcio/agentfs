@@ -2,10 +2,9 @@
 //!
 //! The FUSE operations describe what changed as [`Change`]s on raw paths.
 //! [`Boundary::record`] classifies each path ([`crate::names`]): paths under
-//! a `.git` that is git's own data (a git directory, being created or
-//! complete, or a gitfile; [`agentfs_core::nested::is_git_metadata`]) are
-//! dropped silently; paths under any other `.git` raise `PathRefused` once
-//! per such `.git`; invalid names raise `PathRefused`; and the rest go to
+//! a `.git`, at the root or in a nested repository, raise `PathRefused` once
+//! per such `.git` per mount, never skipped silently (docs/recording.md,
+//! "Nested repositories"); invalid names raise `PathRefused`; and the rest go to
 //! [`Recorder::record`] as one record, synchronously, before the operation
 //! replies.
 //!
@@ -38,7 +37,6 @@ use std::sync::Mutex;
 
 use agentfs_contracts::paths::PathError;
 use agentfs_core::fsync_class::GroupMembers;
-use agentfs_core::nested;
 use agentfs_core::record::{Caller, Origin, SavedRepairs, Trigger, read_repairs, repairs_tmp};
 use agentfs_core::volume::{Input, MoveOutcome, Recorded, Recorder, VolumeError};
 
@@ -78,8 +76,6 @@ impl Change {
 /// The recorder as the FUSE layer uses it, with the repair queue.
 pub struct Boundary {
     recorder: Recorder,
-    /// The backing tree, to tell what a `.git` in a path is.
-    tree: PathBuf,
     repairs: Mutex<Repairs>,
     git_dirs: Mutex<GitDirs>,
 }
@@ -110,14 +106,11 @@ struct Entry {
     origin: Option<Origin>,
 }
 
-/// What [`Boundary::record`] learned about `.git` directories, by the path
-/// of the directory holding them. Bounded: cleared when it grows past
-/// [`GIT_DIRS_MAX`].
+/// The `.git` directories [`Boundary::record`] has reported this mount, by
+/// the path of the directory holding them. Bounded: cleared when it grows
+/// past [`GIT_DIRS_MAX`], so a `.git` may then be reported again.
 #[derive(Default)]
 struct GitDirs {
-    /// `.git` is git's own data: paths under it are dropped silently.
-    git: HashSet<Vec<u8>>,
-    /// `.git` is something else, already reported once.
     refused: HashSet<Vec<u8>>,
 }
 
@@ -134,13 +127,12 @@ pub struct Repair {
 }
 
 impl Boundary {
-    /// The recorder for the backing tree at `tree`, with an empty repair
-    /// queue kept only in memory.
-    pub fn new(recorder: Recorder, tree: PathBuf) -> Self {
+    /// The boundary over `recorder`, with an empty repair queue kept only
+    /// in memory.
+    pub fn new(recorder: Recorder) -> Self {
         let own = recorder.front_origin().cloned();
         Self {
             recorder,
-            tree,
             repairs: Mutex::new(Repairs {
                 own,
                 ..Repairs::default()
@@ -362,27 +354,13 @@ impl Boundary {
         inputs
     }
 
-    /// New content at `raw`, under `dir/.git`: silent if that `.git` is
-    /// git's own data, else `PathRefused`, once per `.git`.
+    /// New content at `raw`, under `dir/.git`: `PathRefused`, once per
+    /// `.git` per mount, so a `git clone` raises one alarm, not one per
+    /// object.
     fn check_git_dir(&self, dir: &[u8], raw: &[u8]) {
-        {
-            let known = self.git_dirs();
-            if known.git.contains(dir) {
-                return;
-            }
-        }
-        let is_git = std::str::from_utf8(dir)
-            .ok()
-            .is_some_and(|d| nested::is_git_metadata(&self.tree, d).unwrap_or(false));
         let mut known = self.git_dirs();
-        if known.git.len() + known.refused.len() > GIT_DIRS_MAX {
-            known.git.clear();
+        if known.refused.len() >= GIT_DIRS_MAX {
             known.refused.clear();
-        }
-        if is_git {
-            known.refused.remove(dir);
-            known.git.insert(dir.to_vec());
-            return;
         }
         if known.refused.insert(dir.to_vec()) {
             drop(known);
@@ -662,6 +640,65 @@ mod tests {
             })
             .collect();
         assert_eq!(four_fields, vec!["1 2 3 61"]);
+    }
+
+    /// The reported-`.git` set holds at most [`GIT_DIRS_MAX`] entries: below
+    /// it a `.git` already reported raises nothing, and once it is full the
+    /// next check clears it, so that `.git` is reported again.
+    #[test]
+    fn reported_git_dirs_are_bounded_at_git_dirs_max() {
+        use agentfs_core::events::{Event, MemorySink};
+        use agentfs_core::identity::Context;
+        use agentfs_core::telemetry::Telemetry;
+        use agentfs_core::volume::{self, StateDir};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("backing");
+        std::fs::create_dir_all(&backing).unwrap();
+        let state = StateDir::new(dir.path().join("state"));
+        volume::init(&state, "vol", None).unwrap();
+        let sink = Arc::new(MemorySink::new());
+        let (recorder, _committer, _) = volume::open(
+            &state,
+            &backing,
+            Context {
+                volume: "vol".into(),
+                replica: "pod-0".into(),
+                pod_uid: "u".into(),
+                ..Context::default()
+            },
+            sink.clone(),
+            &Telemetry::noop(),
+        )
+        .unwrap();
+        let boundary = Boundary::new(recorder);
+        let refused = || {
+            sink.snapshot()
+                .into_iter()
+                .filter(|e| matches!(e, Event::PathRefused { .. }))
+                .count()
+        };
+        let check = |i: usize| {
+            let dir = format!("d{i}");
+            boundary.check_git_dir(dir.as_bytes(), format!("{dir}/.git/HEAD").as_bytes());
+        };
+
+        for i in 0..GIT_DIRS_MAX - 1 {
+            check(i);
+        }
+        assert_eq!(refused(), GIT_DIRS_MAX - 1);
+        // One short of the bound: a known `.git` is not reported again.
+        check(0);
+        assert_eq!(refused(), GIT_DIRS_MAX - 1);
+        check(GIT_DIRS_MAX - 1);
+        assert_eq!(refused(), GIT_DIRS_MAX);
+        assert_eq!(boundary.git_dirs().refused.len(), GIT_DIRS_MAX);
+        // At the bound: the set is cleared, so a known `.git` is reported
+        // again and the set never grows past the bound.
+        check(0);
+        assert_eq!(refused(), GIT_DIRS_MAX + 1);
+        assert_eq!(boundary.git_dirs().refused.len(), 1);
     }
 
     const NOBODY_CALLER: Caller = Caller {

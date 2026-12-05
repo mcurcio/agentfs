@@ -6,16 +6,20 @@
 //! `agentfs-engine` and `agentfs-transport` depend on it, and it depends on
 //! no other agentfs crate.
 
+pub mod apply;
 pub mod audit;
 pub mod caps;
 pub mod clients;
+pub mod forms;
 pub mod host;
 pub mod meta;
 pub mod name;
+pub mod patches;
 pub mod paths;
 pub mod pod;
 pub mod ports;
 pub mod replication;
+pub mod settings;
 pub mod tree;
 pub mod trees;
 pub mod units;

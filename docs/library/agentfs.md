@@ -14,6 +14,7 @@ it uses but the recording engine ([ranks](../architecture.md#ranks)).
 | `agentfs::volume` | `agentfs-volume` | The Volume domain: `ensure`, the lifecycle and the release verdict ([page](domains.md)) |
 | `agentfs::clients` | `agentfs-clients` | The Clients domain: attachments, grants and each fork's one writer ([page](domains.md)) |
 | `agentfs::trees` | `agentfs-trees` | The Trees domain: each fork's lifecycle ([page](domains.md)) |
+| `agentfs::patches` | `agentfs-patches` | The Patches domain: the patch queue's order at mount and its verdicts ([domains](domains.md#patches), [patches](../patches.md)) |
 | `agentfs::replication` | `agentfs-replication` | The Replication domain: one mirror of a volume's carried refs on one remote ([page](domains.md#replication)) |
 | `agentfs::service` | `agentfs-service` | One volume composed: its domains wired onto one store, their events dispatched, the drain ([page](service.md)) |
 | `agentfs::rules` | `agentfs-rules` | The Rules domain: where each new name of a tree lives, recorded or untracked ([trees](../trees.md#rules-and-the-untracked-area)) |
@@ -86,6 +87,25 @@ What it is meant to call:
 - `session::Sessions` and its `TreeSession`, a bound client's one route to
   its tree ([sessions](engine.md#sessions)), reached through
   `Domains::sessions`.
+- `tree_actor::Recording`'s `settle`, reached through
+  `Domains::sessions().recording()`: the wait for history before a read.
+  The service's take worker lands forks; `Domains::observe_takes` hears
+  each take
+  ([reading history and landing forks](service.md#reading-history-and-landing-forks)).
+- `engine::telemetry`'s `observe_*` calls, on a `Meter` of the consumer's own
+  `opentelemetry` 0.33 dependency: nothing is counted until the consumer
+  registers it. A volume's counts (its failed takes, its collisions, as
+  `agentfs.takes.collided`) come from the guard of `Recording::actor()`,
+  read once: `take_failures()`, `collisions()`, `verification()`
+  ([telemetry](engine.md#telemetry)).
+
+The consumer API writes and reads the live tree; it has no history reader.
+A consumer reads history with git, as any reader of the volume does: the
+`git` program, or a git library such as `git2`, on `<state>/history.git`
+(the root on `refs/heads/root`), laid out as [trees](../trees.md#what-a-commit-holds)
+says. Reading takes no lock and is safe while the volume is staged. History
+trails the files: call `Recording::settle()` first to read every save made
+so far.
 
 ### Outside the consumer API
 

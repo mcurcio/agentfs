@@ -35,7 +35,7 @@ its "Under CSI" steps apply to no volume today.
 
 | Kind | What it means | Check |
 |---|---|---|
-| `unreachable` | No answer: DNS, connection refused, a TLS handshake that fails before the certificate is checked, or no reply within the timeouts (30 s to connect, 5 min for a stalled transfer) | From the same pod or host: `git ls-remote <url>`. Proxies and network policies: agentfs uses only the proxy in `remote.<name>.proxy` or `http.proxy` (shown by `agentfs status` as `proxy:`), never `HTTP(S)_PROXY`; a proxy that is down or refuses the connection is `unreachable` too. For `https://` the binary must be built with the `https` feature |
+| `unreachable` | No answer: DNS, connection refused, a TLS handshake that fails before the certificate is checked, or no reply within the timeouts (30 s to connect, 5 min for a stalled transfer) | From the same pod or host: `git ls-remote <url>`. Proxies and network policies: agentfs uses only the proxy in `remote.<name>.proxy` or `http.proxy` (shown by `agentfs status` as `proxy:`), never `HTTP(S)_PROXY`; a proxy that is down or refuses the connection is `unreachable` too. An `https://` remote in a binary built without the `https` feature is not retried: it is left out at boot, its warning naming the missing feature |
 | `untrusted_host` | The remote host is not trusted. SSH: its host key is not in the remote's `agentfsKnownHosts` for that host and port (unknown host), differs from the one listed (changed key), is of a type the file does not list, or is marked `@revoked`; or its host certificate is not trusted (no matching `@cert-authority` line lists its CA, or the CA is `@revoked`, or it is expired or not yet valid, not for the URL's host, not a host certificate, has critical options or a bad signature); or the file is missing or unreadable. HTTPS: libgit2 refused its TLS certificate (a host name it does not cover, an untrusted, self-signed or expired certificate). The key or credential was **not** sent | The message names the file, the host as looked up (`[host]:port` on a port other than 22), the key type and its `SHA256:` fingerprint. Compare with the provider's published fingerprints or `ssh-keyscan -p <port> <host> \| ssh-keygen -lf -`. **A changed key may be an attack:** confirm the new fingerprint out of band before replacing known_hosts. "Lists only ..." means known_hosts lacks the key type the server offered: add every type `ssh-keyscan` prints. A refused certificate names its CA's fingerprint: inspect the server's certificate with `ssh-keygen -L -f <cert>` (validity, principals, signing CA) and check the `@cert-authority` line's host patterns and key. For HTTPS: the system CA certificates, and that the URL's host is the certificate's |
 | `auth` | The remote refused the credential or key, or none could be read | HTTP(S): the file named by `remote.<name>.agentfsCredentials`: `username=` and `password=` lines, or a bare token (used as the password, with the URL's username or `x-access-token`). Token scopes: it must be allowed to push to the repository (GitHub: contents write). SSH: the file named by `remote.<name>.agentfsSshKey` must be a private key (the message says if it is a `.pub` file or unreadable) whose public half is authorized for the URL's user (else `git`) with write access (GitHub: a deploy key with write access). An encrypted key needs `agentfsSshKeyPassphrase`; `cannot decrypt <key> with <file>` means the passphrase file does not match the key (after `ssh-keygen -p`, update both). With `agentfsSshAgent`: `ssh-agent at <socket>` means the agent could not be reached or holds no identity (is it running, is the socket path right?); "rejected every identity" lists the fingerprints offered, none of which the server authorizes (sshd also stops after `MaxAuthTries`, default 6). Either file is re-read when it changes, so a rotated Secret is picked up without a restart. A credential or key is only sent to the host (and port) of the push URL: check `pushurl` and `url` agree with where it is valid |
 | `refused` | Connected and authenticated, but the push was rejected | The message says why: branch protection or rules on `agentfs/*`, a server-side hook, `receive.fsckObjects` (agentfs checks git's fsck rules before committing ([recording](../recording.md)), so this points at another policy), a file size limit lower than `remote.<name>.agentfsMaxBlobSize`, a quota |
@@ -190,7 +190,7 @@ changes:
 |---|---|---|
 | `warning: remote <name> is left out: <key> = "<value>": <why>` at boot | The section cannot be pushed to (a relative credential path, a bad `agentfsRootBranch`, `agentfsForkRemote = true`, an `agentfsPush` other than `branch`, a proxy with a user or password, an `https://` or SOCKS proxy, a password or token in the URL, a URL or key the transport refuses); its `url` is logged `not built: ... (push)` | Fix `<key>` in the operator settings; it takes effect at the next start |
 | `tree PushFailed: <remote>: <kind>: <message>; retry in <delay>` | No result; retried at 1, 2, 4, 8, then every 15 minutes, a success resetting it | By kind, as in [Diagnose by kind](#diagnose-by-kind): `unreachable`, `auth`, `untrusted_host` and `refused` read the same. `local` is this side: the volume's `history.git` unreadable, or a pack the repack removed under a long push (retried with a fresh handle). `non_fast_forward` here means a ref other than a save moved on the remote between an attempt's pushes: it clears at the next attempt (a save that itself diverged is a `tree PushDiverged` line, left as it is). Credential and key files are re-read at the next attempt; a changed URL or key needs a restart |
-| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused one ref: a hook, a protected branch, a forge rule | The message says why. A host that refuses every ref outside `refs/heads/` refuses each `refs/agentfs/<volume>/v0/...` ref, so the remote is never settled while the published branch updates: allow `refs/agentfs/*` there (a rule or a hook), or use another host. No forge is tested |
+| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused one ref: a hook, a protected branch, a forge rule; on a path or `file://` remote, `failed to lock file`: a ref lock a killed push left | The message says why; a lock is handled as under **At a stop** below. A host that refuses every ref outside `refs/heads/` refuses each `refs/agentfs/<volume>/v0/...` ref, so the remote is never settled while the published branch updates: allow `refs/agentfs/*` there (a rule or a hook), or use another host. No forge is tested |
 | `tree PushDiverged`, `tree PushHeldBy` | Another writer, or another volume, holds one of the volume's refs | [divergence.md](divergence.md#tree-volumes) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again | Nothing |
 
@@ -213,15 +213,32 @@ A push to a path or `file://` remote still updating it 10 s after
 `--push-grace` is abandoned with `final push: <remote>: still updating the
 local remote 10s after the push grace's end; abandoned, and a ref lock may
 remain in the remote`, and a kill inside such an update leaves a lock with
-no line at all. Every later push of that ref then fails as `tree
-PushFailed: <remote>: refused: ... failed to lock file
-'<remote>/<ref>.lock' for writing`, the ref one under
-`refs/agentfs/<volume>/v0/`, `refs/notes/agentfs/<volume>/v0/` or the
-published branch, or `packed-refs.lock`. Make sure nothing else writes the
-remote (no other volume's host or mount pushing to it at that moment), then
-remove the lock the error names; the next attempt goes through:
+no line at all. Every later push of that ref is then refused:
+
+```
+tree PushRefused: <remote>: <ref>: failed to lock file '<remote>/<ref>.lock' for writing
+final push: <remote>: pushed, with refs diverged or refused
+```
+
+A refused ref is not retried on the schedule: the next attempt comes when
+the root or a collision ref moves, and is refused again while the lock
+stays.
+
+- **A lock under the volume's own prefix** (`refs/agentfs/<volume>/v0/` or
+  `refs/notes/agentfs/<volume>/v0/`) is removed when the volume next starts,
+  before its first push, with a line `tree RefLockRemoved: <remote>:
+  <lock>: left by a push that was killed; removed`
+  ([remotes](../remotes.md#when-a-tree-volume-pushes)). Restart the volume
+  (`agentfs mount` or `agentfs host`; a pod restart). A `tree
+  RefLockNotRemoved` line instead says why it could not be: fix that (the
+  remote's permissions) and restart, or remove it as below.
+- **A lock other writers share**, on the published branch
+  (`refs/heads/<agentfsRootBranch>`) or `packed-refs.lock`, stays. Make sure
+  nothing else writes the remote (no other volume's host or mount pushing to
+  it at that moment), then remove the lock the error names; the next
+  attempt goes through:
 
 ```sh
-find <remote>/refs/agentfs/<volume> <remote>/refs/notes/agentfs/<volume> <remote>/refs/heads -name '*.lock'
+find <remote>/refs/heads -name '*.lock'; ls <remote>/packed-refs.lock
 rm <the lock the error names>
 ```

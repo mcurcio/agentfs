@@ -271,7 +271,8 @@ What the checks of the crates, `ci/check-deps.sh` and clippy's bans do not
 read, beside each:
 
 - **Purity** (`the_pure_ranks_are_no_std`, the compiler, and
-  `ci/check-deps.sh`'s `ok   referee alone` and `ok   referee`). A `no_std`
+  `ci/check-deps.sh`'s `ok   referee alone`, `ok   referee` and their
+  `forms` lines). A `no_std`
   crate still calls what its dependencies make `pub`: I/O through a
   dependency's API is not read, but for `agentfs-lines`' I/O half, its `io`
   feature, which `check-deps.sh` refuses in what the landing rules link and
@@ -339,13 +340,14 @@ Every push runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
   set of the binary links, and that the library crate `agentfs` links no
   recording engine, FUSE, OpenTelemetry SDK, TLS or SSH and turns on no
   `test-util` or `failpoints` feature; and that the landing rules
-  (`agentfs-referee`) build alone, without `agentfs-lines`' `io` feature,
-  and link no git, libc, rustix or OpenTelemetry. Then the library as a consumer builds
+  (`agentfs-referee`) and the storage forms (`agentfs-forms`) each build
+  alone, without `agentfs-lines`' `io` feature, and link no git, libc,
+  rustix or OpenTelemetry. Then the library as a consumer builds
   it, without `test-util`: clippy of `agentfs-engine`, `agentfs-service`
   and `agentfs`'s libraries, and `agentfs`'s doctest.
 - **test:** the workspace tests under nextest's `ci` profile, then the
   doctests with `cargo test --doc`, with default and all features. They
-  include `restore` and `revert` without a mount
+  include `restore` and `revert` on a stopped tree volume
   ([`cli_restore.rs`](../crates/agentfs-cli/tests/cli/cli_restore.rs)), and the
   `.gitmodules` checks against the runner's `git` (the parser against
   `git config --list`, the checks against `git fsck`), Git LFS through the
@@ -388,7 +390,8 @@ Every push runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
   front and `patch apply` at their failpoints. The `test (all)` job runs
   both as well.
 - **e2e csi-sanity** ([`ci/csi-sanity.sh`](../ci/csi-sanity.sh)): the
-  Kubernetes CSI conformance suite csi-test (`csi-sanity` v5.6.0, pinned)
+  Kubernetes CSI conformance suite csi-test (`csi-sanity`, pinned in
+  [`ci/install-csi-sanity.sh`](../ci/install-csi-sanity.sh))
   against `agentfs-csi` with real `agentfs init` and `agentfs host`
   children and FUSE views: every controller and node call, error codes,
   idempotency and cleanup, then no agentfs mount, published record or host
@@ -423,7 +426,7 @@ tests the container image on every push:
   server. It checks root and uid 10000 writers (one through a `subPath` of
   the FUSE mount), operator rules, the invisible state area, authors and
   pod, namespace and node trailers in commits pushed over HTTP with the
-  credential Secret, a restore through `kubectl exec`, the final commit
+  credential Secret, the final commit
   and final push when the pod is deleted, in-place recovery after `kill
   -9` of the daemon (`ENOTCONN` for the workload, the kubelet restarting
   the sidecar, which stacks over the dead mount, both writers carrying on
@@ -446,7 +449,8 @@ tests the container image on every push:
 - **e2e fork claims** ([`ci/e2e-csi-forks.sh`](../ci/e2e-csi-forks.sh)):
   fork claims on the CSI driver in kind: a fork claim of a claim in use,
   served in its source's volume, its pod's write landing in the source
-  and seen by the source's pod, the admission policy, `link: unlinked`
+  and seen by the source's pod, a database group landing whole, the
+  admission policy, `link: unlinked`
   and `landing: approval` refused, and deleting the fork claim ending the
   fork ([csi.md](csi.md#14-forks)).
 - **publish** (main only, after the three kind tests): pushes the tested image to
@@ -517,12 +521,12 @@ them to where they run. The CI jobs are described above.
 | Any user: root and uid 10000 write with normal permission semantics | `ci/e2e-trees-tracer.sh` and the Docker examples (uid 10000 in a container); the kind jobs, in a pod |
 | The history is invisible: no history, journal, state or credential is reachable through the mount | the kind jobs and the Docker examples, where only the agentfs container mounts the state area; `launcher_mount.rs` (a mount point inside the state area is refused) |
 | Rules: ignores apply only to new paths, a tracked file stays recorded, tracked rule files cannot turn recording off | the unit tests of `agentfs-rules` and `rules.rs`; `ci/e2e-trees.sh`, with operator rules in `info/exclude` |
-| Nested repositories: a clone, a bare clone and `git init` at the root behave as documented, and nesting deletes nothing from history | the unit tests of `agentfs-rules` (names inside a nested repository stay untracked); not tested through a mount or a front |
+| Nested repositories: a repository made with `git init` in a view records its commits and `git gc` as documented, and nesting deletes nothing from history | on tree views, the unit tests of `agentfs-rules` (a nested repository's files tracked, kept whole under a `.git`), the engine's `tree_keyed.rs` and `tree_rename_order.rs`, and `ci/e2e-nested-git.sh` (workflow `ci`): a `git commit` loop and a `git gc` through a mount, the host killed, the remote's commits laid out by the runbook and fsck'd |
 | Remotes: interval pushes reach two remotes, and an unreachable remote, a refused push and a non-fast-forward each raise an alarm while the filesystem keeps working | the unit tests of `push.rs`, `cli_push.rs`, the `crash` job's diverged remote |
 | Pre-commit checks: a path git's fsck or a remote limit would refuse is not recorded, and raises an alarm | the unit tests of `checks.rs` (the recording engine) |
 | Shared repositories: two volumes push on their own refs without contending, a rival writer is detected as divergence, identities follow the templates | the unit tests of `push.rs`, `crates/agentfs-cli/tests/cli/cli_identity.rs` |
-| Recovery: a file and a whole commit are restored, and the restore is recorded | `crates/agentfs-cli/tests/cli/cli_restore.rs` |
-| Telemetry: the metrics are exported and move as expected | `cli_telemetry.rs` without a collector; `ci/e2e-telemetry.sh` (a tree mount's `agentfs.not_built`) against a real collector. The export of these counters is not tested, though the behaviour each counts is: `agentfs.history_service.superseded` and `.resyncs`, `agentfs.fuse.create_as_caller_fallbacks` and `.racy_rechecks`, `agentfs.reconcile.records` and `.failures`, `agentfs.nested.gitdir_heuristic` |
+| Recovery: a file and a whole commit are restored on a stopped tree volume, each recorded; a killed revert is finished once, by the next run or the next mount's boot | `crates/agentfs-cli/tests/cli/cli_restore.rs`, `cli_mount.rs`, `crates/agentfs-service/tests/recover.rs`; `ci/e2e-trees-tracer.sh` (workflow `image`) |
+| Telemetry: the metrics are exported and move as expected | `cli_telemetry.rs` without a collector; `ci/e2e-telemetry.sh` (a tree mount's `agentfs.not_built`) against a real collector. The export of these counters is not tested, though the behaviour each counts is: `agentfs.history_service.superseded` and `.resyncs`, `agentfs.fuse.create_as_caller_fallbacks` and `.racy_rechecks`, `agentfs.reconcile.records` and `.failures` |
 | Performance of tree views is recorded for the many-file create and the other release workloads on XFS and ext4 | `ci/e2e-trees-tracer.sh --figures` in the `image` workflow ([performance.md](performance.md#tree-views-release-build)) |
 | LFS content is readable through `git clone` plus `git lfs pull` | `crates/agentfs-cli/tests/cli/cli_lfs.rs` |
 | The patch queue: a conflicting patch is set aside and the rest go on, the volume mounts, and a crash and replay never applies a patch twice | the unit tests of `agentfs_core::patch`, `cli_patch.rs` |
@@ -555,6 +559,12 @@ evidence. CI scripts judge the build:
 
 - `e2e-trees.sh` and `e2e-trees-ordering.sh` (workflow `ci`): recording,
   objects, the anonymous first link, immediate reopen.
+- `e2e-nested-git.sh` (workflow `ci`, job `nested-git`): a nested
+  repository's commit loop and `git gc` through a mount pushed to a
+  `file://` remote, the host killed, and the remote's last and mid-loop
+  commits laid out by
+  [runbooks/nested-repositories.md](runbooks/nested-repositories.md)'s
+  block, each `git fsck --full` clean and its log a prefix of the loop's.
 - `e2e-tree-conformance.sh`: fixed model cases and byte calls against a
   plain Linux file.
 - `phase1-replay` and `e2e-tree-replay.sh`: the model's in-scope scenarios
@@ -576,7 +586,8 @@ evidence. CI scripts judge the build:
   `tree.close_decide`, on a failpoints build ([trees](trees.md#pending-saves)).
 - `power-loss-trees.sh`: dm-log-writes replay on ext4 and XFS, on the
   upstream and a fork, each checkpoint also rebuilding the refs from the
-  journal alone.
+  journal alone; its `groups` leg replays SQLite databases' commits
+  ([trees](trees.md#members-and-points)).
 - `e2e-trees-tracer.sh --figures FS` (workflow `image`, on ext4 and XFS):
   the release figures in
   [performance.md](performance.md#tree-views-release-build), each workload
@@ -609,8 +620,8 @@ evidence. CI scripts judge the build:
   sets up buildx or creates a kind cluster around these helpers, or a job
   that pulls without the action. The examples and charts users run keep
   Docker Hub as their default.
-- **Outside tools have one home each, and neither kind's release download
-  nor the runner's third-party apt sources can fail CI.** Debian packages come from
+- **Outside tools have one home each, and neither kind's nor mdBook's
+  release download nor the runner's third-party apt sources can fail CI.** Debian packages come from
   [`ci/apt-install.sh`](../ci/apt-install.sh) `<packages>`, which runs
   `apt-get update` and `apt-get install` against the runner's Ubuntu
   archive alone (`/etc/apt/sources.list.d/ubuntu.sources`), never the
@@ -632,19 +643,42 @@ evidence. CI scripts judge the build:
   so a runner image without Go breaks it in the open, not in an outage. kubectl has no fallback, because
   its main package is in `k8s.io/kubernetes`, which `go install` cannot
   build; the cache is what shelters it from dl.k8s.io. A bad checksum
-  always fails. A test (`ci_installs_outside_tools_through_their_homes`)
+  always fails. mdBook comes from
+  [`ci/install-mdbook.sh`](../ci/install-mdbook.sh), the one home of its
+  version and SHA-256, in the same pattern: docs.yml's book job restores
+  the release tarball from the Actions cache under a key made of those
+  pins (`ci/install-mdbook.sh --cache-key`) and saves it only when it is
+  the pinned tarball; when GitHub refuses the release, the script builds
+  mdBook at the same version with `cargo install --locked` from
+  crates.io, which checks every crate against the crates.io index's
+  checksum and mdBook's published `Cargo.lock` in place of the release's
+  SHA-256, and raises a warning. That build takes minutes, not seconds,
+  and is not cached, so it runs again on each refused cold-cache run.
+  docs.yml's `book-fallback` job drills it on every run.
+  csi-sanity comes from
+  [`ci/install-csi-sanity.sh`](../ci/install-csi-sanity.sh), the one home
+  of its version. csi-test publishes no release binary, so the script
+  builds it with `go install` from Go's module proxy, checked against Go's
+  checksum database; ci.yml's csi-sanity job restores the build from the
+  Actions cache under a key made of the pin (`ci/install-csi-sanity.sh
+  --cache-key`), keeps it only when Go's build information names the
+  pinned version, and builds and saves it only on a miss.
+  A test (`ci_installs_outside_tools_through_their_homes`)
   refuses `apt-get`, `apt` or `aptitude` outside `ci/apt-install.sh`
   (lines a shell reads from a heredoc included), a kind or kubectl
-  download outside `ci/install-kind.sh`, a workflow that runs the script
+  download outside `ci/install-kind.sh`, an mdBook download or `cargo
+  install mdbook` outside `ci/install-mdbook.sh`, a `go install` of csi-test outside
+  `ci/install-csi-sanity.sh`, a workflow that runs the script
   without the action, and a heredoc that never ends, which would hide the
   lines after it. Other outside hosts can still fail a job when they
   refuse, with no cache or fallback yet: dl.k8s.io for kubectl on a cache
   miss; get.helm.sh through `azure/setup-helm`; GitHub releases for
-  Prometheus, helm-docs, resvg, mdBook and the tools
+  Prometheus, helm-docs, resvg and the tools
   `taiki-e/install-action` fetches; kernel.org for git on a cache miss of
   the pinned-git action; raw.githubusercontent.com in
   `ci/install-replay-log.sh`; proxy.golang.org and sum.golang.org for
-  csi-sanity and for kind's fallback itself; Docker Hub's mirror for
+  csi-sanity on a cache miss and for kind's fallback itself; crates.io for mdBook's
+  fallback; Docker Hub's mirror for
   images; and the Python packages of chart-testing. The next refusal
   among them extends this pattern to its host.
 - **The image is published after the kind jobs pass.** The `image`
@@ -675,3 +709,23 @@ evidence. CI scripts judge the build:
   when the daemon ended before the kill, exits other than by the kill, or
   left no mount entry, and `tree_wait_exit`'s message and status are never
   hidden.
+- **A killed agentfs is over only when its lease is free.** Its git children
+  hold the state area's lease until their parent-death signal ends them,
+  which an uninterruptible fsync delays, so a restart as soon as the killed
+  process is reaped can exit 75 (the [engine](library/engine.md)). A script
+  ends every kill with `tree_kill_mount PID LOG STATE MOUNTPOINT...`, or
+  `tree_killed PID LOG STATE [MOUNTPOINT...]` after a failpoint's own kill:
+  both wait for the exit (137), unmount, and block on the lease
+  (`tree_lease_free`, the shell's `TreeStateArea::wait_for_lease`), naming
+  each process that still holds it when its bound runs out. A test
+  (`ci_kills_end_with_the_lease_free`) refuses a status compared with 137,
+  the lease named, or a SIGKILL sent by hand outside
+  `ci/tree-git-test-lib.sh`, but for the targets it lists that are no
+  agentfs the script restarts; a Python script that sends SIGKILL waits on
+  the lease itself, as `ci/trees-restart.py` does. A Rust test that kills a
+  process serving a tree volume reaps it and waits on
+  `TreeStateArea::wait_for_lease` before it opens the volume again: the
+  engine tests through `trees::reopen_after_kill`, the FUSE unit tests
+  through `kill_worker`, `launcher_mount` through `Volume::kill`. No
+  repository test checks this in Rust, because the text of a kill does not
+  show whether its target serves a volume.

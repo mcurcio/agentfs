@@ -9,6 +9,7 @@ mod git_http;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use agentfs_contracts::TreeId;
@@ -21,8 +22,9 @@ use agentfs_contracts::replication::{MAJOR, Outcome, PushFailureKind, RetrySched
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::{StartPoint, VolumeId, VolumeSpec};
 use agentfs_engine::operator_settings::OperatorSettings;
-use agentfs_engine::tree_actor::Took;
-use agentfs_service::{Domains, Launcher, MirrorStatus, Unstaged, init};
+use agentfs_engine::session::TreeSession;
+use agentfs_engine::tree_actor::Recording;
+use agentfs_service::{Domains, Launcher, MirrorStatus, TakeEvent, Unstaged, init};
 use git_http::GitHttp;
 
 const SETTLE: Duration = Duration::from_secs(20);
@@ -133,12 +135,23 @@ impl Volume {
         std::fs::write(&self.include, text).unwrap();
     }
 
+    /// Staged, its take worker's landings and failed takes heard on
+    /// [`Staged::took`].
     fn stage(&self, retry: RetrySchedule) -> Staged {
         let settings = OperatorSettings::read(&self.state).unwrap();
-        let domains = Domains::stage(&self.state, launcher().with_retry(retry), &settings).unwrap();
+        let mut domains =
+            Domains::stage(&self.state, launcher().with_retry(retry), &settings).unwrap();
+        let (heard, took) = mpsc::channel();
+        let heard = Mutex::new(heard);
+        domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| {
+            if matches!(event, TakeEvent::Landed | TakeEvent::Failed) {
+                let _ = heard.lock().unwrap().send(());
+            }
+        }));
         Staged {
             domains,
             sessions: BTreeMap::new(),
+            took,
         }
     }
 
@@ -151,6 +164,8 @@ impl Volume {
 struct Staged {
     domains: Domains,
     sessions: BTreeMap<TreeId, (SessionId, agentfs_contracts::clients::ClientId)>,
+    /// One message per landing or failed take of the volume's take worker.
+    took: mpsc::Receiver<()>,
 }
 
 const FILE: Attrs = Attrs {
@@ -164,6 +179,13 @@ const FILE: Attrs = Attrs {
 impl Staged {
     /// `name` written whole as `bytes` in `tree` and closed: one save.
     fn save_in(&mut self, tree: TreeId, name: &str, bytes: &[u8]) {
+        let (session, handle) = self.open_in(tree, name, bytes);
+        session.close(handle).unwrap();
+    }
+
+    /// `name` written whole as `bytes` in `tree`, left open: its session and
+    /// handle, which the caller closes.
+    fn open_in(&mut self, tree: TreeId, name: &str, bytes: &[u8]) -> (TreeSession, u64) {
         let (session, _) = *self.sessions.entry(tree).or_insert_with(|| {
             let binding = self
                 .domains
@@ -183,7 +205,28 @@ impl Staged {
             guard.write(handle, 0, bytes, false).unwrap();
             handle
         };
-        session.close(handle).unwrap();
+        (session, handle)
+    }
+
+    fn recording(&self) -> Arc<Recording> {
+        self.domains.sessions().recording().clone()
+    }
+
+    /// Waits on the take worker's events, the domains settled at each as the
+    /// binary settles them, until `done` holds of history as built. The
+    /// bound only fails a test whose worker never takes: nothing waits on it.
+    fn until_taken(&mut self, done: impl Fn(&Recording) -> bool) {
+        let recording = self.recording();
+        loop {
+            recording.settle().unwrap();
+            if done(&recording) {
+                return;
+            }
+            self.took
+                .recv_timeout(SETTLE)
+                .expect("the take worker took nothing more");
+            self.domains.settle();
+        }
     }
 
     fn save(&mut self, name: &str, bytes: &[u8]) {
@@ -680,6 +723,12 @@ fn zero_remotes_is_a_volume() {
     assert!(staged.domains.mirrors().is_empty());
     staged.save("a.txt", b"1\n");
     assert!(staged.settle().is_empty());
+    // With no mirror, the settle still waits for the build: git reads the
+    // save at once (docs/library/service.md).
+    assert_eq!(file_at(&volume.store(), "refs/heads/root", "a.txt"), "1");
+    staged.save("a.txt", b"2\n");
+    assert!(staged.settle().is_empty());
+    assert_eq!(file_at(&volume.store(), "refs/heads/root", "a.txt"), "2");
     staged.unstage();
     assert!(
         staged
@@ -960,9 +1009,14 @@ fn a_lost_race_on_a_smart_remote_is_refused_not_overwritten() {
     assert_eq!(refs(&served)[&root], outside, "the outside commit is kept");
 }
 
-/// A landing that collides in the root: its losing commit, once taken,
-/// and the root's head the fork started from (an ancestor of the loser).
-fn collide(staged: &mut Staged) -> (String, String) {
+/// A landing that collides in the root, landed by the volume's take worker:
+/// its losing commit and the root's head the fork started from. The root's
+/// save of `a.txt` stays open across the fork's save, so the fork's landing,
+/// which writes `a.txt`, waits for it (a take never lands where a write-open
+/// holds a key it writes: docs/trees.md, "Takes"); `held` runs meanwhile,
+/// with the loser and the base, before the collision ref exists. The fork
+/// ends once its landing is taken.
+fn collide(staged: &mut Staged, held: impl FnOnce(&str, &str)) -> (String, String) {
     staged.save("a.txt", b"base\n");
     let base = staged.head();
     let key = ForkKey::parse("pvc-1").unwrap();
@@ -976,9 +1030,9 @@ fn collide(staged: &mut Staged) -> (String, String) {
             },
         )
         .unwrap();
-    staged.save("a.txt", b"parent\n");
+    let (root, open) = staged.open_in(TreeId::Root, "a.txt", b"parent\n");
     staged.save_in(fork, "a.txt", b"child\n");
-    let recording = staged.domains.sessions().recording().clone();
+    let recording = staged.recording();
     recording.settle().unwrap();
     let loser = recording
         .history()
@@ -986,18 +1040,15 @@ fn collide(staged: &mut Staged) -> (String, String) {
         .head(fork)
         .unwrap()
         .to_string();
+    held(&loser, &base);
+    root.close(open).unwrap();
+    let kept = format!("refs/collisions/root/{loser}");
+    staged.until_taken(|recording| {
+        let refs = recording.history().snapshot().refs();
+        refs.iter().any(|(name, _)| *name == kept)
+    });
+    staged.domains.end_keyed(&key).unwrap();
     (loser, base)
-}
-
-/// The landing taken: the collision ref recorded.
-fn land(staged: &mut Staged) {
-    staged
-        .domains
-        .end_keyed(&ForkKey::parse("pvc-1").unwrap())
-        .unwrap();
-    let recording = staged.domains.sessions().recording().clone();
-    while recording.take_next(TreeId::Root).unwrap() == Took::Taken {}
-    recording.settle().unwrap();
 }
 
 #[test]
@@ -1011,8 +1062,7 @@ fn a_collision_ref_is_pushed_create_only() {
         &origin(remote.to_str().unwrap(), None),
     );
     let mut staged = volume.stage(QUICK);
-    let (loser, _) = collide(&mut staged);
-    land(&mut staged);
+    let (loser, _) = collide(&mut staged, |_, _| {});
     let collision = prefixed("vol-a", &format!("collisions/root/{loser}"));
     assert!(refs(&volume.store()).contains_key(&format!("refs/collisions/root/{loser}")));
     staged.settle();
@@ -1030,18 +1080,18 @@ fn a_collision_ref_is_pushed_create_only() {
         &origin(remote.to_str().unwrap(), None),
     );
     let mut staged = volume.stage(QUICK);
-    let (loser, base) = collide(&mut staged);
-    assert_eq!(staged.outcome(), clean());
+    let store = volume.store();
+    let mut first = None;
+    let (loser, _) = collide(&mut staged, |loser, base| {
+        // At the fork's start: an ancestor of the loser, which only a
+        // fast-forward rule would move.
+        git(&store, &["merge-base", "--is-ancestor", base, loser]);
+        let collision = prefixed("vol-a", &format!("collisions/root/{loser}"));
+        git(&remote, &["update-ref", &collision, base]);
+        first = Some(base.to_owned());
+    });
+    let first = first.unwrap();
     let collision = prefixed("vol-a", &format!("collisions/root/{loser}"));
-    // At the fork's start: an ancestor of the loser, which only a
-    // fast-forward rule would move.
-    git(
-        &volume.store(),
-        &["merge-base", "--is-ancestor", &base, &loser],
-    );
-    let first = base;
-    git(&remote, &["update-ref", &collision, &first]);
-    land(&mut staged);
     match staged.outcome() {
         Outcome::Pushed {
             root_held: true,
@@ -1102,4 +1152,75 @@ fn notes_are_pushed_per_volume() {
     }
     assert_ne!(tips[0].1, tips[1].1);
     assert!(!on_remote.contains_key("refs/notes/agentfs-verify"));
+}
+
+/// A ref lock in `remote` for `name`, as libgit2's local transport leaves
+/// one when its process is killed inside the ref update.
+fn plant_lock(remote: &Path, name: &str) -> PathBuf {
+    let lock = remote.join(format!("{name}.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "0000000000000000000000000000000000000000\n").unwrap();
+    lock
+}
+
+/// A volume pushed once to a bare remote, then stopped.
+fn pushed_once(root: &Path, remote: &Path) -> Volume {
+    let volume = Volume::create(root, "v", "vol-a", &origin(remote.to_str().unwrap(), None));
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    drop(staged);
+    volume
+}
+
+#[test]
+fn a_stale_lock_under_the_prefix_is_removed_at_the_mirrors_start() {
+    let name = "a_stale_lock_under_the_prefix_is_removed_at_the_mirrors_start";
+    let Some(stderr) = in_child(name) else {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = bare(&dir.path().join("remote.git"));
+        let volume = pushed_once(dir.path(), &remote);
+        let root = plant_lock(&remote, &prefixed("vol-a", "root"));
+        let verify = plant_lock(&remote, &notes("vol-a", "verify"));
+        let mut staged = volume.stage(QUICK);
+        staged.save("a.txt", b"2\n");
+        assert_eq!(staged.outcome(), clean(), "the root was pushed again");
+        staged.unstage();
+        staged.domains.stop_mirrors(Duration::from_secs(5));
+        let head = staged.head();
+        drop(staged);
+        assert_eq!(refs(&remote)[&prefixed("vol-a", "root")], head);
+        assert!(!root.exists(), "{root:?}");
+        assert!(!verify.exists(), "{verify:?}");
+        return;
+    };
+    for name in [prefixed("vol-a", "root"), notes("vol-a", "verify")] {
+        let line = format!("tree RefLockRemoved: origin: {name}.lock");
+        assert!(
+            stderr.lines().any(|l| l.starts_with(&line)),
+            "{line}: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("tree PushRefused"), "{stderr}");
+}
+
+#[test]
+fn only_the_volumes_own_locks_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = bare(&dir.path().join("remote.git"));
+    let volume = pushed_once(dir.path(), &remote);
+    let others = [
+        plant_lock(&remote, &prefixed("vol-b", "root")),
+        plant_lock(&remote, &notes("vol-b", "verify")),
+        plant_lock(&remote, "refs/heads/main"),
+        plant_lock(&remote, "packed-refs"),
+    ];
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"2\n");
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(refs(&remote)[&prefixed("vol-a", "root")], staged.head());
+    drop(staged);
+    for lock in &others {
+        assert!(lock.exists(), "{lock:?} is not this volume's");
+    }
 }

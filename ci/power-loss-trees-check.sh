@@ -14,6 +14,14 @@
 # And for a file moved from the untracked area into the tree: bytes a program
 # fsynced in the area are in the area or in the tree.
 #
+# With LEG=groups (the databases of power-loss-trees.sh's `groups` leg),
+# steps 3 and 4 are ci/trees-groups.py's `power`: every writer's point
+# restores, a recovery point holds the files as the database left them and
+# restores once a commit of it had returned, the
+# head holds every row committed before the cut (in `delete` mode at FULL,
+# every one before the last) and a writer's point holds it, and a database's
+# group is adopted once its first file was created.
+#
 # `ci/power-loss-trees-check.sh self-test` runs the oracle on planted images,
 # with no device: it must refuse a later call without an earlier one, a lost
 # call an fsync covered, and fsynced bytes in neither place.
@@ -257,7 +265,15 @@ PYMARK
 else
   cp "$m/receipts" "$m/returned"
 fi
-if ! wrong=$(oracle check "$OPS" "$m/returned" "$gitdir" "$FORK" "$m/state/untracked" 2>&1); then
+if [ "${LEG:-files}" = groups ]; then
+  if ! wrong=$(python3 "$(dirname "$0")/trees-groups.py" power --git-dir "$gitdir" --area "$m/state/untracked/root" \
+      --recovery-log "$m/recovery.log" --returned "$m/returned" --adopted GA=d.db \
+      --db GD=d.db:delete:FULL --db GE=e.db:delete:EXTRA --db GW=w.db:wal:FULL 2>&1); then
+    install -m 0644 "$m/recovery.log" "$RECOVERY_LOG_DIR/recovery-$point.log" || true
+    printf '%s\n' "$wrong" >&2
+    fail "$(printf '%s\n' "$wrong" | sed -n '/^FAIL/p;$p' | sed -n 1p)"
+  fi
+elif ! wrong=$(oracle check "$OPS" "$m/returned" "$gitdir" "$FORK" "$m/state/untracked" 2>&1); then
   fail "$(printf %s "$wrong" | tail -n 1)"
 fi
 tree_git_no_duplicate_opens "$gitdir" || fail "duplicate Agentfs-Open"

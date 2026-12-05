@@ -6,10 +6,10 @@
 # brings OpenSSL. The library: no recording engine, no FUSE, no
 # OpenTelemetry SDK or exporter, no TLS and no libssh2, and no crate of the
 # workspace with a test build's feature (test-util, failpoints) turned on.
-# The landing rules (agentfs-referee): built alone, so agentfs-lines' I/O
-# half (its `io` feature) is off and a call into it does not compile; and
-# what they link holds no git, no operating-system binding, no
-# OpenTelemetry and never that feature.
+# The landing rules (agentfs-referee) and the storage forms (agentfs-forms):
+# each built alone, so agentfs-lines' I/O half (its `io` feature) is off and
+# a call into it does not compile; and what each links holds no git, no
+# operating-system binding, no OpenTelemetry and never that feature.
 # The recording engine is refused here, not by the ranks: its rank is the
 # tree engine's, until M9 deletes it (docs/development.md, "Build settings").
 # The ranks refuse the FUSE layer.
@@ -60,9 +60,15 @@ echo "ok   library features"
 
 cargo check --locked --quiet -p agentfs-referee --lib || fail "referee alone does not build"
 echo "ok   referee alone"
+cargo check --locked --quiet -p agentfs-forms --lib || fail "forms alone does not build"
+echo "ok   forms alone"
 
-referee=$(cargo tree --locked -p agentfs-referee -e normal,features --prefix none --format '{p}')
-found=$(grep -E '^(git2|libgit2-sys|libc|rustix|opentelemetry[a-z_-]*) |^agentfs-lines feature "io"' <<<"$referee" |
-  sed 's/ (\*)$//' | sort -u || true)
-[ -z "$found" ] || fail "referee links $(echo "$found" | tr '\n' ' ')"
-echo "ok   referee"
+pure_links() { # label cargo-tree-output
+  local found
+  found=$(grep -E '^(git2|libgit2-sys|libc|rustix|opentelemetry[a-z_-]*) |^agentfs-lines feature "io"' <<<"$2" |
+    sed 's/ (\*)$//' | sort -u || true)
+  [ -z "$found" ] || fail "$1 links $(echo "$found" | tr '\n' ' ')"
+  echo "ok   $1"
+}
+pure_links referee "$(cargo tree --locked -p agentfs-referee -e normal,features --prefix none --format '{p}')"
+pure_links forms "$(cargo tree --locked -p agentfs-forms -e normal,features --prefix none --format '{p}')"

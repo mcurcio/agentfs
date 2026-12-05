@@ -37,7 +37,6 @@ pub use lease::{FrontLease, LeaseError, MAX_SLOT};
 pub use listener::{FrontHooks, ListenerHandle, NoHooks, RECONNECT_MAX, RECONNECT_MIN, answer};
 pub use server::{HistoryServer, MAX_CONNECTIONS};
 
-use crate::nested::View;
 use crate::record::Origin;
 use crate::stamps::FreezeStamp;
 use agentfs_contracts::paths::RepoPath;
@@ -72,9 +71,6 @@ pub struct FrontInfo {
     pub pid: u32,
     /// The front's agentfs version, for the service's log.
     pub version: String,
-    /// Where its workloads see the tree: absolute `gitdir:`
-    /// targets under these map exactly.
-    pub views: Vec<View>,
 }
 
 /// A write's freeze stamp: the stamp of its backing file, taken just

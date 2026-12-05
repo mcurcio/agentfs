@@ -18,6 +18,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
+# What a tree volume's rules accept, against the docs' not-built rows
+# (tests/repo/docs.rs).
+agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
 # Its POINTS, against every failpoint call (tests/repo/crates.rs).
 agentfs-failpoints = { version = "0.1.0", path = "../agentfs-failpoints" }
 # The stand-in `docker` of the image-publishing test (tests/repo/ci.rs).

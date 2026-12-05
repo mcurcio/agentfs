@@ -9,7 +9,9 @@ use crate::audit::{Audited, Principal};
 use crate::caps::ClientCap;
 use crate::clients::{AttachmentEndReason, ClientEvent, ClientId, FileOwner, Grant, SessionId};
 use crate::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
+use crate::patches::{PatchesEvent, PatchesRow};
 use crate::pod::PodContext;
+use crate::replication::CommitId;
 use crate::tree::{ForkId, TreeId};
 use crate::trees::{ForkFacts, ForkSettings, TreesEvent};
 use crate::volume::{EnsureOutcome, IoKind, VolumeError, VolumeEvent, VolumeIdentity, VolumeState};
@@ -114,6 +116,14 @@ pub trait QueueFacts {
     /// `Stopped` for a volume not served (before its stage, or after a
     /// recording failure): never an empty answer for facts nobody read.
     fn queued(&self) -> Result<Vec<TreeId>, StoreError>;
+
+    /// Every tree whose queue holds an entry whose last take failed: its
+    /// take is failing, and every later entry of it waits behind it.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped`, as [`QueueFacts::queued`].
+    fn failing(&self) -> Result<Vec<TreeId>, StoreError>;
 }
 
 /// Trees' rows: `refs/agentfs/trees/<fork>`, one chain per fork, kept after
@@ -137,6 +147,35 @@ pub trait ForkStore {
         upstream: TreeId,
         key: Option<ForkKey>,
         settings: ForkSettings,
+        created_by: &LauncherId,
+        at: &PodContext,
+    ) -> Result<Audited<ForkFacts>, StoreError>;
+
+    /// Whether `commit` is on the root's line: the first-parent chain of
+    /// `refs/heads/root` as built once every record appended so far is
+    /// built, its landing merges included and a fork's own commits not. The
+    /// line only grows (history is never rewritten), so a `true` stays true.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped`, `Damaged`.
+    fn on_line(&self, commit: CommitId) -> Result<bool, StoreError>;
+
+    /// One step: a fork of the root keyed `key` whose branch starts at
+    /// `base` (its number is the step's), its files and directories as
+    /// `base` holds them but the git lock files and temporary objects R17.4
+    /// keeps in one tree, its untracked area a copy of the root's, and its
+    /// first row with `ForkCreated` (automatic landing). Trees asks
+    /// [`ForkStore::on_line`] first.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped`, `NotDurable`, `Refused` for a `base` the store does not
+    /// hold as a commit.
+    fn create_at(
+        &mut self,
+        key: ForkKey,
+        base: CommitId,
         created_by: &LauncherId,
         at: &PodContext,
     ) -> Result<Audited<ForkFacts>, StoreError>;
@@ -166,6 +205,31 @@ pub trait ForkStore {
     /// of it, a write-open is live in it, or a fork names it as upstream;
     /// `Stopped`, `NotDurable`.
     fn drop_fork(&mut self, fork: ForkId) -> Result<(), StoreError>;
+}
+
+/// The Patches domain's row: `refs/agentfs/patches` (docs/patches.md).
+pub trait PatchStore {
+    /// The row, as the journal leaves it; `None` before the first patch is
+    /// judged.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped`, `Damaged`.
+    fn load(&self) -> Result<Option<Audited<PatchesRow>>, StoreError>;
+
+    /// One step: the row's new value and the event commit that moved it,
+    /// by `by` at `at`; answers the row as stamped.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped`, `NotDurable`.
+    fn record(
+        &mut self,
+        row: PatchesRow,
+        event: &PatchesEvent,
+        by: &Principal,
+        at: &PodContext,
+    ) -> Result<Audited<PatchesRow>, StoreError>;
 }
 
 /// A client being attached, before its ordinal exists.

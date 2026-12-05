@@ -25,18 +25,27 @@ fn qualified(module: &str, name: &str) -> String {
 #[path = "../support/trees.rs"]
 mod trees;
 
+mod forms_baseline;
+mod forms_stores;
 mod state_area;
 mod tree_actor;
+mod tree_apply;
 mod tree_clients;
 mod tree_dir_landing;
 mod tree_dirs;
 mod tree_git;
+mod tree_groups;
+mod tree_keyed;
 mod tree_line_rules;
 mod tree_overlay_limit;
 mod tree_pages;
+mod tree_patches;
 mod tree_pending_saves;
+mod tree_rename_order;
 mod tree_replace;
 mod tree_rules;
 mod tree_store;
+mod tree_take_objects;
 mod tree_untrack;
 mod tree_verify;
+mod tree_whole;

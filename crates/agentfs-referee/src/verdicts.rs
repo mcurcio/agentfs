@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::ancestry::{self, Broken, Graph, descends};
 use super::{ByLine as Snapshot, CollisionKind, PriorDecisions, Verdict, Version};
 use crate::{Error, Result};
-use crate::{LineVersion, MergeFileIdentity, NameHistory};
+use crate::{LineVersion, MergeFileIdentity, NameHistory, Opaque, Value};
 use agentfs_lines::Line;
 
 /// A version as rule 3 reads it: which one, and whether it is live (a line's bytes, a file's
@@ -51,6 +51,7 @@ pub(super) enum Of {
     Entry,
     Name,
     Line,
+    Opaque,
 }
 
 /// A candidate's place: entries, then names, then lines; then file identity, then the line's
@@ -80,6 +81,37 @@ pub(super) struct Verdicts {
     /// file the upstream ended (by name, or by a prior decision against its create) is not here:
     /// its versions are candidates losing by Name.
     pub files: BTreeMap<MergeFileIdentity, BTreeMap<LineVersion, Verdict<LineVersion>>>,
+    /// Each member whose opaque value applies, as the change holds it (R16.2).
+    pub opaque: BTreeMap<MergeFileIdentity, super::File<super::Expanded>>,
+}
+
+/// R16.2 for one member's value: it lands when the upstream's is the one it was written over (at
+/// any remove), is dropped when the upstream holds it or one written over it, and else loses to
+/// the upstream's, which neither saw. A point writes every member of its group, so one point's
+/// members lose together, and rule 3e makes the change lose whole.
+pub(super) fn opaque_verdict(upstream: &Opaque, incoming: &Opaque) -> Verdict<crate::EventNumber> {
+    if upstream.version == incoming.version || upstream.descends_from(incoming.version) {
+        Verdict::Drop
+    } else if incoming.descends_from(upstream.version) {
+        Verdict::Apply
+    } else {
+        Verdict::Lose {
+            winner: upstream.version,
+        }
+    }
+}
+
+/// The upstream's opaque value of a member its writer never saw (R3c.2 for members): the change's
+/// base holds no value of it, or one the upstream's was not written over or is not.
+fn unseen_upstream_opaque(
+    base: Option<&super::File<super::Expanded>>,
+    upstream: &Opaque,
+) -> Option<crate::EventNumber> {
+    let seen = base.is_some_and(|base| match &base.value {
+        Value::Opaque(base) => base.descends_from(upstream.version),
+        Value::Lines(_) => false,
+    });
+    (!seen).then_some(upstream.version)
 }
 
 fn held_name(name: &NameHistory) -> Result<Held<crate::EventNumber>> {
@@ -108,15 +140,20 @@ fn unseen_upstream_line(
     };
     let Some(base) = base else {
         return Ok(upstream
-            .lines
+            .lines()?
             .lines
             .iter()
             .find(|line| line.live)
             .map(|line| line.version));
     };
-    let graph = ancestry::union(&base.lines.ancestors, &upstream.lines.ancestors)?;
-    let seen: BTreeMap<_, _> = base.lines.lines.iter().map(|l| (&l.identity, l)).collect();
-    for line in upstream.lines.lines.iter().filter(|line| line.live) {
+    let graph = ancestry::union(&base.lines()?.ancestors, &upstream.lines()?.ancestors)?;
+    let seen: BTreeMap<_, _> = base
+        .lines()?
+        .lines
+        .iter()
+        .map(|l| (&l.identity, l))
+        .collect();
+    for line in upstream.lines()?.lines.iter().filter(|line| line.live) {
         match seen.get(&line.identity) {
             Some(old) if descends(&graph, old.version, line.version)? => {}
             _ => return Ok(Some(line.version)),
@@ -196,6 +233,20 @@ pub(super) fn verdicts(
         };
         if name.is_ended()?
             && loss.is_none()
+            && let Some(Value::Opaque(theirs)) = upstream.files.get(id).map(|f| &f.value)
+            && let Some(version) = unseen_upstream_opaque(base.files.get(id), theirs)
+        {
+            loss = Some((
+                Version::Opaque { file: *id, version },
+                CollisionKind::Opaque,
+            ));
+        }
+        if name.is_ended()?
+            && loss.is_none()
+            && !upstream
+                .files
+                .get(id)
+                .is_some_and(|f| matches!(f.value, Value::Opaque(_)))
             && let Some(line) = unseen_upstream_line(base.files.get(id), upstream.files.get(id))?
         {
             loss = Some((
@@ -229,18 +280,25 @@ pub(super) fn verdicts(
             continue;
         };
         let old = base.files.get(id);
-        if old.is_some_and(|old| old.lines == file.lines) {
+        if old.is_some_and(|old| old.value == file.value) {
             continue;
         }
         let theirs = upstream.files.get(id);
-        let base_lines = old.map_or(&empty, |old| &old.lines);
+        if let Value::Opaque(own) = &file.value {
+            opaque(upstream, base, prior, (*id, file, own), &mut out)?;
+            continue;
+        }
+        let base_lines = match old {
+            Some(old) => old.lines()?,
+            None => &empty,
+        };
         let seen: BTreeMap<&LineVersion, &LineVersion> = base_lines
             .lines
             .iter()
             .map(|line| (&line.identity, &line.version))
             .collect();
         let changed = file
-            .lines
+            .lines()?
             .lines
             .iter()
             .enumerate()
@@ -271,8 +329,11 @@ pub(super) fn verdicts(
             }
             continue;
         }
-        let upstream_lines = theirs.map_or(&empty, |theirs| &theirs.lines);
-        let graph = ancestry::union(&upstream_lines.ancestors, &file.lines.ancestors)?;
+        let upstream_lines = match theirs {
+            Some(theirs) => theirs.lines()?,
+            None => &empty,
+        };
+        let graph = ancestry::union(&upstream_lines.ancestors, &file.lines()?.ancestors)?;
         let current: BTreeMap<&LineVersion, &Line<LineVersion>> = upstream_lines
             .lines
             .iter()
@@ -302,6 +363,65 @@ pub(super) fn verdicts(
         out.files.insert(*id, verdicts);
     }
     Ok(out)
+}
+
+/// One member's changed opaque value: a candidate, and the value applied where it lands. A
+/// member the upstream ended loses by name, as a line of an ended file does.
+fn opaque(
+    upstream: &Snapshot,
+    base: &Snapshot,
+    prior: &PriorDecisions,
+    (id, file, own): (MergeFileIdentity, &super::File<super::Expanded>, &Opaque),
+    out: &mut Verdicts,
+) -> Result<()> {
+    let theirs = upstream.files.get(&id);
+    let order = Order {
+        of: Of::Opaque,
+        file: id,
+        at: 0,
+    };
+    let lost = Version::Opaque {
+        file: id,
+        version: own.version,
+    };
+    let verdict = match theirs.map(|f| &f.value) {
+        Some(Value::Opaque(theirs)) => opaque_verdict(theirs, own),
+        Some(Value::Lines(_)) => return Err(Error::Format),
+        None => match ended_by(upstream, base, id, prior)? {
+            Some(winner) => {
+                out.candidates.push(Candidate {
+                    order,
+                    lost,
+                    loss: Some((winner, CollisionKind::Name)),
+                });
+                return Ok(());
+            }
+            None => Verdict::Apply,
+        },
+    };
+    let loss = match verdict {
+        Verdict::Drop => return Ok(()),
+        Verdict::Apply => None,
+        Verdict::Lose { winner } => Some((
+            Version::Opaque {
+                file: id,
+                version: winner,
+            },
+            CollisionKind::Opaque,
+        )),
+    };
+    if loss.is_none() {
+        out.opaque.insert(
+            id,
+            super::File {
+                object: theirs.map_or(file.object, |f| f.object),
+                value: file.value.clone(),
+                meta: theirs.map_or(file.meta, |f| f.meta),
+            },
+        );
+    }
+    out.candidates.push(Candidate { order, lost, loss });
+    Ok(())
 }
 
 #[cfg(test)]

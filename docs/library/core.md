@@ -156,7 +156,13 @@ the templates in the settings (`identity`). See
 
 Before it freezes anything, `record` asks the path rules (`rules::Rules`)
 whether each path is recorded or skipped, and why. Rules only classify
-untracked paths: a tracked path always follows the tree. Kept inputs then go
+untracked paths: a tracked path always follows the tree. They never look
+for nested repositories: a nested repository's working files and a bare
+repository's files are paths like any other, and a path with a `.git`
+component is no `RepoPath`, so a caller refuses it with
+`Recorder::refuse_invalid` (`Event::PathRefused`; the FUSE layer once per
+`.git` per mount) before it reaches `record`
+([recording](../recording.md#nested-repositories)). Kept inputs then go
 through the pre-commit checks (`checks::Checks`): git's `fsck` rules and
 the remote's size limits. A refused path is skipped with
 `SkipReason::Refused`, raises `Event::PathRefused`, and the rest of the
@@ -402,8 +408,10 @@ uid is root or the daemon's own (`local_socket::allowed`).
 
 ## Restore and revert
 
-`restore` has three phases that do not depend on how the tree is reached, so
-the command line and a daemon run the same code:
+`restore` has three phases that do not depend on how the tree is reached. No
+command of the `agentfs` binary runs them: its `restore` and `revert` run on
+tree volumes ([the service](service.md#restores-and-reverts)). The module
+stays for library callers until the recording engine is removed:
 
 1. `plan(repo, branch_ref, &Request) -> Plan` works out what each path must
    become, from history alone. A restore follows `git restore
@@ -457,8 +465,7 @@ workload holds open for writing, and that the tree records its own writes.
 
 `RestoreError` separates refusals from failures: `is_refusal()`, `kind()`,
 `hint()` and `overridable()`. Files in an fsync-class group are restored and
-recorded as whole groups. The operator procedure is in the
-[recovery runbook](../runbooks/recovery-and-undo.md).
+recorded as whole groups.
 
 ## The patch queue
 
@@ -487,8 +494,9 @@ edits. The behaviour is in [patches](../patches.md). The library offers:
   hook).
 - `patch::attached` records whether a workload may be attached when a
   daemon starts, so the queue waits.
-- `patch::admit` and `patch::notify` serve `serve-git`'s pushers and tell
-  the integrator about every verdict change.
+- `patch::admit` authenticates `serve-git`'s pushers, which serves tree
+  volumes only; `patch::notify` tells the integrator about every verdict
+  change.
 
 `Verdict` is `Held`, `Waiting`, `Awaiting`, `NotJudged` or `Ready`, and
 serialises as `status.json` does.
@@ -567,7 +575,6 @@ let front = FrontInfo {
     instance: rand_u64,
     pid: std::process::id(),
     version: env!("CARGO_PKG_VERSION").into(),
-    views: Vec::new(),
 };
 let client = Arc::new(HistoryClient::connect(
     ClientConfig {
@@ -653,10 +660,10 @@ many paths still wait for a repair. `open_for_writing` says which paths the
 front holds open for writing. `invalidate` drops the kernel's caches of the
 paths a restore wrote. `NoHooks` is a front with nothing to settle.
 `HistoryClient::listen(hooks)` runs the stream on its own thread and
-reconnects by itself, backing off from 100 ms to 5 s. A restore through the
-service calls every live front through `history_service::Fronts`
-(`require_all`, `settle`, `open_for_writing`, `invalidate`) and is refused as
-busy if a leased slot has no listening front.
+reconnects by itself, backing off from 100 ms to 5 s. A library caller that
+writes the backing tree beside fronts calls every live front through
+`history_service::Fronts` (`require_all`, `settle`, `open_for_writing`,
+`invalidate`); no command of the binary does.
 
 **What fronts do not do.** They serve no control socket and apply no patch
 queue. POSIX and BSD locks stay in each mount's kernel and are not shared, so

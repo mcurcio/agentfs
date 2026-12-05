@@ -1,8 +1,8 @@
 //! The set of tracked paths: what history will contain once every durable
 //! record is committed.
 //!
-//! This plays the part of git's index. Ignore rules and nested-repository
-//! exclusion only apply to paths that are not tracked, and a path counts as
+//! This plays the part of git's index. Ignore rules only apply to paths
+//! that are not tracked, and a path counts as
 //! tracked from the moment its record is durable, not only once it reaches
 //! the branch head. The set is rebuilt at open from the branch head plus the
 //! uncommitted journal, then kept current by the recorder.

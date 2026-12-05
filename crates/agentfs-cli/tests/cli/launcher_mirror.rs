@@ -317,7 +317,9 @@ fn refused_remotes_are_left_out() {
     v.settings(&format!(
         "{}[remote \"bad\"]\n\turl = {}\n\tagentfsRootBranch = agentfs/x\n\
          [remote \"cl\"]\n\turl = {}\n\tagentfsPush = changeLine\n\
-         [remote \"px\"]\n\turl = {}\n\tproxy = http://alice:s3cret@proxy.invalid:3128\n",
+         [remote \"px\"]\n\turl = {}\n\tproxy = http://alice:s3cret@proxy.invalid:3128\n\
+         [remote \"s\"]\n\turl = ssh://git@127.0.0.1:9/x.git\n\
+         [remote \"sec\"]\n\turl = https://127.0.0.1:9/x.git\n",
         origin(&good, None),
         bad.display(),
         cl.display(),
@@ -332,6 +334,19 @@ fn refused_remotes_are_left_out() {
         "warning: remote px is left out: remote.px.proxy = \"http://***@proxy.invalid:3128\": ",
     ] {
         assert!(log.contains(warning), "{warning}\n{log}");
+    }
+    // Each warning names its key once; a missing key is named, not its
+    // section.
+    let s_line = "warning: remote s is left out: remote.s.agentfsSshKey: must be set for an ssh \
+                  remote, or else remote.s.agentfsSshAgent: an absolute path\n";
+    assert!(log.contains(s_line), "{log}");
+    if cfg!(feature = "https") {
+        assert!(!log.contains("remote sec is left out"), "{log}");
+    } else {
+        let sec_line = "warning: remote sec is left out: remote.sec.url = \
+                        \"https://127.0.0.1:9/x.git\": https remotes need agentfs built with the \
+                        `https` cargo feature\n";
+        assert!(log.contains(sec_line), "{log}");
     }
     assert!(!log.contains("s3cret"), "{log}");
     for name in ["bad", "cl", "px"] {
@@ -350,7 +365,8 @@ fn refused_remotes_are_left_out() {
 }
 
 /// A mirrored remote's credential file under a view's mount point: `mount`
-/// exits 1 at boot naming the remote, key and path, and a host refuses the
+/// exits 1 at boot naming the remote, key and path, before any mirror
+/// starts (no push attempted, no `final push:` line), and a host refuses the
 /// open (`mount_failed`) with the same, mounting nothing.
 #[test]
 fn a_view_over_a_remotes_credentials_is_refused() {
@@ -377,6 +393,15 @@ fn a_view_over_a_remotes_credentials_is_refused() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains(&named), "{}", text(&out.stderr));
+    // Refused before the mirrors start: no thread, so no attempt and no
+    // last-push line, whatever a thread would have reached.
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(!stdout.contains("final push:"), "{stdout}{stderr}");
+    assert!(!stderr.contains("PushFailed"), "{stdout}{stderr}");
+    assert!(
+        !v.p("state/replication").exists(),
+        "a remote was bound: {stdout}{stderr}"
+    );
 
     let mut host = v.host(&["--push-grace", "0s"]);
     let reply = host.ask(Request::Open(ViewRequest {

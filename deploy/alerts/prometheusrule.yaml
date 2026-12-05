@@ -141,19 +141,6 @@ spec:
             runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/patch-queue.md#4-a-blocked-queue
     - name: agentfs-operations
       rules:
-        - alert: AgentfsWorktreeHeuristic
-          expr: |
-            increase(agentfs_nested_gitdir_heuristic_total[1h]) > 0
-              or (agentfs_nested_gitdir_heuristic_total > 0 unless agentfs_nested_gitdir_heuristic_total offset 1h)
-          labels:
-            severity: info
-          annotations:
-            summary: "agentfs matched a worktree's gitdir by its suffix ({{ $labels.instance }})"
-            description: >-
-              An absolute gitdir or .git symlink target was found by trying its
-              suffixes. Set --workload-mount (CSI: workloadMounts) to map it
-              exactly.
-            runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/worktree-heuristic.md
         - alert: AgentfsNotBuilt
           expr: agentfs_not_built > 0
           for: 0m
@@ -186,6 +173,21 @@ spec:
               docs/runbooks/recording-failures.md, "A save history could not
               check".
             runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/recording-failures.md#8-a-save-history-could-not-check
+        - alert: AgentfsTakeFailing
+          expr: agentfs_takes_failing > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "a queue take keeps failing ({{ $labels.instance }})"
+            description: >-
+              {{ $value }} tree(s) of the volume have a queue entry whose take
+              failed and is retried at each built event: every later change of
+              a fork waits behind it, and a stop leaves its entries queued for
+              the next start. Saves are still recorded. The mount's log names the entry
+              (tree TakeFailed); see docs/runbooks/recording-failures.md, "A tree
+              view's take keeps failing".
+            runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing
         - alert: AgentfsTelemetryExportFailing
           expr: |
             increase(agentfs_telemetry_export_failures_total[15m]) > 0

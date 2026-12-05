@@ -151,59 +151,54 @@ fn the_workload_mounts_the_emptydir_read_only() {
 }
 
 /// The tree engine's rule set from `deploy/<dir>`'s `exclude` and
-/// `attributes`, as a volume builds it when it opens (nested repositories
-/// excluded).
+/// `attributes`, as a volume builds it when it opens.
 fn tree_rules(dir: &str) -> agentfs_rules::RuleSet {
     rule_set(&repo_root().join(dir))
 }
 
 /// The tree engine's rule set from the `exclude` and `attributes` files in
-/// `dir` (nested repositories excluded).
+/// `dir`.
 fn rule_set(dir: &Path) -> agentfs_rules::RuleSet {
     let texts = agentfs_rules::RuleTexts {
         exclude: std::fs::read(dir.join("exclude")).unwrap(),
         attributes: std::fs::read(dir.join("attributes")).unwrap(),
     };
-    agentfs_rules::RuleSet::build(&texts, agentfs_rules::Nested::Exclude)
+    agentfs_rules::RuleSet::build(&texts)
         .unwrap_or_else(|e| panic!("{}: the tree engine refuses the rules: {e}", dir.display()))
 }
 
 /// Places every file of `layout` through `rules` as a workload makes it,
-/// each directory first (a directory holding a `.git` entry gets it before
-/// its other entries, as a clone makes it), and answers whether each file
-/// is recorded.
+/// each directory first, and answers whether each file is recorded.
 fn placed(rules: &agentfs_rules::RuleSet, layout: &[&str]) -> BTreeMap<String, bool> {
     use agentfs_rules::{NewKind, PathFacts, Placement};
-    let holds_git = |dir: &str| {
-        layout
-            .iter()
-            .any(|path| path.starts_with(&format!("{dir}/.git/")))
-    };
     let mut dirs: BTreeMap<String, bool> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for path in layout {
         let parts: Vec<&str> = path.split('/').collect();
         let mut untracked = false;
-        let mut inside_repository = false;
         for depth in 1..=parts.len() {
             let name = parts[..depth].join("/");
             let is_file = depth == parts.len();
             let facts = PathFacts {
                 parent_untracked: untracked,
-                inside_repository,
             };
             let tracked = if is_file {
-                rules.place(&name, NewKind::File, facts) == Placement::Tracked
+                matches!(
+                    rules.place(&name, NewKind::File, facts),
+                    Placement::Tracked(_)
+                )
             } else {
                 *dirs.entry(name.clone()).or_insert_with(|| {
-                    rules.place(&name, NewKind::Dir, facts) == Placement::Tracked
+                    matches!(
+                        rules.place(&name, NewKind::Dir, facts),
+                        Placement::Tracked(_)
+                    )
                 })
             };
             if is_file {
                 out.insert((*path).to_owned(), tracked);
             } else {
                 untracked = !tracked;
-                inside_repository |= holds_git(&name);
             }
         }
     }
@@ -246,10 +241,17 @@ fn the_sidecar_rules_place_paths_on_the_tree_engine() {
 
 /// A profile or config whose remote `origin` is mirrored: its url logged
 /// `alarms` (pushes run, failures only logged), its credentials built and
-/// not listed, and `agentfs.pushInterval` not built (`push`).
+/// not listed, and `agentfs.pushInterval` not built (`push`). The examples'
+/// remotes are `https://`: a build without the `https` feature leaves
+/// `origin` out, its url logged `push`.
 fn assert_mirrored(gaps: &BTreeSet<(String, String)>) {
+    let url = if cfg!(feature = "https") {
+        "alarms"
+    } else {
+        "push"
+    };
     assert!(
-        gaps.contains(&("remote.origin.url".to_owned(), "alarms".to_owned())),
+        gaps.contains(&("remote.origin.url".to_owned(), url.to_owned())),
         "{gaps:?}"
     );
     assert!(
@@ -269,63 +271,119 @@ fn the_sidecar_settings_mirror_origin() {
     assert_mirrored(&not_built("deploy/sidecar/config/config"));
 }
 
+/// Hermes' rules record every file in its home: its definitions, its
+/// settings (its `.env` and `auth.json` among them), sessions, logs,
+/// checkpoints (bare git stores, kept whole) and the tool containers' homes,
+/// and its SQLite databases, each database a group with its journals
+/// (docs/trees.md, "Members and points"), and a nested repository, such as a
+/// skill cloned with git, its `.git` kept whole. Only a database's `-shm`,
+/// which SQLite rebuilds, is not recorded.
 #[test]
-fn the_hermes_rules_record_only_definitions() {
+fn the_hermes_rules_record_everything_in_hermes_home() {
     let rules = tree_rules("deploy/examples/hermes");
-    let kept = [
+    let definitions = [
         "SOUL.md",
         "config.yaml",
+        ".env",
+        "auth.json",
         "skills/a/SKILL.md",
         "skills/a/scripts/run.sh",
+        "skills/a/.env",
+        "skills/a/auth.json",
+        "skills/a/logs/run.log",
         "profiles/p/SOUL.md",
         "profiles/p/config.yaml",
         "profiles/p/profile.yaml",
+        "profiles/p/.env",
+        "profiles/p/auth.json",
         "profiles/p/skills/x.md",
-    ];
-    let dropped = [
-        ".env",
-        "auth.json",
-        "state.db",
-        "state.db-wal",
-        "state.db-shm",
-        "response_store.db",
+        "profiles/p/sessions/s.json",
+        "profiles/p/logs/x.log",
         "sessions/s.json",
-        "logs/x.log",
-        "checkpoints/c",
+        "logs/agent.log",
+        "logs/errors.log",
+        "checkpoints/store/HEAD",
+        "checkpoints/store/objects/ab/cdef0123",
+        "checkpoints/store/refs/hermes/0123456789abcdef",
         "memories/MEMORY.md",
         "cron/jobs.json",
         "sandboxes/docker/home/agentfs-home.txt",
-        "profiles/p/memory.db",
-        "profiles/p/.env",
-        "profiles/p/auth.json",
-        "profiles/p/sessions/s.json",
-        "profiles/p/logs/x.log",
-        // Under an allowed directory, the attributes still stop secrets,
-        // databases, sessions, logs and checkpoints.
-        "skills/a/.env",
-        "skills/a/auth.json",
-        "skills/a/cache.sqlite3",
-        "skills/a/logs/run.log",
-        "skills/a/sessions/s.json",
-        "profiles/p/skills/checkpoints/c",
         // A nested repository: a skill cloned with git.
         "skills/cloned/.git/HEAD",
         "skills/cloned/SKILL.md",
     ];
-    let placed = placed(&rules, &[&kept[..], &dropped[..]].concat());
-    assert_eq!(recorded(&placed, true), set(&kept));
+    let databases = [
+        "state.db",
+        "state.db-wal",
+        "state.db-journal",
+        "response_store.db",
+        "profiles/p/memory.db",
+        "profiles/p/memory.db-journal",
+        "sessions/s.db",
+        "skills/a/cache.sqlite3",
+        "skills/a/cache.sqlite3-wal",
+        "kanban.sqlite",
+    ];
+    let dropped = ["state.db-shm", "skills/a/cache.sqlite3-shm"];
+    let placed = placed(
+        &rules,
+        &[&definitions[..], &databases[..], &dropped[..]].concat(),
+    );
+    assert_eq!(
+        recorded(&placed, true),
+        set(&[&definitions[..], &databases[..]].concat())
+    );
     assert_eq!(recorded(&placed, false), set(&dropped));
+    let facts = agentfs_rules::PathFacts::default();
+    for path in databases {
+        let agentfs_rules::Placement::Tracked(form) =
+            rules.place(path, agentfs_rules::NewKind::File, facts)
+        else {
+            panic!("{path} is not recorded");
+        };
+        assert_eq!(
+            form.group().map(|group| group.kind),
+            Some(agentfs_contracts::forms::GroupKind::Sqlite),
+            "{path} must be a member of its database's group"
+        );
+        assert_eq!(form.keep, agentfs_contracts::forms::Keep::Pieces, "{path}");
+    }
+    // Hermes' checkpoints are bare repositories (`checkpoints/** binary`)
+    // and a nested repository's `.git` is a git directory: each file kept
+    // whole, never merged by lines. Its definitions are lines.
+    let whole = [
+        "checkpoints/c1/HEAD",
+        "checkpoints/c1/objects/ab/cd",
+        "checkpoints/store/refs/hermes/0123456789abcdef",
+        "skills/cloned/.git/HEAD",
+    ];
+    let lines = ["config.yaml", "SOUL.md", "skills/cloned/SKILL.md"];
+    for (paths, keep) in [
+        (&whole[..], agentfs_contracts::forms::Keep::Whole),
+        (&lines[..], agentfs_contracts::forms::Keep::Lines),
+    ] {
+        for path in paths {
+            let agentfs_rules::Placement::Tracked(form) =
+                rules.place(path, agentfs_rules::NewKind::File, facts)
+            else {
+                panic!("{path} is not recorded");
+            };
+            assert_eq!(form.keep, keep, "{path}");
+        }
+    }
 }
 
 #[test]
-fn the_hermes_settings_mirror_the_remote_and_log_the_patch_source() {
+fn the_hermes_settings_mirror_the_remote_and_build_the_patch_source() {
     let gaps = not_built("deploy/examples/hermes/config");
     assert_mirrored(&gaps);
+    // The patch source is built: no patch key is a gap.
     assert!(
-        gaps.contains(&("agentfs.patchremote".to_owned(), "patches".to_owned())),
+        !gaps.iter().any(|(_, capability)| capability == "patches"),
         "{gaps:?}"
     );
-    // Nested repositories stay out on tree volumes: built, never listed.
+    // `agentfs.nested` is deleted: a config that sets it does not read,
+    // and none is listed.
     assert!(
         !gaps.iter().any(|(key, _)| key == "agentfs.nested"),
         "{gaps:?}"

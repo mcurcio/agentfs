@@ -10,28 +10,45 @@ use std::sync::{Arc, OnceLock};
 
 use git2::Oid;
 
+use super::history::format::keyed;
+use super::history::message::Envelope;
 use super::history::retired::Retired;
-use super::journal::{Change, SaveOutcome, TakeRecord, TreeLocals};
+use super::journal::{
+    ApplyRecord, Change, PointGroup, PointMember, SaveOutcome, TakeRecord, TreeLocals,
+};
 use super::meta::Times;
 use super::recording::FileMap;
 use super::{Error, Result};
+use agentfs_contracts::forms::{Form, GroupKind};
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::parent_of;
-use agentfs_referee::{EventNumber, Lines, MergeFileIdentity, NameHistory, queue};
+use agentfs_forms::keep::{FileValue, Stores};
+use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, queue};
 
 /// A built file's map and, once built, its blob. A new map is a new value,
-/// so a blob found once holds for as long as the map is shared: a build
-/// stores only the blobs of the files it changed.
+/// so a blob found once holds for as long as the map is shared, and for
+/// every map of the same bytes made from it ([`FileBytes::with_map`]): a
+/// build stores only the blobs of the files it changed.
 #[derive(Debug, Default)]
 pub(super) struct FileBytes {
     map: FileMap,
-    blob: OnceLock<Oid>,
+    blob: Arc<OnceLock<Oid>>,
+    /// Laid out: the bytes are the file's entries in history (a member's
+    /// pieces), and the map holds only their length. A layout never reads
+    /// them; a commit carries the entries from the commit it builds on.
+    laid: bool,
 }
 
 impl FileBytes {
     /// The bytes' blob, once one is known to be stored.
     pub(super) fn known_blob(&self) -> Option<Oid> {
         self.blob.get().copied()
+    }
+
+    /// The same bytes' one key: every map made from these by
+    /// [`FileBytes::with_map`] shares it, so a batch feeds their blob once.
+    pub(super) fn bytes_key(&self) -> *const OnceLock<Oid> {
+        Arc::as_ptr(&self.blob)
     }
 
     /// Notes the bytes' stored blob.
@@ -42,12 +59,30 @@ impl FileBytes {
 }
 
 impl FileBytes {
-    /// The same bytes on another map (a rebase), keeping the blob.
+    /// The same bytes on another map (a rebase), keeping the blob, and
+    /// laid out where these are.
     pub(super) fn with_map(&self, map: FileMap) -> Self {
         Self {
             map,
-            blob: self.blob.clone(),
+            blob: Arc::clone(&self.blob),
+            laid: self.laid,
         }
+    }
+
+    /// `len` bytes laid out: history holds them as the file's entries
+    /// (a member's pieces), and nothing here holds them.
+    pub(super) fn laid(len: u64) -> Self {
+        Self {
+            map: FileMap::as_before(len),
+            blob: Arc::default(),
+            laid: true,
+        }
+    }
+
+    /// Whether the bytes are laid out ([`FileBytes::laid`]): no layout may
+    /// read them.
+    pub(super) fn is_laid(&self) -> bool {
+        self.laid
     }
 }
 
@@ -55,7 +90,8 @@ impl From<FileMap> for FileBytes {
     fn from(map: FileMap) -> Self {
         Self {
             map,
-            blob: OnceLock::new(),
+            blob: Arc::default(),
+            laid: false,
         }
     }
 }
@@ -182,6 +218,9 @@ pub(super) struct Names {
     /// One entry per (object, path), not a set per object: a set's node costs
     /// hundreds of bytes for the one path most objects have.
     by_object: imbl::OrdSet<(u64, PathName)>,
+    /// How many paths history keys ([`keyed`]): kept at each change, so a
+    /// commit's format is an O(1) look ([`Tree::envelope`]).
+    keyed: usize,
     changed: Changed<PathName>,
 }
 
@@ -192,19 +231,37 @@ impl Names {
     }
 
     pub(super) fn remove(&mut self, path: &str, step: EventNumber) -> Option<u64> {
-        let (path, object) = self.by_path.remove_with_key(path)?;
-        self.by_object.remove(&(object, path.clone()));
+        let (path, object) = self.take(path)?;
         self.changed.note(&path, step);
         Some(object)
     }
 
     fn put(&mut self, path: PathName, object: u64) -> Option<u64> {
         let replaced = self.by_path.insert(path.clone(), object);
-        if let Some(replaced) = replaced {
-            self.by_object.remove(&(replaced, path.clone()));
+        match replaced {
+            Some(replaced) => {
+                self.by_object.remove(&(replaced, path.clone()));
+            }
+            None if keyed(&path) => self.keyed += 1,
+            None => {}
         }
         self.by_object.insert((object, path));
         replaced
+    }
+
+    /// `path` removed from both maps and the count, unnoted.
+    fn take(&mut self, path: &str) -> Option<(PathName, u64)> {
+        let (path, object) = self.by_path.remove_with_key(path)?;
+        self.by_object.remove(&(object, path.clone()));
+        if keyed(&path) {
+            self.keyed -= 1;
+        }
+        Some((path, object))
+    }
+
+    /// Whether any path is keyed in history: O(1).
+    fn holds_keyed(&self) -> bool {
+        self.keyed > 0
     }
 
     fn clear(&mut self, step: EventNumber) {
@@ -216,6 +273,7 @@ impl Names {
         }
         self.by_path.clear();
         self.by_object.clear();
+        self.keyed = 0;
     }
 
     /// The paths naming `object`, in path order.
@@ -232,6 +290,7 @@ impl Names {
         let mut next = Self {
             by_path: built.by_path.clone(),
             by_object: built.by_object.clone(),
+            keyed: built.keyed,
             changed: Changed::tracking(),
         };
         for (path, step) in self.changed.after(through) {
@@ -240,9 +299,7 @@ impl Names {
                     next.put(path.clone(), *object);
                 }
                 None => {
-                    if let Some(object) = next.by_path.remove(path) {
-                        next.by_object.remove(&(object, path.clone()));
-                    }
+                    next.take(path);
                 }
             }
             next.changed.note(path, step);
@@ -400,13 +457,15 @@ impl Identity {
 }
 
 /// One object's state: its metadata, times, whether its name is fresh (made
-/// by this tree's own create, never moved since) and its merge identity.
+/// by this tree's own create, never moved since), its merge identity and
+/// its form, Rules' answer when it was named, which it keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ObjectState {
     pub(super) meta: Meta,
     pub(super) times: Times,
     pub(super) fresh: bool,
     pub(super) identity: Identity,
+    pub(super) form: Form,
 }
 
 /// A tree's objects' states by object number: persistent, and an overlay, as
@@ -462,14 +521,15 @@ impl Objects {
 
 /// What [`Files::rebuilt`] let go, for its caller to drop: the old built
 /// layer and the changed maps the built point covers.
-type LetGo = (imbl::OrdMap<u64, Arc<FileBytes>>, Vec<Option<FileMap>>);
+type LetGo = (imbl::OrdMap<u64, Arc<TreeFile>>, Vec<Option<FileMap>>);
 
-/// The actor's saved maps by object: the builder's maps at the built point
-/// (`built`, shared, never copied) with each map this actor saved, replaced
-/// or dropped since laid over them (`changed`, read first).
+/// The actor's saved maps by object: the builder's files at the built point
+/// (`built`, shared, never copied; the actor reads their bytes only) with
+/// each map this actor saved, replaced or dropped since laid over them
+/// (`changed`, read first).
 #[derive(Clone, Default)]
 pub(super) struct Files {
-    built: imbl::OrdMap<u64, Arc<FileBytes>>,
+    built: imbl::OrdMap<u64, Arc<TreeFile>>,
     changed: BTreeMap<u64, (EventNumber, Option<FileMap>)>,
 }
 
@@ -477,8 +537,17 @@ impl Files {
     pub(super) fn get(&self, object: &u64) -> Option<&FileMap> {
         match self.changed.get(object) {
             Some((_, map)) => map.as_ref(),
-            None => self.built.get(object).map(|bytes| &***bytes),
+            None => self.built.get(object).map(|file| &*file.bytes),
         }
+    }
+
+    /// `object`'s file at the built point, where no step since changed its
+    /// map: what history's built head holds of it.
+    pub(super) fn built_unchanged(&self, object: &u64) -> Option<&Arc<TreeFile>> {
+        if self.changed.contains_key(object) {
+            return None;
+        }
+        self.built.get(object)
     }
 
     /// The map, to change: a built one is first copied into the changed
@@ -492,7 +561,7 @@ impl Files {
     )]
     pub(super) fn get_mut(&mut self, object: &u64) -> Option<&mut FileMap> {
         if !self.changed.contains_key(object) {
-            let map = (**self.built.get(object)?).clone();
+            let map = (*self.built.get(object)?.bytes).clone();
             self.changed.insert(*object, (UNSEALED, Some(map)));
         }
         self.changed_mut(object)
@@ -539,7 +608,7 @@ impl Files {
             .built
             .iter()
             .filter(|(object, _)| !self.changed.contains_key(object))
-            .map(|(object, bytes)| (object, &***bytes))
+            .map(|(object, file)| (object, &*file.bytes))
             .peekable();
         let mut changed = self
             .changed
@@ -564,11 +633,7 @@ impl Files {
 
     /// `built`'s maps with every map changed after `through` as this has it;
     /// answers what it let go, for the caller to drop.
-    fn rebuilt(
-        &mut self,
-        built: &imbl::OrdMap<u64, Arc<FileBytes>>,
-        through: EventNumber,
-    ) -> LetGo {
+    fn rebuilt(&mut self, built: &imbl::OrdMap<u64, Arc<TreeFile>>, through: EventNumber) -> LetGo {
         let old = std::mem::replace(&mut self.built, built.clone());
         let mut changed = Vec::new();
         self.changed = std::mem::take(&mut self.changed)
@@ -647,20 +712,48 @@ fn direct_children<'a, V>(
     })
 }
 
-/// How many directories one take may add: the index field of
-/// [`taken_dir_number`].
-pub(super) const TAKEN_DIRS: u64 = 1 << 20;
+/// What a take adds to its tree and numbers ([`taken_number`]), and a
+/// group's member, which the actor numbers when a call first reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Taken {
+    Dir,
+    File,
+    Member,
+}
 
-/// The number of the `index`th directory a take adds that its tree lacks: a
-/// take records directories by path only, so their numbers are its step's,
-/// apart from every record's (`EventNumber::object`) by the top bit. Unique
-/// by construction: [`Error::TooLarge`] for an index past [`TAKEN_DIRS`] or a
-/// step past 43 bits, which would share a number.
-pub(super) const fn taken_dir_number(step: EventNumber, index: u64) -> Result<u64> {
-    if index >= TAKEN_DIRS || step.get() >= 1 << 43 {
+/// Every member's object number is at or above this and below
+/// [`MEMBERS_END`]: `(1 << 63) | (1 << 61) | …` ([`taken_number`]).
+pub(super) const MEMBERS: u64 = (1 << 63) | (1 << 61);
+/// The end of the members' numbers.
+pub(super) const MEMBERS_END: u64 = (1 << 63) | (1 << 62);
+
+/// How many of each kind one take may add: the index field of
+/// [`taken_number`].
+pub(super) const TAKEN_INDEX: u64 = 1 << 20;
+
+/// A take adding an entry at a step past this is [`Error::TooLarge`].
+pub(super) const TAKEN_STEPS: u64 = 1 << 41;
+
+/// The number of the `index`th entry of `kind` a take at `step` adds that
+/// its tree lacks: `(1 << 63) | kind | (step << 20) | index`, kind 0 a
+/// directory, `1 << 62` a file and `1 << 61` a member (the actor's, with
+/// `step` the next record's number when a call first reports it). A take records directories by path only, and
+/// a file new to its tree on no other tree's number, so their numbers are
+/// its step's: unique by construction, apart from every create's object
+/// (`EventNumber::object`, the top bit clear) and, a file's, from the view's
+/// untracked inodes. [`Error::TooLarge`] for an index past [`TAKEN_INDEX`]
+/// or a step past [`TAKEN_STEPS`], which would share a number. A
+/// directory's number is the same as before files had one.
+pub(super) const fn taken_number(kind: Taken, step: EventNumber, index: u64) -> Result<u64> {
+    if index >= TAKEN_INDEX || step.get() >= TAKEN_STEPS {
         return Err(Error::TooLarge);
     }
-    Ok((1 << 63) | (step.get() << 20) | index)
+    let kind = match kind {
+        Taken::Dir => 0,
+        Taken::File => 1 << 62,
+        Taken::Member => 1 << 61,
+    };
+    Ok((1 << 63) | kind | (step.get() << 20) | index)
 }
 
 /// The names-level state of one tree, which both projections of the journal
@@ -682,16 +775,18 @@ impl Shape {
     /// Adds an object that has no name.
     pub(super) fn add_anonymous(&mut self, object: u64, meta: Meta, at_ns: u64) {
         self.anonymous.insert(object);
-        self.add_object(object, meta, at_ns, UNSEALED);
+        // Lines until its first name is placed (`Change::Link`).
+        self.add_object(object, meta, Form::LINES, at_ns, UNSEALED);
     }
 
-    /// A new object's state: its own identity, a fresh name.
-    fn add_object(&mut self, object: u64, meta: Meta, at_ns: u64, step: EventNumber) {
+    /// A new object's state: its own identity, a fresh name, `form`.
+    fn add_object(&mut self, object: u64, meta: Meta, form: Form, at_ns: u64, step: EventNumber) {
         let state = ObjectState {
             meta,
             times: Times::at(at_ns),
             fresh: true,
             identity: Identity::Own,
+            form,
         };
         self.objects.insert(object, state, step);
     }
@@ -719,6 +814,11 @@ impl Shape {
             .iter()
             .filter(|(_, state)| state.fresh)
             .map(|(object, _)| *object)
+    }
+
+    /// `object`'s form: Rules' answer when it was named, kept for its life.
+    pub(super) fn form_of(&self, object: u64) -> Option<Form> {
+        self.object(object).map(|state| state.form)
     }
 
     /// `object`'s metadata: the read the call path and the journal use, so
@@ -789,6 +889,7 @@ impl Shape {
             times: Times::default(),
             fresh: false,
             identity: Identity::of(object, id),
+            form: Form::LINES,
         };
         self.objects.insert(object, state, UNSEALED);
     }
@@ -845,6 +946,17 @@ impl Shape {
         skip: usize,
         count: usize,
     ) -> Vec<(String, u64, Kind)> {
+        self.children_where(dir, (skip, count), |_, _| true)
+    }
+
+    /// The listing above of the entries `keep` keeps, counted
+    /// after it: one batch of a filtered listing.
+    pub(super) fn children_where(
+        &self,
+        dir: &str,
+        (skip, count): (usize, usize),
+        keep: impl Fn(u64, Kind) -> bool,
+    ) -> Vec<(String, u64, Kind)> {
         let prefix = under(dir);
         let mut files = direct_children(&*self.names, &prefix).peekable();
         let mut dirs = direct_children(&*self.dirs, &prefix).peekable();
@@ -865,6 +977,7 @@ impl Shape {
             }
         });
         entries
+            .filter(|(_, number, kind)| keep(*number, *kind))
             .skip(skip)
             .take(count)
             .map(|(path, number, kind)| (path[prefix.len()..].to_owned(), number, kind))
@@ -880,7 +993,7 @@ impl Shape {
 
     /// Every entry under directory `dir`: its files' and links' paths with
     /// their objects, and its directories' paths, in path order.
-    fn descendants(&self, dir: &str) -> (Vec<(String, u64)>, Vec<String>) {
+    pub(super) fn descendants(&self, dir: &str) -> (Vec<(String, u64)>, Vec<String>) {
         let prefix = under(dir);
         let files = self
             .names
@@ -984,12 +1097,81 @@ impl Shape {
                 Some(Kind::Symlink) => Err(Error::Invalid),
                 None => self.check_parent(path),
             },
+            Change::Point { .. } => {
+                for member in change.point_members() {
+                    match self.names.get(member.path.as_str()) {
+                        Some(object) if *object == member.object => {}
+                        Some(object) if self.is_member(*object) => {}
+                        Some(_) => return Err(Error::Exists),
+                        None if self.dirs.contains_key(member.path.as_str()) => {
+                            return Err(Error::IsADirectory);
+                        }
+                        None => self.check_parent(&member.path)?,
+                    }
+                }
+                Ok(())
+            }
+            // Each entry is checked as it applies, on the shape the ones
+            // before it left: the call path tries the whole on a copy first.
             Change::Save { .. }
             | Change::Fork { .. }
             | Change::Rows
             | Change::Drop { .. }
-            | Change::Take { .. } => Ok(()),
+            | Change::Take { .. }
+            | Change::Apply { .. } => Ok(()),
         }
+    }
+
+    /// Every member the shape names: its path and form, by the members'
+    /// numbers only ([`MEMBERS`]).
+    pub(super) fn members(&self) -> Vec<(String, Form)> {
+        self.objects
+            .map
+            .range(MEMBERS..MEMBERS_END)
+            .flat_map(|(object, state)| {
+                self.paths_of(*object)
+                    .map(|path| (path.to_owned(), state.form))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Whether `object` is a group's member: its form is recorded at points.
+    pub(super) fn is_member(&self, object: u64) -> bool {
+        self.form_of(object)
+            .is_some_and(|form| form.group().is_some())
+    }
+
+    /// The members of the group whose main path is `group` this shape
+    /// names, each path with its object.
+    pub(super) fn group_members(&self, group: &str) -> Vec<(String, u64)> {
+        self.names
+            .range::<_, str>((Bound::Included(group), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(group))
+            .filter(|(path, object)| {
+                self.form_of(**object)
+                    .and_then(|form| form.group())
+                    .and_then(|of| of.kind.member(path))
+                    .is_some_and(|(main, _)| main == group)
+            })
+            .map(|(path, object)| (path.to_string(), *object))
+            .collect()
+    }
+
+    /// Whether a name of the group whose main path is `main` is an entry of
+    /// this shape that is no member of it: a file of another form, a link
+    /// or a directory, which keeps the group from being adopted.
+    pub(super) fn holds_other_at_group(&self, kind: GroupKind, main: &str) -> bool {
+        let at = |path: &str| kind.role(main, path).is_some();
+        self.names
+            .range::<_, str>((Bound::Included(main), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(main))
+            .any(|(path, object)| at(path) && !self.is_member(*object))
+            || self
+                .dirs
+                .range::<_, str>((Bound::Included(main), Bound::Unbounded))
+                .take_while(|(path, _)| path.starts_with(main))
+                .any(|(path, _)| at(path))
     }
 
     /// A rename's errors, as POSIX gives them.
@@ -1028,15 +1210,26 @@ impl Shape {
         keys
     }
 
-    /// The keys a change to `object` touches: its identity and every path naming it.
+    /// The keys a change to `object` touches: its identity and every path naming it, and a
+    /// member's group at each ([`Shape::name_keys`]).
     fn keys_of(&self, object: u64, keys: &mut BTreeSet<queue::Key>) {
         if let Some(id) = self.identity_of(object) {
             keys.insert(queue::Key::File(id));
         }
-        keys.extend(
-            self.paths_of(object)
-                .map(|p| queue::Key::Name(p.to_owned())),
-        );
+        for path in self.paths_of(object) {
+            self.name_keys(object, path, keys);
+        }
+    }
+
+    /// The keys `object` at `path` touches: the name's, and the group's of a file whose value
+    /// is opaque (a member, R16.3; a file kept whole): a decision locks such a file by its
+    /// group's key alone, so every step that changes it touches the key that decision reads
+    /// ([`agentfs_referee::touches`]).
+    fn name_keys(&self, object: u64, path: &str, keys: &mut BTreeSet<queue::Key>) {
+        keys.insert(queue::Key::Name(path.to_owned()));
+        if self.is_member(object) || self.form_of(object).is_some_and(|form| form.opaque()) {
+            keys.insert(queue::group(path));
+        }
     }
 
     /// Directory `dir`'s entries changed at `at_ns`: its mtime and ctime move.
@@ -1053,9 +1246,16 @@ impl Shape {
     }
 
     /// Adds a file or link object at `path`, new at `at_ns`.
-    fn add_named(&mut self, path: &str, object: u64, meta: Meta, at_ns: u64, step: EventNumber) {
+    fn add_named(
+        &mut self,
+        path: &str,
+        object: u64,
+        (meta, form): (Meta, Form),
+        at_ns: u64,
+        step: EventNumber,
+    ) {
         self.names.insert(path.into(), object, step);
-        self.add_object(object, meta, at_ns, step);
+        self.add_object(object, meta, form, at_ns, step);
         self.dir_modified(parent_of(path), at_ns, step);
     }
 
@@ -1109,9 +1309,16 @@ impl Shape {
         self.check(change)?;
         let mut keys = BTreeSet::new();
         match change {
-            Change::Create { path, meta, .. } | Change::Symlink { path, meta, .. } => {
+            Change::Create {
+                path, meta, form, ..
+            } => {
                 let object = step.object();
-                self.add_named(path, object, *meta, at_ns, step);
+                self.add_named(path, object, (*meta, *form), at_ns, step);
+                self.keys_of(object, &mut keys);
+            }
+            Change::Symlink { path, meta, .. } => {
+                let object = step.object();
+                self.add_named(path, object, (*meta, Form::LINES), at_ns, step);
                 self.keys_of(object, &mut keys);
             }
             Change::Mkdir { path, meta, .. } => {
@@ -1122,8 +1329,13 @@ impl Shape {
                 self.remove_dir(path, at_ns, step);
                 keys.insert(queue::Key::Name(path.clone()));
             }
-            Change::Link { object, path, .. } => {
+            Change::Link {
+                object, path, form, ..
+            } => {
                 self.anonymous.remove(object);
+                if let Some(state) = self.objects.get_mut(*object, step) {
+                    state.form = *form;
+                }
                 self.names.insert(path.as_str().into(), *object, step);
                 self.object_changed(*object, at_ns, step);
                 self.dir_modified(parent_of(path), at_ns, step);
@@ -1160,7 +1372,7 @@ impl Shape {
                 self.names.insert(to.as_str().into(), object, step);
                 self.dir_modified(parent_of(from), at_ns, step);
                 self.dir_modified(parent_of(to), at_ns, step);
-                keys.insert(queue::Key::Name(to.clone()));
+                self.name_keys(object, to, &mut keys);
             }
             Change::Unlink { path, .. } => {
                 let object = self
@@ -1220,7 +1432,9 @@ impl Shape {
             Change::Take { take, .. } => self.take(take, step, at_ns, &mut keys)?,
             // A save of the file there, with its new metadata; for a new
             // path, a create and then a save.
-            Change::Replace { path, meta, .. } => {
+            Change::Replace {
+                path, meta, form, ..
+            } => {
                 let object = match self.names.get(path.as_str()).copied() {
                     Some(object) => {
                         if let Some(state) = self.objects.get_mut(object, step) {
@@ -1230,7 +1444,7 @@ impl Shape {
                     }
                     None => {
                         let object = step.object();
-                        self.add_named(path, object, *meta, at_ns, step);
+                        self.add_named(path, object, (*meta, *form), at_ns, step);
                         object
                     }
                 };
@@ -1239,9 +1453,180 @@ impl Shape {
                 }
                 self.keys_of(object, &mut keys);
             }
+            Change::Point { groups, .. } => self.point(groups, (step, at_ns), &mut keys),
+            Change::Apply {
+                entries, groups, ..
+            } => {
+                self.apply_entries(entries, (step, at_ns), &mut keys)?;
+                self.point(groups, (step, at_ns), &mut keys);
+            }
             Change::Save { .. } | Change::Fork { .. } | Change::Rows | Change::Drop { .. } => {}
         }
         Ok(keys)
+    }
+
+    /// An Apply step's entries, in order, each checked on the shape the
+    /// ones before it left: a remove as an unlink or an rmdir, a directory
+    /// as a mkdir or a chmod, a file as a replace (a link too). The `i`th
+    /// directory and file it makes are on its step's taken numbers.
+    fn apply_entries(
+        &mut self,
+        entries: &[ApplyRecord],
+        (step, at_ns): (EventNumber, u64),
+        keys: &mut BTreeSet<queue::Key>,
+    ) -> Result<()> {
+        let (mut dirs, mut files) = (0, 0);
+        for entry in entries {
+            match entry {
+                ApplyRecord::Remove { path } => match self.kind_at(path) {
+                    _ if path.is_empty() => return Err(Error::Name),
+                    Some(Kind::Dir) if self.is_empty_dir(path) => {
+                        self.remove_dir(path, at_ns, step);
+                        keys.insert(queue::Key::Name(path.clone()));
+                    }
+                    Some(Kind::Dir) => return Err(Error::NotEmpty),
+                    Some(_) => {
+                        let object = self
+                            .names
+                            .get(path.as_str())
+                            .copied()
+                            .ok_or(Error::NotFound)?;
+                        self.keys_of(object, keys);
+                        self.names.remove(path, step);
+                        self.object_changed(object, at_ns, step);
+                        self.dir_modified(parent_of(path), at_ns, step);
+                    }
+                    None => return Err(Error::NotFound),
+                },
+                ApplyRecord::Dir { path, meta } => match self.kind_at(path) {
+                    _ if meta.kind != Kind::Dir => return Err(Error::Format),
+                    Some(Kind::Dir) => {
+                        if let Some(state) = self.dirs.get_mut(path, step) {
+                            state.meta = *meta;
+                            state.times.changed(at_ns);
+                        }
+                        keys.insert(queue::Key::Name(path.clone()));
+                    }
+                    Some(_) => return Err(Error::Exists),
+                    None => {
+                        self.check_parent(path)?;
+                        let number = taken_number(Taken::Dir, step, dirs)?;
+                        dirs += 1;
+                        self.add_dir(path, number, *meta, at_ns, step);
+                        keys.insert(queue::Key::Name(path.clone()));
+                    }
+                },
+                ApplyRecord::File { path, meta, form } => {
+                    let object = match self.kind_at(path) {
+                        _ if meta.kind == Kind::Dir => return Err(Error::Format),
+                        Some(kind) if kind == meta.kind => {
+                            let object = self
+                                .names
+                                .get(path.as_str())
+                                .copied()
+                                .ok_or(Error::NotFound)?;
+                            if let Some(state) = self.objects.get_mut(object, step) {
+                                state.meta = *meta;
+                            }
+                            object
+                        }
+                        Some(Kind::Dir) => return Err(Error::IsADirectory),
+                        Some(_) => return Err(Error::Exists),
+                        None => {
+                            self.check_parent(path)?;
+                            let object = taken_number(Taken::File, step, files)?;
+                            files += 1;
+                            self.add_named(path, object, (*meta, *form), at_ns, step);
+                            object
+                        }
+                    };
+                    if let Some(state) = self.objects.get_mut(object, step) {
+                        state.times.modified(at_ns);
+                    }
+                    self.keys_of(object, keys);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A point: the group's members as `members` lists them. A member the
+    /// shape names and the list lacks is gone; a listed object at another
+    /// path moved there; a listed object the shape lacks is new, of `form`.
+    /// Each listed member's metadata is its own at the point.
+    fn point(
+        &mut self,
+        groups: &[PointGroup],
+        (step, at_ns): (EventNumber, u64),
+        keys: &mut BTreeSet<queue::Key>,
+    ) {
+        let listed: BTreeMap<u64, &PointMember> = groups
+            .iter()
+            .flat_map(|g| g.members.iter())
+            .map(|m| (m.object, m))
+            .collect();
+        for g in groups {
+            for (path, object) in self.group_members(&g.group) {
+                let stays = listed.get(&object).is_some_and(|m| m.path == path);
+                if stays {
+                    continue;
+                }
+                self.keys_of(object, keys);
+                self.names.remove(&path, step);
+                self.dir_modified(parent_of(&path), at_ns, step);
+                if !listed.contains_key(&object) {
+                    self.objects.remove(object, step);
+                }
+            }
+        }
+        for g in groups {
+            self.point_members(g, (step, at_ns), keys);
+        }
+    }
+
+    /// A point's members of group `g` named as it lists them: each its
+    /// metadata at the point; one that moved here from another name (of
+    /// this group or another the point holds) keeps its object, now of
+    /// `g`'s form; one the shape lacks is new.
+    fn point_members(
+        &mut self,
+        g: &PointGroup,
+        (step, at_ns): (EventNumber, u64),
+        keys: &mut BTreeSet<queue::Key>,
+    ) {
+        let form = g.form;
+        for member in &g.members {
+            if self.names.get(member.path.as_str()) == Some(&member.object) {
+                if let Some(state) = self.objects.get_mut(member.object, step) {
+                    state.meta = member.meta;
+                    state.times.modified(at_ns);
+                }
+            } else if let Some(state) = self.objects.get_mut(member.object, step) {
+                state.meta = member.meta;
+                state.form = form;
+                state.fresh = false;
+                state.times.changed(at_ns);
+                self.names
+                    .insert(member.path.as_str().into(), member.object, step);
+                self.dir_modified(parent_of(&member.path), at_ns, step);
+            } else {
+                if let Some(other) = self.names.get(member.path.as_str()).copied() {
+                    // A member the list moved away left its old name above;
+                    // a member's name another member holds is that one's.
+                    self.keys_of(other, keys);
+                    self.names.remove(&member.path, step);
+                    self.objects.remove(other, step);
+                }
+                self.add_named(
+                    &member.path,
+                    member.object,
+                    (member.meta, form),
+                    at_ns,
+                    step,
+                );
+            }
+            self.keys_of(member.object, keys);
+        }
     }
 
     /// A directory's rename: every entry under it moves with it, each
@@ -1283,7 +1668,7 @@ impl Shape {
             self.keys_of(object, keys);
             self.names.remove(&path, step);
             let new = moved(&path, from, to);
-            keys.insert(queue::Key::Name(new.clone()));
+            self.name_keys(object, &new, keys);
             self.names.insert(new.into(), object, step);
             if let Some(state) = self.objects.get_mut(object, step) {
                 state.fresh = false;
@@ -1339,10 +1724,11 @@ impl Shape {
                 .or_insert_with(|| (*object, path.to_string(), self.is_fresh(*object)));
         }
         let before: BTreeSet<PathName> = self.names.keys().cloned().collect();
+        let forms: BTreeMap<MergeFileIdentity, Form> = take.forms.iter().copied().collect();
         for (id, file) in &take.files {
             keys.insert(queue::Key::File(*id));
-            if let Some((_, path, _)) = files.get(id) {
-                keys.insert(queue::Key::Name(path.clone()));
+            if let Some((object, path, _)) = files.get(id) {
+                self.name_keys(*object, path, keys);
             }
             match file {
                 Some(file) => {
@@ -1357,8 +1743,12 @@ impl Shape {
                         times: Times::at(at_ns),
                         fresh: false,
                         identity: Identity::None,
+                        form: Form::LINES,
                     });
                     state.meta = file.meta;
+                    if let Some(form) = forms.get(id) {
+                        state.form = *form;
+                    }
                     state.times.modified(at_ns);
                     self.objects.insert(file.object, state, step);
                 }
@@ -1373,7 +1763,7 @@ impl Shape {
                 continue;
             };
             let history = history.as_ref().ok_or(Error::Format)?;
-            keys.insert(queue::Key::Name(entry.1.clone()));
+            self.name_keys(entry.0, &entry.1, keys);
             entry.1 = history.path()?.ok_or(Error::Format)?.to_owned();
             entry.2 = history.head_version()?.over.is_none();
         }
@@ -1385,7 +1775,7 @@ impl Shape {
             if !objects.insert(object) || path.is_empty() {
                 return Err(Error::Format);
             }
-            keys.insert(queue::Key::Name(path.clone()));
+            self.name_keys(object, &path, keys);
             self.names.insert(path.into(), object, step);
             let state = self.objects.get_mut(object, step).ok_or(Error::Format)?;
             state.identity = Identity::of(object, id);
@@ -1405,7 +1795,13 @@ impl Shape {
                     state.times.changed(at_ns);
                 }
                 None => {
-                    self.add_dir(path, taken_dir_number(step, added)?, *meta, at_ns, step);
+                    self.add_dir(
+                        path,
+                        taken_number(Taken::Dir, step, added)?,
+                        *meta,
+                        at_ns,
+                        step,
+                    );
                     added += 1;
                 }
             }
@@ -1459,11 +1855,20 @@ impl Shape {
                 .chain(self.anonymous.iter())
                 .filter_map(|object| Some((self.identity_of(*object)?.0, *self.times_of(*object)?)))
                 .collect(),
+            forms: self
+                .names
+                .values()
+                .chain(self.anonymous.iter())
+                .filter_map(|object| {
+                    let form = self.form_of(*object).filter(|form| !form.is_lines())?;
+                    Some((self.identity_of(*object)?.0, form))
+                })
+                .collect(),
         }
     }
 
     /// Restores what [`Shape::locals`] kept, on a shape read from history:
-    /// each directory's number and times, each file's times.
+    /// each directory's number and times, each file's times and form.
     /// [`Error::Format`] for a directory `locals` lacks.
     pub(super) fn restore_locals(&mut self, locals: &TreeLocals) -> Result<()> {
         let dirs: Vec<(PathName, DirState)> = self
@@ -1494,6 +1899,9 @@ impl Shape {
                 && let Some(state) = self.objects.get_mut(object, UNSEALED)
             {
                 state.times = *times;
+            }
+            if let Some(state) = self.objects.get_mut(object, UNSEALED) {
+                state.form = locals.forms.get(&id.0).copied().unwrap_or(Form::LINES);
             }
         }
         Ok(())
@@ -1557,7 +1965,7 @@ impl SavedTree {
         Self {
             shape: tree.shape.tracked(),
             bytes: Files {
-                built: tree.bytes.clone(),
+                built: tree.files.clone(),
                 changed: BTreeMap::new(),
             },
         }
@@ -1572,7 +1980,7 @@ impl SavedTree {
     pub(super) fn rebuilt(&mut self, built: &Tree, through: EventNumber) -> Retired {
         let shape = self.shape.rebuilt(&built.shape, through);
         let old = std::mem::replace(&mut self.shape, shape);
-        let maps = self.bytes.rebuilt(&built.bytes, through);
+        let maps = self.bytes.rebuilt(&built.files, through);
         let mut retired = Retired::default();
         retired.push((old, maps));
         retired
@@ -1609,15 +2017,47 @@ impl SavedTree {
     }
 }
 
-/// The builder's state of one tree: its shape, bytes, line maps and name
-/// histories. A batch builds on a copy and keeps it once its commits are
-/// built: every map is persistent, so the copy is O(1), and file bytes and
-/// line maps sit behind `Arc`.
+/// One built file: its bytes and the value its store derived from them
+/// (docs/library/forms.md).
+#[derive(Debug)]
+pub(super) struct TreeFile {
+    pub(super) bytes: FileBytes,
+    pub(super) value: FileValue,
+}
+
+impl TreeFile {
+    /// A file of form `form` with no bytes: an object with no saved state.
+    fn empty(form: Form) -> Self {
+        Self::fresh(FileMap::empty(), form)
+    }
+
+    /// `map`'s bytes in form `form`, with no value derived yet: its store's
+    /// empty value.
+    pub(super) fn fresh(map: FileMap, form: Form) -> Self {
+        Self {
+            bytes: map.into(),
+            value: Stores::new().store(form.keep).empty(),
+        }
+    }
+
+    /// The same value on other bytes of the same content (a rebase, a
+    /// relocation), keeping the blob.
+    pub(super) fn with_map(&self, map: FileMap) -> Self {
+        Self {
+            bytes: self.bytes.with_map(map),
+            value: self.value.clone(),
+        }
+    }
+}
+
+/// The builder's state of one tree: its shape, its files (bytes and value)
+/// and name histories. A batch builds on a copy and keeps it once its
+/// commits are built: every map is persistent, so the copy is O(1), and
+/// each file sits behind `Arc`.
 #[derive(Clone, Default)]
 pub(super) struct Tree {
     pub(super) shape: Shape,
-    pub(super) bytes: imbl::OrdMap<u64, Arc<FileBytes>>,
-    pub(super) lines: imbl::OrdMap<u64, Arc<Lines>>,
+    pub(super) files: imbl::OrdMap<u64, Arc<TreeFile>>,
     pub(super) namespace: imbl::OrdMap<MergeFileIdentity, NameHistory>,
 }
 
@@ -1633,26 +2073,58 @@ impl Tree {
     /// Adds an object that has no name and no saved state.
     pub(super) fn add_anonymous(&mut self, object: u64, meta: Meta, at_ns: u64) {
         self.shape.add_anonymous(object, meta, at_ns);
-        self.bytes.insert(object, Arc::default());
-        self.lines.insert(object, Arc::default());
+        let form = self.form(object);
+        self.files.insert(object, Arc::new(TreeFile::empty(form)));
     }
 
     pub(super) fn drop_object(&mut self, object: u64) {
         self.shape.drop_object(object);
-        self.bytes.remove(&object);
-        self.lines.remove(&object);
+        self.files.remove(&object);
+    }
+
+    /// `object`'s form: Rules' answer kept in its state, [`Form::LINES`]
+    /// for an object with none.
+    pub(super) fn form(&self, object: u64) -> Form {
+        self.shape.form_of(object).unwrap_or(Form::LINES)
+    }
+
+    /// The format trailer the tree's commit needs (docs/trees.md, "What a
+    /// commit holds"): [`Envelope::Keyed`] where a name is keyed, else
+    /// [`Envelope::Pieces`] where it holds a member (a look at the members'
+    /// numbers only, [`MEMBERS`]), else [`Envelope::Lines`]. O(1).
+    pub(super) fn envelope(&self) -> Envelope {
+        if self.shape.names.holds_keyed() {
+            Envelope::Keyed
+        } else if self.files.range(MEMBERS..MEMBERS_END).next().is_some() {
+            Envelope::Pieces
+        } else {
+            Envelope::Lines
+        }
+    }
+
+    /// `object`'s bytes as built.
+    pub(super) fn bytes_of(&self, object: u64) -> Option<&FileBytes> {
+        self.files.get(&object).map(|file| &file.bytes)
     }
 
     /// Replaces the names, directories and files with `snapshot`'s, each
-    /// file's map from `map` (given its identity, object and path). Two files
+    /// file's map from `map` (given its identity, object and path) and its
+    /// value the snapshot's, kept as lines. Two files
     /// on one object would read each other's bytes, so a view could differ
     /// from its commit: a step that would do it fails before its record
     /// (finding 39). Directory numbers and times wait for
     /// [`Shape::restore_locals`].
+    ///
+    /// A file whose store keeps a record beside its landing value takes
+    /// its value from `kept`, given its identity and object: a member's
+    /// (its length) with a map of its length only, as its bytes are
+    /// history's pieces and its untracked area's file, never a map's; any
+    /// other's (a file kept whole) over its mapped bytes.
     pub(super) fn install(
         &mut self,
         snapshot: agentfs_referee::Snapshot,
-        mut map: impl FnMut(MergeFileIdentity, u64, &str) -> Result<Arc<FileBytes>>,
+        kept: impl Fn(MergeFileIdentity, u64) -> Option<FileValue>,
+        mut map: impl FnMut(MergeFileIdentity, u64, &str) -> Result<FileBytes>,
     ) -> Result<()> {
         self.shape.names.clear(UNSEALED);
         self.shape.clear_fresh(UNSEALED);
@@ -1666,18 +2138,28 @@ impl Tree {
             let path = history.path()?.ok_or(Error::Format)?;
             let fresh = history.head_version()?.over.is_none();
             self.shape.names.insert(path.into(), file.object, UNSEALED);
-            self.bytes.insert(file.object, map(id, file.object, path)?);
-            self.lines.insert(file.object, Arc::new(file.lines));
+            let kept = kept(id, file.object).filter(|value| *value.landing() == file.value);
+            let (bytes, value) = match kept {
+                Some(value) => match value.length() {
+                    Some(len) => (FileMap::as_before(len).into(), value),
+                    None => (map(id, file.object, path)?, value),
+                },
+                None => (map(id, file.object, path)?, FileValue::taken(file.value)?),
+            };
+            self.files
+                .insert(file.object, Arc::new(TreeFile { bytes, value }));
             let times = self
                 .shape
                 .times_of(file.object)
                 .copied()
                 .unwrap_or_default();
+            let form = self.shape.form_of(file.object).unwrap_or(Form::LINES);
             let state = ObjectState {
                 meta: file.meta,
                 times,
                 fresh,
                 identity: Identity::of(file.object, id),
+                form,
             };
             self.shape.objects.insert(file.object, state, UNSEALED);
         }
@@ -1697,7 +2179,7 @@ impl Tree {
                     state.identity.of_object(*object)?,
                     agentfs_referee::File {
                         object: *object,
-                        lines: (*self.lines[object]).clone(),
+                        value: self.files.get(object)?.value.landing().clone(),
                         meta: state.meta,
                     },
                 ))
@@ -1770,6 +2252,7 @@ mod tests {
                 times,
                 fresh: false,
                 identity: state,
+                form: Form::LINES,
             };
             shape.objects.insert(object, state, UNSEALED);
             assert_eq!(shape.identity_of(object), entry, "{identity:?}");
@@ -1786,6 +2269,7 @@ mod tests {
             times: Times::default(),
             fresh: false,
             identity: Identity::None,
+            form: Form::LINES,
         };
         shape.objects.insert(9, state, UNSEALED);
         assert_eq!(shape.identity_of(9), None);
@@ -1899,6 +2383,7 @@ mod tests {
                 tree,
                 path: path(rng),
                 meta: super::super::meta::TEST_FILE,
+                form: Form::LINES,
             },
             2 => Change::Symlink {
                 tree,
@@ -1954,6 +2439,7 @@ mod tests {
                 tree,
                 object: *rng.pick(&anonymous)?,
                 path: path(rng),
+                form: Form::LINES,
             },
             11 => return Some(Op::Save(rng.pick(&files)?.1)),
             12 => {
@@ -2105,8 +2591,10 @@ mod tests {
                         );
                         for (o, map) in maps {
                             match map {
-                                Some(map) => tree.bytes.insert(o, Arc::new(map.into())),
-                                None => tree.bytes.remove(&o),
+                                Some(map) => tree
+                                    .files
+                                    .insert(o, Arc::new(TreeFile::fresh(map, tree.form(o)))),
+                                None => tree.files.remove(&o),
                             };
                         }
                     }
@@ -2121,18 +2609,41 @@ mod tests {
     }
 
     #[test]
-    fn taken_directory_numbers_never_wrap() {
+    fn taken_numbers_never_meet() {
+        for step in [1, 7, TAKEN_STEPS - 1] {
+            let step = EventNumber::new(step);
+            for index in [0, TAKEN_INDEX - 1] {
+                let dir = taken_number(Taken::Dir, step, index).unwrap();
+                let file = taken_number(Taken::File, step, index).unwrap();
+                assert_ne!(dir, file);
+                assert_eq!((dir >> 62, file >> 62), (2, 3));
+                assert_eq!(
+                    dir & !(1 << 63),
+                    file & !(3 << 62),
+                    "the same step and index"
+                );
+            }
+        }
+        // A directory's number is the one it had before files had numbers.
+        assert_eq!(
+            taken_number(Taken::Dir, EventNumber::new(7), 3).unwrap(),
+            (1 << 63) | (7 << 20) | 3
+        );
         let step = EventNumber::new(7);
-        let last = taken_dir_number(step, TAKEN_DIRS - 1).unwrap();
-        assert_ne!(last, taken_dir_number(step, 0).unwrap());
-        assert!(matches!(
-            taken_dir_number(step, TAKEN_DIRS),
-            Err(Error::TooLarge)
-        ));
-        assert!(matches!(
-            taken_dir_number(EventNumber::new(1 << 43), 0),
-            Err(Error::TooLarge)
-        ));
+        assert_ne!(
+            taken_number(Taken::File, step, TAKEN_INDEX - 1).unwrap(),
+            taken_number(Taken::File, EventNumber::new(8), 0).unwrap()
+        );
+        for kind in [Taken::Dir, Taken::File] {
+            assert!(matches!(
+                taken_number(kind, step, TAKEN_INDEX),
+                Err(Error::TooLarge)
+            ));
+            assert!(matches!(
+                taken_number(kind, EventNumber::new(TAKEN_STEPS), 0),
+                Err(Error::TooLarge)
+            ));
+        }
     }
 
     #[test]
@@ -2150,5 +2661,35 @@ mod tests {
         assert_eq!(names.remove("b", step), Some(2));
         assert_eq!(names.of(2).count(), 0);
         assert_eq!(names.of(1).count(), 0);
+    }
+
+    /// The count of keyed names follows every insert, replace, remove,
+    /// clear and overlay rebuild, so a commit's format needs no scan.
+    #[test]
+    fn the_keyed_count_follows_every_change() {
+        let step = EventNumber::new(1);
+        let mut names = Names::default();
+        names.insert("a".into(), 1, step);
+        assert!(!names.holds_keyed());
+        names.insert("r/.GIT/HEAD".into(), 2, step);
+        names.insert("git~1/x".into(), 3, step);
+        // A replace keeps the count: the path was keyed already.
+        names.insert("git~1/x".into(), 4, step);
+        assert_eq!(names.keyed, 2);
+        names.remove("git~1/x", step);
+        assert_eq!(names.keyed, 1);
+        let built = names.clone();
+        let mut overlay = Names {
+            changed: Changed::tracking(),
+            ..built.clone()
+        };
+        let later = EventNumber::new(2);
+        overlay.remove("r/.GIT/HEAD", later);
+        overlay.insert("a\\.git\\b".into(), 5, later);
+        overlay.insert(".GIT".into(), 6, later);
+        let rebuilt = overlay.rebuilt(&built, step);
+        assert_eq!((rebuilt.keyed, overlay.keyed), (2, 2));
+        names.clear(step);
+        assert!(!names.holds_keyed());
     }
 }

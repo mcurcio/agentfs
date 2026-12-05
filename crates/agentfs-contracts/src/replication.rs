@@ -20,8 +20,9 @@ use crate::volume::VolumeId;
 /// read, moved or deleted.
 pub const MAJOR: &str = env!("CARGO_PKG_VERSION_MAJOR");
 
-/// A commit's id, as git names it (SHA-1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A commit's id, as git names it (SHA-1). JSON: its 40 hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub struct CommitId([u8; 20]);
 
 impl CommitId {
@@ -63,6 +64,20 @@ impl std::str::FromStr for CommitId {
     }
 }
 
+impl From<CommitId> for String {
+    fn from(id: CommitId) -> Self {
+        id.to_string()
+    }
+}
+
+impl TryFrom<String> for CommitId {
+    type Error = NotACommitId;
+
+    fn try_from(text: String) -> Result<Self, NotACommitId> {
+        text.parse()
+    }
+}
+
 /// A point of the volume's history as built: the last journal record whose
 /// commits are in the store. Only a later built event moves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,6 +92,8 @@ pub enum RowRef {
     Trees(ForkId),
     /// `refs/agentfs/clients/<tree>`.
     Clients(TreeId),
+    /// `refs/agentfs/patches`: the Patches domain's row (docs/patches.md).
+    Patches,
 }
 
 /// Where one volume's record sits on every remote. The volume's name is fixed
@@ -100,7 +117,7 @@ impl Prefix {
 
     /// The prefix's fast-forward ref `of`: `refs/agentfs/<volume>/v<MAJOR>/`
     /// `root` (settlement is judged here), `rows/volume`,
-    /// `rows/trees/fork/<n>` or `rows/clients/<tree>`; or
+    /// `rows/trees/fork/<n>`, `rows/clients/<tree>` or `rows/patches`; or
     /// `refs/notes/agentfs/<volume>/v<MAJOR>/` `verify` or `verify-evidence`.
     pub fn carried(&self, of: CarriedRef) -> RemoteRef {
         match of {
@@ -134,13 +151,27 @@ impl Prefix {
         RemoteRef(format!("{under}diverged/{}/{found}", of.path()))
     }
 
-    /// `refs/agentfs/<volume>/v<MAJOR>/`.
-    fn refs(&self) -> String {
+    /// `refs/agentfs/<volume>/v<MAJOR>/inbox/<n>`: where patch `n` is
+    /// queued, on a remote and in the volume's `inbox.git` alike
+    /// (docs/patches.md). Never deleted; `patch submit --replace` and `--skip` move it,
+    /// leased, while `n` has not landed.
+    pub fn inbox(&self, n: crate::patches::PatchNumber) -> RemoteRef {
+        RemoteRef(format!("{}{n}", self.inbox_refs()))
+    }
+
+    /// `refs/agentfs/<volume>/v<MAJOR>/inbox/`: every queued patch.
+    pub fn inbox_refs(&self) -> String {
+        format!("{}inbox/", self.refs())
+    }
+
+    /// `refs/agentfs/<volume>/v<MAJOR>/`: where the prefix's refs live.
+    pub fn refs(&self) -> String {
         format!("refs/agentfs/{}/v{MAJOR}/", self.volume)
     }
 
-    /// `refs/notes/agentfs/<volume>/v<MAJOR>/`.
-    fn notes(&self) -> String {
+    /// `refs/notes/agentfs/<volume>/v<MAJOR>/`: where the prefix's notes
+    /// refs live.
+    pub fn notes(&self) -> String {
         format!("refs/notes/agentfs/{}/v{MAJOR}/", self.volume)
     }
 }
@@ -153,6 +184,7 @@ impl RowRef {
             Self::Volume => "volume".to_owned(),
             Self::Trees(fork) => format!("trees/{}", TreeId::from(fork)),
             Self::Clients(tree) => format!("clients/{tree}"),
+            Self::Patches => "patches".to_owned(),
         }
     }
 }

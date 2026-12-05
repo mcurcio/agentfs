@@ -70,7 +70,10 @@ impl TreeActor {
     /// by tree: a file, link or directory in a tree's untracked area that no
     /// tracked entry hides and that no rule now leaves out. Directories the
     /// area holds as containers of tracked ones are walked; an untracked
-    /// directory is judged as one entry, not walked.
+    /// directory is judged as one entry, not walked. A file at a name of an
+    /// adopted group is a member, never named; one at a name of a group
+    /// not adopted is, as its group cannot be adopted while it is there
+    /// (docs/trees.md, "Members and points").
     ///
     /// # Errors
     ///
@@ -81,7 +84,7 @@ impl TreeActor {
             let Some(area) = self.areas.existing(tree)? else {
                 continue;
             };
-            self.unadopted_in(tree, &area, "", false, &mut found)?;
+            self.unadopted_in(tree, &area, "", &mut found)?;
         }
         Ok(found)
     }
@@ -91,7 +94,6 @@ impl TreeActor {
         tree: TreeId,
         area: &UntrackedArea,
         dir: &str,
-        inside_repository: bool,
         found: &mut Vec<(TreeId, String)>,
     ) -> Result<()> {
         let t = self.tree(tree)?;
@@ -103,8 +105,7 @@ impl TreeActor {
             };
             if let Some(tracked) = t.kind_at(&path) {
                 if tracked == Kind::Dir && kind == FileType::Directory {
-                    let inside = inside_repository || area.stat(&format!("{path}/.git"))?.is_some();
-                    self.unadopted_in(tree, area, &path, inside, found)?;
+                    self.unadopted_in(tree, area, &path, found)?;
                 }
                 continue;
             }
@@ -117,9 +118,18 @@ impl TreeActor {
             };
             let facts = agentfs_rules::PathFacts {
                 parent_untracked: false,
-                inside_repository,
             };
-            if self.rules.place(&path, kind, facts) == agentfs_rules::Placement::Tracked {
+            if let agentfs_rules::Placement::Tracked(form) = self.rules.place(&path, kind, facts) {
+                let member = form.group().and_then(|group| {
+                    let (main, _) = group.kind.member(&path)?;
+                    Some(agentfs_forms::when::GroupKey(main.to_owned()))
+                });
+                if let Some(key) = member
+                    && kind == agentfs_rules::NewKind::File
+                    && self.is_adopted(tree, &key)?
+                {
+                    continue;
+                }
                 found.push((tree, path));
             }
         }

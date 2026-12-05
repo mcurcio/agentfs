@@ -12,7 +12,7 @@ use super::durable::RecordNo;
 use super::segment::FramePos;
 use super::{
     Change, Entry, Frame, OpenRecord, PointerChange, Record, RunHead, SaveOutcome, Switched, Tail,
-    Target, TreeLocals, chunk_map, take_chunks,
+    Target, TreeLocals, chunk_map, chunk_maps, take_chunks,
 };
 use crate::tree_actor::history::Objects;
 use crate::tree_actor::history::upstreams::Upstreams;
@@ -22,7 +22,9 @@ use crate::tree_actor::recording::{Call, FileMap, pages};
 use crate::tree_actor::tree::SavedTree;
 use crate::tree_actor::{Error, Result};
 use agentfs_contracts::TreeId;
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::meta::Meta;
+use agentfs_forms::when::GroupKey;
 use agentfs_referee::EventNumber;
 
 /// A live write-open: a journal [`OpenRecord`] with its tree parsed.
@@ -101,6 +103,13 @@ pub(in crate::tree_actor) struct Folded {
     /// The chunk records no take or replace step has taken yet
     /// ([`super::take_chunks`]).
     pub(in crate::tree_actor) bytes: Vec<(u64, Tail)>,
+    /// The batches of points no point step has read yet: each point, the
+    /// batch's record and tail ([`Entry::PointBytes`]).
+    pub(in crate::tree_actor) points: Vec<(u64, u64, Tail)>,
+    /// The groups adopted whole and not yet pointed, with their form
+    /// ([`Entry::Group`]): one per tree and group, gone at a point of the
+    /// group or its tree's drop.
+    pub(in crate::tree_actor) groups: BTreeMap<(TreeId, GroupKey), Form>,
 }
 
 impl Folded {
@@ -147,14 +156,41 @@ impl Folded {
                 }
                 self.saved_through.insert((open.tree, open.object), seq);
             }
-            Change::Fork { upstream } => {
+            Change::Fork { upstream, .. } => {
                 self.upstreams.add(seq, upstream.parse::<TreeId>()?);
             }
-            Change::Drop { fork } => self.upstreams.remove(fork.parse::<TreeId>()?),
+            Change::Drop { fork } => {
+                let fork = fork.parse::<TreeId>()?;
+                self.upstreams.remove(fork);
+                self.groups.retain(|(tree, _), _| *tree != fork);
+            }
+            // Its batches, and those of the points it drops, are read; from
+            // it the tree's shape says whether its group is adopted.
+            Change::Point {
+                tree,
+                groups,
+                dropped,
+                ..
+            } => {
+                let tree = tree.parse::<TreeId>()?;
+                for g in groups {
+                    self.points
+                        .retain(|(of, _, _)| *of != g.point && !dropped.contains(of));
+                    self.groups.remove(&(tree, GroupKey(g.group.clone())));
+                }
+            }
+            // A group it writes starts over, as at a point.
+            Change::Apply { tree, groups, .. } if !groups.is_empty() => {
+                let tree = tree.parse::<TreeId>()?;
+                for g in groups {
+                    self.groups.remove(&(tree, GroupKey(g.group.clone())));
+                }
+            }
             Change::Rename { .. }
             | Change::Unlink { .. }
             | Change::Take { .. }
             | Change::Replace { .. }
+            | Change::Apply { .. }
             | Change::Rows
             | Change::Mkdir { .. }
             | Change::Rmdir { .. }
@@ -273,6 +309,9 @@ impl Replay {
                 .or_default()
                 .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
             Entry::Bytes => self.bytes.push((seq, tail.clone())),
+            // A point's bytes are history's alone, and a group's adoption
+            // changes no tree.
+            Entry::PointBytes { .. } | Entry::Group { .. } => {}
             Entry::Step { change, .. } => self.step(seq, record.at_ns, change, tail)?,
             // No tree changes: the pointers are the fold's.
             Entry::Switch { .. } => {}
@@ -295,6 +334,16 @@ impl Replay {
                 let (_, t) = self.tree(tree)?;
                 t.shape.apply(change, event, at_ns)?;
                 t.bytes.insert(event.object(), link_map(tail, seq)?);
+            }
+            // A member's bytes are its file's, in the untracked area: the
+            // saved map holds its length only.
+            Change::Point { tree, .. } => {
+                let (_, t) = self.tree(tree)?;
+                t.shape.apply(change, event, at_ns)?;
+                for member in change.point_members() {
+                    t.bytes
+                        .insert(member.object, FileMap::as_before(member.len));
+                }
             }
             Change::Link { tree, .. }
             | Change::Rename { tree, .. }
@@ -351,7 +400,7 @@ impl Replay {
                     self.pages.remove(&(id, object));
                 }
             }
-            Change::Fork { upstream } => {
+            Change::Fork { upstream, start } => {
                 let mut fork = self
                     .trees
                     .get(&upstream.parse::<TreeId>()?)
@@ -360,7 +409,50 @@ impl Replay {
                 for object in fork.shape.anonymous.clone() {
                     fork.drop_object(object);
                 }
+                // A start moves the copy as a take moves a tree.
+                if let Some(start) = start {
+                    let chunks = take_chunks(&mut self.bytes, seq, start.take.chunks)?;
+                    let take = Change::Take {
+                        tree: TreeId::Fork(seq).to_string(),
+                        take: Box::new(start.take.clone()),
+                    };
+                    fork.shape.apply(&take, event, at_ns)?;
+                    if self.maps {
+                        for (object, map) in start.take.maps(&chunks, RecordNo::new(seq))? {
+                            fork.bytes.insert(object, map);
+                        }
+                    }
+                }
                 self.trees.insert(TreeId::Fork(seq), fork);
+            }
+            Change::Apply {
+                tree,
+                entries,
+                lens,
+                chunks,
+                ..
+            } => {
+                let chunks = take_chunks(&mut self.bytes, seq, *chunks)?;
+                let maps = if self.maps {
+                    chunk_maps(&chunks, lens, RecordNo::new(seq))?
+                } else {
+                    Vec::new()
+                };
+                let (_, t) = self.tree(tree)?;
+                t.shape.apply(change, event, at_ns)?;
+                let files = entries.iter().filter_map(|e| match e {
+                    super::ApplyRecord::File { path, .. } => Some(path),
+                    _ => None,
+                });
+                for (path, map) in files.zip(maps) {
+                    let object = *t.names.get(path.as_str()).ok_or(Error::Format)?;
+                    t.bytes.insert(object, map);
+                }
+                // A member's bytes are its file's, in the untracked area.
+                for member in change.point_members() {
+                    t.bytes
+                        .insert(member.object, FileMap::as_before(member.len));
+                }
             }
             Change::Rows => {}
             Change::Drop { fork } => {
@@ -525,6 +617,17 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
             .map(|(tree, object, seq)| Ok(((tree.parse::<TreeId>()?, *object), *seq)))
             .collect::<Result<_>>()?,
         bytes: Vec::new(),
+        points: Vec::new(),
+        groups: checkpoint
+            .groups
+            .iter()
+            .map(|g| {
+                Ok((
+                    (g.tree.parse::<TreeId>()?, GroupKey(g.group.clone())),
+                    g.form,
+                ))
+            })
+            .collect::<Result<_>>()?,
     };
     for (fork, upstream) in upstreams {
         folded.add_upstream(fork, upstream)?;
@@ -580,6 +683,14 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
                 .or_default()
                 .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
             Entry::Bytes => folded.bytes.push((seq, tail.clone())),
+            Entry::PointBytes { point } => folded.points.push((*point, seq, tail.clone())),
+            Entry::Group {
+                tree, group, form, ..
+            } => {
+                folded
+                    .groups
+                    .insert((tree.parse::<TreeId>()?, GroupKey(group.clone())), *form);
+            }
             Entry::Step {
                 by,
                 change,
@@ -594,6 +705,8 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
                     change,
                     Change::Take { .. }
                         | Change::Replace { .. }
+                        | Change::Apply { .. }
+                        | Change::Fork { start: Some(_), .. }
                         | Change::Save {
                             outcome: SaveOutcome::Saved { .. },
                             ..
@@ -675,7 +788,7 @@ mod close_records {
         let tmp = tempfile::tempdir().unwrap();
         let mut v = new_actor_with(tmp.path(), never_due());
         let h = written(&mut v, b"AAAA");
-        drop(v.close_begin(h).unwrap());
+        drop(v.release(h).unwrap());
         let mut frames = frames(v, tmp.path());
         let folded = fold(&frames).unwrap();
         assert!(folded.opens[&h].open.close_begun.is_some());
@@ -712,8 +825,8 @@ mod close_records {
         let mut v = new_actor_with(tmp.path(), never_due());
         let h1 = written(&mut v, b"AAAA");
         let h2 = written(&mut v, b"BBBB");
-        drop(v.close_begin(h2).unwrap());
-        drop(v.close_begin(h1).unwrap());
+        drop(v.release(h2).unwrap());
+        drop(v.release(h1).unwrap());
         let frames = frames(v, tmp.path());
         let first = frames
             .iter()
@@ -834,7 +947,7 @@ mod tests {
         let mut v = new_actor(tmp.path());
         let (h1, h2) = two_opens(&mut v);
         // h2's close begun, h1's never: recovery saves h2, then h1.
-        drop(v.close_begin(h2).unwrap());
+        drop(v.release(h2).unwrap());
         drop(v);
         {
             let _second_save = agentfs_failpoints::configure("tree.before_step=error@2").unwrap();
@@ -871,7 +984,7 @@ mod tests {
         let w = writer("w");
         {
             let _append = agentfs_failpoints::configure("tree.wal_before_header=error").unwrap();
-            assert!(v.close_begin(h1).is_err());
+            assert!(v.release(h1).is_err());
         }
         let metrics = v.metrics();
         assert_eq!((metrics.failed_saves, metrics.pending_saves), (1, 1));
@@ -902,7 +1015,7 @@ mod tests {
         let (h1, h2) = two_opens(&mut v);
         {
             let _append = agentfs_failpoints::configure("tree.wal_before_header=error").unwrap();
-            assert!(v.close_begin(h1).is_err());
+            assert!(v.release(h1).is_err());
         }
         v.close(h2).unwrap();
         let live = v.read(TreeId::Root, "f").unwrap();
@@ -956,8 +1069,8 @@ mod tests {
         let (h1, h2) = two_opens(&mut v);
         {
             let _append = agentfs_failpoints::configure("tree.wal_before_header=error@*").unwrap();
-            assert!(v.close_begin(h2).is_err());
-            assert!(v.close_begin(h1).is_err());
+            assert!(v.release(h2).is_err());
+            assert!(v.release(h1).is_err());
         }
         assert_eq!(v.metrics().pending_saves, 2);
         v.mkdir(TreeId::Root, "d", ATTRS, &writer("w")).unwrap();
