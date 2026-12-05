@@ -17,21 +17,24 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use agentfs_contracts::TreeId;
+use agentfs_contracts::clients::Access;
 use agentfs_contracts::meta::{Kind, Meta, Perm};
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::patches::{
     HoldReason, PatchAccept, PatchNumber, QueueCounts, QueueStop, StopReason, Verdict,
 };
 use agentfs_contracts::paths::TreeName;
+use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::replication::{CommitId, Prefix};
-use agentfs_contracts::trees::ForkPhase;
+use agentfs_contracts::trees::{ForkPhase, ForkSettings, Landing};
 use agentfs_engine::inbox::InboxRepo;
 use agentfs_engine::layout;
 use agentfs_engine::operator_settings::{OperatorSettings, PatchSettings};
 use agentfs_engine::patch_store::read_built;
 use agentfs_patches::fork_key;
-use agentfs_service::{Fetch, QueueRun};
-use support::{Volume, git, integrator, read};
+use agentfs_service::{Domains, Fetch, QueueRun};
+use support::{Volume, git, integrator, key, label, read, save};
 
 const A0: &[u8] = b"a1\na2\na3\na4\n";
 /// The agent's later line: line 4.
@@ -161,6 +164,64 @@ fn root_file(v: &Volume, path: &str) -> Option<Vec<u8>> {
     read(&mut v.open(), path)
 }
 
+/// `path` on `tree` as a reader of `cli` reads it now.
+fn read_on(domains: &mut Domains, tree: TreeId, path: &str) -> Option<Vec<u8>> {
+    let binding = domains
+        .bind(
+            tree,
+            label("reader"),
+            Access::ReadOnly,
+            PodContext::default(),
+        )
+        .unwrap();
+    let session = domains.sessions().session(binding.session).unwrap();
+    let bytes = session.lock().unwrap().read(path).ok();
+    domains.detach_all(&[binding.client]);
+    bytes
+}
+
+/// The volume opened with nothing serving it, a fork made of the root
+/// holding `a` at `A0`, then `a` saved on the root as `AGENT` and no step
+/// taken: the fork's queue holds the sync, and the fork still reads `A0`.
+fn fork_behind_a_root_save(v: &Volume) -> (Domains, TreeId) {
+    let mut domains = v.open();
+    let fork = domains
+        .fork(
+            TreeId::Root,
+            Some(key("pvc-1")),
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+        )
+        .unwrap();
+    let binding = domains
+        .bind(
+            TreeId::Root,
+            label("agent"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let agent = domains.sessions().session(binding.session).unwrap();
+    save(&agent, "a", AGENT);
+    domains.detach_all(&[binding.client]);
+    domains.sessions().recording().settle().unwrap();
+    assert!(queued(&domains, fork), "the root's save queued a sync");
+    assert_eq!(read_on(&mut domains, fork, "a").unwrap(), A0);
+    (domains, fork)
+}
+
+/// Whether `tree`'s queue holds an entry.
+fn queued(domains: &Domains, tree: TreeId) -> bool {
+    domains
+        .sessions()
+        .recording()
+        .actor()
+        .unwrap()
+        .queued()
+        .contains(&tree)
+}
+
 fn landed(run: &QueueRun) -> bool {
     run.verdicts
         .iter()
@@ -193,6 +254,43 @@ fn a_patch_keeps_the_agents_later_edit_and_lands() {
     assert_eq!(row.patches[&number(1)].tip, tip);
     let (_, phase) = v.open().keyed(&fork_key(number(1), tip)).unwrap();
     assert_eq!(phase, ForkPhase::Dropped);
+}
+
+/// A run with no patch to act on takes nothing: a fork's queued sync stays
+/// queued and the fork reads what it read, so a boot with an empty inbox
+/// changes no view.
+#[test]
+fn a_run_with_an_empty_inbox_takes_nothing() {
+    let v = Volume::new();
+    v.written(&[("a", A0)]);
+    inbox(&v);
+    let (mut domains, fork) = fork_behind_a_root_save(&v);
+
+    let run = domains
+        .run_patches(&integrator(), v.dir(), &no_fetch())
+        .unwrap();
+    assert!(run.verdicts.is_empty() && run.stopped.is_none(), "{run:?}");
+    assert!(queued(&domains, fork), "the fork's sync is still queued");
+    assert_eq!(read_on(&mut domains, fork, "a").unwrap(), A0);
+}
+
+/// A run with a patch to take takes until quiet first: the fork's queued
+/// sync is taken, and the patch lands on the settled root.
+#[test]
+fn a_run_with_a_queued_patch_takes_first_and_lands() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let tip = patch(&inbox, heads[0], &[("b", b"b\n")], "iac's change");
+    queue(&inbox, 1, tip);
+    let (mut domains, fork) = fork_behind_a_root_save(&v);
+
+    let run = domains
+        .run_patches(&integrator(), v.dir(), &no_fetch())
+        .unwrap();
+    assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
+    assert_eq!(read_on(&mut domains, fork, "a").unwrap(), AGENT);
+    assert_eq!(read(&mut domains, "b").unwrap(), b"b\n");
 }
 
 #[test]
