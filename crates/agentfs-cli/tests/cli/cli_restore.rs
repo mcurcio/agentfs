@@ -66,6 +66,47 @@ impl Volume {
         self.command().args(args).output().unwrap()
     }
 
+    /// The binary run with `args` and the failpoints `spec` until it dies,
+    /// returned once every process it started has exited too. A killed
+    /// command's git children share the volume's lease and die of their
+    /// parent's death (`PR_SET_PDEATHSIG`, docs/library/core.md, "Locks
+    /// and sockets"), but after it: until they have, the lease is held and
+    /// the next command is rightly refused as busy (exit 75). The test
+    /// process is a child subreaper (`PR_SET_CHILD_SUBREAPER`), so they
+    /// become its children when the command dies, and the command runs in
+    /// a process group of its own, so they are waited for by that group:
+    /// the wait ends at their exit, with no other child of the test reaped.
+    #[cfg(feature = "failpoints")]
+    pub(crate) fn killed(&self, spec: &str, args: &[&str]) -> Output {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl with integer arguments only.
+        let set = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        let child = self
+            .command()
+            .env(agentfs_failpoints::ENV_VAR, spec)
+            .args(args)
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = child.id() as libc::pid_t;
+        let out = child.wait_with_output().unwrap();
+        loop {
+            // SAFETY: waitpid of this process's children in `group`.
+            if unsafe { libc::waitpid(-group, std::ptr::null_mut(), 0) } == -1 {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => {}
+                    Some(libc::ECHILD) => break,
+                    _ => panic!("waitpid: {e}"),
+                }
+            }
+        }
+        out
+    }
+
     /// Each `(path, content)` saved whole on the root by the agent's client
     /// of a staged volume, in order, then the stop's drain and every record
     /// built: the root's head after each save.
@@ -379,15 +420,7 @@ fn a_killed_revert_finishes_at_the_next_run() {
     let v = Volume::new();
     let heads = v.written(&[("a", A0), ("a", A1), ("a", LATER)]);
     let c = &heads[1];
-    let out = v
-        .command()
-        .env(
-            agentfs_failpoints::ENV_VAR,
-            "service.integrate_applied=kill",
-        )
-        .args(["revert", c])
-        .output()
-        .unwrap();
+    let out = v.killed("service.integrate_applied=kill", &["revert", c]);
     assert_eq!(out.status.code(), None, "not killed: {}", stderr(&out));
     assert_eq!(v.at_head("a").as_deref(), Some(LATER));
     let text = ok(&v.run(&["revert", c]));

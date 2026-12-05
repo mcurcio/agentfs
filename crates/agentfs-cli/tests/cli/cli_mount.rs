@@ -339,15 +339,7 @@ fn mount_finishes_a_left_integration_before_binding() {
     let v = Volume::new();
     let heads = v.written(&[("a", A0), ("a", A1), ("a", LATER)]);
     let c = &heads[1];
-    let out = v
-        .command()
-        .env(
-            agentfs_failpoints::ENV_VAR,
-            "service.integrate_applied=kill",
-        )
-        .args(["revert", c])
-        .output()
-        .unwrap();
+    let out = v.killed("service.integrate_applied=kill", &["revert", c]);
     assert_eq!(out.status.code(), None, "not killed: {}", stderr(&out));
     let mnt = v.dir.path().join("mnt");
     let mut child = v
