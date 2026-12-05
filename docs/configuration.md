@@ -133,8 +133,8 @@ libgit2, which follows the includes, and:
   `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`: a
   mirrored remote is pushed to without them),
   `patches` (`agentfs.patchAccept` set to `approval` or `command`, every
-  other `agentfs.patch*` key but the two below, and `agentfsPusher.*`, which
-  only `serve-git` reads: the queue runs without them), `lfs`
+  other `agentfs.patch*` key but the two below: the queue runs without
+  them; `agentfsPusher.*`, which `serve-git` reads, is quiet), `lfs`
   (`agentfs.lfsThreshold`, `lfs.*`, a remote's LFS keys) and `other` (every
   other key, a remote's `fetch`, `push` and `mirror` among them, but the
   keys below, which tree volumes build).
@@ -739,7 +739,7 @@ Basic (user `<name>`, password its token: `http://<name>:<token>@host:port/`)
 or `Authorization: Bearer <token>`; anything else is answered 401. Fetching
 needs any pusher; what a push may write is the pusher's rights, judged
 whole before git keeps anything. `mount` and `host` do not read these
-sections, and log them as not built (`patches`):
+sections, and log nothing for them:
 
 ```ini
 [agentfsPusher "iac"]

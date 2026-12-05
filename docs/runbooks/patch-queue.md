@@ -66,7 +66,7 @@ The empty lease creates the ref only if nobody has it.
 ## 2. When patches land
 
 At the volume's next start (`agentfs mount`, or the `agentfs host` the CSI
-driver starts at NodeStage), before any view is bound, and by hand with
+driver starts at NodePublish), before any view is bound, and by hand with
 the volume stopped:
 
 ```sh
@@ -76,8 +76,11 @@ agentfs --state "$STATE" patch apply --no-fetch  # with what the inbox holds
 
 A boot never fails over the queue: a held patch, a stop or a run that
 cannot record is a line on stderr and the volume serves anyway. Under
-CSI, deleting the volume's pods unstages it; the next pod's NodeStage runs
-the queue.
+CSI the host stops only once the volume is idle: scale every claim of the
+volume to zero, its fork claims included ([CSI](../csi.md)); the next
+pod's NodePublish starts a host, which runs the queue. With the host
+stopped, `patch apply` and `patch status` run in the node plugin, as
+[recovery](recovery-and-undo.md) shows for `restore`.
 
 ## 3. Check the queue
 
@@ -104,7 +107,7 @@ tip. Fix it from the producer:
 
 | Reason | Cause | Fix |
 |---|---|---|
-| `conflict` | The workload changed the same lines since the patch's parent; the paths are listed. The patch's change is kept under `refs/collisions/root/<n>` in history | Rebuild it on the current head and `--replace N`, or `--skip N` |
+| `conflict` | The workload changed the same lines since the patch's parent; the paths are listed. The patch's change is kept in history under `refs/collisions/root/<loser>`, named by the losing commit (the `tree Collision` line, or `git for-each-ref refs/collisions/root/` in `history.git`). A fork a kill left before the patch's change was written, which then took the root's later lines, is held `conflict` with no paths | Rebuild it on the current head and `--replace N`, or `--skip N` |
 | `parent_not_in_history` | Its parent is not on the root's line (another volume's head, a rewritten history) | Rebuild it on `refs/agentfs/$VOL/v0/root` and `--replace N` |
 | `merge_commit` | More than one parent | Squash it and `--replace N` |
 | `too_large` | More than 4096 changed paths | Split it: `--replace N` with part, then submit the rest |
@@ -143,8 +146,9 @@ In the volume's operator settings, `$STATE/config`
 | `agentfs.patchFetchTimeout` | `30s` | How long a start waits for the fetch; `0` or `off` skips it |
 | `agentfs.patchAccept` | `cleanMerge` | `cleanMerge` lands each patch the fork rules land. `approval` and `command` are not built: every patch is held `not_judged` |
 
-Any other `agentfs.patch*` key, and `[agentfsPusher]`, is logged at boot
-as not built (`patches`) and counted by `agentfs.not_built`. A
+Any other `agentfs.patch*` key is logged at boot as not built (`patches`)
+and counted by `agentfs.not_built`. `[agentfsPusher]` sections are read
+by `serve-git` alone (section 8), and quiet at boot. A
 `merge=<driver>` line in `$STATE/history.git/info/attributes` is logged
 too: a patch lands by the fork rules, and no merge driver runs.
 
@@ -158,47 +162,54 @@ A run killed part way leaves the patch's fork, `patch/<n>/<tip>`, open.
 The next run (a start or `patch apply`) finishes it first, from its key,
 reading the patch by its tip even if the producer has since replaced it,
 so the patch lands once. Its verdict is then recorded, and the
-replacement, a new tip, is judged after.
+replacement, a new tip, is judged after. A run killed after the fork
+landed and before its verdict was recorded leaves the fork ended: the
+next run records it landed from history before anything else, so a
+`--replace N` or `--skip N` pushed meanwhile is ignored, never landed
+twice.
 
-## 8. Recording state areas
+## 8. Serving the queue over git (`serve-git`)
 
-The recording engine's state areas, which no launcher runs, keep their
-own queue: `agentfs serve-history` judges and lands it at its start, and
-`agentfs serve-git` serves the state area's history as a patch source.
-The `patch` commands work on tree volumes only.
-
-### Serving the queue over git (`serve-git`)
-
-`agentfs serve-git` makes the state area's history repository the
-volume's patch source: producers push patches to it with plain git
-([`[agentfsPusher "<name>"]`](../configuration.md#agentfspusher-name)).
-It refuses to start while `agentfs.patchRemote` names a remote, whose
-fetch would prune what pushers write:
+`agentfs serve-git` serves a tree volume's queue to producers over git's
+smart HTTP: fetches read `history.git`, and pushes go into
+`<state>/inbox.git` ([patches](../patches.md#serving-the-queue-over-git)).
+Pushers are `[agentfsPusher "<name>"]` sections of the operator settings,
+`$STATE/config` ([configuration](../configuration.md#agentfspusher-name)),
+read at every request. It refuses to start (exit 1) while
+`agentfs.patchRemote` names a remote, whose fetch would prune what
+pushers write, and on a recording state area:
 
 ```sh
-git --git-dir "$STATE/git" config agentfs.patchRemote none
-git --git-dir "$STATE/git" config agentfsPusher.iac.tokenFile /run/secrets/agentfs/iac-token
-git --git-dir "$STATE/git" config --add agentfsPusher.iac.right offer
+git config --file "$STATE/config" agentfs.patchRemote none
+git config --file "$STATE/config" agentfsPusher.iac.tokenFile /run/secrets/agentfs/iac-token
+git config --file "$STATE/config" --add agentfsPusher.iac.right offer
 agentfs --state "$STATE" serve-git --listen 0.0.0.0:8418
-# serve-git: listening on http://0.0.0.0:8418/
 ```
 
-A producer then uses `http://iac:<token>@<host>:8418/` as its remote. It
-is plain HTTP: put TLS in front, and keep the token files outside the
-mount. A push is judged whole before git keeps any of it; a refused push
-keeps nothing, and git prints the reason as `remote: agentfs: push
-refused: <why>`:
+A producer then uses `http://iac:<token>@<host>:8418/` as its remote and
+pushes to `refs/agentfs/$VOL/v0/inbox/<n>`. It is plain HTTP: put TLS in
+front, and keep the token files outside the mount. A push is judged whole
+before git keeps any of it; a refused push keeps nothing, and git prints
+the reason as `remote: agentfs: push refused: <why>`:
 
 | Refusal | Cause | Fix |
 |---|---|---|
 | HTTP 401 | No pusher's name and token, or bearer token, matched (a token file that cannot be read or is empty authenticates no one) | Check the URL's user and token against `tokenFile` |
-| `<pusher> may not offer patch <n> (Offer right needed)` | Pushing `inbox/<n>` without `offer`; likewise `approve patch <n>` without `approve`, `offer barrier patch <n>` for a tip carrying `Agentfs-Barrier: yes` without `barrier`, and `replace barrier patch <n> (Barrier right needed)` for any push over a barrier patch without `barrier` | Add the `right` to the pusher, or push with another pusher |
-| `patch <n>: <reason>: <message>` | The tip does not read as a patch against the head (`parent_not_in_history`, `merge_commit`, `unsupported`, `too_large`) | Rebase or split it and push again |
-| `<ref> is not a ref pushers write` | Anything but `refs/agentfs/<volume>/inbox/<n>` and `approved/<n>` | Push only inbox and approval refs |
-| `deleting <ref> is not allowed` | A push that deletes a ref | Push an empty commit over it instead |
+| `<pusher> may not offer patch <n> (the `offer` right is needed)` | Pushing `inbox/<n>` without `offer`; likewise `offer barrier patch <n>` for a tip carrying `Agentfs-Barrier: yes`, and `replace barrier patch <n>` for any push over a barrier patch, without `barrier` | Add the `right` to the pusher, or push as another pusher |
+| `patch <n> has landed: its number is not used again` | A push over a landed patch's number | Push to the next number |
+| `patch <n>: <reason>: <message>` | The tip does not read as a patch (`merge_commit`, `unsupported`, `too_large`) | Squash, fix or split it and push again |
+| `<ref> is not a ref pushers write: only refs/agentfs/<volume>/v0/inbox/<n>, ...` | Any other ref | Push only inbox refs |
+| `deleting <ref> is not allowed` | A push that deletes a ref | `--skip N`: push an empty commit over it |
 
-An admitted push is judged at once, never landed: the patches land at the
-history service's next start.
+An admitted push lands nothing: the patch waits in the inbox for the next
+run, `patch apply` or the next start. A fetch lists only `refs/heads/root`
+and `refs/agentfs/patches`, not the inbox: `patch submit` against
+`serve-git` needs `--on`, and sees no queued number
+([patches](../patches.md#serving-the-queue-over-git)).
+
+The recording engine's state areas, which no launcher runs, keep their
+own queue, which `agentfs serve-history` judges and lands at its start.
+The `patch` commands and `serve-git` work on tree volumes only.
 
 ## 9. Forks of forks
 

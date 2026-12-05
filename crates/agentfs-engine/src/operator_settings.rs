@@ -747,11 +747,12 @@ fn quoted(value: &str) -> String {
 /// build (`agentfs.overlaylimit`, whose value
 /// [`OperatorSettings::overlay_limit`] checks; `agentfs.patchremote` and
 /// `agentfs.patchfetchtimeout`, whose values [`OperatorSettings::patches`]
-/// checks; every [`BUILT_KEYS`] key). The key is compared lower-cased (libgit2 lower-cases
+/// checks; `agentfspusher.*`, which `agentfs serve-git` reads; every
+/// [`BUILT_KEYS`] key). The key is compared lower-cased (libgit2 lower-cases
 /// section and variable names). First match wins: `agentfs.lfsthreshold`,
 /// `lfs.*`, `remote.<n>.lfsurl`, `remote.<n>.lfspushurl`,
 /// `remote.<n>.agentfslfscredentials`, `remote.<n>.agentfsmaxlfsobjectsize`
-/// → Lfs; `agentfs.patch*`, `agentfspusher.*` → Patches; `remote.<n>.url`,
+/// → Lfs; `agentfs.patch*` → Patches; `remote.<n>.url`,
 /// `remote.<n>.agentfsmaxblobsize`, `remote.<n>.agentfsmaxpushsize`,
 /// `remote.<n>.agentfspush`, `remote.<n>.agentfsforkremote`,
 /// `agentfs.pushinterval`, `agentfs.forkrefs` → Push (a mirrored remote's
@@ -773,7 +774,10 @@ fn classify(key: &str) -> Option<Capability> {
     if key.starts_with("includeif.") && key.ends_with(".path") {
         return Some(Capability::Other);
     }
-    if key == OVERLAY_LIMIT_KEY || BUILT_PATCH_KEYS.contains(&key.as_str()) {
+    if key == OVERLAY_LIMIT_KEY
+        || BUILT_PATCH_KEYS.contains(&key.as_str())
+        || key.starts_with("agentfspusher.")
+    {
         return None;
     }
     if key == "agentfs.lfsthreshold"
@@ -789,7 +793,7 @@ fn classify(key: &str) -> Option<Capability> {
     {
         return Some(Capability::Lfs);
     }
-    if key.starts_with("agentfs.patch") || key.starts_with("agentfspusher.") {
+    if key.starts_with("agentfs.patch") {
         return Some(Capability::Patches);
     }
     if BUILT_KEYS.contains(&key.as_str())
@@ -1127,7 +1131,8 @@ mod tests {
             ("agentfs.patchIntegrate", Some(Capability::Patches)),
             // Built at `cleanMerge` only: `not_built`'s to judge.
             ("agentfs.patchAccept", Some(Capability::Patches)),
-            ("agentfspusher.x.right", Some(Capability::Patches)),
+            // Read by `serve-git`: quiet at boot.
+            ("agentfspusher.x.right", None),
             ("agentfs.pushinterval", Some(Capability::Push)),
             ("agentfs.forkrefs", Some(Capability::Push)),
             ("include.path", None),

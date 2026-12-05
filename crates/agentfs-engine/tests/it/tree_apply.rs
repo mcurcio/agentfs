@@ -405,6 +405,47 @@ fn layout(dir: &Path, commit: CommitId) -> Vec<String> {
         .collect()
 }
 
+/// A restore never writes a nested repository's lock from its commit, nor
+/// removes one the head holds: a lock is git's own, from a call in flight
+/// (the owner's lock rule, as at a fork's start).
+#[test]
+fn restore_leaves_nested_locks_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Volume::create(dir.path());
+    let agent = v.agent();
+    save(&agent, "r/.git/HEAD", b"ref: refs/heads/main\n");
+    save(&agent, "r/.git/objects/ab/cdef", b"object\n");
+    save(&agent, "r/.git/refs/heads/main", b"0000\n");
+    save(&agent, "r/.git/index.lock", b"lock\n");
+    save(&agent, "r/f", b"one\n");
+    let c = v.head();
+    let PathStep::Done(()) = agent.lock().unwrap().unlink("r/.git/index.lock").unwrap() else {
+        panic!("waited");
+    };
+    save(&agent, "r/.git/refs/heads/main.lock", b"now\n");
+    save(&agent, "r/f", b"two\n");
+    let plan = v.rec.plan_restore(ROOT, &RestoreScope::Whole, c).unwrap();
+    let source = Source::Restore {
+        from: c,
+        scope: RestoreScope::Whole,
+    };
+    assert!(matches!(
+        v.apply(ROOT, &plan, &source),
+        Applied::Recorded { .. }
+    ));
+    assert_eq!(v.read(ROOT, "r/f").unwrap(), b"one\n");
+    assert_eq!(
+        v.read(ROOT, "r/.git/index.lock"),
+        None,
+        "not written from C"
+    );
+    assert_eq!(
+        v.read(ROOT, "r/.git/refs/heads/main.lock").unwrap(),
+        b"now\n",
+        "the head's lock kept"
+    );
+}
+
 #[test]
 fn restore_whole_equals_the_commit_read_by_git() {
     let dir = tempfile::tempdir().unwrap();

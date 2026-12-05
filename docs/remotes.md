@@ -73,7 +73,7 @@ deleted). With `P` = `refs/agentfs/<volume>/v0/` and `N` =
 |---|---|---|
 | `P root` | the root's line, `refs/heads/root` in the volume | create or fast-forward |
 | `P collisions/<tree>/<loser>` | one losing change, named by its tree and losing commit ([trees](trees.md#what-a-tree-does)) | create only |
-| `P rows/volume`, `P rows/trees/fork/<n>`, `P rows/clients/<tree>` | the volume's rows, each a chain of event commits | create or fast-forward |
+| `P rows/volume`, `P rows/trees/fork/<n>`, `P rows/clients/<tree>`, `P rows/patches` | the volume's rows, each a chain of event commits; `rows/patches` is the patch queue's verdicts, one `PatchJudged` or `QueueStopped` commit each, which a producer fetches to learn them ([patches](patches.md#refs-status-and-the-patch-remote)) | create or fast-forward |
 | `N verify`, `N verify-evidence` | the notes on saves history could not check ([trees](trees.md#when-history-cannot-check-a-save)) | create or fast-forward |
 | `P diverged/root/<found>`, `P diverged/rows/<row>/<found>`, `N diverged/verify/<found>`, `N diverged/verify-evidence/<found>` | this volume's value of a ref another writer moved to `<found>` ([A diverged ref](#a-diverged-ref)) | create or fast-forward |
 | `refs/heads/<agentfsRootBranch>` | the root again, where the key is set ([The published branch](#the-published-branch)) | create or fast-forward |
@@ -577,7 +577,7 @@ by the operator) and owns a branch and a ref namespace in it:
 | `refs/agentfs/<volume>/applied/<n>` | The patch commit applied as `<n>`; pushed before `inbox/<n>` is deleted on the remote |
 | `refs/agentfs/<volume>/status` | The queue's status for iac: a parentless commit with `status.json`, force-pushed |
 | `refs/agentfs/<volume>/held/<n>` | Local only, never pushed: marks a set-aside patch number so its inbox entry is not treated as stale |
-| `refs/agentfs/<volume>/approved/<n>` | Written by a pusher with the `approve` right through `agentfs serve-git`: names the tip of patch `n`, for the `approval` acceptance rule |
+| `refs/agentfs/<volume>/approved/<n>` | Written by an approver's push to the remote: names the tip of patch `n`, for the `approval` acceptance rule |
 | `refs/agentfs/<volume>/change-line` | The checkpoints `agentfs checkpoint` cuts and the patches they merged; pushed in place of the branch to a remote with `agentfsPush = changeLine` |
 | `refs/agentfs/<volume>/diverged/<timestamp>` | A saved divergence |
 | `refs/agentfs/<volume>/accepted/<tip>` | A start-branch tip the operator accepted; created once, never moved |

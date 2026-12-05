@@ -494,8 +494,9 @@ edits. The behaviour is in [patches](../patches.md). The library offers:
   hook).
 - `patch::attached` records whether a workload may be attached when a
   daemon starts, so the queue waits.
-- `patch::admit` and `patch::notify` serve `serve-git`'s pushers and tell
-  the integrator about every verdict change.
+- `patch::admit` authenticates `serve-git`'s pushers, which serves tree
+  volumes only; `patch::notify` tells the integrator about every verdict
+  change.
 
 `Verdict` is `Held`, `Waiting`, `Awaiting`, `NotJudged` or `Ready`, and
 serialises as `status.json` does.

@@ -110,7 +110,7 @@ tip: the producer fixes it with `--replace N` or `--skip N`.
 | Verdict | When | Effect |
 |---|---|---|
 | landed | the fork landed; the row names the root's commit that brought it | done |
-| held `conflict` | the fork's change collided; the paths are listed, and its change is kept under `refs/collisions/root/<n>` | held, the queue goes on |
+| held `conflict` | the fork's change collided; the paths are listed, and its change is kept under `refs/collisions/root/<loser>`, named by the losing commit (the `tree Collision` line). Also a fork a crash left before its change was written that then took the root's later lines: nothing is written over them, no paths | held, the queue goes on |
 | held `parent_not_in_history` | the parent is not on the root's line | held |
 | held `merge_commit` | more than one parent | held |
 | held `too_large` | more than 4096 paths | held |
@@ -131,8 +131,10 @@ passes each patch with a final verdict.
 A patch's fork is keyed by its number and tip, and every record of the
 run is one journal step. A run killed part way leaves the fork open; the
 next run finishes it from its key, reading the patch by its tip whether or
-not `inbox/<n>` still names it, before anything else is judged. So each
-patch lands once, whatever the crash.
+not `inbox/<n>` still names it, before anything else is judged. A run
+killed after the fork landed and before its verdict was recorded leaves
+it ended; the next run records it landed from history first, so a moved
+ref meets a landed patch. So each patch lands once, whatever the crash.
 
 ## Refs, status and the patch remote
 
@@ -141,7 +143,11 @@ patch lands once, whatever the crash.
 - **The queue's row.** `refs/agentfs/patches` in `history.git` holds each
   number's tip and verdict and the run's stop, one row step per verdict.
   `agentfs patch status [--json]` reads it with no lock and no network,
-  with the counts the gauges show (queued, held, blocked).
+  with the counts the gauges show (queued, held, blocked). Each mirror
+  carries it to its remote as `refs/agentfs/<volume>/v0/rows/patches`, so
+  a producer learns its verdicts there:
+  `git fetch <remote> refs/agentfs/<volume>/v0/rows/patches` and
+  `git log FETCH_HEAD`, one `PatchJudged` or `QueueStopped` commit each.
 - **The patch remote** is `agentfs.patchRemote`: a remote's name, or
   `none`. By default it is the only remote when exactly one is configured,
   else none: no fetch, while patches already in the inbox still land.

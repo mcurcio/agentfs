@@ -44,11 +44,35 @@ any git revision on the root's line: a full or short id, or `root~3`.
 it (`agentfs mount`, `agentfs host` under the CSI driver, another command)
 they exit 75 and record nothing. Stop what mounts it:
 
-- **`agentfs mount`** (the sidecar, the Docker examples): stop it (SIGTERM,
-  or stop its pod or container) and wait for it to exit.
-- **The CSI driver**: scale the workload to zero, so the volume's host
-  exits, then run the command in the node plugin pod of the volume's node
-  ([csi.md](../csi.md#9-operations)).
+- **The sidecar** ([deployment](../deployment.md)): scale the Deployment
+  to zero and wait for its pod to go, then run the command in a one-off
+  Job on the same claim, shaped like the migration Job of
+  [deployment](../deployment.md#10-hermes): the agentfs image, the claim
+  (`agentfs-data` in `deploy/sidecar`) mounted at `/data`, and
+  `args: ["--state", "/data/state", "restore", "<path>", "<commit>"]`.
+  Scale back up once it exits 0.
+- **Docker** ([docker](../docker.md)): stop the agentfs container and wait
+  for it to exit, then run the command in a one-off container on the same
+  state volume:
+
+  ```sh
+  docker run --rm -v agentfs-<volume>:/data ghcr.io/mcurcio/agentfs \
+    --state /data/state restore <path> <commit>
+  ```
+
+- **The CSI driver**: scale to zero every pod of every claim of the
+  volume, its fork claims included: the source's host serves its fork
+  claims' views too, and stops only once the volume is idle
+  ([csi.md](../csi.md#9-operations)). Then run the command in the node
+  plugin pod of the volume's node:
+
+  ```sh
+  kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- \
+    agentfs --state /var/lib/agentfs-csi/volumes/<pv>/state restore <path> <commit>
+  ```
+
+  An exit 75 means a host still holds it: a pod of some claim of the
+  volume is still running.
 
 ## 3. Restore or revert
 
@@ -115,7 +139,7 @@ Every check runs before anything is recorded, so a refusal changes nothing.
 | `the commit changes nothing to revert` | An event commit, or a landing that took nothing |
 | `nothing at <path> in the commit or at the head` | `git show --stat <commit>` |
 | `<path> is kept untracked by the operator's rules` | History holds no version of it |
-| `<path> is a database group's member, restored only with its group` | A file history keeps whole outside any database group: read it out by hand (section 8's reader) |
+| `<path> is a file history keeps in pieces: a patch never writes one, and one outside any database group is never restored` | A file history keeps in pieces outside any database group: read it out by hand (section 8's reader) |
 | `the commit changes a nested repository's objects or locks at <path>: restore its directory instead` | Restore the repository's directory ([nested repositories](nested-repositories.md)) |
 | `revert refused: the take of <entry> into root keeps failing: ...` | The root's queue is failing ([recording failures](recording-failures.md)); a restore goes on and logs `tree TakeFailing` |
 

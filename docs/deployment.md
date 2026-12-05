@@ -316,9 +316,10 @@ files/<aa>/<bb>/<path>` is one file's history.
 **Not built on tree volumes yet:** `status`, `push`, `flush` and the other
 commands of the recording engine refuse a tree volume with a message naming
 what is not built. Undo is `agentfs restore` or `agentfs revert` with the
-sidecar stopped ([recovery](runbooks/recovery-and-undo.md)): run in a pod
-that mounts the state area, never beside the running sidecar, which holds
-the volume (exit 75).
+sidecar stopped, in a one-off Job on the same claim
+([recovery](runbooks/recovery-and-undo.md#2-stop-the-volume) gives its
+shape), never beside the running sidecar, which holds the volume (exit
+75).
 
 - **Upgrading agentfs:** change the image tag; the rollout (Recreate)
   stops the old pod, whose sidecar drains, and the new pod mounts the

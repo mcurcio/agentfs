@@ -221,9 +221,10 @@ docker exec agentfs-example agentfs probe /agentfs/workspace
 (With Compose: `docker compose exec agentfs ...`.) `status` and `push` are
 not built on tree volumes yet: each refuses with a message naming what is
 not built. `restore` and `revert` run with the container stopped, in a
-one-off container on the same state volume
-([recovery](runbooks/recovery-and-undo.md)); beside the running mount they
-exit 75.
+one-off container on the same state volume (`docker run --rm -v
+agentfs-<volume>:/data ghcr.io/mcurcio/agentfs --state /data/state restore
+...`; [recovery](runbooks/recovery-and-undo.md#2-stop-the-volume)); beside
+the running mount they exit 75.
 
 **A crashed daemon.** Writes fail with `ENOTCONN` until Docker restarts
 the container (`restart: unless-stopped`). The new daemon finds the

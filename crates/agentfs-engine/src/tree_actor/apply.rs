@@ -88,7 +88,10 @@ pub enum PlanRefusal {
     /// a database group's member in a patch, which writes no group, or a
     /// file kept whole outside any group. A restore or a revert writes a
     /// member's group whole instead ([`ApplyEntry::Group`]).
-    #[error("{0} is a database group's member, restored only with its group")]
+    #[error(
+        "{0} is a file history keeps in pieces: a patch never writes one, and one outside any \
+         database group is never restored"
+    )]
     GroupMember(TreeName),
     /// A revert that changes a nested repository's `objects/` or lock
     /// files: restore that repository's directory instead.
@@ -241,8 +244,12 @@ impl Recording {
                 dir = agentfs_contracts::paths::parent_of(dir);
             }
         }
-        wanted.retain(|path, _| within(path));
-        held.retain(|path, _| within(path));
+        // A file at a path that never crosses (a nested repository's lock or
+        // temporary object, from a git call in flight) is neither written
+        // from `from` nor removed from the head (the owner's lock rule, as
+        // at a fork's start).
+        wanted.retain(|path, entry| within(path) && !never_crosses(&wanted_all, path, entry));
+        held.retain(|path, entry| within(path) && !never_crosses(&held_all, path, entry));
         wanted.extend(above);
         if let RestoreScope::Under(top) = scope
             && wanted.is_empty()
@@ -677,6 +684,17 @@ impl Held {
             Self::File { meta, .. } | Self::Opaque { meta, .. } => meta.kind,
         }
     }
+}
+
+/// Whether `entry`, at `path` of the layout `all`, is a file at a path that
+/// never crosses: a nested repository's lock or temporary object.
+fn never_crosses(all: &BTreeMap<String, Held>, path: &str, entry: &Held) -> bool {
+    !matches!(entry, Held::Dir(_))
+        && plan::never_crosses(
+            path,
+            |p| matches!(all.get(p), Some(Held::File { .. } | Held::Opaque { .. })),
+            |d| matches!(all.get(d), Some(Held::Dir(_))),
+        )
 }
 
 /// Every entry `commit` holds but the root directory, by path.

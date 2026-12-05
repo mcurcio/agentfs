@@ -127,7 +127,8 @@ git -C "$OUT/$REPO" log --oneline -5
 `git init` finished. A lock (`index.lock`,
 `refs/heads/main.lock`) or a temporary object (`objects/??/tmp_obj_*`,
 `objects/pack/tmp_pack_*`) in the layout is git's own, from a call in
-flight at that commit: git ignores it, and it may be removed.
+flight at that commit. Remove it before using the repository: git
+refuses to write while `index.lock` or a ref's `.lock` is there.
 
 ## 5. Put it back
 

@@ -82,8 +82,8 @@ the backing tree is caught too.
 
 While it runs, the history service listens on
 `<state>/meta/control/agentfs.sock` (directory `0700`, socket `0600`; only
-root and the service's own user may connect) for `agentfs push`, `checkpoint` and the
-queue's judging on a push to `serve-git` (section 9). It is removed
+root and the service's own user may connect) for `agentfs push` and
+`checkpoint`. It is removed
 at shutdown; a stale one left by a crash is replaced at the next start.
 
 ## 3. How it runs
@@ -314,8 +314,8 @@ shows the holder:
 lock:      held by pid=4711 command=serve-history since=20261012T110302Z
 ```
 
-While a daemon runs, `agentfs push`, `checkpoint` and `serve-git`'s
-judging of an arrival are not refused: they go to it over
+While a daemon runs, `agentfs push` and `checkpoint` are not refused:
+they go to it over
 its control socket. `push` asks `run` or `serve-history` to commit and push
 now (below). The kernel
 releases the lock when the holder dies, even after `kill -9`.
@@ -438,8 +438,8 @@ Runbooks, with the full procedures:
   received commits after a move (`StartBranchMoved`).
 
 **Patches** ([patches](patches.md#recording-state-areas)) are the other way to change the tree from outside:
-producers push them to the remote's inbox, or to `agentfs serve-git`, and
-the history service applies them, in order, after journal recovery and
+producers push them to the remote's inbox (`agentfs serve-git` serves
+tree volumes only), and the history service applies them, in order, after journal recovery and
 before it listens, when no front runs. `agentfs status` shows a
 `patches:` line. A patch that cannot be applied blocks the queue
 (`PatchBlocked`) without stopping the service. The `patch` commands

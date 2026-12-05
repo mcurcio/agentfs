@@ -342,6 +342,25 @@ impl Producer {
     /// `git -C <repo> args`, with `index` as its index and `stdin` fed to
     /// it: its stdout, trimmed.
     fn git(&self, args: &[&str], index: Option<&Path>, stdin: &[u8]) -> Result<String> {
+        let out = self.output(args, index, stdin)?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// `git -C <repo> args` as [`Producer::git`] runs it: its output,
+    /// whatever its status.
+    fn output(
+        &self,
+        args: &[&str],
+        index: Option<&Path>,
+        stdin: &[u8],
+    ) -> Result<std::process::Output> {
         let mut command = Command::new("git");
         command.arg("-C").arg(&self.repo).args(args);
         if let Some(index) = index {
@@ -356,15 +375,7 @@ impl Producer {
         if let Some(mut input) = child.stdin.take() {
             input.write_all(stdin).context("writing to git")?;
         }
-        let out = child.wait_with_output().context("running git")?;
-        if !out.status.success() {
-            bail!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        child.wait_with_output().context("running git")
     }
 
     /// The commit `rev` names.
@@ -490,27 +501,41 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
 }
 
 /// Pushes `tip` to `name` on `remote`, leased on `expect` (empty: the ref
-/// must not exist). `false` when the lease is refused.
+/// must not exist). `false` when the lease is refused: git's porcelain
+/// status of `name`, on stdout, is `!` and `[rejected]`.
 fn push(producer: &Producer, remote: &str, tip: &str, name: &str, expect: &str) -> Result<bool> {
     let lease = format!("--force-with-lease={name}:{expect}");
-    match producer.git(
-        &[
-            "push",
-            "--quiet",
-            "--porcelain",
-            &lease,
-            remote,
-            &format!("{tip}:{name}"),
-        ],
-        None,
-        b"",
-    ) {
-        Ok(_) => Ok(true),
-        Err(e) if e.to_string().contains("stale info") || e.to_string().contains("rejected") => {
-            Ok(false)
-        }
-        Err(e) => Err(e),
+    let refspec = format!("{tip}:{name}");
+    let args = ["push", "--porcelain", &lease, remote, &refspec];
+    let out = producer.output(&args, None, b"")?;
+    if out.status.success() {
+        return Ok(true);
     }
+    if lease_refused(&String::from_utf8_lossy(&out.stdout), name) {
+        return Ok(false);
+    }
+    bail!(
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+/// Whether `git push --porcelain`'s stdout refuses `name` locally: its line
+/// `!\t<src>:<name>\t[rejected] (<why>)`, a stale lease or a ref that
+/// moved. A remote's refusal (`[remote rejected]`) is not a lost race.
+fn lease_refused(porcelain: &str, name: &str) -> bool {
+    porcelain.lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.next() == Some("!")
+            && fields
+                .next()
+                .and_then(|spec| spec.rsplit_once(':'))
+                .is_some_and(|(_, dst)| dst == name)
+            && fields
+                .next()
+                .is_some_and(|summary| summary.starts_with("[rejected]"))
+    })
 }
 
 /// `message` with the barrier trailer when `barrier` and it lacks one.
@@ -645,6 +670,66 @@ mod tests {
     fn a_merge_driver_is_found_and_unset_merge_is_not() {
         let text = "# merge=x\n*.json merge=union\n*.bin -merge\n*.db binary\n";
         assert_eq!(merge_drivers(text), ["*.json merge=union"]);
+    }
+
+    /// Two submitters race for one number: the loser's leased push of a
+    /// ref that now exists is a refused lease (`false`), read from git's
+    /// porcelain stdout, so it tries the next number.
+    #[test]
+    fn a_lost_race_for_a_number_is_a_refused_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let repo = dir.path().join("producer");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "p")
+                .env("GIT_AUTHOR_EMAIL", "p@example.invalid")
+                .env("GIT_COMMITTER_NAME", "p")
+                .env("GIT_COMMITTER_EMAIL", "p@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(&["init", "-q", repo.to_str().unwrap()]);
+        let tree = git(&["-C", repo.to_str().unwrap(), "mktree"]);
+        let commit = |m: &str| git(&["-C", repo.to_str().unwrap(), "commit-tree", &tree, "-m", m]);
+        let (first, second) = (commit("first"), commit("second"));
+        let producer = Producer { repo };
+        let remote = remote.to_str().unwrap();
+        let name = "refs/agentfs/v/v0/inbox/0000000001";
+        assert!(push(&producer, remote, &first, name, "").unwrap());
+        assert!(!push(&producer, remote, &second, name, "").unwrap());
+        assert!(
+            push(
+                &producer,
+                remote,
+                &second,
+                "refs/agentfs/v/v0/inbox/0000000002",
+                ""
+            )
+            .unwrap()
+        );
+        assert!(push(&producer, "/nonexistent/remote.git", &first, name, "").is_err());
+    }
+
+    #[test]
+    fn a_remote_refusal_is_not_a_lost_race() {
+        let name = "refs/x/1";
+        assert!(lease_refused(
+            "To r\n!\tHEAD:refs/x/1\t[rejected] (stale info)\nDone\n",
+            name
+        ));
+        assert!(!lease_refused(
+            "!\tHEAD:refs/x/1\t[remote rejected] (no rights)\n",
+            name
+        ));
+        assert!(!lease_refused(
+            "!\tHEAD:refs/x/2\t[rejected] (stale info)\n",
+            name
+        ));
     }
 
     #[test]

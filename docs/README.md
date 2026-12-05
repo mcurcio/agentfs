@@ -25,7 +25,7 @@ are under [Future designs](#future-designs).
 | [How agentfs records changes](recording.md) | The recording engine: what is recorded and when, and how records become commits |
 | [Remotes and pushing](remotes.md) | Remotes for both engines: a tree volume's mirrors (its prefix on each remote, the published branch, when pushes run, divergence, a volume holding the name, the stop), then the recording engine's: configuring remotes, when pushes run, what a failed push does, several volumes on one repository |
 | [Operator guide](operator-guide.md) | Running the recording engine (`serve-history` and `front`) on a recording state area: requirements, layout, flags, settings, permissions, what is recorded when, lifecycle, the state-area lock, crashes, recovery, LFS, databases, troubleshooting, several mounts of one volume |
-| [Patches](patches.md) | Changing a recording volume's files from outside it through the patch queue. Not built on tree volumes |
+| [Patches](patches.md) | A tree volume's patch queue: `patch submit`, each patch landed as a fork made at its parent, verdicts, crashes, `serve-git`; then the recording state areas' own queue |
 | [Forked volumes](forks.md) | The recording engine's forked volumes: a copy of a volume that publishes one change for review, and delivering that change |
 | [Telemetry](telemetry.md) | Turning on OpenTelemetry export, what is exported, and the example alerts |
 | [Configuration reference](configuration.md) | Every git config key, operator attribute, flag and environment variable (checked against the code in CI) |

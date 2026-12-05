@@ -1888,9 +1888,10 @@ entries of each file under one are keyed entries
 `envelope-4`. History passes a remote's `git fsck`, except where the tree
 holds a name fsck refuses that is not a `.git` spelling: a symbolic link
 named `.gitmodules` is stored as written and fsck's `gitmodulesSymlink`
-refuses it. `agentfs restore` refuses a
+refuses it. `agentfs revert` refuses a
 commit that changes a nested repository's objects or locks (restore its
-directory instead): [runbooks/nested-repositories.md](runbooks/nested-repositories.md)
+directory instead), and `agentfs restore` never writes a lock or temporary
+object from its commit nor removes one the head holds: [runbooks/nested-repositories.md](runbooks/nested-repositories.md)
 lays a repository out of any commit with `git` alone, and
 `ci/e2e-nested-git.sh` runs it on a remote's commits after a kill.
 

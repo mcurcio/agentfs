@@ -117,7 +117,7 @@ impl Prefix {
 
     /// The prefix's fast-forward ref `of`: `refs/agentfs/<volume>/v<MAJOR>/`
     /// `root` (settlement is judged here), `rows/volume`,
-    /// `rows/trees/fork/<n>` or `rows/clients/<tree>`; or
+    /// `rows/trees/fork/<n>`, `rows/clients/<tree>` or `rows/patches`; or
     /// `refs/notes/agentfs/<volume>/v<MAJOR>/` `verify` or `verify-evidence`.
     pub fn carried(&self, of: CarriedRef) -> RemoteRef {
         match of {
