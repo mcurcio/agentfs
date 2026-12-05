@@ -74,6 +74,10 @@ they exit 75 and record nothing. Stop what mounts it:
   An exit 75 means a host still holds it: a pod of some claim of the
   volume is still running.
 
+Right after a `restore` or `revert` is killed, a rerun can also exit 75 for a moment: the killed command's git
+children still hold the volume until they exit, which they do once they see their parent gone. Run it again once
+they have exited; it finishes the interrupted change and records nothing twice.
+
 ## 3. Restore or revert
 
 ```sh
