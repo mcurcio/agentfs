@@ -1,6 +1,5 @@
-//! The Patches domain (M6 slice S3a; docs/patches.md once it lands): the
-//! patch queue's order and verdicts, pure over the values in
-//! `agentfs_contracts::patches`. A run walks the inbox's patches in number
+//! The Patches domain (docs/patches.md): the patch queue's order and
+//! verdicts, pure over the values in `agentfs_contracts::patches`. A run walks the inbox's patches in number
 //! order against the row `refs/agentfs/patches` and names each next action:
 //! take a patch (the service integrates it as a keyed fork made at its
 //! base, landed by the ordinary fork rules), decide one without a fork,

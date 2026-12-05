@@ -17,6 +17,8 @@ agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
 # An integrator's change's two failpoints (`service.integrate_attached`,
 # `service.integrate_applied`); a no-op without `failpoints`.
 agentfs-failpoints = { version = "0.1.0", path = "../agentfs-failpoints" }
+# The Patches domain: the queue's order and verdicts at a run.
+agentfs-patches = { version = "0.1.0", path = "../agentfs-patches" }
 # The Replication domain: each remote's mirror.
 agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }
 # Each mirror's remote, over libgit2, and the stop that cancels it.
