@@ -3,8 +3,9 @@
 //! library's calls the CLI's commands are made on. A restore is a plain
 //! write at the root's head by an integrator's client: one Apply step, no
 //! fork, nothing judged. A revert is an integrator's change on the keyed fork
-//! `revert/<C>` made at C ([`Domains::integrate`]). Both run with nothing
-//! serving the volume.
+//! `revert/<C>` made at C ([`Domains::integrate`]). Either writes a database
+//! group whole, every member as a point of the root's line holds it. Both
+//! run with nothing serving the volume.
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::apply::{RestoreScope, Source};
@@ -50,8 +51,8 @@ pub enum Restored {
 pub enum RecoverError {
     /// Refused by its plan, nothing recorded (an unknown commit, one off the
     /// root's line, the Root commit, nothing at the path, an untracked path,
-    /// a database group's member, a nested repository's objects, a
-    /// revert of nothing).
+    /// a file kept whole outside any database group, a nested repository's
+    /// objects, a revert of nothing).
     #[error(transparent)]
     Refused(#[from] PlanRefusal),
     /// A revert refused: the root's queue is failing (a restore goes on).

@@ -62,8 +62,7 @@ impl LaunchCap {
 /// The integrator launcher's capability (launcher `integrator`): the
 /// launcher of every integrator's client, a restore's, a revert's and a
 /// patch's, minted by the composition root beside its own launcher's
-/// (docs/target-architecture/future/m6-patches-restore-revert.md until M6
-/// lands). Only it may create a keyed fork at a commit
+/// (docs/library/service.md). Only it may create a keyed fork at a commit
 /// ([`crate::trees::Trees::create_at`]), so no view's launcher can make one.
 /// Its launcher's scope is [`LaunchScope::Integrator`]: its clients attach
 /// on the forks it created and on the root (a restore's writer), never on

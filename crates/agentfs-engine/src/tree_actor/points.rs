@@ -543,6 +543,137 @@ impl TreeActor {
         Ok(())
     }
 
+    /// Group `group`'s members as `commit`, a commit of history, holds
+    /// them, in path order: each member's path, metadata and bytes, read
+    /// whole from its pieces. A member is a file of `group` by `tree`'s
+    /// forms ([`TreeActor::member_of`]); none for a group the commit lacks.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of history.
+    pub(in crate::tree_actor) fn members_at(
+        &self,
+        tree: TreeId,
+        group: &GroupKey,
+        commit: git2::Oid,
+    ) -> Result<Vec<(String, Meta, Vec<u8>)>> {
+        let snapshot = self.history.snapshot();
+        let repo = snapshot.repo();
+        let read = super::history::format::read_commit_snapshot(repo, commit)?;
+        let blobs = Blobs::default();
+        let at = GitCommit::new(repo, commit, &blobs)?;
+        let stores = Stores::new();
+        let mut members = BTreeMap::new();
+        for (id, file) in &read.files {
+            if !matches!(file.value, agentfs_referee::Value::Opaque(_)) {
+                continue;
+            }
+            let Some(path) = read.names.get(id).map(|h| h.path()).transpose()?.flatten() else {
+                continue;
+            };
+            if self
+                .member_of(tree, path)
+                .map_or(true, |(key, ..)| key != *group)
+            {
+                continue;
+            }
+            let (value, name) =
+                super::history::format::file_of(repo, commit, *id)?.ok_or(Error::Format)?;
+            let image = stores.store(value.keep()).bytes(&value, &name, &at)?;
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(
+                &mut ImageReader {
+                    image: &*image,
+                    at: 0,
+                },
+                &mut bytes,
+            )?;
+            if bytes.len() as u64 != image.len() {
+                return Err(Error::Format);
+            }
+            members.insert(path.to_owned(), (file.meta, bytes));
+        }
+        Ok(members
+            .into_iter()
+            .map(|(path, (meta, bytes))| (path, meta, bytes))
+            .collect())
+    }
+
+    /// Whether `tree`'s untracked area holds group `group` exactly as
+    /// `members` lists it: the same member files, each with its metadata
+    /// and bytes.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the area.
+    pub(in crate::tree_actor) fn area_holds(
+        &self,
+        tree: TreeId,
+        group: &GroupKey,
+        members: &[(String, Meta, Vec<u8>)],
+    ) -> Result<bool> {
+        let form = self.member_of(tree, &group.0)?.3;
+        let area = self.untracked_area(tree)?;
+        let found = area_members(&area, &form, group)?;
+        if !found.iter().eq(members.iter().map(|(path, ..)| path)) {
+            return Ok(false);
+        }
+        for (path, meta, bytes) in members {
+            let fd = match area.open_file(path) {
+                Ok(fd) => fd,
+                Err(e) if agentfs_os::confined::is_gone(&e) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            let (there, len) = area_meta(&fd)?;
+            if there != *meta || len != bytes.len() as u64 {
+                return Ok(false);
+            }
+            let mut held = Vec::with_capacity(bytes.len());
+            io::Read::read_to_end(&mut std::fs::File::from(fd), &mut held)?;
+            if held != *bytes {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Group `group` of `tree` laid out in its untracked area as `members`
+    /// lists it: every other member file gone, each listed one placed
+    /// whole and atomically, its directories made as `tree` holds them.
+    ///
+    /// # Errors
+    ///
+    /// A failed write of the area.
+    pub(in crate::tree_actor) fn lay_group(
+        &self,
+        tree: TreeId,
+        group: &GroupKey,
+        form: &Form,
+        members: &[(String, Meta, &[u8])],
+    ) -> Result<()> {
+        let area = self.untracked_area(tree)?;
+        for path in area_members(&area, form, group)? {
+            if !members.iter().any(|(member, ..)| *member == path) {
+                match area.writing().unlink_file(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    other => other?,
+                }
+            }
+        }
+        let t = self.tree(tree)?;
+        let dirs: BTreeMap<String, Meta> = t
+            .dirs
+            .iter()
+            .map(|(path, state)| (path.to_string(), state.meta))
+            .collect();
+        for (path, meta, bytes) in members {
+            let writing = area.writing();
+            writing.containers(path, &mut |dir| dirs.get(dir).copied())?;
+            writing.place(path, &mut &bytes[..], bytes.len() as u64, *meta)?;
+        }
+        Ok(())
+    }
+
     /// Point `start` copied and recorded with the actor's lock held: a
     /// stop's and a recovery's, when no call runs. A failure is the point's
     /// loss ([`TreeActor::point_lost`]).

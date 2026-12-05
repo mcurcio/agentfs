@@ -642,15 +642,16 @@ from history, on a stopped volume (it settles the builder first):
 |---|---|
 | `resolve(rev)` | A commit of history by a 40-hex id or any revision `git rev-parse` reads; one that is not agentfs's (no envelope and a parent) is `UnknownCommit` |
 | `head_commit(tree)` | The tree's head commit in history |
-| `plan_restore(tree, scope, from)` | An `ApplyPlan` writing `from`'s entries under `scope` (`RestoreScope::Whole` or a path) over the tree's head: each file and directory as `from` holds it, each entry the head holds there that `from` lacks removed, missing parent directories added. Removes come first (deepest first), then directories (parents first), then files |
-| `plan_revert(commit)` | An `ApplyPlan` undoing `commit`'s change over its first parent, against the root's head |
+| `plan_restore(tree, scope, from)` | An `ApplyPlan` writing `from`'s entries under `scope` (`RestoreScope::Whole` or a path) over the tree's head: each file and directory as `from` holds it, each entry the head holds there that `from` lacks removed, missing parent directories added. A database group with a member in the scope on either side is one `ApplyEntry::Group` at `from`, where `from` and the head hold its members differently (their pieces or metadata). Removes come first (deepest first), then directories (parents first), then files, then groups |
+| `plan_revert(commit)` | An `ApplyPlan` undoing `commit`'s change over its first parent, against the root's head; a group `commit` changed a member of is one `ApplyEntry::Group` at that parent |
 | `outcome(fork, base)` | A fork's `ForkOutcome` from history alone, so it answers after the fork dropped: `Waiting` (its entry is in the root's queue; `failing` when that take fails), `Lost` (its change kept under `refs/collisions/root/<n>`, with the paths its collisions name), `Landed` (the commit of the root's line that brought it) or `Unwritten` |
 
 A plan is refused with a `PlanRefusal` (`PlanError::Refused`), and nothing is
 recorded: `UnknownCommit`, `NotOnLine` (a revert's commit off the root's
 first-parent line), `RootCommit`, `NothingAt` (a scope neither side holds),
 `Untracked` (a path the operator's rules keep untracked), `GroupMember` (a
-database group's member: groups are not built), `NestedObjects` (a revert
+file history keeps whole outside any group, or a group's member in a patch,
+which writes no group), `NestedObjects` (a revert
 changing a path the crossing rules never carry whole: a nested repository's
 objects or locks) and `RevertsNothing`. An `ApplyPlan` names its volume's
 state area and is applied only there (`Invalid`).
@@ -661,7 +662,13 @@ writer the commit's. It waits (`WaitFor`) while any entry's path has a
 pending save; it skips each entry already as planned and answers
 `Applied::Unchanged` when nothing is left, else `Applied::Recorded { step }`.
 The step is checked on a copy of the tree before it is recorded, so a refused
-step leaves the tree as it was.
+step leaves the tree as it was. A `Group` entry reads every member at its
+point from its pieces and writes them whole: the record lists them as a
+point's members (`Change::Apply`'s `groups`), and once it is recorded the
+members are placed in the tree's untracked area and the group's trigger
+starts over; a group the point lacks has each member removed. A group
+already as its point holds it, in the area and the tree, is skipped; a
+group with a member write-open refuses the step (`Busy`).
 
 A patch's plan comes from the volume's inbox (`inbox::InboxRepo`,
 `<state>/inbox.git`: a bare repository whose objects are `history.git`'s

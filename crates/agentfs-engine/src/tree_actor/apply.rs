@@ -1,9 +1,9 @@
-//! An integrator's change in the tree engine (docs/target-architecture/future/
-//! m6-patches-restore-revert.md until M6 lands; then docs/trees.md and
-//! docs/library/engine.md): its plan, read from history (a restore's, a
+//! An integrator's change in the tree engine (docs/trees.md, "The Apply
+//! step"; docs/library/engine.md): its plan, read from history (a restore's, a
 //! revert's) or from the inbox (a patch's, `crate::inbox`); its Apply step,
 //! one journal record and one commit writing every entry of the plan, its
-//! bytes taken from git objects and journaled as a take's are; and its
+//! bytes taken from git objects and journaled as a take's are, a database
+//! group's members written whole as a point of history holds them; and its
 //! fork's outcome, read from history through the fork's number. The service
 //! decides where a plan is written: a restore at the root's head, a revert
 //! or a patch on a keyed fork made at its base (`ForkStore::create_at`).
@@ -19,6 +19,7 @@ use agentfs_contracts::paths::TreeName;
 use agentfs_contracts::pod::WriterAt;
 use agentfs_contracts::replication::CommitId;
 use agentfs_forms::ports::Folder;
+use agentfs_forms::when::GroupKey;
 use agentfs_referee::EventNumber;
 use git2::Oid;
 
@@ -27,7 +28,8 @@ use super::history::take::{self as plan, TakeBytes};
 use super::history::{format, message, refs};
 use super::journal::durable::RecordNo;
 use super::journal::{
-    ApplyRecord, Change, DecidedFile, TAKE_CHUNK, TakeHead, TakeRecord, chunk_maps,
+    ApplyRecord, Change, DecidedFile, PointGroup, PointMember, TAKE_CHUNK, TakeHead, TakeRecord,
+    chunk_maps,
 };
 use super::takes::take_diff;
 use super::{Error, Recording, TreeActor};
@@ -82,7 +84,10 @@ pub enum PlanRefusal {
     /// A path the operator's rules keep in the untracked area.
     #[error("{0} is kept untracked by the operator's rules")]
     Untracked(TreeName),
-    /// A database group's member, until slice S5 restores groups whole.
+    /// A file history keeps whole (no `files/` blob) that no plan writes:
+    /// a database group's member in a patch, which writes no group, or a
+    /// file kept whole outside any group. A restore or a revert writes a
+    /// member's group whole instead ([`ApplyEntry::Group`]).
     #[error("{0} is a database group's member, restored only with its group")]
     GroupMember(TreeName),
     /// A revert that changes a nested repository's `objects/` or lock
@@ -188,14 +193,17 @@ impl Recording {
 
     /// A restore's plan: every entry `from` holds in `scope`, and a remove of
     /// each entry `tree` holds there that `from` lacks, against `tree` as
-    /// saved now; empty when they already match. `from` must be on the root's
-    /// line.
+    /// saved now; empty when they already match. A database group with a
+    /// member in the scope on either side is one [`ApplyEntry::Group`] at
+    /// `from`, whole, where `from` and `tree` hold it differently. `from`
+    /// must be on the root's line.
     ///
     /// # Errors
     ///
     /// [`PlanRefusal`]: `NotOnLine`, `NothingAt` (neither side holds the
     /// scope's path), `Untracked` (the scope's path is the rules'
-    /// untracked area's), `GroupMember` (until slice S5); the engine's.
+    /// untracked area's), `GroupMember` (a file kept whole outside any
+    /// group); the engine's.
     pub fn plan_restore(
         &self,
         tree: TreeId,
@@ -217,8 +225,10 @@ impl Recording {
                         .is_some_and(|rest| rest.starts_with('/'))
             }
         };
-        let mut wanted = layout(repo, oid(from))?;
-        let mut held = layout(repo, head)?;
+        let wanted_all = layout(repo, oid(from))?;
+        let held_all = layout(repo, head)?;
+        let mut wanted = wanted_all.clone();
+        let mut held = held_all.clone();
         // The directories above the scope that `from` holds and the head
         // lacks: a file restored under them needs them.
         let mut above = BTreeMap::new();
@@ -253,7 +263,14 @@ impl Recording {
             }
             .into());
         }
-        let entries = self.plan(&held, &wanted)?;
+        let groups = self.split_groups(
+            tree,
+            (&mut held, &mut wanted),
+            (&held_all, &wanted_all),
+            from,
+        )?;
+        let mut entries = self.plan(&held, &wanted)?;
+        entries.extend(groups);
         Ok(ApplyPlan {
             entries,
             store: repo.path().to_owned(),
@@ -263,13 +280,16 @@ impl Recording {
 
     /// A revert's plan: `commit`'s first parent's version of every entry
     /// `commit` changed (a remove where the parent lacked it), to be written
-    /// on a fork made at `commit`.
+    /// on a fork made at `commit`. A database group `commit` changed a
+    /// member of is one [`ApplyEntry::Group`] at the parent, whole: the
+    /// fork's change lands or loses whole, as any change of a group.
     ///
     /// # Errors
     ///
     /// [`PlanRefusal`]: `NotOnLine`, `RootCommit`, `RevertsNothing`,
     /// `NestedObjects` (it changed a path under a git directory's `objects/`
-    /// or a lock file), `GroupMember` (until slice S5); the engine's.
+    /// or a lock file), `GroupMember` (a file kept whole outside any
+    /// group); the engine's.
     pub fn plan_revert(&self, commit: CommitId) -> Result<ApplyPlan, PlanError> {
         if !self.on_line(commit)? {
             return Err(PlanRefusal::NotOnLine(commit).into());
@@ -306,12 +326,20 @@ impl Recording {
             .filter(|(path, _)| changed.contains(path))
             .map(|(path, entry)| (path.clone(), entry.clone()))
             .collect();
-        let wanted: BTreeMap<String, Held> = before
+        let mut held = held;
+        let mut wanted: BTreeMap<String, Held> = before
             .iter()
             .filter(|(path, _)| changed.contains(path))
             .map(|(path, entry)| (path.clone(), entry.clone()))
             .collect();
-        let entries = self.plan(&held, &wanted)?;
+        let groups = self.split_groups(
+            TreeId::Root,
+            (&mut held, &mut wanted),
+            (&after, &before),
+            commit_id(parent),
+        )?;
+        let mut entries = self.plan(&held, &wanted)?;
+        entries.extend(groups);
         Ok(ApplyPlan {
             entries,
             store: repo.path().to_owned(),
@@ -331,8 +359,8 @@ impl Recording {
     /// # Errors
     ///
     /// [`PlanRefusal`]: `NotOnLine` (`base` is not on the root's line),
-    /// `Untracked` (a new name the rules keep untracked), `GroupMember`
-    /// (until slice S5); the engine's.
+    /// `Untracked` (a new name the rules keep untracked), `GroupMember` (a
+    /// patch writes no database group); the engine's.
     pub(crate) fn plan_inbox(
         &self,
         inbox: &std::path::Path,
@@ -376,7 +404,7 @@ impl Recording {
             };
             let executable = *mode == 0o100755;
             let meta = match before.get(path.as_str()) {
-                Some(Held::File { meta, .. }) if meta.kind == kind => {
+                Some(Held::File { meta, .. } | Held::Opaque { meta, .. }) if meta.kind == kind => {
                     with_execute(*meta, executable)
                 }
                 _ => {
@@ -402,13 +430,7 @@ impl Recording {
                     )
                 }
             };
-            wanted.insert(
-                path.as_str().to_owned(),
-                Held::File {
-                    blob: Some(*blob),
-                    meta,
-                },
-            );
+            wanted.insert(path.as_str().to_owned(), Held::File { blob: *blob, meta });
         }
         let entries = self.plan(&held, &wanted)?;
         Ok(ApplyPlan {
@@ -428,7 +450,7 @@ impl Recording {
         wanted: &BTreeMap<String, Held>,
     ) -> Result<Vec<ApplyEntry>, PlanError> {
         for (path, entry) in held.iter().chain(wanted) {
-            if matches!(entry, Held::File { blob: None, .. }) {
+            if matches!(entry, Held::Opaque { .. }) {
                 return Err(PlanRefusal::GroupMember(tree_name(path)?).into());
             }
         }
@@ -463,15 +485,12 @@ impl Recording {
                     path: tree_name(path)?,
                     meta: *meta,
                 }),
-                Held::File {
-                    blob: Some(blob),
-                    meta,
-                } => files.push(ApplyEntry::File {
+                Held::File { blob, meta } => files.push(ApplyEntry::File {
                     path: tree_name(path)?,
                     blob: object_id(*blob),
                     meta: *meta,
                 }),
-                Held::File { blob: None, .. } => {
+                Held::Opaque { .. } => {
                     return Err(PlanRefusal::GroupMember(tree_name(path)?).into());
                 }
             }
@@ -489,6 +508,61 @@ impl Recording {
         }
         entries.extend(dirs);
         entries.extend(files);
+        Ok(entries)
+    }
+
+    /// The database groups a restore or a revert writes, split out of its
+    /// scoped layouts `held` and `wanted` (each member taken out): each
+    /// group a member of either names, as one [`ApplyEntry::Group`] at
+    /// `point`, where the whole layouts `all` (held, wanted) hold its
+    /// members differently. A member is a file history keeps whole whose
+    /// name is of a group by `tree`'s forms.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanRefusal::GroupMember`] for a file kept whole outside any
+    /// group; the engine's.
+    fn split_groups(
+        &self,
+        tree: TreeId,
+        (held, wanted): (&mut BTreeMap<String, Held>, &mut BTreeMap<String, Held>),
+        all: (&BTreeMap<String, Held>, &BTreeMap<String, Held>),
+        point: CommitId,
+    ) -> Result<Vec<ApplyEntry>, PlanError> {
+        let actor = self.actor()?;
+        let group_of = |path: &str| match actor.member_of(tree, path) {
+            Ok((key, ..)) => Ok(key.0),
+            Err(Error::Invalid) => Err(PlanError::from(PlanRefusal::GroupMember(tree_name(path)?))),
+            Err(e) => Err(e.into()),
+        };
+        let mut groups = BTreeSet::new();
+        for (path, entry) in held.iter().chain(wanted.iter()) {
+            if matches!(entry, Held::Opaque { .. }) {
+                groups.insert(group_of(path)?);
+            }
+        }
+        held.retain(|_, entry| !matches!(entry, Held::Opaque { .. }));
+        wanted.retain(|_, entry| !matches!(entry, Held::Opaque { .. }));
+        let members = |layout: &BTreeMap<String, Held>,
+                       group: &str|
+         -> Result<Vec<(String, Held)>, PlanError> {
+            let mut out = Vec::new();
+            for (path, entry) in layout {
+                if matches!(entry, Held::Opaque { .. }) && group_of(path)? == group {
+                    out.push((path.clone(), entry.clone()));
+                }
+            }
+            Ok(out)
+        };
+        let mut entries = Vec::new();
+        for group in groups {
+            if members(all.0, &group)? != members(all.1, &group)? {
+                entries.push(ApplyEntry::Group {
+                    group: tree_name(&group)?,
+                    point,
+                });
+            }
+        }
         Ok(entries)
     }
 
@@ -554,10 +628,19 @@ impl Recording {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Held {
     Dir(Meta),
-    /// A file or a link: its `files/` blob, none for a group's member
-    /// (history keeps its pieces), and its metadata.
+    /// A file or a link: its `files/` blob and its metadata.
     File {
-        blob: Option<Oid>,
+        blob: Oid,
+        meta: Meta,
+    },
+    /// A file history keeps by pieces, with no `files/` blob (a database
+    /// group's member):
+    /// its bytes as history keeps them (its `pieces/` tree, none for no
+    /// piece, and its length), so equal bytes compare equal whichever step
+    /// wrote them, and its metadata.
+    Opaque {
+        pieces: Option<Oid>,
+        length: Option<u64>,
         meta: Meta,
     },
 }
@@ -566,7 +649,7 @@ impl Held {
     fn kind(&self) -> Kind {
         match self {
             Self::Dir(_) => Kind::Dir,
-            Self::File { meta, .. } => meta.kind,
+            Self::File { meta, .. } | Self::Opaque { meta, .. } => meta.kind,
         }
     }
 }
@@ -592,13 +675,22 @@ fn layout(repo: &TreeGit, commit: Oid) -> Result<BTreeMap<String, Held>> {
             continue;
         };
         let blob = format::lookup(repo, tree, &format::entry_path(Folder::Files.name(), path))?;
-        out.insert(
-            path.to_owned(),
-            Held::File {
+        let held = match blob {
+            Some(blob) => Held::File {
                 blob,
                 meta: file.meta,
             },
-        );
+            None => Held::Opaque {
+                pieces: format::lookup(
+                    repo,
+                    tree,
+                    &format::entry_path(Folder::Pieces.name(), path),
+                )?,
+                length: format::file_of(repo, commit, *id)?.and_then(|(value, _)| value.length()),
+                meta: file.meta,
+            },
+        };
+        out.insert(path.to_owned(), held);
     }
     Ok(out)
 }
@@ -809,14 +901,20 @@ impl TreeActor {
     /// `plan` as one Apply step of `tree` by `by` (docs/trees.md, "The
     /// Apply step"): each entry not already as planned, one journal record
     /// after its files' chunk records, one commit; [`Applied::Unchanged`]
-    /// and nothing appended when every entry is.
+    /// and nothing appended when every entry is. A group is written whole
+    /// as its point holds it, its members' bytes read from their pieces:
+    /// listed in the record as a point lists them, then laid out in the
+    /// tree's untracked area, noted first so a stop before they are laid
+    /// out has the next open lay them out from history; a group its point
+    /// lacks has each member removed.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a plan of another volume's store or with a
-    /// `Group` entry (until slice S5); [`Error::Untracked`] for a new name
-    /// the rules keep untracked; the shape's refusal of an entry; a failed
-    /// read of a blob or a failed record, which change nothing.
+    /// [`Error::Invalid`] for a plan of another volume's store or a group
+    /// of no member name; [`Error::Busy`] for a group with a member
+    /// write-open; [`Error::Untracked`] for a new name the rules keep
+    /// untracked; the shape's refusal of an entry; a failed read of a blob
+    /// or a failed record, which change nothing.
     pub(crate) fn apply_plan(
         &mut self,
         tree: TreeId,
@@ -850,7 +948,7 @@ impl TreeActor {
         for entry in plan.entries() {
             let path = entry.path().as_str();
             match entry {
-                ApplyEntry::Group { .. } => return Err(Error::Invalid),
+                ApplyEntry::Group { .. } => {}
                 ApplyEntry::Remove { .. } => {
                     if t.kind_at(path).is_some() {
                         records.push(ApplyRecord::Remove {
@@ -909,12 +1007,38 @@ impl TreeActor {
                 }
             }
         }
-        if records.is_empty() {
+        let written = self.group_writes(tree, plan, &removed)?;
+        if records.is_empty() && written.is_empty() {
             return Ok(Applied::Unchanged);
+        }
+        // A group its point lacks: each member removed, before any entry,
+        // so a directory the plan removes is empty of them.
+        let mut groups = Vec::new();
+        let mut gone_members = Vec::new();
+        for write in &written {
+            match write {
+                GroupWrite::Gone { members, .. } => {
+                    gone_members.extend(
+                        members
+                            .iter()
+                            .map(|path| ApplyRecord::Remove { path: path.clone() }),
+                    );
+                }
+                GroupWrite::At { group, .. } => groups.push(group.clone()),
+            }
+        }
+        records.splice(0..0, gone_members);
+        for write in &written {
+            if let GroupWrite::At { members, .. } = write {
+                bytes.extend(members.iter().map(|(_, _, b)| b.clone()));
+            }
         }
         let lens: Vec<u64> = bytes.iter().map(|b| b.len() as u64).collect();
         let chunks = chunked(&bytes);
         let seq = self.next + chunks.len() as u64;
+        for g in &mut groups {
+            g.point = seq;
+        }
         let change = Change::Apply {
             tree: tree.to_string(),
             entries: records,
@@ -926,6 +1050,7 @@ impl TreeActor {
             }
             .to_owned(),
             source: source_trailer(source),
+            groups,
         };
         // The whole step, tried before its record.
         self.tree(tree)?
@@ -945,6 +1070,11 @@ impl TreeActor {
             _ => Vec::new(),
         };
         let existed: BTreeSet<u64> = self.tree(tree)?.names.iter().map(|(_, o)| *o).collect();
+        // The groups it lays out, noted durably before its record.
+        if !written.is_empty() {
+            self.areas
+                .note_placing(tree, written.iter().map(|w| w.key().0.clone()).collect())?;
+        }
         let pointers = self.publish(tree, seq);
         let mut iter = chunks.into_iter().map(Ok);
         let (recorded, tails, _) = self.record(
@@ -977,6 +1107,13 @@ impl TreeActor {
             t.bytes.insert(object, map);
             saved.push(object);
         }
+        // A member's bytes are its file's, in the untracked area.
+        for member in change.point_members() {
+            t.bytes.insert(
+                member.object,
+                super::recording::FileMap::as_before(member.len),
+            );
+        }
         self.touch(tree, seq, keys);
         for object in saved {
             if existed.contains(&object) {
@@ -988,10 +1125,140 @@ impl TreeActor {
         for object in gone {
             self.on_unlinked(object, by)?;
         }
+        self.lay_groups(tree, &written);
         self.after_step();
         Ok(Applied::Recorded {
             step: RecordNo::new(seq),
         })
+    }
+
+    /// What `plan`'s groups write in `tree`, each read at its point: none
+    /// for a group the tree's untracked area already holds as its point
+    /// does. `removed`: the paths the plan's entries remove.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a group of no member name; [`Error::Busy`]
+    /// for a group with a member write-open; [`Error::Exists`] or
+    /// [`Error::IsADirectory`] for a member's name another entry holds; a
+    /// failed read of history or of the area.
+    fn group_writes(
+        &mut self,
+        tree: TreeId,
+        plan: &ApplyPlan,
+        removed: &BTreeSet<&str>,
+    ) -> Result<Vec<GroupWrite>> {
+        let open = self.member_open_groups(tree);
+        let mut writes = Vec::new();
+        for entry in plan.entries() {
+            let ApplyEntry::Group { group, point } = entry else {
+                continue;
+            };
+            let (key, _, _, form) = self.member_of(tree, group.as_str())?;
+            if key.0 != group.as_str() {
+                return Err(Error::Invalid);
+            }
+            if open.contains(&key) {
+                return Err(Error::Busy);
+            }
+            let at = self.members_at(tree, &key, oid(*point))?;
+            let t = self.tree(tree)?;
+            let current = t.group_members(&key.0);
+            if current
+                .iter()
+                .map(|(path, _)| path)
+                .eq(at.iter().map(|(path, ..)| path))
+                && self.area_holds(tree, &key, &at)?
+            {
+                continue;
+            }
+            if at.is_empty() {
+                writes.push(GroupWrite::Gone {
+                    key,
+                    form,
+                    members: current.into_iter().map(|(path, _)| path).collect(),
+                });
+                continue;
+            }
+            let mut members = Vec::with_capacity(at.len());
+            for (path, meta, bytes) in &at {
+                let t = self.tree(tree)?;
+                let object = match t.names.get(path.as_str()).copied() {
+                    Some(object) if t.is_member(object) => object,
+                    Some(_) if !removed.contains(path.as_str()) => return Err(Error::Exists),
+                    None if t.dirs.contains_key(path.as_str())
+                        && !removed.contains(path.as_str()) =>
+                    {
+                        return Err(Error::IsADirectory);
+                    }
+                    _ => self.mint_member()?,
+                };
+                let len = bytes.len() as u64;
+                members.push(PointMember {
+                    object,
+                    path: path.clone(),
+                    meta: *meta,
+                    len,
+                    ranges: if len == 0 { Vec::new() } else { vec![(0, len)] },
+                });
+            }
+            writes.push(GroupWrite::At {
+                group: PointGroup {
+                    group: key.0.clone(),
+                    form,
+                    members,
+                    // The step's number, set once its chunks are known.
+                    point: 0,
+                },
+                key,
+                form,
+                members: at,
+            });
+        }
+        Ok(writes)
+    }
+
+    /// After an Apply step recorded in `tree`: each group it wrote laid out
+    /// in the tree's untracked area ([`TreeActor::lay_group`]), its trigger
+    /// started over from the step (its next point copies every member),
+    /// then the step's note goes. A failure is said, never the step's: it
+    /// is recorded, and its note stays, so the next open lays the groups
+    /// out from history ([`TreeActor::relay_placings`]).
+    fn lay_groups(&mut self, tree: TreeId, written: &[GroupWrite]) {
+        if written.is_empty() {
+            return;
+        }
+        let mut failed = false;
+        for write in written {
+            let (key, form, members): (&GroupKey, &agentfs_contracts::forms::Form, Vec<_>) =
+                match write {
+                    GroupWrite::Gone { key, form, .. } => (key, form, Vec::new()),
+                    GroupWrite::At {
+                        key, form, members, ..
+                    } => (
+                        key,
+                        form,
+                        members
+                            .iter()
+                            .map(|(path, meta, bytes)| (path.clone(), *meta, bytes.as_slice()))
+                            .collect(),
+                    ),
+                };
+            if let Err(e) = self.lay_group(tree, key, form, &members) {
+                failed = true;
+                eprintln!("tree ApplyAreaFailed: tree={tree} group={}: {e}", key.0);
+            }
+            let laid = self
+                .tree(tree)
+                .map(|t| t.group_members(&key.0))
+                .unwrap_or_default();
+            self.group_taken(tree, key, laid);
+        }
+        if !failed && let Err(e) = self.areas.placed(tree) {
+            eprintln!(
+                "tree ApplyAreaFailed: tree={tree}: its note stays, so the next open lays its groups out from history: {e}"
+            );
+        }
     }
 
     /// Rules' form for a new name at `path` of `kind`.
@@ -1010,6 +1277,32 @@ impl TreeActor {
                 path: path.to_owned(),
                 reason,
             }),
+        }
+    }
+}
+
+/// What an Apply step writes of one database group.
+enum GroupWrite {
+    /// Its point lacks the group: each member `members` names removed.
+    Gone {
+        key: GroupKey,
+        form: agentfs_contracts::forms::Form,
+        members: Vec<String>,
+    },
+    /// The group as its point holds it: `group` as the record lists it,
+    /// and each member's path, metadata and bytes.
+    At {
+        key: GroupKey,
+        form: agentfs_contracts::forms::Form,
+        group: PointGroup,
+        members: Vec<(String, Meta, Vec<u8>)>,
+    },
+}
+
+impl GroupWrite {
+    fn key(&self) -> &GroupKey {
+        match self {
+            Self::Gone { key, .. } | Self::At { key, .. } => key,
         }
     }
 }

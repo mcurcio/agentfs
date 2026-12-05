@@ -92,7 +92,7 @@ pub enum RowRef {
     Trees(ForkId),
     /// `refs/agentfs/clients/<tree>`.
     Clients(TreeId),
-    /// `refs/agentfs/patches`: the Patches domain's row (M6 slice S3).
+    /// `refs/agentfs/patches`: the Patches domain's row (docs/patches.md).
     Patches,
 }
 
@@ -152,8 +152,8 @@ impl Prefix {
     }
 
     /// `refs/agentfs/<volume>/v<MAJOR>/inbox/<n>`: where patch `n` is
-    /// queued, on a remote and in the volume's `inbox.git` alike (M6 slice
-    /// S3). Never deleted; `patch submit --replace` and `--skip` move it,
+    /// queued, on a remote and in the volume's `inbox.git` alike
+    /// (docs/patches.md). Never deleted; `patch submit --replace` and `--skip` move it,
     /// leased, while `n` has not landed.
     pub fn inbox(&self, n: crate::patches::PatchNumber) -> RemoteRef {
         RemoteRef(format!("{}{n}", self.inbox_refs()))

@@ -798,7 +798,7 @@ impl SessionGuard<'_> {
     }
 
     /// An integrator's change, `plan`, as one Apply step of this session's
-    /// client (M6 slice S1a): every entry written, one journal record and
+    /// client (docs/trees.md, "The Apply step"): every entry written, one journal record and
     /// one commit authored as `source` says (`Agentfs-Source`), or nothing
     /// ([`Applied::Unchanged`]) when every entry is already as the plan
     /// writes it. Refused with nothing done while a path it writes names a
@@ -808,8 +808,8 @@ impl SessionGuard<'_> {
     /// # Errors
     ///
     /// [`Error::ReadOnly`] for a session with no writer; [`Error::Invalid`]
-    /// for an entry the tree refuses (a `Group` until slice S5, a file over a
-    /// directory the plan does not remove); [`Error::Untracked`]; a failed
+    /// for an entry the tree refuses (a file over a directory the plan does
+    /// not remove); [`Error::Busy`] for a group with a member write-open; [`Error::Untracked`]; a failed
     /// read of a blob or a failed record, which change nothing.
     pub fn apply(
         &mut self,

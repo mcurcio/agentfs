@@ -708,3 +708,267 @@ fn r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b() {
         assert_eq!(results[0], results[1]);
     }
 }
+
+/// The operator's rules that make `*.db*` a SQLite group's members.
+const DB_RULES: &str = "*.db* agentfs.commit=fsync agentfs.group=sqlite\n";
+
+/// A volume whose rules make `*.db*` a database group, read at its open.
+fn db_volume(dir: &Path) -> Volume {
+    drop(Volume::create(dir));
+    let info = dir.join("history.git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), DB_RULES).unwrap();
+    let rec = Recording::open(dir, &PodContext::default()).unwrap();
+    let sessions = Sessions::new(Arc::clone(&rec));
+    let trees = TreesService::restore(TreeStore::new(Arc::clone(&rec)), Events).unwrap();
+    Volume {
+        rec,
+        sessions,
+        trees,
+        ordinal: 0,
+    }
+}
+
+fn owner() -> FileOwner {
+    FileOwner {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+    }
+}
+
+/// Member `path` of `session`'s tree written whole as `bytes` in the
+/// tree's untracked area, with the calls a view reports around SQLite's,
+/// and synced: one point, before the sync returns.
+fn put_member(session: &TreeSession, path: &str, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let area = session.untracked_area().unwrap().path().join(path);
+    let call = || {
+        session
+            .member(agentfs_engine::session::MemberAt::Name(path))
+            .unwrap()
+    };
+    let handle = if area.exists() {
+        call().opened().unwrap()
+    } else {
+        call().create(0o644, owner()).unwrap().1
+    };
+    call().truncating(handle, 0).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&area).unwrap();
+    file.set_len(0).unwrap();
+    call().truncated(handle, 0).unwrap();
+    call().writing(handle, 0..bytes.len() as u64).unwrap();
+    file.write_all_at(bytes, 0).unwrap();
+    call().wrote(handle, false).unwrap();
+    call().synced(handle).unwrap();
+    call().closed(handle).unwrap();
+}
+
+/// Member `path` of `tree` as its untracked area holds it.
+fn area_member(v: &mut Volume, tree: TreeId, path: &str) -> Option<Vec<u8>> {
+    let session = v.client(tree, "cli", "reader");
+    let area = session.untracked_area().unwrap().path().join(path);
+    std::fs::read(area).ok()
+}
+
+/// A SQLite database (`journal_mode=DELETE`, one file) at `file`, with
+/// `rows` more rows of 3000 random bytes each: its bytes.
+fn sqlite(file: &Path, rows: usize) -> Vec<u8> {
+    let script = "import sqlite3, sys\n\
+        c = sqlite3.connect(sys.argv[1])\n\
+        c.execute('pragma journal_mode=delete')\n\
+        c.execute('create table if not exists t(x)')\n\
+        c.executemany('insert into t values(randomblob(3000))', [()] * int(sys.argv[2]))\n\
+        c.commit()\n\
+        c.close()\n";
+    let status = Command::new("python3")
+        .args(["-c", script])
+        .arg(file)
+        .arg(rows.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read(file).unwrap()
+}
+
+/// `bytes` as a SQLite database: its `integrity_check` answer and its rows.
+fn sqlite_check(bytes: &[u8]) -> (String, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("check.db");
+    std::fs::write(&file, bytes).unwrap();
+    let script = "import sqlite3, sys\n\
+        c = sqlite3.connect(sys.argv[1])\n\
+        print(c.execute('pragma integrity_check').fetchone()[0])\n\
+        print(c.execute('select count(*) from t').fetchone()[0])\n";
+    let output = Command::new("python3")
+        .args(["-c", script])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    let check = lines.next().unwrap().to_owned();
+    let rows = lines.next().unwrap().parse().unwrap();
+    (check, rows)
+}
+
+/// A SQLite database restored whole to an earlier point of the root's
+/// line: one Apply step, its plan one `Group` entry; the untracked area
+/// and history's head hold the point's bytes, which pass
+/// `integrity_check` with the point's rows. Planned again, the group
+/// already matches.
+#[test]
+fn a_group_restored_to_a_point_passes_integrity_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = scratch.path().join("state.db");
+    let mut v = db_volume(dir.path());
+    let agent = v.agent();
+    let first = sqlite(&db, 10);
+    put_member(&agent, "state.db", &first);
+    save(&agent, "notes", b"one\n");
+    let point = v.head();
+    let later = sqlite(&db, 200);
+    assert!(later != first);
+    put_member(&agent, "state.db", &later);
+    let plan = v
+        .rec
+        .plan_restore(ROOT, &RestoreScope::Under(tree_name("state.db")), point)
+        .unwrap();
+    assert_eq!(
+        plan.entries(),
+        [ApplyEntry::Group {
+            group: tree_name("state.db"),
+            point,
+        }]
+    );
+    let source = Source::Restore {
+        from: point,
+        scope: RestoreScope::Under(tree_name("state.db")),
+    };
+    assert!(matches!(
+        v.apply(ROOT, &plan, &source),
+        Applied::Recorded { .. }
+    ));
+    let restored = area_member(&mut v, ROOT, "state.db").unwrap();
+    assert!(
+        restored == first,
+        "the area: {} bytes, the point's {}",
+        restored.len(),
+        first.len()
+    );
+    assert_eq!(sqlite_check(&restored), ("ok".to_owned(), 10));
+    let subject = git(dir.path(), &["log", "-1", "--format=%s", "refs/heads/root"]);
+    assert!(subject.starts_with("Restore by "), "{subject}");
+    // History's head holds the point's bytes: planned again, nothing.
+    let again = v
+        .rec
+        .plan_restore(ROOT, &RestoreScope::Whole, point)
+        .unwrap();
+    assert!(again.is_empty(), "{again:?}");
+    // And a reopen lays nothing else out: the area keeps them.
+    v.rec.kill();
+    drop((agent, v));
+    trees::wait_for_lease(dir.path());
+    let rec = Recording::open(dir.path(), &PodContext::default()).unwrap();
+    let sessions = Sessions::new(Arc::clone(&rec));
+    let trees = TreesService::restore(TreeStore::new(Arc::clone(&rec)), Events).unwrap();
+    let mut v = Volume {
+        rec,
+        sessions,
+        trees,
+        ordinal: 0,
+    };
+    assert!(area_member(&mut v, ROOT, "state.db").unwrap() == first);
+}
+
+/// A revert of a point is one `Group` entry at the point's parent, written
+/// on a keyed fork made at the point and judged whole: it lands while the
+/// root's database is still the point's, and loses whole, kept under
+/// `refs/collisions/root/`, once a later point changed it.
+#[test]
+fn a_group_revert_is_judged_whole() {
+    for later_point in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let db = scratch.path().join("state.db");
+        let mut v = db_volume(dir.path());
+        let agent = v.agent();
+        let first = sqlite(&db, 5);
+        put_member(&agent, "state.db", &first);
+        let second = sqlite(&db, 50);
+        put_member(&agent, "state.db", &second);
+        let c = v.head();
+        let third = sqlite(&db, 100);
+        if later_point {
+            put_member(&agent, "state.db", &third);
+        }
+        let plan = v.rec.plan_revert(c).unwrap();
+        let parent: CommitId = git(dir.path(), &["rev-parse", &format!("{c}^")])
+            .parse()
+            .unwrap();
+        assert_eq!(
+            plan.entries(),
+            [ApplyEntry::Group {
+                group: tree_name("state.db"),
+                point: parent,
+            }]
+        );
+        let fork = revert(&mut v, c);
+        let outcome = v.rec.outcome(TreeId::from(fork), c).unwrap();
+        let root_db = area_member(&mut v, ROOT, "state.db").unwrap();
+        if later_point {
+            assert!(matches!(outcome, ForkOutcome::Lost { .. }), "{outcome:?}");
+            assert!(root_db == third, "the root's later point stays whole");
+            assert_ne!(
+                git(dir.path(), &["for-each-ref", "refs/collisions/root/"]),
+                ""
+            );
+        } else {
+            assert!(matches!(outcome, ForkOutcome::Landed { .. }), "{outcome:?}");
+            assert!(root_db == first, "the point's parent, whole");
+            assert_eq!(sqlite_check(&root_db), ("ok".to_owned(), 5));
+        }
+    }
+}
+
+/// A restore to a point before the database was made removes its group
+/// whole: every member gone from the tree and its untracked area, beside
+/// the file the point holds.
+#[test]
+fn a_group_its_point_lacks_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut v = db_volume(dir.path());
+    let agent = v.agent();
+    save(&agent, "notes", b"one\n");
+    let point = v.head();
+    put_member(&agent, "state.db", &sqlite(&scratch.path().join("a.db"), 3));
+    let plan = v
+        .rec
+        .plan_restore(ROOT, &RestoreScope::Whole, point)
+        .unwrap();
+    assert_eq!(
+        plan.entries(),
+        [ApplyEntry::Group {
+            group: tree_name("state.db"),
+            point,
+        }]
+    );
+    let source = Source::Restore {
+        from: point,
+        scope: RestoreScope::Whole,
+    };
+    assert!(matches!(
+        v.apply(ROOT, &plan, &source),
+        Applied::Recorded { .. }
+    ));
+    assert_eq!(area_member(&mut v, ROOT, "state.db"), None);
+    assert_eq!(layout(dir.path(), v.head()), layout(dir.path(), point));
+    assert!(
+        v.rec
+            .plan_restore(ROOT, &RestoreScope::Whole, point)
+            .unwrap()
+            .is_empty()
+    );
+}
