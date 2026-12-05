@@ -1362,8 +1362,12 @@ impl World {
     /// `ours`, with what never crosses kept as the fork holds it: each file at a
     /// path that never crosses in either; each file the fork holds live under a
     /// git directory's `objects/` that the upstream does not, where no file of the
-    /// upstream took its path; and each file there the fork deleted. A kept file
-    /// keeps the fork's directories above it.
+    /// upstream took its path; each file there the fork deleted; and each file the
+    /// fork made at a lock whose move has not landed, with its own bytes, even
+    /// where the upstream made the same name meanwhile (finding 53: the
+    /// upstream's file there is hidden while they clash, as rule 11's names hide
+    /// a file the fork never had). A kept file keeps the fork's directories
+    /// above it.
     fn crossing_sync(&self, ours: &str, up: &str, tree: String) -> String {
         let bare = self.bare_in(&[up, ours]);
         if bare.is_empty()
@@ -1387,18 +1391,18 @@ impl World {
         let mut records = Writes::new();
         let now = self.entries_used.then(|| self.entries(&tree));
         let mine = self.entries_used.then(|| self.records(ours));
+        let mut never_had = Vec::new();
         for f in PATHS {
             let (theirs, own) = (self.file(up, f), self.file(ours, f));
             // A file the fork never had, because its start left out a lock
             // there ([`World::without_locks`]), shows the upstream's once that
-            // file is where it crosses.
+            // file is where it crosses, unless a file the fork keeps holds
+            // that path (below).
             if own.name.id == f
                 && !own.name.live()
                 && cross(&theirs).is_some_and(|c| c != Crossing::Never)
             {
-                if self.file(&tree, f) != theirs {
-                    files.insert(f.to_string(), theirs);
-                }
+                never_had.push((f, theirs, own));
                 continue;
             }
             let keeps_deletes = Some(Crossing::KeepsDeletes);
@@ -1412,11 +1416,14 @@ impl World {
                 // The upstream never had it: the fork made it where it never
                 // crosses, and its move to where it does, or its delete, has
                 // not landed yet (R17.4).
+                // Its own bytes, where the upstream made the same name too
+                // (finding 53), while any version of it is undecided (R17.1).
                 || (theirs.name.id == f
                     && !theirs.name.live()
                     && own.name.id != f
-                    && !own.path().is_some_and(|p| shown.contains(p))
-                    && !self.is_ancestor(&self.origin_of(ours, f, &own.name.id), up));
+                    && own
+                        .records()
+                        .any(|r| !self.is_ancestor(&self.origin_of(ours, f, &r.id), up)));
             if !kept || self.file(&tree, f) == own {
                 continue;
             }
@@ -1429,6 +1436,30 @@ impl World {
                 }
             }
             files.insert(f.to_string(), own);
+        }
+        // A file the fork never had stays hidden while a file the sync shows
+        // holds its path (finding 53).
+        let held = |files: &BTreeMap<String, Content>, f: &str, p: &str| {
+            PATHS.iter().any(|g| {
+                *g != f
+                    && files
+                        .get(*g)
+                        .cloned()
+                        .unwrap_or_else(|| self.file(&tree, g))
+                        .path()
+                        == Some(p)
+            })
+        };
+        for (f, theirs, own) in never_had {
+            // Hidden as rule 11's names hide it ([`referee::sync`]): the
+            // upstream's file under the fork's name, none.
+            let mut shown = theirs;
+            if shown.path().is_some_and(|p| held(&files, f, p)) {
+                shown.name = own.name;
+            }
+            if self.file(&tree, f) != shown {
+                files.insert(f.to_string(), shown);
+            }
         }
         if files.is_empty() {
             return tree;

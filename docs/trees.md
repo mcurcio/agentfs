@@ -1910,8 +1910,11 @@ version a tree took: a fork's ref update made after a sync lands over the
 upstream's, and the upstream's commit drops off that branch with no
 collision recorded (it stays in the repository's objects and the upstream's
 history). When a fork and its upstream each make one new name in a `.git`
-(both commit on `refs/heads/main`, say), the fork's file at that name shows
-no bytes until its rename onto it lands. A reflog may land out of order
+(both commit on `refs/heads/main`, say), the fork sees its own commit: its
+file at that name keeps its own bytes while its rename onto it, or a later
+save, is undecided, and the upstream's file there is hidden from the fork
+while they clash. Once its rename loses to the upstream's file, the next sync
+shows the upstream's. A reflog may land out of order
 between them. A new fork never holds a lock or a temporary object: when the
 commit it starts from holds one (an `index.lock`, a `refs/heads/main.lock`),
 the fork's branch starts with one `Sync` commit by the volume on that commit,

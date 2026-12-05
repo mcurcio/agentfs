@@ -5933,6 +5933,56 @@ fn r17_4_a_new_fork_holds_no_lock() {
     assert!(w.collisions.is_empty(), "{:?}", w.collisions);
 }
 
+/// Finding 53, decided (the owner, 2026-12-04, asked whether a fork sees its own
+/// commit: "ok"; MODEL.md, rule 17): the fork and the root each write
+/// `refs/heads/main` as git does, through `main.lock` renamed onto it. The
+/// root takes the fork's create and write of the lock, which carry nothing
+/// (R17.4), and the fork syncs before the root takes its rename: the fork goes
+/// on showing its own ref, its own bytes, and the root's is hidden from it while
+/// they clash. Its rename then loses to the root's ref (R11.2), and the next sync
+/// shows the root's.
+#[test]
+fn f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands() {
+    let mut w = world();
+    nested_repo(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    let (lock, main) = ("r/.git/refs/heads/main.lock", "r/.git/refs/heads/main");
+    for (who, bytes) in [(&c, "fork\n"), (&m1(), "root\n")] {
+        new_file(&mut w, who, lock, bytes);
+        w.rename(who, lock, main);
+    }
+    ok(&mut w);
+    // The fork's three landings: the lock's create, its write, its rename.
+    assert_eq!(w.queue(TreeId::ROOT).len(), 3);
+    next(&mut w, TreeId::ROOT);
+    next(&mut w, TreeId::ROOT);
+    let mut synced = 0;
+    while !w.queue(f).is_empty() {
+        next(&mut w, f);
+        synced += 1;
+        assert_eq!(
+            bytes_at(&w, f, main).as_deref(),
+            Some("fork\n"),
+            "its own, until its rename lands"
+        );
+        assert_eq!(bytes_at(&w, TreeId::ROOT, main).as_deref(), Some("root\n"));
+    }
+    assert!(synced > 0, "the fork synced the root's head");
+    assert_eq!(w.queue(TreeId::ROOT).len(), 1, "the rename has not landed");
+    next(&mut w, TreeId::ROOT);
+    assert!(
+        w.collisions.iter().any(|x| x.by == By::File),
+        "the fork's rename lost to the root's ref: {:?}",
+        w.collisions
+    );
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, main).as_deref(), Some("root\n"), "{t:?}");
+        assert_eq!(bytes_at(&w, t, lock), None, "{t:?}");
+    }
+}
+
 /// R18 (the owner, 2026-12-04: "ideally, patches are just a kind of a fork"):
 /// a patch or a revert is a fork's one change made at the commit it was
 /// written against, landed whole by rules 3 and 3e. A fork made when the head

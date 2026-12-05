@@ -2555,16 +2555,6 @@ const NESTED_DIRS: [&str; 6] = [
 /// The object names a nested run writes or moves a file to.
 const OBJECTS: [&str; 3] = ["cd", "ef", "01"];
 
-/// The name a tree gives the objects and the branch it makes: its own, since
-/// git names an object by its bytes and the run's bytes differ by tree. Two
-/// trees making one new name apart is coherence finding 53 (MODEL.md), open.
-fn own_name(w: &World, c: &Client) -> String {
-    match c {
-        Client::Fork(f) | Client::Outside(f) => w.forks[f].writer.clone(),
-        Client::Root(_) => "m".into(),
-    }
-}
-
 /// The file identity at `p` in `c`'s view.
 fn file_at(w: &World, c: &Client, p: &str) -> Option<&'static str> {
     PATHS
@@ -2653,26 +2643,23 @@ fn nested(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (usize, S
                 let tmp = format!("r/.git/objects/ab/tmp_obj_{}", k.next_name);
                 k.next_name += 1;
                 let obj = OBJECTS[k.rng.below(OBJECTS.len())];
-                let to = format!("r/.git/objects/ab/{}{obj}", own_name(w, &c));
+                let to = format!("r/.git/objects/ab/{obj}");
                 tally.git_objects +=
                     usize::from(k.git_write(w, &c, &tmp, &to, false, tally).map_err(e)?);
             }
             2 => {
-                let to = format!("r/.git/refs/heads/{}", own_name(w, &c));
+                let to = "r/.git/refs/heads/main".to_string();
                 tally.git_refs += usize::from(
                     k.git_write(w, &c, &format!("{to}.lock"), &to, true, tally)
                         .map_err(e)?,
                 );
             }
             3 => {
-                // Only the root makes the index; a fork replaces the one it has.
                 let to = "r/.git/index";
-                if matches!(c, Client::Root(_)) || file_at(w, &c, to).is_some() {
-                    tally.git_index_swaps += usize::from(
-                        k.git_write(w, &c, &format!("{to}.lock"), to, true, tally)
-                            .map_err(e)?,
-                    );
-                }
+                tally.git_index_swaps += usize::from(
+                    k.git_write(w, &c, &format!("{to}.lock"), to, true, tally)
+                        .map_err(e)?,
+                );
             }
             4 | 5 => {
                 // The index or a ref rewritten in place.

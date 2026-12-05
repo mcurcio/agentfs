@@ -738,9 +738,12 @@ files a landing carries into the upstream and a sync into a fork:
 
 A lock renamed onto a path that crosses lands as the file there, a new file if the upstream had none (git's
 `index.lock` onto `index`). A sync keeps the fork's own files the upstream lacks there: a lock, an object, and
-(the model's choice, R17.3) a fork's own object delete; and a file the fork made at a lock whose move to where it
-crosses has not landed yet. The invariants except exactly these files (MODEL.md, rule 17). Two trees that make one
-new name in a `.git` apart is open (MODEL.md, finding 53).
+(the model's choice, R17.3) a fork's own object delete; and a file the fork made at a lock while any version of it
+(its move to where it crosses, or a later save) is undecided, its own bytes at its own name. Where the upstream made
+the same name meanwhile (two trees that each commit on `refs/heads/main`), the fork sees its own commit: the
+upstream's file there is hidden from the fork while they clash, and once the fork's move loses to it (R11.2) the next
+sync shows the upstream's (the owner, 2026-12-04, asked whether a fork sees its own commit: "ok"; MODEL.md, finding
+53). The invariants except exactly these files (MODEL.md, rule 17).
 
 A new fork never holds a lock or a temporary object (R17.4, the owner, 2026-12-04: "ok"). When the commit a fork
 starts from holds one, the fork's first head is one `Sync` commit by the volume on that commit, without it: the fork

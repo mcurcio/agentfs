@@ -770,12 +770,20 @@ fn sync_crosses(w: &World, up: &str, ours: &str, p: &str) -> bool {
         || at(&o) == never
         || (at(&o) == objects && u.path().is_none())
         || (at(&u) == objects && ended(&o))
-        || (unborn(&u)
-            && !unborn(&o)
-            && !o
-                .path()
-                .is_some_and(|x| PATHS.iter().any(|f| w.file(up, f).path() == Some(x)))
-            && !w.is_ancestor(&w.origin_of(ours, p, &o.name.id), up)))
+        || keeps_its_own(w, up, ours, p))
+}
+
+/// Finding 53 (R17.1, R17.4): file `p` the upstream at `up` never had, which
+/// the fork at `ours` made where it never crosses and moved, holding a version
+/// the upstream has not decided: a sync keeps it as the fork holds it, at its
+/// own name, the upstream's file there hidden while they clash.
+fn keeps_its_own(w: &World, up: &str, ours: &str, p: &str) -> bool {
+    let (u, o) = (w.file(up, p), w.file(ours, p));
+    let unborn = |c: &Content| c.name.id == p && !c.name.live();
+    unborn(&u)
+        && !unborn(&o)
+        && o.records()
+            .any(|r| !w.is_ancestor(&w.origin_of(ours, p, &r.id), up))
 }
 
 /// Whether tree `t`'s upstream never had file `f`: it is unborn there, so a
@@ -1712,6 +1720,18 @@ impl Checker {
                     !decided(id) || held_back(id)
                 })
                 .collect();
+            // excuse: R17.4 finding 53: a file the fork made at a lock stays its own while any version is undecided
+            if let Some(b) = (result != up)
+                .then(|| commit_parents(w.repo(), result).first().cloned())
+                .flatten()
+            {
+                kept.extend(
+                    PATHS
+                        .iter()
+                        .copied()
+                        .filter(|q| keeps_its_own(w, up, &b, q)),
+                );
+            }
             loop {
                 let more: Vec<&str> = PATHS
                     .iter()

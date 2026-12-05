@@ -576,10 +576,14 @@ Which file is kept whole and how the crossing rules read a path is MODEL.md's ru
   file there. Owner, 2026-12-03: "that generally sounds correct". A new fork never holds one: when the commit it
   starts from holds a lock or a temporary object, the fork's branch starts with one agentfs commit removing it, and
   the fork shows such a file only once it is renamed where it crosses. Owner, 2026-12-04, asked whether a new fork
-  never copies git lock files: "ok".
+  never copies git lock files: "ok". A fork sees its own commit: a file the fork made at a lock keeps its own bytes at
+  its own name in the fork while any version of it is undecided, even where the upstream made the same name (both
+  commit on `refs/heads/main`); the upstream's file there is hidden from the fork while they clash, and once the
+  fork's rename loses to it, the next sync shows the upstream's. Owner, 2026-12-04, asked whether a fork sees its own
+  commit (MODEL.md, finding 53): "ok".
   Tests: `r17_4_locks_and_temporary_objects_never_cross`, `r17_4_a_lock_renamed_into_place_lands_as_the_file_there`,
   `r17_3_a_bare_repositorys_object_deletes_never_cross`, `r17_4_a_new_fork_holds_no_lock`,
-  `a_new_fork_copies_no_lock_file`
+  `a_new_fork_copies_no_lock_file`, `f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands`
 
 ## 13. Patches and reverts
 

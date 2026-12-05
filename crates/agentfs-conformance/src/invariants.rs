@@ -27,6 +27,31 @@ struct OracleTree {
     identities: BTreeMap<String, u64>,
 }
 
+impl OracleTree {
+    /// A new fork of this tree (R17.4 at a fork's start): its names less each
+    /// path that never crosses (a lock, a temporary object) among the git
+    /// directories found by name and the bare repositories `bare`, as the
+    /// library's new fork never holds one.
+    fn new_fork(&self, bare: &BTreeSet<String>) -> Self {
+        let crosses = |p: &String| nested::crossing(p, bare) != Crossing::Never;
+        Self {
+            names: self
+                .names
+                .iter()
+                .filter(|(p, _)| crosses(p))
+                .map(|(p, o)| (p.clone(), *o))
+                .collect(),
+            bytes: self.bytes.clone(),
+            identities: self
+                .identities
+                .iter()
+                .filter(|(p, _)| crosses(p))
+                .map(|(p, i)| (p.clone(), *i))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum OpenCall {
     At(u64, Vec<u8>),
@@ -200,8 +225,11 @@ impl Invariants {
                         self.names.forks()
                     ));
                 }
+                // R17.4 at a fork's start: the root's names less each one that
+                // never crosses, judged against the root's head.
+                let head = self.head(TreeId::ROOT)?;
                 let root = self.trees.get(&TreeId::ROOT).cloned().unwrap_or_default();
-                self.trees.insert(*id, root);
+                self.trees.insert(*id, root.new_fork(&bare_of(&[&head])));
             }
             RecordedCall::OpenWrite { caller, path, h } => {
                 self.opened(caller, path, *h, Vec::new())?;
@@ -989,6 +1017,49 @@ mod tests {
         let shared = Numbered(vec![("a".into(), 3), ("b".into(), 3)]);
         let error = Invariants::one_object_one_file(&shared, TreeId::ROOT).unwrap_err();
         assert!(error.contains("one_object_one_file"), "{error}");
+    }
+
+    /// R17.4 at a fork's start (the owner, 2026-12-04, asked whether a new fork
+    /// never copies git lock files: "ok"): the oracle's new fork holds none of
+    /// the root's locks or temporary objects, in a `.git` or a bare repository,
+    /// and every other name.
+    #[test]
+    fn a_new_fork_in_the_oracle_holds_no_lock() {
+        let paths = [
+            "a",
+            "r/.git/HEAD",
+            "r/.git/index.lock",
+            "r/.git/refs/heads/main",
+            "r/.git/refs/heads/main.lock",
+            "r/.git/objects/ab/cd",
+            "r/.git/objects/ab/tmp_obj_1",
+            "b.lock",
+            "objects/ab/tmp_obj_2",
+        ];
+        let root = OracleTree {
+            names: (1..).zip(paths).map(|(o, p)| (p.to_owned(), o)).collect(),
+            bytes: BTreeMap::new(),
+            identities: (1..).zip(paths).map(|(i, p)| (p.to_owned(), i)).collect(),
+        };
+        let held = |t: &OracleTree| t.names.keys().cloned().collect::<Vec<_>>();
+        let fork = root.new_fork(&BTreeSet::new());
+        let kept = [
+            "a",
+            "b.lock",
+            "objects/ab/tmp_obj_2",
+            "r/.git/HEAD",
+            "r/.git/objects/ab/cd",
+            "r/.git/refs/heads/main",
+        ];
+        assert_eq!(held(&fork), kept);
+        assert_eq!(fork.identities.keys().collect::<Vec<_>>(), kept);
+        assert_eq!(
+            fork.names["a"], root.names["a"],
+            "a kept file keeps its object"
+        );
+        let bare_root = root.new_fork(&BTreeSet::from([String::new()]));
+        assert!(!bare_root.names.contains_key("b.lock"));
+        assert!(!bare_root.names.contains_key("objects/ab/tmp_obj_2"));
     }
 
     /// What [`Invariants::drained`] reads of the trees; the other calls never run here.
