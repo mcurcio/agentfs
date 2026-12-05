@@ -3105,3 +3105,37 @@ Not a stop: S4 is implemented as its page says. Recorded so the next slice and t
 - **`PlanRefusal::GroupMember` now also names a file history keeps by pieces outside any group** (no `files/` blob and no group by the tree's forms), besides a patch's member; its message is unchanged (no public item changed).
 - **A failed placement keeps the step's note** (`tree ApplyAreaFailed`), unlike a take's, which drops it while the volume runs: an Apply step runs with nothing serving the volume, so the next open, before any view, lays the group out from history.
 - **Page notes:** the page's file list named `docs/library/agentfs.md` and the engine's `inbox.rs`, `layout.rs`, `operator_settings.rs`, `patch_store.rs`, `store.rs`, `telemetry.rs`, the patches crate, the service's `domains.rs`, `integrate.rs`, `patches.rs` and transport's `fetch.rs` for links or comments naming the design page or "M6 slice"; none held one any more, so they are untouched. `docs/architecture.md` held no M6 note; its `apply.rs` and `points.rs` rows now name the group's write. `OWNER-GUIDANCE.md`'s 2026-12-04 entries still name the deleted page in their "Applies to" (plain text, not links); it is the owner's record, outside S5's files, and left as written. The design page's deferred rows that had no other home (a patch writing a member or a keyed path, `patchIntegrate = rebase`, a restore inside a CSI fork claim) moved to one-engine.md's M6 paragraph.
+
+## 2026-12-05, M6 fix round (one fix agent, after the end review): what changed against the frozen pages
+
+Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
+
+- **R18 guard (S1b erratum, page fault 1, superseded).** The S1b erratum replaced "write the Apply only while the
+  fork's head is still `base`" with "while `outcome(fork, base)` is `Unwritten`". That lost R18's protection: a fork
+  left without its Apply by a kill takes a sync of the root's later lines, still reads `Unwritten`, and the Apply
+  then lands over those lines (proved by `an_unwritten_revert_fork_that_took_a_sync_is_never_written` and
+  `a_patch_fork_that_took_a_sync_before_its_apply_is_held`, both red with the guard off). Now both checks hold:
+  `Unwritten` and `Recording::at_start` (head is `base`, or the start's one lock-removing commit). A moved fork is
+  `IntegrateError::Moved`: a revert is refused and its fork left open (a rerun refuses again; the operator restores
+  the paths instead), a patch is held `conflict` with its key ended. The real fix, `create_at` and the Apply in one
+  journal step, is not built.
+- **S4 erratum applied:** `patch submit` reads the refused lease from git's porcelain stdout (`--quiet` dropped);
+  `a_lost_race_for_a_number_is_a_refused_lease` drives a real remote. `[agentfsPusher]` is quiet at boot.
+- **S3c page note answered:** a run that reaches its end with no stop records `QueueCleared` (a new `PatchesEvent`
+  variant, an engine row kind) so a cleared failure no longer leaves `agentfs.patch.blocked` at 1. `judged` answers no
+  row for an unchanged verdict, so `approval`/waiting patches add no row step per boot.
+- **Patch forks ended before their verdict** are judged from history before the walk (failpoint
+  `service.patch_integrated`); **unwritten open patch forks** are ended when the inbox no longer names their tip and
+  left open while `patchAccept` holds patches. `TreesService::all()` was added (outside any slice's list).
+- **Code against docs/patches.md:** a patch writing a *new* name the rules make a group member landed as a plain file;
+  `plan` now refuses it `GroupMember` (held `unsupported`). Restore leaves nested locks out on both sides.
+- **Refuted (finding on `group_writes`):** the `Error::Exists` and `Error::IsADirectory` branches are not reachable
+  through any plan: `ApplyPlan` has no public constructor, and `plan` removes every held entry of another kind or not
+  wanted before the group is written, so `removed` always holds the path. They stay as invariant checks, untested.
+- **Left, not built:** the area-already-holds skip and the fold.rs replay probes still lack a test; `Waiting` patches
+  still land through live takes after the boot binds views; `--replace N` of a landed number is not refused by
+  `patch submit`; the patch's author is not in history (docs now say so); the library calls are not typestate-gated;
+  Apply holds bytes in memory; S3's FUSE acceptance (a kill with a view open, then a mount landing a patch) and S5's
+  Hermes `state.db` restore in `ci/` have no test; S1c's redundant boot `finish_integrations` is kept untested;
+  serve-git vs `patch submit` needs the owner's call (one-engine.md now says half delivered); OWNER-GUIDANCE
+  "Applies to" lines need the owner's say-so; the end-of-M6 full model sweep has not run.

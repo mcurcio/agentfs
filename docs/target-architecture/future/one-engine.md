@@ -189,7 +189,10 @@ and `restore` and `revert` on trees, a database group restored or reverted whole
 [recovery runbook](../../runbooks/recovery-and-undo.md)). Each patch and each revert is a keyed fork made at the
 commit it was written against, holding one Apply step, landed by the ordinary fork rules; a restore is one Apply step
 at the root's head. Not built: a patch writing a database group's member or a keyed path, `patchIntegrate = rebase`
-(a patch is one commit), and a restore inside a CSI fork claim ([nested forks](nested-forks.md)).
+(a patch is one commit), and a restore inside a CSI fork claim ([nested forks](nested-forks.md)). Half delivered:
+`serve-git` shows fetches no inbox, so `patch submit` against it needs `--on`, sees no queued number and cannot
+`--replace` or `--skip`; plain git works. Whether fetches show the inbox, or `patch submit` learns `serve-git`'s names,
+is the owner's call.
 
 **M7. The `agentfs` binary moves.** Built. The sidecar, the Docker examples and the CLI share one launcher, the
 binary's `init` and `mount`, on the tree engine; `agentfs trees` is gone ([tree views](../../trees.md#run-it)).
