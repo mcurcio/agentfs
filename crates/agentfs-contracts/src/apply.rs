@@ -1,6 +1,5 @@
-//! An integrator's change (docs/target-architecture/future/m6-patches-restore-revert.md
-//! until M6 lands; then docs/patches.md and docs/runbooks/recovery-and-undo.md):
-//! a restore, a revert or a patch, each one Apply step written for someone
+//! An integrator's change (docs/patches.md and
+//! docs/runbooks/recovery-and-undo.md): a restore, a revert or a patch, each one Apply step written for someone
 //! outside the mount. These are the values its plan, its step and its record
 //! name; the engine plans and writes them, the service decides where. The
 //! journal keeps its own record of a step (the engine's), never these.
@@ -54,8 +53,8 @@ pub enum ApplyEntry {
     Remove { path: TreeName },
     /// A database group whole, as `point`, a commit of the tree's line,
     /// holds it: every member at that point, members it lacks removed
-    /// (docs/trees.md, "Members and points"). Planned from slice S5 on; an
-    /// Apply step given one before then refuses it.
+    /// (docs/trees.md, "Members and points"). A restore or a revert that
+    /// touches a member plans its group whole as one.
     Group { group: TreeName, point: CommitId },
 }
 

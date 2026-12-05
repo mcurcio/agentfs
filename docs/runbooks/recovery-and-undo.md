@@ -115,7 +115,7 @@ Every check runs before anything is recorded, so a refusal changes nothing.
 | `the commit changes nothing to revert` | An event commit, or a landing that took nothing |
 | `nothing at <path> in the commit or at the head` | `git show --stat <commit>` |
 | `<path> is kept untracked by the operator's rules` | History holds no version of it |
-| `<path> is a database group's member, restored only with its group` | Section 8 |
+| `<path> is a database group's member, restored only with its group` | A file history keeps whole outside any database group: read it out by hand (section 8's reader) |
 | `the commit changes a nested repository's objects or locks at <path>: restore its directory instead` | Restore the repository's directory ([nested repositories](nested-repositories.md)) |
 | `revert refused: the take of <entry> into root keeps failing: ...` | The root's queue is failing ([recording failures](recording-failures.md)); a restore goes on and logs `tree TakeFailing` |
 
@@ -155,8 +155,24 @@ On a tree volume a database recorded as a group
 ([members and points](../trees.md#members-and-points)) is in history at
 each of its points: every member of the group (the database and its
 `-wal`, `-journal` and `-mj*` files) at one instant, in one commit.
-`restore` and `revert` refuse a group's member: read a point out with git
-and put it back through the mount.
+
+`restore` and `revert` write a group whole
+([the Apply step](../trees.md#the-apply-step)). A restore whose path is a
+member, or a directory holding one, writes every member of its group as
+`<commit>` holds them and removes each member `<commit>` lacks; a revert of
+a point puts back the group as the point's first parent held it, and lands
+or loses whole. The plan prints the group's database path once (`write
+state.db`). Stop the program that uses the database first (section 2), as
+for any restore:
+
+```sh
+agentfs --state "$STATE" restore state.db <commit>   # the group whole, as <commit> holds it
+```
+
+A step that finds a member still open for writing is refused (`tree volume
+is busy`): stop what holds it. The by-hand way below reads a point out of
+history with git alone, for a copy elsewhere or when the commands are not
+at hand.
 
 1. **Find the point.** Every point writes each member of its group, so the
    database's own entry changes at each one (`Point by <writer>`; a point
@@ -192,8 +208,8 @@ and put it back through the mount.
    one. The Hermes checks run this reader on every run
    (`tree_git_restore_group` in `ci/tree-git-test-lib.sh`).
 
-3. **Put it back.** Stop the program that uses the database. Through the
-   mount, remove the database's files, then copy the point's in, its
+3. **Put it back by hand** (or run `restore`, above). Stop the program
+   that uses the database. Through the mount, remove the database's files, then copy the point's in, its
    journals before the database, so no point between the copies holds the
    database without its journal:
 

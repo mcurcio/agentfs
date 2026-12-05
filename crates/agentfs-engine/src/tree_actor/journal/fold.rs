@@ -179,6 +179,13 @@ impl Folded {
                     self.groups.remove(&(tree, GroupKey(g.group.clone())));
                 }
             }
+            // A group it writes starts over, as at a point.
+            Change::Apply { tree, groups, .. } if !groups.is_empty() => {
+                let tree = tree.parse::<TreeId>()?;
+                for g in groups {
+                    self.groups.remove(&(tree, GroupKey(g.group.clone())));
+                }
+            }
             Change::Rename { .. }
             | Change::Unlink { .. }
             | Change::Take { .. }
@@ -440,6 +447,11 @@ impl Replay {
                 for (path, map) in files.zip(maps) {
                     let object = *t.names.get(path.as_str()).ok_or(Error::Format)?;
                     t.bytes.insert(object, map);
+                }
+                // A member's bytes are its file's, in the untracked area.
+                for member in change.point_members() {
+                    t.bytes
+                        .insert(member.object, FileMap::as_before(member.len));
                 }
             }
             Change::Rows => {}

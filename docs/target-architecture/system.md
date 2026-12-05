@@ -178,7 +178,6 @@ is built, the behaviour in the right column stands.
 | Slice | What stands until it is built |
 |---|---|
 | [Landing approvals and timing on trees](future/landing-approvals.md) | every landing is accepted when its queue takes it |
-| [Integrator patches, restore and revert on trees](future/m6-patches-restore-revert.md) | no source other than a fork's commits and syncs enters a queue |
 | [Large and binary files on trees](future/large-and-binary-files.md) | binary files beyond NUL bytes are not modelled |
 | [Space limits and history truncation](future/space-limits.md) | not modelled; [trees](domains/trees.md) §4 proposes a per-tree quota |
 

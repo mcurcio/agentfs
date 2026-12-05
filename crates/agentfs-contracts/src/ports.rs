@@ -207,7 +207,7 @@ pub trait ForkStore {
     fn drop_fork(&mut self, fork: ForkId) -> Result<(), StoreError>;
 }
 
-/// The Patches domain's row: `refs/agentfs/patches` (M6 slice S3).
+/// The Patches domain's row: `refs/agentfs/patches` (docs/patches.md).
 pub trait PatchStore {
     /// The row, as the journal leaves it; `None` before the first patch is
     /// judged.

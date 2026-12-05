@@ -384,3 +384,128 @@ fn a_revert_key_names_its_commit() {
         Err(RecoverError::Refused(_))
     ));
 }
+
+/// Member `path` of `session`'s tree written whole as `bytes` in its
+/// untracked area, with the calls a view reports around SQLite's, and
+/// synced: one point.
+fn put_member(session: &agentfs_engine::session::TreeSession, path: &str, bytes: &[u8]) {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let area = session.untracked_area().unwrap().path().to_owned();
+    let file_at = area.join(path);
+    let call = || {
+        session
+            .member(agentfs_engine::session::MemberAt::Name(path))
+            .unwrap()
+    };
+    let handle = if file_at.exists() {
+        call().opened().unwrap()
+    } else {
+        let me = std::fs::metadata(&area).unwrap();
+        let owner = agentfs_contracts::clients::FileOwner {
+            uid: me.uid(),
+            gid: me.gid(),
+        };
+        call().create(0o644, owner).unwrap().1
+    };
+    call().truncating(handle, 0).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_at)
+        .unwrap();
+    file.set_len(0).unwrap();
+    call().truncated(handle, 0).unwrap();
+    call().writing(handle, 0..bytes.len() as u64).unwrap();
+    file.write_all_at(bytes, 0).unwrap();
+    call().wrote(handle, false).unwrap();
+    call().synced(handle).unwrap();
+    call().closed(handle).unwrap();
+}
+
+/// `rows` more rows in the SQLite database at `file` (`journal_mode=DELETE`,
+/// one file): its bytes.
+fn sqlite(file: &std::path::Path, rows: usize) -> Vec<u8> {
+    let script = "import sqlite3, sys\n\
+        c = sqlite3.connect(sys.argv[1])\n\
+        c.execute('pragma journal_mode=delete')\n\
+        c.execute('create table if not exists t(x)')\n\
+        c.executemany('insert into t values(randomblob(2000))', [()] * int(sys.argv[2]))\n\
+        c.commit()\n\
+        c.close()\n";
+    let status = std::process::Command::new("python3")
+        .args(["-c", script])
+        .arg(file)
+        .arg(rows.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read(file).unwrap()
+}
+
+/// `restore . C` on a volume whose `state.db` is a database group writes
+/// the group whole as C holds it, beside a file: the root's untracked area
+/// holds C's database, which passes `integrity_check`, and the commit
+/// names the restore.
+#[test]
+fn restore_dot_restores_a_database_whole() {
+    let v = Volume::new();
+    std::fs::write(
+        v.dir().join("history.git/info/attributes"),
+        "*.db* agentfs.commit=fsync agentfs.group=sqlite\n",
+    )
+    .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = scratch.path().join("state.db");
+    let (c, first) = {
+        let mut domains = v.stage();
+        let binding = domains
+            .bind(
+                TreeId::Root,
+                label("agent"),
+                agentfs_contracts::clients::Access::ReadWrite,
+                agentfs_contracts::pod::PodContext::default(),
+            )
+            .unwrap();
+        let agent = domains.sessions().session(binding.session).unwrap();
+        let first = sqlite(&db, 10);
+        put_member(&agent, "state.db", &first);
+        save(&agent, "notes", b"before\n");
+        let c = v.head(&domains);
+        put_member(&agent, "state.db", &sqlite(&db, 100));
+        save(&agent, "notes", b"after\n");
+        assert_eq!(
+            domains.unstage(&[binding.client]),
+            agentfs_service::Unstaged::Draining
+        );
+        (c, first)
+    };
+    let mut domains = v.open();
+    let restored = domains
+        .restore(&integrator(), &label("operator"), &RestoreScope::Whole, c)
+        .unwrap();
+    let Restored::Recorded { commit, plan } = restored else {
+        panic!("{restored:?}");
+    };
+    assert_eq!(plan.entries().len(), 2, "{plan:?}");
+    assert_eq!(commit, v.head(&domains));
+    assert_eq!(read(&mut domains, "notes").unwrap(), b"before\n");
+    let session = writer(&mut domains, TreeId::Root, "look");
+    let area = session.untracked_area().unwrap().path().join("state.db");
+    let bytes = std::fs::read(&area).unwrap();
+    assert!(bytes == first, "the area holds C's database whole");
+    let check = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             print(c.execute('pragma integrity_check').fetchone()[0], \
+             c.execute('select count(*) from t').fetchone()[0])",
+        ])
+        .arg(&area)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "ok 10");
+    let log = git(v.dir(), &["log", "-1", "--format=%B", "refs/heads/root"]);
+    assert!(
+        log.contains(&format!("Agentfs-Source: restore {c} .")),
+        "{log}"
+    );
+}

@@ -1,5 +1,4 @@
-//! The Patches domain's contract (docs/target-architecture/future/m6-patches-restore-revert.md
-//! until slice S3 lands; then docs/patches.md): the queue's values, its row
+//! The Patches domain's contract (docs/patches.md): the queue's values, its row
 //! on `refs/agentfs/patches` and the events that move it. A patch is one
 //! commit in the volume's layout whose parent is on the root's line; it is
 //! taken as a keyed fork made at that parent, holding one Apply step, and

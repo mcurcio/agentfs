@@ -475,8 +475,8 @@ otherwise the branch is the start commit (or the upstream's head).
 
 A restore, a revert and a patch write their files in one step: an Apply step,
 `Change::Apply`, one journal record holding every entry (files, directories,
-removes; its bytes in pieces of at most 16 MiB, as a take's) and one history
-commit. The commit's subject is `Restore by <writer>` for a restore and
+removes, database groups; its bytes in pieces of at most 16 MiB, as a take's)
+and one history commit. The commit's subject is `Restore by <writer>` for a restore and
 `Apply by <writer>` for a revert or a patch, its cause `Direct`, and an
 `Agentfs-Source` trailer names what it applies (`restore <commit> <path>`,
 `revert <commit>`, `patch <n> <tip>`). An entry already as planned is skipped; a
@@ -486,7 +486,27 @@ plan is the commit's files under the path (removing what the commit lacks), and
 a revert's is the commit's change undone over its first parent. A revert of a
 path the crossing rules never carry whole (a nested repository's objects or
 locks) is refused, and so is a restore or a revert into a path the rules keep
-untracked, and an entry of a database group (groups are not built).
+untracked.
+
+A database group is written whole ([members and points](#members-and-points)).
+A restore whose path holds a member on either side, and a revert of a commit
+that changed one, plan the member's group as one entry at a point of the
+root's line: the restore's commit, or the reverted commit's first parent. The
+step writes every member as that point holds it, read back from its pieces,
+and removes each member the point lacks; the record lists them as a point
+lists its members, each whole. After the record each member is placed in the
+tree's untracked area, written aside and renamed into place, and the group's
+next point copies every member. As a take does, the step notes its groups
+under `<state>/untracked/.placing/` before its record and drops the note once
+they are placed, so the next open lays out a group a stop left unplaced from
+history (`tree TakeRelaid`); a failed placement is said (`tree
+ApplyAreaFailed`) and keeps the note. A group already as the point holds it
+(the same pieces and metadata) is skipped, and a group with a member open for
+writing refuses the step (`Busy`). On a revert's fork the group lands or loses
+whole, as any change of a group: it lands while the root's group is the one
+the reverted commit left, and loses whole, kept under its collision ref, once
+a later point changed it. A patch writes no group: a patch that changes a
+member is held (`unsupported`).
 
 ## Volume lifecycle
 

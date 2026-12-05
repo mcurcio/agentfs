@@ -1454,8 +1454,11 @@ impl Shape {
                 self.keys_of(object, &mut keys);
             }
             Change::Point { groups, .. } => self.point(groups, (step, at_ns), &mut keys),
-            Change::Apply { entries, .. } => {
-                self.apply_entries(entries, (step, at_ns), &mut keys)?
+            Change::Apply {
+                entries, groups, ..
+            } => {
+                self.apply_entries(entries, (step, at_ns), &mut keys)?;
+                self.point(groups, (step, at_ns), &mut keys);
             }
             Change::Save { .. } | Change::Fork { .. } | Change::Rows | Change::Drop { .. } => {}
         }

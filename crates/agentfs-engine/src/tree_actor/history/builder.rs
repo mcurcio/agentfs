@@ -43,9 +43,9 @@ use crate::tree_actor::journal::durable::{Durability, RecordNo};
 use crate::tree_actor::journal::readback::CallReader;
 use crate::tree_actor::journal::segment::{FramePos, Relocations, Segment};
 use crate::tree_actor::journal::{
-    ApplyRecord, At, Change, Entry, ForkStart, Frame, PagePiece, PointMember, PointerChange,
-    Record, RowRecord, SaveOutcome, Tail, TakeHead, TakeRecord, Target, chunk_map, chunk_maps,
-    frame_at, link_map, runs_from_frame, take_chunks,
+    ApplyRecord, At, Change, Entry, ForkStart, Frame, PagePiece, PointGroup, PointMember,
+    PointerChange, Record, RowRecord, SaveOutcome, Tail, TakeHead, TakeRecord, Target, chunk_map,
+    chunk_maps, frame_at, link_map, runs_from_frame, take_chunks,
 };
 use crate::tree_actor::pointers::Pointers;
 use crate::tree_actor::recording::file_map::{BaseFile, Source};
@@ -1352,11 +1352,26 @@ impl BuildState {
                 chunks,
                 action,
                 source,
+                groups,
             } => {
                 let id = tree.parse::<TreeId>()?;
                 let chunks = self.take_chunks(seq, *chunks)?;
-                let maps = chunk_maps(&chunks, lens, record.seq)?;
+                let mut maps = chunk_maps(&chunks, lens, record.seq)?;
+                let files_written = entries
+                    .iter()
+                    .filter(|e| matches!(e, ApplyRecord::File { .. }))
+                    .count();
+                // The files' bytes, then each group's members', whole.
+                if maps.len() < files_written {
+                    return Err(disagrees(seq));
+                }
+                let images = maps.split_off(files_written);
+                let members: Vec<&PointMember> = change.point_members().collect();
+                if images.len() != members.len() {
+                    return Err(disagrees(seq));
+                }
                 let t = self.tree_mut(id)?;
+                let before = members_before(t, groups, &members, event)?;
                 // Each file it removes ends its name before the shape
                 // forgets it; each file it saves over keeps its prior.
                 let mut removed = BTreeSet::new();
@@ -1416,6 +1431,7 @@ impl BuildState {
                     );
                     batch.files.insert((id, object));
                 }
+                members_after(t, (&members, images, before), (event, ctx), (id, batch))?;
                 let message = Message::Apply {
                     action,
                     by,
@@ -1425,6 +1441,7 @@ impl BuildState {
                 }
                 .render(ctx.identity)?;
                 head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
+                lay_members(self.tree_mut(id)?, change);
                 owner = true;
                 batch.moved.insert(id);
             }
@@ -1499,72 +1516,12 @@ impl BuildState {
                 }
                 let members: Vec<&PointMember> = change.point_members().collect();
                 let t = self.tree_mut(id)?;
-                let listed: BTreeMap<u64, &str> = members
-                    .iter()
-                    .map(|m| (m.object, m.path.as_str()))
-                    .collect();
-                let mut gone = Vec::new();
-                for g in groups {
-                    for (path, object) in t.shape.group_members(&g.group) {
-                        let identity = t.identity_of(object).ok_or(Error::Format)?;
-                        let history = t.namespace.get_mut(&identity).ok_or(Error::Format)?;
-                        match listed.get(&object) {
-                            Some(to) if *to == path => {}
-                            Some(to) => history.advance(event, Some((*to).to_owned()), None),
-                            None => {
-                                history.advance(event, None, None);
-                                gone.push(object);
-                            }
-                        }
-                    }
-                }
-                let priors: Vec<Option<Arc<TreeFile>>> = members
-                    .iter()
-                    .map(|m| t.files.get(&m.object).cloned())
-                    .collect();
+                let before = members_before(t, groups, &members, event)?;
                 let keys = t.shape.apply(change, event, at_ns)?;
-                for object in gone {
-                    t.files.remove(&object);
-                }
-                for ((member, map), before) in members.iter().zip(images).zip(&priors) {
-                    let form = t.form(member.object);
-                    let ranges = member_ranges(member);
-                    let (from, changed) = match before {
-                        Some(file) if !member.whole() => {
-                            (prior(form, file, false), Changed::Ranges(&ranges))
-                        }
-                        Some(file) => (prior(form, file, false), Changed::Unknown),
-                        None => {
-                            let identity = t.identity_of(member.object).ok_or(Error::Format)?;
-                            t.namespace
-                                .insert(identity, NameHistory::created(event, member.path.clone()));
-                            (Prior::Fresh, Changed::Unknown)
-                        }
-                    };
-                    let value = derive(ctx, form, event, from, &map, changed)?;
-                    t.files.insert(
-                        member.object,
-                        Arc::new(TreeFile {
-                            bytes: map.into(),
-                            value,
-                        }),
-                    );
-                    batch.files.insert((id, member.object));
-                }
+                members_after(t, (&members, images, before), (event, ctx), (id, batch))?;
                 let message = direct(Action::Point, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
-                // Laid out: a member's bytes are its pieces now, and its map
-                // keeps its length only, never a frame.
-                let t = self.tree_mut(id)?;
-                for member in change.point_members() {
-                    if let Some(file) = t.files.get(&member.object) {
-                        let laid = TreeFile {
-                            bytes: FileBytes::laid(member.len),
-                            value: file.value.clone(),
-                        };
-                        t.files.insert(member.object, Arc::new(laid));
-                    }
-                }
+                lay_members(self.tree_mut(id)?, change);
                 owner = true;
                 batch.moved.insert(id);
             }
@@ -2238,6 +2195,101 @@ fn point_images(members: &[PointMember], batches: &[Tail]) -> Result<Vec<FileMap
         return Err(Error::Format);
     }
     Ok(images)
+}
+
+/// What a point's or an Apply step's groups held before its shape moves:
+/// the members it ends, and each listed member's file, in list order.
+struct MembersBefore {
+    gone: Vec<u64>,
+    priors: Vec<Option<Arc<TreeFile>>>,
+}
+
+/// Before the shape of a step writing `groups` moves: each member of a
+/// listed group that `members` moves or ends advances its name history
+/// (moved there, or gone), and each listed member's file as it was.
+fn members_before(
+    t: &mut Tree,
+    groups: &[PointGroup],
+    members: &[&PointMember],
+    event: EventNumber,
+) -> Result<MembersBefore> {
+    let listed: BTreeMap<u64, &str> = members
+        .iter()
+        .map(|m| (m.object, m.path.as_str()))
+        .collect();
+    let mut gone = Vec::new();
+    for g in groups {
+        for (path, object) in t.shape.group_members(&g.group) {
+            let identity = t.identity_of(object).ok_or(Error::Format)?;
+            let history = t.namespace.get_mut(&identity).ok_or(Error::Format)?;
+            match listed.get(&object) {
+                Some(to) if *to == path => {}
+                Some(to) => history.advance(event, Some((*to).to_owned()), None),
+                None => {
+                    history.advance(event, None, None);
+                    gone.push(object);
+                }
+            }
+        }
+    }
+    let priors = members
+        .iter()
+        .map(|m| t.files.get(&m.object).cloned())
+        .collect();
+    Ok(MembersBefore { gone, priors })
+}
+
+/// After the shape of a step writing groups moved: each member it ended
+/// forgotten, and each listed member's value derived from its image (its
+/// copied ranges over its prior, or whole), a new one's name history
+/// begun.
+fn members_after(
+    t: &mut Tree,
+    (members, images, before): (&[&PointMember], Vec<FileMap>, MembersBefore),
+    (event, ctx): (EventNumber, &Context<'_>),
+    (id, batch): (TreeId, &mut Batch<'_>),
+) -> Result<()> {
+    for object in before.gone {
+        t.files.remove(&object);
+    }
+    for ((member, map), prior_file) in members.iter().zip(images).zip(&before.priors) {
+        let form = t.form(member.object);
+        let ranges = member_ranges(member);
+        let (from, changed) = match prior_file {
+            Some(file) if !member.whole() => (prior(form, file, false), Changed::Ranges(&ranges)),
+            Some(file) => (prior(form, file, false), Changed::Unknown),
+            None => {
+                let identity = t.identity_of(member.object).ok_or(Error::Format)?;
+                t.namespace
+                    .insert(identity, NameHistory::created(event, member.path.clone()));
+                (Prior::Fresh, Changed::Unknown)
+            }
+        };
+        let value = derive(ctx, form, event, from, &map, changed)?;
+        t.files.insert(
+            member.object,
+            Arc::new(TreeFile {
+                bytes: map.into(),
+                value,
+            }),
+        );
+        batch.files.insert((id, member.object));
+    }
+    Ok(())
+}
+
+/// Once committed, laid out: a member's bytes are its pieces now, and its
+/// map keeps its length only, never a frame.
+fn lay_members(t: &mut Tree, change: &Change) {
+    for member in change.point_members() {
+        if let Some(file) = t.files.get(&member.object) {
+            let laid = TreeFile {
+                bytes: FileBytes::laid(member.len),
+                value: file.value.clone(),
+            };
+            t.files.insert(member.object, Arc::new(laid));
+        }
+    }
 }
 
 /// A member's copied ranges as its store reads them.

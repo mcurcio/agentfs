@@ -16,4 +16,4 @@ workload's writes across pods.
 
 - Which referee decides a patch against a file a program has open.
 - How every pod sees the landed change at once.
-- Whether the same rules serve a fork's save and an integrator's patch: [M6: patches, restore and revert](m6-patches-restore-revert.md).
+- Whether the same rules serve a fork's save and an integrator's patch while a workload runs: at mount they do, a patch being a keyed fork made at its parent ([patches](../../patches.md)).

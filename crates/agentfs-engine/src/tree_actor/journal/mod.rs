@@ -354,6 +354,10 @@ pub(super) enum Change {
     /// one is keeps that object and identity, as a save; a new file is on
     /// `taken_number(Taken::File, step, i)` and a new directory on
     /// `taken_number(Taken::Dir, step, i)`, the `i`th of each it makes.
+    /// Each group in `groups` is written whole after the entries, as a
+    /// point lists it: every member's bytes whole, after the files' in the
+    /// same records, `lens` long each after theirs (docs/trees.md, "Members
+    /// and points").
     Apply {
         tree: String,
         entries: Vec<ApplyRecord>,
@@ -363,6 +367,8 @@ pub(super) enum Change {
         action: String,
         /// Its commit's `Agentfs-Source` trailer's value.
         source: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<PointGroup>,
     },
     /// Rows alone: no branch moves.
     Rows,
@@ -461,7 +467,9 @@ pub(in crate::tree_actor) struct AdoptedGroup {
 /// One group of a point: the group whose main path is `group`, its
 /// members' form (which a new member takes), and its members (each with
 /// its object, path, length and the ranges the copy holds, in the
-/// [`Entry::PointBytes`] records of `point`).
+/// [`Entry::PointBytes`] records of `point`). An Apply step's group holds
+/// each member whole, its bytes in the step's own records, and `point` is
+/// the step's number.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PointGroup {
     pub group: String,
@@ -471,10 +479,11 @@ pub(super) struct PointGroup {
 }
 
 impl Change {
-    /// Every member a point holds, of every group; none for another step.
+    /// Every member a point or an Apply step holds, of every group; none
+    /// for another step.
     pub(super) fn point_members(&self) -> impl Iterator<Item = &PointMember> {
         let groups: &[PointGroup] = match self {
-            Self::Point { groups, .. } => groups,
+            Self::Point { groups, .. } | Self::Apply { groups, .. } => groups,
             _ => &[],
         };
         groups.iter().flat_map(|g| g.members.iter())
