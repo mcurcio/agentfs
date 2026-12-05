@@ -289,8 +289,14 @@ reconcile ends the client).
    fetch off, `Fetch::Fetched` with the refs it moved, or `Fetch::Failed`
    with the line `tree PatchFetchFailed: remote=<r>: <why>`; the run goes
    on with what the inbox holds.
-3. `take_until_quiet()`. A failure here, or in step 1's finishing, is the
-   stop `failed`, recorded, and the run ends.
+3. `take_until_quiet()`, only when the run has patch work: an open fork
+   keyed `patch/<n>/<tip>` (step 4), or a first action of the walk (step 5)
+   other than done. A run with neither takes nothing, so a boot with an
+   empty inbox changes no view. A boot's run that has patch work takes on
+   its own thread, outside the take worker and any test's take gate
+   (`AGENTFS_TAKE_GATE`): a replay through that gate keeps the inbox empty.
+   A failure here, or in step 1's finishing, is the stop `failed`,
+   recorded, and the run ends.
 4. Each open fork the integrator keyed `patch/<n>/<tip>` (a kill's leftover)
    is finished from its key: its plan read from the inbox by the tip's id,
    whether or not `inbox/<n>` still names it, then `integrate`.

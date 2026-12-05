@@ -5,7 +5,8 @@
 //! harness runs as root, so it may give an entry any owner.
 //!
 //! The process is a failpoints build with `AGENTFS_TAKE_GATE` set: it takes
-//! nothing by itself. Each take runs at the trace's point and answers on a fifo,
+//! nothing by itself, and its inbox is empty, so the boot's patch run takes
+//! nothing either (docs/library/service.md). Each take runs at the trace's point and answers on a fifo,
 //! so a take crosses FUSE at that point and needs no poll. Cost: this replay never
 //! exercises automatic takes (R1); the mounted P1 and P2 cases cover those.
 

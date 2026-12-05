@@ -2,7 +2,8 @@
 //! docs/library/service.md): at a mount's or a host's boot, after the stage and
 //! before any view is bound, and for `patch apply` on a stopped volume. The
 //! inbox is fetched from the patch remote into `<state>/inbox.git`, the
-//! root's queue taken until quiet, then the Patches domain names each next
+//! root's queue taken until quiet when there is patch work (a run with
+//! none takes nothing), then the Patches domain names each next
 //! action: each patch it takes is an integrator's change on the keyed fork
 //! `patch/<n>/<tip>` made at the patch's parent ([`Domains::integrate`]),
 //! and each verdict is one row step on `refs/agentfs/patches`. The run
@@ -100,9 +101,10 @@ impl Domains {
     /// One run of the queue of the volume at `state` (the state area these
     /// domains opened: nothing ties the two) with `settings`, as the
     /// integrator `by`: [`Domains::finish_integrations`], the fetch, the
-    /// root's queue taken until quiet (a failing take stops the run,
-    /// `failed`), then each action the Patches domain names, each verdict
-    /// recorded before the next is asked.
+    /// root's queue taken until quiet when the run has patch work (a
+    /// failing take stops the run, `failed`; a run with none takes nothing),
+    /// then each action the Patches domain names, each verdict recorded
+    /// before the next is asked.
     ///
     /// # Errors
     ///
@@ -140,9 +142,16 @@ impl Domains {
             verdicts: Vec::new(),
             stopped: None,
         };
+        // A run with no patch work takes nothing: a boot with an empty inbox
+        // changes no view. Patches are planned against settled trees.
+        let idle = self.open_patch_forks(by).is_empty()
+            && matches!(run.run.clone().next_action(), Next::Done);
         let failed = finished
             .map_err(|e| format!("finishing an integration a kill left: {e}"))
             .and_then(|()| {
+                if idle {
+                    return Ok(());
+                }
                 self.take_until_quiet()
                     .map_err(|failing| format!("the root's queue: {failing}"))
             });
