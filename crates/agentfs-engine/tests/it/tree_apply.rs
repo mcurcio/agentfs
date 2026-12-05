@@ -907,6 +907,13 @@ fn a_group_restored_to_a_point_passes_integrity_check() {
         first.len()
     );
     assert_eq!(sqlite_check(&restored), ("ok".to_owned(), 10));
+    // History trails the call: the Apply step is built on the builder's
+    // thread, so the ref is read once `head` has waited for it.
+    let head = v.head();
+    assert_eq!(
+        git(dir.path(), &["rev-parse", "refs/heads/root"]),
+        head.to_string()
+    );
     let subject = git(dir.path(), &["log", "-1", "--format=%s", "refs/heads/root"]);
     assert!(subject.starts_with("Restore by "), "{subject}");
     // History's head holds the point's bytes: planned again, nothing.
