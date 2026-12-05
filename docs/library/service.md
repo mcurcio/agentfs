@@ -162,7 +162,9 @@ any view is bound.
   commit its start made leaving out lock files). A fork that took a sync of
   the root's later lines first is `IntegrateError::Moved { key }`: nothing
   is written and the fork is left open, because an Apply over the sync
-  would land over those lines. Then each integrator's client on the
+  would land over those lines. A key another launcher's fork holds is
+  `IntegrateError::KeyTaken { key }`, nothing written: the integrator's
+  keys are its own. Then each integrator's client on the
   fork is detached, the key is ended, the takes run until quiet again, and
   the outcome is read from history: `Landed { at }`, `Lost { kept, paths }`
   (kept under `refs/collisions/root/<kept>`), `Waiting { failing }` (its
@@ -306,7 +308,10 @@ reconcile ends the client).
    recorded, and the run ends.
 4. Each open fork the integrator keyed `patch/<n>/<tip>` (a kill's leftover)
    is finished from its key: its plan read from the inbox by the tip's id,
-   whether or not `inbox/<n>` still names it, then `integrate`. Then each
+   whether or not `inbox/<n>` still names it, then `integrate`; one that
+   holds no Apply yet has decided nothing, so it is ended unwritten when
+   `inbox/<n>` no longer names its tip, and left open while
+   `agentfs.patchAccept` is not `cleanMerge`. Then each
    ended or dropped fork so keyed whose verdict the row lacks (a kill after
    its landing, before the row step) is judged from its outcome: `Landed`
    is recorded landed, and `Lost` held `conflict` when the row holds no

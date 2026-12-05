@@ -608,6 +608,101 @@ fn a_patch_fork_that_took_a_sync_before_its_apply_is_held() {
     assert_ne!(phase, ForkPhase::Open);
 }
 
+/// A patch fork a kill left before its Apply has decided nothing: under
+/// `approval` it is left open and the patch held `not_judged`, nothing
+/// written; after the producer's `--replace 1` it is ended unwritten and
+/// the new tip lands, once.
+#[test]
+fn an_unwritten_patch_fork_yields_to_the_gate_and_to_a_replace() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let tip = patch(&inbox, heads[0], &[("a", PATCHED)], "first");
+    queue(&inbox, 1, tip);
+    v.fork_at(&fork_key(number(1), tip), heads[0]);
+    let approval = PatchSettings {
+        accept: PatchAccept::Approval,
+        ..no_fetch()
+    };
+    let gated = run(&v, &approval);
+    assert!(
+        matches!(
+            gated.verdicts.as_slice(),
+            [(
+                _,
+                Verdict::Held {
+                    reason: HoldReason::NotJudged,
+                    ..
+                }
+            )]
+        ),
+        "{gated:?}"
+    );
+    assert_eq!(root_file(&v, "a").unwrap(), A0);
+    let (_, phase) = v.open().keyed(&fork_key(number(1), tip)).unwrap();
+    assert_eq!(phase, ForkPhase::Open);
+
+    let replaced = patch(&inbox, heads[0], &[("a", b"a1\na2\na3\niac\n")], "again");
+    queue(&inbox, 1, replaced);
+    let run = run(&v, &no_fetch());
+    assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
+    assert_eq!(root_file(&v, "a").unwrap(), b"a1\na2\na3\niac\n");
+    assert_eq!(changes_of(&v, 1), 1);
+    let (_, phase) = v.open().keyed(&fork_key(number(1), tip)).unwrap();
+    assert_ne!(phase, ForkPhase::Open);
+}
+
+/// A row left stopped `failed` with nothing left to judge: a run that
+/// reaches its end with no stop clears it (`QueueCleared`), so the queue
+/// no longer counts as blocked.
+#[test]
+fn a_run_with_no_stop_clears_a_left_stop() {
+    use agentfs_contracts::ports::PatchStore as _;
+    let v = Volume::new();
+    v.written(&[("a", A0)]);
+    {
+        let domains = v.open();
+        let recording = std::sync::Arc::clone(domains.sessions().recording());
+        let mut store = agentfs_engine::store::TreeStore::new(recording);
+        let stop = QueueStop {
+            at: number(1),
+            reason: StopReason::Failed {
+                detail: "a full disk".to_owned(),
+            },
+        };
+        let row = agentfs_contracts::patches::PatchesRow {
+            stopped: Some(stop.clone()),
+            ..Default::default()
+        };
+        store
+            .record(
+                row,
+                &agentfs_contracts::patches::PatchesEvent::QueueStopped(stop),
+                &agentfs_contracts::audit::Principal::Agentfs,
+                &PodContext::default(),
+            )
+            .unwrap();
+        domains.sessions().recording().settle().unwrap();
+    }
+    assert!(
+        read_built(v.dir())
+            .unwrap()
+            .unwrap()
+            .value
+            .stopped
+            .is_some()
+    );
+    let run = run(&v, &no_fetch());
+    assert_eq!(run.stopped, None, "{run:?}");
+    assert!(!run.counts.blocked, "{run:?}");
+    assert_eq!(read_built(v.dir()).unwrap().unwrap().value.stopped, None);
+    let log = git(
+        v.dir(),
+        &["log", "-1", "--format=%s", "refs/agentfs/patches"],
+    );
+    assert!(log.contains("QueueCleared"), "{log}");
+}
+
 /// The inbox is fetched from the patch remote before the walk; an
 /// unreachable remote is `Fetch::Failed` and the run goes on with what the
 /// inbox holds.

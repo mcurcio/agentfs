@@ -266,4 +266,7 @@ pub enum PatchesEvent {
         verdict: Verdict,
     },
     QueueStopped(QueueStop),
+    /// A run reached its end with no stop while the row held one: the stop
+    /// is cleared.
+    QueueCleared,
 }

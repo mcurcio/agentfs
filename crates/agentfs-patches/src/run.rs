@@ -240,6 +240,14 @@ impl PatchRun {
         Some((self.row.clone(), PatchesEvent::QueueStopped(stop)))
     }
 
+    /// The row with its stop cleared and the event to record with it, for a
+    /// run that reached its end with no stop (`Next::Done`); `None` when
+    /// the row holds no stop (nothing to record).
+    pub fn cleared(&mut self) -> Option<(PatchesRow, PatchesEvent)> {
+        self.row.stopped.take()?;
+        Some((self.row.clone(), PatchesEvent::QueueCleared))
+    }
+
     /// The row as the run's verdicts leave it so far.
     pub fn row(&self) -> &PatchesRow {
         &self.row
@@ -809,6 +817,20 @@ mod tests {
             landed()
         });
         assert_eq!(now_clean, vec![take(1, 1), Next::Done]);
+    }
+
+    #[test]
+    fn cleared_clears_a_left_stop_once() {
+        let mut before = row(&[]);
+        before.stopped = Some(QueueStop {
+            at: number(1),
+            reason: StopReason::Gap,
+        });
+        let mut run = PatchRun::new(before, Vec::new(), PatchAccept::CleanMerge);
+        let (after, event) = run.cleared().unwrap();
+        assert_eq!(after.stopped, None);
+        assert_eq!(event, PatchesEvent::QueueCleared);
+        assert_eq!(run.cleared(), None, "nothing left to clear");
     }
 
     #[test]

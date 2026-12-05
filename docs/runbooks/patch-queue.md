@@ -132,7 +132,7 @@ unjudged.
 | Reason | Cause | Fix |
 |---|---|---|
 | `gap` | No `inbox/<n>`, while a higher number is queued | Fill it: `agentfs patch submit --volume $VOL --skip <n>` (or `--replace <n>` with the patch meant for it) |
-| `failed: <why>` | The run could not land what the volume held, or a patch's take failed (the reason follows) | Fix the cause the line names (a full disk, a broken store), then `patch apply`; a kill part way is finished by the next run |
+| `failed: <why>` | The run could not land what the volume held, or a patch's take failed (the reason follows) | Fix the cause the line names (a full disk, a broken store), then `patch apply`: a run that reaches its end clears the stop, and `agentfs.patch.blocked` reads 0; a kill part way is finished by the next run |
 | `the queue did not run: <why>` | The operator settings could not be read, or the row could not be recorded | Fix `$STATE/config` or the state area, then restart the volume |
 
 ## 6. Configuration

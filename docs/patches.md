@@ -93,8 +93,9 @@ Each patch is taken as a keyed fork of the root, `patch/<n>/<tip>`, made
 at its parent ([forks made at a commit](trees.md#forks-made-at-a-commit)).
 Its change is written there as one Apply step (`Apply by <writer>`,
 trailer `Agentfs-Source: patch <n> <tip>`;
-[the Apply step](trees.md#the-apply-step)), the writer being the patch's
-author. The fork then lands in the root by the fork rules: lines the
+[the Apply step](trees.md#the-apply-step)), the writer being the
+integrator's client `patches`. History does not copy the patch's author:
+it is the tip commit's, in `<state>/inbox.git` and on the patch remote. The fork then lands in the root by the fork rules: lines the
 workload changed since the parent are kept beside the patch's, and the
 same lines changed on both sides are a collision.
 
@@ -124,14 +125,19 @@ A run **stops** at a **gap** (a number missing below a higher queued one)
 or a **failure** (the queue could not land what the volume held, or a
 patch's take failed). The stop is recorded, the later patches stay
 queued, and the volume serves anyway. The next run starts over from 1 and
-passes each patch with a final verdict.
+passes each patch with a final verdict; one that reaches the end with no
+stop clears the recorded stop (`QueueCleared`), even with no patch left to
+judge.
 
 ## One change per patch, after any crash
 
 A patch's fork is keyed by its number and tip, and every record of the
 run is one journal step. A run killed part way leaves the fork open; the
 next run finishes it from its key, reading the patch by its tip whether or
-not `inbox/<n>` still names it, before anything else is judged. A run
+not `inbox/<n>` still names it, before anything else is judged; a fork
+killed before its change was written is ended instead when the producer
+has since replaced or skipped the patch, and waits while
+`agentfs.patchAccept` holds patches. A run
 killed after the fork landed and before its verdict was recorded leaves
 it ended; the next run records it landed from history first, so a moved
 ref meets a landed patch. So each patch lands once, whatever the crash.
@@ -147,7 +153,8 @@ ref meets a landed patch. So each patch lands once, whatever the crash.
   carries it to its remote as `refs/agentfs/<volume>/v0/rows/patches`, so
   a producer learns its verdicts there:
   `git fetch <remote> refs/agentfs/<volume>/v0/rows/patches` and
-  `git log FETCH_HEAD`, one `PatchJudged` or `QueueStopped` commit each.
+  `git log FETCH_HEAD`, one `PatchJudged`, `QueueStopped` or
+  `QueueCleared` commit each.
 - **The patch remote** is `agentfs.patchRemote`: a remote's name, or
   `none`. By default it is the only remote when exactly one is configured,
   else none: no fetch, while patches already in the inbox still land.

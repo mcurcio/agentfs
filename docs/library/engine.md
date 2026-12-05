@@ -708,8 +708,8 @@ ports over a served volume (`Arc<Recording>`): Trees' `ForkStore` (`load`,
 fork of the root at a commit of the root's line, and `on_line` says whether a
 commit is on it), Clients' `ClientStore`, Volume's `VolumeStore`, Patches'
 `PatchStore` (the queue's row on `refs/agentfs/patches`, one row step per
-`PatchJudged` or `QueueStopped`, the event's detail the number, tip and
-verdict or the stop as JSON) and `QueueFacts`. `patch_store::read_built(state)`
+`PatchJudged`, `QueueStopped` or `QueueCleared`, the event's detail the
+number, tip and verdict, the stop as JSON, or nothing) and `QueueFacts`. `patch_store::read_built(state)`
 reads that row as `history.git` built it, with no lock, as `patch status`
 does: `None` before any run, and it trails the journal while history lags. Each write is one journal step, the same commit point as a
 save: a fork's branch and its row are one record, or a row step holds rows

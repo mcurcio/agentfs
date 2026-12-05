@@ -17,8 +17,8 @@ use agentfs_contracts::audit::Principal;
 use agentfs_contracts::caps::IntegratorCap;
 use agentfs_contracts::name::{ClientLabel, ForkKey, VolumeName};
 use agentfs_contracts::patches::{
-    HoldReason, InboxPatch, PatchNumber, PatchesEvent, PatchesRow, QueueCounts, QueueStop,
-    StopReason, Verdict,
+    HoldReason, InboxPatch, PatchAccept, PatchNumber, PatchesEvent, PatchesRow, QueueCounts,
+    QueueStop, StopReason, Verdict,
 };
 use agentfs_contracts::ports::PatchStore as _;
 use agentfs_contracts::replication::{CommitId, Prefix};
@@ -192,6 +192,35 @@ impl Domains {
                 key: fork_key(number, tip),
                 author: patch.author.clone(),
             };
+            // A fork that holds no Apply has decided nothing: the producer's
+            // move of its ref, and the accept gate, win over finishing it.
+            if let Some((fork, _)) = self.keyed(&take.key) {
+                let unwritten = match recording.outcome(fork, base) {
+                    Ok(outcome) => outcome == ForkOutcome::Unwritten,
+                    Err(e) => {
+                        let detail = format!("reading patch {number}'s outcome: {e}");
+                        run.stop(&self.at, failed_at(number, detail))?;
+                        return Ok(run.finish(fetch, &patches));
+                    }
+                };
+                let queued = patches.iter().any(|p| p.number == number && p.tip == tip);
+                if unwritten && !queued {
+                    let ended = self
+                        .trees
+                        .get_mut()
+                        .end_keyed(&take.key, by.launch(), &self.at);
+                    self.dispatch();
+                    if let Err(e) = ended {
+                        let detail = format!("ending {}: {e}", take.key);
+                        run.stop(&self.at, failed_at(number, detail))?;
+                        return Ok(run.finish(fetch, &patches));
+                    }
+                    continue;
+                }
+                if unwritten && settings.accept != PatchAccept::CleanMerge {
+                    continue;
+                }
+            }
             match self.take(by, &inbox, &patch, &take) {
                 Ok(verdict) => run.judged(&self.at, number, tip, verdict)?,
                 Err(stop) => {
@@ -264,7 +293,10 @@ impl Domains {
                     run.stop(&self.at, stop)?;
                     break;
                 }
-                Next::Done => break,
+                Next::Done => {
+                    run.cleared(&self.at)?;
+                    break;
+                }
             }
         }
         Ok(run.finish(fetch, &patches))
@@ -337,8 +369,12 @@ impl Domains {
                 paths,
             }),
             Ok(Integrated::Unchanged) => Ok(Verdict::Skipped),
-            Ok(Integrated::Waiting { .. }) => Err(failed(format!(
+            Ok(Integrated::Waiting { failing: true }) => Err(failed(format!(
                 "patch {} is recorded and its landing waits on a failing take of the root",
+                take.number
+            ))),
+            Ok(Integrated::Waiting { failing: false }) => Err(failed(format!(
+                "patch {} is recorded and its landing is not decided yet",
                 take.number
             ))),
             Err(IntegrateError::NotOnLine(_)) => Ok(Verdict::Held {
@@ -386,6 +422,14 @@ impl Recorder {
         }
         report(&event);
         self.verdicts.push((number, verdict));
+        Ok(())
+    }
+
+    /// The row's stop cleared, for a run that reached its end with none.
+    fn cleared(&mut self, at: &agentfs_contracts::pod::PodContext) -> Result<(), ServiceError> {
+        if let Some((row, event)) = self.run.cleared() {
+            self.record(at, row, &event)?;
+        }
         Ok(())
     }
 
@@ -450,7 +494,7 @@ fn report(event: &PatchesEvent) {
                 eprintln!("tree PatchBlocked: patch={at} reason=failed: {detail}");
             }
         },
-        PatchesEvent::PatchJudged { .. } => {}
+        PatchesEvent::PatchJudged { .. } | PatchesEvent::QueueCleared => {}
     }
 }
 

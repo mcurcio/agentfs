@@ -158,7 +158,7 @@ it returns on the row `refs/agentfs/patches` (`PatchStore`).
 |---|---|
 | `PatchRun::new(row, inbox, accept)` | A run over the inbox's patches (`InboxPatch`, sorted by number) from the row as recorded (`PatchesRow`), under `agentfs.patchAccept` |
 | `next_action()` | The next action, in number order from 1: `Next::Take` (a patch to take as the keyed fork `fork_key(n, tip)`, `patch/<n>/<tip>`, at its parent), `Next::Decide` (a verdict with no fork: a duplicate, skipped, held for an unfit commit, waiting behind a held barrier, held `not_judged` under `approval` or `command`), `Next::Stop` (a gap) or `Next::Done`. A number whose row holds a final verdict for the tip the inbox holds now, or `landed` for any tip, is passed over |
-| `judged(n, tip, verdict)`, `stopped(stop)` | The row's next value and the event to record (`PatchJudged`, `QueueStopped`); `stopped` answers `None` when the row already holds that stop |
+| `judged(n, tip, verdict)`, `stopped(stop)`, `cleared()` | The row's next value and the event to record (`PatchJudged`, `QueueStopped`, `QueueCleared`); `judged` answers no row when the row already holds that verdict at that tip and no stop, `stopped` answers `None` when the row already holds that stop, and `cleared`, for a run that reached its end with no stop, `None` when the row holds no stop |
 | `counts(row, inbox)` | How the queue stands (`QueueCounts`: `queued`, `held`, `blocked`), which the patch gauges read |
 
 A verdict is final for its tip: landed, duplicate, skipped and held for any

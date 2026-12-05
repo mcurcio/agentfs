@@ -226,6 +226,37 @@ fn an_unwritten_revert_fork_that_took_a_sync_is_never_written() {
     assert_eq!(domains.finish_integrations(&integrator()).unwrap(), []);
 }
 
+/// A fork of another launcher under a revert's key is never read as the
+/// revert's: `revert C` is refused and writes nothing.
+#[test]
+fn a_revert_key_held_by_another_launcher_is_refused() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0), ("a", A1)]);
+    let c = heads[1];
+    let mut domains = v.open();
+    domains
+        .fork(
+            TreeId::Root,
+            Some(revert_key(c)),
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+        )
+        .unwrap();
+    let refused = domains
+        .revert(&integrator(), &label("operator"), c)
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            RecoverError::Integrate(agentfs_service::IntegrateError::KeyTaken { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(read(&mut domains, "a").unwrap(), A1);
+    assert_eq!(reverts_of(&v, c), 0);
+}
+
 /// A fork's save queued ahead of the restore lands first: the restore is
 /// planned against the root as it then is, and writes C at the path over
 /// it, with nothing left queued and no collision.

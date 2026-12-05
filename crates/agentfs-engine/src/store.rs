@@ -609,6 +609,7 @@ impl PatchStore for TreeStore {
         /// The kinds of the events on the patch queue's chain.
         const PATCH_JUDGED: &str = "PatchJudged";
         const QUEUE_STOPPED: &str = "QueueStopped";
+        const QUEUE_CLEARED: &str = "QueueCleared";
         let damaged = |e: serde_json::Error| StoreError::Damaged(format!("the patches event: {e}"));
         let event = match event {
             PatchesEvent::PatchJudged {
@@ -622,6 +623,7 @@ impl PatchStore for TreeStore {
             PatchesEvent::QueueStopped(stop) => {
                 (QUEUE_STOPPED, serde_json::to_string(stop).map_err(damaged)?)
             }
+            PatchesEvent::QueueCleared => (QUEUE_CLEARED, String::new()),
         };
         self.write_row(Chain::Patches, row, event, by, Some(at))
     }

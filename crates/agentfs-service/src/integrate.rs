@@ -77,6 +77,10 @@ pub enum IntegrateError {
          nothing was written"
     )]
     Moved { key: ForkKey },
+    /// Another launcher's fork holds `key`: the integrator's keys
+    /// (`revert/...`, `patch/...`) are its own, and nothing is written.
+    #[error("the fork key {key} is another launcher's")]
+    KeyTaken { key: ForkKey },
     /// The root's queue was failing before anything was recorded.
     #[error(transparent)]
     TakeFailing(#[from] TakeFailing),
@@ -100,7 +104,9 @@ impl Domains {
     /// only while the fork stands at its start (`Recording::at_start`):
     /// one that moved, a sync of the root taken in, is
     /// [`IntegrateError::Moved`], nothing written and the fork left open.
-    /// Then the client detached, the key ended (the fork drops at the next
+    /// A key another launcher's fork holds is
+    /// [`IntegrateError::KeyTaken`], nothing written. Then the client
+    /// detached, the key ended (the fork drops at the next
     /// settle), the root's queue taken until quiet again, and the outcome
     /// read. A key whose fork has ended answers that fork's outcome and
     /// records nothing; an ended fork that holds no Apply answers
@@ -123,6 +129,12 @@ impl Domains {
     ) -> Result<Integrated, IntegrateError> {
         self.take_until_quiet()?;
         let recording = self.recording();
+        let integrator = by.launch().launcher();
+        if let Some(facts) = self.trees.get_mut().keyed(&key)
+            && facts.created_by != *integrator
+        {
+            return Err(IntegrateError::KeyTaken { key });
+        }
         let fork = match self.keyed(&key) {
             Some((fork, ForkPhase::Ended | ForkPhase::Dropped)) => {
                 return Ok(answer(recording.outcome(fork, base)?));
