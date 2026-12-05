@@ -31,7 +31,9 @@ symbolic links under `files/` and directories under `dirs/`; modes and
 owners come from the parent.
 
 The volume fetches its inbox into `<state>/inbox.git`, a bare repository
-that shares `history.git`'s objects and never writes it.
+that shares `history.git`'s objects and never writes it. A producer can
+also push there directly, through
+[`agentfs serve-git`](#serving-the-queue-over-git).
 
 ## Submitting
 
@@ -144,6 +146,49 @@ patch lands once, whatever the crash.
   `none`. By default it is the only remote when exactly one is configured,
   else none: no fetch, while patches already in the inbox still land.
 
+## Serving the queue over git
+
+`agentfs --state STATE serve-git --listen HOST:PORT` makes the volume its
+own patch source: a git server over smart HTTP (`git http-backend`) for
+any producer that speaks git. It runs beside the served volume, takes no
+lock and never writes `history.git`.
+
+- **Fetches** read `history.git` and list only the root's branch,
+  `refs/heads/root`, and the queue's row, `refs/agentfs/patches`. That
+  hides names, not objects: a pusher can fetch an object whose id it knows
+  (git-config(1) `transfer.hideRefs`).
+- **Pushes** go into `<state>/inbox.git`. Its `pre-receive` hook judges
+  the whole push before git keeps any of it: every update must be a create
+  of `refs/agentfs/<volume>/v0/inbox/<n>`, or a move of one whose patch has
+  not landed, by a pusher with the `offer` right (and `barrier` to offer a
+  barrier or replace one), whose tip reads as a patch: one parent, at most
+  4096 paths, only `files/` and `dirs/` entries. Otherwise nothing is kept
+  and git shows the pusher why (`agentfs: push refused: patch 0000000001:
+  merge_commit: a patch has one parent`). A delete or any other ref is
+  refused.
+- **Nothing lands on a push.** An admitted patch waits in the inbox for
+  the next run: `agentfs patch apply`, or the next boot.
+- **Pushers** are the operator settings' `[agentfsPusher "<name>"]`
+  sections, read at every request ([configuration](configuration.md)):
+  HTTP Basic with the pusher's name and token, or a bearer token.
+- It refuses to start (exit 1) while `agentfs.patchRemote` names a
+  remote, as it does by default when exactly one remote is configured: set
+  it to `none`. A recording state area is refused too.
+
+```sh
+git fetch http://iac:$TOKEN@host:8080/ refs/heads/root
+git push http://iac:$TOKEN@host:8080/ HEAD:refs/agentfs/demo/v0/inbox/0000000001
+agentfs patch submit --volume demo --remote http://iac:$TOKEN@host:8080/ \
+  --on FETCH_HEAD --put config/app.yaml=./app.yaml
+```
+
+`patch submit` against `serve-git` needs `--on`: a fetch lists the root as
+`refs/heads/root`, not `refs/agentfs/<volume>/v0/root`. A fetch does not
+list the inbox either, so `patch submit` sees no queued number: it pushes
+to `0000000001`, which the lease refuses once that number is taken, and
+`--replace N` and `--skip N` find nothing to replace. Push those with
+plain git.
+
 ## Telemetry
 
 On a tree volume the gauges `agentfs.patch.queue_depth`,
@@ -160,29 +205,17 @@ remote=<r>: <why>`, on stderr. See [telemetry](telemetry.md).
 - `agentfs.patchAccept` builds only `cleanMerge`. Approvals and the
   `patch-accept` command are not built: under them every patch is held
   `not_judged`, and the key is logged as not built at boot.
-- No merge driver runs; `agentfs.patchIntegrate`, notices
-  (`agentfs.patchNotify*`) and `[agentfsPusher]` are not built on tree
-  volumes.
-- The volume's history is not served over git as a patch source yet.
+- No merge driver runs; `agentfs.patchIntegrate` and notices
+  (`agentfs.patchNotify*`) are not built on tree volumes.
+- `serve-git` is plain HTTP, one volume per process, and the CSI driver
+  runs none.
 
 ## Recording state areas
 
 The recording engine's state areas, which no launcher runs, keep their own
 queue, on the volume's branch with `applied/<n>` refs and a status ref:
 `agentfs serve-history` lands it at its start with nothing attached. The
-`patch` commands work on tree volumes only.
-
-### Serving the queue over git
-
-`agentfs serve-git` makes a recording state area's history repository a
-patch source: a git server over smart HTTP (`git http-backend`) for any
-producer that speaks git. It refuses to start while `agentfs.patchRemote`
-names a remote. Every request authenticates as a pusher of
-`[agentfsPusher "<name>"]` ([configuration](configuration.md)), whose
-rights (`offer`, `approve`, `barrier`) say what it may write. Only the
-branch and the queue's refs are listed to clients; that hides names, not
-objects. A push is admitted before git keeps it, and on arrival the queue
-is judged, never landed ([runbook](runbooks/patch-queue.md#8-recording-state-areas)).
+`patch` commands and `serve-git` work on tree volumes only.
 
 ### Checkpoints
 

@@ -12,10 +12,6 @@
 //! - **receive_fork**: a fork of this local-only volume publishes into its
 //!   history through the daemon that holds its lock
 //!   ([`crate::fork_cmd::serve_receive`], F8 S3).
-//! - **judge**: a push arrived at `agentfs serve-git`
-//!   ([`crate::recording_patches::serve_judge`], bead agentfs-mia.9): the
-//!   queue is judged and the integrator notified; nothing lands.
-//!
 //! - **checkpoint**: `agentfs checkpoint` while a daemon holds the volume
 //!   ([`crate::checkpoint_cmd::serve`], bead agentfs-mia.6): the service's
 //!   commit loop cuts it ([`ServiceHandle::checkpoint`]).
@@ -37,7 +33,6 @@ use agentfs_core::service::{PushNowError, PushNowReport, RemoteResult, ServiceHa
 use agentfs_core::volume::StateDir;
 
 use crate::control::{self, ClientError, Op, PushReply, RemoteReply, Reply, Request};
-pub use crate::recording_patches::Applier;
 use crate::{EXIT_LOCKED, describe};
 
 /// The shortest and longest wait a push request may ask for.
@@ -52,17 +47,15 @@ pub const CONTROL_GRACE: Duration = Duration::from_secs(5);
 
 /// The control socket's handler for a daemon of the state area `state`
 /// whose service is `service`. `misconfigured` lists the remotes the
-/// settings refused, with why; `applier` is what a judge is judged with.
+/// settings refused, with why.
 pub fn handler(
     state: StateDir,
     service: ServiceHandle,
     misconfigured: Vec<(String, String)>,
-    applier: Applier,
 ) -> control::Handler {
     Arc::new(move |request: Request, peer| match request.op {
         Op::Push => serve_push(&service, &misconfigured, &request),
         Op::ReceiveFork => crate::fork_cmd::serve_receive(&state, &request),
-        Op::Judge => crate::recording_patches::serve_judge(&state, &applier),
         Op::Checkpoint => crate::checkpoint_cmd::serve(&service, &request, peer),
     })
 }
@@ -243,7 +236,7 @@ pub fn client(state: &StateDir, remotes: &[String], timeout: Duration) -> Option
             eprintln!("error: {message}");
             ExitCode::from(EXIT_LOCKED)
         }
-        Reply::Received { .. } | Reply::Judged { .. } | Reply::Checkpoint { .. } => {
+        Reply::Received { .. } | Reply::Checkpoint { .. } => {
             eprintln!("push failed: the daemon answered another request's reply");
             ExitCode::FAILURE
         }

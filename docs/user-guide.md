@@ -177,10 +177,10 @@ same way: one side's bytes, never a mix.
 | Operator | Get a database back | `git show` of each member of a point, then copy them in through a view | The copies are new saves; nothing in history is removed | Built, manual ([recovery runbook](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume), [nested repositories](runbooks/nested-repositories.md)) |
 | iac or another producer | Queue a patch | `agentfs patch submit --volume V ...` in the producer's repository | Pushes one commit in the volume's layout to the next `inbox/<n>`; the volume's next start lands it as a fork made at its parent, keeping the agent's own edits, or holds it whole | Built ([patches](patches.md)) |
 | Operator | Run or read the patch queue | `agentfs --state S patch apply` on a stopped volume; `agentfs --state S patch status` | Runs the queue as a start does (exit 1 when a patch is held or the run stopped, 75 while held); reads the verdicts with no lock | Built ([runbook](runbooks/patch-queue.md)) |
+| Operator | Serve the volume as its own patch source | `agentfs --state S serve-git --listen HOST:PORT` beside the served volume | Producers fetch the root's branch and push patches over git's smart HTTP, as `[agentfsPusher]` pushers; each push is admitted whole into the inbox or refused, and lands at the next run | Built ([serving the queue over git](patches.md#serving-the-queue-over-git)) |
 | Library integrator | Run a volume in your own program | the crate `agentfs`: `agentfs::service` (`init`, `Domains::stage`, `bind`, `fork`, `end_keyed`, `observe_takes`) | The same volume the binary runs, with its domains, take worker and mirrors | Built ([library](library/agentfs.md), [service](library/service.md)) |
 
-What M6 builds next, serving a volume's history over git as a patch source
-and database groups' restores, is in
+What M6 builds next, database groups' restores, is in
 [M6: patches, restore and revert](target-architecture/future/m6-patches-restore-revert.md).
 
 ## What is not built yet
@@ -188,8 +188,7 @@ and database groups' restores, is in
 On tree volumes, these are not built. Each configured setting for one is
 logged at every boot and counted by `agentfs.not_built`.
 
-- Serving the volume's history over git as a patch source, and restoring a
-  database group whole (M6). Landing approvals and the `patch-accept`
+- Restoring a database group whole (M6). Landing approvals and the `patch-accept`
   command (`agentfs.patchAccept` other than `cleanMerge`), merge drivers
   and patch notices.
 - Alarms for pushes, liveness and wider telemetry (M5).

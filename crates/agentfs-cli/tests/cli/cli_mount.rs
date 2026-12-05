@@ -307,7 +307,6 @@ fn recording_commands_refuse_a_tree_volume() {
             "front",
             &["front", "--history-service", "127.0.0.1:1", s(&b), s(&m)],
         ),
-        ("serve-git", &["serve-git"]),
         ("push", &["push"]),
         ("checkpoint", &["checkpoint"]),
         ("run", &["run"]),

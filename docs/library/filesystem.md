@@ -481,7 +481,7 @@ and `restore` and `revert` refuse a recording state area, naming the
 | `front` | Recording engine. A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service. No launcher starts it |
 | `run` | Recording engine. Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
 | `serve-history` | Recording engine. The history service of a volume, for fronts on the same node |
-| `serve-git` | Recording engine. Serves the volume's history repository over git's smart HTTP as the patch source. Takes no lock |
+| `serve-git` | Serves a tree volume over git's smart HTTP as its patch source: fetches from `history.git`, pushes into `inbox.git` ([patches](../patches.md#serving-the-queue-over-git)). Takes no lock |
 | `record` | Recording engine. Records the given paths of a backing tree directly, with no mount, through the same recorder. A path in the fsync class records its whole group atomically |
 | `flush` | Recording engine. Commits every recorded change now |
 | `push` | Recording engine. Pushes once to every remote (or those named with `--remote`). With a daemon running, asks it over the control socket |
@@ -503,7 +503,7 @@ Nested commands:
 | `lfs` | `fetch`, `prune` |
 | `fork` | `create`, `finish`, `status`, `abandon`, `list`, `deliver`; `end` (tree volumes) |
 | `start` | `accept` |
-| `serve-git` | `admit` and `arrived`, the git hooks, hidden from help |
+| `serve-git` | `admit`, the `pre-receive` hook, hidden from help |
 
 A finished fork is read-only: `run` and `record` refuse it; its
 front mounts read-only.
@@ -536,8 +536,15 @@ Details worth knowing before you script them:
   a patch or stopped; 75 while anything holds the volume. `patch status
   [--json]` reads the queue with no lock (`queue_status`). `patch submit`
   drives the producer's `git` ([submitting](../patches.md#submitting)).
-  The recording engine's queue, which `serve-history` and `serve-git` still
-  run, is in `recording_patches.rs`.
+  The recording engine's queue, which `serve-history` still runs, is in
+  `recording_patches.rs`.
+- `serve-git --listen HOST:PORT` refuses to start (exit 1) for a recording
+  state area or while `agentfs.patchRemote` names a remote. Its
+  `pre-receive` hook reads each pushed tip with the engine's one reader of
+  a patch, `InboxRepo::read_patch` ([engine](engine.md)), over the push's
+  quarantined objects, and the queue's row with `patch_store::read_built`:
+  it admits or refuses the whole push, writes no ref of its own and never
+  writes `history.git`.
 - `lfs fetch` takes no state-area lock, holds the cache lock shared, and exits
   1 unless every object is cached afterwards. `lfs prune` takes the cache lock
   exclusive and exits 75 while a queue run or a fetch holds it.
@@ -600,12 +607,9 @@ KiB, read within 10 s.
 |---|---|---|
 | `push` | `remotes` (optional), `timeout_ms` (optional) | `pushed` |
 | `receive_fork` | `path`: a finished fork's state area | `received` |
-| `apply` | none | `attached`: the queue judged, not applied, since this daemon holds the volume |
 | `checkpoint` | `message` (optional) | `checkpoint` (`change` and `marker`, both `null` when nothing is new) |
-| `judge` | none | `judged`: the queue judged and the integrator notified; nothing landed |
 
-A reply is `{"pushed":{...}}`, `{"received":{...}}`,
-`{"attached":{...}}`, `{"checkpoint":{...}}`, `{"judged":{...}}`,
+A reply is `{"pushed":{...}}`, `{"received":{...}}`, `{"checkpoint":{...}}`,
 `{"refused":{"kind":...,"message":...,"hint":...}}`, `{"busy":"..."}` or
 `{"error":"..."}`.
 

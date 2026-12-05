@@ -1,14 +1,17 @@
 //! The `agentfs` command.
 //!
-//! `init`, `mount`, `fork end`, `verify`, `restore`, `revert` and `patch`
-//! run the tree engine ([`launcher`], docs/trees.md): `init` creates or finds a
+//! `init`, `mount`, `fork end`, `verify`, `restore`, `revert`, `patch` and
+//! `serve-git` run the tree engine ([`launcher`], docs/trees.md): `init` creates or finds a
 //! volume, `mount` serves its root (and optionally a fork) as tree views
 //! until SIGINT, SIGTERM, its command's exit or an unmount, `fork end` ends a
 //! keyed fork, `verify` checks the saves history flagged unverified again
 //! (its exit status: `launcher/verify.rs`), and `restore` and `revert` write
 //! content from history back into a stopped volume ([`recovery`]), and
 //! `patch` submits a patch, runs the queue on a stopped volume or shows it
-//! ([`patch_cmd`]). `probe` reports
+//! ([`patch_cmd`]), and `serve-git` serves the volume over git's smart HTTP
+//! as its patch source: fetches from its history, pushes into its inbox,
+//! each push admitted whole or refused by its `pre-receive` hook
+//! ([`serve_git`]); it takes no lock. `probe` reports
 //! whether a mount point holds a live agentfs mount, for Kubernetes probes;
 //! `mount --on-stale-mount recover` makes a sidecar restarted after a crash
 //! mount over the stale mount its predecessor left, and `hold` makes it wait
@@ -40,10 +43,6 @@
 //! on record and `fork list` lists the published changes on a fork remote
 //! ([`fork_cmd`]). A finished fork is read-only: `run` and `record` refuse
 //! it.
-//!
-//! `serve-git` serves the volume's history repository to pushers over
-//! git's smart HTTP, as the volume's patch source ([`serve_git`], bead
-//! agentfs-mia.9): it takes no lock, and its hooks judge each push.
 //!
 //! `start accept --tip OID` accepts a tip of the branch a volume started
 //! from, clearing the start-branch alarm ([`start_cmd`]); it
@@ -204,18 +203,17 @@ enum Command {
         #[arg(long)]
         workload_attached: bool,
     },
-    /// Serve the volume's history repository to pushers over git's smart
-    /// HTTP as its patch source, until SIGINT or SIGTERM: pushers push
-    /// patches and approvals by their rights (`[agentfsPusher "<name>"]`); each push is
-    /// admitted whole or refused, then judged and notified, never landed.
-    /// Needs agentfs.patchRemote = none. Takes no lock.
+    /// Serve a tree volume over git's smart HTTP as its patch source, until
+    /// SIGINT or SIGTERM: fetches see the root's branch and the patch
+    /// queue's row; pushers (`[agentfsPusher "<name>"]`) push patches into
+    /// the inbox, each push admitted whole or refused, never landed (the
+    /// next patch run lands it). Needs agentfs.patchRemote = none. Takes no
+    /// lock.
     ServeGit {
         /// Where to listen: HOST:PORT (port 0 picks one; the address is
         /// printed). Required.
         #[arg(long, value_name = "ADDR")]
         listen: Option<String>,
-        #[command(flatten)]
-        pod: Pod,
         #[command(subcommand)]
         hook: Option<ServeGitHook>,
     },
@@ -311,15 +309,12 @@ enum Command {
     },
 }
 
-/// `serve-git`'s git hooks, run by `git receive-pack` (bead agentfs-mia.9).
+/// `serve-git`'s git hook, run by `git receive-pack` in the inbox.
 #[derive(Subcommand)]
 enum ServeGitHook {
     /// `pre-receive`: admit the whole push, or refuse it.
     #[command(hide = true)]
     Admit,
-    /// `post-receive`: judge the queue and notify; never land.
-    #[command(hide = true)]
-    Arrived,
 }
 
 /// Being a front of a history service.
@@ -594,17 +589,16 @@ fn real_main() -> Result<ExitCode> {
                 workload_attached,
             );
         }
-        Command::ServeGit { listen, pod, hook } => {
+        Command::ServeGit { listen, hook } => {
             return match hook {
                 None => {
-                    // Optional for clap only: the hooks run without it.
+                    // Optional for clap only: the hook runs without it.
                     let Some(listen) = listen else {
                         bail!("serve-git needs --listen ADDR (HOST:PORT)");
                     };
-                    serve_git::serve(&state, &listen, &pod, serve_git::SHUTDOWN_GRACE)
+                    serve_git::serve(&cli.state, &listen, serve_git::SHUTDOWN_GRACE)
                 }
-                Some(ServeGitHook::Admit) => serve_git::admit_hook(&state),
-                Some(ServeGitHook::Arrived) => serve_git::arrived_hook(&state, &pod),
+                Some(ServeGitHook::Admit) => serve_git::admit_hook(&cli.state),
             };
         }
         Command::Push {
@@ -677,8 +671,8 @@ fn real_main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert` and
-/// `patch` (the tree engine's) take `--state` only:
+/// `init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert`,
+/// `patch` and `serve-git` (the tree engine's) take `--state` only:
 /// a given `--root` (or `AGENTFS_ROOT`) or a non-zero `--wait-lock` is
 /// refused, so an old manifest fails loudly.
 fn tree_command_flags(cli: &Cli) -> Result<(), &'static str> {
@@ -691,23 +685,24 @@ fn tree_command_flags(cli: &Cli) -> Result<(), &'static str> {
             | Command::Restore(_)
             | Command::Revert(_)
             | Command::Patch { .. }
+            | Command::ServeGit { .. }
             | Command::Fork {
                 command: fork_cmd::ForkCommand::End(_)
             }
     );
     if tree && (cli.root.is_some() || !cli.wait_lock.is_zero()) {
         return Err(
-            "init, mount, host, fork end, verify, restore, revert and patch take --state only: a \
-             tree volume has no backing tree (--root, AGENTFS_ROOT), and a busy state area exits \
-             75",
+            "init, mount, host, fork end, verify, restore, revert, patch and serve-git take \
+             --state only: a tree volume has no backing tree (--root, AGENTFS_ROOT), and a busy \
+             state area exits 75",
         );
     }
     Ok(())
 }
 
 /// The name of a command that runs the recording engine only, as
-/// [`refuse_tree_volume`] says it; `None` for the tree engine's commands,
-/// `probe` and `serve-git`'s hooks. Every command is listed: a new one must
+/// [`refuse_tree_volume`] says it; `None` for the tree engine's commands
+/// and `probe`. Every command is listed: a new one must
 /// say which engine it runs.
 fn recording_command(command: &Command) -> Option<&'static str> {
     match command {
@@ -718,13 +713,12 @@ fn recording_command(command: &Command) -> Option<&'static str> {
         | Command::Restore(_)
         | Command::Revert(_)
         | Command::Patch { .. }
+        | Command::ServeGit { .. }
         | Command::Probe { .. } => None,
         Command::Fork {
             command: fork_cmd::ForkCommand::End(_),
         } => None,
         Command::Fork { .. } => Some("fork"),
-        Command::ServeGit { hook: Some(_), .. } => None,
-        Command::ServeGit { hook: None, .. } => Some("serve-git"),
         Command::Status(_) => Some("status"),
         Command::Flush(_) => Some("flush"),
         Command::Record { .. } => Some("record"),
@@ -1061,17 +1055,11 @@ fn run(
     let settings = committer.history().settings().clone();
     let pushers = push::open_all(state, &settings, events.clone(), session.telemetry())?;
     let names: Vec<String> = pushers.iter().map(|p| p.name().to_owned()).collect();
-    let applier = recording_patches::Applier::new(&committer, events.clone(), session.telemetry());
     let service = Service::start(committer, pushers, events).context("starting the service")?;
     // `agentfs push` asks it to push now.
     let control = start_control(
         state,
-        push_now::handler(
-            state.clone(),
-            service.handle(),
-            misconfigured(&settings),
-            applier,
-        ),
+        push_now::handler(state.clone(), service.handle(), misconfigured(&settings)),
     );
     eprintln!(
         "running volume {} ({} uncommitted record(s) recovered; remotes: {}); \

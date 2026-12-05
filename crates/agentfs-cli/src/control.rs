@@ -16,24 +16,18 @@
 //!   optional), or `{"v":1,"op":"receive_fork","path":...}` (a finished
 //!   fork's state area, F8 S3), or `{"v":1,"op":"checkpoint",
 //!   "message":...}` (`agentfs checkpoint`, `message` optional; bead
-//!   agentfs-mia.6), or `{"v":1,"op":"judge"}` (a push arrived at
-//!   `agentfs serve-git`, bead agentfs-mia.9), at most [`MAX_REQUEST`]
-//!   bytes, read within
+//!   agentfs-mia.6), at most [`MAX_REQUEST`] bytes, read within
 //!   [`READ_TIMEOUT`];
 //! - reply: `{"pushed":{...}}` (a push), `{"received":{"change":...}}` (a fork received into this
 //!   local-only volume's history), `{"checkpoint":{"change":...,"marker":...}}` (both `null`: nothing
-//!   new), `{"judged":{"verdicts":[[n,{...}],...]}}` (a judge: the
-//!   queue was judged and the integrator notified, nothing landed),
-//!   `{"refused":{"kind":...,"message":...,"hint":...}}`,
+//!   new), `{"refused":{"kind":...,"message":...,"hint":...}}`,
 //!   `{"busy":"..."}` or `{"error":"..."}`.
 //!
 //! Requests run beside each other. `push` was added to v1 with optional
 //! fields only: a daemon from before it answers `{"error":"malformed
 //! request: unknown variant ..."}`, and `agentfs push` then falls back to
 //! pushing directly (which the lock refuses with exit 75). `checkpoint` was
-//! added the same way, for `agentfs checkpoint`, and
-//! `judge`, for `serve-git`'s arrival hook (an older daemon's answer leaves
-//! the arrival to be judged at the next run).
+//! added the same way, for `agentfs checkpoint`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
@@ -67,10 +61,6 @@ pub enum Op {
     /// `agentfs checkpoint` (bead agentfs-mia.6): every daemon serves it,
     /// beside the others; its commit loop cuts it.
     Checkpoint,
-    /// A push arrived at `agentfs serve-git` (bead agentfs-mia.9): every
-    /// daemon serves it, beside the others, by judging the queue and
-    /// notifying; nothing lands.
-    Judge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,18 +109,6 @@ impl Request {
 }
 
 impl Request {
-    /// A judge request: what `serve-git`'s arrival hook sends.
-    pub fn judge() -> Self {
-        Self {
-            v: PROTOCOL_VERSION,
-            op: Op::Judge,
-            path: None,
-            remotes: Vec::new(),
-            timeout_ms: None,
-            message: None,
-        }
-    }
-
     /// A checkpoint request with `message` (the default when `None`).
     pub fn checkpoint(message: Option<String>) -> Self {
         Self {
@@ -189,10 +167,6 @@ pub enum Reply {
     Checkpoint {
         change: Option<String>,
         marker: Option<String>,
-    },
-    /// A judge: the patches judged, by inbox number; nothing landed.
-    Judged {
-        verdicts: Vec<(u64, agentfs_core::patch::Verdict)>,
     },
     Refused {
         kind: String,
@@ -546,20 +520,10 @@ mod tests {
         );
     }
 
-    /// Bead agentfs-mia.9: `judge` round-trips.
+    /// `judge` is no request: a daemon answers it as malformed.
     #[test]
-    fn judge_requests_round_trip() {
-        let judge = Request::judge();
-        let json = serde_json::to_string(&judge).unwrap();
-        assert_eq!(json, r#"{"v":1,"op":"judge"}"#);
-        let bare: Request = serde_json::from_str(&json).unwrap();
-        assert_eq!(bare, judge);
-        let judged = Reply::Judged {
-            verdicts: vec![(2, agentfs_core::patch::Verdict::Ready)],
-        };
-        let json = serde_json::to_string(&judged).unwrap();
-        assert_eq!(json, r#"{"judged":{"verdicts":[[2,{"kind":"ready"}]]}}"#);
-        assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), judged);
+    fn judge_is_no_request() {
+        assert!(serde_json::from_str::<Request>(r#"{"v":1,"op":"judge"}"#).is_err());
     }
 
     #[test]

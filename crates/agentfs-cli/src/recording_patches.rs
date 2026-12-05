@@ -1,10 +1,8 @@
-//! The recording engine's patch queue, as its daemons still run it until
-//! `serve-git` moves to tree volumes and the recording engine is deleted
-//! (docs/target-architecture/future/one-engine.md): `serve-history`'s patch
-//! phase at its start ([`queue_at_start`]) and the queue judged when a push
-//! arrives at `serve-git` ([`serve_judge`] under a daemon, [`judge`] under
-//! the lock; bead agentfs-mia.9). No command reaches it: `agentfs patch`
-//! runs on tree volumes only (`crate::patch_cmd`).
+//! The recording engine's patch queue, as `serve-history` still runs it at
+//! its start ([`queue_at_start`]) until the recording engine is deleted
+//! (docs/target-architecture/future/one-engine.md). No other command
+//! reaches it: `agentfs patch` and `agentfs serve-git` run on tree volumes
+//! only (`crate::patch_cmd`, `crate::serve_git`).
 //!
 //! - With nothing attached a start fetches and applies the queue; with a
 //!   workload attached it only judges it ([`Queue::judge`]).
@@ -34,13 +32,12 @@ use agentfs_core::telemetry::Telemetry;
 use agentfs_core::volume::{Committer, Recorder, StateDir};
 use agentfs_os::confined::Dir;
 
-use crate::control::Reply;
 use crate::{current_gid, current_uid};
 
 /// A verdict as the queue's lines print it: its label
 /// (`held`, `waiting`, `awaiting`, `not judged`) and what follows the
 /// patch's number.
-pub(crate) fn verdict_parts(verdict: &Verdict) -> (&'static str, String) {
+fn verdict_parts(verdict: &Verdict) -> (&'static str, String) {
     match verdict {
         Verdict::Held {
             reason, message, ..
@@ -63,27 +60,20 @@ pub(crate) fn verdict_parts(verdict: &Verdict) -> (&'static str, String) {
     }
 }
 
-/// What a daemon judges the queue with (bead agentfs-mia.9): its alarms,
-/// its telemetry and its committer identity, which signs the status.
-#[derive(Clone)]
-pub struct Applier {
+/// What a start judges the queue with: its alarms, its telemetry and its
+/// committer identity, which signs the status.
+struct Applier {
     events: Events,
     telemetry: Telemetry,
     committer: Identity,
 }
 
 impl Applier {
-    pub fn new(committer: &Committer, events: Events, telemetry: &Telemetry) -> Self {
-        Self::with_identity(committer.committer_identity(), events, telemetry)
-    }
-
-    /// With no volume open (`serve-git`'s arrival hook under the lock):
-    /// the committer identity rendered from the settings.
-    pub fn with_identity(committer: Identity, events: Events, telemetry: &Telemetry) -> Self {
+    fn new(committer: &Committer, events: Events, telemetry: &Telemetry) -> Self {
         Self {
             events,
             telemetry: telemetry.clone(),
-            committer,
+            committer: committer.committer_identity(),
         }
     }
 }
@@ -91,30 +81,11 @@ impl Applier {
 /// One judging at a time: they write one status ref and one cursor.
 static APPLYING: Mutex<()> = Mutex::new(());
 
-/// The control socket's `judge` (bead agentfs-mia.9): [`judge`].
-pub fn serve_judge(state: &StateDir, applier: &Applier) -> Reply {
-    match judge(state, applier) {
-        Ok(verdicts) => Reply::Judged { verdicts },
-        Err(e) => Reply::Error(format!("judging the patch queue: {e:#}")),
-    }
-}
-
-/// A push arrived at `serve-git` (bead agentfs-mia.9): the queue as it is
-/// is judged ([`Queue::judge`], no fetch: serve-git is the patch source)
-/// and the integrator notified. Nothing lands. Run by
-/// a daemon, or by the arrival hook holding the state-area lock.
-pub(crate) fn judge(state: &StateDir, applier: &Applier) -> Result<Vec<(u64, Verdict)>> {
-    let _one = APPLYING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    judge_and_tell(state, applier, false)
-}
-
-/// Fetches (when `fetch`), judges and notifies.
-fn judge_and_tell(state: &StateDir, applier: &Applier, fetch: bool) -> Result<Vec<(u64, Verdict)>> {
+/// Fetches, judges and notifies.
+fn judge_and_tell(state: &StateDir, applier: &Applier) -> Result<Vec<(u64, Verdict)>> {
     let settings = Settings::load(&state.git())
         .with_context(|| format!("reading {}", state.git().display()))?;
-    let fetched = fetch_queue(state, &settings, &applier.events, fetch);
+    let fetched = fetch_queue(state, &settings, &applier.events);
     // Opened after the fetch, so it sees the objects it brought.
     let history = History::open(&state.git())
         .with_context(|| format!("opening {}", state.root().display()))?;
@@ -186,7 +157,7 @@ pub fn queue_at_start(
         let _one = APPLYING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        judge_and_tell(state, &applier, true)
+        judge_and_tell(state, &applier)
     };
     if let Err(e) = &judged {
         eprintln!("patches: judging the queue: {e:#}");
@@ -249,18 +220,12 @@ fn apply_queue(
     Ok(report)
 }
 
-/// Fetches the inbox from the patch remote, best effort, unless `fetch`
-/// is false, there is no patch remote, or `agentfs.patchFetchTimeout` is
-/// 0; a failure is alarmed (`PatchFetchFailed`) and the queue runs with
+/// Fetches the inbox from the patch remote, best effort, unless there is
+/// no patch remote or `agentfs.patchFetchTimeout` is 0; a failure is alarmed (`PatchFetchFailed`) and the queue runs with
 /// what it has.
-fn fetch_queue(
-    state: &StateDir,
-    settings: &Settings,
-    events: &Events,
-    fetch: bool,
-) -> Option<FetchOutcome> {
+fn fetch_queue(state: &StateDir, settings: &Settings, events: &Events) -> Option<FetchOutcome> {
     let remote = settings.patch_remote()?;
-    if !fetch || settings.patch_fetch_timeout.is_zero() {
+    if settings.patch_fetch_timeout.is_zero() {
         return None;
     }
     let outcome = fetch_inbox(
@@ -291,7 +256,7 @@ fn apply_queue_inner(
     telemetry: &Telemetry,
     events: &Events,
 ) -> Result<QueueReport> {
-    let fetched = fetch_queue(state, settings, events, true);
+    let fetched = fetch_queue(state, settings, events);
     let tree = Dir::open(root).with_context(|| format!("opening {}", root.display()))?;
     let objects = Fetcher::new(state, settings).context("opening the LFS cache")?;
     let integrator = integrate::integrator(settings.patch_integrate, &state.git());

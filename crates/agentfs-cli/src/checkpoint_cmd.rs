@@ -120,7 +120,7 @@ fn client(state: &StateDir, message: Option<String>) -> Option<ExitCode> {
             eprintln!("error: {message}");
             ExitCode::from(EXIT_LOCKED)
         }
-        Reply::Pushed(_) | Reply::Received { .. } | Reply::Judged { .. } => {
+        Reply::Pushed(_) | Reply::Received { .. } => {
             eprintln!("checkpoint failed: the daemon answered another request's reply");
             ExitCode::FAILURE
         }

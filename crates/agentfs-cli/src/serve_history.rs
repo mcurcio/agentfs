@@ -108,7 +108,6 @@ pub(crate) fn serve(
     );
     let pushers = push::open_all(state, &settings, events.clone(), session.telemetry())?;
     let names: Vec<String> = pushers.iter().map(|p| p.name().to_owned()).collect();
-    let applier = recording_patches::Applier::new(&committer, events.clone(), session.telemetry());
     let service = Service::start(committer, pushers, events).context("starting the service")?;
     let server =
         match HistoryServer::start(&address, recorder, state, &settings, session.telemetry()) {
@@ -123,12 +122,7 @@ pub(crate) fn serve(
     // `agentfs push` asks it to push now.
     let control = start_control(
         state,
-        push_now::handler(
-            state.clone(),
-            service.handle(),
-            misconfigured(&settings),
-            applier,
-        ),
+        push_now::handler(state.clone(), service.handle(), misconfigured(&settings)),
     );
     let address_file = state.history_dir().join(ADDRESS_FILE);
     if let Err(e) = std::fs::create_dir_all(state.history_dir())
