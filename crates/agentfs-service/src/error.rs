@@ -6,6 +6,7 @@
 use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::trees::TreeError;
 use agentfs_contracts::volume::VolumeError;
+use agentfs_engine::inbox::InboxError;
 use agentfs_engine::operator_settings::SettingsError;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,10 +23,20 @@ pub enum ServiceError {
     Forks(StoreError),
     #[error("reading the clients' rows: {0}")]
     Clients(StoreError),
+    /// [`crate::Domains::run_patches`]: the patch queue's row not read or
+    /// not recorded.
+    #[error("the patch queue's row: {0}")]
+    Patches(StoreError),
+    /// [`crate::Domains::run_patches`]: the inbox not made or not read.
+    #[error(transparent)]
+    Inbox(#[from] InboxError),
     /// [`crate::end_fork`]'s refusal: `KeyUnknown`, ...
     #[error(transparent)]
     Fork(TreeError),
     /// [`crate::Domains::stage`] could not start a mirror's thread.
     #[error("starting a mirror's thread: {0}")]
     MirrorThread(#[source] std::io::Error),
+    /// [`crate::Domains::stage`] could not start the take worker's thread.
+    #[error("starting the take worker's thread: {0}")]
+    TakeThread(#[source] std::io::Error),
 }

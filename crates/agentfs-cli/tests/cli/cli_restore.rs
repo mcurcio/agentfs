@@ -1,14 +1,224 @@
-//! `agentfs restore` and `agentfs revert` with no history service running:
-//! direct mode, writing the backing tree.
+//! `agentfs restore` and `agentfs revert` on a tree volume
+//! (docs/runbooks/recovery-and-undo.md): each a thin call of the service on
+//! a stopped volume. Its volume is shared with `cli_mount`'s boot test. The tree is written through the library between
+//! commands (a staged volume's bound client, as a view writes it); what the
+//! commands record is read from the volume's `history.git`. No FUSE.
+//!
+//! The killed revert needs the `failpoints` feature: `cargo nextest run -p
+//! agentfs-cli --features failpoints --test cli cli_restore::`.
 
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
 
-struct Volume {
-    dir: tempfile::TempDir,
+use agentfs_contracts::TreeId;
+use agentfs_contracts::caps::{LaunchCap, LaunchScope, Minter};
+use agentfs_contracts::clients::{Access, FileOwner};
+use agentfs_contracts::meta::{Attrs, Perm};
+use agentfs_contracts::name::{ClientLabel, LauncherId};
+use agentfs_contracts::pod::PodContext;
+use agentfs_engine::operator_settings::OperatorSettings;
+use agentfs_engine::session::TreeSession;
+use agentfs_engine::tree_actor::Recording;
+use agentfs_service::{Domains, Launcher, Unstaged};
+
+pub(crate) const A0: &str = "a1\na2\na3\na4\n";
+/// The commit a revert undoes: line 2 changed.
+pub(crate) const A1: &str = "a1\nA2\na3\na4\n";
+/// The agent's later line: line 4.
+pub(crate) const LATER: &str = "a1\nA2\na3\nA4\n";
+/// `LATER` with line 2 reverted.
+pub(crate) const REVERTED: &str = "a1\na2\na3\nA4\n";
+
+/// A tree volume made by `agentfs init`, in its own directory.
+pub(crate) struct Volume {
+    pub(crate) dir: tempfile::TempDir,
+}
+
+impl Volume {
+    pub(crate) fn new() -> Self {
+        let v = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let out = v.run(&["init", "--volume", "notes"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        v
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    /// The binary on this volume, its environment cleared of agentfs's and
+    /// OTLP's variables.
+    pub(crate) fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentfs"));
+        for (name, _) in std::env::vars_os() {
+            let n = name.to_string_lossy();
+            if n.starts_with("OTEL_") || n.starts_with("AGENTFS_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.arg("--state").arg(self.state());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    /// The binary run with `args` and the failpoints `spec` until it dies,
+    /// returned once every process it started has exited too. A killed
+    /// command's git children share the volume's lease and die of their
+    /// parent's death (`PR_SET_PDEATHSIG`, docs/library/core.md, "Locks
+    /// and sockets"), but after it: until they have, the lease is held and
+    /// the next command is rightly refused as busy (exit 75). The test
+    /// process is a child subreaper (`PR_SET_CHILD_SUBREAPER`), so they
+    /// become its children when the command dies, and the command runs in
+    /// a process group of its own, so they are waited for by that group:
+    /// the wait ends at their exit, with no other child of the test reaped.
+    #[cfg(feature = "failpoints")]
+    pub(crate) fn killed(&self, spec: &str, args: &[&str]) -> Output {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl with integer arguments only.
+        let set = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        let child = self
+            .command()
+            .env(agentfs_failpoints::ENV_VAR, spec)
+            .args(args)
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = child.id() as libc::pid_t;
+        let out = child.wait_with_output().unwrap();
+        loop {
+            // SAFETY: waitpid of this process's children in `group`.
+            if unsafe { libc::waitpid(-group, std::ptr::null_mut(), 0) } == -1 {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => {}
+                    Some(libc::ECHILD) => break,
+                    _ => panic!("waitpid: {e}"),
+                }
+            }
+        }
+        out
+    }
+
+    /// Each `(path, content)` saved whole on the root by the agent's client
+    /// of a staged volume, in order, then the stop's drain and every record
+    /// built: the root's head after each save.
+    pub(crate) fn written(&self, saves: &[(&str, &str)]) -> Vec<String> {
+        let settings = OperatorSettings::read(&self.state()).unwrap();
+        let mut domains = Domains::stage(&self.state(), launcher(), &settings).unwrap();
+        let binding = domains
+            .bind(
+                TreeId::Root,
+                ClientLabel::parse("agent").unwrap(),
+                Access::ReadWrite,
+                PodContext::default(),
+            )
+            .unwrap();
+        let agent = domains.sessions().session(binding.session).unwrap();
+        let heads = saves
+            .iter()
+            .map(|(path, content)| {
+                save(&agent, path, content.as_bytes());
+                domains
+                    .sessions()
+                    .recording()
+                    .head_commit(TreeId::Root)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(domains.unstage(&[binding.client]), Unstaged::Draining);
+        // Every save built into `history.git`, so the commands find the
+        // refs as they leave them.
+        domains.sessions().recording().settle().unwrap();
+        heads
+    }
+
+    /// `git` in the volume's store; its stdout, trimmed.
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .env("GIT_DIR", self.state().join("history.git"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// The content of the top-level file `name` at the root's head, read
+    /// from the store's layout (`files/<fan-out>/<name>`, docs/trees.md);
+    /// `None` when the head has no such file.
+    pub(crate) fn at_head(&self, name: &str) -> Option<String> {
+        let listed = self.git(&["ls-tree", "-r", "--name-only", "refs/heads/root", "files"]);
+        let path = listed
+            .lines()
+            .find(|path| path.rsplit('/').next() == Some(name))?;
+        let out = Command::new("git")
+            .env("GIT_DIR", self.state().join("history.git"))
+            .args(["show", &format!("refs/heads/root:{path}")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        Some(String::from_utf8(out.stdout).unwrap())
+    }
+
+    fn head(&self) -> String {
+        self.git(&["rev-parse", "refs/heads/root"])
+    }
+
+    /// Every ref and the commit it names: what a command that records
+    /// nothing leaves as it was.
+    fn refs(&self) -> String {
+        self.git(&["for-each-ref", "--format=%(refname) %(objectname)"])
+    }
+
+    /// The commits of the whole store whose `Agentfs-Source` is a revert of
+    /// `commit`.
+    pub(crate) fn reverts_of(&self, commit: &str) -> usize {
+        self.git(&["log", "--all", "--format=%B"])
+            .matches(&format!("Agentfs-Source: revert {commit}"))
+            .count()
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test is its own composition root"
+)]
+fn launcher() -> Launcher {
+    let minter = Minter::new();
+    let cap = LaunchCap::mint(
+        &minter,
+        LauncherId::parse("cli").unwrap(),
+        LaunchScope::Root,
+    );
+    Launcher::new(minter, cap, PodContext::default())
+}
+
+/// `path` written whole as `bytes` and closed.
+fn save(session: &TreeSession, path: &str, bytes: &[u8]) {
+    let file = Attrs {
+        perm: Perm::from_mode(0o644),
+        owner: FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    let handle = {
+        let mut guard = session.lock().unwrap();
+        let handle = guard.write_open(path, Some(file)).unwrap();
+        guard.truncate(handle, 0).unwrap();
+        guard.write(handle, 0, bytes, false).unwrap();
+        handle
+    };
+    session.close(handle).unwrap();
 }
 
 fn stdout(out: &Output) -> String {
@@ -19,640 +229,225 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-impl Volume {
-    fn new() -> Self {
-        let v = Self {
-            dir: tempfile::tempdir().unwrap(),
-        };
-        fs::create_dir_all(v.tree()).unwrap();
-        fs::create_dir_all(v.dir.path().join("home")).unwrap();
-        agentfs_core::volume::init_with(
-            &agentfs_core::volume::StateDir::new(v.state()),
-            "demo",
-            None,
-            None,
-        )
-        .unwrap();
-        v.config("agentfs.commitWindow", "10ms");
-        v
-    }
-
-    fn state(&self) -> PathBuf {
-        self.dir.path().join("state")
-    }
-
-    fn tree(&self) -> PathBuf {
-        self.dir.path().join("tree")
-    }
-
-    fn t(&self, rel: &str) -> PathBuf {
-        self.tree().join(rel)
-    }
-
-    fn config(&self, key: &str, value: &str) {
-        git2::Config::open(&self.state().join("git/config"))
-            .unwrap()
-            .set_str(key, value)
-            .unwrap();
-    }
-
-    fn command(&self) -> Command {
-        let home = self.dir.path().join("home");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentfs"));
-        for (name, _) in std::env::vars_os() {
-            let n = name.to_string_lossy();
-            if n.starts_with("OTEL_") || n.starts_with("AGENTFS_") {
-                cmd.env_remove(name);
-            }
-        }
-        cmd.arg("--state")
-            .arg(self.state())
-            .env("AGENTFS_REPLICA", "test-0")
-            .env("HOME", &home)
-            .env("GIT_CONFIG_NOSYSTEM", "1");
-        cmd
-    }
-
-    /// Runs with `--state` only.
-    fn raw(&self, args: &[&str]) -> Output {
-        self.command().args(args).output().unwrap()
-    }
-
-    /// Runs with `--state` and `--root`.
-    fn run(&self, args: &[&str]) -> Output {
-        self.command()
-            .arg("--root")
-            .arg(self.tree())
-            .args(args)
-            .output()
-            .unwrap()
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert!(
-            out.status.success(),
-            "{args:?}: {}{}",
-            stdout(&out),
-            stderr(&out)
-        );
-        stdout(&out)
-    }
-
-    /// Runs and expects exit status 1 with `needle` on stderr.
-    fn refused(&self, args: &[&str], needle: &str) -> String {
-        let out = self.run(args);
-        let err = stderr(&out);
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "{args:?}: {}{err}",
-            stdout(&out)
-        );
-        assert!(err.contains(needle), "{args:?}: {needle:?} not in {err}");
-        err
-    }
-
-    fn write(&self, rel: &str, content: &str) {
-        let p = self.t(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, content).unwrap();
-    }
-
-    fn record(&self, paths: &[&str]) {
-        let mut args = vec!["record"];
-        args.extend_from_slice(paths);
-        self.ok(&args);
-    }
-
-    fn repo(&self) -> git2::Repository {
-        git2::Repository::open_bare(self.state().join("git")).unwrap()
-    }
-
-    fn head(&self) -> git2::Oid {
-        self.repo()
-            .refname_to_id("refs/heads/agentfs/demo")
-            .unwrap()
-    }
-
-    fn message(&self, id: git2::Oid) -> String {
-        self.repo()
-            .find_commit(id)
-            .unwrap()
-            .message()
-            .unwrap()
-            .to_owned()
-    }
-
-    fn read(&self, rel: &str) -> String {
-        fs::read_to_string(self.t(rel)).unwrap()
-    }
-
-    /// The branch head's tree: path to content (symlinks as `-> target`,
-    /// executables with `*`).
-    fn history(&self) -> Vec<(String, String)> {
-        let repo = self.repo();
-        let commit = repo.find_commit(self.head()).unwrap();
-        let mut out = Vec::new();
-        commit
-            .tree()
-            .unwrap()
-            .walk(git2::TreeWalkMode::PreOrder, |root, e| {
-                if e.kind() == Some(git2::ObjectType::Blob) {
-                    let blob = repo.find_blob(e.id()).unwrap();
-                    let content = String::from_utf8_lossy(blob.content()).into_owned();
-                    let shown = match e.filemode() {
-                        0o120000 => format!("-> {content}"),
-                        0o100755 => format!("{content}*"),
-                        _ => content,
-                    };
-                    out.push((format!("{root}{}", e.name().unwrap()), shown));
-                }
-                git2::TreeWalkResult::Ok
-            })
-            .unwrap();
-        out
-    }
-}
-
-fn h(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    items
-        .iter()
-        .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
-        .collect()
-}
-
-fn uid() -> u32 {
-    fs::metadata("/proc/self").unwrap().uid()
-}
-
-#[test]
-fn restore_files_directories_symlinks_and_modes() {
-    let v = Volume::new();
-    v.write("a.txt", "one");
-    v.write("d/x", "x1");
-    v.write("d/sub/y", "y1");
-    fs::set_permissions(v.t("d/sub/y"), fs::Permissions::from_mode(0o755)).unwrap();
-    symlink("a.txt", v.t("link")).unwrap();
-    v.record(&["a.txt", "d/x", "d/sub/y", "link"]);
-    let c1 = v.head().to_string();
-
-    v.write("a.txt", "two");
-    v.write("d/x", "x2");
-    v.write("d/new", "n");
-    fs::remove_file(v.t("d/sub/y")).unwrap();
-    fs::remove_file(v.t("link")).unwrap();
-    symlink("d/x", v.t("link")).unwrap();
-    v.record(&["a.txt", "d/x", "d/new", "d/sub/y", "link"]);
-    let c2 = v.head();
-
-    // A file. The plan is listed; one commit with the trailers, authored
-    // by the user who ran it.
-    let out = v.ok(&["restore", "a.txt", &c1]);
-    assert!(out.contains("  write a.txt\n"), "{out}");
+fn ok(out: &Output) -> String {
     assert!(
-        out.contains("restored 1 path(s), removed 0: commit "),
-        "{out}"
+        out.status.success(),
+        "{:?}: {}{}",
+        out.status,
+        stdout(out),
+        stderr(out)
     );
-    assert_eq!(v.read("a.txt"), "one");
-    let head = v.head();
-    let repo = v.repo();
-    let commit = repo.find_commit(head).unwrap();
-    assert_eq!(commit.parent_id(0).unwrap(), c2, "one commit");
-    assert_eq!(commit.author().name().unwrap(), format!("uid-{}", uid()));
-    let message = v.message(head);
-    assert!(message.starts_with("restore a.txt from "), "{message}");
-    assert!(message.contains("Agentfs-Trigger: restore\n"), "{message}");
-    assert!(
-        message.contains(&format!("Agentfs-Restore: {c1}\n")),
-        "{message}"
-    );
-    assert!(
-        message.contains(&format!("Agentfs-Uid: {}\n", uid())),
-        "{message}"
-    );
-    assert!(out.contains(&head.to_string()), "{out}");
-
-    // A directory: rewritten, recreated (with its exec bit) and removed.
-    let out = v.ok(&["restore", "d", &c1]);
-    assert!(out.contains("remove d/new"), "{out}");
-    assert_eq!(v.read("d/x"), "x1");
-    assert!(!v.t("d/new").exists());
-    assert_eq!(
-        fs::metadata(v.t("d/sub/y")).unwrap().mode() & 0o111,
-        0o111,
-        "exec bit restored"
-    );
-    // A symlink.
-    v.ok(&["restore", "link", &c1]);
-    assert_eq!(fs::read_link(v.t("link")).unwrap(), Path::new("a.txt"));
-    assert_eq!(
-        v.history(),
-        h(&[
-            ("a.txt", "one"),
-            ("d/sub/y", "y1*"),
-            ("d/x", "x1"),
-            ("link", "-> a.txt")
-        ])
-    );
-    // The whole tree, back to v2 (by revision syntax), then a re-run.
-    v.ok(&["restore", ".", "HEAD~3"]);
-    assert_eq!(v.read("a.txt"), "two");
-    assert!(!v.t("d/sub").exists(), "emptied directory pruned");
-    let out = v.ok(&["restore", ".", &c2.to_string()]);
-    assert!(out.contains("already matches"), "{out}");
-
-    // An exec bit alone.
-    fs::set_permissions(v.t("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
-    v.record(&["a.txt"]);
-    let ino = fs::metadata(v.t("a.txt")).unwrap().ino();
-    let out = v.ok(&["restore", "a.txt", "HEAD~1"]);
-    assert!(out.contains("  mode a.txt"), "{out}");
-    assert_eq!(fs::metadata(v.t("a.txt")).unwrap().mode() & 0o777, 0o644);
-    assert_eq!(fs::metadata(v.t("a.txt")).unwrap().ino(), ino);
+    stdout(out)
 }
 
 #[test]
-fn dry_run_writes_nothing() {
+fn restore_and_revert_on_a_tree_volume() {
     let v = Volume::new();
-    v.write("a", "1");
-    v.record(&["a"]);
-    let c1 = v.head().to_string();
-    v.write("a", "2");
-    v.record(&["a"]);
-    let head = v.head();
-    let out = v.ok(&["restore", "--dry-run", "a", &c1]);
-    assert!(out.contains("  write a\n"), "{out}");
+    let heads = v.written(&[("a", A0), ("a", A1), ("a", LATER), ("b", "b\n")]);
+    let c = &heads[1];
+
+    // The revert lands: C's line undone, the agent's later line kept.
+    let text = ok(&v.run(&["revert", c]));
+    assert!(text.contains("  write a\n"), "{text}");
     assert!(
-        out.contains("dry run: 1 change(s) planned, nothing written"),
-        "{out}"
+        text.contains(&format!("reverted {c}: commit {}", v.head())),
+        "{text}"
     );
-    assert_eq!(v.read("a"), "2");
-    assert_eq!(v.head(), head);
-    let out = v.ok(&["revert", "--dry-run", &head.to_string()]);
-    assert!(out.contains("dry run"), "{out}");
-    assert_eq!(v.head(), head);
-}
+    assert_eq!(v.at_head("a").as_deref(), Some(REVERTED));
+    assert_eq!(v.reverts_of(c), 1);
 
-#[test]
-fn revert_adds_modifies_and_deletes() {
-    let v = Volume::new();
-    // Each `record` below is one commit however slow the runner: a 10ms
-    // window split one invocation's records over several commits in CI.
-    v.config("agentfs.commitWindow", "1h");
-    v.write("keep", "k");
-    v.write("mod", "m1");
-    v.write("gone", "g");
-    v.record(&["keep", "mod", "gone"]);
-    v.write("mod", "m2");
-    v.write("added", "a");
-    fs::remove_file(v.t("gone")).unwrap();
-    v.record(&["mod", "added", "gone"]);
-    let c = v.head();
-    let out = v.ok(&["revert", &c.to_string()]);
-    assert!(out.contains("restored 2 path(s), removed 1"), "{out}");
-    assert_eq!(
-        v.history(),
-        h(&[("gone", "g"), ("keep", "k"), ("mod", "m1")])
-    );
-    assert_eq!(v.read("gone"), "g");
-    assert!(!v.t("added").exists());
-    let message = v.message(v.head());
+    // The whole tree as the first commit held it: `a` written, `b` removed,
+    // as one commit at the root's head, by the integrator's client.
+    let text = ok(&v.run(&["restore", ".", &heads[0]]));
+    assert!(text.contains("  write a\n"), "{text}");
+    assert!(text.contains("  remove b\n"), "{text}");
     assert!(
-        message.starts_with(&format!("revert {}", &c.to_string()[..7])),
-        "{message}"
+        text.contains(&format!(
+            "restored 1 path(s), removed 1: commit {}",
+            v.head()
+        )),
+        "{text}"
     );
-    assert!(
-        message.contains(&format!("Agentfs-Revert: {c}\n")),
-        "{message}"
-    );
-    assert!(message.contains("Agentfs-Trigger: restore\n"), "{message}");
+    assert_eq!(v.at_head("a").as_deref(), Some(A0));
+    assert_eq!(v.at_head("b"), None);
+    let message = v.git(&["log", "-1", "--format=%B", "refs/heads/root"]);
+    assert!(message.contains("Agentfs-Source: restore"), "{message}");
+    assert!(message.contains("operator#"), "{message}");
+    assert!(message.contains("@integrator/root"), "{message}");
 
-    // Undoing the revert: revert the revert.
-    let r = v.head().to_string();
-    v.ok(&["revert", &r]);
-    assert_eq!(
-        v.history(),
-        h(&[("added", "a"), ("keep", "k"), ("mod", "m2")])
-    );
-}
+    // Again: nothing to do, nothing recorded.
+    let before = v.refs();
+    let text = ok(&v.run(&["restore", "a", &heads[0]]));
+    assert!(text.contains("already matches: nothing to do"), "{text}");
+    assert_eq!(v.refs(), before);
 
-#[test]
-fn revert_of_later_changed_paths_needs_force() {
-    let v = Volume::new();
-    v.write("f", "1");
-    v.record(&["f"]);
-    v.write("f", "2");
-    v.record(&["f"]);
-    let c = v.head().to_string();
-    v.write("f", "3");
-    v.record(&["f"]);
-    let err = v.refused(
-        &["revert", &c],
-        "changed again since the reverted commit: f",
-    );
-    assert!(err.contains("--force reverts them anyway"), "{err}");
-    assert_eq!(v.read("f"), "3");
-    v.ok(&["revert", "--force", &c]);
-    assert_eq!(v.read("f"), "1");
-}
-
-#[test]
-fn refusals_say_why_and_change_nothing() {
-    let v = Volume::new();
-    fs::write(v.state().join("git/info/attributes"), "secret -agentfs\n").unwrap();
-    fs::write(v.state().join("git/info/exclude"), "*.log\n").unwrap();
-    v.write("a", "1");
-    v.write("d/x", "x");
-    v.record(&["a", "d/x"]);
-    let c1 = v.head().to_string();
-    v.write("a", "2");
-    fs::remove_dir_all(v.t("d")).unwrap();
-    v.record(&["a", "d/x"]);
-    let head = v.head();
-
-    v.refused(&["restore", "a", "nonsense"], "is not a commit");
-    v.refused(&["restore", "nothing", &c1], "nothing at nothing");
-    v.refused(&["restore", "../x", &c1], "is not a path agentfs records");
-    // A commit that is not on the volume's branch.
-    let repo = v.repo();
-    let sig = git2::Signature::now("o", "o@example.com").unwrap();
-    let tree = repo.find_commit(head).unwrap().tree().unwrap();
-    let stray = repo.commit(None, &sig, &sig, "stray", &tree, &[]).unwrap();
-    v.refused(
-        &["restore", "a", &stray.to_string()],
-        "is not on the volume's branch",
-    );
-    // A change that is not recorded yet: never overwritten, even forced.
-    v.write("a", "unrecorded");
-    for force in [&[][..], &["--force"][..]] {
-        let mut args = vec!["restore"];
-        args.extend_from_slice(force);
-        args.extend(["a", &c1]);
-        let err = v.refused(&args, "a differs from history");
-        assert!(err.contains("--force does not override"), "{err}");
+    // Refusals, each exit 1 with nothing recorded.
+    for (args, says) in [
+        (
+            &["restore", "a", "no-such-rev"][..],
+            "restore refused: unknown commit",
+        ),
+        (
+            &["revert", "no-such-rev"][..],
+            "revert refused: unknown commit",
+        ),
+        (
+            &["restore", "nothing-here", &heads[0]][..],
+            "restore refused: nothing at",
+        ),
+        (&["restore", "/a", &heads[0]][..], "restore refused"),
+    ] {
+        let out = v.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{args:?}: {}", stderr(&out));
     }
-    assert_eq!(v.read("a"), "unrecorded");
-    v.write("a", "2");
-    // An untracked file where a restored file goes.
-    v.write("d", "untracked");
-    v.refused(&["restore", "d", &c1], "d is in the way: a file");
-    fs::remove_file(v.t("d")).unwrap();
-    // A symlinked ancestor is never followed.
-    let outside = tempfile::tempdir().unwrap();
-    symlink(outside.path(), v.t("d")).unwrap();
-    v.refused(&["restore", "d", &c1], "d is in the way: a symlink");
-    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
-    fs::remove_file(v.t("d")).unwrap();
-    assert_eq!(v.head(), head, "nothing was committed");
-
-    // Paths the volume would not record: -agentfs, and ignored untracked.
-    fs::write(v.state().join("git/info/attributes"), "").unwrap();
-    fs::write(v.state().join("git/info/exclude"), "").unwrap();
-    v.write("secret", "s");
-    v.write("x.log", "l");
-    v.record(&["secret", "x.log"]);
-    let c3 = v.head().to_string();
-    fs::remove_file(v.t("secret")).unwrap();
-    fs::remove_file(v.t("x.log")).unwrap();
-    v.record(&["secret", "x.log"]);
-    fs::write(v.state().join("git/info/attributes"), "secret -agentfs\n").unwrap();
-    fs::write(v.state().join("git/info/exclude"), "*.log\n").unwrap();
-    v.refused(&["restore", "secret", &c3], "secret would not be recorded");
-    v.refused(&["restore", "x.log", &c3], "x.log would not be recorded");
-    assert!(!v.t("secret").exists() && !v.t("x.log").exists());
-}
-
-#[test]
-fn needs_root_without_a_mount() {
-    let v = Volume::new();
-    v.write("a", "1");
-    v.record(&["a"]);
-    let out = v.raw(&["restore", "a", "HEAD"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("needs --root"), "{}", stderr(&out));
-}
-
-fn spawn_run(v: &Volume) -> Child {
-    let mut child = v
-        .command()
-        .arg("--root")
-        .arg(v.tree())
-        .arg("run")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let socket = v.state().join("meta/control/agentfs.sock");
-    while !stdout(&v.raw(&["status"])).contains("command=run") || !socket.exists() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("run never took the lock");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    child
-}
-
-#[test]
-fn a_busy_state_area_exits_75() {
-    let v = Volume::new();
-    v.write("a", "1");
-    v.record(&["a"]);
-    let mut run = spawn_run(&v);
-    let out = v.run(&["restore", "a", "HEAD"]);
-    let _ = run.kill();
-    let _ = run.wait();
-    assert_eq!(out.status.code(), Some(75), "{}", stderr(&out));
-    let err = stderr(&out);
-    assert!(err.contains("serves no restores"), "{err}");
-}
-
-impl Volume {
-    /// Runs `agentfs --root <tree> args` under `sh -c "<prefix>; exec ..."`
-    /// (a `ulimit`, a `trap`), with the same environment as [`Self::run`].
-    fn run_limited(&self, prefix: &str, args: &[&str]) -> Output {
-        let base = self.command();
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(format!("{prefix}; exec \"$@\""))
-            .arg("sh")
-            .arg(base.get_program())
-            .args(base.get_args())
-            .arg("--root")
-            .arg(self.tree())
-            .args(args);
-        for (name, value) in base.get_envs() {
-            match value {
-                Some(value) => cmd.env(name, value),
-                None => cmd.env_remove(name),
-            };
-        }
-        cmd.output().unwrap()
-    }
-}
-
-/// The tree already holds what the restore writes, but history does not
-/// (content put back by hand without `agentfs record`): the restore records
-/// it instead of reporting that everything matches.
-#[test]
-fn a_tree_ahead_of_history_is_recorded() {
-    let v = Volume::new();
-    v.write("p", "v1");
-    v.write("keep", "k");
-    v.record(&["p", "keep"]);
-    let c1 = v.head().to_string();
-    v.write("p", "v2");
-    v.write("q", "new");
-    v.record(&["p", "q"]);
-    // `git show C1:p > tree/p`, and q deleted, neither recorded.
-    v.write("p", "v1");
-    fs::remove_file(v.t("q")).unwrap();
-    let out = v.ok(&["restore", ".", &c1]);
+    // A tree command: --root is refused before anything is read.
+    let out = v.run(&["--root", "/tmp", "restore", "a", &heads[0]]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(
-        out.contains("  write p\n") && out.contains("  remove q\n"),
-        "{out}"
-    );
-    assert!(
-        out.contains("restored 1 path(s), removed 1: commit "),
-        "{out}"
-    );
-    assert_eq!(v.history(), h(&[("keep", "k"), ("p", "v1")]));
-    let message = v.message(v.head());
-    assert!(message.contains("Agentfs-Trigger: restore\n"), "{message}");
-    // Now both agree: a re-run has nothing to do.
-    let out = v.ok(&["restore", ".", &c1]);
-    assert!(out.contains("already matches"), "{out}");
-}
-
-/// A restore killed after writing some paths and before recording them
-/// (here by SIGXFSZ) is finished by running it again: what the tree
-/// already holds is recorded, the rest written.
-#[test]
-fn a_restore_killed_part_way_is_finished_by_a_rerun() {
-    let v = Volume::new();
-    let big = "b".repeat(20 << 10);
-    v.write("d/a", "a1");
-    v.write("d/b", &big);
-    v.record(&["d/a", "d/b"]);
-    let c1 = v.head().to_string();
-    v.write("d/a", "a2");
-    v.write("d/b", "b2");
-    v.record(&["d/a", "d/b"]);
-    let head = v.head();
-    // Writing d/a fits in 4 KiB; d/b does not, and SIGXFSZ kills it.
-    let out = v.run_limited("ulimit -f 8", &["restore", "d", &c1]);
-    assert_eq!(
-        out.status.code(),
-        None,
-        "killed: {}{}",
-        stdout(&out),
+        stderr(&out).contains("take --state only"),
+        "{}",
         stderr(&out)
     );
-    assert_eq!(v.read("d/a"), "a1", "written before the kill");
-    assert_eq!(v.read("d/b"), "b2", "the failed write left it whole");
-    assert_eq!(v.head(), head, "nothing recorded");
-    let out = v.ok(&["restore", "d", &c1]);
-    assert!(
-        out.contains("  write d/a\n") && out.contains("  write d/b\n"),
-        "{out}"
-    );
-    assert!(
-        out.contains("restored 2 path(s), removed 0: commit "),
-        "{out}"
-    );
-    assert_eq!(v.history(), h(&[("d/a", "a1"), ("d/b", &big)]));
-    assert_eq!(v.read("d/b"), big);
-}
-
-/// A write that fails (EFBIG here, as ENOSPC would) leaves the tree and
-/// history agreeing, so running the command again finishes the job.
-#[test]
-fn a_failed_write_can_be_finished_by_a_rerun() {
-    let v = Volume::new();
-    let big = "x".repeat(600 << 10);
-    v.write("big", &big);
-    v.record(&["big"]);
-    let c1 = v.head().to_string();
-    v.write("big", "small");
-    v.record(&["big"]);
-    let out = v.run_limited("trap '' XFSZ; ulimit -f 200", &["restore", "big", &c1]);
-    let (so, se) = (stdout(&out), stderr(&out));
-    assert_eq!(out.status.code(), Some(1), "{so}{se}");
-    assert!(se.contains("failed part way"), "{se}");
-    assert!(!so.contains("already matched"), "{so}");
-    // Whatever the tree holds now, history holds too (the space is
-    // allocated first, so normally the file is untouched).
-    let now = v.read("big");
-    assert_eq!(v.history(), vec![("big".to_owned(), now)]);
-    let out = v.ok(&["restore", "big", &c1]);
-    assert!(out.contains(": commit "), "{out}");
-    assert_eq!(v.read("big"), big);
-    assert_eq!(v.history(), vec![("big".to_owned(), big)]);
+    assert_eq!(v.refs(), before);
 }
 
 #[test]
-fn restoring_a_database_member_restores_its_group_in_one_commit() {
+fn a_second_revert_says_already_reverted() {
     let v = Volume::new();
-    fs::write(
-        v.state().join("git/info/attributes"),
-        "*.db* agentfs.commit=fsync agentfs.group=sqlite\n",
+    let heads = v.written(&[("a", A0), ("a", A1), ("a", LATER)]);
+    let c = &heads[1];
+    ok(&v.run(&["revert", c]));
+    let landed = v.head();
+    let before = v.refs();
+    let text = ok(&v.run(&["revert", c]));
+    assert!(
+        text.contains(&format!("already reverted at {landed}")),
+        "{text}"
+    );
+    assert_eq!(v.refs(), before);
+    assert_eq!(v.reverts_of(c), 1);
+}
+
+#[test]
+fn exit_75_while_the_volume_is_held() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0), ("a", A1)]);
+    let before = v.refs();
+    let held = Recording::open(&v.state(), &PodContext::default()).unwrap();
+    for args in [
+        &["restore", "a", &heads[0]][..],
+        &["restore", "--dry-run", "a", &heads[0]][..],
+        &["revert", &heads[1]][..],
+    ] {
+        let out = v.run(args);
+        assert_eq!(out.status.code(), Some(75), "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("busy"), "{args:?}: {}", stderr(&out));
+    }
+    drop(held);
+    assert_eq!(v.refs(), before);
+}
+
+/// A recording state area is refused, pointing at the runbook that moves it
+/// aside, and left as it was.
+#[test]
+fn a_recording_area_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let v = Volume { dir: tmp };
+    agentfs_core::volume::init_with(
+        &agentfs_core::volume::StateDir::new(v.state()),
+        "demo",
+        None,
+        None,
     )
     .unwrap();
-    v.write("d/s.db", "v1");
-    v.write("d/s.db-wal", "w1");
-    v.record(&["d/s.db"]);
-    let c1 = v.head().to_string();
-    v.write("d/s.db", "v2");
-    fs::remove_file(v.t("d/s.db-wal")).unwrap();
-    v.write("d/s.db-journal", "j2");
-    v.record(&["d/s.db"]);
-    let c2 = v.head();
-    assert_eq!(
-        v.history(),
-        h(&[("d/s.db", "v2"), ("d/s.db-journal", "j2")])
-    );
-
-    // Only the database is named: the whole group comes back from c1.
-    let out = v.ok(&["restore", "d/s.db", &c1]);
-    assert!(out.contains("restored 2 path(s), removed 1"), "{out}");
-    assert_eq!(v.history(), h(&[("d/s.db", "v1"), ("d/s.db-wal", "w1")]));
-    assert_eq!(v.read("d/s.db-wal"), "w1");
-    assert!(!v.t("d/s.db-journal").exists());
-    // One commit, so no version in history pairs v1 with j2.
-    let repo = v.repo();
-    let head = repo.find_commit(v.head()).unwrap();
-    assert_eq!(head.parent_id(0).unwrap(), c2);
-    assert!(
-        v.message(v.head())
-            .contains(&format!("Agentfs-Restore: {c1}\n")),
-        "{}",
-        v.message(v.head())
-    );
+    let before = files(&v.state());
+    for args in [&["restore", ".", "HEAD"][..], &["revert", "HEAD"][..]] {
+        let out = v.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("docs/runbooks/upgrading-the-sidecar.md"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(files(&v.state()), before);
 }
 
-/// A member neither the commit nor history has (a WAL database's
-/// `-journal`) is nothing to record, not a problem.
 #[test]
-fn restoring_a_group_with_a_never_tracked_member_succeeds() {
+fn dry_run_records_nothing() {
     let v = Volume::new();
-    fs::write(
-        v.state().join("git/info/attributes"),
-        "*.db* agentfs.commit=fsync agentfs.group=sqlite\n",
-    )
-    .unwrap();
-    v.write("d/s.db", "v1");
-    v.write("d/s.db-wal", "w1");
-    v.record(&["d/s.db"]);
-    let c1 = v.head().to_string();
-    v.write("d/s.db", "v2");
-    v.write("d/s.db-wal", "w2");
-    v.record(&["d/s.db"]);
+    let heads = v.written(&[("a", A0), ("a", A1), ("a", LATER)]);
+    let before = v.refs();
+    let text = ok(&v.run(&["restore", "--dry-run", "a", &heads[0]]));
+    assert!(text.contains("  write a\n"), "{text}");
+    assert!(
+        text.contains("dry run: 1 change(s) planned, nothing recorded"),
+        "{text}"
+    );
+    let text = ok(&v.run(&["revert", "--dry-run", &heads[1]]));
+    assert!(text.contains("  write a\n"), "{text}");
+    assert!(text.contains("whether the revert lands"), "{text}");
+    assert_eq!(v.refs(), before);
+    assert_eq!(v.at_head("a").as_deref(), Some(LATER));
+}
 
-    let out = v.ok(&["restore", "d/s.db", &c1]);
-    assert!(out.contains("restored 2 path(s), removed 0"), "{out}");
-    assert_eq!(v.history(), h(&[("d/s.db", "v1"), ("d/s.db-wal", "w1")]));
-    assert!(!v.t("d/s.db-journal").exists());
+#[test]
+fn force_is_an_unknown_flag() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0), ("a", A1)]);
+    let before = v.refs();
+    for args in [
+        &["restore", "--force", "a", &heads[0]][..],
+        &["revert", "--force", &heads[1]][..],
+    ] {
+        let out = v.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("unexpected argument '--force'"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(v.refs(), before);
+}
+
+/// A revert killed after its Apply is recorded: the next run finds the fork
+/// by its key and lands it, with no second Apply.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_killed_revert_finishes_at_the_next_run() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0), ("a", A1), ("a", LATER)]);
+    let c = &heads[1];
+    let out = v.killed("service.integrate_applied=kill", &["revert", c]);
+    assert_eq!(out.status.code(), None, "not killed: {}", stderr(&out));
+    assert_eq!(v.at_head("a").as_deref(), Some(LATER));
+    let text = ok(&v.run(&["revert", c]));
+    assert!(
+        text.contains(&format!("reverted {c}: commit {}", v.head())),
+        "{text}"
+    );
+    assert_eq!(v.at_head("a").as_deref(), Some(REVERTED));
+    assert_eq!(v.reverts_of(c), 1);
+}
+
+/// Every file under `dir` with its bytes.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, &mut out);
+    out
 }

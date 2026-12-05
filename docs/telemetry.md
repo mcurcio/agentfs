@@ -5,11 +5,11 @@ configured with the standard `OTEL_*` environment variables. With no
 endpoint set, telemetry is off and costs nothing. This page lists every metric, span, log
 record and alarm event, with its attributes, and how to turn export on.
 
-`mount`, `run`, `record`, `flush`, `push`, `serve-history`, `patch apply`,
-`fork finish`, `fork abandon`, and `restore` and `revert` without a mount
-export telemetry; a front (`mount` or `record` with `--history-service`)
+`mount`, `run`, `record`, `flush`, `push`, `serve-history`,
+`fork finish` and `fork abandon` export telemetry (`restore` and `revert`
+export none); a front (`mount` or `record` with `--history-service`)
 exports its own. `host`, the CSI driver's per-volume process, exports
-the `agentfs.not_built` gauge, the latency figures ([below](#the-volume-lock)) and the
+the `agentfs.not_built` gauge, the patch gauges, the latency figures ([below](#the-volume-lock)) and the
 export-failure counter through the
 `OTEL_*` variables the node plugin passes on ([csi.md](csi.md#9-operations));
 the plugin itself exports nothing.
@@ -49,7 +49,8 @@ agentfs run
 agentfs exports these signals through the OpenTelemetry API only. The
 recording engine's go through `agentfs_core::telemetry`; the tree volumes'
 figures (`agentfs.not_built`, the latency figures, the journal's
-checkpoints and `agentfs.history.unverified`) through
+checkpoints, `agentfs.history.unverified`, the failed takes and the
+collided landings) through
 `agentfs_engine::telemetry`, on the binary's meter. The binary picks the
 SDK and the exporter.
 
@@ -74,14 +75,17 @@ SDK and the exporter.
 | `agentfs.not_built` | gauge, by `capability` | Operator settings a tree volume has configured whose capability it does not build in full yet: `alarms` (a mirrored remote: its pushes run, and their failures are stderr lines, never alarms; [remotes](remotes.md#the-log-lines)), `push`, `patches`, `lfs` or `other`; no point for a capability with none ([engine](library/engine.md#operator-settings)) |
 | `agentfs.remotes.mode` | gauge, by `mode` | 1, with the volume's remotes mode: `pushed`, `none_valid` or `local_only` |
 | `agentfs.precheck.rejected_paths` | counter | Paths refused by fsck or limit checks, by stage and reason |
-| `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included |
-| `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked |
-| `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run |
+| `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included. On a tree volume (`mount`, `host`): the inbox's patches with no final verdict after the boot run |
+| `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked. On a tree volume: 1 when the boot run stopped (a gap or a failure) or could not run |
+| `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run. On a tree volume: patches held for the tip the inbox holds (`not_judged` included) after the boot run |
 | `agentfs.state.bytes` | gauge | Size of the state area by part; part `tmp_layer` is the sandbox overlay's tmp files |
 | `agentfs.telemetry.export_failures` | counter, per signal | Telemetry exports (traces, metrics, logs) that failed; counted by the binary, exported once metrics get through |
 | `agentfs.front.round_trip` | histogram, by request | A front's round trip to the history service (`record`, `tracked`, `ping`), in seconds |
 | `agentfs.front.service_failures` | counter, by stage | A front's failed requests to the history service: `connect`, `timeout`, `request` (connection lost or malformed reply), `refused`, `service` |
 | `agentfs.history.unverified` | gauge, by `verdict` | A tree volume's saves history flagged because the builder's replay did not match the save's record: `unresolved` (no verdict yet, or a verdict note that does not parse) and `mismatch_confirmed` (a later release's check still differs), both always observed, zero included; read from history at each start ([trees](trees.md#when-history-cannot-check-a-save)). Alert `AgentfsHistoryUnverified` |
+| `agentfs.takes.failing` | gauge (`{tree}`) | A tree volume's trees with a queue entry whose last take failed and that is still queued: every later change of that tree waits behind it, and the volume's stop leaves its entries queued. Always observed, zero included ([trees](trees.md#takes)). Alert `AgentfsTakeFailing` |
+| `agentfs.takes.failed` | counter (`{take}`) | A tree volume's takes whose decision or land failed since it opened, each attempt counted. Always observed, zero included ([trees](trees.md#takes)) |
+| `agentfs.takes.collided` | counter (`{take}`), by `volume` and `tree` | A tree volume's landings that dropped a fork's save since it opened, by the tree each landed in: the fork's commit is kept under `refs/collisions/<tree>/<loser>` and named in the landing's `Agentfs-Collisions` trailer; a database group's whole transaction is one. Each also writes `tree Collision` to stderr. A point appears with the first such landing in that tree ([trees](trees.md#collisions)) |
 | `agentfs.history_service.fronts` | gauge | Fronts connected to this history service |
 | `agentfs.history_service.superseded` | counter | Front writes the history service skipped because a newer state of the path was already journaled (freeze stamps) |
 | `agentfs.history_service.resyncs` | counter | Paths the history service recorded again as the backing tree has them, after a front's change it could not order (identical stamps from two slots, a late removal or symlink) |
@@ -89,7 +93,6 @@ SDK and the exporter.
 | `agentfs.fuse.racy_rechecks` | counter, per outcome | Boundaries that would have recorded a file again only because its last record was racy: `skipped` when its bytes were that record's frozen copy, still the last state journaled at its path, else `recorded` |
 | `agentfs.reconcile.records` | counter | Records made reconciling moved directories |
 | `agentfs.reconcile.failures` | counter | Moved directories given up on after 5 failed reconciliations over at least 30 s (`reconcile_failed`) |
-| `agentfs.nested.gitdir_heuristic` | counter | Absolute `gitdir:` or `.git` symlink targets under no known view of the tree, found by trying their suffixes; set `--workload-mount` |
 | `agentfs.sandbox_overlay.refusals` | counter, by `reason` | Changes the sandbox overlay refused, each counted once: `not_recordable` (a name the rules skip for that kind: a directory they could record nothing beneath, a recorded file moved to a skipped name), `kind` (a symlink, hard link or special file), `cross_device` (a directory move, `EXDEV`), `hidden` (the source, or an entry at the target, is hidden), `rules_error` (the rules could not decide: `EIO`), `ownership` (an owner, group, set-id or sticky-bit change), `xattr` (an extended-attribute change). Reads of hidden names are not counted |
 | `agentfs.fork.publish.duration` | histogram, per remote | Seconds from a fork's finish commit to its fork remote holding the change and finish refs: one point per fork, when the published mark is written |
 | `agentfs.lock.hold` | counter, by `kind` | Seconds a tree volume's lock was held, by kind of work ([below](#the-volume-lock)) |
@@ -147,7 +150,9 @@ view of the volume takes it ([trees](trees.md#recording-and-durability)).
 long callers wait to take it. The same figures are in the
 `--metrics-output` file, under `stages`: `lock_hold.<kind>` and
 `lock_wait`, each with its `count`, `nanos` and `max_nanos`
-([configuration](configuration.md)).
+([configuration](configuration.md)). A wait is counted as its caller takes
+the lock, and a hold before its lock is let go, so the file, which is read
+in a hold, shows exactly one `lock_wait` more than `actor_lock` holds.
 
 A hold's time is split between the kinds of work that ran in it. A kind's
 time is its own: work of one kind run inside another (catching up with
@@ -197,6 +202,16 @@ keys for them, beside `history`:
 | `oldest_pending_save_ns` | The age of the oldest of them, in nanoseconds; 0 with none. A save worker that hangs shows here, since no timer fails a slow save |
 | `failed_saves` | Saves whose decision or land failed, or that were dropped unfinished, since the volume opened. Each also writes `tree SaveFailed` to stderr |
 
+### Failed takes
+
+A queue take that fails stays queued and is tried again at each built event
+([trees](trees.md#takes)). The `--metrics-output` file has two keys for them:
+
+| Key | What |
+|---|---|
+| `failed_takes` | Takes whose decision or land failed since the volume opened, each attempt counted |
+| `failing_takes` | Trees with a queue entry whose last take failed and that is still queued; `tree TakeFailed` on stderr names the entry |
+
 ## Spans
 
 Spans `agentfs.record` (trigger, inputs, caller uid and pid, the
@@ -231,6 +246,14 @@ identity fallback and a limited push, and ERROR for every other alarm, the event
 (path, reason, remote, kind, heads, ...) as attributes; a push failure
 carries its stage as `agentfs.push.stage`.
 
+A tree volume's patch queue logs on stderr, not as alarms
+([patches](patches.md#telemetry)): `tree PatchHeld: patch=<n> tip=<t>
+reason=<r>[ paths=<p,...>]` for each patch held, `tree PatchBlocked:
+patch=<n> reason=gap|failed[: <why>]` when a run stops (and `tree
+PatchBlocked: the queue did not run: <why>` at a boot whose run could not
+start), and `tree PatchFetchFailed: remote=<r>: <why>` for a failed
+fetch. The gauges above carry the counts.
+
 ## Events
 
 The engine reports alarm conditions as events to a sink
@@ -240,7 +263,7 @@ and logs above; the CLI also prints alarms to stderr.
 
 | Event | Raised when |
 |---|---|
-| `PathRefused` | A path fails the checks for what agentfs records (size limits, fsck rules, nested repositories), at record or commit time, with the reason's label (for example `blob_too_large`, `lfs_object_too_large`, `max_size`) |
+| `PathRefused` | A path fails the checks for what agentfs records (size limits, fsck rules, a `.git` component), at record or commit time, with the reason's label (for example `blob_too_large`, `lfs_object_too_large`, `max_size`) |
 | `RecordFailed` | The synchronous step fails |
 | `CommitFailed` | Turning records into a commit fails; the records stay journaled and are retried |
 | `ReconcileFailed` | Reconciling a moved directory failed 5 times over at least 30 s, with both paths and the error: the move is committed as journaled, and files beneath the destination that recording the tree would have added, dropped or recorded again differ from the tree until each changes again or is recorded with `agentfs record` |

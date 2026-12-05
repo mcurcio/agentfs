@@ -2,6 +2,7 @@
 //! through the Volume domain; `mount` prepares each view's mount point
 //! ([`mountpoint`]), reads the operator settings ([`settings`]), stages the
 //! volume through Volume, restores Trees and Clients on the store adapter,
+//! runs the patch queue before any view is bound (`crate::patch_cmd::at_boot`),
 //! makes or finds its fork through Trees (a new unkeyed one, or the open one
 //! under `--fork-key`), attaches (or, after a kill, rebinds) one client per
 //! view through Clients, serves each view through the view host on its
@@ -34,10 +35,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agentfs_contracts::TreeId;
-use agentfs_contracts::caps::{LaunchCap, LaunchScope, Minter};
+use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::clients::{Access, Binding, ClientError, ClientId, ClientSet};
 use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
+use agentfs_contracts::patches::QueueCounts;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea};
 use agentfs_contracts::trees::{ForkSettings, Landing, TreeError};
@@ -67,36 +69,75 @@ const EXIT_NOT_STARTED: u8 = 127;
 /// What the runbook that moves an old state area aside is called.
 const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 
-/// The gauge of the volume's flagged saves (`agentfs.history.unverified`),
-/// registered on `meter`: it reads the staged volume's counts while the
-/// returned handle lives, never the actor's lock.
+/// The volume's gauges, registered on `meter`: its flagged saves
+/// (`agentfs.history.unverified`), its failed takes
+/// (`agentfs.takes.failing`, `agentfs.takes.failed`), its landings that
+/// dropped a fork's save (`agentfs.takes.collided`) and its patch queue as
+/// the boot's run left it (`agentfs.patch.queue_depth`, `agentfs.patch.held`,
+/// `agentfs.patch.blocked`). They read the staged volume's counts while the
+/// returned handles live, never the actor's lock.
 ///
 /// # Errors
 ///
-/// The actor stopped before the gauge could be registered.
-fn observe_unverified(meter: &Meter, domains: &Domains) -> Result<UnverifiedGauge> {
-    let verification = domains
-        .sessions()
-        .recording()
-        .actor()
-        .context("reading the volume's flagged saves")?
-        .verification();
-    let gauge: UnverifiedGauge = std::sync::Arc::new(move || verification.counts());
-    telemetry::observe_unverified(meter, std::sync::Arc::downgrade(&gauge));
-    Ok(gauge)
+/// The actor stopped before the gauges could be registered.
+fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Result<VolumeGauges> {
+    let (verification, takes, collisions, volume) = {
+        let actor = domains
+            .sessions()
+            .recording()
+            .actor()
+            .context("reading the volume's flagged saves and failed takes")?;
+        (
+            actor.verification(),
+            actor.take_failures(),
+            actor.collisions(),
+            actor.identity().name.as_str().to_owned(),
+        )
+    };
+    let unverified: UnverifiedGauge = std::sync::Arc::new(move || verification.counts());
+    telemetry::observe_unverified(meter, std::sync::Arc::downgrade(&unverified));
+    let takes: TakesGauge = std::sync::Arc::new(move || takes.counts());
+    telemetry::observe_takes(meter, std::sync::Arc::downgrade(&takes));
+    let collided: CollisionsGauge = std::sync::Arc::new(move || collisions.counts());
+    telemetry::observe_collisions(meter, &volume, std::sync::Arc::downgrade(&collided));
+    let patches: PatchesGauge = std::sync::Arc::new(move || patches);
+    telemetry::observe_patches(meter, std::sync::Arc::downgrade(&patches));
+    Ok(VolumeGauges {
+        _unverified: unverified,
+        _takes: takes,
+        _collided: collided,
+        _patches: patches,
+    })
 }
 
-/// What keeps the gauge of [`observe_unverified`] read.
+/// What keeps the gauges of [`observe_volume`] read.
+struct VolumeGauges {
+    _unverified: UnverifiedGauge,
+    _takes: TakesGauge,
+    _collided: CollisionsGauge,
+    _patches: PatchesGauge,
+}
+
+/// What keeps `agentfs.history.unverified` read.
 type UnverifiedGauge = std::sync::Arc<dyn Fn() -> tree_actor::UnverifiedCounts + Send + Sync>;
 
+/// What keeps the failed takes' figures read.
+type TakesGauge = std::sync::Arc<dyn Fn() -> tree_actor::TakeFailureCounts + Send + Sync>;
+
+/// What keeps the patch queue's gauges read.
+type PatchesGauge = std::sync::Arc<dyn Fn() -> QueueCounts + Send + Sync>;
+
+/// What keeps `agentfs.takes.collided` read.
+type CollisionsGauge = std::sync::Arc<dyn Fn() -> tree_actor::CollisionCounts + Send + Sync>;
+
 /// Says another process holds the state area, and answers its exit status.
-fn busy() -> ExitCode {
+pub(crate) fn busy() -> ExitCode {
     eprintln!("error: {}", VolumeError::Busy);
     ExitCode::from(EXIT_BUSY)
 }
 
 /// Says the state area holds another format, and answers exit 1.
-fn other_format(state: &Path) -> ExitCode {
+pub(crate) fn other_format(state: &Path) -> ExitCode {
     eprintln!(
         "error: {} holds another format, such as a recording state area: it is never converted \
          or overwritten; move it with {UPGRADE_RUNBOOK}",
@@ -198,9 +239,14 @@ pub struct MountArgs {
     pub push_grace: Duration,
     #[command(flatten)]
     pub pod: PodArgs,
-    /// Run this command once every view is up, with this process's stdio
-    /// and environment; the mount drains when it exits, and exits with its
-    /// status when that is not 0.
+    /// Run this command once every view is up, with this process's stdio,
+    /// environment and working directory (not the view's: name files under
+    /// ROOT); the mount drains when it exits, and exits with its status
+    /// when that is not 0. A process it leaves behind that holds a file in
+    /// a view keeps that view busy, and the mount waits for it (never
+    /// killed): find it with `fuser -vm ROOT` while mounted, or, once the
+    /// drain began, by the view's device (`findmnt -no MAJ:MIN ROOT`) in
+    /// `lsof -n`.
     #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<OsString>,
 }
@@ -223,8 +269,15 @@ pub enum OnStaleMount {
     Recover,
 }
 
-fn context(pod: &PodArgs) -> Result<PodContext> {
+pub(crate) fn context(pod: &PodArgs) -> Result<PodContext> {
     pod.context().context("reading the pod flags")
+}
+
+/// Exit status 1 for a state area with no volume, with the hint to create
+/// one: `mount`'s and `verify`'s one message.
+fn no_volume() -> ExitCode {
+    eprintln!("error: no volume here: run `agentfs init --volume NAME` first");
+    ExitCode::FAILURE
 }
 
 /// The volume at `state`, read before any write; `Err` holds the exit
@@ -234,12 +287,9 @@ fn context(pod: &PodArgs) -> Result<PodContext> {
 /// # Errors
 ///
 /// The state area cannot be read.
-fn found(state: &Path) -> Result<std::result::Result<VolumeIdentity, ExitCode>> {
+pub(crate) fn found(state: &Path) -> Result<std::result::Result<VolumeIdentity, ExitCode>> {
     Ok(match TreeStateArea::at(state).inspect()? {
-        Found::Nothing => {
-            eprintln!("error: no volume here: run `agentfs init --volume NAME` first");
-            Err(ExitCode::FAILURE)
-        }
+        Found::Nothing => Err(no_volume()),
         Found::Other => Err(other_format(state)),
         Found::Volume(identity) => Ok(identity),
     })
@@ -265,7 +315,7 @@ fn guard(name: &VolumeName, wanted: &str) -> Result<()> {
 
 /// The volume's own launcher, the CLI, at `at`: its capability minted from
 /// `minter`, which it then carries for Clients.
-fn root_launcher(minter: Minter, at: PodContext) -> Result<Launcher> {
+pub(crate) fn root_launcher(minter: Minter, at: PodContext) -> Result<Launcher> {
     let cap = LaunchCap::mint(&minter, LauncherId::parse("cli")?, LaunchScope::Root);
     Ok(launcher(minter, cap, at))
 }
@@ -448,22 +498,36 @@ pub fn mount(state: &Path, args: MountArgs, minter: Minter) -> Result<ExitCode> 
 /// event, parked at each gap until the gate's holder answers
 /// (docs/configuration.md, "Test builds only"). A gate that cannot open
 /// aborts, as the take gate's does: a test must not pass with the compactor
-/// running by itself. Any other build, or no variable: the defaults.
+/// running by itself. `AGENTFS_POINT_AFTER` in such a build sets the
+/// groups' byte trigger, in bytes; a value that is not a positive number
+/// aborts too. Any other build, or no variable: the defaults.
 pub(crate) fn upkeep() -> Upkeep {
     #[cfg(feature = "failpoints")]
     {
-        use agentfs_engine::tree_actor::COMPACT_GATE_VAR;
+        use agentfs_engine::tree_actor::{COMPACT_GATE_VAR, POINT_AFTER_VAR};
         use agentfs_failpoints::FifoGate;
+        let mut upkeep = Upkeep::default();
         if let Some(dir) = std::env::var_os(COMPACT_GATE_VAR) {
             match FifoGate::open(Path::new(&dir)) {
-                Ok(gate) => return Upkeep::gated(std::sync::Arc::new(gate)),
+                Ok(gate) => upkeep = Upkeep::gated(std::sync::Arc::new(gate)),
                 Err(e) => {
                     eprintln!("{COMPACT_GATE_VAR}: {e}");
                     std::process::abort();
                 }
             }
         }
+        if let Some(bytes) = std::env::var_os(POINT_AFTER_VAR) {
+            match bytes.to_str().and_then(|b| b.parse::<u64>().ok()) {
+                Some(bytes) if bytes > 0 => upkeep.point_after = bytes,
+                _ => {
+                    eprintln!("{POINT_AFTER_VAR}: {bytes:?} is not a positive number of bytes");
+                    std::process::abort();
+                }
+            }
+        }
+        upkeep
     }
+    #[cfg(not(feature = "failpoints"))]
     Upkeep::default()
 }
 
@@ -558,7 +622,9 @@ impl serving::Driver<MountTrigger> for MountDriver {
 }
 
 impl Mount {
-    /// Stages the volume (it recovers it, and never creates one); restores
+    /// Refuses a view over a mirrored remote's credential file before
+    /// anything is staged, so no mirror starts; stages the volume (it
+    /// recovers it, and never creates one); restores
     /// Trees and Clients on one store; makes or finds the fork view's fork;
     /// per view, rebinds the restored client of this launcher, tree, label
     /// and access, else attaches one; reconciles the rest (a view host dies
@@ -575,19 +641,14 @@ impl Mount {
         fork: Option<ForkView>,
         minter: Minter,
     ) -> Result<ExitCode> {
-        let launcher = root_launcher(minter, self.at.clone())?;
-        let staged = serving::stage::<MountTrigger>(state, launcher, &self.settings)?;
-        let mut staged = match staged {
-            Ok(staged) => staged,
-            Err(code) => return Ok(code),
-        };
-        let _gauge = observe_unverified(&self.meter, &staged.domains)?;
-        // At boot, before any client attaches: no view where the workload
-        // could read a mirrored remote's credentials (`Serving::open` asks
-        // again before each mount).
+        // At boot, before the volume is staged and its mirrors start: no
+        // view where the workload could read a mirrored remote's credentials,
+        // so a refused mount attempts no push (`Serving::open` asks again
+        // before each mount).
+        let mirrored = self.settings.remotes().mirrored;
         let views = std::iter::once(&root.at).chain(fork.as_ref().map(|f| &f.spec.at));
         for at in views {
-            if let Some(credential) = staged.domains.credentials_under(at) {
+            if let Some(credential) = agentfs_service::credentials_under(&mirrored, at) {
                 eprintln!(
                     "error: mounting {}: {}",
                     at.display(),
@@ -596,6 +657,14 @@ impl Mount {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        let by = IntegratorCap::mint(&minter);
+        let launcher = root_launcher(minter, self.at.clone())?;
+        let staged = serving::stage::<MountTrigger>(state, launcher, &by, &self.settings)?;
+        let mut staged = match staged {
+            Ok(staged) => staged,
+            Err(code) => return Ok(code),
+        };
+        let _gauges = observe_volume(&self.meter, &staged.domains, staged.patches)?;
         let domains = &mut staged.domains;
         let mut specs = vec![root];
         if let Some(ForkView { mut spec, key }) = fork {
@@ -630,7 +699,7 @@ impl Mount {
         }
         let live: ClientSet = bound.iter().map(|(.., b)| b.client.clone()).collect();
         domains.reconcile(&live);
-        domains.settle();
+        // Serving's start settles: what the reconcile let go drops there.
         let (mut serving, sender) = Serving::start(staged, state, self.metrics_output.as_deref())?;
         let mut unopened: Vec<ClientId> = Vec::new();
         let mut opened: Vec<(PathBuf, TreeId)> = Vec::new();

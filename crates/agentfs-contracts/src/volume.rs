@@ -113,7 +113,8 @@ pub enum Blocker {
     Staged,
     /// `AttachmentEnded`.
     Attached(ClientSet),
-    /// A take (`TreeMoved`): these trees' queues still hold entries.
+    /// A take (`TreeMoved`): these trees' queues still hold entries, and
+    /// none of their takes is failing.
     QueuesNotEmpty(Vec<TreeId>),
 }
 
@@ -131,6 +132,9 @@ pub struct ReleaseFacts {
     pub state: VolumeState,
     pub attached: ClientSet,
     pub queued: Vec<TreeId>,
+    /// The queued trees whose take is failing: the drain does not wait
+    /// for them (docs/trees.md, "Volume lifecycle").
+    pub failing: Vec<TreeId>,
     pub settlement: Settlement,
 }
 
@@ -148,7 +152,7 @@ pub enum VolumeError {
     #[error("only the volume's own launcher may do this")]
     NotPermitted,
     /// `stage` at a location `ensure` never created: mount never creates.
-    #[error("no volume here: create it first (`agentfs init --volume NAME`)")]
+    #[error("no volume here: create it first with `init`")]
     NotCreated,
     #[error("another volume is here: its {0:?} differs")]
     SpecMismatch(SpecField),

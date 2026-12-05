@@ -306,10 +306,13 @@ fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
 }
 
 /// The task: at each batch end, the strays listed at the one before go
-/// ([`sweep`]); at each built one, one run. Ends that come while a run is
-/// in progress are one more run after it, not one each. A failed run is
-/// logged when it differs from the last and tried again at the next built
-/// event (keep operating).
+/// ([`sweep`]); at each built one, one run, those built before the task
+/// started included. Built ends that come while a run is in progress are
+/// one more run after it, not one each, unless that run left packs to
+/// expire: their expiry waits for a built event after the run ended, and
+/// no run rolls up before it, so such a run would do nothing. A failed run
+/// is logged when it differs from the last and tried again at the next
+/// built event (keep operating).
 fn run<E: BatchEvents>(
     events: &E,
     git_dir: &Path,
@@ -323,15 +326,27 @@ fn run<E: BatchEvents>(
     // is counted, so its files are swept only after a later end.
     let mut strays = observe(&pack_dir).unwrap_or_default();
     let mut seen = events.ends();
+    // The built events a run has started on, or that a run left to wait
+    // for its expiry: History counts from zero.
+    let mut answered = 0;
     loop {
-        let Some(now) = events.wait_batch_end(seen.ended) else {
-            return;
-        };
-        let mut ran = sweep(&pack_dir, &strays)
-            .map(|()| Ran::Done(()))
-            .map_err(io_error("sweeping", &pack_dir));
-        if ran.is_ok() && now.built > seen.built {
-            ran = run_once(&program(git_dir), git_dir, slot, lease, &mut memory);
+        let mut ran = Ok(Ran::Done(()));
+        if seen.built <= answered {
+            let Some(now) = events.wait_batch_end(seen.ended) else {
+                return;
+            };
+            ran = sweep(&pack_dir, &strays)
+                .map(|()| Ran::Done(()))
+                .map_err(io_error("sweeping", &pack_dir));
+            seen = now;
+        }
+        let mut started = false;
+        if seen.built > answered {
+            answered = seen.built;
+            if ran.is_ok() {
+                ran = run_once(&program(git_dir), git_dir, slot, lease, &mut memory);
+                started = true;
+            }
         }
         match ran {
             Ok(Ran::Done(())) => last = None,
@@ -346,6 +361,10 @@ fn run<E: BatchEvents>(
         }
         strays = observe(&pack_dir).unwrap_or_default();
         seen = events.ends();
+        // A run that left packs to expire answers the built ends during it.
+        if started && memory.midx == (Midx::Trusted { pending: true }) {
+            answered = seen.built;
+        }
     }
 }
 
@@ -1735,6 +1754,107 @@ exec git "$@""#;
         assert_eq!(read_reachable(&git_dir), reachable);
         git_reads_everything(&git_dir, "after the expiry");
         fsck(&git_dir, "after the expiry");
+    }
+
+    /// History's counts as each read and wait finds them, in order: the
+    /// waits return `waits`, then `None`; the reads return `reads`, then
+    /// the last one again, and `at_read`, if set, runs at the read of its
+    /// number, before it returns.
+    struct Counts {
+        waits: Mutex<Vec<Ends>>,
+        reads: Mutex<(Vec<Ends>, Ends, usize)>,
+        at_read: Mutex<Option<(usize, AtRead)>>,
+    }
+
+    /// What happens at a read of [`Counts`], before it returns.
+    type AtRead = Box<dyn FnOnce() + Send>;
+
+    impl Counts {
+        fn new(reads: &[(u64, u64)], waits: &[(u64, u64)]) -> Self {
+            let ends = |list: &[(u64, u64)]| -> Vec<Ends> {
+                list.iter()
+                    .rev()
+                    .map(|&(built, ended)| Ends { built, ended })
+                    .collect()
+            };
+            Self {
+                waits: Mutex::new(ends(waits)),
+                reads: Mutex::new((ends(reads), Ends::default(), 0)),
+                at_read: Mutex::new(None),
+            }
+        }
+    }
+
+    impl BatchEvents for Counts {
+        fn wait_batch_end(&self, _after: u64) -> Option<Ends> {
+            self.waits.lock().unwrap().pop()
+        }
+
+        fn ends(&self) -> Ends {
+            let mut reads = self.reads.lock().unwrap();
+            reads.2 += 1;
+            let mut at_read = self.at_read.lock().unwrap();
+            if at_read.as_ref().is_some_and(|(at, _)| *at == reads.2)
+                && let Some((_, then)) = at_read.take()
+            {
+                then();
+            }
+            if let Some(next) = reads.0.pop() {
+                reads.1 = next;
+            }
+            reads.1
+        }
+    }
+
+    /// A batch built before the task started its wait is a run: the task
+    /// does not wait for another.
+    #[test]
+    fn a_batch_built_before_the_task_waits_is_a_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 8);
+        script(&git_dir.join(WRAPPER), LOG);
+        let counts = Counts::new(&[(1, 1)], &[]);
+        let slot = Mutex::new(Slot::default());
+        let lease = lease();
+        run(&counts, &git_dir, &slot, &lease, Memory::default());
+        assert_eq!(ran(&git_dir, "pack-objects"), 1);
+    }
+
+    /// A built end while a run that leaves nothing to expire is in progress
+    /// is one more run after it, with no other end: here a roll-up without
+    /// room, then one with it.
+    #[test]
+    fn a_built_end_during_a_run_is_one_more_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 8);
+        script(&git_dir.join(WRAPPER), LOG);
+        std::fs::write(git_dir.join(FREE), b"1000").unwrap();
+        // The read after the first run: a second batch built during it,
+        // and room made.
+        let counts = Counts::new(&[(0, 0), (2, 2)], &[(1, 1)]);
+        let free = git_dir.join(FREE);
+        *counts.at_read.lock().unwrap() =
+            Some((2, Box::new(move || std::fs::remove_file(free).unwrap())));
+        let slot = Mutex::new(Slot::default());
+        let lease = lease();
+        run(&counts, &git_dir, &slot, &lease, Memory::default());
+        assert_eq!(ran(&git_dir, "pack-objects"), 1);
+        assert_eq!(ran(&git_dir, " expire"), 0);
+    }
+
+    /// A built end while a roll-up's run is in progress is answered by it:
+    /// the roll-up's expiry waits for a built event after its run ended.
+    #[test]
+    fn a_built_end_during_a_roll_up_waits_for_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 8);
+        script(&git_dir.join(WRAPPER), LOG);
+        let counts = Counts::new(&[(0, 0), (2, 2)], &[(1, 1)]);
+        let slot = Mutex::new(Slot::default());
+        let lease = lease();
+        run(&counts, &git_dir, &slot, &lease, Memory::default());
+        assert_eq!(ran(&git_dir, "pack-objects"), 1);
+        assert_eq!(ran(&git_dir, " expire"), 0);
     }
 
     /// A roll-up that runs out of space leaves git's temporary pack, which

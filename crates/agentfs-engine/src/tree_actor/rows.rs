@@ -6,12 +6,13 @@
 //! the actor's saved rows, never Git, so they answer while history lags.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::tree::{ForkId, TreeId};
 
 use super::Result;
-use super::history::refs;
+use super::history::{format, refs};
 use super::journal::RowRecord;
 
 /// Which domain's rows a chain holds.
@@ -20,15 +21,18 @@ pub enum RowDomain {
     Volume,
     Trees,
     Clients,
+    Patches,
 }
 
 /// One commit chain of rows: `refs/agentfs/volume`, `refs/agentfs/trees/fork/<n>`
-/// (kept after the fork's drop) or `refs/agentfs/clients/<tree>`.
+/// (kept after the fork's drop), `refs/agentfs/clients/<tree>` or
+/// `refs/agentfs/patches` (the patch queue's verdicts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Chain {
     Volume,
     Trees(ForkId),
     Clients(TreeId),
+    Patches,
 }
 
 impl Chain {
@@ -38,17 +42,54 @@ impl Chain {
             Self::Volume => RowDomain::Volume,
             Self::Trees(_) => RowDomain::Trees,
             Self::Clients(_) => RowDomain::Clients,
+            Self::Patches => RowDomain::Patches,
         }
     }
 
     /// The tree an event on this chain concerns, its `Agentfs-Tree`: none for
-    /// the volume's chain.
+    /// the volume's chain and the patch queue's.
     pub(in crate::tree_actor) fn tree(self) -> Option<TreeId> {
         match self {
-            Self::Volume => None,
+            Self::Volume | Self::Patches => None,
             Self::Trees(fork) => Some(fork.into()),
             Self::Clients(tree) => Some(tree),
         }
+    }
+
+    /// The chain's tip as the bare repository `store` (a volume's
+    /// `history.git`) built it, read with no lock: `None` before its first
+    /// row is built.
+    ///
+    /// # Errors
+    ///
+    /// [`super::Error::Git`] for a store libgit2 cannot read.
+    pub(crate) fn tip_built(self, store: &Path) -> Result<Option<git2::Oid>> {
+        refs::built_tip(store, &refs::row_chain(self))
+    }
+
+    /// The chain's row as the bare repository `store` (a volume's `history.git`)
+    /// built it: the `row.json` of its ref's tip, read with libgit2 and no lock,
+    /// so another process reads it while the volume is served. `None` before the
+    /// chain's first row is built; it trails the journal while history lags.
+    ///
+    /// # Errors
+    ///
+    /// [`super::Error::Git`] for a store libgit2 cannot read;
+    /// [`super::Error::Format`] for a tip with no `row.json`, or one that is not
+    /// UTF-8.
+    pub(crate) fn read_built(self, store: &Path) -> Result<Option<String>> {
+        let Some(tip) = self.tip_built(store)? else {
+            return Ok(None);
+        };
+        let repo = git2::Repository::open_bare(store)?;
+        let tree = repo.find_commit(tip)?.tree()?;
+        let entry = tree
+            .get_name(format::ROW_FILE)
+            .ok_or(super::Error::Format)?;
+        let blob = repo.find_blob(entry.id())?;
+        String::from_utf8(blob.content().to_vec())
+            .map(Some)
+            .map_err(|_| super::Error::Format)
     }
 }
 
@@ -158,6 +199,12 @@ mod tests {
             [(Chain::Volume, "v".to_owned())]
         );
         assert!(rows.of(RowDomain::Clients).is_empty());
+        rows.apply(&[record(Chain::Patches, "p")]).unwrap();
+        assert_eq!(
+            rows.of(RowDomain::Patches),
+            [(Chain::Patches, "p".to_owned())]
+        );
+        assert_eq!(Chain::Patches.tree(), None);
     }
 
     #[test]

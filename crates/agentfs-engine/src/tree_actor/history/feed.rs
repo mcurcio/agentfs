@@ -75,6 +75,12 @@ pub(in crate::tree_actor) enum Edit {
     },
     /// Empties the tree first: what follows is the whole tree.
     DeleteAll,
+    /// The entry at `path` as the commit's first parent holds it: the
+    /// builder resolves it to a [`Edit::Stored`] (or drops it, over a parent
+    /// of this batch that holds it already) before the commit is fed.
+    Carry {
+        path: String,
+    },
 }
 
 /// The scratch ref a batch's commits go on: `refs/build/<tree>` for a tree's
@@ -254,6 +260,7 @@ impl Feed {
                 }
                 Edit::Delete { path } => writeln!(out, "D {}", quoted(path)).map_err(packer)?,
                 Edit::DeleteAll => out.write_all(b"deleteall\n").map_err(packer)?,
+                Edit::Carry { .. } => return Err(packer("a carried entry is never fed")),
             }
         }
         out.write_all(b"\n").map_err(packer)?;

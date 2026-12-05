@@ -19,7 +19,9 @@ impl Cleared {
 
 /// Every blocker, in the order of [`Blocker`]'s variants: `Staged` while staged;
 /// `Attached` while any client is; `QueuesNotEmpty` while any queue holds an
-/// entry; settlement `NoRemotes` never blocks. None: `Cleared` with `Keep`.
+/// entry and its tree's take is not failing (owner, 2026-12-01: "Don't wait
+/// indefinitely"; a failing tree's entries stay queued for the next start);
+/// settlement `NoRemotes` never blocks. None: `Cleared` with `Keep`.
 ///
 /// # Errors
 ///
@@ -32,8 +34,14 @@ pub fn decide(facts: &ReleaseFacts) -> Result<Cleared, Vec<Blocker>> {
     if !facts.attached.is_empty() {
         blockers.push(Blocker::Attached(facts.attached.clone()));
     }
-    if !facts.queued.is_empty() {
-        blockers.push(Blocker::QueuesNotEmpty(facts.queued.clone()));
+    let waiting: Vec<_> = facts
+        .queued
+        .iter()
+        .filter(|tree| !facts.failing.contains(tree))
+        .copied()
+        .collect();
+    if !waiting.is_empty() {
+        blockers.push(Blocker::QueuesNotEmpty(waiting));
     }
     // `facts.settlement` is `NoRemotes` until M4 builds replication: settled.
     if blockers.is_empty() {
@@ -71,9 +79,9 @@ mod tests {
         }])
     }
 
-    /// Every state, with and without a client attached and an entry queued:
-    /// the exact blockers, in `Blocker`'s order, and a release only when
-    /// there is none.
+    /// Every state, with and without a client attached and an entry queued,
+    /// its take failing or not: the exact blockers, in `Blocker`'s order, and
+    /// a release only when there is none. A failing tree never blocks.
     #[test]
     fn decide_over_every_combination() {
         let states = [
@@ -83,11 +91,16 @@ mod tests {
         ];
         for state in states {
             for attached in [ClientSet::new(), client()] {
-                for queued in [Vec::new(), vec![TreeId::Root]] {
+                for (queued, failing) in [
+                    (Vec::new(), Vec::new()),
+                    (vec![TreeId::Root], Vec::new()),
+                    (vec![TreeId::Root], vec![TreeId::Root]),
+                ] {
                     let facts = ReleaseFacts {
                         state,
                         attached: attached.clone(),
                         queued: queued.clone(),
+                        failing: failing.clone(),
                         settlement: Settlement::NoRemotes,
                     };
                     let mut expected = Vec::new();
@@ -97,7 +110,7 @@ mod tests {
                     if !attached.is_empty() {
                         expected.push(Blocker::Attached(attached.clone()));
                     }
-                    if !queued.is_empty() {
+                    if !queued.is_empty() && failing.is_empty() {
                         expected.push(Blocker::QueuesNotEmpty(queued.clone()));
                     }
                     let decided = decide(&facts);

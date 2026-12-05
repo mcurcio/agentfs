@@ -2,7 +2,8 @@
 //! it"): every one happens before anything is mounted, so these run
 //! anywhere; real mounts are `launcher_mount.rs`'s, run as root by
 //! ci/fuse-tests.sh. Also `agentfs probe` on paths with no agentfs mount,
-//! and the recording commands refusing a tree volume.
+//! the recording commands refusing a tree volume, and a mount's boot
+//! finishing a revert a kill left, before any view is bound.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -306,13 +307,9 @@ fn recording_commands_refuse_a_tree_volume() {
             "front",
             &["front", "--history-service", "127.0.0.1:1", s(&b), s(&m)],
         ),
-        ("serve-git", &["serve-git"]),
         ("push", &["push"]),
         ("checkpoint", &["checkpoint"]),
         ("run", &["run"]),
-        ("restore", &["restore", "a", "HEAD"]),
-        ("revert", &["revert", "HEAD"]),
-        ("patch", &["patch", "status"]),
         ("lfs", &["lfs", "fetch", "--all"]),
         ("fork", &["fork", "finish"]),
         ("start", &["start", "accept", "--tip", "0000"]),
@@ -326,6 +323,76 @@ fn recording_commands_refuse_a_tree_volume() {
         !b.exists() && !m.exists(),
         "a recording command wrote outside the state area"
     );
+}
+
+/// A revert killed after its Apply left the integrator's client attached to
+/// its fork: the next `mount` finishes it at boot, before binding any view,
+/// so its stop drains (no `DrainBlocked`). Without FUSE the view does not
+/// open and the mount exits 1 after its drain; with it, `true` exits and it
+/// drains: either way the revert has landed, once. A boot that skipped the
+/// finish would wait for ever on the left client, saying `tree
+/// DrainBlocked`: that line fails it.
+#[cfg(feature = "failpoints")]
+#[test]
+fn mount_finishes_a_left_integration_before_binding() {
+    use crate::cli_restore::{A0, A1, LATER, REVERTED, Volume};
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0), ("a", A1), ("a", LATER)]);
+    let c = &heads[1];
+    let out = v.killed("service.integrate_applied=kill", &["revert", c]);
+    assert_eq!(out.status.code(), None, "not killed: {}", stderr(&out));
+    let mnt = v.dir.path().join("mnt");
+    let mut child = v
+        .command()
+        .args(["mount", s(&mnt), "--", "true"])
+        .env("AGENTFS_REPLICA", "test-0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Each line as the mount writes it: a blocked drain says so and would
+    // wait for ever, so it is the event that ends the test.
+    let mut err = String::new();
+    for line in std::io::BufRead::lines(std::io::BufReader::new(child.stderr.take().unwrap())) {
+        let line = line.unwrap();
+        err.push_str(&line);
+        err.push('\n');
+        if line.contains("DrainBlocked") {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the mount's drain waits for a left client: {err}");
+        }
+    }
+    child.wait().unwrap();
+    assert!(!err.contains("IntegrationFailed"), "{err}");
+    assert_eq!(v.at_head("a").as_deref(), Some(REVERTED), "{err}");
+    assert_eq!(v.reverts_of(c), 1);
+}
+
+/// `integrator` is agentfs's own launcher, of every restore's, revert's and
+/// patch's client: `host` refuses it as a usage error before it touches the
+/// state area, and `mount` has no `--launcher` (it is `cli`).
+#[test]
+fn the_integrator_launcher_is_refused() {
+    let l = Layout::new();
+    l.init(&[]);
+    let before = l.files();
+    let out = run(
+        &l.state(),
+        &["host", "--launcher", "integrator", "--volume", "demo"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--launcher integrator is reserved"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run(
+        &l.state(),
+        &["mount", s(&l.p("mnt")), "--launcher", "integrator"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(l.files(), before);
 }
 
 /// `fork create --source-state` names a tree volume as its source: refused

@@ -91,11 +91,8 @@ stop
 fresh
 start tree.close_decide=kill "$work/kill.log"
 saves --case kill
-status=0; tree_wait_exit "$pid" 60 || status=$?; pid=
-[ "$status" = 137 ] || { echo "agentfs exited with status $status, not the failpoint's SIGKILL" >&2; cat "$work/kill.log" >&2; exit 1; }
+tree_killed "$pid" "$work/kill.log" "$work/state" "$work/main"; pid=
 fired kill "$work/kill.log"
-tree_unmount_dead "$work/main"
-flock "$work/state/actor.lock" true
 start '' "$work/restarted.log"
 saves --case restarted
 stop
@@ -107,8 +104,7 @@ stop
 fresh
 start 'tree.close_decide=sleep(600000)' "$work/order.log"
 saves --case order
-tree_kill_mount "$pid" "$work/order.log" "$work/main"; pid=
-flock "$work/state/actor.lock" true
+tree_kill_mount "$pid" "$work/order.log" "$work/state" "$work/main"; pid=
 start '' "$work/order-restarted.log"
 saves --case order-restarted
 stop

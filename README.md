@@ -31,29 +31,25 @@ process, root or not, uses the directory with normal file calls and never
 sees git. Every change is journaled before the call returns and becomes
 a commit on a git branch. The history lives outside the mount, where the
 workload cannot see or change it. The sidecar, the Docker examples, the
-CLI and the CSI driver run agentfs's tree views. Pushing the history to
-git remotes and applying patches queued from outside are built on its
-older recording engine and not yet on tree views.
+CLI and the CSI driver run agentfs's tree views, which also push the
+history to git remotes, and give a workload forks whose changes land back
+in the root.
 
 ## Why
 
 Some programs change their own files at runtime: an AI agent editing its
 prompts, skills and configuration is one example, a service that rewrites
-its own settings is another. You want three things from such a directory:
+its own settings is another. You want two things from such a directory:
 
 - **A complete record.** Every change, from any process, on record, so a
   mistake can be found and undone.
 - **Out of the workload's reach.** The record must not be visible through
   the directory, and nothing written there can turn recording off.
-- **Changes from outside without clobbering.** Infrastructure as code
-  should change a few files with versioned patches, not overwrite the
-  whole directory and lose what the workload changed.
 
-Snapshots miss what happens between them, a git repository in the
-directory is visible to (and can be broken by) the workload, and
-overwriting from outside destroys local changes. agentfs records at the
-filesystem boundary instead, into history kept beside the directory, and
-its recording engine applies queued patches when the volume starts. Its first consumer is an
+Snapshots miss what happens between them, and a git repository in the
+directory is visible to (and can be broken by) the workload. agentfs
+records at the filesystem boundary instead, into history kept beside the
+directory. Its first consumer is an
 AI agent's configuration on Kubernetes
 ([`deploy/examples/hermes`](deploy/examples/hermes)), but nothing in it
 is specific to agents: any workload whose directory should carry an
@@ -78,8 +74,9 @@ On every launcher:
   with its recorded owner and mode, checked by the kernel.
 - **Git idioms for rules.** The operator's `$GIT_DIR/info/exclude` and
   `info/attributes` decide what is recorded; nested repositories are
-  excluded ([tree views](docs/trees.md#rules-and-the-untracked-area),
-  [recording](docs/recording.md#which-paths-are-recorded)).
+  recorded as written, their `.git` included
+  ([tree views](docs/trees.md#rules-and-the-untracked-area),
+  [nested repositories](docs/trees.md#nested-repositories)).
 - **Kubernetes and Docker.** A privileged native sidecar, Docker and
   Compose examples, and a CSI driver that gives unprivileged pods agentfs
   volumes as claims; kustomize bases and Helm charts.
@@ -88,18 +85,33 @@ On every launcher:
 
 On tree volumes (every launcher):
 
-- **Untracked files that work.** Secrets, SQLite databases, sessions and
-  logs the rules leave out are ordinary Linux files in the tree's
-  untracked area, never in history.
+- **Untracked files that work.** Anything the operator's rules leave
+  out is an ordinary Linux file in the tree's untracked area, never in
+  history.
+- **Databases recorded whole.** A SQLite database the rules make a
+  database group is recorded at its commits, the database with its
+  journals, and lands whole from a fork
+  ([members and points](docs/trees.md#members-and-points)).
 - **Forks.** A fork mount whose saves land in the root as they save,
   with every collision decided by written rules
   ([tree views](docs/trees.md#forks-keys-end-and-the-drop)).
 - **Restart in place.** A mount restarted after a crash stacks over the
   stale mount its predecessor left
   ([tree views](docs/trees.md#restarting-after-a-crash)).
-- **Said, never silent.** A configured remote, patch source or other
-  setting tree volumes do not build yet is logged at every boot and
-  alarmed by the `agentfs.not_built` gauge
+- **Any remote, several, or none.** Each remote in the operator settings
+  gets the volume's history under its own prefix, and optionally the root's
+  history on an ordinary branch such as `main`: created or fast-forwarded,
+  never forced, a divergence reported and kept. Its commits hold agentfs's
+  own layout (each file under `files/`), not a checkout of the files. A failed push is a stderr line, not yet an alarm
+  ([remotes](docs/remotes.md#tree-volumes)).
+- **A patch queue** landed in order at each start, before any view serves
+  the tree: each patch is landed like a fork's change, so infrastructure as
+  code changes a few files without overwriting what the workload changed,
+  and one that cannot land whole is held while the rest go on
+  ([patches](docs/patches.md)).
+- **Said, never silent.** A patch setting or other setting tree volumes
+  do not build yet, and each remote's URL while its push alarms are not
+  built, is logged at every boot and counted by the `agentfs.not_built` gauge
   ([operator settings](docs/trees.md#operator-settings)).
 
 On the recording engine (recording state areas, run by hand):
@@ -107,10 +119,11 @@ On the recording engine (recording state areas, run by hand):
 - **Any remote, several, or none.** Local paths, `file://`, `http(s)://`
   with a token file, and SSH with verified host keys; fast-forward only,
   never forced, a divergence saved and alarmed ([remotes](docs/remotes.md)).
-- **A patch queue** applied in order before anything sees the tree
-  ([patches](docs/patches.md)).
-- **Recovery.** `agentfs restore` and `agentfs revert`, each recorded as
-  one commit ([operator guide](docs/operator-guide.md#12-recovery-and-undo)).
+- **A patch queue** of its own, served over git by `serve-git`
+  ([patches](docs/patches.md#recording-state-areas)).
+- **Recovery.** `agentfs restore` and `agentfs revert` on a stopped volume:
+  a restore is one new commit, a revert a fork made at the commit it undoes,
+  landed by the fork rules ([recovery](docs/runbooks/recovery-and-undo.md)).
 - **Git LFS, databases recorded whole, forked volumes, and several pods
   on one volume** ([operator guide](docs/operator-guide.md),
   [forks](docs/forks.md)).
@@ -137,7 +150,8 @@ it at `/workspace` until its command exits, SIGINT or SIGTERM, then drains
 and exits. History is in the state area's `history.git`, on the `root`
 branch. Leave out `-- COMMAND` to keep the mount up until a signal. A
 `[remote "<name>"]` in an `--include` file is pushed to, under the
-volume's own prefix and, with `agentfsRootBranch`, as a plain branch
+volume's own prefix and, with `agentfsRootBranch`, on a branch whose
+commits hold agentfs's layout, not a checkout of the files
 ([remotes](docs/remotes.md#tree-volumes)). Next: the
 [tree views](docs/trees.md).
 
@@ -236,8 +250,10 @@ flowchart LR
 6. A mirror per remote pushes what is built, in the background, under the
    volume's own prefix: created or fast-forwarded, never forced, never
    deleted ([remotes](docs/remotes.md#tree-volumes)).
+7. Queued patches land at each start, before any view is bound
+   ([patches](docs/patches.md)).
 
-Tree volumes apply no patches yet. Under the CSI
+Under the CSI
 driver each volume in use on a node has one `agentfs host`, and each pod's
 mount is a view it serves ([csi.md](docs/csi.md)). The full model:
 [docs/architecture.md](docs/architecture.md) and
@@ -250,6 +266,7 @@ The documentation is published at <https://mcurcio.github.io/agentfs/>;
 
 | Document | For |
 |---|---|
+| [User guide](docs/user-guide.md) | Start here: the terms (volume, view, fork, collision, pending save, patch) and who does what, each marked built or not |
 | [Tree views](docs/trees.md) | What the sidecar, Docker, the CLI and the CSI driver run: `init`, `mount`, `host`, operator settings, restarts, forks |
 | [Operator guide](docs/operator-guide.md) | Running the recording engine on a recording state area: requirements, layout, flags, lifecycle, recovery, troubleshooting |
 | [Docker](docs/docker.md), [Kubernetes sidecar](docs/deployment.md), [CSI driver](docs/csi.md), [Helm](docs/helm.md) | Deploying it |
@@ -268,7 +285,10 @@ passes its tests, and the Helm charts as `<version>-main.<run>`.
 | Area | State |
 |---|---|
 | Tree views behind the sidecar, the Docker examples, the CLI and the CSI driver (`init`, `mount`, `host`, `fork end`): recording, directories, links, owners and modes, operator rules and the untracked area, forks, restart after a crash, the not-built alarm | Built, tested end to end in CI including a kind cluster and upstream Hermes |
-| On tree volumes: push, the patch queue, `restore` and `revert`, telemetry beyond the not-built gauge, LFS, database groups, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
+| On tree volumes: database groups (`agentfs.commit=fsync`, `agentfs.group=sqlite`): a SQLite database recorded whole at its commits, its forks landing it whole ([members and points](docs/trees.md#members-and-points)) | Built, tested in CI including a fork claim landing a database in its source on kind |
+| On tree volumes: a mirror per remote, pushing the volume's prefix and optionally the root's history on a branch ([remotes](docs/remotes.md#tree-volumes)) | Built, tested in CI (the Docker, kind and chart git server examples); a failed push is a stderr line, not yet an alarm |
+| On tree volumes: the patch queue at each start, `patch submit`, `patch apply` and `patch status` ([patches](docs/patches.md)) | Built, tested in CI; landing approvals and serving the queue over git are not built |
+| On tree volumes: alarms for pushes, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
 | The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes | Built, tested in CI on kind (with upstream Hermes) and csi-sanity |
 | Under the CSI driver: deleting a volume, several pods on one claim, moving a volume, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
 | The recording engine (`serve-history`, `front`, `run` and the one-shot commands): push to any remote, the patch queue, recovery, Git LFS, databases, forked volumes | Built, on recording state areas; no launcher runs it. A recording-format CSI volume is never served ([moving](docs/runbooks/moving.md)) |

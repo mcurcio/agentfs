@@ -86,6 +86,8 @@ pub(in crate::tree_actor) const CHECKPOINT_TMP: &str = "checkpoint.tmp";
 /// | `page_saved` | the fold's last saving step per file with a live write-open (`Folded::saved_through`) |
 /// | `page_writes` | the page writes the fold holds (`Folded::page_writes`), sorted, each once |
 /// | `chunks` | the fold's chunk records no take, replace or save step has taken yet (`Folded::bytes`) |
+/// | `point_bytes` | the fold's point batches no point step has read yet (`Folded::points`) |
+/// | `groups` | the fold's groups adopted and not yet pointed (`Folded::groups`) |
 /// | `step_heads` | every pointer, row chains included, the fold gives as `Target::Step(s)`: one a switch record at or below B names is an oid there. Its oid is `pointers[pointer]`. At most one per pointer (JC3, JC4) |
 /// | `carried` | the carry files this checkpoint names live frames in, written only by [`Sealed::new`] |
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +103,14 @@ pub(in crate::tree_actor) struct Checkpoint {
     pub page_saved: Vec<(String, u64, u64)>,
     pub page_writes: Vec<RecordNo>,
     pub chunks: Vec<RecordNo>,
+    /// The batches of points no point step has read yet
+    /// ([`Entry::PointBytes`]), sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_bytes: Vec<RecordNo>,
+    /// The groups adopted and not yet pointed ([`super::Entry::Group`]),
+    /// one per tree and group, in that order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<super::AdoptedGroup>,
     /// Pointer to the step that last set it at or below B, while a record
     /// after B may still name that step: its oid is `pointers[pointer]`.
     pub step_heads: BTreeMap<String, RecordNo>,
@@ -127,6 +137,7 @@ pub(super) struct Live<'a> {
     handles: BTreeSet<u64>,
     page_writes: &'a [RecordNo],
     chunks: &'a [RecordNo],
+    point_bytes: &'a [RecordNo],
 }
 
 impl<'a> Live<'a> {
@@ -136,6 +147,7 @@ impl<'a> Live<'a> {
             handles: checkpoint.opens.iter().map(|open| open.handle).collect(),
             page_writes: &checkpoint.page_writes,
             chunks: &checkpoint.chunks,
+            point_bytes: &checkpoint.point_bytes,
         }
     }
 
@@ -146,6 +158,7 @@ impl<'a> Live<'a> {
                 Entry::Call { handle, .. } => self.handles.contains(handle),
                 Entry::PageWrite { .. } => self.page_writes.binary_search(&record.seq).is_ok(),
                 Entry::Bytes => self.chunks.binary_search(&record.seq).is_ok(),
+                Entry::PointBytes { .. } => self.point_bytes.binary_search(&record.seq).is_ok(),
                 _ => false,
             }
     }
@@ -240,6 +253,14 @@ pub(super) fn write_first(dir: &Path, checkpoint: &Checkpoint) -> io::Result<()>
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::tree_actor) struct Durable {
     through: RecordNo,
+}
+
+#[cfg(test)]
+impl Durable {
+    /// The point it proves durable.
+    pub(in crate::tree_actor) fn through(&self) -> RecordNo {
+        self.through
+    }
 }
 
 /// The bytes each segment holds at or below a fold's point, by the
@@ -634,7 +655,14 @@ impl JournalCompaction {
         self.gate.is_some()
     }
 
-    /// Every record at or below `through` made durable (group commit).
+    /// Every record appended so far made durable (group commit), with the
+    /// proof that `through`, the compactor's built point, is: the point it
+    /// asked for, or the mark reached where `through` names a record not
+    /// appended. It waits on [`Durability::last`], never on `through`, so
+    /// no caller can use it to wait on less than the journal holds: a
+    /// durability wait takes only a receipt the journal minted. It may lead
+    /// an fsync of records appended past the built point; group commit
+    /// shares it with any writer's.
     ///
     /// # Errors
     ///
@@ -643,8 +671,10 @@ impl JournalCompaction {
         &self,
         through: RecordNo,
     ) -> std::result::Result<Durable, DurableError> {
-        self.durability.make_durable(through)?;
-        Ok(Durable { through })
+        let mark = self.durability.make_durable(self.durability.last())?;
+        Ok(Durable {
+            through: through.min(mark),
+        })
     }
 
     /// The recovery fold (`journal::fold`) over the published checkpoint,

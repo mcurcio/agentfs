@@ -2,9 +2,11 @@
 
 A tree view is a mount of a git-backed tree. Each close saves the file into its
 own tree, and queues carry changes between an **upstream** and its **forks**. The
-tree views are what `agentfs init` and `agentfs mount` run: a tree volume, on its
-own state area. The recording engine ([recording.md](recording.md)) is what the
-CSI driver runs; its commands refuse a tree volume, and `init` and `mount`
+tree views are what every launcher runs: `agentfs init` and `agentfs mount`, the
+sidecar, the Docker examples and the CSI driver's `agentfs host`
+([csi.md](csi.md)), each a tree volume on its own state area. The recording
+engine ([recording.md](recording.md)) serves recording state areas, which no
+launcher runs; its commands refuse a tree volume, and `init` and `mount`
 refuse its state areas.
 
 Use them to try the model of upstreams and forks: a fork edits like an ordinary
@@ -27,8 +29,8 @@ what they do today, and where they stop.
   published under. Forks are taken in order of `n`, after the root.
 - A **sync** brings the upstream's version into a fork. A **landing** brings a
   fork's save into its upstream. Two lines **collide** when each was written
-  without seeing the other; the upstream's version wins and the loser's lines are
-  kept.
+  without seeing the other; the upstream's version wins, and the fork's whole save
+  loses but stays in history under a collision ref ([collisions](#collisions)).
 - A tree's entries are files, **links** (symbolic links: a file whose bytes are
   its target) and **directories**. A directory is its path, as in git: it has no
   identity of its own, so two trees that make the same directory make the same
@@ -40,9 +42,11 @@ what they do today, and where they stop.
   keeps no empty directory; a directory record keeps one.
 - An entry's **node number** says which file or directory a view's inode is: a
   file's or link's object number, a directory's number (the record that made
-  it). A directory a take adds gets a new number from the take's step, never
-  the source tree's, and a take may add at most 1,048,576 (2^20) directories.
-  Like object numbers, node numbers are the journal's, never history's.
+  it). A directory or file a take adds gets a new number from the take's step,
+  never the source tree's: a file new to the tree, or back after the tree ended
+  it, is on such a number, and a file the tree holds keeps its object. A take
+  may add at most 1,048,576 (2^20) directories and as many files. Like object
+  numbers, node numbers are the journal's, never history's.
 - **Tree-local times** are an entry's access, modification and change times.
   Each tree keeps its own, in its journal and checkpoints; history never holds
   them, as git records no file times.
@@ -61,12 +65,20 @@ target/debug/agentfs --state /tmp/agentfs-trees/state mount \
   /tmp/agentfs-trees/root --fork-mount /tmp/agentfs-trees/fork --fork-key trial
 ```
 
-Use ordinary file calls in either view. Once every view is up the command prints
+Before any view is bound, the mount runs the volume's patch queue: it fetches
+the patches queued on the patch remote and lands them
+([patches](patches.md)). Use ordinary file calls in either view. Once every view is up the command prints
 `mounted volume trial at /tmp/agentfs-trees/root, fork fork/N at
 /tmp/agentfs-trees/fork; stop with SIGINT or SIGTERM` on stderr, after `fork tree:
 fork/N`. Without `--fork-key` every mount makes a new fork, which ends when its view
 is unmounted; under a key, every mount finds the same fork until `fork end
---fork-key` ends it ([forks](#forks-keys-end-and-the-drop)). Stop the mount with
+--fork-key` ends it ([forks](#forks-keys-end-and-the-drop)). A fork has one
+writer for life ([clients](#clients)): a later mount after a clean stop,
+which ends that writer, serves the keyed fork read-only only
+(`--fork-read-only`); a mount without it exits 1 with `this fork has had its
+writer`. Only a killed mount's writer comes back at the next mount. End the
+fork with `fork end` once no mount holds the volume (it exits 75 while one
+does), then mount a new key to write again. Stop the mount with
 SIGTERM or SIGINT, or unmount every view with `fusermount3 -u PATH`: either drains
 the volume, and the process exits 0 once it is released
 ([lifecycle](#volume-lifecycle)).
@@ -120,19 +132,24 @@ the directory of the file naming it, as git does) is checked:
 
   ```text
   not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
-  not built: agentfs.patchremote (patches): queued patches are not applied
+  not built: agentfs.patchaccept (patches): tree volumes do not build this patch setting: the queue runs without it, and a patch an approval or a command would accept is held not_judged
   ```
 
   The capabilities are `alarms` (a mirrored remote's `url`), `push` (a
   left-out remote's `url`, the push size and blob limits, `agentfsPush`,
   `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`),
-  `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs` and `other` (a
+  `patches` (`agentfs.patch*` but `patchRemote`, `patchFetchTimeout` and
+  `patchAccept = cleanMerge`, and `agentfsPusher.*`), `lfs` and `other` (a
   remote's `fetch`, `push` and `mirror` among them). The `agentfs.not_built`
   gauge counts them by `capability` ([telemetry](telemetry.md)), the
-  standing alarm for a setting that does nothing yet. `agentfs.nested =
-  exclude` is built and not listed, and so are `agentfs.overlayLimit` (the
-  lag gate's overlay limit, below: a value that is not a positive size exits
-  1 before the volume is staged) and the remote keys tree volumes push with;
+  standing alarm for a setting that does nothing yet. `agentfs.overlayLimit`
+  (the lag gate's overlay limit, below: a value that is not a positive size
+  exits 1 before the volume is staged) and the remote keys tree volumes push
+  with are built and not listed;
+- `agentfs.nested`, at any value, exits 1 before the volume is staged,
+  naming the key: it is deleted, since tree volumes record nested
+  repositories as written ([nested repositories](#nested-repositories)), and
+  an operator keeps paths out with `info/exclude` or `-agentfs`;
 - each `[remote "<name>"]` with a `url` is mirrored: the volume's history is
   pushed there in the background, never delaying a save
   ([remotes](remotes.md#tree-volumes)). A remote that cannot be pushed to is
@@ -147,13 +164,42 @@ Every key is in
 ### Running a command in the mount
 
 `mount ROOT [FLAGS] -- COMMAND [ARG]...` starts COMMAND once every view is up,
-with the mount's stdio and environment, as `dbus-run-session` and `ssh-agent
-COMMAND` do. Its exit is a trigger like a stop: the volume drains, and the mount
+with the mount's stdio, environment and working directory, as
+`dbus-run-session` and `ssh-agent COMMAND` do. The working directory is the
+caller's, not the view: a relative path names a file outside the mount, which
+nothing records. Name files under ROOT, or `cd` into it first
+(`mount ROOT -- sh -c 'cd ROOT && ...'`). Its exit is a trigger like a stop: the volume drains, and the mount
 exits with the command's status when that is not 0 (128 plus the signal's number
 for a command a signal ended), else with the drain's. A SIGTERM or SIGINT while
 it runs is sent on to it as SIGTERM, and the drain starts. A command that cannot
 start (not found) drains the volume and exits 127. A migration copies files in
 this way, through the view, with no wait for the mount to appear.
+
+A process the command leaves behind (one it started in the background) is
+left alone: the mount neither kills it nor times it out. While it keeps a
+file, or its working directory, in a view, that view stays busy, and `mount`
+waits for it to let go before the drain ends and `mount` exits. To find it:
+while the views are mounted, `fuser -vm ROOT` or `lsof ROOT` lists every
+process using one. Once the drain has begun, each view is lazily unmounted
+and ROOT no longer names it, so look for its device instead: note it while
+it is mounted with `findmnt -no MAJ:MIN ROOT` (for example `0:41`), then
+`lsof -n | awk '$6 == "0,41"'` lists the processes still holding files
+there. Ending that process ends the wait.
+
+Once the drain has begun, such a process records nothing more. Its view's
+client is detached, so a file it creates or writes through the view, by a
+path relative to a working directory in it included, answers `EROFS`. Its
+view is lazily unmounted, so ROOT names the bare mount point again: a file
+it writes by ROOT's path lands in that directory, outside every view, and
+is never recorded. The next `mount` at ROOT then refuses to start, `the
+mount point ROOT is not empty: files in it would be hidden by the mount and
+never recorded ...; move them out first`, and exits 1. With
+`--seal-mountpoint` ([restarting](#restarting-after-a-crash)) the bare
+mount point is root's with mode 0000, so a non-root process's write there
+answers `EACCES` instead. An operator who meets the refusal moves the files
+out of ROOT, and writes any that should be recorded through a view of the
+next mount. To keep it from happening, have COMMAND end or wait for what it
+starts in the background before it exits.
 
 ### Restarting after a crash
 
@@ -201,7 +247,8 @@ agentfs --state STATE host --launcher ID --volume NAME   # stdin: the parent's s
 
 It boots as `mount` does, under the launcher `ID`: the volume checked against
 `--volume`, the operator settings read and each key not built logged, the
-volume staged and its domains restored, the view host started. It then writes
+volume staged and its domains restored, the patch queue run
+([patches](patches.md)), the view host started. It then writes
 a hello line and answers each request by its id, at once unless a pending
 `close` holds the mount point, client or fork it names: `open` a view of the root or
 of the open fork under a key at a mount point, with a client label, an access
@@ -248,7 +295,7 @@ Every commit names its volume, its writer and where the writer ran, in this orde
 <subject>
 
 Agentfs-Writer: <writer>
-Agentfs-Cause: <Root | Direct | Landing | Sync>
+Agentfs-Cause: <Root | Direct | Point | Landing | Sync>
 Agentfs-Tree: <root | fork/<n>>
 Agentfs-Event: <step number, 0 for the Root>
 Agentfs-Volume: <volume name>
@@ -257,7 +304,7 @@ Agentfs-Namespace: <namespace>     each pod field only when given
 Agentfs-Pod: <pod>
 Agentfs-Pod-Uid: <pod uid>
 Agentfs-Node: <node>
-Agentfs-Format: envelope-2         every commit but the Root
+Agentfs-Format: envelope-<n>       every commit but the Root: 2, 3 or 4 (below)
 Agentfs-Open: <n>                  a save that closed an open
 Agentfs-Collisions: <json>         a landing that decided any
 ```
@@ -267,7 +314,11 @@ A save's writer is its client (below), `<label>#<n>@<launcher>/<tree>`, for exam
 mount it came through. The
 journal keeps both with each write-open, so a save recovery makes after a crash
 names the writer that opened the file and where it ran, not the restarted process.
-A landing merge's subject is `Landing by <writer>`, and its writer and pod trailers
+A save's subject names its step and its writer: `Create by <writer>` for a
+new file or a hard link (a new file's commit holds it empty), `Direct by
+<writer>` for a write-open's close, `Rename by <writer>`, `Unlink by
+<writer>`, and the directory steps below ([what a commit
+holds](#what-a-commit-holds)). A landing merge's subject is `Landing by <writer>`, and its writer and pod trailers
 are those of the save it lands. A sync, the Root commit and every event `agentfs`
 causes (a drop, a claim's release, an end or a release the domains judge) are
 `agentfs`'s, with the pod context of the process that serves the volume; an event a
@@ -399,6 +450,64 @@ The journal records a drop as `Change::Drop { fork }`: its pointer changes delet
 the branch and the queue entries, and the actor, the restart's replay and the
 builder each forget the tree.
 
+### Forks made at a commit
+
+A keyed fork of the root can start at a commit of the root's line instead of
+the root's head (`create_at`, for the integrator launcher): a revert's or a
+patch's fork, keyed `revert/<C>` or `patch/<n>/<tip>`, starts at the commit its
+change was written against. The commit must be on the root's first-parent line;
+one off it is refused (`NotOnLine`) and nothing is written. A second call under
+an open key returns that fork, whatever commit it names. The create is one
+journal step, `Change::Fork` with its start: the start's files are read as a
+take of that commit reads them, so the fork holds the same files, object
+numbers and line versions a fork made when the root's head was that commit
+would hold. Its landing is judged by the ordinary rules: a fork made at `B` and
+saved decides as a fork made when the head was `B` whose sync was not taken
+before its save ([R18](target-architecture/rules-ledger.md#13-patches-and-reverts)).
+
+Every fork's start, `create` and `create_at` alike, leaves out each path a
+nested repository's crossing rules never carry (a lock, a temporary object;
+[nested repositories](#nested-repositories)). If the start holds one, the
+fork's branch is one `Sync` commit by the volume on the start, without it;
+otherwise the branch is the start commit (or the upstream's head).
+
+### The Apply step
+
+A restore, a revert and a patch write their files in one step: an Apply step,
+`Change::Apply`, one journal record holding every entry (files, directories,
+removes, database groups; its bytes in pieces of at most 16 MiB, as a take's)
+and one history commit. The commit's subject is `Restore by <writer>` for a restore and
+`Apply by <writer>` for a revert or a patch, its cause `Direct`, and an
+`Agentfs-Source` trailer names what it applies (`restore <commit> <path>`,
+`revert <commit>`, `patch <n> <tip>`). An entry already as planned is skipped; a
+plan that changes nothing records nothing. A plan whose path has a pending save
+waits for it. The plans are read from history on a stopped volume: a restore's
+plan is the commit's files under the path (removing what the commit lacks), and
+a revert's is the commit's change undone over its first parent. A revert of a
+path the crossing rules never carry whole (a nested repository's objects or
+locks) is refused, and so is a restore or a revert into a path the rules keep
+untracked.
+
+A database group is written whole ([members and points](#members-and-points)).
+A restore whose path holds a member on either side, and a revert of a commit
+that changed one, plan the member's group as one entry at a point of the
+root's line: the restore's commit, or the reverted commit's first parent. The
+step writes every member as that point holds it, read back from its pieces,
+and removes each member the point lacks; the record lists them as a point
+lists its members, each whole. After the record each member is placed in the
+tree's untracked area, written aside and renamed into place, and the group's
+next point copies every member. As a take does, the step notes its groups
+under `<state>/untracked/.placing/` before its record and drops the note once
+they are placed, so the next open lays out a group a stop left unplaced from
+history (`tree TakeRelaid`); a failed placement is said (`tree
+ApplyAreaFailed`) and keeps the note. A group already as the point holds it
+(the same pieces and metadata) is skipped, and a group with a member open for
+writing refuses the step (`Busy`). On a revert's fork the group lands or loses
+whole, as any change of a group: it lands while the root's group is the one
+the reverted commit left, and loses whole, kept under its collision ref, once
+a later point changed it. A patch writes no group: a patch that changes a
+member is held (`unsupported`).
+
 ## Volume lifecycle
 
 A volume is staged while a mount serves it, draining once it is told to stop, and
@@ -422,19 +531,23 @@ row and counts as released.
   release is judged from Clients alone. A reconcile that cannot record says
   `tree ReconcileFailed` on stderr. Every signal is an event on the mount's one
   channel; nothing polls.
-- **Release.** Each client's end and each landing a take makes re-judge the
-  release. It waits while the volume is staged, while any client is attached, and
-  while any tree's queue holds an entry; with none, `VolumeReleased Keep` (by
+- **Release.** Each client's end, each landing a take makes and each failed
+  take re-judge the release. It waits while the volume is staged, while any
+  client is attached, and while any tree's queue holds an entry, unless that
+  tree's take is failing; with none, `VolumeReleased Keep` (by
   `agentfs`) is recorded, the mount leaves its loop, waits for every view to end,
   and exits 0. A view whose file a process holds open ends when that file closes.
   No remote is asked: the stop gives each remote one last push within
   `--push-grace` ([remotes](remotes.md#at-a-tree-volumes-stop)), and the release
   does not wait for it.
-- **A failed builder holds the release.** Queues are read from the journal, but an
-  entry is taken only once history is built behind it. While the builder fails,
-  the drain waits: the volume stays `Draining`, recording goes on, the process stays
-  up with the builder's alarm, and Kubernetes' grace period ends it. Nothing
-  recorded is lost: the next mount recovers every record and builds it.
+- **A failing take does not hold the release.** A stop does not wait
+  indefinitely for a take that keeps failing. A tree whose queue holds an entry
+  whose last take failed ([takes](#takes)) holds nothing back: every later entry
+  of it waits behind that entry. The release leaves its entries queued and names each on stderr,
+  `tree DrainLeft: tree=<t> entry=<e>: <error>; it stays queued and is decided
+  again at the next start`. A take waits for history built behind its entry, so
+  a failed builder fails it the same way. Nothing recorded is lost: the next
+  mount recovers every record, builds it and decides each entry again.
 - **A stopped actor ends serving.** After a recording failure stops the actor,
   nothing more can be recorded, so no drain can finish. Once its views have
   ended, the mount exits 1 with the actor's error; a stop closes its views first.
@@ -501,7 +614,9 @@ only once a failed fsync has stopped the actor. The release that follows
 appends the open's close record (see [the journal](#the-journal)) as a call is
 appended: one `write(2)`, no fsync, durable with the next `fsync`, FSYNCDIR,
 `O_SYNC` write or builder batch. A client's end closes its open files as saves
-the same way, with no wait. A clean unmount makes every record durable before
+the same way, with no wait. At a stop the end comes before the views close, so
+a `RELEASE` the kernel sends after it (a command that just exited) finds its
+open saved already and is answered with nothing more to do. A clean unmount makes every record durable before
 the state area's lease is released.
 
 **What a power cut loses.** It loses a suffix of the journal: no record
@@ -544,8 +659,25 @@ releases began, in the order they began. While a save is pending:
 | an open by the file's own client, read-only or for writing | no | the file as that client's pending saves leave it: each save's own calls and the page-write pieces it takes, replayed on the saved bytes in close order. Another open's unsaved calls are not in it. A write-open's own save replays its calls on the saved head. One pending save whose base did not move and with no page write is its open's view, at no cost. Two or more, a moved base or page writes are folded at each such open: the actor's lock is held only to take a snapshot (the saved map, the saves' call counts, the file's page writes, a reader of the journal), and the saves' calls are read back and replayed with the lock released, so other views and the volume's other calls do not wait. The opening view does: it has one request thread, so its other requests wait for the fold, about a second for a million appends. A read-only open reads the file as of its snapshot; a write-open is recorded in the snapshot's hold and gets its view in a second hold, with any page write of the file made meanwhile on it |
 | an open by another client of the tree | no | the saved content |
 | a second close of the file | no | begun and answered at once; its save lands after the earlier one, so a file's saves land in the order its closes began. A client's end saves its open of the file after every save of it begun before the end |
-| a rename of the file | no | the file keeps its object, and the save lands at the new name |
+| a rename of the file | no | the file keeps its object, and the save lands at the new name; history commits the save before the rename, at the old name (below) |
 | an unlink of it, a rename onto it, a move from the untracked area onto it, a move of it out of the tree, a path `truncate(2)` of it, a time set (`utimensat(2)`) of it | **yes** | the call is retried from the save worker once every save of the file begun before the call has landed or failed. History holds those saves, then the delete. For every call but a move out, a save of the file begun after the call does not hold its retry: it lands after the call, so a client that keeps closing the file never keeps the call waiting. A time set is made after the landing of the saves it waited for; a save begun after it lands later and moves the modification time again. A move out of the tree waits for every save of the file, one begun after its refusal too, and copies the landed content into the area: the moved-out file carries every close answered before the move, and no save lands on the tree's file after its name is gone. A client that keeps closing the file keeps a move out of it waiting |
+
+**History builds a rename after its file's earlier saves.** History shows
+the calls in the order they were made, though a rename returns before the
+save it follows lands. Each save of the file begun before the rename (for a
+directory's rename, of every file under it) is committed just ahead of the
+rename's commit, at its own event and date and at the file's old name, and
+passed over where its own record comes. So git's lock-then-rename
+(`index.lock` written, closed and renamed onto `index`) reads in history as
+the lock's save, then the rename (`git log --name-status`: `A index.lock`,
+then `R index.lock -> index`): no commit shows a file under its new name
+without the content it was renamed with. A batch never ends between such a
+rename and its save's own record: a restart builds on from the built point
+with nothing built ahead, so it would commit that save a second time, one
+event twice on the branch. One that reaches the rename before the save's record is
+durable ends just before the rename, and the builder goes on at the next
+record appended, never on a timer. The `atomic_save` release figure times
+the loop ([performance](performance.md#tree-views-release-build)).
 
 Takes, syncs and landings treat a pending save as an open file: one that touches
 it waits for the save's built event, and one that does not lands meanwhile.
@@ -663,32 +795,41 @@ A view reads a map with the actor unlocked: the lock is held only to clone it.
 
 ## The library
 
-`agentfs_engine::tree_actor::TreeActor` holds an exclusive state-area lease.
-`TreeActor::create` makes a volume, `TreeActor::open` recovers one and never creates,
-and `state_area::TreeStateArea`'s `inspect` (the `StateArea` port) reads what a state
-area holds without the lease.
-`tree_actor::Recording` serves a volume: the actor behind its one lock, with
-`durable`, `durable_all` and their deferred forms waiting for durability outside it.
-`Recording::open` makes every recovered record durable and serves at once, from the
-journal: it never waits for history. Dropping the last `Recording` makes every record
-durable and builds it.
-`Recording::history` is the one owner of the Git store (`History`: the built point,
-`wait_built`, built snapshots, lag), and `settle` waits until every record so far is
-built: call it before reading Git. `TreeActor::head` settles first. Each recorded call names
-its writer as a `WriterAt` (the writer and its pod context). `write_open`, `write`,
-`truncate` and `close` are the recorded file calls; `mkdir`, `rmdir`, `symlink`,
-`rename`, `unlink`, `set_meta` (chmod and chown) and `set_times` the recorded
-steps on names, metadata and times. `node`, `node_at` and `children` show each
-entry as a view presents it. A view reaches them through
-`agentfs_engine::session`: a `TreeSession` locks the actor with its client's tree and
-writer, and `Sessions` is the binder Clients binds each client's authority to. Upstream and fork
-share one bare repository. Merge identity is separate from an open object's
-identity. See [library/engine.md](library/engine.md).
+A consumer serves a tree volume through the library crate `agentfs` and its
+service ([the consumer API](library/agentfs.md#the-consumer-api)):
+`agentfs::service::init` makes the volume, `Domains::stage` recovers and
+serves it, and each bound client reaches its tree through its session
+(`agentfs::engine::session::TreeSession`), whose guard makes the recorded
+calls: `write_open`, `write`, `truncate` and `close` on files; `mkdir`,
+`rmdir`, `symlink`, `rename`, `unlink`, `set_meta` (chmod and chown) and
+`set_times` on names, metadata and times; `node`, `node_at` and `children`
+show each entry as a view presents it. Upstream and fork share one bare
+repository. Merge identity is separate from an open object's identity.
+
+History trails the files: `Recording::settle` (through
+`Domains::sessions().recording()`) waits until every save begun before it is
+built, so call it before reading Git. A staged volume's take worker lands
+its forks with nothing else running ([reading history and landing
+forks](library/service.md#reading-history-and-landing-forks)).
+
+Under the service, `agentfs_engine::tree_actor::TreeActor` holds the state
+area's exclusive lease and `tree_actor::Recording` serves the volume: the
+actor behind its one lock, with `durable`, `durable_all` and their deferred
+forms waiting for durability outside it. It serves at once from the journal
+after recovery, never waiting for history, and dropping the last `Recording`
+makes every record durable and builds it. `Recording::history` is the one
+owner of the Git store (`History`: the built point, `wait_built`, built
+snapshots, lag). The engine's own openers and the calls that name a tree and
+a writer are the service's and the tests', not a consumer's ([outside the
+consumer API](library/agentfs.md#outside-the-consumer-api), [test
+builds](library/engine.md#test-builds)). See
+[library/engine.md](library/engine.md).
 
 ## What a commit holds
 
-Each commit (`Agentfs-Format: envelope-2`) keeps three entries per file or link
-and one per directory, in two levels of hashed folders:
+Each commit (`Agentfs-Format: envelope-2`; `envelope-3` where its tree holds a
+member, `envelope-4` where it holds a keyed entry, below) keeps three entries
+per file or link and one per directory, in two levels of hashed folders:
 
 ```text
 files/<aa>/<bb>/<path>      the file's bytes, a link's target
@@ -725,6 +866,63 @@ private checkout (`trees/<tree>/` in the state area) mirrors `files/`:
 `trees/root/2e/65/a`. A link is checked out as a regular file (mode `0600`)
 holding its target: the state area never holds a symbolic link.
 
+A group's member ([members and points](#members-and-points)) has no `files/`
+entry: its bytes are pieces of 4 KiB in a fifth folder, and its `lines/` leaf
+holds four elements, its value an opaque version and the fourth its length:
+
+```text
+pieces/<aa>/<bb>/<path>/<i>   one piece of a member; <i> is offset/4096 as eight hex digits in four folders
+lines/<aa>/<bb>/<path>        JSON [identity, {"version": e, "history": [...]}, meta, {"pieces": {"piece": 4096, "length": n}}]
+```
+
+A member holds exactly ceil(length/4096) pieces, every index present, the last
+holding what remains; an empty member has no folder. A point writes only the
+pieces it copied: a truncate deletes the pieces past the new length and
+rewrites the last, a growth stores every index it reaches, a hole's as zeros.
+Every commit whose tree holds a member is `Agentfs-Format: envelope-3`, which an
+`envelope-2` reader refuses; a volume with no member writes `envelope-2` as
+before. A member's bytes at a commit are its pieces in index order, cut to the
+leaf's length:
+
+```sh
+p=$(printf %s state.db | git hash-object --stdin | sed 's#^\(..\)\(..\).*#\1/\2#')
+git archive <commit> "pieces/$p/state.db" | tar -xO | head -c <length> > state.db
+```
+
+A file kept whole ([nested repositories](#nested-repositories)) has its
+`files/` entry as any file, one blob per version, and a leaf of four
+elements: `[identity, {"version": e, "history": [...]}, meta, {"whole": {}}]`.
+An `envelope-2` or `envelope-3` reader refuses the fourth element; it never
+misreads it.
+
+**Keyed entries.** Git refuses a tree entry named `.git` in any spelling
+(`.GIT`, `git~1`, `.git.`, an NTFS stream such as `.git:x` or `git~1:y`:
+`agentfs_contracts::paths::is_dotgit`, as git's fsck), so a file whose path has such a component (a nested repository's
+own files) keeps its entries under its path's key, as a directory's record
+does, in top folders of their own:
+
+```text
+keyed-files/<aa>/<bb>/<key>    the file's bytes, a link's target, in git's mode
+keyed-lines/<aa>/<bb>/<key>    JSON {"path": <path>, "leaf": [identity, value, meta, ...]}: the leaf, with its path
+keyed-pieces/<aa>/<bb>/<key>/<i>   a member's pieces, where a member's path is keyed
+```
+
+`key` is the whole `git hash-object --stdin` of the path and `aa`, `bb` its
+first four digits. Only the `keyed-lines/` leaf holds the path; its other
+entries are found by the same key. A path is held one way only: a keyed
+entry for a path git accepts, a named entry for one it refuses, a path in
+both `lines/` and `keyed-lines/`, or a key that is not its path's, is a
+format error on read: a history that recorded an NTFS stream spelling
+(`.git:x`) as a named entry, before those were keyed, reads as one, and
+nothing migrates it. So history passes a remote's `git fsck` (but see
+[nested repositories](#nested-repositories) for `.gitmodules`), and every
+reader (replay, takes, checkouts) reads the path from the JSON. Every commit
+whose tree holds a keyed entry is `Agentfs-Format: envelope-4`, which an
+`envelope-2` or `envelope-3` reader refuses; it may hold members too. A
+private checkout holds the keyed files under `keyed-files/<aa>/<bb>/<key>`.
+[runbooks/nested-repositories.md](runbooks/nested-repositories.md) lays a
+commit's files out with `git` alone.
+
 A directory step is a commit like a save: `Mkdir by <writer>`, `Rmdir by
 <writer>`, `Symlink by <writer>`, and `Meta by <writer>` for a chmod or chown. A
 directory's rename is one commit: every file under it gets a new name version,
@@ -751,6 +949,203 @@ tree the batch made (all of it) or dropped. A start after a kill, whose built
 point is past its checkpoint, carries the checkpoint's objects and locals to the
 built point with those records and reads each tree once, at the built point. A
 checkout of history shows checkout times, as git's does.
+
+## Members and points
+
+`info/attributes` lines `<pattern> agentfs.commit=fsync agentfs.group=sqlite`
+make each matching file a member of a group: a SQLite database (`state.db`) and
+its `-wal`, `-journal` and `-mj*` files, known from their names alone. A
+`-shm` is never a member: SQLite rebuilds it, so it stays in the untracked
+area. `agentfs.commit=fsync` without `agentfs.group` is a group of one file
+(a log held open). `agentfs.group` without `agentfs.commit=fsync`, or a kind
+other than `sqlite`, refuses the volume
+([configuration](configuration.md#operator-attributes)).
+
+A member is an ordinary file of its tree's untracked area, written in place
+by every open; only a point records it, never its own close. A point is every
+member's bytes at one instant, one step and one commit, `Point by <writer>`
+(`Agentfs-Cause: Point`):
+
+| Trigger | The commit it catches |
+|---|---|
+| the `-journal` leaves use: unlinked, cut to zero, or its first byte zeroed | a rollback-journal transaction (`delete`, `truncate`, `persist`, EXCLUSIVE locking): one point per transaction, after the call |
+| an fsync of a member while the `-journal` is not in use | a WAL commit at `FULL`; a checkpoint |
+| the group's last write-open closed, or an unlink that leaves none; the volume's stop | the last state |
+| a change (a write, an unlink, a rename) by another writer than the writer of the group's change since its last point | none: a point names one writer; made before the change, even inside a transaction |
+| 64 MiB written since the last point, the `-journal` not in use | commits that never sync |
+| a rename into or out of the group's names | the new membership: within one group not while the `-journal` is in use; across two groups always, one point holding both groups, one commit, the file keeping its identity, so the change lands or loses whole |
+| a fork of the tree, the `-journal` not in use | the fork's start; in use, the fork starts from the last point |
+| the open after a stop that was not clean | everything a kill left, named by the volume (`Point by agentfs`): member writes are not journaled, so no one knows who wrote them |
+
+**In use.** The `-journal` is in use while a rollback transaction is in
+flight, as SQLite judges it: at the group's first write-open (none other
+left) when it is not empty and its first byte is not zero (SQLite's hot
+journal test, which agentfs reads in the untracked area); then from a write
+to it until its unlink, its cut to nothing or a write that leaves its first
+byte zero (the commit); never with no write-open of the group left. While it
+is in use no point is made but before another writer's change and at a rename
+across two groups.
+
+**A group is adopted whole.** Adoption is a group's, never a name's. A tree's
+group is adopted while the tree holds a member of it, or while its record
+says so: the first file made at a name of a group none of whose names is
+taken (no file in the untracked area, no tracked entry) appends the group's
+record (`Group`, with its form) and makes it durable before the file exists.
+From then on every regular file of the area at the group's names is a member,
+whatever made it: no member's create, rename or unlink is recorded on its
+own, and the group's next point holds what the area holds. A rename onto a
+name of a group not yet adopted adopts that group the same way, before the
+rename. A group one of whose names is already taken is not adoptable (an
+`x.db` that `*.db -agentfs` once left untracked, or a tracked `x.db` of
+another form): its new names stay untracked, as untracked files, and each
+open says them as `tree Unadopted`. Moving every file of the group out of
+the mount and back in adopts it whole
+([runbook](runbooks/recording-failures.md#11-a-database-groups-point-or-adoption)).
+The record carries the form, so a later change of the rules does not move
+an adopted group. A point of the group ends its record: from there the
+tree's shape says, and a point that finds no member leaves the group
+unadopted until its next first file.
+
+A call that makes a point holds its group's gate, outside the actor's lock,
+from before it reports to after its point: the point begins under the lock
+(its first record), its members are read from the area in batches of at most
+1 MiB, each appended to the journal in its own short hold, then the `Point`
+step. Only the group's calls wait meanwhile; other files' calls and other
+groups' go on. The copy holds the pieces each member's calls wrote since the
+group's last point, those it grew into and the last after a cut, read whole,
+so a piece written in part is of one instant; at a group's first point, after
+a failed copy and at a recovery it holds every member whole. A point is
+appended before its call returns; the report of an fsync does not wait for
+the disk, and its caller answers the fsync once every record is durable
+(`durable_all_then`). A rollback-journal commit's point is made inside its
+`-journal`'s unlink, which is not an fsync: at `synchronous=FULL` SQLite does
+not sync that unlink, so a power cut right after a `COMMIT` may lose the
+transaction and its point together; the next transaction's journal
+fsync makes that point durable. `synchronous=EXTRA` syncs the directory after the
+unlink (FSYNCDIR), which makes the point durable before `COMMIT` returns. A copy
+that fails fails its call (EIO) and records no step; its batches are never
+read, and the group's next point copies every member. A clean stop leaves
+`clean-stop` in the state area; without it, the next open makes each group's
+recovery point before any call: each group the tree holds a member of, and
+each adopted by its record with no point yet, so a kill before a group's
+first point leaves it recorded at the next open. A group whose files are
+those of its last point, as built in history (the same names, and each
+file's mode, owner, length and bytes), makes no recovery point: a save of
+nothing commits nothing. A member made and unlinked
+before the kill is not in it. One group's failed recovery point is said
+(`tree PointFailed`) and left to the group's next point; the open goes on.
+One database per transaction is safe after a kill. A transaction across
+attached databases is not: SQLite commits it by deleting a super-journal
+(`<db>-mj…`) whose full path each database's `-journal` names, and each
+database is its own group, pointed one at a time, so a kill in the middle of
+that commit may leave a point that restores torn (a database half written
+beside a `-journal` whose super-journal the point lacks, which SQLite does
+not roll back). A fork, or a restore at another path, can never find the
+named super-journal. Nothing detects or refuses such a transaction
+([guarantees](guarantees.md#tree-views)).
+Each member call runs on its group's worker, a thread named `tree-group`, in
+arrival order; a worker ends once its queue is empty and its group has no
+write-open. A client's end closes its member write-opens there, and the
+group's last makes its point. The volume's stop waits for every queued
+member call before its own points. The lag gate counts a group's points as the
+group's own: no other file waits for them, and a member's call waits only for
+its group's.
+
+**Through a view.** A view serves a member from the untracked area: a
+lookup, a listing, a read, `getattr`, a read-only open, FLUSH and a setattr
+without a size are the area's, on the view's own thread. Every call that
+changes a member or may make its point is queued on its group's worker and
+answered from there: a create or a regular file's `mknod` (made by the
+group's call, after the group's record when it adopts the group), a
+write-open (an `O_TRUNC` one reports its cut), a write (an `O_SYNC` or
+`O_DSYNC` one synced and reported), a setattr with a size, an `fsync`, a
+RELEASE, an unlink and a rename of a member onto a member's name. The view's
+thread goes on meanwhile, so a held group holds only its own calls. An
+`fsync` is answered once every record is durable. A rename of a member onto
+any other name, of any other file onto a member's name, and a hard link of
+or onto a member answer `EXDEV` with nothing changed (`mv` then copies, as
+across filesystems); a name of a group that is not adoptable is untracked,
+so it is across too. A directory, a link, a FIFO or a socket at a member's
+name answers `EINVAL`. A view's end waits for every member call it queued.
+
+**The directory wait.** Linux holds a directory's lock through a create,
+`mknod`, unlink or rename in it, and shared through a lookup of a name it has
+not cached (a view caches none). A member's such call holds it while it is
+queued and while it makes a point, and a rollback transaction's point is made
+inside its `-journal`'s unlink. Meanwhile other files' creates, renames,
+unlinks and first lookups in that directory wait too, for one point's copy
+(the pieces written since the group's last point; every member whole at its
+first point and after a failed copy). Reads, writes and opens of names
+already looked up do not wait. Answering the commit before its point would
+remove the wait and break [recording before return](guarantees.md#tree-views),
+so it stays. Keep a database in a directory of its own.
+
+`ci/e2e-trees-groups.sh` measures it on ext4 with the release image, with no
+bar: while a `delete` database at `FULL` commits sixteen 4 MiB transactions,
+a tracked file's create, rename and unlink in the database's directory took
+p50 0.06 to 0.20 ms, p99 2.3 to 4.5 ms and at most 15 to 33 ms; in another
+directory p50 0.06 to 0.19 ms, p99 2.0 to 3.4 ms and at most 9 to 29 ms. A
+4 KiB write to an open tracked file during the copies took p50 0.02 to
+0.03 ms, p99 0.4 to 0.6 ms and at most 3 to 19 ms. Those are two runs of about two and three
+thousand calls each; sixteen points are fewer than 1% of them, so a wait
+shows only in the maximum.
+
+A fork holds the gate of every group of its upstream, the shape's and the
+adopted ones, each taken in its main path's order before the actor's lock (a
+group adopted meanwhile sends it round again), and makes each group's point
+before its step, so it starts from its groups at one instant. A fork with a
+member write-open is not dropped.
+
+**Landings and syncs.** After its point a group is one unit
+([referee](library/referee.md)): one lock key, its main path; a member's
+write-open holds it, so a take that writes a member waits in the queue while
+any member of its group is open in the receiving tree (P1), and every step
+that changes a member (a point, an unlink, a rename, a take) touches that key,
+so a take decided before it is decided again. The last write-open of a group
+to close wakes the takes waiting on it. A fork's point
+lands whole when the upstream's group is the one it was written over; when
+both changed it, the upstream's wins whole and the fork's point stays in
+history under its collision ref (`Opaque`). A sync shows a group the fork
+holds an undecided point of as the fork holds it. A take that writes a member
+waits for its group's queued member calls, holds its gate, then lands under the
+actor's lock, refused while a member of the group is open (it waits in the
+queue again, never on a thread): it records the
+step, then places each member it leaves in the tree's untracked area from the
+take's bytes, whole, written aside and renamed into place, and removes each
+member it moved or ended; the group's next point copies every member. Before
+its record the take notes its groups durably under
+`<state>/untracked/.placing/`, and drops the note once they are placed. A
+stop in between leaves the note: the next open lays each noted group out in
+the area as history holds it (`tree TakeRelaid`) before anything else, so
+the area holds the take, or the group as it was when the take's record did
+not reach the journal, and no recovery point records an unplaced take as a
+revert. A placement that fails while the volume runs is said
+(`tree TakeAreaFailed`); the group's next point records what the area holds. The
+take's record carries each member's form (`forms`) and its length (`kept`).
+A program that holds its database open for life stalls the landings of its
+group until it exits.
+
+**Reading a member back.** `git checkout` and a plain clone do not show a
+member: its bytes are pieces under `pieces/`, read back in index order
+([what a commit holds](#what-a-commit-holds)), and restored with every
+member of its group in one command
+([runbook](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume)).
+A plain `git merge` of two branches that both changed a member corrupts it:
+no git attribute makes git take a folder whole, so merge a volume's branches
+only through its landings.
+
+**Costs.** A point adds to history about 0.9 times the bytes of the pieces
+it changed; a commit in WAL mode changes about 1.8 times the pieces one in
+`delete` mode does ([performance](performance.md#database-groups-bars) has
+the figures). A group's first point,
+a recovery's and each `VACUUM`'s hold the whole database; so does more of
+each point with `auto_vacuum=FULL`, pages smaller than 4 KiB, or a `-wal`
+that grows without `journal_size_limit`. Nothing prunes history. A point of
+a member costs a commit of 16 to 100 objects, and pieces stay 4 KiB whatever
+the database's page size (there is no setting). A member's file in a
+volume holds every write at once, but history holds only its points: what
+the program wrote since the last point is in the file only, as on any
+disk until the program commits.
 
 ## The journal
 
@@ -781,6 +1176,14 @@ appends it and applies it to the saved state the views serve; it runs no git.
   of an open with none. Compaction folds it into the open's record in the
   checkpoint while the open lives, so it goes into no carry file: it leaves
   with its segment, and a fold from the checkpoint restores it.
+- **The group record.** A group's adoption is a record of its own, `Group`,
+  naming the tree, the group's main path, its form and its writer, appended
+  and made durable (one journal fsync) before the group's first file is made
+  ([members and points](#members-and-points)). It is no step: it builds no
+  commit, adds to no lag and moves no pointer. The fold keeps one per tree
+  and group until a point of the group or the tree's drop, and a checkpoint
+  carries those it keeps (`groups`). Recovery refuses (`Format`) one whose
+  tree the journal does not have.
 - A failed step keeps serving and saves at the next step in its tree. Only a failed
   journal `fsync` (a leader's, or the fsync of the directory a checkpoint is
   renamed in) or rollback stops the actor; a
@@ -940,6 +1343,8 @@ the private checkouts copied, the checked-out files' maps rebased onto them
 - A save is visible to every view once it lands, before it is built, and to its
   own client from its release ([pending saves](#pending-saves)). Git's refs,
   commits and checkouts show only what is built.
+- A rename is built after its file's earlier saves, each committed just
+  ahead of it ([pending saves](#pending-saves)).
 - Takes are decided on built history, off the actor's lock (below, "Takes").
 - A commit is dated by its step's record, in `+0000`. A replay after a crash may
   make other objects for steps nothing had seen built.
@@ -1041,7 +1446,7 @@ the private checkouts copied, the checked-out files' maps rebased onto them
   held back by this limit. The actor reports every tree's overlay as it releases its lock, so the
   gate sees it grow at each step and shrink at each rebuild, without a timer.
   A known open item: the actor's rebuild at a built event runs only when a
-  host's take worker calls in (`Recording::progress`) or at the volume's next
+  volume's take worker calls in (`Recording::progress`) or at the volume's next
   step. While a tree's calls wait here there may be no step, so a take worker
   busy in a long take keeps them waiting after history has caught up: one
   `create` run with a fork view held a call 310 s. The waiting-primitive work
@@ -1141,8 +1546,9 @@ a call to a file map.
 
 ## Takes
 
-A tree's queue entries are taken one at a time per volume, by the view's worker or
-by `take_next`. Each take runs in three parts:
+A tree's queue entries are taken one at a time per volume, by the staged
+volume's take worker ([the service](library/service.md#reading-history-and-landing-forks))
+or by `take_next`. Each take runs in three parts:
 
 1. Under the actor's lock: pending closes in the tree save first, then the take
    reads its inputs: the keys the tree's write-opens hold, the last step that moved
@@ -1162,6 +1568,38 @@ links](library/engine.md#landing-directories-metadata-and-links)); a landing tha
 fast-forwards takes the fork's commit, directories and all. A take never leaves
 an entry without its directory.
 
+A take reads other trees' commits with no tree's object numbers: the files it
+adds get the receiving tree's own numbers when its step is recorded, and the
+record holds them, so its replay, the builder and a checkpoint read the same.
+
+A take that fails (its decision or its land errs; a sync that waits for its
+upstream to decide, `Unruled`, is not a failure) leaves its entry queued and is
+tried again at each built event. Every later entry of that tree waits behind it,
+and a volume's stop does not wait for that tree: its entries stay queued for the
+next start ([volume lifecycle](#volume-lifecycle)). The take writes
+`tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued` to
+stderr when the entry starts failing or fails otherwise, and counts every
+attempt: the metrics file's `failed_takes` and `failing_takes`, and
+`agentfs.takes.failed` and `agentfs.takes.failing`
+([telemetry](telemetry.md)). An entry stops failing when it is taken or leaves
+its queue (a landing, or its fork dropped). The runbook is [recording
+failures](runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing).
+
+A fork's steps land one entry at a time, each in its own take. A file
+created in a fork is two steps, its create and its close, so its upstream
+shows it empty from the take that lands the create until the take that
+lands its bytes, a state the fork's reader saw only while the file was
+open. A landing that fast-forwards takes the fork's commits themselves, so
+the upstream's history then holds the fork's `Create by <writer>` and
+`Direct by <writer>` commits, its writer named as in the fork
+(`fork-client#4@cli/fork/2`); one that does not is a `Landing by <writer>`
+merge ([volume identity and trailers](#volume-identity-and-trailers)).
+
+Takes run one at a time per volume: `take_next` called beside the take
+worker waits for the take in progress, then decides on what it left. A
+fork dropped while its take runs (its upstream's settle drops it on another
+thread) leaves an empty take, not a failed one: its queue went with it.
+
 A landed take read nothing of its tree that changed after its decision, so it decides
 what a take made in one step at its land would. A sync reads its upstream's head as
 of its decision, as a sync taken then would; the upstream's later saves queue later
@@ -1169,6 +1607,31 @@ entries. A fork's entries are planned once per take: each is a sync marker, and 
 takes the first or none. The worker wakes on built and failed events,
 never a timer. A take whose files change faster than the builder's lag plus its
 decision waits until they stop.
+
+### Collisions
+
+A landing that decides a collision drops the fork's whole save (a change lands
+whole or loses whole, [R3e](target-architecture/rules-ledger.md)): it loses when
+the upstream changed a line, a name or an entry it changed too, or, for a
+database group, when both changed the group (`Opaque`,
+[members and points](#members-and-points)). The fork's commit stays under
+`refs/collisions/<tree>/<loser>` and the landing commit names each decision
+in its `Agentfs-Collisions` trailer ([what a commit
+holds](#what-a-commit-holds)). Where the take lands it, the engine also writes
+one line to stderr:
+
+```text
+tree Collision: tree=root from=fork/3 kept=refs/collisions/root/<loser> kinds=Line: the fork's save lost to the upstream's
+```
+
+`kinds` lists the decisions' kinds once each (`Line`, `Name`, `Whole`,
+`Opaque`, `Entry`). It also counts the landing in `agentfs.takes.collided`,
+by `volume` and the `tree` it landed in ([telemetry](telemetry.md)), once
+the binary or the library's consumer has registered it
+(`agentfs::engine::telemetry::observe_collisions`, which `mount` and `host`
+call; how a consumer registers it: [the engine's
+telemetry](library/engine.md#telemetry)). Read the lost version with
+`git --git-dir <state>/history.git log -p -1 refs/collisions/<tree>/<loser>`.
 
 ## The view
 
@@ -1209,7 +1672,7 @@ no lock owner is a page fill and a write with `FUSE_WRITE_CACHE` is a page write
 open. One thread answers requests in order; a `FLUSH` is answered at once, a `RELEASE` once its close is begun
 (its save lands on the view's save worker, [pending saves](#pending-saves)), and an `FSYNC`, FSYNCDIR or `O_SYNC`
 write from the journal's waiter thread once its records are durable. An `UNLINK`, a rename onto a file or a path
-truncate of a file with a pending save is answered from the save worker once the saves of it begun before the call have landed. The queue worker takes one entry at a time, releasing the actor between takes,
+truncate of a file with a pending save is answered from the save worker once the saves of it begun before the call have landed. The take worker takes one entry at a time, releasing the actor between takes,
 and drops the kernel's pages of files a take changed. A file open for writing
 holds back that fork's syncs from its upstream until it closes; no alarm is raised
 for a waiting open. See [library/filesystem.md](library/filesystem.md).
@@ -1226,6 +1689,16 @@ a queue or a remote.
 the volume opens, before anything is written; a missing file is empty, and a
 change takes a remount. Files in the tree, `.gitignore` and `.gitattributes`
 among them, are ordinary content and decide nothing.
+
+**Make the rule files durable before the mount.** A volume reads them and
+never writes them. A file written and not synced can be lost or empty after a
+power cut, and the next open then reads other rules: with no `agentfs.group`
+line, a database's files are untracked names, said as `tree Unadopted`, and
+its `-shm` a name the rules record. Write each file and sync it and its
+directory before the first mount (`sync <state>/history.git/info/attributes
+<state>/history.git/info`); whatever writes them, an init container or a
+script, must do the same. The CSI driver installs a profile's rule files this
+way ([csi](csi.md)).
 
 ```text
 # history.git/info/exclude
@@ -1249,19 +1722,22 @@ untracked directory is named once, not walked. To record such a file, move it
 out of the mount and back in. A new name is placed by the first of these that matches:
 
 1. Its directory is untracked: everything under it is too.
-2. A `.git` component: a nested repository's own files.
-3. A FIFO or a socket: `mkfifo`, and a unix socket's `bind`, make it in the
-   area.
-4. `-agentfs` in `info/attributes`: never recorded.
-5. Inside a nested repository: a directory above the name, other than the
-   tree's root, holds a `.git` entry.
-6. Excluded by `info/exclude`: the last matching pattern wins, matching is
+2. A FIFO or a socket: `mkfifo`, and a unix socket's `bind`, make it in the
+   area (git's fsmonitor socket among them).
+3. `-agentfs` in `info/attributes`: never recorded.
+4. Excluded by `info/exclude`: the last matching pattern wins, matching is
    case-sensitive, and once a directory is excluded nothing beneath it is
    re-included.
+5. A database group's `-shm`: rebuilt, never recorded; the group's other
+   files are its members ([members and points](#members-and-points)).
 
-Anything else is recorded. A rule tree volumes do not build refuses the
+Anything else is recorded: a new file under a `.git`, or one
+`info/attributes` marks `-merge` or `binary`, kept whole, and any other as
+lines ([nested repositories](#nested-repositories)). A rule tree volumes do not build refuses the
 volume when it opens, naming the line, before anything is written: any
-`agentfs.<name>` attribute, `filter=lfs`, and `agentfs=<value>`. Other git
+`agentfs.<name>` attribute other than the database group's `agentfs.commit`
+and `agentfs.group` ([members and points](#members-and-points)),
+`filter=lfs`, and `agentfs=<value>`. Other git
 attributes are accepted and change nothing.
 
 **A tracked path marked `-agentfs` leaves history when the volume opens**, as
@@ -1295,9 +1771,9 @@ tracked directory that holds untracked entries is not empty, so `rmdir`, and a
 directory's rename onto it, answer `ENOTEMPTY`; renaming it moves its untracked entries with it. Moves
 and links between the halves are under "Moves across the halves" below.
 
-**Nested repositories.** `git init repo` in a view records the directory
-`repo`; `repo/.git` and every file made inside `repo` afterwards are untracked,
-so the repository works and its files stay out of the tree's history.
+**Nested repositories** are recorded as written, their `.git` included
+([nested repositories](#nested-repositories)): `.git/` in `info/exclude`
+keeps a repository's working files and leaves its git directory untracked.
 
 **Forks.** A new fork's untracked area starts as a copy of its upstream's,
 taken when the fork is made:
@@ -1377,6 +1853,112 @@ The costs:
   answers `ESTALE` to writes and truncates; its reads keep the bytes it had.
 - A file moved out of the tree ends its write-opens as an unlink does: what
   they had not saved is dropped (`tree OrphanDropped` on stderr).
+- `tree OrphanDropped` is routine, not a loss. It is said for a write-open
+  whose file was unlinked or replaced while it was open: what was written
+  through it after that reaches no name, as on any POSIX filesystem, and
+  every save begun before the unlink is in history ahead of it
+  ([pending saves](#pending-saves)). Programs do this with their lock files
+  and journals: a `git commit` in a nested repository says it about once, and
+  so does a SQLite rollback-journal transaction.
+
+## Nested repositories
+
+A git repository inside a tree (a `git clone`, a `git init`, a bare
+repository such as a program's checkpoints) is recorded as it is written,
+its `.git` included. Every file of it is an ordinary tracked file: each
+call journaled before it returns, each close a save, each rename built
+after the file's earlier saves ([pending saves](#pending-saves)). git writes
+its objects before the refs and the index that name them, so every history
+commit holds a repository whose refs, `HEAD`, `packed-refs` and index name
+objects that commit holds; `git fsck --full` of any commit laid out after
+the repository's `git init` is clean. A reflog, which git appends in place
+before it renames the ref, may name one more commit than its ref.
+
+Nothing about it is a setting. `agentfs.nested` is deleted: a config that
+sets it, at any value, refuses the mount and names the key
+([operator settings](#operator-settings)). To record less, an operator
+names paths in `info/exclude` (`.git/` keeps the working files and leaves
+each git directory untracked; `node_modules/` keeps a clone's installs out)
+or marks them `-agentfs`, as for any other path. A clone's own
+`.gitignore` is ordinary content and decides nothing.
+
+**Stored under keys.** Git refuses a tree entry named `.git`, so the
+entries of each file under one are keyed entries
+([what a commit holds](#what-a-commit-holds)), and a commit holding one is
+`envelope-4`. History passes a remote's `git fsck`, except where the tree
+holds a name fsck refuses that is not a `.git` spelling: a symbolic link
+named `.gitmodules` is stored as written and fsck's `gitmodulesSymlink`
+refuses it. `agentfs revert` refuses a
+commit that changes a nested repository's objects or locks (restore its
+directory instead), and `agentfs restore` never writes a lock or temporary
+object from its commit nor removes one the head holds: [runbooks/nested-repositories.md](runbooks/nested-repositories.md)
+lays a repository out of any commit with `git` alone, and
+`ci/e2e-nested-git.sh` runs it on a remote's commits after a kill.
+
+**Kept whole.** A new file under a `.git` (a component exactly `.git`, as
+git names its directory on Linux), even one `info/attributes` marks a
+group's member, or one `info/attributes` marks `-merge` or `binary` (a
+binary file; a bare repository's files only where it marks them, otherwise
+they are lines), is kept whole: one
+blob per version in `files/` (`keyed-files/` under a `.git`), its leaf
+`[identity, value, meta, {"whole": {}}]` with an opaque value, as a
+database member's is. It is never aligned by lines: a landing, a sync or a
+collision takes one side's bytes, never a merge of lines, and a loss is a
+collision of kind `Opaque` naming both versions. A file keeps the form it
+was made with: `index.lock` renamed onto `index` is the lock's file, kept
+whole; a file renamed into a `.git` keeps its lines; a file already tracked
+stays as it is when `info/attributes` changes.
+
+**The crossing rules.** Between a fork and its upstream, a nested
+repository's git directory crosses file by file, except:
+
+| Path in a git directory | Its writes | Its delete |
+|---|---|---|
+| under `objects/` (loose objects, packs, `info/`) | land and sync | never lands or syncs: each tree prunes its own |
+| a lock (`*.lock`) anywhere in it, a temporary object (`objects/**/tmp_*`, `objects/**/.tmp-*`) | never land or sync | never lands or syncs |
+| anything else (refs, `HEAD`, `packed-refs`, the index, `config`, logs) | land and sync, won or lost whole where kept whole (merged by lines where a bare repository's file is lines) | lands and syncs |
+
+Objects are immutable and named by their content, so the two trees' objects
+union safely. A fork's prune stays the fork's: its landing keeps the
+upstream's object, and the sync after it shows the object deleted, as the
+fork left it. A lock or a temporary object is one process's, in one tree. A
+lock renamed onto a path that crosses lands as a new file there. A git
+directory is a `.git` or a bare repository: a directory holding a file
+`HEAD`, a directory `objects/` and a directory `refs/` in the snapshot
+judged (the base or the change for a landing, either side for a sync), the
+tree's root among them. The innermost one above a path judges it, so a
+submodule's git directory (`.git/modules/<name>`) judges its own objects
+and locks.
+
+Two views' gits never exclude each other: locks never cross, so a client in
+a fork and one in its upstream can update one ref at once. A ref is the last
+version a tree took: a fork's ref update made after a sync lands over the
+upstream's, and the upstream's commit drops off that branch with no
+collision recorded (it stays in the repository's objects and the upstream's
+history). When a fork and its upstream each make one new name in a `.git`
+(both commit on `refs/heads/main`, say), the fork sees its own commit: its
+file at that name keeps its own bytes while its rename onto it, or a later
+save, is undecided, and the upstream's file there is hidden from the fork
+while they clash. Once its rename loses to the upstream's file, the next sync
+shows the upstream's. A reflog may land out of order
+between them. A new fork never holds a lock or a temporary object: when the
+commit it starts from holds one (an `index.lock`, a `refs/heads/main.lock`),
+the fork's branch starts with one `Sync` commit by the volume on that commit,
+without it ([forks made at a commit](#forks-made-at-a-commit)). Once the
+upstream's git renames its lock into place, the file there syncs into the fork
+as any file does.
+
+**A sync has no time bound.** A fork shows its upstream's saves once
+history has built them and a take has synced them ([takes](#takes)), and a
+take whose files keep changing waits until they stop. One git command saves
+many files (a commit, a checkout, a `git gc`), so a fork trails its
+upstream's nested repository while git works there and until the builder
+catches up; no bound is promised.
+Until the sync, the fork shows the repository as it was at an earlier sync,
+which may lack files the upstream's git has since written (its index,
+`packed-refs` or logs). Run git in the fork once the upstream's git command
+has ended and the fork shows its result, or read history, which holds every
+save.
 
 ## Recovery
 
@@ -1389,9 +1971,9 @@ Nothing truncates journal records or resets history as repair.
 
 What the tree views do not support:
 
-- **Git-safe UTF-8 names only** in the tree, each component at most 255 bytes,
-  and UTF-8 link targets. A `.git` name lives in the untracked area; git's
-  other spellings of it (`.GIT`, `git~1`) answer `EINVAL`. Hard links to a
+- **UTF-8 names only** in the tree, each component at most 255 bytes, and
+  UTF-8 link targets; a `.git` in any spelling is recorded as a keyed entry
+  ([what a commit holds](#what-a-commit-holds)). Hard links to a
   tracked file past an anonymous file's first answer `EPERM`; devices answer
   `EPERM`; FIFOs and sockets are untracked; extended attributes and ACLs are
   not supported.
@@ -1403,24 +1985,26 @@ What the tree views do not support:
   `EOPNOTSUPP`, so the `O_TMPFILE`, `fchmod`, `linkat` pattern fails at the
   `fchmod`. An `O_TMPFILE` file made in a set-group-ID directory keeps the
   caller's group, and `linkat` keeps it.
-- **Rules not built.** Only `-agentfs` and `info/exclude` decide; other
-  `agentfs.*` attributes, LFS, `agentfs.nested`, `respectTreeRules` and
+- **Rules not built.** Only `-agentfs`, `-merge` and `binary`, the
+  database group attributes and `info/exclude` decide; other `agentfs.*`
+  attributes, LFS, `respectTreeRules` and
   extended attributes on untracked files are not built. A lookup that misses
   and each create cost an `lstat` in the area, plus one per directory above
   the name.
-- **Patches are not built, and pushes in part**: a tree volume applies no patch
-  queue, and its pushes raise no alarm (failures are stderr lines), have no
+- **Patches in part, and pushes in part**: a tree volume lands its patch
+  queue at each start ([patches](patches.md)), without landing approvals,
+  merge drivers or notices, and serves no patch source over git; its pushes raise no alarm (failures are stderr lines), have no
   spacing, size or blob limits and no LFS, push no fork's line, and never replace
   a diverged ref ([remotes](remotes.md#what-tree-volumes-pushes-do-not-do)). A
-  configured patch source or push setting not built is said at every boot and
+  patch or push setting not built is said at every boot and
   counted by `agentfs.not_built` ([operator settings](#operator-settings)). The
-  recording commands (`status`, `push`, `restore`, `revert`, `patch` and the
-  rest) refuse a tree volume with `not built yet`.
-- **Nested forks, transactions, `Client::Outside`, view profiles, CSI, several
+  recording commands (`status`, `push` and the rest) refuse a tree volume with `not built yet`.
+- **Nested forks, transactions, `Client::Outside`, view profiles, several
   view hosts, upgrades and snapshot opens** are not built. The designs for them
   are in [target-architecture](target-architecture/README.md).
-- **Telemetry export** carries two gauges, `agentfs.not_built` and
-  `agentfs.history.unverified`, and the binary's own export failures, over OTLP when the `OTEL_*` variables name a collector
+- **Telemetry export** carries the metrics [telemetry](telemetry.md) lists for
+  tree volumes (among them `agentfs.not_built`, `agentfs.history.unverified` and the
+  takes' counts), and the binary's own export failures, over OTLP when the `OTEL_*` variables name a collector
   ([telemetry](telemetry.md)). `--metrics-output` is the only other measurement.
 - **Large files.** A save costs its own file: the builder's memory does not
   grow with the file (17 MiB for a 1 GiB save in one local run, its history
@@ -1451,6 +2035,25 @@ What the tree views do not support:
   replay saves each close before it returns and settles after every call,
   because its invariants read git after each one; `tree_pending_saves.rs` and
   `e2e-tree-pending-saves.sh` cover pending saves instead.
+- **A whole file's leaf grows with its saves.** A whole file's opaque value
+  lists every version it was written over, and a rename over a file carries
+  the replaced file's list on, so each save rewrites a leaf one entry longer:
+  n saves of the index, a ref, `HEAD` or a `binary` file write O(n²) leaf
+  bytes over its life, and each judgement parses the whole list. Nothing
+  prunes it; a database member's leaf grows the same way, at each point.
+- **Nested repositories cost history.** Each loose object, lock or index
+  refresh is history commits of its own, and history keeps every version of
+  every git file: each repack
+  adds the repository again, and nothing prunes. Build outputs inside a
+  clone (`node_modules/`, `.venv/`, `target/`) are recorded unless
+  `info/exclude` names them: a large install can reach the 120 s lag gate
+  and hold the tree's creates ([history trails the
+  files](#history-trails-the-files)). A power cut loses what came after the
+  last `fsync`, FSYNCDIR or built batch; git rarely fsyncs, so recent git
+  commits can go, never half of one. In a fork, `git gc --prune=now` can
+  prune an object that a ref landed later names (git's default two-week
+  expiry keeps it). A nested repository is not pushed to its own `origin` or shown as a
+  submodule: it is the tree's files, in the volume's history.
 - **A restart copies every checkout.** Each start writes the private checkouts
   of the built point whole, so its time grows with the tree (38 to 39 s for
   100,000 files in one local run).
@@ -1486,6 +2089,10 @@ jobs in [development.md](development.md); the method is in
   immediate reopen; directories, modes, a moved directory and an executable
   script through a view, owners (chown, chgrp, a set-group-ID directory), links
   and times (`touch` makes no commit), and their history (`trees-posix.py`).
+- `e2e-nested-git.sh`: a nested repository's `git commit` loop and `git gc`
+  through a mount pushed to a remote, the host killed, and the remote's last
+  and mid-loop commits laid out by the runbook's block, each `git fsck
+  --full` clean and its log a prefix of the loop's.
 - `e2e-tree-conformance.sh`: fixed model cases and byte calls against a plain Linux
   file.
 - `e2e-tree-replay.sh`: the model's in-scope scenarios replayed on a fresh model, the
@@ -1516,7 +2123,18 @@ jobs in [development.md](development.md); the method is in
   last returned `fsync` or FSYNCDIR, and the refs rebuild from the journal alone.
   Its legs include closes and a rename with no fsync, and an editor's temporary
   file moved in from the untracked area, with and without an fsync. Its checker
-  first refuses planted images (`power-loss-trees-check.sh self-test`).
+  first refuses planted images (`power-loss-trees-check.sh self-test`). Its
+  `groups` leg commits rows to three new SQLite databases through the mount
+  (`delete` at `FULL` and at `EXTRA`, WAL at `FULL`) and replays to each
+  returned `COMMIT` and to every flush in the log: every writer's point
+  restores and passes `integrity_check`; a recovery point holds the files as
+  the database left them, and restores once a commit of that database had
+  returned (before one, SQLite may have left a file that is not yet a
+  database, such as a new WAL database's synced first page read back as
+  zeros); the head and a writer's point hold every row committed before the
+  cut (at `delete` and `FULL`, every one before the last); and a database's
+  group is adopted from its first file on (`trees-groups.py power`, which
+  first refuses planted images).
 - `measure-trees.sh`: plain-FUSE comparison, an hour of writes, 10,000 saves, 1 and
   100 MiB files, waits and a held log. `[phase1-measure]` in a pushed commit message
   runs them all.

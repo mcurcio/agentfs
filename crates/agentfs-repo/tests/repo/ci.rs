@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use agentfs_repo::workspace::Workspace;
 
-use crate::{files_under, markdown_files, path_problem, repository_paths, root};
+use crate::{
+    Comments, files_under, is_separator, lex, markdown_files, path_problem, repository_paths, root,
+};
 
 /// The runner every CI job uses. Pinned, not `-latest`, so a
 /// new image cannot change the kernel, FUSE, kind or nginx under the
@@ -258,6 +260,10 @@ fn workflows_pull_docker_hub_through_the_mirror() {
 const APT_HOME: &str = "ci/apt-install.sh";
 /// The one home of kind's and kubectl's downloads and pins.
 const KIND_HOME: &str = "ci/install-kind.sh";
+/// The one home of mdBook's download, its fallback build and its pins.
+const MDBOOK_HOME: &str = "ci/install-mdbook.sh";
+/// The one home of csi-sanity's build and its pin.
+const CSI_SANITY_HOME: &str = "ci/install-csi-sanity.sh";
 /// The one runner of [`KIND_HOME`] in a workflow, which caches what it
 /// verified.
 const KIND_ACTION: &str = ".github/actions/kind/action.yml";
@@ -312,7 +318,8 @@ fn heredoc_opened(name: &str, code: &str) -> Option<(String, bool)> {
 /// outside tool other than through its home: apt (`apt-get`, `apt`,
 /// `aptitude`) outside [`APT_HOME`] (a heredoc's lines, a container's
 /// build, are not the runner's, unless a shell reads them), a download of
-/// kind or kubectl outside [`KIND_HOME`], and a run of [`KIND_HOME`] in a
+/// kind or kubectl outside [`KIND_HOME`], of mdBook outside
+/// [`MDBOOK_HOME`] or of csi-sanity outside [`CSI_SANITY_HOME`], and a run of [`KIND_HOME`] in a
 /// workflow outside [`KIND_ACTION`]. A path filter naming a home is no run
 /// of it; comments are skipped. A heredoc that never ends is a problem too,
 /// as the scan cannot tell what follows it.
@@ -355,13 +362,27 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
                 "{at}: apt outside {APT_HOME}; run {APT_HOME} <packages>"
             ));
         }
-        let downloads = [
-            "kubernetes-sigs/kind/releases",
-            "sigs.k8s.io/kind",
-            "dl.k8s.io",
+        let downloads: [(&str, &str, &[&str]); 3] = [
+            (
+                KIND_HOME,
+                "kind or kubectl",
+                &[
+                    "kubernetes-sigs/kind/releases",
+                    "sigs.k8s.io/kind",
+                    "dl.k8s.io",
+                ],
+            ),
+            (
+                MDBOOK_HOME,
+                "mdBook",
+                &["rust-lang/mdBook/releases", "cargo install mdbook"],
+            ),
+            (CSI_SANITY_HOME, "csi-sanity", &["kubernetes-csi/csi-test"]),
         ];
-        if name != KIND_HOME && downloads.iter().any(|d| code.contains(d)) {
-            problems.push(format!("{at}: kind or kubectl fetched outside {KIND_HOME}"));
+        for (home, tool, hosts) in downloads {
+            if name != home && hosts.iter().any(|d| code.contains(d)) {
+                problems.push(format!("{at}: {tool} fetched outside {home}"));
+            }
         }
         if workflow
             && name != KIND_ACTION
@@ -385,8 +406,9 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
 /// CI installs the outside tools whose hosts have refused it through one
 /// home each (docs/development.md, "Runners, images and runbooks"): Debian
 /// packages through `ci/apt-install.sh`, which reads only the Ubuntu
-/// archive, and kind and kubectl through the kind action, which caches the
-/// binaries `ci/install-kind.sh` verified.
+/// archive, kind and kubectl through the kind action, which caches the
+/// binaries `ci/install-kind.sh` verified, mdBook through
+/// `ci/install-mdbook.sh` and csi-sanity through `ci/install-csi-sanity.sh`.
 #[test]
 fn ci_installs_outside_tools_through_their_homes() {
     let root = root();
@@ -452,6 +474,15 @@ fn outside_tools_outside_their_homes_are_found() {
             ".github/actions/y/action.yml",
             "      run: ci/install-kind.sh \"$RUNNER_TEMP/kind\"",
         ),
+        (
+            workflow,
+            "            \"https://github.com/rust-lang/mdBook/releases/download/$MDBOOK_VERSION/$tarball\"",
+        ),
+        ("ci/x.sh", "cargo install mdbook --version 0.5.4 --locked"),
+        (
+            workflow,
+            "          go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.6.0",
+        ),
     ] {
         assert!(
             !outside_tool_problems(name, bad).is_empty(),
@@ -468,6 +499,22 @@ fn outside_tools_outside_their_homes_are_found() {
         (workflow, "      - uses: ./.github/actions/kind"),
         (APT_HOME, "sudo apt-get \"${only_ubuntu[@]}\" update"),
         (KIND_HOME, "go install \"sigs.k8s.io/kind@$KIND_VERSION\""),
+        (
+            MDBOOK_HOME,
+            "  (cd \"$1\" && cargo install mdbook --version \"${MDBOOK_VERSION#v}\" --locked \\",
+        ),
+        (
+            workflow,
+            "          ci/install-mdbook.sh \"$RUNNER_TEMP/mdbook\"",
+        ),
+        (
+            workflow,
+            "          ci/install-csi-sanity.sh \"$RUNNER_TEMP/csi-sanity\"",
+        ),
+        (
+            CSI_SANITY_HOME,
+            "CSI_TEST_MODULE=github.com/kubernetes-csi/csi-test/v5",
+        ),
         (
             KIND_ACTION,
             "      run: ci/install-kind.sh \"$RUNNER_TEMP/kind\" >>\"$GITHUB_ENV\"",
@@ -944,4 +991,266 @@ fn publishing_an_image_retries_a_failed_push() {
     let (ok, calls) = publish_image(3);
     assert!(!ok, "{calls:?}");
     assert_eq!(calls.iter().filter(|c| c.starts_with("push")).count(), 3);
+}
+
+/// The one home of a killed agentfs's end in the CI scripts:
+/// `ci/tree-git-test-lib.sh`, whose `tree_kill_mount` and `tree_killed`
+/// wait for the exit (137), unmount, and wait for the state area's lease
+/// (`tree_lease_free`), which a killed process's git children hold until
+/// their parent-death signal ends them (docs/library/engine.md). A restart
+/// before that exits 75.
+const KILL_HOME: &str = "tree-git-test-lib.sh";
+
+/// The SIGKILLs a CI script sends by hand to processes that are no agentfs
+/// it restarts itself: (script, target, why).
+const KILLS_ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "e2e-trees.sh",
+        "$writer",
+        "a database writer on a view whose agentfs is dead already",
+    ),
+    (
+        "measure-trees.sh",
+        "$harness",
+        "the measuring harness, killed to read the report it leaves",
+    ),
+    (
+        "e2e-docker.sh",
+        "$pid",
+        "a container's PID 1: its PID namespace, git children included, ends before Docker restarts it",
+    ),
+    (
+        "csi-sanity.sh",
+        "$DRIVER_PID",
+        "the CSI driver in the run's cleanup, after SIGTERM: nothing restarts it",
+    ),
+    (
+        "e2e-csi.sh",
+        "${d#/proc/}",
+        "a node's agentfs host, restarted by the CSI plugin after TreeStateArea::wait_for_lease",
+    ),
+];
+
+/// A Python CI script that sends SIGKILL but restarts nothing after it.
+const PY_KILLS_ALLOWED: &[(&str, &str)] = &[(
+    "trees-untracked.py",
+    "kills a mount only on a failure, which ends the run",
+)];
+
+/// Why the lines of `name`, a shell script under `ci/` (its file name), end
+/// a killed agentfs by hand: a status compared with 137, the lease
+/// (`actor.lock`) named, or a SIGKILL sent outside [`KILL_HOME`] to a target
+/// [`KILLS_ALLOWED`] does not name. A SIGKILL sent through `docker` is sent
+/// into a container or a kind node, whose own supervisor restarts it.
+fn shell_kill_problems(name: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if name == KILL_HOME {
+        return problems;
+    }
+    for (n, line) in text.lines().enumerate() {
+        let words = lex(line, Comments::End);
+        let at = format!("ci/{name}:{}", n + 1);
+        if words.iter().any(|w| w.contains("actor.lock")) {
+            problems.push(format!(
+                "{at}: the lease waited on by hand; end a kill with tree_killed"
+            ));
+        }
+        if words.iter().any(|w| w == "137") {
+            problems.push(format!(
+                "{at}: a kill's status checked by hand; end a kill with tree_killed"
+            ));
+        }
+        if words.iter().any(|w| w == "docker") {
+            continue;
+        }
+        for (i, word) in words.iter().enumerate() {
+            if word != "kill" {
+                continue;
+            }
+            let rest = &words[i + 1..];
+            let (signal, skip) = match rest.first().map(String::as_str) {
+                Some("-s" | "--signal") => (rest.get(1).map(String::as_str), 2),
+                Some(flag) => (flag.strip_prefix('-'), 1),
+                None => (None, 0),
+            };
+            if !matches!(signal, Some("KILL" | "SIGKILL" | "9")) {
+                continue;
+            }
+            for target in rest[skip..]
+                .iter()
+                .take_while(|w| !is_separator(w))
+                .filter(|w| !w.contains('>'))
+            {
+                let allowed = KILLS_ALLOWED
+                    .iter()
+                    .any(|(script, t, _)| *script == name && t == target);
+                if !allowed {
+                    problems.push(format!(
+                        "{at}: SIGKILL of {target} by hand; kill an agentfs with tree_kill_mount"
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Why `name`, a Python script under `ci/`, sends SIGKILL and never waits
+/// for the state area's lease after it (`actor.lock`), unless
+/// [`PY_KILLS_ALLOWED`] names it.
+fn python_kill_problem(name: &str, text: &str) -> Option<String> {
+    let code: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let kills = code
+        .iter()
+        .any(|l| l.contains("signal.SIGKILL") || l.contains(".kill()"));
+    let waits = code.iter().any(|l| l.contains("actor.lock"));
+    let allowed = PY_KILLS_ALLOWED.iter().any(|(script, _)| *script == name);
+    (kills && !waits && !allowed)
+        .then(|| format!("ci/{name}: SIGKILL with no wait for the lease (actor.lock) after it"))
+}
+
+/// A killed agentfs is over only once its lease is free: its git children
+/// hold it for a moment after it is reaped (an uninterruptible fsync), and a
+/// restart before then exits 75 (ci run of 9e9a191, "e2e (phase 1 tree
+/// views)"). So every CI script ends a kill through `ci/tree-git-test-lib.sh`
+/// (`tree_kill_mount`, `tree_killed`), and a Python one that kills waits on
+/// the lease itself, as `ci/trees-restart.py` does.
+#[test]
+fn ci_kills_end_with_the_lease_free() {
+    let mut files = Vec::new();
+    files_under(&root().join("ci"), &mut files);
+    let mut problems = Vec::new();
+    let mut scripts = 0;
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let bash = path.extension().is_some_and(|e| e == "sh")
+            || text.starts_with("#!/usr/bin/env bash")
+            || text.starts_with("#!/bin/bash");
+        if bash {
+            scripts += 1;
+            problems.extend(shell_kill_problems(&name, &text));
+        } else if path.extension().is_some_and(|e| e == "py") {
+            problems.extend(python_kill_problem(&name, &text));
+        }
+    }
+    assert!(scripts > 10, "no ci scripts found");
+    let home = std::fs::read_to_string(root().join("ci").join(KILL_HOME)).unwrap();
+    for helper in ["tree_kill_mount()", "tree_killed()", "tree_lease_free()"] {
+        assert!(home.contains(helper), "ci/{KILL_HOME} lost {helper}");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn hand_ended_kills_are_found() {
+    for bad in [
+        "kill -KILL \"$pid\"",
+        "kill -9 $pid; wait $pid",
+        "kill -s KILL \"$pid\" 2>/dev/null || true",
+        "[ \"$status\" = 137 ] || exit 1",
+        "flock \"$work/state/actor.lock\" true",
+        "kill -KILL \"$writer\"",
+    ] {
+        assert!(!shell_kill_problems("e2e-x.sh", bad).is_empty(), "{bad}");
+    }
+    for good in [
+        "kill -KILL \"$writer\" 2>/dev/null || true",
+        "kill \"$client\"; wait \"$client\"",
+        "kill -0 \"$pid\"",
+        "docker exec \"$NODE\" kill -KILL \"$1\"",
+        "# kill -9 $pid",
+    ] {
+        assert!(
+            shell_kill_problems("e2e-trees.sh", good).is_empty(),
+            "{good}"
+        );
+    }
+    assert!(shell_kill_problems(KILL_HOME, "kill -KILL \"$pid\"").is_empty());
+    assert!(python_kill_problem("x.py", "host.send_signal(signal.SIGKILL)\n").is_some());
+    assert!(python_kill_problem("x.py", "proc.kill()\n").is_some());
+    assert!(
+        python_kill_problem(
+            "x.py",
+            "host.send_signal(signal.SIGKILL)\nopen(state / \"actor.lock\")\n"
+        )
+        .is_none()
+    );
+}
+
+/// The CI's readers of a tree commit's format (docs/trees.md, "What a
+/// commit holds"): `ci/tree_git_read.py` and its shell twin in
+/// `ci/tree-git-test-lib.sh` read every envelope, `envelope-2`, `-3` and
+/// `-4`, and a file's plain or keyed entry. Every other CI script reads
+/// through them, so none matches one envelope by hand and stops reading
+/// history once a tree holds a member or a keyed entry (ci run of 63bce34,
+/// "e2e (phase 1 tree views)").
+const FORMAT_HOMES: [&str; 2] = ["tree_git_read.py", "tree-git-test-lib.sh"];
+
+/// Why `text`, the CI file `name`, reads a commit's format by hand.
+fn format_problems(name: &str, text: &str) -> Vec<String> {
+    if FORMAT_HOMES.contains(&name) {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.contains("Agentfs-Format:")
+                || line
+                    .match_indices("envelope-")
+                    .any(|(at, m)| line[at + m.len()..].starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(|(n, _)| {
+            format!(
+                "ci/{name}:{}: a commit's format read by hand; read it through ci/tree_git_read.py or tree_git_file",
+                n + 1
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn ci_reads_the_commit_format_through_its_readers() {
+    let mut files = Vec::new();
+    files_under(&root().join("ci"), &mut files);
+    let mut problems = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        problems.extend(format_problems(&name, &text));
+    }
+    for home in FORMAT_HOMES {
+        let text = std::fs::read_to_string(root().join("ci").join(home)).unwrap();
+        assert!(
+            text.contains("envelope-[0-9]+"),
+            "ci/{home} reads one envelope only"
+        );
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn hand_read_formats_are_found() {
+    for bad in [
+        "grep -Fx 'Agentfs-Format: envelope-2'",
+        "assert \"Agentfs-Format: envelope-4\" in message",
+        "if b\"envelope-3\" in message:",
+    ] {
+        assert!(!format_problems("e2e-x.sh", bad).is_empty(), "{bad}");
+    }
+    for good in [
+        "tree_git_file \"$gitdir\" root a",
+        "git log --format='%(trailers:key=Agentfs-Format,valueonly)'",
+        "# every envelope commit",
+    ] {
+        assert!(format_problems("e2e-x.sh", good).is_empty(), "{good}");
+    }
+    assert!(format_problems(FORMAT_HOMES[0], "b\"Agentfs-Format: envelope-2\"").is_empty());
 }

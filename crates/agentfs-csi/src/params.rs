@@ -65,7 +65,7 @@ pub const START_FROM_NOT_BUILT: &str = "startFrom is not built on tree volumes: 
 pub const UNLINKED_NOT_BUILT: &str = "unlinked forks are not built";
 /// What `workloadMounts` is told.
 pub const WORKLOAD_MOUNTS_NOT_BUILT: &str = "workloadMounts is not built on tree volumes: tree \
-    volumes keep nested repositories untracked";
+    volumes record nested repositories as written, without the workload's mount points";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParamError {
@@ -489,8 +489,8 @@ mod tests {
         );
         assert_eq!(
             refused(&[("workloadMounts", "/workspace")]),
-            "workloadMounts is not built on tree volumes: tree volumes keep nested repositories \
-             untracked"
+            "workloadMounts is not built on tree volumes: tree volumes record nested \
+             repositories as written, without the workload's mount points"
         );
         assert_eq!(
             refused(&[("branch", "main")]),

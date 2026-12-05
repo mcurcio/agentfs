@@ -9,7 +9,7 @@
 
 use crate::engine_names::EngineNames;
 use agentfs_model::calls::{
-    CallError, Cause, EntryCollision, History, Kind, Meta, ShownCollision, TreeId,
+    CallError, Cause, EntryCollision, GroupShown, History, Kind, Meta, ShownCollision, TreeId,
     gather_collisions, gather_entry_collisions,
 };
 use agentfs_model::content::{Content, Line, State};
@@ -53,7 +53,23 @@ pub(crate) struct Commit {
     pub(crate) names: BTreeMap<u64, (u64, BTreeMap<u64, NameVersion>)>,
     /// Each directory's record by path, the root's (`dirs/root`) at `""`.
     pub(crate) dirs: BTreeMap<String, Meta>,
+    /// Each group member by path (docs/trees.md, "What a commit holds"): its
+    /// `lines/` leaf's blob and its bytes, read from `pieces/`.
+    pub(crate) members: BTreeMap<String, Member>,
 }
+
+/// A group's member in a commit: its four-element `lines/` leaf and its
+/// bytes, its pieces in index order cut to the leaf's length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Member {
+    pub(crate) leaf: String,
+    pub(crate) bytes: Vec<u8>,
+    /// Its identity and its opaque value's version: the point that wrote it.
+    pub(crate) version: (u64, u64),
+}
+
+/// A member's piece: 4 KiB (docs/trees.md, "What a commit holds").
+pub const PIECE: u64 = 4096;
 
 #[derive(Clone, Debug)]
 pub(crate) struct NameVersion {
@@ -93,6 +109,13 @@ impl Commit {
                 Some(dir) => self.dirs.contains_key(dir),
                 None => self.files.contains_key(path),
             },
+            Version::Opaque { file, version } => {
+                self.members
+                    .values()
+                    .any(|m| m.version == (*file, *version))
+                    // A file kept whole (R17.1): its one line's version.
+                    || self.holds_line(*file, &format!("o{version}"))
+            }
         }
     }
 }
@@ -112,6 +135,12 @@ pub(crate) enum Version {
     Entry {
         path: String,
     },
+    /// A group member's point, won or lost whole (R16.2): the member's
+    /// identity and the point's event.
+    Opaque {
+        file: u64,
+        version: u64,
+    },
 }
 
 impl Version {
@@ -130,6 +159,11 @@ impl Version {
                 file: number(&name["file"])?,
                 version: number(&name["version"])?,
             })
+        } else if let Some(opaque) = v.get("Opaque") {
+            Ok(Self::Opaque {
+                file: number(&opaque["file"])?,
+                version: number(&opaque["version"])?,
+            })
         } else if let Some(entry) = v.get("Entry") {
             Ok(Self::Entry {
                 path: entry["path"]
@@ -145,7 +179,9 @@ impl Version {
     /// The file a line or name version is of; none for an entry.
     pub(crate) fn file(&self) -> Option<u64> {
         match self {
-            Self::Line { file, .. } | Self::Name { file, .. } => Some(*file),
+            Self::Line { file, .. } | Self::Name { file, .. } | Self::Opaque { file, .. } => {
+                Some(*file)
+            }
             Self::Entry { .. } => None,
         }
     }
@@ -385,8 +421,28 @@ impl Git {
         let mut commit = header;
         commit.dirs = self.dirs(oid)?;
         for (name, blob) in self.leaves(oid, "files")? {
+            if keyed(&name) {
+                return Err(format!("{oid:.7}: {name}, which git refuses, under files/"));
+            }
             let bytes = self.object(&blob)?;
             commit.files.insert(name, bytes);
+        }
+        // A path git refuses (a `.git` spelling) is keyed: `keyed-lines/`
+        // holds its path, `keyed-files/` its bytes under the same key.
+        let keyed_leaves = self.keyed_leaves(oid)?;
+        let by_key: BTreeMap<&str, &str> = keyed_leaves
+            .iter()
+            .map(|(key, path, ..)| (key.as_str(), path.as_str()))
+            .collect();
+        for (key, blob) in self.keyed(oid, "keyed-files")? {
+            let path = by_key
+                .get(key.as_str())
+                .ok_or_else(|| format!("{oid:.7}: keyed-files/ {key} with no keyed leaf"))?;
+            let bytes = self.object(&blob)?;
+            commit.files.insert((*path).to_owned(), bytes);
+        }
+        if !self.keyed(oid, "keyed-pieces")?.is_empty() {
+            return Err(format!("{oid:.7}: keyed pieces, which no replay makes"));
         }
         for (file, blob) in self.leaves(oid, "names")? {
             let history: Value =
@@ -405,9 +461,52 @@ impl Git {
             }
             commit.names.insert(file, (head, versions));
         }
+        let mut lengths = BTreeMap::new();
+        let mut leaves = Vec::new();
         for (path, blob) in self.leaves(oid, "lines")? {
+            if keyed(&path) {
+                return Err(format!("{oid:.7}: {path}, which git refuses, under lines/"));
+            }
             let entry: Value =
                 serde_json::from_slice(&self.object(&blob)?).map_err(|e| e.to_string())?;
+            leaves.push((path, blob, entry));
+        }
+        let any_keyed = !keyed_leaves.is_empty();
+        for (_, path, blob, entry) in keyed_leaves {
+            leaves.push((path, blob, entry));
+        }
+        for (path, blob, entry) in leaves {
+            // A file kept whole (R17.1): [identity, value, meta, {"whole": {}}],
+            // its bytes in `files/` as a lines file's.
+            if entry.get(3) == Some(&serde_json::json!({"whole": {}})) {
+                let bytes = commit
+                    .files
+                    .get(&path)
+                    .ok_or_else(|| format!("{oid:.7}: whole {path} with no file"))?;
+                let map = parse_whole(&path, &entry, bytes)
+                    .map_err(|e| format!("{oid:.7} {path}: {e}"))?;
+                if commit.name_path(map.identity) != Some(path.as_str()) {
+                    return Err(format!(
+                        "{oid:.7}: whole {path} names file {}, whose name is elsewhere",
+                        map.identity
+                    ));
+                }
+                commit.maps.insert(map.identity, map);
+                continue;
+            }
+            // A member's leaf: [identity, value, meta, {"pieces": ...}].
+            if let Some(kept) = entry.get(3) {
+                let length = member_length(kept).map_err(|e| format!("{oid:.7} {path}: {e}"))?;
+                if commit.files.contains_key(&path) {
+                    return Err(format!("{oid:.7}: member {path} has a files/ entry"));
+                }
+                let version = (entry[0].as_u64(), entry[1]["version"].as_u64());
+                let (Some(identity), Some(version)) = version else {
+                    return Err(format!("{oid:.7}: member {path}'s leaf names no version"));
+                };
+                lengths.insert(path, (blob, length, (identity, version)));
+                continue;
+            }
             let bytes = commit
                 .files
                 .get(&path)
@@ -421,8 +520,161 @@ impl Git {
             }
             commit.maps.insert(map.identity, map);
         }
+        commit.members = self.members(oid, lengths)?;
+        // envelope-4 exactly where a keyed entry is, else envelope-3 exactly
+        // where a member is, else envelope-2.
+        let want = if any_keyed {
+            "envelope-4"
+        } else if !commit.members.is_empty() {
+            "envelope-3"
+        } else {
+            "envelope-2"
+        };
+        if commit.trailers("Agentfs-Format") != [want] {
+            return Err(format!(
+                "{oid:.7}: {} members, keyed entries {any_keyed}, under Agentfs-Format {:?}",
+                commit.members.len(),
+                commit.trailers("Agentfs-Format")
+            ));
+        }
         Ok(commit)
     }
+
+    /// Every blob under `top/` (`keyed-files`, `keyed-lines`, `keyed-pieces`) of
+    /// commit `oid`: `<top>/<aa>/<bb>/<key>`, `aa` and `bb` the key's first four
+    /// digits; by key.
+    fn keyed(&mut self, oid: &str, top: &str) -> Result<BTreeMap<String, String>, String> {
+        let listing = self.run(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            oid,
+            &format!("{top}/"),
+        ])?;
+        let mut out = BTreeMap::new();
+        for record in listing.split_terminator('\0') {
+            let (meta, path) = record.split_once('\t').ok_or_else(|| record.to_owned())?;
+            let blob = meta.rsplit(' ').next().ok_or_else(|| record.to_owned())?;
+            let parts: Vec<&str> = path.split('/').collect();
+            let [_, aa, bb, key] = parts[..] else {
+                return Err(format!("{oid:.7}: {path} is not {top}/<aa>/<bb>/<key>"));
+            };
+            if key.len() < 4 || key[..2] != *aa || key[2..4] != *bb {
+                return Err(format!("{oid:.7}: {path} is not in its key's folders"));
+            }
+            out.insert(key.to_owned(), blob.to_owned());
+        }
+        Ok(out)
+    }
+
+    /// Every `keyed-lines/` leaf of commit `oid`, `{"path": <path>, "leaf":
+    /// <leaf>}`: its key and path, which git refuses and whose blob id is the
+    /// key, with its blob and inner leaf.
+    fn keyed_leaves(&mut self, oid: &str) -> Result<Vec<(String, String, String, Value)>, String> {
+        let mut out = Vec::new();
+        for (key, blob) in self.keyed(oid, "keyed-lines")? {
+            let entry: Value =
+                serde_json::from_slice(&self.object(&blob)?).map_err(|e| e.to_string())?;
+            let path = entry["path"]
+                .as_str()
+                .ok_or_else(|| format!("{oid:.7}: keyed leaf {key} holds no path"))?;
+            if self.hash(path)? != key || !keyed(path) {
+                return Err(format!("{oid:.7}: keyed leaf {key} holds {path}"));
+            }
+            out.push((key, path.to_owned(), blob, entry["leaf"].clone()));
+        }
+        Ok(out)
+    }
+
+    /// Each member of commit `oid`, from its leaf's length (`lengths`: path
+    /// to leaf blob and length) and its pieces: exactly ceil(length/4096),
+    /// every index present, none of a path with no leaf.
+    fn members(
+        &mut self,
+        oid: &str,
+        lengths: BTreeMap<String, (String, u64, (u64, u64))>,
+    ) -> Result<BTreeMap<String, Member>, String> {
+        let mut pieces = self.pieces(oid)?;
+        let mut out = BTreeMap::new();
+        for (path, (leaf, length, version)) in lengths {
+            let held = pieces.remove(&path).unwrap_or_default();
+            let want = length.div_ceil(PIECE);
+            let indexes: Vec<u64> = held.keys().copied().collect();
+            if indexes != (0..want).collect::<Vec<_>>() {
+                return Err(format!(
+                    "{oid:.7}: member {path} of {length} bytes holds pieces {indexes:?}"
+                ));
+            }
+            let mut bytes = Vec::with_capacity(length as usize);
+            for blob in held.values() {
+                bytes.extend(self.object(blob)?);
+            }
+            if (bytes.len() as u64) < length {
+                return Err(format!(
+                    "{oid:.7}: member {path}'s pieces hold {} of its {length} bytes",
+                    bytes.len()
+                ));
+            }
+            bytes.truncate(length as usize);
+            out.insert(
+                path,
+                Member {
+                    leaf,
+                    bytes,
+                    version,
+                },
+            );
+        }
+        if let Some(path) = pieces.keys().next() {
+            return Err(format!("{oid:.7}: pieces of {path}, no member's"));
+        }
+        Ok(out)
+    }
+
+    /// Every piece under `pieces/` of commit `oid`, by member path and
+    /// index: `pieces/<aa>/<bb>/<path>/<i>`, the index eight hex digits in
+    /// four folders, the path in the folders its name hashes to.
+    fn pieces(&mut self, oid: &str) -> Result<BTreeMap<String, BTreeMap<u64, String>>, String> {
+        let listing = self.run(&["ls-tree", "-r", "-z", "--full-tree", oid, "pieces/"])?;
+        let mut out: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
+        for record in listing.split_terminator('\0') {
+            let (meta, path) = record.split_once('\t').ok_or_else(|| record.to_owned())?;
+            let blob = meta.rsplit(' ').next().ok_or_else(|| record.to_owned())?;
+            let parts: Vec<&str> = path.split('/').collect();
+            let bad = || format!("{oid:.7}: {path} is not pieces/<aa>/<bb>/<path>/<i>");
+            if parts.len() < 8 || parts[0] != "pieces" {
+                return Err(bad());
+            }
+            let (aa, bb) = (parts[1], parts[2]);
+            let (name, index) = parts[3..].split_at(parts.len() - 7);
+            let name = name.join("/");
+            if index.iter().any(|d| d.len() != 2) {
+                return Err(bad());
+            }
+            let index = u64::from_str_radix(&index.concat(), 16).map_err(|_| bad())?;
+            if self.folders(&name)? != format!("{aa}/{bb}") {
+                return Err(format!("{oid:.7}: {path} is not in its name's folders"));
+            }
+            out.entry(name).or_default().insert(index, blob.to_owned());
+        }
+        Ok(out)
+    }
+}
+
+/// A member leaf's fourth element, `{"pieces": {"piece": 4096, "length": n}}`:
+/// its length.
+fn member_length(kept: &Value) -> Result<u64, String> {
+    let pieces = &kept["pieces"];
+    if pieces["piece"].as_u64() != Some(PIECE) {
+        return Err(format!(
+            "a member's leaf names piece size {}",
+            pieces["piece"]
+        ));
+    }
+    pieces["length"]
+        .as_u64()
+        .ok_or_else(|| format!("a member's leaf has no length: {kept}"))
 }
 
 impl Git {
@@ -540,6 +792,41 @@ pub(crate) fn parse_map(path: &str, entry: &Value, bytes: &[u8]) -> Result<FileM
     })
 }
 
+/// Whether history keys `path`'s entries: git refuses one of its components
+/// (a `.git` spelling), as the shared kernel says.
+fn keyed(path: &str) -> bool {
+    use agentfs_contracts::paths::{StoredAt, TreeName, stored_at};
+    TreeName::new(path).is_ok_and(|p| matches!(stored_at(&p), StoredAt::Keyed(_)))
+}
+
+/// A file kept whole's leaf, `[identity, {"version": e, "history": {e: over}},
+/// meta, {"whole": {}}]`, over its bytes: one line holding every byte (as the
+/// model keeps it, R17.1), its versions the opaque value's, `o<e>`.
+pub(crate) fn parse_whole(path: &str, entry: &Value, bytes: &[u8]) -> Result<FileMap, String> {
+    let identity = entry[0].as_u64().ok_or("bad identity")?;
+    let meta = parse_meta(&entry[2])?;
+    let version = entry[1]["version"].as_u64().ok_or("bad version")?;
+    let mut ancestors = BTreeMap::new();
+    for (e, over) in entry[1]["history"].as_object().ok_or("bad history")? {
+        let e: u64 = e.parse().map_err(|_| "bad history version")?;
+        ancestors.insert(format!("o{e}"), over.as_u64().map(|o| format!("o{o}")));
+    }
+    if !ancestors.contains_key(&format!("o{version}")) {
+        return Err("its version is not in its history".into());
+    }
+    Ok(FileMap {
+        path: path.to_owned(),
+        identity,
+        lines: vec![(
+            format!("o{version}"),
+            format!("whole-{identity}"),
+            Some(bytes.to_vec()),
+        )],
+        ancestors,
+        meta,
+    })
+}
+
 /// A file in the model's terms, so its pure checks apply. Its name is one more
 /// line, its ids this file's own.
 pub(crate) fn content(c: &Commit, file: u64) -> Option<Content> {
@@ -579,6 +866,20 @@ pub(crate) fn descends<'a>(map: &'a FileMap, mut version: &'a str, from: &str) -
     }
 }
 
+/// Group `group`'s members in commit `c`: the database and each name its
+/// SQLite group kind derives from it (`<group>-wal`, `<group>-journal`, ...).
+fn group_members(c: &Commit, group: &str) -> BTreeMap<String, Member> {
+    c.members
+        .iter()
+        .filter(|(p, _)| {
+            p.as_str() == group
+                || p.strip_prefix(group)
+                    .is_some_and(|rest| rest.starts_with('-'))
+        })
+        .map(|(p, m)| (p.clone(), m.clone()))
+        .collect()
+}
+
 /// The engine's collisions and heads, read from its bare repository after each
 /// call. A landing's lost lines come from the `Agentfs-Collisions` it records (R3b,
 /// R3e), each live line's bytes from the incoming commit, its tree from
@@ -590,6 +891,19 @@ pub struct EngineHistory {
     seen: BTreeSet<String>,
     lost: Vec<ShownCollision>,
     lost_entries: Vec<EntryCollision>,
+    /// Each commit read for its groups, by id.
+    commits: BTreeMap<String, Commit>,
+    /// On a mount, each tree's one writer of the trace's group calls
+    /// ([`EngineHistory::viewed`]).
+    viewed: BTreeMap<TreeId, String>,
+}
+
+/// Whether `writer` is a view's client (`<label>#<n>@<launcher>/<tree>`).
+fn a_views_client(writer: &str) -> bool {
+    writer
+        .split_once('#')
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .is_some_and(|(n, at)| n.parse::<u64>().is_ok() && at.contains('/'))
 }
 
 impl EngineHistory {
@@ -602,7 +916,74 @@ impl EngineHistory {
             seen: BTreeSet::new(),
             lost: Vec::new(),
             lost_entries: Vec::new(),
+            commits: BTreeMap::new(),
+            viewed: BTreeMap::new(),
         })
+    }
+
+    /// Read through a mount, whose calls are one view's client in each tree
+    /// (`agentfs_conformance::group_writers`): a point named by a view's client
+    /// reads as `writers`' writer of its tree. Any other writer reads as it
+    /// is, agentfs's own (a restart's recovery point, which the model names by
+    /// the volume too) among them, so a point of the trace's writer, or of
+    /// none, still differs.
+    #[must_use]
+    pub fn viewed(mut self, writers: BTreeMap<TreeId, String>) -> Self {
+        self.viewed = writers;
+        self
+    }
+
+    /// The writer the trace names for a point `writer` made in tree `t`.
+    fn traced_writer(&self, t: TreeId, writer: String) -> String {
+        match self.viewed.get(&t) {
+            Some(traced) if a_views_client(&writer) => traced.clone(),
+            _ => writer,
+        }
+    }
+
+    fn read(&mut self, oid: &str) -> Result<Commit, String> {
+        if let Some(c) = self.commits.get(oid) {
+            return Ok(c.clone());
+        }
+        let c = self.git.commit(oid)?;
+        self.commits.insert(oid.to_owned(), c.clone());
+        Ok(c)
+    }
+
+    /// Group `group` as tree `t`'s head holds it (rule 16): its members
+    /// there, and the writer of the point that recorded them, the newest
+    /// `Point by` commit on the head's first parents whose members of the
+    /// group differ from its parent's. None before any point, and once a
+    /// point found no member: the group is unadopted.
+    pub fn group_at(&mut self, t: TreeId, group: &str) -> Result<Option<GroupShown>, String> {
+        self.refresh()?;
+        let branch = self.names.branch(t).map_err(|e| e.to_string())?;
+        let head = self.git.run(&["rev-parse", &branch])?.trim().to_owned();
+        let at_head = self.read(&head)?;
+        if group_members(&at_head, group).is_empty() {
+            return Ok(None);
+        }
+        let mut oid = head;
+        loop {
+            let c = self.read(&oid)?;
+            let Some(parent) = c.parents.first().cloned() else {
+                return Ok(None);
+            };
+            let before = self.read(&parent)?;
+            if c.message.starts_with("Point by ")
+                && group_members(&c, group) != group_members(&before, group)
+            {
+                let writer = self.traced_writer(t, c.trailers("Agentfs-Writer").concat());
+                return Ok(Some(GroupShown {
+                    writer,
+                    members: group_members(&at_head, group)
+                        .into_iter()
+                        .map(|(p, m)| (p, m.bytes))
+                        .collect(),
+                }));
+            }
+            oid = parent;
+        }
     }
 
     /// After a ref moved: the forks, and each new landing's lost lines.
@@ -661,7 +1042,8 @@ impl EngineHistory {
                     .and_then(|l| l.2.clone())
                     .into_iter()
                     .collect(),
-                Version::Name { .. } | Version::Entry { .. } => Vec::new(),
+                // A member's loss is the group's, which shows no bytes.
+                Version::Name { .. } | Version::Entry { .. } | Version::Opaque { .. } => Vec::new(),
             };
             self.lost.push(ShownCollision {
                 tree,
@@ -693,6 +1075,9 @@ impl<T: ?Sized> History<T> for EngineHistory {
             .map_err(CallError::new)?;
         let head = self.git.header(oid.trim()).map_err(CallError::new)?;
         Ok((head.trailers("Agentfs-Cause").concat(), head.parents.len()))
+    }
+    fn group(&mut self, _: &T, t: TreeId, group: &str) -> Result<Option<GroupShown>, CallError> {
+        self.group_at(t, group).map_err(CallError::new)
     }
 }
 
@@ -869,6 +1254,101 @@ pub(crate) mod tests {
         assert_eq!(
             History::<()>::head(&mut history, &(), fork).unwrap(),
             ("Direct".into(), 1)
+        );
+    }
+
+    /// A library-built repository's members, read through their pieces alone
+    /// (docs/trees.md, "What a commit holds"): every index, ceil(length/4096)
+    /// pieces, the last partial; a hole's pieces one shared zero blob; an
+    /// emptied member with a leaf and no folder; `envelope-3` exactly on the
+    /// commits that hold a member; and the group as the head holds it.
+    #[test]
+    fn a_libraries_members_are_their_pieces_in_index_order() {
+        use agentfs_model::calls::{Caller, TreeCalls};
+        let dir = tempfile::tempdir().unwrap();
+        let mut library =
+            crate::Library::grouped(&dir.path().join("state"), EngineNames::new()).unwrap();
+        let m1 = Caller::Root("m1".into());
+        let db: Vec<u8> = (0..2 * PIECE + 100).map(|i| (i % 251) as u8).collect();
+        let h = library.open_member(&m1, "q.db").unwrap();
+        library.member_write(h, 0, &db).unwrap();
+        let wal = library.open_member(&m1, "q.db-wal").unwrap();
+        library.member_write(wal, 4 * PIECE + 1, b"frame").unwrap();
+        let journal = library.open_member(&m1, "q.db-journal").unwrap();
+        library.member_write(journal, 0, b"old").unwrap();
+        library.member_fsync(h).unwrap();
+        // The journal cut to nothing: a rollback transaction's commit, a point.
+        library.member_truncate(journal, 0).unwrap();
+        for open in [h, wal, journal] {
+            library.close_member(open).unwrap();
+        }
+        let repo = library.repo();
+        let mut history = EngineHistory::new(&repo, EngineNames::new()).unwrap();
+        let group = history.group_at(TreeId::ROOT, "q.db").unwrap().unwrap();
+        let mut hole = vec![0; 4 * PIECE as usize + 1];
+        hole.extend(b"frame");
+        assert_eq!(group.writer, "m1");
+        assert_eq!(
+            group.members,
+            BTreeMap::from([
+                ("q.db".to_owned(), db.clone()),
+                ("q.db-journal".to_owned(), Vec::new()),
+                ("q.db-wal".to_owned(), hole),
+            ])
+        );
+        let mut git = Git::new(&repo).unwrap();
+        let head = git.run(&["rev-parse", "refs/heads/root"]).unwrap();
+        let head = head.trim();
+        let listing = git
+            .run(&["ls-tree", "-r", "--full-tree", head, "pieces/"])
+            .unwrap();
+        let pieces = |name: &str| -> Vec<(String, String)> {
+            listing
+                .lines()
+                .filter(|l| l.contains(&format!("/{name}/")))
+                .map(|l| {
+                    let (meta, path) = l.split_once('\t').unwrap();
+                    let index = path.rsplitn(5, '/').take(4).collect::<Vec<_>>();
+                    let index: String = index.into_iter().rev().collect();
+                    (index, meta.rsplit(' ').next().unwrap().to_owned())
+                })
+                .collect()
+        };
+        let indexes =
+            |name: &str| -> Vec<String> { pieces(name).into_iter().map(|p| p.0).collect() };
+        assert_eq!(indexes("q.db"), ["00000000", "00000001", "00000002"]);
+        let last = &pieces("q.db")[2].1;
+        assert_eq!(git.object(last).unwrap(), db[2 * PIECE as usize..]);
+        let wal_pieces = pieces("q.db-wal");
+        assert_eq!(wal_pieces.len(), 5, "{listing}");
+        let zeros: BTreeSet<&String> = wal_pieces[..4].iter().map(|p| &p.1).collect();
+        assert_eq!(zeros.len(), 1, "one shared zero blob: {listing}");
+        assert_eq!(
+            git.object(zeros.into_iter().next().unwrap()).unwrap(),
+            vec![0; PIECE as usize]
+        );
+        assert!(pieces("q.db-journal").is_empty(), "{listing}");
+        let journal_leaf = git
+            .run(&["ls-tree", "-r", "--full-tree", head, "lines/"])
+            .unwrap();
+        assert!(journal_leaf.contains("/q.db-journal"), "{journal_leaf}");
+        // Every commit holding a member is envelope-3 and every other is not
+        // (Git::commit refuses either mismatch); both kinds are here.
+        let mut formats = BTreeSet::new();
+        for oid in git.run(&FILE_COMMITS).unwrap().lines() {
+            let c = git.commit(oid).unwrap();
+            let format = c.trailers("Agentfs-Format").concat();
+            // The root commit has no envelope.
+            if !format.is_empty() {
+                formats.insert((format, c.members.is_empty()));
+            }
+        }
+        assert_eq!(
+            formats,
+            BTreeSet::from([
+                ("envelope-2".to_owned(), true),
+                ("envelope-3".to_owned(), false),
+            ])
         );
     }
 }

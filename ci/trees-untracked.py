@@ -16,14 +16,14 @@ these rules (ci/e2e-trees.sh writes them before the first mount):
     trees-untracked.py early-fork MOUNT METRICS
                                            a fork made before any of them, once
                                            it has taken the root's tracked names
-                                           (the nested repository's directory
-                                           too, empty), shows none of the root's
+                                           (the nested repository and its files
+                                           too), shows none of the root's
                                            untracked files
     trees-untracked.py writer DB           writes the database until killed
     trees-untracked.py remount MOUNT HOST  after a kill and a restart, the root's
                                            untracked files are still there
     trees-untracked.py history GIT_DIR     no untracked name is in history; the
-                                           note and the repository's directory are;
+                                           note and the nested repository are;
                                            a file moved out was recorded, then its
                                            removal, and the area holds its bytes
     trees-untracked.py fork FORK MAIN      a fork made after them starts with a
@@ -68,8 +68,7 @@ USER = 10000
 SECRET = b"TOKEN=never-in-history\n"
 # Every name the rules leave out, as the view checks make them.
 UNTRACKED = [".env", "app.log", "sessions", "sessions/s.json", "state.db",
-             "state.db-wal", "state.db-shm", "busy.db", "repo/.git", "repo/x",
-             "u/x.log", "u/.env", "d/x.log", "logs/moved.md", "logs/skills/SKILL.md",
+             "state.db-wal", "state.db-shm", "busy.db", "u/x.log", "u/.env", "d/x.log", "logs/moved.md", "logs/skills/SKILL.md",
              "draft.log", "app-link.log", "pipe", "sock", "t2/a.log", "t/a.log"]
 MOVED = b"moved out of the tree\n"
 RENAME_NOREPLACE = 1
@@ -220,7 +219,8 @@ def view(root):
     con.close()
     assert integrity(db) == 2 * rows
 
-    # A nested repository: its directory is recorded, its files are not.
+    # A nested repository is recorded as written: its .git and its files
+    # (docs/trees.md, "Nested repositories").
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
            "-c", "init.defaultBranch=main"]
     subprocess.run([*git, "init", "-q", str(root / "repo")], check=True)
@@ -325,11 +325,10 @@ def early_fork(root, metrics):
     while not tracked <= set(os.listdir(root)):
         assert renames.wait(limit), (tracked, os.listdir(root))
     renames.close()
-    # The repository's directory is recorded, so the fork has it; what is in
-    # it is not.
-    assert os.listdir(root / "repo") == [], os.listdir(root / "repo")
-    assert not (root / "repo" / ".git").exists()
-    assert not (root / "repo" / "x").exists()
+    # The nested repository is recorded, so the fork has it whole: its saves
+    # come before draft.txt's and t2's, which the fork shows.
+    assert (root / "repo" / "x").read_bytes() == b"in the nested repository\n"
+    assert (root / "repo" / ".git" / "HEAD").exists()
     names = set(os.listdir(root))
     for name in (".env", "app.log", "sessions", "state.db"):
         assert name not in names, (name, names)
@@ -372,11 +371,16 @@ def history(git_dir):
     assert any(p.startswith("files/") and p.endswith("/notes.md") for p in paths)
     assert any(p.startswith("files/") and p.endswith("/u/n.md") for p in paths)
     assert dir_record("repo") in paths, "the repository's directory is recorded"
-    for name in ("sessions", "repo/.git"):
-        assert dir_record(name) not in paths, name
-    text = git("log", "--all", "-p", "--format=")
-    assert "never-in-history" not in text
-    assert "in the nested repository" not in text
+    assert dir_record("repo/.git") in paths, "its .git is recorded"
+    assert any(p.startswith("keyed-files/") for p in paths), "its files under .git, keyed"
+    assert dir_record("sessions") not in paths
+    # Bytes, not text: history holds the nested repository's zlib objects
+    # whole, and git prints a blob without a NUL in its first 8000 bytes as
+    # text, so the patch is not UTF-8.
+    patch = subprocess.check_output(["git", "--git-dir=" + str(git_dir), "log", "--all", "-p",
+                                     "--format="])
+    assert b"never-in-history" not in patch
+    assert b"in the nested repository" in patch, "its working tree is recorded"
     # Moved out of the tree: recorded, then its removal; the area holds it.
     assert f"files/{fanned('moved.md')}" in paths
     head = set(git("ls-tree", "-r", "--name-only", "root").splitlines())

@@ -8,11 +8,12 @@ use agentfs_model::check::Checked;
 use agentfs_model::content::{BLANK, Content, Layout, Line, State};
 use agentfs_model::entries::{Kind, Meta};
 use agentfs_model::git::{git, with_reversed_dates};
+use agentfs_model::groups::{self, POINT_AFTER, Point};
 use agentfs_model::recording::{Target, Write};
 use agentfs_model::service::Step;
 use agentfs_model::world::{
-    By, Direction, Life, LineEdit, MergeRule, ModelError, Overwritten, Policies, TreeNames, TxnEnd,
-    TxnOutcome, World, decisions_in,
+    By, Direction, Exdev, Life, LineEdit, MergeRule, ModelError, Overwritten, Policies, TreeNames,
+    TxnEnd, TxnOutcome, World, decisions_in,
 };
 use std::collections::BTreeSet;
 
@@ -4531,4 +4532,1509 @@ fn r15_replacing_a_file_by_a_link_changes_its_kind() {
         assert_eq!(meta(&w, t, "a").map(|m| m.kind), Some(Kind::Symlink));
     }
     assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+// ── rule 16: database groups ────────────────────────────────────────────
+
+/// The group the rule 16 scenarios use, and its members' names.
+const DB: &str = "q.db";
+const WAL: &str = "q.db-wal";
+const JOURNAL: &str = "q.db-journal";
+const SHM: &str = "q.db-shm";
+
+fn m2() -> Client {
+    Client::Root("m2".into())
+}
+
+/// The point of group `g` that commit `at` holds, read from git.
+fn point_in(w: &World, at: &str, g: &str) -> Option<Point> {
+    Point::read(&w.group_raw(at), g)
+}
+
+/// The point of group `g` tree `t`'s head holds.
+fn point(w: &World, t: TreeId, g: &str) -> Option<Point> {
+    point_in(w, &w.head(t), g)
+}
+
+/// Group `g`'s members that commit `at` holds, as text.
+fn held_in(w: &World, at: &str, g: &str) -> Vec<(String, String)> {
+    point_in(w, at, g)
+        .map(|p| p.members)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(n, b)| (n, String::from_utf8(b).expect("text")))
+        .collect()
+}
+
+/// Group `g`'s members in tree `t`'s head, as text.
+fn held(w: &World, t: TreeId, g: &str) -> Vec<(String, String)> {
+    held_in(w, &w.head(t), g)
+}
+
+fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+/// The points in tree `t`'s first-parent history, newest first: each one's commit
+/// and writer.
+fn points_of(w: &World, t: TreeId) -> Vec<(String, String)> {
+    git(
+        w.repo(),
+        &[
+            "log",
+            "--first-parent",
+            "--format=%H%x1f%(trailers:key=Agentfs-Cause,valueonly,separator=%x1e)%x1f%(trailers:key=Agentfs-Writer,valueonly,separator=%x1e)",
+            &w.head(t),
+        ],
+    )
+    .lines()
+    .filter_map(|l| {
+        let mut f = l.split('\x1f');
+        let (c, cause, writer) = (f.next()?, f.next()?, f.next()?);
+        (cause.trim() == "Point").then(|| (c.to_string(), writer.trim().to_string()))
+    })
+    .collect()
+}
+
+fn writers_of_points(w: &World, t: TreeId) -> Vec<String> {
+    points_of(w, t).into_iter().map(|(_, w)| w).collect()
+}
+
+/// Rule 16: a member is an ordinary file, its bytes in the file at once for every
+/// reader, and only a point records it: no commit at a write, a point at the fsync
+/// (`Point by m1`) holding exactly what was written, none at a close that changed
+/// nothing since.
+#[test]
+fn r16_a_member_is_an_ordinary_file_recorded_only_at_points() {
+    let mut w = world();
+    let before = w.head(TreeId::ROOT);
+    let h = w.open_member(&m1(), DB);
+    w.member_write(h, 0, b"page1");
+    ok(&mut w);
+    assert_eq!(
+        w.member_bytes(TreeId::ROOT, DB).as_deref(),
+        Some(&b"page1"[..])
+    );
+    assert_eq!(w.head(TreeId::ROOT), before, "a write makes no commit");
+    w.member_fsync(h);
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT), ["m1"]);
+    assert_eq!(show(&w, &w.head(TreeId::ROOT), "%s"), "Point by m1");
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "page1")]));
+    w.close_member(h);
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        1,
+        "nothing changed since"
+    );
+    drain(&mut w);
+}
+
+/// The first half of a rollback-journal transaction at `synchronous=FULL`: the
+/// journal opened, written and fsynced twice (its pages, then its header), the
+/// database written and fsynced. Every fsync is made while the journal is in use
+/// (from its first write).
+/// Returns the journal's open.
+fn rollback_writes(w: &mut Checked, db: u32) -> u32 {
+    let j = w.open_member(&m1(), JOURNAL);
+    w.member_write(j, 0, b"old1");
+    ok(w);
+    w.member_fsync(j);
+    ok(w);
+    w.member_write(j, 4, b"H");
+    ok(w);
+    w.member_fsync(j);
+    ok(w);
+    w.member_write(db, 0, b"new1");
+    ok(w);
+    w.member_fsync(db);
+    ok(w);
+    j
+}
+
+/// A database `q.db` holding `old1`, recorded by one point (an fsync with no
+/// journal), its open returned.
+fn committed_database(w: &mut Checked) -> u32 {
+    let db = w.open_member(&m1(), DB);
+    w.member_write(db, 0, b"old1");
+    w.member_fsync(db);
+    ok(w);
+    assert_eq!(points_of(w, TreeId::ROOT).len(), 1, "no journal: a point");
+    db
+}
+
+/// Rule 16 (R16.1, the owner's answer of 2026-12-01: "A makes sense"): in
+/// rollback-journal mode (`journal_mode=delete`) an fsync while the `-journal` is
+/// in use makes no point; the journal's unlink is the commit, one point per
+/// transaction, holding the committed database alone.
+#[test]
+fn r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let j = rollback_writes(&mut w, db);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        1,
+        "no point while the journal is in use"
+    );
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "old1")]));
+    w.close_member(j);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1, "the database is open");
+    w.unlink_member(&m1(), JOURNAL);
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        2,
+        "one point per transaction"
+    );
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "new1")]));
+    w.close_member(db);
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        2,
+        "nothing changed since"
+    );
+    drain(&mut w);
+}
+
+/// Rule 16 in `journal_mode=truncate`: the journal cut to nothing is the commit,
+/// one point, holding the new database beside the empty journal.
+#[test]
+fn r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let j = rollback_writes(&mut w, db);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1);
+    w.member_truncate(j, 0);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2);
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "new1"), (JOURNAL, "")])
+    );
+    w.close_member(j);
+    w.close_member(db);
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        2,
+        "nothing changed since"
+    );
+    drain(&mut w);
+}
+
+/// Rule 16: a crash in the middle of a rollback transaction makes a recovery point
+/// of the members as the crash left them: the hot journal restored beside its
+/// database, which SQLite rolls back to the transaction's start.
+#[test]
+fn r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    rollback_writes(&mut w, db);
+    w.crash();
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2, "the recovery point");
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "new1"), (JOURNAL, "old1H")]),
+        "a hot journal restored beside its database"
+    );
+    drain(&mut w);
+}
+
+/// Rule 16, WAL mode at `synchronous=FULL`: a commit is the log's fsync, one point
+/// holding the log beside the database; a checkpoint writes the database and
+/// fsyncs it, a point; the log restarted and its next commit, another.
+#[test]
+fn r16_a_wal_commit_is_one_point_at_its_fsync() {
+    let mut w = world();
+    let db = w.open_member(&m1(), DB);
+    let wal = w.open_member(&m1(), WAL);
+    w.member_write(wal, 0, b"frame1");
+    ok(&mut w);
+    w.member_fsync(wal);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1);
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, ""), (WAL, "frame1")])
+    );
+    w.member_write(db, 0, b"page1");
+    w.member_fsync(db);
+    ok(&mut w);
+    w.member_truncate(wal, 0);
+    w.member_write(wal, 0, b"frame2");
+    w.member_fsync(wal);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 3);
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "page1"), (WAL, "frame2")])
+    );
+    w.close_member(wal);
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// Rule 16: a point names one writer. Another writer's change makes a point of the
+/// group as the last writer left it, before the new bytes (`writing`'s moment).
+#[test]
+fn r16_a_write_by_another_writer_makes_a_point_first() {
+    let mut w = world();
+    let a = w.open_member(&m1(), DB);
+    w.member_write(a, 0, b"aaaa");
+    ok(&mut w);
+    let b = w.open_member(&m2(), DB);
+    w.member_write(b, 2, b"BB");
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT), ["m1"]);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "aaaa")]));
+    w.member_fsync(b);
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT), ["m2", "m1"]);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "aaBB")]));
+    w.close_member(a);
+    w.close_member(b);
+    drain(&mut w);
+}
+
+/// Rule 16: the group's last close makes a point (an earlier close of one member
+/// does not); so does a write that takes the bytes written with no fsync past
+/// `POINT_AFTER`: a point of the earlier bytes before it (`writing`'s moment).
+#[test]
+fn r16_the_last_close_and_enough_bytes_make_points() {
+    let mut w = world();
+    let db = w.open_member(&m1(), DB);
+    let wal = w.open_member(&m1(), WAL);
+    w.member_write(wal, 0, b"x");
+    w.close_member(wal);
+    ok(&mut w);
+    assert!(
+        points_of(&w, TreeId::ROOT).is_empty(),
+        "the database is still open"
+    );
+    w.close_member(db);
+    ok(&mut w);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, ""), (WAL, "x")]));
+    let db = w.open_member(&m1(), DB);
+    let bytes = [b'y'; POINT_AFTER];
+    w.member_write(db, 0, &bytes);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1, "not past the limit");
+    w.member_write(db, POINT_AFTER, b"z");
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2, "enough bytes");
+    let y = String::from_utf8(bytes.to_vec()).expect("text");
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, &y), (WAL, "x")]),
+        "the earlier bytes, before the write"
+    );
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// Rule 16: a crash ends every member's open, and the restart makes a recovery
+/// point of what the workload wrote since the last point, before any call, named
+/// by the volume (member writes are not journaled: no one knows who wrote them).
+#[test]
+fn r16_a_crash_makes_a_recovery_point() {
+    let mut w = world();
+    let db = w.open_member(&m1(), DB);
+    w.member_write(db, 0, b"unsynced");
+    ok(&mut w);
+    w.crash();
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT), [groups::VOLUME]);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "unsynced")]));
+    assert!(w.member_opens().next().is_none(), "the opens died");
+    drain(&mut w);
+}
+
+/// Rule 16: a `-shm` is a group's name but never recorded: no point holds it.
+#[test]
+fn r16_a_shm_is_never_recorded() {
+    let mut w = world();
+    let db = w.open_member(&m1(), DB);
+    let shm = w.open_member(&m1(), SHM);
+    w.member_write(shm, 0, b"index");
+    w.member_write(db, 0, b"page");
+    w.member_fsync(shm);
+    ok(&mut w);
+    assert!(
+        points_of(&w, TreeId::ROOT).is_empty(),
+        "a -shm's fsync makes none"
+    );
+    w.member_fsync(db);
+    ok(&mut w);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "page")]));
+    assert_eq!(
+        w.member_bytes(TreeId::ROOT, SHM).as_deref(),
+        Some(&b"index"[..])
+    );
+    w.close_member(shm);
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// Rule 16 (0.3 of the slice pages): a rename between a tracked file and a member,
+/// or a member and a `-shm`, and a link of or onto a member, fail with `EXDEV` and
+/// change nothing; a rename from one group's name to another's moves the member,
+/// one point holding both groups.
+#[test]
+fn r16_rename_and_link_across_forms_fail_with_exdev() {
+    let mut w = world();
+    let r = w.open_member(&m1(), "r.db-wal");
+    w.member_write(r, 0, b"log");
+    w.close_member(r);
+    ok(&mut w);
+    let n = points_of(&w, TreeId::ROOT).len();
+    assert_eq!(w.rename_member(&m1(), "a", DB), Err(Exdev));
+    assert_eq!(w.rename_member(&m1(), "r.db-wal", "x"), Err(Exdev));
+    assert_eq!(w.rename_member(&m1(), "r.db-wal", SHM), Err(Exdev));
+    assert_eq!(w.link(&m1(), "r.db-wal", "x"), Err(Exdev));
+    assert_eq!(w.link(&m1(), "a", WAL), Err(Exdev));
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), n, "nothing changed");
+    assert_eq!(w.read(TreeId::ROOT, "a").path(), Some("a"));
+    assert_eq!(w.rename_member(&m1(), "r.db-wal", WAL), Ok(()));
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        n + 1,
+        "one point holding both groups"
+    );
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(WAL, "log")]));
+    assert!(held(&w, TreeId::ROOT, "r.db").is_empty());
+    assert!(
+        point(&w, TreeId::ROOT, "r.db").is_none(),
+        "a point with no member leaves the group unadopted"
+    );
+    drain(&mut w);
+}
+
+/// R16.2: a fork's point lands whole when the upstream's group is the version its
+/// writer saw, and the upstream's members are then its bytes.
+#[test]
+fn r16_2_a_forks_point_lands_whole_over_an_unchanged_group() {
+    let mut w = world();
+    let db = w.open_member(&m1(), DB);
+    w.member_write(db, 0, b"v0");
+    w.close_member(db);
+    let f = w.create_fork(TreeId::ROOT);
+    ok(&mut w);
+    let h = w.open_member(&Client::Fork(f), DB);
+    w.member_write(h, 2, b"+f");
+    w.member_fsync(h);
+    w.close_member(h);
+    ok(&mut w);
+    drain(&mut w);
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "v0+f")]));
+    assert_eq!(point(&w, TreeId::ROOT, DB).expect("a point").writer, "c1");
+    assert_eq!(
+        w.member_bytes(TreeId::ROOT, DB).as_deref(),
+        Some(&b"v0+f"[..])
+    );
+}
+
+/// R16.2: both trees changed the group without seeing each other: the upstream's
+/// version wins whole, the fork's point stays in history under its collision ref,
+/// and the fork then shows the upstream's members.
+#[test]
+fn r16_2_both_changed_the_upstreams_group_wins_whole() {
+    let mut w = world();
+    let db = w.open_member(&m1(), DB);
+    w.member_write(db, 0, b"v0");
+    w.close_member(db);
+    let f = w.create_fork(TreeId::ROOT);
+    let h = w.open_member(&Client::Fork(f), DB);
+    w.member_write(h, 0, b"FF");
+    w.close_member(h);
+    let mine = point(&w, f, DB).expect("the fork's point").version;
+    let m = w.open_member(&m1(), DB);
+    w.member_write(m, 0, b"MM");
+    w.close_member(m);
+    let theirs = point(&w, TreeId::ROOT, DB)
+        .expect("the root's point")
+        .version;
+    ok(&mut w);
+    next(&mut w, TreeId::ROOT);
+    let c = w.collisions.last().expect("a collision").clone();
+    assert_eq!(
+        (c.by, c.path.as_str(), &c.lost, &c.won),
+        (By::Group, DB, &vec![mine.clone()], &vec![theirs])
+    );
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "MM")]));
+    let kept = point_in(&w, &c.reference, DB).expect("the losing point");
+    assert_eq!(kept.version, mine, "the fork's point stays in history");
+    drain(&mut w);
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "MM")]));
+    assert_eq!(w.member_bytes(f, DB).as_deref(), Some(&b"MM"[..]));
+}
+
+/// R16.3: a group is one lock key. A landing writing it waits while any of its
+/// members is open in the upstream, and goes at the group's last close.
+#[test]
+fn r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close() {
+    let mut w = world();
+    let m = w.open_member(&m1(), WAL);
+    w.close_member(m);
+    let f = w.create_fork(TreeId::ROOT);
+    let h = w.open_member(&Client::Fork(f), DB);
+    w.member_write(h, 0, b"f");
+    w.close_member(h);
+    // An open of the root's existing `-wal`, which changes nothing.
+    let held_open = w.open_member(&m1(), WAL);
+    ok(&mut w);
+    take(&mut w, &Step::Next(TreeId::ROOT));
+    assert!(w.waits().contains_key(&TreeId::ROOT), "the landing waits");
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(WAL, "")]));
+    w.close_member(held_open);
+    drain(&mut w);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "f"), (WAL, "")]));
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+/// R16.3: a sync writing a group into a fork waits while one of its members is
+/// open there; a `-shm` open holds nothing.
+#[test]
+fn r16_3_a_sync_of_a_group_waits_for_the_forks_member_to_close() {
+    let mut w = world();
+    let m = w.open_member(&m1(), DB);
+    w.member_write(m, 0, b"v0");
+    w.close_member(m);
+    let f = w.create_fork(TreeId::ROOT);
+    let shm = w.open_member(&Client::Fork(f), SHM);
+    let g = w.open_member(&Client::Fork(f), DB);
+    let m = w.open_member(&m1(), DB);
+    w.member_write(m, 0, b"root");
+    w.close_member(m);
+    ok(&mut w);
+    take(&mut w, &Step::Next(f));
+    assert!(
+        w.waits().contains_key(&f),
+        "the sync waits for q.db's member"
+    );
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "v0")]));
+    w.close_member(g);
+    ok(&mut w);
+    take(&mut w, &Step::Next(f));
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "root")]));
+    assert_eq!(w.member_bytes(f, DB).as_deref(), Some(&b"root"[..]));
+    w.close_member(shm);
+    drain(&mut w);
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+/// R16.4: a fork starts from a point taken at its step: the upstream's members as
+/// they are then, written since its last point, are a point, and the fork's base.
+#[test]
+fn r16_4_a_fork_starts_from_a_point_taken_at_its_step() {
+    let mut w = world();
+    let db = w.open_member(&m1(), DB);
+    w.member_write(db, 0, b"unsynced");
+    ok(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT), ["m1"]);
+    assert_eq!(
+        w.head(f),
+        w.head(TreeId::ROOT),
+        "the fork's base is the point"
+    );
+    assert_eq!(w.member_bytes(f, DB).as_deref(), Some(&b"unsynced"[..]));
+    w.close_member(db);
+    drain(&mut w);
+}
+
+const R_DB: &str = "r.db";
+const R_WAL: &str = "r.db-wal";
+const SUPER: &str = "q.db-mj1";
+
+/// A database `g` holding `bytes`, written by `c` and closed: its last close a point.
+fn closed_database(w: &mut Checked, c: &Client, g: &str, bytes: &[u8]) {
+    let h = w.open_member(c, g);
+    w.member_write(h, 0, bytes);
+    w.close_member(h);
+    ok(w);
+}
+
+/// R16.2: a sync keeps the fork's point the upstream has not decided: the fork
+/// still shows its own version after the upstream's arrives, and the upstream's
+/// queue then decides it (here it loses, the upstream having changed the group).
+#[test]
+fn r16_2_a_sync_keeps_the_forks_undecided_point() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    let f = w.create_fork(TreeId::ROOT);
+    closed_database(&mut w, &Client::Fork(f), DB, b"P1");
+    let mine = point(&w, f, DB).expect("the fork's point").version;
+    closed_database(&mut w, &m1(), DB, b"MM");
+    next(&mut w, f);
+    assert_eq!(
+        point(&w, f, DB).expect("a point").version,
+        mine,
+        "the sync kept the fork's undecided point"
+    );
+    assert_eq!(w.member_bytes(f, DB).as_deref(), Some(&b"P1"[..]));
+    drain(&mut w);
+    let c = w
+        .collisions
+        .last()
+        .expect("the upstream's queue decided it");
+    assert_eq!((c.by, &c.lost), (By::Group, &vec![mine]));
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "MM")]));
+}
+
+/// R16.2 for a removal: the fork unlinks its database, a point with no member
+/// (the group unadopted there), the upstream changes it, and a sync keeps the
+/// fork's undecided removal: the fork still holds no member of it. The
+/// upstream's queue then decides it (here the removal loses).
+#[test]
+fn r16_2_a_sync_keeps_the_forks_undecided_removal() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    let f = w.create_fork(TreeId::ROOT);
+    w.unlink_member(&Client::Fork(f), DB);
+    ok(&mut w);
+    assert_eq!(point(&w, f, DB), None, "the fork's removal");
+    closed_database(&mut w, &m1(), DB, b"MM");
+    next(&mut w, f);
+    assert_eq!(
+        point(&w, f, DB),
+        None,
+        "the sync kept the undecided removal"
+    );
+    assert_eq!(w.member_bytes(f, DB), None);
+    drain(&mut w);
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "MM")]));
+}
+
+/// R16.2 for any group, `r.db` here: both trees changed it, the upstream's
+/// version wins whole and the fork's point stays under its collision ref.
+#[test]
+fn r16_2_r_db_the_upstream_wins_whole() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), R_DB, b"v0");
+    let f = w.create_fork(TreeId::ROOT);
+    closed_database(&mut w, &Client::Fork(f), R_DB, b"FF");
+    let mine = point(&w, f, R_DB).expect("the fork's point").version;
+    closed_database(&mut w, &m1(), R_DB, b"MM");
+    let theirs = point(&w, TreeId::ROOT, R_DB).expect("a point").version;
+    next(&mut w, TreeId::ROOT);
+    let c = w.collisions.last().expect("a collision").clone();
+    assert_eq!(
+        (c.by, c.path.as_str(), &c.lost, &c.won),
+        (By::Group, R_DB, &vec![mine.clone()], &vec![theirs])
+    );
+    assert_eq!(held(&w, TreeId::ROOT, R_DB), pairs(&[(R_DB, "MM")]));
+    assert_eq!(
+        point_in(&w, &c.reference, R_DB).expect("kept").version,
+        mine
+    );
+    drain(&mut w);
+    assert_eq!(held(&w, f, R_DB), pairs(&[(R_DB, "MM")]));
+}
+
+/// R16.2: a loss needs a version the writer never saw. The fork synced the
+/// upstream's new version and wrote over it: its point lands.
+#[test]
+fn r16_2_a_loss_needs_a_version_the_writer_never_saw() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    let f = w.create_fork(TreeId::ROOT);
+    closed_database(&mut w, &m1(), DB, b"MM");
+    next(&mut w, f);
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "MM")]));
+    let h = w.open_member(&Client::Fork(f), DB);
+    w.member_write(h, 2, b"FF");
+    w.close_member(h);
+    drain(&mut w);
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "MMFF")]));
+}
+
+/// R16.1 with the `-journal` in use (A1'): no point of any kind while a rollback
+/// transaction is in flight: no fsync point, no byte point (a transaction larger
+/// than `POINT_AFTER`, as a VACUUM), no point at a fork's step (the fork starts
+/// from the group's last point, what SQLite recovers to). The journal's unlink is
+/// the one point.
+#[test]
+fn r16_1_no_point_of_any_kind_while_the_journal_is_in_use() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let j = w.open_member(&m1(), JOURNAL);
+    w.member_write(j, 0, b"old1");
+    w.member_fsync(j);
+    ok(&mut w);
+    for i in 0..4 {
+        w.member_write(db, i * POINT_AFTER / 2, &[b'v'; POINT_AFTER / 2]);
+        ok(&mut w);
+    }
+    w.member_fsync(db);
+    ok(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1, "none while in use");
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "old1")]), "the last point");
+    assert_eq!(w.member_bytes(f, DB).as_deref(), Some(&b"old1"[..]));
+    w.close_member(j);
+    w.unlink_member(&m1(), JOURNAL);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2, "one, at the commit");
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// R16.1 at `synchronous=FULL`: SQLite writes a new journal's header with its
+/// magic zeroed, and the magic only after the journal's first fsync. The
+/// journal is in use from that first write, so the transaction is one point.
+#[test]
+fn r16_1_a_full_transaction_is_in_use_from_its_zeroed_header() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let j = w.open_member(&m1(), JOURNAL);
+    w.member_write(j, 0, b"\0\0");
+    w.member_write(j, 2, b"old1");
+    w.member_fsync(j);
+    ok(&mut w);
+    w.member_write(j, 0, b"JJ");
+    w.member_fsync(j);
+    w.member_write(db, 0, b"new1");
+    w.member_fsync(db);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1, "in use throughout");
+    w.close_member(j);
+    w.unlink_member(&m1(), JOURNAL);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "new1")]));
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// One rollback transaction whose journal is kept (`journal_mode=persist`, or
+/// EXCLUSIVE locking): the header written, the database written and fsynced, the
+/// header's first byte zeroed, the commit.
+fn kept_journal_transaction(w: &mut Checked, db: u32, j: u32, new: &[u8]) {
+    w.member_write(j, 0, b"Jold");
+    w.member_fsync(j);
+    ok(w);
+    w.member_write(db, 0, new);
+    w.member_fsync(db);
+    ok(w);
+    w.member_write(j, 0, b"\0");
+    ok(w);
+}
+
+/// R16.1 in `journal_mode=persist`: the commit zeroes the journal's header and
+/// keeps its bytes; that write is the transaction's one point, holding the
+/// database beside the zeroed journal.
+#[test]
+fn r16_1_a_persist_transaction_makes_one_point_at_its_header_zeroed() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let j = w.open_member(&m1(), JOURNAL);
+    kept_journal_transaction(&mut w, db, j, b"new1");
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2, "one per transaction");
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "new1"), (JOURNAL, "\0old")])
+    );
+    w.close_member(j);
+    w.close_member(db);
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        2,
+        "nothing changed since"
+    );
+    drain(&mut w);
+}
+
+/// R16.1 with EXCLUSIVE locking (`journal_mode=delete`): the database stays open,
+/// each commit zeroes the kept journal's header, one point per transaction; the
+/// journal goes at the close, recorded by the last close.
+#[test]
+fn r16_1_exclusive_locking_makes_one_point_per_transaction() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let j = w.open_member(&m1(), JOURNAL);
+    kept_journal_transaction(&mut w, db, j, b"new1");
+    kept_journal_transaction(&mut w, db, j, b"new2");
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 3, "one per transaction");
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "new2"), (JOURNAL, "\0old")])
+    );
+    w.close_member(j);
+    w.unlink_member(&m1(), JOURNAL);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 3, "the database is open");
+    w.close_member(db);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 4, "the last close");
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "new2")]));
+    drain(&mut w);
+}
+
+/// R16.1: a hot journal found at an open with none open (here after a crash) is
+/// in use: SQLite plays it back into the database and deletes it, one point.
+#[test]
+fn r16_1_a_hot_rollback_at_open_makes_one_point() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    rollback_writes(&mut w, db);
+    w.crash();
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2, "the recovery point");
+    let db = w.open_member(&m1(), DB);
+    w.member_write(db, 0, b"old1");
+    w.member_fsync(db);
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        2,
+        "the journal is in use"
+    );
+    w.unlink_member(&m1(), JOURNAL);
+    ok(&mut w);
+    assert_eq!(
+        points_of(&w, TreeId::ROOT).len(),
+        3,
+        "one, at the rollback's end"
+    );
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "old1")]));
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// R16.1: a point names one writer, so another writer's change inside a
+/// transaction points first, though the journal is in use.
+#[test]
+fn r16_1_another_writer_inside_a_transaction_points_first() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let j = w.open_member(&m1(), JOURNAL);
+    w.member_write(j, 0, b"old1");
+    ok(&mut w);
+    let b = w.open_member(&m2(), DB);
+    w.member_write(b, 0, b"BB");
+    w.member_fsync(b);
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT), ["m1", "m1"]);
+    w.close_member(j);
+    w.unlink_member(&m1(), JOURNAL);
+    ok(&mut w);
+    assert_eq!(
+        writers_of_points(&w, TreeId::ROOT),
+        ["m1", "m2", "m1", "m1"]
+    );
+    w.close_member(b);
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// Rule 16 with rule 3e: a rename from one group's name to another's is one
+/// point holding both groups, which lands whole.
+#[test]
+fn r16_a_rename_across_groups_lands_whole() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    closed_database(&mut w, &m1(), R_WAL, b"log");
+    let f = w.create_fork(TreeId::ROOT);
+    assert_eq!(w.rename_member(&Client::Fork(f), R_WAL, WAL), Ok(()));
+    ok(&mut w);
+    drain(&mut w);
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "v0"), (WAL, "log")])
+    );
+    assert!(point(&w, TreeId::ROOT, R_DB).is_none());
+}
+
+/// Rule 16 with rule 3e: when one group of a rename across two loses, the
+/// change loses whole: the other group stays as the upstream has it.
+#[test]
+fn r16_a_rename_across_groups_loses_whole() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    closed_database(&mut w, &m1(), R_WAL, b"log");
+    let f = w.create_fork(TreeId::ROOT);
+    assert_eq!(w.rename_member(&Client::Fork(f), R_WAL, WAL), Ok(()));
+    closed_database(&mut w, &m1(), R_WAL, b"LL");
+    next(&mut w, TreeId::ROOT);
+    let c = w.collisions.last().expect("a collision").clone();
+    assert_eq!((c.by, c.path.as_str()), (By::Group, R_DB));
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "v0")]), "whole");
+    assert_eq!(held(&w, TreeId::ROOT, R_DB), pairs(&[(R_WAL, "LLg")]));
+    drain(&mut w);
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "v0")]));
+}
+
+/// Rule 16 (0.3, now a check: G2): a tracked file's rename onto a member's name
+/// fails with `EXDEV` and changes nothing.
+#[test]
+fn r16_a_tracked_rename_onto_a_member_name_fails_with_exdev() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    let before = w.head(TreeId::ROOT);
+    w.rename(&m1(), "a", WAL);
+    ok(&mut w);
+    assert_eq!(w.head(TreeId::ROOT), before, "nothing changed");
+    assert_eq!(w.read(TreeId::ROOT, "a").path(), Some("a"));
+    assert_eq!(w.member_bytes(TreeId::ROOT, WAL), None);
+    drain(&mut w);
+}
+
+/// Rule 16 after a kill: the recovery point holds every group whole, named by
+/// the volume; a group whose members equal its last point commits nothing.
+#[test]
+fn r16_a_recovery_point_holds_every_group_whole_named_by_the_volume() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), R_DB, b"rr");
+    let q = w.open_member(&m2(), DB);
+    w.member_write(q, 0, b"qq");
+    let wal = w.open_member(&m2(), WAL);
+    w.member_write(wal, 0, b"ww");
+    ok(&mut w);
+    w.crash();
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT), [groups::VOLUME, "m1"]);
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "qq"), (WAL, "ww")])
+    );
+    assert_eq!(held(&w, TreeId::ROOT, R_DB), pairs(&[(R_DB, "rr")]));
+    drain(&mut w);
+}
+
+/// Rule 16, adoption: a group exists from its first file; a kill before any
+/// other trigger is recorded by the recovery point.
+#[test]
+fn r16_a_first_file_then_a_kill_is_recorded_at_recovery() {
+    let mut w = world();
+    w.open_member(&m1(), JOURNAL);
+    ok(&mut w);
+    assert!(points_of(&w, TreeId::ROOT).is_empty());
+    w.crash();
+    ok(&mut w);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(JOURNAL, "")]));
+    drain(&mut w);
+}
+
+/// Rule 16, adoption: a point that finds no member removes the group's records:
+/// the group is unadopted, as before its first file.
+#[test]
+fn r16_a_point_with_no_member_leaves_the_group_unadopted() {
+    let mut w = world();
+    closed_database(&mut w, &m1(), DB, b"v0");
+    assert!(point(&w, TreeId::ROOT, DB).is_some());
+    w.unlink_member(&m1(), DB);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2);
+    assert!(point(&w, TreeId::ROOT, DB).is_none(), "unadopted");
+    drain(&mut w);
+}
+
+/// Rule 16: a super-journal (`-mj*`) is a recorded member; its unlink is a
+/// change of its group, recorded by the group's next point.
+#[test]
+fn r16_a_super_journal_is_recorded() {
+    let mut w = world();
+    let db = committed_database(&mut w);
+    let mj = w.open_member(&m1(), SUPER);
+    w.member_write(mj, 0, b"r.db-journal");
+    w.member_fsync(mj);
+    ok(&mut w);
+    assert_eq!(
+        held(&w, TreeId::ROOT, DB),
+        pairs(&[(DB, "old1"), (SUPER, "r.db-journal")])
+    );
+    w.close_member(mj);
+    w.unlink_member(&m1(), SUPER);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 2, "the database is open");
+    w.member_fsync(db);
+    ok(&mut w);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "old1")]));
+    w.close_member(db);
+    drain(&mut w);
+}
+
+/// Rule 16 with rule 5: a member joins no transaction. A point made while the
+/// fork's transaction is open commits on the fork's head at once, and the
+/// transaction's commit changes no group.
+#[test]
+fn r16_a_point_inside_a_transaction_commits_on_the_forks_branch_at_once() {
+    let mut w = world();
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.begin(f).unwrap();
+    w.save(&c, "a", 0);
+    closed_database(&mut w, &c, DB, b"in-txn");
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "in-txn")]), "at once");
+    assert_eq!(w.commit_txn(f), Ok(TxnOutcome::Committed));
+    ok(&mut w);
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "in-txn")]));
+    drain(&mut w);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "in-txn")]));
+}
+
+/// Rule 16 with rule 5: a transaction's rollback discards its saves, never a
+/// member's point.
+#[test]
+fn r16_a_transactions_rollback_keeps_a_members_point() {
+    let mut w = world();
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.begin(f).unwrap();
+    w.save(&c, "a", 0);
+    closed_database(&mut w, &c, DB, b"kept");
+    w.rollback(f).unwrap();
+    ok(&mut w);
+    assert_eq!(held(&w, f, DB), pairs(&[(DB, "kept")]));
+    drain(&mut w);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "kept")]));
+}
+
+// ── rule 17: nested repositories ─────────────────────────────────────────
+
+/// A nested repository's folders, made on the root: `r/.git` with `objects/ab`
+/// and `refs/heads`.
+fn nested_repo(w: &mut Checked) {
+    for d in [
+        "r",
+        "r/.git",
+        "r/.git/objects",
+        "r/.git/objects/ab",
+        "r/.git/refs",
+        "r/.git/refs/heads",
+    ] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+}
+
+/// A new file at `p` holding `bytes`, as `c`: create, write, close.
+fn new_file(w: &mut Checked, c: &Client, p: &str, bytes: &str) {
+    let h = w.create(c, p).expect("an unborn identity left");
+    w.write(h, Write::Append(bytes.into()));
+    w.close(h);
+    ok(w);
+}
+
+/// `c` rewrites the file at `p` to `bytes`: an `O_TRUNC` open, a write, a close.
+fn rewrite(w: &mut Checked, c: &Client, p: &str, bytes: &str) {
+    let h = w.open_trunc(c, p);
+    w.write(h, Write::Append(bytes.into()));
+    w.close(h);
+    ok(w);
+}
+
+/// What tree `t` shows at `p`, as bytes; none if no file is there.
+fn bytes_at(w: &World, t: TreeId, p: &str) -> Option<String> {
+    w.shown().trees[&t]
+        .get(p)
+        .map(|b| String::from_utf8(b.clone()).expect("ASCII"))
+}
+
+/// Rule 17: a nested repository's files are recorded like any other: each close
+/// of a file in its `.git` is a save in history, a file of its working tree too.
+#[test]
+fn r17_a_nested_repositorys_files_are_recorded_like_any_other() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/HEAD", "ref: refs/heads/main\n");
+    new_file(&mut w, &m1(), "r/.git/refs/heads/main", "c1\n");
+    rewrite(&mut w, &m1(), "r/.git/refs/heads/main", "c2\n");
+    let head = w.head(TreeId::ROOT);
+    let main = w.lookup(&head, "r/.git/refs/heads/main").expect("recorded");
+    assert_eq!(w.file(&head, &main).bytes(), "c2\n");
+    assert_eq!(
+        w.file(&format!("{head}^1"), &main).bytes(),
+        "c1\n",
+        "each close a save"
+    );
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/HEAD").as_deref(),
+        Some("ref: refs/heads/main\n")
+    );
+    drain(&mut w);
+}
+
+/// R17.1: a file kept whole is one value: a fork's save lands over the
+/// version its writer saw, whole.
+#[test]
+fn r17_1_a_whole_file_lands_over_the_version_its_writer_saw() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "A\nB\n");
+    let f = w.create_fork(TreeId::ROOT);
+    rewrite(&mut w, &Client::Fork(f), "r/.git/index", "A\nC\n");
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, "r/.git/index").as_deref(), Some("A\nC\n"));
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+    let index = w.lookup(&w.head(f), "r/.git/index").expect("there");
+    assert_eq!(w.file(&w.head(f), &index).lines.len(), 1, "one line, whole");
+}
+
+/// R17.1: when the fork and its upstream both changed a file kept whole, even
+/// on different lines, the upstream's version wins whole; never a merge by lines.
+#[test]
+fn r17_1_both_changed_a_whole_file_the_upstreams_wins_whole() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "A\nB\n");
+    let f = w.create_fork(TreeId::ROOT);
+    rewrite(&mut w, &Client::Fork(f), "r/.git/index", "X\nB\n");
+    rewrite(&mut w, &m1(), "r/.git/index", "A\nY\n");
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, "r/.git/index").as_deref(), Some("A\nY\n"));
+    }
+    let index = w.lookup(&w.head(f), "r/.git/index").expect("there");
+    let lost: Vec<_> = w.collisions.iter().filter(|c| c.path == index).collect();
+    assert_eq!(lost.len(), 1, "{:?}", w.collisions);
+    assert_eq!(lost[0].by, By::Line, "{lost:?}");
+    let shown = w.shown();
+    assert!(
+        shown.collisions.is_empty(),
+        "a value kept whole shows no lost lines: {:?}",
+        shown.collisions
+    );
+}
+
+/// R17.1: a sync keeps the fork's undecided version of a file kept whole, whole:
+/// never the upstream's lines mixed into it.
+#[test]
+fn r17_1_a_sync_keeps_the_forks_undecided_whole_file() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "A\nB\n");
+    let f = w.create_fork(TreeId::ROOT);
+    rewrite(&mut w, &Client::Fork(f), "r/.git/index", "X\nB\n");
+    rewrite(&mut w, &m1(), "r/.git/index", "A\nY\n");
+    next(&mut w, f);
+    assert!(w.last_take().is_some(), "the sync took");
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/index").as_deref(),
+        Some("X\nB\n"),
+        "the fork's own, whole"
+    );
+    drain(&mut w);
+    assert_eq!(bytes_at(&w, f, "r/.git/index").as_deref(), Some("A\nY\n"));
+}
+
+/// R17.2: history holds a renamed file's content before its rename: the commit
+/// that renames git's lock onto its ref has a first parent holding the lock's
+/// bytes (the model saves at close, so its builder order is the call order).
+#[test]
+fn r17_2_a_renamed_files_content_is_in_history_before_the_rename() {
+    let mut w = world();
+    nested_repo(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/refs/heads/main.lock", "c1\n");
+    w.rename(&c, "r/.git/refs/heads/main.lock", "r/.git/refs/heads/main");
+    ok(&mut w);
+    let head = w.head(f);
+    let main = w.lookup(&head, "r/.git/refs/heads/main").expect("renamed");
+    let before = format!("{head}^1");
+    assert_eq!(
+        w.file(&before, &main).path(),
+        Some("r/.git/refs/heads/main.lock")
+    );
+    assert_eq!(w.file(&before, &main).bytes(), "c1\n", "content first");
+    drain(&mut w);
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/refs/heads/main").as_deref(),
+        Some("c1\n")
+    );
+}
+
+/// R17.3: a fork's delete under a `.git`'s `objects/` never lands, and the
+/// upstream's never syncs into a fork: each tree prunes its own objects.
+#[test]
+fn r17_3_an_object_delete_never_crosses() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/objects/ab/cd", "blob 1\n");
+    new_file(&mut w, &m1(), "r/.git/objects/ab/ef", "blob 2\n");
+    let f = w.create_fork(TreeId::ROOT);
+    w.unlink(&Client::Fork(f), "r/.git/objects/ab/cd");
+    w.unlink(&m1(), "r/.git/objects/ab/ef");
+    drain(&mut w);
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/objects/ab/cd").as_deref(),
+        Some("blob 1\n"),
+        "the fork's delete never landed"
+    );
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/objects/ab/cd"),
+        None,
+        "its own stays"
+    );
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/objects/ab/ef").as_deref(),
+        Some("blob 2\n"),
+        "the upstream's delete never synced"
+    );
+    assert_eq!(bytes_at(&w, TreeId::ROOT, "r/.git/objects/ab/ef"), None);
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+/// R17.3: a new object, a ref, `HEAD` and the index cross as any file does,
+/// and so does a delete outside `objects/`.
+#[test]
+fn r17_3_objects_refs_and_the_index_cross_as_any_file() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/refs/heads/topic", "c0\n");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/objects/ab/cd", "blob\n");
+    new_file(&mut w, &c, "r/.git/HEAD", "ref: refs/heads/main\n");
+    w.unlink(&c, "r/.git/refs/heads/topic");
+    drain(&mut w);
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/objects/ab/cd").as_deref(),
+        Some("blob\n")
+    );
+    assert_eq!(
+        bytes_at(&w, TreeId::ROOT, "r/.git/HEAD").as_deref(),
+        Some("ref: refs/heads/main\n")
+    );
+    assert_eq!(bytes_at(&w, TreeId::ROOT, "r/.git/refs/heads/topic"), None);
+}
+
+/// R17.3 with the owner's guidance on bare repositories (2026-12-03): a folder
+/// holding `HEAD`, `objects/` and `refs/` is a git directory, so its object
+/// deletes, locks and temporary objects never cross; a folder holding only
+/// `HEAD` and `objects/` is not one, and its deletes cross.
+#[test]
+fn r17_3_a_bare_repositorys_object_deletes_never_cross() {
+    let mut w = world();
+    for d in [
+        "bare",
+        "bare/objects",
+        "bare/objects/ab",
+        "bare/refs",
+        "bare/refs/heads",
+        "loose",
+        "loose/objects",
+    ] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+    w.rename(&m1(), "a", "bare/HEAD");
+    w.rename(&m1(), "b", "bare/objects/ab/cd");
+    w.rename(&m1(), "c", "bare/refs/heads/main");
+    w.rename(&m1(), "d", "loose/HEAD");
+    new_file(&mut w, &m1(), "loose/objects/x", "loose\n");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.unlink(&c, "bare/objects/ab/cd");
+    new_file(&mut w, &c, "bare/objects/ab/tmp_obj_1", "partial\n");
+    new_file(&mut w, &c, "bare/packed-refs.lock", "refs\n");
+    w.unlink(&c, "loose/objects/x");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert!(bytes_at(&w, root, "bare/objects/ab/cd").is_some(), "kept");
+    assert_eq!(bytes_at(&w, root, "bare/objects/ab/tmp_obj_1"), None);
+    assert_eq!(bytes_at(&w, root, "bare/packed-refs.lock"), None);
+    assert_eq!(bytes_at(&w, root, "loose/objects/x"), None, "no repository");
+    assert_eq!(
+        bytes_at(&w, f, "bare/objects/ab/cd"),
+        None,
+        "the fork's own delete"
+    );
+    assert!(
+        bytes_at(&w, f, "bare/packed-refs.lock").is_some(),
+        "the fork's own"
+    );
+}
+
+/// R17.3 and R17.4 in a submodule's git directory, `r/.git/modules/x` (git's
+/// own layout for `clone --recurse-submodules`): the innermost git directory
+/// judges, so its object delete never lands and its lock and temporary object
+/// never cross.
+#[test]
+fn r17_3_a_submodules_object_deletes_never_cross() {
+    let mut w = world();
+    nested_repo(&mut w);
+    for d in [
+        "r/.git/modules",
+        "r/.git/modules/x",
+        "r/.git/modules/x/objects",
+        "r/.git/modules/x/objects/ab",
+        "r/.git/modules/x/refs",
+        "r/.git/modules/x/refs/heads",
+    ] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+    w.rename(&m1(), "a", "r/.git/modules/x/HEAD");
+    w.rename(&m1(), "b", "r/.git/modules/x/objects/ab/cd");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.unlink(&c, "r/.git/modules/x/objects/ab/cd");
+    new_file(
+        &mut w,
+        &c,
+        "r/.git/modules/x/objects/ab/tmp_obj_1",
+        "partial\n",
+    );
+    new_file(&mut w, &c, "r/.git/modules/x/index.lock", "staged\n");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert!(
+        bytes_at(&w, root, "r/.git/modules/x/objects/ab/cd").is_some(),
+        "kept"
+    );
+    assert_eq!(
+        bytes_at(&w, root, "r/.git/modules/x/objects/ab/tmp_obj_1"),
+        None
+    );
+    assert_eq!(bytes_at(&w, root, "r/.git/modules/x/index.lock"), None);
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/modules/x/objects/ab/cd"),
+        None,
+        "its own delete"
+    );
+    assert!(
+        bytes_at(&w, f, "r/.git/modules/x/index.lock").is_some(),
+        "its own lock"
+    );
+}
+
+/// R17.3 and R17.4 where the tree's root is a bare repository (`HEAD`,
+/// `objects/` and `refs/` at the top): a git server's repository volume.
+#[test]
+fn r17_3_a_root_that_is_a_bare_repository() {
+    let mut w = world();
+    for d in ["objects", "objects/ab", "refs", "refs/heads"] {
+        w.mkdir(&m1(), d, Meta::dir(0o755, 0, 0));
+    }
+    w.rename(&m1(), "a", "HEAD");
+    w.rename(&m1(), "b", "objects/ab/cd");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    w.unlink(&c, "objects/ab/cd");
+    new_file(&mut w, &c, "objects/ab/tmp_obj_1", "partial\n");
+    new_file(&mut w, &c, "packed-refs.lock", "refs\n");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert!(bytes_at(&w, root, "objects/ab/cd").is_some(), "kept");
+    assert_eq!(bytes_at(&w, root, "objects/ab/tmp_obj_1"), None);
+    assert_eq!(bytes_at(&w, root, "packed-refs.lock"), None);
+    assert_eq!(bytes_at(&w, f, "objects/ab/cd"), None, "its own delete");
+    assert!(
+        bytes_at(&w, f, "packed-refs.lock").is_some(),
+        "its own lock"
+    );
+}
+
+/// R17.4: a lock and a temporary object never land, and the upstream's never
+/// show in a fork; each tree keeps its own.
+#[test]
+fn r17_4_locks_and_temporary_objects_never_cross() {
+    let mut w = world();
+    nested_repo(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/index.lock", "staged\n");
+    new_file(&mut w, &c, "r/.git/objects/ab/tmp_obj_1", "partial\n");
+    new_file(&mut w, &m1(), "r/.git/refs/heads/main.lock", "c1\n");
+    drain(&mut w);
+    let root = TreeId::ROOT;
+    assert_eq!(bytes_at(&w, root, "r/.git/index.lock"), None);
+    assert_eq!(bytes_at(&w, root, "r/.git/objects/ab/tmp_obj_1"), None);
+    assert_eq!(bytes_at(&w, f, "r/.git/refs/heads/main.lock"), None);
+    assert_eq!(
+        bytes_at(&w, f, "r/.git/index.lock").as_deref(),
+        Some("staged\n"),
+        "the fork's own stays"
+    );
+    assert_eq!(
+        bytes_at(&w, root, "r/.git/refs/heads/main.lock").as_deref(),
+        Some("c1\n")
+    );
+}
+
+/// R17.4: git's lock renamed into place lands as the file there: over the
+/// index (an atomic save), and onto a new ref; neither lock ever lands.
+#[test]
+fn r17_4_a_lock_renamed_into_place_lands_as_the_file_there() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/index", "old\n");
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    new_file(&mut w, &c, "r/.git/index.lock", "new\n");
+    w.rename(&c, "r/.git/index.lock", "r/.git/index");
+    new_file(&mut w, &c, "r/.git/refs/heads/main.lock", "c1\n");
+    w.rename(&c, "r/.git/refs/heads/main.lock", "r/.git/refs/heads/main");
+    ok(&mut w);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, "r/.git/index").as_deref(), Some("new\n"));
+        assert_eq!(
+            bytes_at(&w, t, "r/.git/refs/heads/main").as_deref(),
+            Some("c1\n")
+        );
+        assert_eq!(bytes_at(&w, t, "r/.git/index.lock"), None);
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+/// R17.4 at a fork's start (the owner, 2026-12-04, asked whether a new fork
+/// never copies git lock files: "ok"): a new fork never holds a lock. The root
+/// holds `main.lock` when the fork is made: the fork's first head is one
+/// `Sync` commit by the volume on the root's head, without it. Once the root
+/// renames the lock into place, the ref reaches the fork as any file does.
+#[test]
+fn r17_4_a_new_fork_holds_no_lock() {
+    let mut w = world();
+    nested_repo(&mut w);
+    new_file(&mut w, &m1(), "r/.git/refs/heads/main.lock", "c1\n");
+    let base = w.head(TreeId::ROOT);
+    let f = w.create_fork(TreeId::ROOT);
+    ok(&mut w);
+    assert_eq!(bytes_at(&w, f, "r/.git/refs/heads/main.lock"), None);
+    let head = w.head(f);
+    assert_ne!(head, base, "the fork's first head removes the lock");
+    assert_eq!(git(w.repo(), &["rev-parse", &format!("{head}^")]), base);
+    assert_eq!(
+        git(w.repo(), &["log", "-1", "--format=%s", &head]),
+        "Sync by agentfs"
+    );
+    w.rename(
+        &m1(),
+        "r/.git/refs/heads/main.lock",
+        "r/.git/refs/heads/main",
+    );
+    ok(&mut w);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(
+            bytes_at(&w, t, "r/.git/refs/heads/main").as_deref(),
+            Some("c1\n"),
+            "{t:?}"
+        );
+        assert_eq!(bytes_at(&w, t, "r/.git/refs/heads/main.lock"), None);
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+}
+
+/// Finding 53, decided (the owner, 2026-12-04, asked whether a fork sees its own
+/// commit: "ok"; MODEL.md, rule 17): the fork and the root each write
+/// `refs/heads/main` as git does, through `main.lock` renamed onto it. The
+/// root takes the fork's create and write of the lock, which carry nothing
+/// (R17.4), and the fork syncs before the root takes its rename: the fork goes
+/// on showing its own ref, its own bytes, and the root's is hidden from it while
+/// they clash. Its rename then loses to the root's ref (R11.2), and the next sync
+/// shows the root's.
+#[test]
+fn f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands() {
+    let mut w = world();
+    nested_repo(&mut w);
+    let f = w.create_fork(TreeId::ROOT);
+    let c = Client::Fork(f);
+    let (lock, main) = ("r/.git/refs/heads/main.lock", "r/.git/refs/heads/main");
+    for (who, bytes) in [(&c, "fork\n"), (&m1(), "root\n")] {
+        new_file(&mut w, who, lock, bytes);
+        w.rename(who, lock, main);
+    }
+    ok(&mut w);
+    // The fork's three landings: the lock's create, its write, its rename.
+    assert_eq!(w.queue(TreeId::ROOT).len(), 3);
+    next(&mut w, TreeId::ROOT);
+    next(&mut w, TreeId::ROOT);
+    let mut synced = 0;
+    while !w.queue(f).is_empty() {
+        next(&mut w, f);
+        synced += 1;
+        assert_eq!(
+            bytes_at(&w, f, main).as_deref(),
+            Some("fork\n"),
+            "its own, until its rename lands"
+        );
+        assert_eq!(bytes_at(&w, TreeId::ROOT, main).as_deref(), Some("root\n"));
+    }
+    assert!(synced > 0, "the fork synced the root's head");
+    assert_eq!(w.queue(TreeId::ROOT).len(), 1, "the rename has not landed");
+    next(&mut w, TreeId::ROOT);
+    assert!(
+        w.collisions.iter().any(|x| x.by == By::File),
+        "the fork's rename lost to the root's ref: {:?}",
+        w.collisions
+    );
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert_eq!(bytes_at(&w, t, main).as_deref(), Some("root\n"), "{t:?}");
+        assert_eq!(bytes_at(&w, t, lock), None, "{t:?}");
+    }
+}
+
+/// R18 (the owner, 2026-12-04: "ideally, patches are just a kind of a fork"):
+/// a patch or a revert is a fork's one change made at the commit it was
+/// written against, landed whole by rules 3 and 3e. A fork made when the head
+/// was B, whose sync is not taken before its save, decides as a fork made at B
+/// does: the agent's later line in the same file stays beside the change's
+/// line; and a change one of whose lines the agent changed again loses whole,
+/// its clean line with it, kept in history under its collision ref.
+#[test]
+fn r18_a_change_made_at_an_old_base_keeps_the_agents_lines() {
+    let mut w = world();
+    let f = w.create_fork(TreeId::ROOT);
+    let m = w.save(&m1(), "a", 0);
+    assert_eq!(w.queue_len(f), 1, "the fork's sync waits: it is at B");
+    let x = w.save(&Client::Fork(f), "a", 1);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert!(has(&w, t, "a", &m) && has(&w, t, "a", &x), "{t:?}");
+    }
+    assert!(w.collisions.is_empty(), "{:?}", w.collisions);
+
+    let mut w = world();
+    let f = w.create_fork(TreeId::ROOT);
+    let m = w.save(&m1(), "a", 1);
+    let v = save_lines(&mut w, &Client::Fork(f), "a", &[1, 2]);
+    let change = w.head(f);
+    drain(&mut w);
+    for t in [TreeId::ROOT, f] {
+        assert!(has(&w, t, "a", &m), "{t:?}");
+        assert!(!has(&w, t, "a", &v[0]) && !has(&w, t, "a", &v[1]), "{t:?}");
+    }
+    assert_eq!(
+        decided(&w),
+        [
+            (
+                TreeId::ROOT,
+                By::Line,
+                vec![v[0].clone()],
+                vec![m.clone()],
+                change.clone()
+            ),
+            (
+                TreeId::ROOT,
+                By::Whole,
+                vec![v[1].clone()],
+                vec![m.clone()],
+                change.clone()
+            ),
+        ],
+    );
+    assert_eq!(
+        git(w.repo(), &["rev-parse", &w.collisions[0].reference]),
+        change,
+        "the lost change stays in history"
+    );
 }

@@ -46,6 +46,7 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-patches",
  "agentfs-replication",
  "agentfs-rules",
  "agentfs-service",
@@ -215,6 +216,7 @@ dependencies = [
  "agentfs-contracts",
  "agentfs-engine",
  "agentfs-failpoints",
+ "agentfs-forms",
  "agentfs-git",
  "agentfs-lines",
  "agentfs-os",
@@ -246,6 +248,18 @@ dependencies = [
  "libc",
  "rustix",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "agentfs-forms"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+ "agentfs-lines",
+ "agentfs-referee",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -312,6 +326,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-patches"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+]
+
+[[package]]
 name = "agentfs-referee"
 version = "0.1.0"
 dependencies = [
@@ -335,6 +356,7 @@ name = "agentfs-repo"
 version = "0.0.0"
 dependencies = [
  "agentfs-failpoints",
+ "agentfs-rules",
  "serde",
  "serde_json",
  "tempfile",
@@ -345,6 +367,7 @@ name = "agentfs-rules"
 version = "0.1.0"
 dependencies = [
  "agentfs-align",
+ "agentfs-contracts",
  "bstr",
  "gix-attributes",
  "gix-ignore",
@@ -360,6 +383,8 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-failpoints",
+ "agentfs-patches",
  "agentfs-replication",
  "agentfs-transport",
  "agentfs-trees",

@@ -12,6 +12,12 @@
 # and P3 reintroduced (a write-open waiting behind a waiting take) has no form in a model
 # whose calls never wait; R9.2's scenarios and the random runs' oracle_no_call_waits
 # check that no call waits.
+#
+# Nor the group half of `resolve`'s `lost_already` (a change's lines lost because one of
+# its groups lost): no commit of the model holds both a group's point and lines (a point
+# is a commit of its own, a landing carries one commit's edit, a transaction's commit
+# changes no group), so removing it changes no run. Rule 3e for groups is the coupling
+# of a change's groups to each other, `group_lands_when_its_change_lost`.
 
 [[bug]]
 id = "sync_decides_the_collision"
@@ -521,3 +527,429 @@ find = '''
                 (t != b).then_some((p, t))'''
 replace = '''
                 Some((p, t))'''
+
+# Rule 16's (G1 to G8, group_locks and the scenarios), from the storage-forms slice pages,
+# DB1, the model review of 2026-12-01 (p1 to p14 and the coherence lens's plants) and its
+# fix pass.
+
+[[bug]]
+id = "point_misses_the_wal"
+rule = "R16.1"
+seeds = 64
+find = '''
+            .into_iter()
+            .filter_map(|r| {
+                let p = member(due.group, r);'''
+replace = '''
+            .into_iter()
+            .filter(|r| *r != Role::Wal)
+            .filter_map(|r| {
+                let p = member(due.group, r);'''
+
+[[bug]]
+id = "point_records_the_shm"
+rule = "R16"
+seeds = 64
+find = '''
+        let members = Role::RECORDED
+            .into_iter()'''
+replace = '''
+        let members = [Role::Main, Role::Wal, Role::Journal, Role::Shm]
+            .into_iter()'''
+
+[[bug]]
+id = "inverted_hot_test"
+rule = "R16.1"
+seeds = 64
+find = '''
+        if self.groups.in_use(t, g) {'''
+replace = '''
+        if !self.groups.in_use(t, g) {'''
+
+[[bug]]
+id = "point_names_two_writers"
+rule = "R16.1"
+seeds = 64
+find = '''
+            .filter(|w| w.as_str() != writer)'''
+replace = '''
+            .filter(|_| false)'''
+
+[[bug]]
+id = "fsync_point_in_use"
+rule = "R16.1"
+seeds = 64
+find = '''
+            let due = self.due_unless_in_use(t, g);
+            self.point_if(due);
+        }
+        self.group_call_done(i, None);'''
+replace = '''
+            let due = self.groups.due(t, g);
+            self.point_if(due);
+        }
+        self.group_call_done(i, None);'''
+
+[[bug]]
+id = "bytes_point_in_use"
+rule = "R16.1"
+seeds = 64
+find = '''
+        (s.written + len > POINT_AFTER && !self.in_use(t, g))'''
+replace = '''
+        (s.written + len > POINT_AFTER)'''
+
+[[bug]]
+id = "no_point_after"
+rule = "R16.1"
+seeds = 64
+find = '''
+        (s.written + len > POINT_AFTER && !self.in_use(t, g))'''
+replace = '''
+        (false && s.written + len > POINT_AFTER && !self.in_use(t, g))'''
+
+[[bug]]
+id = "fork_point_in_use"
+rule = "R16.4"
+seeds = 64
+find = '''
+            let due = self.due_unless_in_use(upstream, g);'''
+replace = '''
+            let due = self.groups.due(upstream, g);'''
+
+[[bug]]
+id = "no_fork_point"
+rule = "R16.4"
+seeds = 64
+find = '''
+        for g in self.groups.dirty(upstream) {'''
+replace = '''
+        for g in self.groups.dirty(upstream).into_iter().filter(|_| false) {'''
+
+[[bug]]
+id = "no_header_zero_point"
+rule = "R16.1"
+seeds = 64
+find = '''
+        let zero = at == 0 && !bytes.is_empty() && b[0] == 0;'''
+replace = '''
+        let zero = false;'''
+
+[[bug]]
+id = "point_at_first_fsync"
+rule = "R16.1"
+seeds = 64
+find = '''
+                .is_some_and(|s| s.in_use)'''
+replace = '''
+                .is_some_and(|_| header_hot(self.bytes(t, &member(g, Role::Journal))))'''
+
+[[bug]]
+id = "point_before_not_after"
+rule = "R16.1"
+seeds = 64
+find = '''
+        if self.groups.truncate(id, len)
+            && let Some((_, g, _)) = named
+        {
+            let due = self.groups.due(o.tree, g);
+            self.point_if(due);
+        }'''
+replace = '''
+        if len == 0
+            && let Some((_, g, _)) = named
+            && self.groups.in_use(o.tree, g)
+        {
+            let due = self.groups.due(o.tree, g);
+            self.point_if(due);
+        }
+        self.groups.truncate(id, len);'''
+
+[[bug]]
+id = "no_cut_point"
+rule = "R16.1"
+seeds = 64
+find = '''
+        if self.groups.truncate(id, len)
+            && let Some((_, g, _)) = named'''
+replace = '''
+        if self.groups.truncate(id, len)
+            && false
+            && let Some((_, g, _)) = named'''
+
+[[bug]]
+id = "bytes_point_after"
+rule = "R16.1"
+seeds = 64
+find = '''
+            } else {
+                let due = self.groups.bytes_due(o.tree, g, bytes.len());
+                if due.is_some() {
+                    self.trace_call(out_of_scope("point-after"));
+                }
+                self.point_if(due);
+            }
+        }
+        if self.groups.write(id, at, bytes)'''
+replace = '''
+            }
+        }
+        let after = named
+            .as_ref()
+            .and_then(|(_, g, _)| self.groups.bytes_due(o.tree, g, bytes.len()));
+        let leaving = self.groups.write(id, at, bytes);
+        if let (Some(_), Some((_, g, _))) = (&after, &named) {
+            let due = self.groups.due(o.tree, g);
+            self.point_if(due);
+        }
+        if leaving'''
+
+[[bug]]
+id = "rename_point_per_group"
+rule = "R3e"
+seeds = 64
+find = '''
+                self.point(&dues);'''
+replace = '''
+                for d in dues {
+                    self.point(&[d]);
+                }'''
+
+[[bug]]
+id = "no_rename_point"
+rule = "R16.1"
+seeds = 64
+find = '''
+                self.point(&dues);'''
+replace = '''
+                let _ = dues;'''
+
+[[bug]]
+id = "group_lands_when_its_change_lost"
+rule = "R3e"
+seeds = 64
+find = '''
+            records.into_iter().chain(group_writes).collect()
+        } else {
+            Writes::new()
+        };'''
+replace = '''
+            records.into_iter().chain(group_writes).collect()
+        } else {
+            group_writes
+        };'''
+
+[[bug]]
+id = "tracked_rename_no_exdev"
+rule = "R16"
+seeds = 64
+find = '''
+        if groups::form(to) != groups::Form::Lines {
+            let _ = self.rename_member(c, from, to);
+            return;
+        }'''
+replace = '''
+        // The rename's storage forms are not consulted.'''
+
+[[bug]]
+id = "unlink_no_point_first"
+rule = "R16.1"
+seeds = 64
+find = '''
+        if r.recorded() && self.groups.bytes(t, p).is_some() {
+            let due = self.groups.before_change(t, g, &writer);'''
+replace = '''
+        if r.recorded() && self.groups.bytes(t, p).is_some() && false {
+            let due = self.groups.before_change(t, g, &writer);'''
+
+[[bug]]
+id = "recover_only_dirty"
+rule = "R16.1"
+seeds = 64
+find = '''
+            if self.groups.members(t, g) != held {'''
+replace = '''
+            if self.groups.members(t, g) != held && self.groups.dirty(t).contains(&g) {'''
+
+[[bug]]
+id = "no_fork_recovery"
+rule = "R16.1"
+seeds = 64
+find = '''
+            if self.groups.members(t, g) != held {'''
+replace = '''
+            if t == TreeId::ROOT && self.groups.members(t, g) != held {'''
+
+[[bug]]
+id = "forget_fork_recovery"
+rule = "R16.1"
+seeds = 64
+find = '''
+            if self.groups.members(t, g) != held {
+                self.point_if(Some(Due {'''
+replace = '''
+            if t != TreeId::ROOT && self.groups.members(t, g) != held {
+                let due = Due {
+                    tree: t,
+                    group: g,
+                    writer: groups::VOLUME.to_string(),
+                };
+                let p = self.groups.point(&due);
+                self.groups.recorded(t, g, &p);
+            } else if self.groups.members(t, g) != held {
+                self.point_if(Some(Due {'''
+
+[[bug]]
+id = "no_last_close"
+rule = "R16.1"
+seeds = 64
+find = '''
+        if !self.groups.group_open(t, g) {
+            let due = self.groups.due(t, g);
+            self.point_if(due);'''
+replace = '''
+        if false {
+            let due = self.groups.due(t, g);
+            self.point_if(due);'''
+
+[[bug]]
+id = "forget_last_close"
+rule = "R16.1"
+seeds = 64
+find = '''
+        if !self.groups.group_open(t, g) {
+            let due = self.groups.due(t, g);
+            self.point_if(due);'''
+replace = '''
+        if !self.groups.group_open(t, g) {
+            if let Some(due) = self.groups.due(t, g) {
+                let p = self.groups.point(&due);
+                self.groups.recorded(t, g, &p);
+            }'''
+
+[[bug]]
+id = "never_lose"
+rule = "R16.2"
+seeds = 64
+find = '''
+        if o != b && o != t {'''
+replace = '''
+        if o != b && o != t && false {'''
+
+[[bug]]
+id = "r_never_loses"
+rule = "R16.2"
+seeds = 64
+find = '''
+        if o != b && o != t {'''
+replace = '''
+        if o != b && o != t && g != "r.db" {'''
+
+[[bug]]
+id = "lose_only_over_a_held_version"
+rule = "R16.2"
+seeds = 64
+find = '''
+        if o != b && o != t {'''
+replace = '''
+        if o != b && o != t && b.is_some() {'''
+
+[[bug]]
+id = "sync_overwrites"
+rule = "R16.2"
+seeds = 64
+find = '''
+        if !decided(g) {'''
+replace = '''
+        if false && !decided(g) {'''
+
+[[bug]]
+id = "sync_overwrites_removal"
+rule = "R16.2"
+seeds = 64
+find = '''
+        if !decided(g) {'''
+replace = '''
+        if !decided(g) && version(ours, g).is_some() {'''
+
+[[bug]]
+id = "sync_overwrites_r"
+rule = "R16.2"
+seeds = 64
+find = '''
+        if !decided(g) {'''
+replace = '''
+        if !decided(g) && g != "r.db" {'''
+
+[[bug]]
+id = "no_group_lock"
+rule = "R16.3"
+seeds = 64
+find = '''
+        groups::changed(&self.group_raw(ours), &self.group_raw(tree))
+            .into_iter()
+            .map(groups::key)'''
+replace = '''
+        groups::changed(&self.group_raw(ours), &self.group_raw(tree))
+            .into_iter()
+            .filter(|_| false)
+            .map(groups::key)'''
+
+[[bug]]
+id = "open_member_holds_no_key"
+rule = "R16.3"
+seeds = 64
+find = '''
+            .chain(self.groups.open_keys(t))'''
+replace = '''
+            .chain(self.groups.open_keys(t).into_iter().filter(|_| false))'''
+
+[[bug]]
+id = "landing_drops_a_members_removal"
+rule = "R16.2"
+seeds = 64
+find = '''
+        .filter(|n| a.get(*n) != b.get(*n))'''
+replace = '''
+        .filter(|n| a.get(*n) != b.get(*n) && b.contains_key(*n))'''
+
+[[bug]]
+id = "create_is_no_change"
+rule = "R16"
+seeds = 64
+find = '''
+                if form(p) == Form::Points {
+                    self.changed_by(t, g, writer, 0);
+                }'''
+replace = '''
+                let _ = writer;'''
+
+[[bug]]
+id = "unadopted_keeps_its_record"
+rule = "R16"
+seeds = 64
+find = '''
+            (!self.members.is_empty()).then_some(text),'''
+replace = '''
+            Some(text),'''
+
+[[bug]]
+id = "super_journal_not_recorded"
+rule = "R16"
+seeds = 64
+find = '''
+    pub const RECORDED: [Role; 4] = [Role::Main, Role::Wal, Role::Journal, Role::SuperJournal];'''
+replace = '''
+    pub const RECORDED: [Role; 3] = [Role::Main, Role::Wal, Role::Journal];'''
+
+[[bug]]
+id = "no_recovery"
+rule = "R16.1"
+seeds = 64
+find = '''
+        let i = self.group_call(Call::Recover { tree: t });'''
+replace = '''
+        if t == t {
+            return;
+        }
+        let i = self.group_call(Call::Recover { tree: t });'''

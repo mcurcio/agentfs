@@ -8,11 +8,14 @@
 //!
 //! Lock order: the tree actor's lock, then the bindings'.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentfs_contracts::clients::{FileOwner, SessionId};
+use agentfs_contracts::forms::Serving;
 use agentfs_contracts::pod::WriterAt;
 use agentfs_contracts::ports::{SessionAuthority, SessionBinder};
 
@@ -23,6 +26,7 @@ use crate::tree_actor::{
 };
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::Attrs;
+use agentfs_rules::{NewKind, PathFacts, Placement};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -44,7 +48,7 @@ impl Sessions {
         }
     }
 
-    /// The volume served: what the view host's takes and metrics read.
+    /// The volume served: what the take worker and the view host's metrics read.
     pub fn recording(&self) -> &Arc<Recording> {
         &self.recording
     }
@@ -83,7 +87,9 @@ impl SessionBinder for Sessions {
     /// waits for the disk here: the saves' records are durable at the next
     /// fsync, builder batch or shutdown (docs/trees.md, "Recording and
     /// durability"). A failure is logged: an unsaved close stays pending,
-    /// saved at its tree's next step or at restart.
+    /// saved at its tree's next step or at restart. Then, unlocked, each of
+    /// its member write-opens is closed by a job on its group's worker,
+    /// which makes the group's point when it was the last.
     fn unbind(&mut self, session: SessionId) {
         let actor = self.recording.actor();
         let authority = self.bindings().remove(&session);
@@ -103,6 +109,7 @@ impl SessionBinder for Sessions {
         if let Err(e) = closed {
             eprintln!("tree SaveFailed: client {}'s opens: {e}", cap.client());
         }
+        self.recording.end_member_opens(cap.tree(), cap.writes_as());
     }
 }
 
@@ -166,11 +173,18 @@ impl TreeSession {
     /// # Errors
     ///
     /// [`Error::NotFound`] for an open that is not this session's; as
-    /// [`TreeActor::close`].
+    /// [`TreeActor::close`]. Unbound, [`Saved::Unchanged`], as
+    /// [`TreeSession::start_close`].
     pub fn close(&self, handle: u64) -> Result<Saved> {
-        self.sessions.recording.close_with(handle, |actor| {
-            own(actor, self.tree, self.writes_as().as_ref(), handle)
-        })
+        let ended = Cell::new(false);
+        let saved = self
+            .sessions
+            .recording
+            .close_with(handle, |actor| self.own_or_ended(actor, handle, &ended));
+        match saved {
+            Err(Error::NotFound) if ended.get() => Ok(Saved::Unchanged),
+            saved => saved,
+        }
     }
 
     /// RELEASE's first half for this session's open `handle`
@@ -181,11 +195,31 @@ impl TreeSession {
     /// # Errors
     ///
     /// [`Error::NotFound`] for an open that is not this session's; as
-    /// [`Recording::start_close_with`].
+    /// [`Recording::start_close_with`]. Once the session is unbound, its
+    /// client's end has closed every open of it as a save
+    /// ([`Sessions::unbind`]): a RELEASE the kernel sends after that (as
+    /// at a mount's stop) has nothing to save, and answers
+    /// [`Saved::Unchanged`].
     pub fn start_close(&self, handle: u64) -> Result<Closing> {
-        self.sessions.recording.start_close_with(handle, |actor| {
-            own(actor, self.tree, self.writes_as().as_ref(), handle)
-        })
+        let ended = Cell::new(false);
+        let begun = self
+            .sessions
+            .recording
+            .start_close_with(handle, |actor| self.own_or_ended(actor, handle, &ended));
+        match begun {
+            Err(Error::NotFound) if ended.get() => Ok(Closing::Saved(Saved::Unchanged)),
+            begun => begun,
+        }
+    }
+
+    /// `handle` checked as this session's open under the actor's lock;
+    /// `ended` set when the session is unbound, whose end closed its opens.
+    fn own_or_ended(&self, actor: &TreeActor, handle: u64, ended: &Cell<bool>) -> Result<()> {
+        if !self.sessions.bindings().contains_key(&self.id) {
+            ended.set(true);
+            return Err(Error::NotFound);
+        }
+        own(actor, self.tree, self.writes_as().as_ref(), handle)
     }
 
     /// Runs `then`, the retry of a refused path call, once every save of
@@ -246,6 +280,241 @@ impl TreeSession {
     /// A failed fsync (the actor stops).
     pub fn durable_all(&self) -> Result<()> {
         self.sessions.recording.durable_all()
+    }
+}
+
+/// Where a member call acts: one name, or a rename's two (docs/trees.md,
+/// "Members and points").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberAt<'p> {
+    Name(&'p str),
+    Rename { from: &'p str, to: &'p str },
+}
+
+/// A [`MemberAt`] the job queued on a group's worker carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwnedAt {
+    Name(String),
+    Rename { from: String, to: String },
+}
+
+impl OwnedAt {
+    fn of(at: MemberAt<'_>) -> Self {
+        match at {
+            MemberAt::Name(path) => Self::Name(path.to_owned()),
+            MemberAt::Rename { from, to } => Self::Rename {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            },
+        }
+    }
+
+    fn at(&self) -> MemberAt<'_> {
+        match self {
+            Self::Name(path) => MemberAt::Name(path),
+            Self::Rename { from, to } => MemberAt::Rename { from, to },
+        }
+    }
+}
+
+/// A member call queued on its group's worker ([`TreeSession::member_then`]):
+/// run once, there, with the call held or the error that refused it.
+pub type MemberJob = Box<dyn for<'c> FnOnce(Result<MemberCall<'c>>) + Send + 'static>;
+
+/// One member call: its groups' gates held from before its first report to
+/// after its file operation and any point it makes (docs/trees.md,
+/// "Members and points"). Its creates, unlinks and renames are the
+/// untracked area's, made here between the reports in their fixed order;
+/// the view does a write, a truncate or an fsync on its own descriptor
+/// between `writing` and the report after, never with the actor locked.
+/// Only the group's own calls wait meanwhile.
+pub struct MemberCall<'a> {
+    session: &'a TreeSession,
+    held: Vec<crate::tree_actor::GroupHeld<'a>>,
+    at: OwnedAt,
+}
+
+impl TreeSession {
+    /// Holds `at`'s groups for one call: their gates in key order, then
+    /// each group's own lag. The library's direct call; a view queues its
+    /// calls on the group's worker ([`TreeSession::member_then`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name of no group, or of a group not
+    /// adoptable; [`Error::Stopped`].
+    pub fn member(&self, at: MemberAt<'_>) -> Result<MemberCall<'_>> {
+        let held = self.sessions.recording.hold_member(self.tree, at)?;
+        Ok(MemberCall {
+            session: self,
+            held,
+            at: OwnedAt::of(at),
+        })
+    }
+
+    /// Queues a member call at `at` on its group's worker (the first in
+    /// key order of a rename's two), behind the group's earlier calls.
+    /// `Ok`: `job` runs once, on that worker, never inline, with the call
+    /// held ([`TreeSession::member`]) or its error. `Err`: `job` is
+    /// dropped unrun and the caller answers.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name of no group or of a group not
+    /// adoptable; [`Error::Stopped`].
+    pub fn member_then(&self, at: MemberAt<'_>, job: MemberJob) -> Result<()> {
+        let recording = &self.sessions.recording;
+        let group = recording.member_worker(self.tree, at)?;
+        let session = self.clone();
+        let at = OwnedAt::of(at);
+        recording.submit_member(
+            self.tree,
+            &group,
+            Box::new(move || job(session.member(at.at()))),
+        )
+    }
+}
+
+impl MemberCall<'_> {
+    fn writer(&self) -> Result<WriterAt> {
+        self.session.writes_as().ok_or(Error::ReadOnly)
+    }
+
+    fn recording(&self) -> &Recording {
+        &self.session.sessions.recording
+    }
+
+    /// The call's one name: [`Error::Invalid`] for a rename's.
+    fn name(&self) -> Result<&str> {
+        match &self.at {
+            OwnedAt::Name(path) => Ok(path),
+            OwnedAt::Rename { .. } => Err(Error::Invalid),
+        }
+    }
+
+    /// A free name, made in this order (fixed here): the group's record
+    /// durable when this file adopts it; a write of `0..0` asked (another
+    /// writer's change makes its point first; an empty member is pointed);
+    /// the area's file (`O_CREAT | O_EXCL | O_RDWR`, `mode`, `owner`); its
+    /// write-open's handle, which the open's calls report.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Exists`] for a taken name; [`Error::Invalid`] for a group
+    /// not adoptable or a rename's call; [`Error::ReadOnly`]; a point's or
+    /// the area's failure.
+    pub fn create(&mut self, mode: u32, owner: FileOwner) -> Result<(OwnedFd, u64)> {
+        let by = self.writer()?;
+        let path = self.name()?.to_owned();
+        self.recording()
+            .member_create(&self.held, self.session.tree, &path, by, (mode, owner))
+    }
+
+    /// A write-open of the existing member by this session's client: its
+    /// handle, which the open's calls report.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] for a read-only session; [`Error::Invalid`] for
+    /// a rename's call.
+    pub fn opened(&mut self) -> Result<u64> {
+        let by = self.writer()?;
+        let path = self.name()?.to_owned();
+        self.recording()
+            .member_open(&self.held, self.session.tree, &path, by)
+    }
+
+    /// Before a write of `range` through open `handle`: a point of the
+    /// group as it was may be copied first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such open; a point's failure (EIO).
+    pub fn writing(&mut self, handle: u64, range: std::ops::Range<u64>) -> Result<()> {
+        self.recording().member_writing(&self.held, handle, range)
+    }
+
+    /// After the bytes of a write through `handle` took effect:
+    /// `zeroes_first` when it began at offset 0 and its first byte is zero
+    /// (a `-journal`'s header zeroed while in use is its transaction's
+    /// commit, a point after the write). Every write reports it.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn wrote(&mut self, handle: u64, zeroes_first: bool) -> Result<()> {
+        self.recording()
+            .member_wrote(&self.held, handle, zeroes_first)
+    }
+
+    /// Before a cut or extension of the member to `to` through `handle`.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn truncating(&mut self, handle: u64, to: u64) -> Result<()> {
+        self.recording().member_truncating(&self.held, handle, to)
+    }
+
+    /// After the member was cut or extended to `to` through `handle`.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn truncated(&mut self, handle: u64, to: u64) -> Result<()> {
+        self.recording().member_truncated(&self.held, handle, to)
+    }
+
+    /// After the member's file was synced through `handle`: a point due is
+    /// appended. No wait for the disk: the caller answers the fsync once
+    /// every record is durable ([`TreeSession::durable_all_then`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn synced(&mut self, handle: u64) -> Result<()> {
+        self.recording().member_synced(&self.held, handle)
+    }
+
+    /// RELEASE of `handle`: `closed` of the file it opened; the group's
+    /// last write-open makes a point.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemberCall::writing`].
+    pub fn closed(&mut self, handle: u64) -> Result<()> {
+        self.recording().member_closed(&self.held, handle)
+    }
+
+    /// The area's unlink of the call's name, then its report (a point if
+    /// due).
+    ///
+    /// # Errors
+    ///
+    /// The unlink's failure; [`Error::ReadOnly`]; [`Error::Invalid`] for a
+    /// rename's call; a point's failure.
+    pub fn unlink(&mut self) -> Result<()> {
+        let by = self.writer()?;
+        let path = self.name()?.to_owned();
+        self.recording()
+            .member_unlink(&self.held, self.session.tree, &path, &by)
+    }
+
+    /// The call's rename: `to`'s group adopted first when this adopts it,
+    /// the area's rename, then its report (a point in each group it leaves
+    /// or joins).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name's call or a group not adoptable; the
+    /// rename's failure; [`Error::ReadOnly`]; a point's failure.
+    pub fn rename(&mut self) -> Result<()> {
+        let by = self.writer()?;
+        let OwnedAt::Rename { from, to } = self.at.clone() else {
+            return Err(Error::Invalid);
+        };
+        self.recording()
+            .member_rename(&self.held, self.session.tree, (&from, &to), &by)
     }
 }
 
@@ -323,11 +592,51 @@ impl SessionGuard<'_> {
         self.actor.file_len(self.tree, path)
     }
 
+    /// The tracked entry at `path`; a member's name answers
+    /// [`Error::NotFound`]: its file is the untracked area's
+    /// ([`SessionGuard::is_member`]).
     pub fn node(&self, path: &str) -> Result<Node> {
-        self.actor.node(self.tree, path)
+        let node = self.actor.node(self.tree, path)?;
+        if node
+            .number
+            .is_some_and(|object| self.actor.is_member_object(self.tree, object))
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(node)
     }
 
+    /// Whether a call at `path` is a member's (docs/trees.md, "Members and
+    /// points"): a name of an adopted group, present or free, or a free
+    /// name of a group a file there would adopt, in a directory of the
+    /// tree. `false` for any other name, a name of a group not adoptable
+    /// among them (its names stay untracked).
+    pub fn is_member(&self, path: &str) -> bool {
+        self.actor.is_member_name(self.tree, path)
+    }
+
+    /// Where `path`'s bytes are served: its tracked entry's form when the
+    /// tree has one, else Rules' placement of a new `kind` (`Tracked(f)`:
+    /// `agentfs_forms::serving(&f)`; `Untracked(_)`: [`Serving::Untracked`]).
+    /// The views route a call by this answer alone: they never ask Rules
+    /// or see a form (docs/library/forms.md).
+    pub fn serving(&self, path: &str, kind: NewKind, facts: PathFacts) -> Serving {
+        let form = match self.actor.form_at(self.tree, path) {
+            Some(form) => form,
+            None => match self.actor.rules().place(path, kind, facts) {
+                Placement::Tracked(form) => form,
+                Placement::Untracked(_) => return Serving::Untracked,
+            },
+        };
+        agentfs_forms::serving(&form)
+    }
+
+    /// As [`TreeActor::node_at`]; a member's number answers
+    /// [`Error::NotFound`].
     pub fn node_at(&self, number: u64) -> Result<(&str, Node)> {
+        if self.actor.is_member_object(self.tree, number) {
+            return Err(Error::NotFound);
+        }
         self.actor.node_at(self.tree, number)
     }
 
@@ -335,8 +644,10 @@ impl SessionGuard<'_> {
         self.actor.open_node(self.tree, object)
     }
 
+    /// As [`TreeActor::children`], without members: their names are the
+    /// untracked area's.
     pub fn children(&self, dir: &str, skip: usize, count: usize) -> Result<Vec<DirEntry>> {
-        self.actor.children(self.tree, dir, skip, count)
+        self.actor.listed_children(self.tree, dir, skip, count)
     }
 
     pub fn readlink(&self, path: &str) -> Result<Vec<u8>> {
@@ -483,6 +794,39 @@ impl SessionGuard<'_> {
         }
         self.actor
             .replace_file(self.tree, path, attrs, src, len, by)
+            .map(PathStep::Done)
+    }
+
+    /// An integrator's change, `plan`, as one Apply step of this session's
+    /// client (docs/trees.md, "The Apply step"): every entry written, one journal record and
+    /// one commit authored as `source` says (`Agentfs-Source`), or nothing
+    /// ([`Applied::Unchanged`]) when every entry is already as the plan
+    /// writes it. Refused with nothing done while a path it writes names a
+    /// file with a pending save ([`PathStep::WaitFor`]), as
+    /// [`SessionGuard::replace_file`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] for a session with no writer; [`Error::Invalid`]
+    /// for an entry the tree refuses (a file over a directory the plan does
+    /// not remove); [`Error::Busy`] for a group with a member write-open; [`Error::Untracked`]; a failed
+    /// read of a blob or a failed record, which change nothing.
+    pub fn apply(
+        &mut self,
+        plan: &crate::tree_actor::ApplyPlan,
+        source: &agentfs_contracts::apply::Source,
+    ) -> Result<PathStep<crate::tree_actor::Applied>> {
+        let by = self.writes_as.as_ref().ok_or(Error::ReadOnly)?;
+        for entry in plan.entries() {
+            if let Some(pending) =
+                self.actor
+                    .pending_save(self.tree, entry.path().as_str(), self.retrying)
+            {
+                return Ok(PathStep::WaitFor(pending));
+            }
+        }
+        self.actor
+            .apply_plan(self.tree, plan, source, by)
             .map(PathStep::Done)
     }
 

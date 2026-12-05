@@ -1,7 +1,8 @@
 //! Checks docs/configuration.md against the engine: every git config key
 //! agentfs reads ([`config::KEYS`]) has a row in its section, and every key
 //! row there is a key agentfs reads; the same for the operator attributes
-//! ([`rules::OPERATOR_ATTRIBUTES`]). The checks over the whole repository
+//! ([`rules::OPERATOR_ATTRIBUTES`]), and the deleted keys both engines
+//! refuse. The checks over the whole repository
 //! are `agentfs-repo`'s tests.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,4 +94,31 @@ fn every_operator_attribute_is_documented() {
         "docs/configuration.md, Operator attributes: add rows for {missing:?}; remove (or \
          add to rules::OPERATOR_ATTRIBUTES) {stale:?}"
     );
+}
+
+/// Every deleted key (`agentfs_contracts::settings::DELETED_KEYS`, the
+/// table both engines refuse) has a row under "Deleted keys", every row
+/// there is a deleted key, and none is a key agentfs reads.
+#[test]
+fn every_deleted_key_is_documented_and_never_read() {
+    let sections = configuration();
+    let section = doc_tables::section(&sections, "Deleted keys")
+        .expect("docs/configuration.md has no `### Deleted keys` section");
+    let documented = key_cells(section);
+    let expected: BTreeSet<String> = agentfs_contracts::settings::DELETED_KEYS
+        .iter()
+        .map(|d| d.key.to_owned())
+        .collect();
+    assert_eq!(
+        documented, expected,
+        "docs/configuration.md, Deleted keys, against DELETED_KEYS"
+    );
+    for key in &expected {
+        assert!(
+            !config::KEYS
+                .iter()
+                .any(|read| read.eq_ignore_ascii_case(key)),
+            "{key} is deleted but in config::KEYS"
+        );
+    }
 }

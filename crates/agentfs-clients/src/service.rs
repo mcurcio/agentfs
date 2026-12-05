@@ -168,18 +168,23 @@ where
     }
 
     /// C2, then the tree's state: a `ForksItCreates` launcher reaches only
-    /// the forks it created; a fork must be open.
+    /// the forks it created; the `Integrator` launcher those and the root;
+    /// a `Root` launcher every tree. A fork must be open.
     fn check_tree(&self, tree: TreeId, by: &LaunchCap) -> Result<(), ClientError> {
-        let fork_launcher = by.may() == LaunchScope::ForksItCreates;
+        let (root, only_its_forks) = match by.may() {
+            LaunchScope::Root => (true, false),
+            LaunchScope::Integrator => (true, true),
+            LaunchScope::ForksItCreates => (false, true),
+        };
         let Some(fork) = tree.fork() else {
-            return if fork_launcher {
-                Err(ClientError::NotPermitted)
-            } else {
+            return if root {
                 Ok(())
+            } else {
+                Err(ClientError::NotPermitted)
             };
         };
         let facts = self.forks.facts(fork).ok_or(ClientError::TreeUnknown)?;
-        if fork_launcher && facts.created_by != *by.launcher() {
+        if only_its_forks && facts.created_by != *by.launcher() {
             return Err(ClientError::NotPermitted);
         }
         if facts.phase != ForkPhase::Open {
@@ -422,6 +427,7 @@ where
 #[cfg(test)]
 mod tests {
     use agentfs_contracts::audit::{Audited, Stamp, UnixNanos};
+    use agentfs_contracts::caps::IntegratorCap;
     use agentfs_contracts::clients::{Consistency, Ordinal};
     use agentfs_contracts::name::LauncherId;
     use agentfs_contracts::ports::TreeClients;
@@ -666,6 +672,53 @@ mod tests {
             clients.sessions.0.values().last().unwrap(),
             SessionAuthority::Read(TreeId::Fork(2))
         ));
+    }
+
+    /// C2, amended for the integrator: its launcher attaches on the root
+    /// (a restore's writer) and on the forks it created, never on another
+    /// launcher's fork or an ended one.
+    #[test]
+    fn the_integrator_attaches_on_the_root_and_its_own_forks_only() {
+        assert_eq!(
+            IntegratorCap::mint(&minter()).launch().may(),
+            LaunchScope::Integrator
+        );
+        let mut clients = service();
+        // Fork 1 is `cli`'s: the integrator here is launcher `cli`.
+        let integrator = cap("cli", LaunchScope::Integrator);
+        for (grant, refused) in [
+            (write(TreeId::Fork(2)), ClientError::NotPermitted),
+            (read(TreeId::Fork(2)), ClientError::NotPermitted),
+            (write(TreeId::Fork(3)), ClientError::TreeUnknown),
+            (write(TreeId::Fork(9)), ClientError::TreeUnknown),
+        ] {
+            assert_eq!(
+                attach(&mut clients, grant.clone(), &integrator),
+                Err(refused),
+                "{grant:?}"
+            );
+        }
+        assert_eq!(clients.store.step, 0, "no row written");
+        let root = attach(&mut clients, write(TreeId::Root), &integrator).unwrap();
+        let fork = attach(&mut clients, write(TreeId::Fork(1)), &integrator).unwrap();
+        assert_eq!(clients.attached(TreeId::Root), ClientSet::from([root]));
+        assert_eq!(clients.attached(TreeId::Fork(1)), ClientSet::from([fork]));
+    }
+
+    /// C2 still holds for every other fork launcher: never the root.
+    #[test]
+    fn a_forks_launcher_still_may_not_attach_on_the_root() {
+        let mut clients = service();
+        let forks = cap("csi", LaunchScope::ForksItCreates);
+        for grant in [write(TreeId::Root), read(TreeId::Root)] {
+            assert_eq!(
+                attach(&mut clients, grant.clone(), &forks),
+                Err(ClientError::NotPermitted),
+                "{grant:?}"
+            );
+        }
+        assert_eq!(clients.store.step, 0, "no row written");
+        assert!(clients.attached(TreeId::Root).is_empty());
     }
 
     /// C4 and C6 on the domain alone: a fork's second writer is refused; a

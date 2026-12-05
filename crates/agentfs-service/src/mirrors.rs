@@ -2,8 +2,10 @@
 //! remote the operator settings mirror (`OperatorSettings::remotes`), named
 //! `tree-mirror-<remote>`, that only waits for what its domain object asks
 //! (`agentfs_replication::Mirror::wait`) and offers what is built; every
-//! decision is the domain's. Mirrors read only built values, so a remote
-//! never delays a save. The stop reuses the recording engine's shutdown: the
+//! decision is the domain's. Before its first push a mirror removes the ref
+//! locks a killed push left under the volume's prefix on a local remote
+//! (`GitRemote::clear_stale_locks`). Mirrors read only built values, so a
+//! remote never delays a save. The stop reuses the recording engine's shutdown: the
 //! records appended are built, each mirror not settled through them gets
 //! one last attempt within the grace, then every attempt is cancelled; a
 //! local update past its negotiation is waited for at most
@@ -24,7 +26,7 @@ use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::tree_actor::Recording;
 use agentfs_replication::{Mirror, Offered, Wait, Woke};
-use agentfs_transport::git_remote::GitRemote;
+use agentfs_transport::git_remote::{GitRemote, StaleLocks};
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
 use crate::domains::Domains;
@@ -128,24 +130,31 @@ impl Mirrors {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
             });
-            let mirror = Mirror::new(
-                spec.name.clone(),
-                spec.published.clone(),
-                identity.clone(),
-                retry,
-                remote,
-            );
-            let driver = Driver {
-                mirror,
-                source: Arc::clone(&source),
-                stop: Arc::clone(&stop),
-                shared: Arc::clone(&shared),
-                prefix: Prefix::of(&identity.name),
-                retry,
+            let driver = {
+                let (source, stop, shared) =
+                    (Arc::clone(&source), Arc::clone(&stop), Arc::clone(&shared));
+                let (name, published) = (spec.name.clone(), spec.published.clone());
+                let identity = identity.clone();
+                let prefix = Prefix::of(&identity.name);
+                move || {
+                    // Before the first push, on the mirror's thread: a
+                    // remote's disk never delays a stage.
+                    report_stale_locks(&name, &remote.clear_stale_locks(&prefix));
+                    let mirror = Mirror::new(name, published, identity, retry, remote);
+                    Driver {
+                        mirror,
+                        source,
+                        stop,
+                        shared,
+                        prefix,
+                        retry,
+                    }
+                    .run();
+                }
             };
             let thread = std::thread::Builder::new()
                 .name(format!("tree-mirror-{}", spec.name))
-                .spawn(move || driver.run())
+                .spawn(driver)
                 .map_err(ServiceError::MirrorThread)?;
             mirrors.running.push(Running {
                 remote: spec.name.clone(),
@@ -174,14 +183,18 @@ impl Mirrors {
             .collect()
     }
 
-    pub(crate) fn settle(&self, at_most: Duration) -> Vec<MirrorStatus> {
+    pub(crate) fn settle(&self, recording: &Recording, at_most: Duration) -> Vec<MirrorStatus> {
         let deadline = Instant::now() + at_most;
-        let Some(first) = self.running.first() else {
-            return Vec::new();
-        };
         if self.stopped {
             return self.statuses();
         }
+        let Some(first) = self.running.first() else {
+            // Zero remotes: only the build is waited for. A failed build
+            // has no mirror to report it; the caller's next read of
+            // history meets it.
+            let _ = BuiltRefs::new(recording).built_all();
+            return Vec::new();
+        };
         // A built point the store cannot read is waited for as each
         // mirror's failed read of it.
         let built = match first.source.built_all() {
@@ -303,19 +316,29 @@ impl Mirrors {
     }
 
     pub(crate) fn credentials_under(&self, at: &Path) -> Option<CredentialUnderView> {
-        let at = resolved(at);
-        self.specs.iter().find_map(|spec| {
-            spec.files.paths().into_iter().find_map(|(key, path)| {
-                resolved(path)
-                    .starts_with(&at)
-                    .then(|| CredentialUnderView {
-                        remote: spec.name.clone(),
-                        key,
-                        path: path.to_path_buf(),
-                    })
-            })
-        })
+        credentials_under(&self.specs, at)
     }
+}
+
+/// A credential file of `remotes` at or under the mount point `at` (both
+/// resolved), if any: the one rule [`Domains::credentials_under`] applies to
+/// the mirrored remotes. A launcher asks it of
+/// `OperatorSettings::remotes().mirrored` before it stages a volume, so a
+/// refused view starts no mirror.
+#[must_use]
+pub fn credentials_under(remotes: &[RemoteSpec], at: &Path) -> Option<CredentialUnderView> {
+    let at = resolved(at);
+    remotes.iter().find_map(|spec| {
+        spec.files.paths().into_iter().find_map(|(key, path)| {
+            resolved(path)
+                .starts_with(&at)
+                .then(|| CredentialUnderView {
+                    remote: spec.name.clone(),
+                    key,
+                    path: path.to_path_buf(),
+                })
+        })
+    })
 }
 
 /// How a mirror's thread ended at the stop.
@@ -331,6 +354,12 @@ enum End {
 
 /// The `final push:` line's outcome.
 fn describe(state: &State, end: End, grace: Duration) -> String {
+    if grace.is_zero() {
+        // `--push-grace 0`, or a drop with no stop (a start refused after
+        // the stage): no last push, whatever the mirror was doing. An
+        // attempt it had begun was cancelled as at any stop.
+        return "skipped (stopped without a last push)".to_owned();
+    }
     match end {
         End::StillRunning => {
             return "still running at the push grace's end; abandoned".to_owned();
@@ -342,9 +371,6 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
             );
         }
         End::Ended => {}
-    }
-    if grace.is_zero() {
-        return "skipped (no push grace)".to_owned();
     }
     match &state.finished {
         None => "not attempted within the push grace".to_owned(),
@@ -387,6 +413,17 @@ fn resolved(path: &Path) -> PathBuf {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => resolved(parent).join(name),
         _ => path.to_path_buf(),
+    }
+}
+
+/// A line for each ref lock a killed push left under the volume's prefix on
+/// a local remote, removed at the mirror's start, and for each not removed.
+fn report_stale_locks(remote: &RemoteName, locks: &StaleLocks) {
+    for lock in &locks.removed {
+        eprintln!("tree RefLockRemoved: {remote}: {lock}: left by a push that was killed; removed");
+    }
+    for failed in &locks.not_removed {
+        eprintln!("tree RefLockNotRemoved: {remote}: {failed}");
     }
 }
 
@@ -550,11 +587,13 @@ impl Domains {
     }
 
     /// Waits until history has built every record appended before the call
-    /// and each mirror has been offered that point, or failed to read it
-    /// ([`MirrorStatus::unread`]), and is not mid-attempt, or `at_most`
-    /// passes; answers `mirrors()`.
+    /// (with zero remotes too; a save still pending is not waited for:
+    /// `Recording::settle` waits for those), then until each mirror has been offered that point, or failed
+    /// to read it ([`MirrorStatus::unread`]), and is not mid-attempt, or
+    /// `at_most` passes; answers `mirrors()`. `at_most` bounds the wait for
+    /// the mirrors, not the build's.
     pub fn settle_mirrors(&self, at_most: Duration) -> Vec<MirrorStatus> {
-        self.mirrors.settle(at_most)
+        self.mirrors.settle(self.sessions().recording(), at_most)
     }
 
     /// The stop's last push and the mirrors' end: every record appended is
@@ -562,9 +601,11 @@ impl Domains {
     /// within `grace` (none for zero), then every attempt is cancelled; a
     /// local update past its negotiation is waited for at most
     /// `LOCAL_UPDATE_CAP` more and a network attempt is left on its thread.
-    /// Prints `final push:` lines. Idempotent: a second call answers
-    /// `mirrors()`.
+    /// Prints `final push:` lines. The take worker is stopped first, so no
+    /// take appends a record after the stop's build. Idempotent: a second
+    /// call answers `mirrors()`.
     pub fn stop_mirrors(&mut self, grace: Duration) -> Vec<MirrorStatus> {
+        self.takes.stop(true);
         self.mirrors.stop(grace, true)
     }
 
@@ -578,6 +619,26 @@ impl Domains {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop with no grace has no last push, whatever each mirror was
+    /// doing: every end reports `skipped`, never a grace that never ran.
+    #[test]
+    fn a_zero_grace_always_reports_skipped() {
+        let state = State {
+            attempting: true,
+            ..State::default()
+        };
+        for end in [End::Ended, End::StillRunning, End::StillUpdating] {
+            assert_eq!(
+                describe(&state, end, Duration::ZERO),
+                "skipped (stopped without a last push)"
+            );
+        }
+        assert_eq!(
+            describe(&state, End::StillRunning, Duration::from_secs(1)),
+            "still running at the push grace's end; abandoned"
+        );
+    }
 
     #[test]
     fn a_path_is_resolved_as_far_as_it_exists() {

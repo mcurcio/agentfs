@@ -614,6 +614,82 @@ fn rust_comments(source: &str) -> String {
         .join("\n")
 }
 
+/// `source` with its comments emptied, line numbers kept: the other half of
+/// [`rust_comments`], the code the source checks match (crates.rs). A `//`
+/// outside a string literal ends the line's code; a `/* */` comment, nested
+/// or across lines, is emptied too. A string's text is kept as code.
+pub(crate) fn rust_code(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let (mut block, mut string, mut line_comment) = (0usize, false, false);
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            line_comment = false;
+            out.push(c);
+            continue;
+        }
+        if line_comment {
+            continue;
+        }
+        if block > 0 {
+            match (c, chars.peek()) {
+                ('*', Some('/')) => {
+                    chars.next();
+                    block -= 1;
+                }
+                ('/', Some('*')) => {
+                    chars.next();
+                    block += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if string {
+            out.push(c);
+            match c {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                }
+                '"' => string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('/', Some('/')) => line_comment = true,
+            ('/', Some('*')) => {
+                chars.next();
+                block = 1;
+            }
+            ('"', _) => {
+                string = true;
+                out.push(c);
+            }
+            // A char literal of a quote (`'"'`) starts no string.
+            ('\'', Some('"')) => {
+                out.push(c);
+                if let Some(quote) = chars.next() {
+                    out.push(quote);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[test]
+fn rust_code_keeps_code_and_strings_and_empties_comments() {
+    let source = "use a::B; // B named\n/// doc B\n  //! inner\nlet s = \"// kept\"; /* gone\nstill */ x\nlet q = '\"'; // gone\n";
+    assert_eq!(
+        rust_code(source),
+        "use a::B; \n\n  \nlet s = \"// kept\"; \n x\nlet q = '\"'; \n"
+    );
+}
+
 /// Records of past work, which name paths as they were then: excluded
 /// from [`referring_files`]. A prefix ends in `/`; `.patch` files (the
 /// conformance regressions, each against the code it was cut from) are
@@ -763,4 +839,66 @@ fn records_are_not_read_for_crate_paths() {
     assert!(has("crates/agentfs-cli/Cargo.toml") && has("Cargo.toml"));
     assert!(has("crates/agentfs-model/planted/run.py") && has(".config/nextest.toml"));
     assert!(!has("CHANGELOG.md") && !has("vendor/fuser/Cargo.toml"));
+}
+
+/// The attribute assignments (`agentfs.<name>` code spans) a not-built row of
+/// `text`'s tables names that a tree volume's rules accept: each is built, so
+/// the row is stale. The rules' own parser is the judge, never a list here.
+fn built_attributes_called_not_built(text: &str) -> Vec<String> {
+    let mut stale = Vec::new();
+    for line in text
+        .lines()
+        .filter(|line| line.trim_start().starts_with('|'))
+    {
+        let row = doc_tables::split_row(line);
+        if !row
+            .iter()
+            .any(|cell| cell.to_lowercase().contains("not built"))
+        {
+            continue;
+        }
+        for span in row.iter().flat_map(|cell| doc_tables::code_spans(cell)) {
+            if !span.starts_with("agentfs.") || span.contains(char::is_whitespace) {
+                continue;
+            }
+            let texts = agentfs_rules::RuleTexts {
+                exclude: Vec::new(),
+                attributes: format!("x {span}\n").into_bytes(),
+            };
+            if agentfs_rules::RuleSet::build(&texts).is_ok() {
+                stale.push(format!("`{span}` in: {}", line.trim()));
+            }
+        }
+    }
+    stale
+}
+
+/// A row that says not built names no attribute a tree volume accepts: the
+/// README and the supported configurations stay current with the rules.
+#[test]
+fn not_built_rows_name_no_built_attribute() {
+    let mut stale = Vec::new();
+    for page in ["README.md", "docs/supported-configurations.md"] {
+        let text = std::fs::read_to_string(root().join(page)).unwrap();
+        stale.extend(
+            built_attributes_called_not_built(&text)
+                .into_iter()
+                .map(|found| format!("{page}: {found}")),
+        );
+    }
+    assert!(
+        stale.is_empty(),
+        "built, yet called not built:\n{}",
+        stale.join("\n")
+    );
+}
+
+#[test]
+fn a_not_built_row_naming_a_built_attribute_is_found() {
+    let stale = built_attributes_called_not_built(
+        "| Database groups (`agentfs.commit=fsync`, `agentfs.coalesce`) | **not built** |\n\
+         | `agentfs.commit=fsync` | **built** |\n",
+    );
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(stale[0].starts_with("`agentfs.commit=fsync`"), "{stale:?}");
 }

@@ -1,0 +1,26 @@
+[package]
+name = "agentfs-forms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The storage forms of agentfs's tree views, pure: when a tracked file is recorded and how history keeps it"
+
+[package.metadata.agentfs]
+rank = "forms"
+
+[dependencies]
+# Rules' answer (`Form`, `When`, `Keep`, `Serving`), an entry's metadata and
+# the writer a call names.
+agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
+# Line maps without their I/O half (`io`): a store reads the images and
+# hunks its ports give, never a file or a process (ci/check-deps.sh builds
+# this crate alone to hold it).
+agentfs-lines = { version = "0.1.0", path = "../agentfs-lines", default-features = false }
+# The landing rules' values: a file's `Value`, its identity, event numbers.
+agentfs-referee = { version = "0.1.0", path = "../agentfs-referee" }
+# A `lines/` leaf's stored form is JSON.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"

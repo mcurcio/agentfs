@@ -7,7 +7,7 @@ every launcher runs (the sidecar, the Docker examples, the CLI's `init` and
 recording state areas, pushes their history to git remotes and applies
 patches queued from outside, and which no launcher runs any more. This is the index of its
 documentation, also published as a book at
-<https://mcurcio.github.io/agentfs/>. New here? Start with the
+<https://mcurcio.github.io/agentfs/>. New here? Start with the [user guide](user-guide.md) and the
 [README's quick start](https://github.com/mcurcio/agentfs#quick-start).
 
 These pages describe what agentfs does now. The code and the tests are the
@@ -19,12 +19,13 @@ are under [Future designs](#future-designs).
 
 | Page | For |
 |---|---|
+| [User guide: terms and actions](user-guide.md) | Start here: what agentfs is in one diagram, every term with an example and whether it is built, when collisions happen, and who runs what |
 | [Tree views](trees.md) | What the sidecar, Docker, the CLI and the CSI driver run: `init`, `mount`, `host`, operator settings, restarting after a crash, upstreams and forks, how saves flow |
 | [Guarantees and limits](guarantees.md) | What agentfs promises, what it does not, and which test backs each claim |
 | [How agentfs records changes](recording.md) | The recording engine: what is recorded and when, and how records become commits |
 | [Remotes and pushing](remotes.md) | Remotes for both engines: a tree volume's mirrors (its prefix on each remote, the published branch, when pushes run, divergence, a volume holding the name, the stop), then the recording engine's: configuring remotes, when pushes run, what a failed push does, several volumes on one repository |
 | [Operator guide](operator-guide.md) | Running the recording engine (`serve-history` and `front`) on a recording state area: requirements, layout, flags, settings, permissions, what is recorded when, lifecycle, the state-area lock, crashes, recovery, LFS, databases, troubleshooting, several mounts of one volume |
-| [Patches](patches.md) | Changing a recording volume's files from outside it through the patch queue. Not built on tree volumes |
+| [Patches](patches.md) | A tree volume's patch queue: `patch submit`, each patch landed as a fork made at its parent, verdicts, crashes, `serve-git`; then the recording state areas' own queue |
 | [Forked volumes](forks.md) | The recording engine's forked volumes: a copy of a volume that publishes one change for review, and delivering that change |
 | [Telemetry](telemetry.md) | Turning on OpenTelemetry export, what is exported, and the example alerts |
 | [Configuration reference](configuration.md) | Every git config key, operator attribute, flag and environment variable (checked against the code in CI) |
@@ -40,6 +41,7 @@ are under [Future designs](#future-designs).
 | [The library: `agentfs-core`](library/core.md) | The recording engine: recording, history, pushing, restore, patches, forks and the history service, for building another front end or tooling |
 | [The library: `agentfs-engine`](library/engine.md) | The tree engine: git-backed tree views, their sessions, the domains' rows and the state area, for building another front end over tree views or tooling |
 | [The library: `agentfs-transport`](library/transport.md) | Git remotes for both engines: binding a remote, the push with its claim judged in the negotiation, credentials and host keys, failure kinds and the push stop |
+| [The tree engine's storage forms: `agentfs-forms`](library/forms.md) | When a tracked file is recorded and where its bytes are served: the forms, the triggers every call asks, the receipt every durability wait takes, the stores (lines, and a database member's pieces) and what a third form costs |
 | [The tree engine's landing rules: `agentfs-referee`](library/referee.md) | The tree views' landing rules, pure: how a fork's change lands in its upstream and what a sync shows, the queue's order and locks, and how their purity is checked |
 | [The filesystem: `agentfs-fuse` and `agentfs-cli`](library/filesystem.md) | The FUSE operations, the `agentfs` binary's commands, exit codes and control socket |
 | [The Kubernetes adapter: `agentfs-csi`](library/kubernetes.md) | The CSI driver as the adapter layer, and how to build on it |
@@ -75,7 +77,7 @@ that point to it.
 | [The start branch moved](runbooks/start-branch-moved.md) | `StartBranchMoved`: the old branch received commits after a move |
 | [A fork's publish is refused](runbooks/fork-refused.md) | `ForkRefused`, by reason |
 | [A moved directory could not be reconciled](runbooks/reconcile-failed.md) | `ReconcileFailed` |
-| [Worktree paths found by the heuristic](runbooks/worktree-heuristic.md) | `agentfs.nested.gitdir_heuristic` counting |
+| [Restoring a nested repository](runbooks/nested-repositories.md) | A git repository nested in a tree volume wanted back from history: laying it out of a commit with `git`, then `git fsck` |
 
 ## How it works
 

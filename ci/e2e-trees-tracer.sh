@@ -4,7 +4,7 @@
 # workload in a second container as 10000:10000 that reaches the mount by
 # propagation, as the Docker example does (docs/docker.md).
 #
-#   ci/e2e-trees-tracer.sh                 steps 1 to 3b below
+#   ci/e2e-trees-tracer.sh                 steps 1 to 3c below
 #   ci/e2e-trees-tracer.sh --figures FS    steps 1 to 4, with the state area
 #                                          on a fresh loop filesystem, FS
 #                                          ext4 or xfs (sudo)
@@ -34,6 +34,9 @@
 #    ls-remote` shows the volume's prefix root (refs/agentfs/t/v0/root)
 #    and refs/heads/main, both at the root's head. The include is then
 #    emptied again, so the figures run with no remote.
+# 3c. With the volume stopped, `agentfs restore` removes after.txt (restored
+#    from before its first save) and `agentfs revert` of that restore puts it
+#    back; `--force` exits 2, and the next mount's view shows after.txt.
 # 4. (--figures) The flat workloads of ci/trees-figures.py through the mount,
 #    on the image's release build, each against its own deadline: the report
 #    is $RUNNER_TEMP/trees-figures-FS.json (docs/performance.md, "Tree views,
@@ -327,7 +330,27 @@ pass 'git ls-remote shows the prefix root and refs/heads/main at the root head'
 # The figures run with no remote.
 in_state sh -c ': > /data/operator.conf'
 docker stop "$NAME" >/dev/null
+
+step '3c. restore and revert on the stopped volume, seen at the next mount'
+# docs/runbooks/recovery-and-undo.md: after.txt restored from before its
+# first save (removed), then that restore reverted (back again).
+after=files/$(tree_git_fanned after.txt)
+saved=$(in_history log --reverse --format=%H root -- "$after" | sed -n 1p)
+[ -n "$saved" ] || fail 'no commit wrote after.txt'
+out=$(in_state agentfs --state /data/state restore after.txt "$saved^") || fail "restore failed: $out"
+assert_contains "$out" 'restored 0 path(s), removed 1: commit ' 'restore removes after.txt'
+if in_history cat-file -e "root:$after" 2>/dev/null; then fail 'after.txt is still at the head after its restore'; fi
+pass 'the head no longer holds after.txt'
+restored=$(in_history rev-parse root)
+out=$(in_state agentfs --state /data/state revert "$restored") || fail "revert failed: $out"
+assert_contains "$out" "reverted $restored: commit " 'revert lands'
+assert_eq again "$(in_history show "root:$after")" 'the revert puts after.txt back'
+status=0
+in_state agentfs --state /data/state revert --force "$restored" >/dev/null 2>&1 || status=$?
+assert_eq 2 "$status" 'the old --force is an unknown flag'
 mount_view
+workload -- '[ "$(cat /agentfs/root/after.txt)" = again ]' || fail 'the view does not show the reverted after.txt'
+pass 'the next mount shows after.txt back'
 
 if [ -n "$FS" ]; then
   step "4. figures: the flat workloads on the release build, on $FS"
@@ -358,7 +381,7 @@ w = {w["name"]: w for w in json.load(open(sys.argv[1]))["workloads"]}[sys.argv[2
 print(json.dumps(w.get(sys.argv[3], 0)))' "$report" "$1" "$2"
   }
   listed() { python3 -c 'import json, sys; print(*(w["name"] for w in json.load(open(sys.argv[1]))["workloads"]))' "$report"; }
-  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m" \
+  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m atomic_save" \
     "$(listed)" 'the report lists every workload'
   # A save each workload saw answered is in history once the built point reached
   # it (drain_s); a save the deadline caught may have landed after it, so history
@@ -388,6 +411,12 @@ print(json.dumps(w.get(sys.argv[3], 0)))' "$report" "$1" "$2"
   if closed write_1m && drained write_1m; then
     assert_eq 64000000 "$(in_history cat-file -s "root:files/$(tree_git_fanned fig-appends)")" 'the million appends are in history'
   fi
+  n=$(figure atomic_save count)
+  if [ "$n" -gt 0 ] && drained atomic_save; then
+    held=$(in_history show "root:files/$(tree_git_fanned fig-atomic)" | sed -n 1p)
+    [ "$held" -ge "$n" ] || fail "history holds atomic save $held, the workload saw $n answered"
+    pass "atomic save $n is in history"
+  fi
 
   step "5. restart: the view mounted again on the figures' state, then a long history"
   # A clean stop builds every record appended; the restart then reads it all.
@@ -414,7 +443,7 @@ PY
     --baseline "$report" --restart-mount-s "$mount_s" --restart-peak "$RESTART_PEAK" \
     --output "$report" || restarted=$?
   cat "$report"
-  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m restart long_history" \
+  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m atomic_save restart long_history" \
     "$(listed)" 'the report lists the restart and the long history'
   n=$(figure long_history count)
   if [ "$n" -gt 0 ] && drained long_history; then

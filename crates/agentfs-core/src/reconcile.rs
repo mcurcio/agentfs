@@ -10,7 +10,7 @@
 //!   ignored directory renamed to where nothing ignores it) and are
 //!   recorded at their new path;
 //! - moved files the rules exclude at their new path (renamed into an
-//!   ignored directory or a nested repository), which are dropped;
+//!   ignored directory), which are dropped;
 //! - files whose journaled state is not the one they have, because a
 //!   write raced the rename: another front's write skipped as gone, or a
 //!   change made outside the mount. Only files changed within [`RECENT`]

@@ -551,8 +551,8 @@ fn me() -> ViewOwner {
 }
 
 /// Fixture B: the overlay over [`FakeOps`], with the examples' rules over
-/// an empty tree (`_tree` keeps it for nested-repository probes) and a tmp
-/// layer beside it whose files are this process's.
+/// an empty tree (`_tree` keeps it alive) and a tmp layer beside it whose
+/// files are this process's.
 struct B {
     _tree: tempfile::TempDir,
     fake: Arc<FakeOps>,
@@ -577,16 +577,12 @@ impl Refusals {
 }
 
 fn fixture_b(fake: FakeOps) -> B {
-    fixture_b_with(fake, "", &[])
+    fixture_b_with(fake, "")
 }
 
-/// Fixture B with `attributes` in `info/attributes` and the directories
-/// `dirs` in the tree (for nested-repository probes).
-fn fixture_b_with(fake: FakeOps, attributes: &str, dirs: &[&str]) -> B {
+/// Fixture B with `attributes` in `info/attributes`.
+fn fixture_b_with(fake: FakeOps, attributes: &str) -> B {
     let tree = tempfile::tempdir().unwrap();
-    for d in dirs {
-        std::fs::create_dir_all(tree.path().join(d)).unwrap();
-    }
     let rules = Rules::new(
         tree.path(),
         RuleOptions::default(),
@@ -679,18 +675,15 @@ fn a5_hidden_names_answer_the_same_whether_or_not_they_exist() {
 }
 
 /// The examples, plus entries the gate hides for their kind at names it
-/// places: a FIFO at a recordable name (`skills/pipe`), a file the
+/// places: a FIFO at a recordable name (`skills/pipe`) and a file the
 /// attributes never record at a name placeable as a directory
-/// (`skills/x.sec`, under `/skills/*.sec -agentfs`) and a nested
-/// repository at a file-recordable name (`skills/repo`).
+/// (`skills/x.sec`, under `/skills/*.sec -agentfs`).
 fn hidden_kinds() -> B {
     fixture_b_with(
         FakeOps::examples()
             .node(8, 5, "pipe", FileType::NamedPipe, 0o666, OWNER.uid)
-            .node(9, 5, "x.sec", FileType::RegularFile, 0o666, OWNER.uid)
-            .node(10, 5, "repo", FileType::Directory, 0o777, OWNER.uid),
+            .node(9, 5, "x.sec", FileType::RegularFile, 0o666, OWNER.uid),
         "/skills/*.sec -agentfs\n",
-        &["skills/repo/.git"],
     )
 }
 
@@ -699,7 +692,7 @@ fn a5_hidden_entries_at_placeable_names_are_refused_under_the_names_ordering() {
     let b = hidden_kinds();
     let s_ifreg = 0o100000;
     // Each answers as a refused name: never EEXIST, EISDIR or a replace.
-    for name in ["pipe", "x.sec", "repo"] {
+    for name in ["pipe", "x.sec"] {
         let n = name.as_bytes();
         assert_eq!(
             b.overlay
@@ -716,32 +709,26 @@ fn a5_hidden_entries_at_placeable_names_are_refused_under_the_names_ordering() {
             "rename onto {name}"
         );
     }
-    for name in ["pipe", "repo"] {
-        let n = name.as_bytes();
-        assert_eq!(
-            b.overlay
-                .create(5, n, 0o644, O_WRONLY, Actor::of_process(REQUEST))
-                .unwrap_err(),
-            Errno::EACCES,
-            "create {name}"
-        );
-        assert_eq!(
-            b.overlay
-                .mknod(5, n, s_ifreg | 0o644, 0, Actor::of_process(REQUEST))
-                .unwrap_err(),
-            Errno::EACCES,
-            "mknod {name}"
-        );
-    }
+    // A FIFO at a file-recordable name.
+    assert_eq!(
+        b.overlay
+            .create(5, b"pipe", 0o644, O_WRONLY, Actor::of_process(REQUEST))
+            .unwrap_err(),
+        Errno::EACCES,
+        "create pipe"
+    );
+    assert_eq!(
+        b.overlay
+            .mknod(5, b"pipe", s_ifreg | 0o644, 0, Actor::of_process(REQUEST))
+            .unwrap_err(),
+        Errno::EACCES,
+        "mknod pipe"
+    );
     // Decided under the names ordering, on what the operations found
     // there: every refusal is the Judge's, counted once as hidden.
-    assert_eq!(b.refused.take().len(), 10);
+    assert_eq!(b.refused.take().len(), 6);
     // The same names with nothing behind them go on.
-    let b = fixture_b_with(
-        FakeOps::examples(),
-        "/skills/*.sec -agentfs\n",
-        &["skills/repo/.git"],
-    );
+    let b = fixture_b_with(FakeOps::examples(), "/skills/*.sec -agentfs\n");
     b.overlay
         .mkdir(5, b"y.sec", 0o755, Actor::of_process(REQUEST))
         .unwrap();
@@ -1030,50 +1017,6 @@ fn names_that_are_not_utf8_are_hidden() {
 }
 
 #[test]
-fn rules_errors_answer_eio_through_the_overlay() {
-    // Longer than any file name the host allows: probing `<long>/.git`
-    // for a nested repository fails with ENAMETOOLONG.
-    // (`skills` exists in the tree, so the probe reaches the long name.)
-    let long = "d".repeat(300);
-    let b = fixture_b_with(
-        FakeOps::examples()
-            .node(8, ROOT, &long, FileType::Directory, 0o755, OWNER.uid)
-            .node(9, 8, "x", FileType::RegularFile, 0o644, OWNER.uid)
-            .node(10, 5, &long, FileType::Directory, 0o755, OWNER.uid),
-        "",
-        &["skills"],
-    );
-    // Every path of the node fails to decide: EIO, not ENOENT.
-    assert_eq!(b.overlay.getattr(9, None).unwrap_err(), Errno::EIO);
-    assert_eq!(
-        b.overlay.lookup(8, b"x").unwrap_err(),
-        Errno::EIO,
-        "its parent"
-    );
-    // `skills/<long>` is recordable as a file, but as a directory the
-    // rules cannot decide: `may_show` fails closed, so the name is
-    // answered without asking the operations.
-    assert_eq!(b.overlay.getattr(10, None).unwrap_err(), Errno::EIO);
-    assert_eq!(
-        b.overlay.lookup(5, long.as_bytes()).unwrap_err(),
-        Errno::EIO
-    );
-    assert!(b.fake.calls_to("lookup").is_empty());
-    assert_eq!(
-        b.overlay
-            .mkdir(
-                5,
-                format!("{long}x").as_bytes(),
-                0o755,
-                Actor::of_process(REQUEST)
-            )
-            .unwrap_err(),
-        Errno::EIO
-    );
-    assert!(b.fake.calls_to("mkdir").is_empty());
-}
-
-#[test]
 fn a_lookup_of_a_hidden_kind_asks_its_kind_only() {
     // A FIFO at a recordable name: may_show says yes, its kind says no.
     let b =
@@ -1093,7 +1036,7 @@ fn a_lookup_of_a_hidden_kind_asks_its_kind_only() {
 fn a5_no_operation_looks_up_an_entry_hidden_for_its_kind() {
     let b = hidden_kinds();
     let actor = Actor::of_process(REQUEST);
-    for name in ["pipe", "x.sec", "repo"] {
+    for name in ["pipe", "x.sec"] {
         let n = name.as_bytes();
         let _ = b.overlay.lookup(5, n);
         let _ = b.overlay.unlink(5, n, actor);
@@ -1121,7 +1064,7 @@ fn a5_no_operation_looks_up_an_entry_hidden_for_its_kind() {
 fn a5_hidden_entries_take_no_node_ids() {
     let a = fixture_a_with(
         &["skills/a.md", "skills/x.sec"],
-        &["skills/repo/.git"],
+        &[],
         "/skills/*.sec -agentfs\n",
     );
     rustix::fs::mknodat(
@@ -1136,7 +1079,7 @@ fn a5_hidden_entries_take_no_node_ids() {
     // Held, so a rename's look at it reuses its id.
     a.overlay.lookup(skills, b"a.md").unwrap();
     let actor = Actor::of_process(REQUEST);
-    for name in ["x.sec", "pipe", "repo", "y.sec"] {
+    for name in ["x.sec", "pipe", "y.sec"] {
         let n = name.as_bytes();
         let before = a.ops.new_node_id();
         assert_eq!(
@@ -1973,7 +1916,6 @@ fn recorded_files_never_move_out() {
 #[test]
 fn judge_answers() {
     let tree = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tree.path().join("skills/repo/.git")).unwrap();
     let rules = Rules::new(
         tree.path(),
         RuleOptions::default(),
@@ -2020,10 +1962,6 @@ fn judge_answers() {
     );
     assert_eq!(
         judge.create(at("skills/x.sec", file), Kind::Dir),
-        Err(Errno::EACCES)
-    );
-    assert_eq!(
-        judge.create(at("skills/repo", dir), Kind::File),
         Err(Errno::EACCES)
     );
 
@@ -2091,14 +2029,7 @@ fn judge_answers() {
     assert_eq!(judge.move_in(at("config.yaml", file)), Ok(()));
     assert_eq!(judge.move_in(at("notes.txt", None)), Err(Errno::EACCES));
     assert_eq!(judge.move_in(at("skills/pipe", other)), Err(Errno::EACCES));
-    assert_eq!(judge.move_in(at("skills/repo", dir)), Err(Errno::EACCES));
     assert_eq!(judge.move_in(not_utf8), Err(Errno::EACCES));
-
-    // A rules error is EIO.
-    let long = format!("skills/{}", "d".repeat(300));
-    let long: &'static str = Box::leak(long.into_boxed_str());
-    assert_eq!(judge.move_in(at(long, dir)), Err(Errno::EIO));
-    assert_eq!(judge.remove(at(long, dir)), Err(Errno::EIO));
 }
 
 #[test]
@@ -2417,12 +2348,7 @@ fn b9_an_exec_open_needs_the_owners_execute_bit() {
 /// names ordering. Reads of hidden names are not counted.
 #[test]
 fn b10_each_refused_change_is_counted_once() {
-    let long = "d".repeat(300);
-    let b = fixture_b_with(
-        FakeOps::examples().node(9, 5, "p", FileType::NamedPipe, 0o644, OWNER.uid),
-        "",
-        &["skills"],
-    );
+    let b = fixture_b(FakeOps::examples().node(9, 5, "p", FileType::NamedPipe, 0o644, OWNER.uid));
     let actor = Actor::of_process(REQUEST);
     let s_ififo = 0o010000;
     // Reads of hidden names.
@@ -2524,14 +2450,6 @@ fn b10_each_refused_change_is_counted_once() {
             Errno::ENOTSUP,
             OverlayRefusal::Xattr,
             b.overlay.removexattr(2, b"user.x"),
-        ),
-        (
-            "a rules error",
-            Errno::EIO,
-            OverlayRefusal::RulesError,
-            b.overlay
-                .mkdir(5, format!("{long}x").as_bytes(), 0o755, actor)
-                .map(drop),
         ),
     ];
     let counted = b.refused.take();

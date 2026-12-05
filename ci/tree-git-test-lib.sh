@@ -18,13 +18,79 @@ tree_git_dir_record() {
   printf 'dirs/%s/%s/%s\n' "${hex:0:2}" "${hex:2:2}" "$hex"
 }
 
-tree_git_file() {
-  local gitdir=$1 commit=$2 path=$3
-  if git --git-dir="$gitdir" show -s --format=%B "$commit" | grep -Fx 'Agentfs-Format: envelope-2' >/dev/null; then
+# A path's keyed place in a tree commit, <aa>/<bb>/<key>: where a file whose
+# path git refuses (a nested repository's own files) keeps its entries under
+# keyed-files/ and keyed-lines/ (docs/trees.md, "What a commit holds").
+tree_git_keyed() {
+  local hex
+  hex=$(printf %s "$1" | git hash-object --stdin) || return 1
+  printf '%s/%s/%s\n' "${hex:0:2}" "${hex:2:2}" "$hex"
+}
+
+# Whether <commit>'s message says one of the envelope formats (envelope-2,
+# -3 where its tree holds a member, -4 where it holds a keyed entry): each
+# keeps a file's bytes at the same places. ci/tree_git_read.py is the Python
+# twin of this reader.
+tree_git_is_envelope() { # gitdir commit
+  local message
+  # Captured first: grep -q closing a pipe would fail it (pipefail).
+  message=$(git --git-dir="$1" show -s --format=%B "$2") || return 2
+  grep -Eqx 'Agentfs-Format: envelope-[0-9]+' <<<"$message"
+}
+
+# Where <commit> keeps the file <path>'s bytes: files/<aa>/<bb>/<path>, or
+# keyed-files/<aa>/<bb>/<key> when its leaf is keyed (a path is held one way
+# only); the path itself in a legacy root. Fails when an envelope commit holds
+# no leaf for the path.
+tree_git_entry() { # gitdir commit path
+  local gitdir=$1 commit=$2 path=$3 status=0
+  tree_git_is_envelope "$gitdir" "$commit" || status=$?
+  case $status in
+  0) ;;
+  1) printf '%s\n' "$path" && return 0 ;;
+  *) return 1 ;;
+  esac
+  if git --git-dir="$gitdir" cat-file -e "$commit:keyed-lines/$(tree_git_keyed "$path")" 2>/dev/null; then
+    printf 'keyed-files/%s\n' "$(tree_git_keyed "$path")"
+  else
     git --git-dir="$gitdir" cat-file -e "$commit:lines/$(tree_git_fanned "$path")" || return 1
-    path=files/$(tree_git_fanned "$path")
+    printf 'files/%s\n' "$(tree_git_fanned "$path")"
   fi
-  git --git-dir="$gitdir" show "$commit:$path"
+}
+
+tree_git_file() {
+  local gitdir=$1 commit=$2 entry
+  entry=$(tree_git_entry "$gitdir" "$commit" "$3") || return 1
+  git --git-dir="$gitdir" show "$commit:$entry"
+}
+
+# Writes the members of database <db>'s group at <rev> of git function $1
+# (a function that runs git on a tree volume's history) into directory
+# <dir>: the database and its -wal, -journal and -mj* files,
+# each its pieces in index order (docs/runbooks/recovery-and-undo.md,
+# "Restoring a database on a tree volume"). A member with no bytes has no
+# pieces and is left out. Fails if <db> is not a member at <rev>.
+tree_git_restore_group() { # git-fn rev db dir
+  local git=$1 rev=$2 db=$3 dir=$4 member leaf
+  # Captured first: grep -q closing a pipe would fail it (pipefail).
+  leaf=$("$git" show "$rev:lines/$(tree_git_fanned "$db")" 2>/dev/null) || return 1
+  grep -q '"pieces"' <<<"$leaf" || return 1
+  rm -rf "$dir" && mkdir -p "$dir" || return 1
+  # Every member with bytes has its first piece, 00/00/00/00.
+  for member in $("$git" ls-tree -r --name-only "$rev" pieces/ |
+    sed -nE 's#^pieces/[0-9a-f]{2}/[0-9a-f]{2}/(.*)/00/00/00/00$#\1#p'); do
+    case "$member" in
+    "$db" | "$db-wal" | "$db-journal" | "$db-mj"*) ;;
+    *) continue ;;
+    esac
+    "$git" archive "$rev" "pieces/$(tree_git_fanned "$member")" | tar -xO >"$dir/${member##*/}" || return 1
+  done
+  [ -s "$dir/${db##*/}" ]
+}
+
+# SQLite's integrity_check of the database file <path>: "ok" when sound.
+sqlite_integrity() { # path
+  python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])' "$1"
 }
 
 tree_git_no_duplicate_opens() {
@@ -108,23 +174,23 @@ tree_wait_exit() {
   return 124
 }
 
-# tree_kill_mount PID LOG MOUNTPOINT...: kills PID, an agentfs mount and a
-# child of this shell, with SIGKILL, as a crash does, and unmounts what it
-# left. Before the kill it fails loudly, printing LOG and /proc/self/mounts,
-# unless PID is alive (not a zombie) and every MOUNTPOINT is still mounted: a
-# mount that ended by itself is a product bug to find, not a step to skip.
-# The exit must then be the kill's (137): one that takes the bound is a
-# failure too. Then tree_unmount_dead.
+# tree_kill_mount PID LOG STATE MOUNTPOINT...: kills PID, an agentfs mount
+# of the state area STATE and a child of this shell, with SIGKILL, as a crash
+# does, then tree_killed. Before the kill it fails loudly, printing LOG and
+# /proc/self/mounts, unless PID is alive (not a zombie) and every MOUNTPOINT is
+# still mounted: a mount that ended by itself is a product bug to find, not a
+# step to skip.
 tree_kill_mount() {
-  local pid=$1 log=$2 state status=0 m
+  [ $# -ge 4 ] || { echo 'usage: tree_kill_mount PID LOG STATE MOUNTPOINT...' >&2; return 2; }
+  local pid=$1 log=$2 stat m
   shift 2
-  state=$(ps -o stat= -p "$pid" 2>/dev/null || true)
-  if [ -z "$state" ] || [[ $state == Z* ]]; then
-    echo "agentfs $pid ended before its kill (state '$state')" >&2
+  stat=$(ps -o stat= -p "$pid" 2>/dev/null || true)
+  if [ -z "$stat" ] || [[ $stat == Z* ]]; then
+    echo "agentfs $pid ended before its kill (state '$stat')" >&2
     cat "$log" /proc/self/mounts >&2
     return 1
   fi
-  for m in "$@"; do
+  for m in "${@:2}"; do
     if ! mountpoint -q "$m"; then
       echo "$m was no longer mounted before agentfs $pid's kill" >&2
       cat "$log" /proc/self/mounts >&2
@@ -132,13 +198,57 @@ tree_kill_mount() {
     fi
   done
   kill -KILL "$pid"
+  tree_killed "$pid" "$log" "$@"
+}
+
+# tree_killed PID LOG STATE [MOUNTPOINT...]: returns once an agentfs killed
+# with SIGKILL is over, by tree_kill_mount or by its own failpoint (`=kill`):
+# PID, a child of this shell, exited with the kill's status (137), its
+# MOUNTPOINTs are unmounted (tree_unmount_dead) and the lease of its state area
+# STATE is free (tree_lease_free). Else it fails loudly, printing LOG: an exit
+# that takes the bound, or any other status, is a failure. The one way a
+# script ends a kill: a restart before the lease is free exits 75, and
+# crates/agentfs-repo's ci checks keep 137 and the lease out of every other
+# ci script.
+tree_killed() {
+  [ $# -ge 3 ] || { echo 'usage: tree_killed PID LOG STATE [MOUNTPOINT...]' >&2; return 2; }
+  local pid=$1 log=$2 state=$3 status=0
+  shift 3
   tree_wait_exit "$pid" 60 || status=$?
   if [ "$status" != 137 ]; then
-    echo "agentfs $pid exited with status $status after SIGKILL, not 137" >&2
+    echo "agentfs $pid exited with status $status, not SIGKILL's 137" >&2
     cat "$log" >&2
     return 1
   fi
-  tree_unmount_dead "$@"
+  tree_unmount_dead "$@" || return 1
+  tree_lease_free "$state"
+}
+
+# tree_lease_free STATE: returns once no process holds the lease of the state
+# area STATE, its actor.lock. Taking it, blocking, is the event that every
+# holder is gone: a killed agentfs's git children hold it until their
+# parent-death signal ends them, which an uninterruptible fsync delays
+# (docs/library/engine.md; TreeStateArea::wait_for_lease is the library's same
+# wait, which the CSI driver's supervisor makes). The bound (120 s) only ends a
+# hang: past it this fails, naming every process that holds the lease.
+tree_lease_free() {
+  local lock fd pid seen=' ' status=0
+  lock=$(realpath "$1")/actor.lock || return 1
+  flock -E 124 -w 120 "$lock" true || status=$?
+  [ "$status" != 0 ] || return 0
+  if [ "$status" != 124 ]; then
+    echo "flock of $lock failed with status $status" >&2
+    return 1
+  fi
+  echo "the lease $lock is still held after 120s, by:" >&2
+  for fd in /proc/[0-9]*/fd/*; do
+    [ "$(readlink "$fd" 2>/dev/null)" = "$lock" ] || continue
+    pid=${fd#/proc/}; pid=${pid%%/*}
+    [[ $seen == *" $pid "* ]] && continue
+    seen+="$pid "
+    echo "  pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null)), state $(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)" >&2
+  done
+  return 1
 }
 
 # tree_unmount_dead MOUNTPOINT...: after a mount's agentfs died, unmounts each

@@ -120,7 +120,6 @@ pub mod names {
     pub const SANDBOX_OVERLAY_REFUSALS: &str = "agentfs.sandbox_overlay.refusals";
     pub const RECONCILE_RECORDS: &str = "agentfs.reconcile.records";
     pub const RECONCILE_FAILURES: &str = "agentfs.reconcile.failures";
-    pub const NESTED_GITDIR_HEURISTIC: &str = "agentfs.nested.gitdir_heuristic";
     pub const FORK_PUBLISH_DURATION: &str = "agentfs.fork.publish.duration";
 }
 
@@ -330,16 +329,6 @@ impl Telemetry {
             tracer,
             alarms,
         };
-        meter
-            .u64_observable_counter(names::NESTED_GITDIR_HEURISTIC)
-            .with_unit("{target}")
-            .with_description(
-                "Absolute gitdir: or .git symlink targets under no known view of the tree, found \
-                 by trying their suffixes; configure --workload-mount (CSI: the workloadMounts \
-                 parameter) to map them exactly",
-            )
-            .with_callback(|observer| observer.observe(crate::nested::heuristic_matches(), &[]))
-            .build();
         Self {
             inner: Some(Arc::new(inner)),
         }

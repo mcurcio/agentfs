@@ -22,6 +22,9 @@ HERMES_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SCENARIOS=$HERMES_LIB/model/scenarios.json
 HERMES_CONFIG=$HERMES_LIB/hermes/config.yaml
 HERMES_API_KEY=agentfs-ci-not-a-secret
+# What the Hermes rules (deploy/examples/hermes), which record every file
+# in Hermes' home, never record: a database's -shm, which SQLite rebuilds.
+NEVER_RECORDED='\.(db|sqlite|sqlite3)-shm$'
 
 in_hermes() { hermes_exec sh -c "$1"; }
 
@@ -107,10 +110,11 @@ assert_written_by() { # uid path what
   assert_eq "$1" "$(owner_uid "$2")" "$3"
 }
 
-# Every path git function $1 ever recorded: the paths under
-# files/<aa>/<bb>/.
+# Every path git function $1 ever recorded: the paths of the entries
+# lines/<aa>/<bb>/<path>, which every recorded file, link and database
+# member has (docs/trees.md, "What a commit holds").
 recorded_paths() { # git-fn
-  "$1" log --all --format= --name-only | sed -nE 's#^files/[0-9a-f]{2}/[0-9a-f]{2}/##p' | sort -u
+  "$1" log --all --format= --name-only | sed -nE 's#^lines/[0-9a-f]{2}/[0-9a-f]{2}/##p' | sort -u
 }
 
 # Fails if git function $1 ever recorded a path matching the regex <re>.
@@ -122,6 +126,38 @@ never_recorded() { # git-fn regex what
     fail "$1 recorded $3: $found"
   fi
   pass "$1 never recorded $3"
+}
+
+# History is built behind the calls: waits until git function $1 has
+# recorded <path>, in any form (a file Hermes keeps appending to, such as
+# its log, is checked recorded, not equal).
+wait_recorded() { # git-fn path [seconds]
+  local deadline=$((SECONDS + ${3:-120})) named keyed
+  # Its leaf: lines/<aa>/<bb>/<path>, or keyed-lines/<aa>/<bb>/<key> for a
+  # path git refuses, a nested repository's .git (docs/trees.md).
+  named=lines/$(tree_git_fanned "$2")
+  keyed=keyed-lines/$(tree_git_keyed "$2")
+  # grep without -q reads all of its input, so pipefail sees no SIGPIPE.
+  until "$1" log --all --format= --name-only | grep -xF -e "$named" -e "$keyed" >/dev/null; do
+    [ $SECONDS -lt $deadline ] || fail "$1 never recorded $2"
+    sleep 1
+  done
+  pass "$1 recorded $2"
+}
+
+# Database <db> is recorded as a database group: git function $1's root
+# holds it as a member, and its group restored from that point passes
+# SQLite's integrity_check. Waits for history, which is built behind the
+# calls.
+recorded_database() { # git-fn db [seconds]
+  local deadline=$((SECONDS + ${3:-120})) dir result=
+  dir=$(mktemp -d)
+  until tree_git_restore_group "$1" root "$2" "$dir" 2>/dev/null && result=$(sqlite_integrity "$dir/${2##*/}" 2>&1) && [ "$result" = ok ]; do
+    [ $SECONDS -lt $deadline ] || fail "$1 never held $2 as a database that passes integrity_check (${result:-not a member at root})"
+    sleep 2
+  done
+  pass "$1 holds $2 whole at its last point, and it passes integrity_check ($(ls "$dir" | tr '\n' ' '))"
+  rm -rf "$dir"
 }
 
 # 1. Hermes' root start-up on the mount; files keep their owners.
@@ -189,38 +225,54 @@ hermes_check_tool_edit() {
   assert_written_by 0 skills/agentfs-sandbox/SKILL.md "the tool container's file is recorded as root's"
 }
 
-# 3. Secrets, sessions, logs and databases written during the run, by
-# Hermes and by the tool container, are in the tree but never in the
-# history. Run after 5.
-hermes_check_exclusions() {
-  local path excluded
-  step "3. secrets, sessions, logs and databases are never recorded"
+# 3. Everything in Hermes' home is recorded: logs and session files
+# written during the run, by Hermes and by the tool container, .env and an
+# auth.json; Hermes' databases are recorded whole, each restorable from
+# history; a database's -shm never. Run after 5.
+hermes_check_recorded() {
+  local path settings databases written
+  step "3. Hermes' logs, sessions, .env, auth.json and databases are recorded; a -shm never"
+  settings=(.env skills/agentfs-sandbox/auth.json skills/agentfs-sandbox/logs/run.log)
   # Hermes keeps its sessions in state.db (upstream docker.md, v0.22.5).
-  excluded=(.env state.db response_store.db logs/agent.log skills/agentfs-sandbox/auth.json skills/agentfs-sandbox/logs/run.log)
-  for path in "${excluded[@]}"; do
+  databases=(state.db response_store.db)
+  for path in logs/agent.log "${settings[@]}" "${databases[@]}"; do
     in_hermes "test -e $HERMES_DIR/$path" || fail "$path was never written, so this check proves nothing"
   done
-  pass "written during the run: ${excluded[*]}"
+  pass "written during the run: logs/agent.log ${settings[*]} ${databases[*]}"
   # Everything Hermes wrote before this is in the history: history is
   # built behind the calls, and the skill of 5 was written after them.
   wait_content history skills/agentfs-sandbox/SKILL.md "$(in_hermes "cat $HERMES_DIR/skills/agentfs-sandbox/SKILL.md")"
-  never_recorded history \
-    '(^|/)(\.env|auth\.json)$|\.(db|db-wal|db-shm|db-journal)$|\.sqlite|(^|/)(sessions|logs|checkpoints)/' \
-    "a secret, session, log or database"
+  never_recorded history "$NEVER_RECORDED" "a database's -shm"
+  for path in "${settings[@]}"; do
+    wait_content history "$path" "$(in_hermes "cat $HERMES_DIR/$path")"
+  done
+  # Hermes' own logs and session files, whatever this version writes.
+  written=$(in_hermes "cd $HERMES_DIR && find logs sessions -type f \( -name '*.log' -o -name '*.json' -o -name '*.jsonl' \) 2>/dev/null" || true)
+  echo "Hermes' logs and session files: $(printf '%s\n' "$written" | tr '\n' ' ')"
+  printf '%s\n' "$written" | grep -x 'logs/agent.log' >/dev/null || fail "find did not list logs/agent.log: $written"
+  for path in $written; do
+    wait_recorded history "$path"
+  done
+  for path in "${databases[@]}"; do
+    recorded_database history "$path"
+  done
 }
 
-# On the tree engine the patch queue is not built and push failures are
-# only logged: every boot of the volume's agentfs process (the sidecar, or
-# the CSI driver's host of the volume) logs the remote it mirrors
-# (`alarms`) and the patch source the operator settings name
-# (deploy/examples/hermes/config), one line per key, and serves anyway.
-# <boots> is how many times it has started.
+# On the tree engine push failures are only logged: every boot of the
+# volume's agentfs process (the sidecar, or the CSI driver's host of the
+# volume) logs the remote it mirrors (`alarms`) and serves anyway. The patch
+# source the operator settings name (deploy/examples/hermes/config) is
+# built: it is never logged as not built. <boots> is how many times it has
+# started.
 hermes_check_not_built() { # boots
   local logs key n
   logs=$(agentfs_logs)
-  for key in 'remote.origin.url (alarms)' 'agentfs.patchremote (patches)'; do
-    n=$(printf '%s\n' "$logs" | grep -cF "not built: $key: " || true)
-    [ "$n" -ge "$1" ] || fail "not built: $key was logged $n time(s) in $1 boot(s)"
-    pass "not built: $key, logged at each of $1 boot(s)"
-  done
+  key='remote.origin.url (alarms)'
+  n=$(printf '%s\n' "$logs" | grep -cF "not built: $key: " || true)
+  [ "$n" -ge "$1" ] || fail "not built: $key was logged $n time(s) in $1 boot(s)"
+  pass "not built: $key, logged at each of $1 boot(s)"
+  if printf '%s\n' "$logs" | grep -F "not built: agentfs.patchremote" >/dev/null; then
+    fail "the patch source was logged as not built"
+  fi
+  pass "the patch source is built"
 }

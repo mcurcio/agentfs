@@ -4,11 +4,11 @@
 //! carried frames (target git-model §3; docs/trees.md, "Recording and
 //! durability").
 
-use super::durable::RecordNo;
+use super::durable::{RecordNo, Recorded};
 use super::segment::FramePos;
 use super::{Entry, PointerChange, Record, Switched};
 use crate::tree_actor::stages::{Hold, section};
-use crate::tree_actor::{Error, Result, TreeActor, now_ns};
+use crate::tree_actor::{RecordError, TreeActor, now_ns};
 
 impl TreeActor {
     /// Appends one [`Entry::Switch`] for every pointer whose step History
@@ -66,7 +66,7 @@ impl TreeActor {
             Ok((seq, _)) => {
                 self.apply_pointers(&changes);
                 self.switched_at = Some(built);
-                Some(RecordNo::new(seq))
+                Some(seq.record())
             }
             Err(e) => {
                 eprintln!("tree CompactionFailed: the switch record: {e}");
@@ -104,15 +104,15 @@ impl TreeActor {
 
     /// Appends one record, with no fsync: the journal's
     /// [`Durability`](super::durable::Durability) makes it durable when a
-    /// caller asks. Returns its number and where its tail is. Only a file
+    /// caller asks. Returns its receipt and where its tail is. Only a file
     /// that can no longer be trusted stops the actor.
     pub(in crate::tree_actor) fn journal_record(
         &mut self,
         entry: Entry,
         tail: &[u8],
-    ) -> Result<(u64, FramePos)> {
+    ) -> Result<(Recorded, FramePos), RecordError> {
         if self.is_stopped() {
-            return Err(Error::Stopped);
+            return Err(RecordError::Stopped);
         }
         self.before_record();
         self.append_record(entry, tail)
@@ -124,9 +124,9 @@ impl TreeActor {
         &mut self,
         entry: Entry,
         tail: &[u8],
-    ) -> Result<(u64, FramePos)> {
+    ) -> Result<(Recorded, FramePos), RecordError> {
         if self.is_stopped() {
-            return Err(Error::Stopped);
+            return Err(RecordError::Stopped);
         }
         let seq = self.next;
         let record = Record {
@@ -143,7 +143,7 @@ impl TreeActor {
             }
         };
         self.next += 1;
-        Ok((seq, pos))
+        Ok((Recorded::new(RecordNo::new(seq)), pos))
     }
 
     /// What runs before any record: saved maps the builder has checked out

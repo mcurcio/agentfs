@@ -7,7 +7,7 @@
 # that every deleted volume was kept (deleting a volume is not built).
 #
 # Needs Linux with /dev/fuse, fuse3, passwordless sudo and csi-sanity on
-# PATH (`go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.6.0`);
+# PATH or in CSI_SANITY (`ci/install-csi-sanity.sh <dir>` builds the pinned one);
 # reproducible on any such host:
 #
 #   cargo build --release -p agentfs-cli -p agentfs-csi && ci/csi-sanity.sh

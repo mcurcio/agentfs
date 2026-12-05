@@ -28,7 +28,7 @@ PROM=http://127.0.0.1:9090
 RECORDING="agentfs_record_failures_total agentfs_commit_failures_total agentfs_journal_backlog
 agentfs_repack_failures_total agentfs_reconcile_failures_total agentfs_front_service_failures_total
 agentfs_push_oldest_unpushed_age_seconds agentfs_push_diverged agentfs_remote_misconfigured
-agentfs_patch_blocked agentfs_nested_gitdir_heuristic_total"
+agentfs_patch_blocked"
 NOT_CAUSED=$(echo $RECORDING agentfs_telemetry_export_failures_total)
 for name in $NOT_CAUSED; do
   grep -w "$name" "$RULES" >/dev/null || fail "NOT_CAUSED names $name, which no rule names"

@@ -10,11 +10,17 @@
 //! step's commits behind it, and [`History`], the one owner of the Git store,
 //! hands out only what is built (docs/trees.md, "History trails the files").
 
+mod apply;
+#[cfg(any(test, feature = "test-util"))]
+pub mod baseline;
 mod call_path;
+mod due;
+mod groups;
 mod history;
 mod journal;
 mod meta;
 mod pointers;
+mod points;
 mod recording;
 mod rows;
 pub mod stages;
@@ -46,8 +52,10 @@ use agentfs_os::file_lock::{FileLock, Mode};
 use agentfs_os::fsutil::sync_dir;
 use agentfs_os::inherited_lock::InheritedLock;
 use agentfs_referee::EventNumber;
+pub use apply::{Applied, ApplyPlan, ForkOutcome, PlanError, PlanRefusal};
 pub(crate) use call_path::ActorGuard;
 pub use call_path::{Closing, PathStep, Progress, Recording, SavePending, SaveToDecide, Then};
+pub(crate) use groups::GroupHeld;
 use history::builder::{BuildState, Builder, JournalReader, copy_all};
 pub use history::built::{
     BuildError, BuiltSnapshot, Checkpointed, Health, History, Lag, TreeLag, WaitError,
@@ -69,13 +77,28 @@ use history::{check_objects, clean_packs, read_trees, refs, remove_stale_locks, 
 pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
+
+/// The variable a `failpoints` build of the `agentfs` binary reads a
+/// volume's group byte trigger from ([`Upkeep::point_after`]), in bytes: the
+/// model's replay on mounts sets the model's. Release builds ignore it.
+#[cfg(any(test, feature = "test-util"))]
+pub const POINT_AFTER_VAR: &str = "AGENTFS_POINT_AFTER";
 use journal::compaction::{Checkpoint, JournalCompaction, Published};
-pub use journal::durable::{Durability, DurableError, RecordNo};
+pub use journal::durable::{Durability, DurableError, RecordNo, Recorded};
 use journal::segment::SEGMENT_BYTES;
 use journal::{
     Change, Entry, Journal, PointerChange, Replay, RowRecord, SaveOutcome, Target, fold,
 };
 pub use meta::{SetTime, Times};
+pub use takes::{CollisionCounts, Collisions, TakeFailureCounts, TakeFailures};
+
+/// The histogram diffs this process has run for the line alignments of the
+/// volume whose state area is `root`: the tests' count that the stores run
+/// the alignments the builder ran before them (docs/library/forms.md).
+#[cfg(any(test, feature = "test-util"))]
+pub fn alignments(root: &std::path::Path) -> u64 {
+    history::ports::alignments(root)
+}
 use pointers::Pointers;
 pub use recording::file_map::FileMapReader;
 pub use recording::layout::Fingerprint;
@@ -90,9 +113,20 @@ pub use untracked::{AreaWrite, UntrackedArea};
 
 const FORMAT: &str = "agentfs-trees-15\n";
 
-/// How one open volume keeps its journal (docs/library/engine.md, "Git-backed
-/// tree views"). Fixed for the life of the open; nothing of it is stored in
-/// the state area.
+/// The root's head as the bare repository `store` (a volume's `history.git`)
+/// built it, read with no lock: `None` before its first build. It trails the
+/// journal while history lags.
+///
+/// # Errors
+///
+/// [`Error::Git`] for a store libgit2 cannot read.
+pub(crate) fn root_built(store: &Path) -> Result<Option<Oid>> {
+    history::refs::built_tip(store, &history::refs::head())
+}
+
+/// How one open volume keeps its journal, and its groups' byte trigger
+/// (docs/library/engine.md, "Git-backed tree views"). Fixed for the life of
+/// the open; nothing of it is stored in the state area.
 #[derive(Clone)]
 pub struct Upkeep {
     /// The next frame starts a new segment once the current one has a record
@@ -107,6 +141,11 @@ pub struct Upkeep {
     /// Parks the compactor at each gap; with one, the compactor compacts at
     /// every built event. Default none.
     pub(crate) gate: Option<Arc<dyn CompactGate>>,
+    /// The bytes written to a group's members since its last point past
+    /// which the next write's point is due (`agentfs_forms`'s
+    /// `POINT_AFTER`, 64 MiB, by default). Another value is a test's
+    /// parameter: the model's replay sets its own, scaled down.
+    pub point_after: u64,
 }
 
 impl Default for Upkeep {
@@ -115,6 +154,7 @@ impl Default for Upkeep {
             segment_bytes: SEGMENT_BYTES,
             compact_from: COMPACT_FROM,
             gate: None,
+            point_after: agentfs_forms::when::at_points::POINT_AFTER,
         }
     }
 }
@@ -125,6 +165,7 @@ impl std::fmt::Debug for Upkeep {
             .field("segment_bytes", &self.segment_bytes)
             .field("compact_from", &self.compact_from)
             .field("gate", &self.gate.as_ref().map(|_| ".."))
+            .field("point_after", &self.point_after)
             .finish()
     }
 }
@@ -218,6 +259,15 @@ pub enum Error {
     /// metadata and links").
     #[error("sync of {path} waits: the fork's undecided change removed its directory")]
     Unruled { path: String },
+    /// A take's transition does not apply to its tree's shape (two files on
+    /// one object, an entry without its directory): nothing was recorded,
+    /// and the entry stays queued (docs/trees.md, "Takes").
+    #[error("take of {entry} does not apply to its tree: {source}")]
+    TakeDoesNotApply {
+        entry: String,
+        #[source]
+        source: Box<Error>,
+    },
     #[error(transparent)]
     Durable(#[from] DurableError),
     /// History could not be built through what a reader waited for.
@@ -233,6 +283,29 @@ pub enum Error {
     /// volume refuses to open, before anything is written.
     #[error("operator rules: {0}")]
     Rules(#[from] agentfs_rules::RulesError),
+}
+
+/// Why a record was not appended: the journal's append, apart from every
+/// other failure a call can meet, so an append's caller handles exactly
+/// these. ENOSPC is an [`RecordError::Io`] as any write's errno.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::tree_actor) enum RecordError {
+    #[error("actor stopped after a recording failure")]
+    Stopped,
+    #[error("journal record too large")]
+    TooLarge,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl From<RecordError> for Error {
+    fn from(e: RecordError) -> Self {
+        match e {
+            RecordError::Stopped => Self::Stopped,
+            RecordError::TooLarge => Self::TooLarge,
+            RecordError::Io(e) => Self::Io(e),
+        }
+    }
 }
 
 impl From<NotATree> for Error {
@@ -369,6 +442,11 @@ pub struct Metrics {
     /// Saves whose decision or land failed, or that were dropped
     /// unfinished, since open.
     pub failed_saves: u64,
+    /// Takes whose decision or land failed since open, each also written as
+    /// `tree TakeFailed` (docs/trees.md, "Takes").
+    pub failed_takes: u64,
+    /// Trees with a queue entry whose last take failed, still queued.
+    pub failing_takes: u64,
 }
 
 /// A single synchronous actor. Sharing requires a mutex; a second process
@@ -412,6 +490,9 @@ pub struct TreeActor {
     /// The tree each queue entry came from: the step's tree that queued it.
     sources: BTreeMap<String, TreeId>,
     handles: BTreeMap<u64, Handle>,
+    /// The triggers and each write-open's state: every call asks them
+    /// (`due`).
+    asking: due::Asking,
     /// Closes that could not save, in arrival order; a step saves them in
     /// close order (`recording::close_rank`). Their handles count as open
     /// until a later step in their tree saves them, or a restart does.
@@ -422,6 +503,10 @@ pub struct TreeActor {
     stopped: bool,
     metrics: Metrics,
     waiting_since: BTreeMap<String, Instant>,
+    /// Failed takes, kept by queue entry, shared with the gauge.
+    take_failures: takes::TakeFailures,
+    /// Landings that dropped a fork's save, by tree, shared with the gauge.
+    collisions: takes::Collisions,
     pages: BTreeMap<(TreeId, u64), pages::ObjectPages>,
     /// Objects takes changed since the view last asked (`drain_changed`).
     changed: Vec<(TreeId, u64)>,
@@ -431,6 +516,9 @@ pub struct TreeActor {
     /// Each key's last touching step, kept while its tree's queue holds an
     /// entry ([`takes`]).
     touched: takes::Touched,
+    /// Each tree's shape and objects as its last take classified them: what
+    /// the next take's classification moves forward from ([`takes`]).
+    take_objects: takes::TakeObjects,
     /// The operator's rules, read once at open: where each new name lives.
     rules: Arc<agentfs_rules::RuleSet>,
     /// Each tree's untracked area and its hold.
@@ -440,7 +528,14 @@ pub struct TreeActor {
     /// The state area's lease, which every process the engine starts for
     /// this volume holds ([`InheritedLock::spawn_with`]).
     lease: Arc<InheritedLock>,
+    /// `<state>/clean-stop`: written at a stop whose groups' points were
+    /// all recorded, removed when the volume opens; its absence at open
+    /// makes each group's recovery point.
+    clean_stop: PathBuf,
 }
+
+/// The file a clean stop of a volume with groups leaves in its state area.
+const CLEAN_STOP: &str = "clean-stop";
 
 /// A take's bytes in chunks of at most `journal::TAKE_CHUNK`, recorded before it.
 type Chunks<'a> = &'a mut dyn Iterator<Item = io::Result<Vec<u8>>>;
@@ -553,11 +648,7 @@ fn read_rules(root: &Path) -> Result<agentfs_rules::RuleSet> {
         exclude: read("exclude")?,
         attributes: read("attributes")?,
     };
-    // `agentfs.nested` is not read yet: nested repositories stay out.
-    Ok(agentfs_rules::RuleSet::build(
-        &texts,
-        agentfs_rules::Nested::Exclude,
-    )?)
+    Ok(agentfs_rules::RuleSet::build(&texts)?)
 }
 
 /// The state area's exclusive lock: [`Error::LeaseHeld`] while another holds it.
@@ -749,6 +840,8 @@ impl TreeActor {
                 page_saved: Vec::new(),
                 page_writes: Vec::new(),
                 chunks: Vec::new(),
+                point_bytes: Vec::new(),
+                groups: Vec::new(),
                 objects: BTreeMap::new(),
                 locals: [(
                     TreeId::Root.to_string(),
@@ -757,6 +850,7 @@ impl TreeActor {
                             .into_iter()
                             .collect(),
                         files: BTreeMap::new(),
+                        forms: BTreeMap::new(),
                     },
                 )]
                 .into_iter()
@@ -881,6 +975,7 @@ impl TreeActor {
         } else {
             (at_built.objects.clone(), at_built.locals.clone())
         };
+        let objects: history::built::BuiltObjects = objects.into_iter().collect();
         let checked_out = copy_all(&repo, root, &pointers, &at_built.upstreams)?;
         let bases = root.join(history::BASES);
         recording::file_map::clear_bases(&bases)?;
@@ -891,10 +986,10 @@ impl TreeActor {
             if len == 0 {
                 let mut map = FileMap::empty();
                 map.saved_at(built);
-                return Ok(Arc::new(map.into()));
+                return Ok(map.into());
             }
             let base = recording::file_map::BaseFile::open(&bases, &at, built, None)?;
-            Ok(Arc::new(FileMap::of_base(base, len).into()))
+            Ok(FileMap::of_base(base, len).into())
         })?;
         restore_locals(&mut trees, &locals)?;
         at_built
@@ -933,17 +1028,21 @@ impl TreeActor {
             at_built.upstreams.clone(),
             &at_built.opens,
             at_built.page_writes.clone(),
-            at_built.bytes.clone(),
+            (at_built.bytes.clone(), &at_built.points),
             &owners,
             heads,
         )?;
-        let objects = objects.into_iter().collect();
         let history = History::new(repo, built, pointers.clone(), owners, objects, opened)?;
         // The steps replayed past the built point are the builder's to build,
         // and the lag gate's to count, as at their call.
         for (record, _) in &frames[upto..] {
             if let Entry::Step { change, .. } = &record.entry {
-                history.appended_step(record.seq, change.build_cost()?, change.saved_open());
+                history.appended_step(
+                    record.seq,
+                    change.build_cost()?,
+                    change.saved_open(),
+                    change.group().map(str::to_owned),
+                );
             }
         }
         // A switch record past the last step is no step: the builder is
@@ -1123,6 +1222,7 @@ impl TreeActor {
             rows,
             sources,
             handles: BTreeMap::new(),
+            asking: due::Asking::with_point_after(upkeep.point_after),
             pending_closes: Vec::new(),
             // Never a built record's: a journal that ends before the built
             // log is corrupt (`Journal::open`).
@@ -1131,14 +1231,18 @@ impl TreeActor {
             stopped: false,
             metrics: Metrics::default(),
             waiting_since: BTreeMap::new(),
+            take_failures: takes::TakeFailures::default(),
+            collisions: takes::Collisions::default(),
             pages: BTreeMap::new(),
             changed: Vec::new(),
             heads: BTreeMap::new(),
             touched: BTreeMap::new(),
+            take_objects: BTreeMap::new(),
             rules,
             areas: untracked::Areas::new(&root),
             verification,
             lease: Arc::clone(&lock),
+            clean_stop: root.join(CLEAN_STOP),
         };
         // After the builder, and once the volume stops it on any error below.
         volume.compactor = Some(Compactor::start(
@@ -1156,6 +1260,22 @@ impl TreeActor {
             lock,
         )?);
         volume.areas.sweep(&volume.trees())?;
+        let recovering = !folded.opens.is_empty();
+        // Points a kill cut short: no step reads their batches.
+        volume
+            .asking
+            .lost_at_open(folded.points.iter().map(|(point, _, _)| *point));
+        // Groups adopted whole and not yet pointed: known before any call.
+        // One of a tree the journal no longer has cannot come from a good
+        // journal: a fork's drop takes its groups with it.
+        if folded
+            .groups
+            .keys()
+            .any(|(tree, _)| !volume.trees.contains_key(tree))
+        {
+            return Err(Error::Format);
+        }
+        volume.asking.adopted_at_open(folded.groups);
         for (handle, open) in folded.opens {
             let (tree, object) = (open.open.tree, open.open.object);
             volume.handles.insert(handle, Handle::recovered(open));
@@ -1179,16 +1299,31 @@ impl TreeActor {
             .map(|(handle, h)| recording::close_rank(*handle, h, &volume.pending_closes))
             .collect();
         abandoned.sort_unstable();
+        // A take's members a stop left unplaced: laid out from history
+        // first, so no close or recovery point records them as they were.
+        volume.relay_placings()?;
+        // Write-opens the journal left: the stop before was not clean.
+        if recovering {
+            volume.on_recovering()?;
+        }
         for (_, _, _, handle) in abandoned {
             volume.close(handle)?;
         }
+        // Each group a stop did not end cleanly is recorded whole.
+        volume.recover_groups()?;
         // Tracked paths the rules now never record leave history.
         volume.untrack_never_recorded()?;
         // Untracked paths the rules would now record stay untracked, said.
         for (tree, path) in volume.unadopted()? {
-            eprintln!(
-                "tree Unadopted: tree={tree} path={path}: the rules would record a new name here; this existing file stays untracked"
-            );
+            match volume.member_of(tree, &path) {
+                Ok((group, ..)) => eprintln!(
+                    "tree Unadopted: tree={tree} path={path}: a name of group {} that is not adopted: its new names stay untracked; move every file of the group out of the tree and back in to adopt it whole",
+                    group.0
+                ),
+                Err(_) => eprintln!(
+                    "tree Unadopted: tree={tree} path={path}: the rules would record a new name here; this existing file stays untracked"
+                ),
+            }
         }
         volume.metrics.queued = volume.pointers.under(refs::QUEUES).len() as u64;
         // Open never compacts: History has no trees at its built point until
@@ -1263,6 +1398,9 @@ impl TreeActor {
             pointers_at_steps: self.at_steps.len() as u64,
             compactor_through: self.history.compactor_through().get(),
         };
+        let takes = self.take_failures.counts();
+        metrics.failed_takes = takes.failed;
+        metrics.failing_takes = takes.failing;
         let pending: Vec<_> = self
             .handles
             .iter()
@@ -1289,6 +1427,13 @@ impl TreeActor {
         self.stopped || self.journal.unknown() || self.journal.durability().has_failed()
     }
 
+    /// [`Recording::kill`]: stopped, so the shutdown asks no trigger and
+    /// marks no clean stop.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(in crate::tree_actor) fn kill(&mut self) {
+        self.stopped = true;
+    }
+
     /// The journal's group commit: what [`Recording`] waits on, outside the
     /// actor's lock. Waiting on it with the actor locked holds every call.
     pub fn durability(&self) -> &Arc<Durability> {
@@ -1308,20 +1453,6 @@ impl TreeActor {
     /// [`Error::History`] when the builder failed or stopped first.
     pub fn settle(&self) -> Result<RecordNo> {
         Ok(self.history.wait_built(self.durability().appended())?)
-    }
-
-    /// The last record an FSYNC of `open` must cover: every record
-    /// appended so far. The open's own records (its open, calls and page
-    /// writes) are not enough: a chmod, chown or `futimens` of its file is a
-    /// step of its own, and `fsync(2)` covers a file's metadata. Group commit
-    /// makes the rest the same one fsync.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NotFound`] for no such open.
-    pub fn durable_through(&self, open: u64) -> Result<RecordNo> {
-        self.handles.get(&open).ok_or(Error::NotFound)?;
-        Ok(self.durability().appended())
     }
 
     /// The tree's head as built, once every record appended so far is built.
@@ -1344,6 +1475,10 @@ impl TreeActor {
     /// its upstream's, taken while the upstream's untracked changes are held
     /// (docs/trees.md, "Rules and the untracked area"): a fork on record has
     /// its whole copy, and a copy no fork owns is removed at the next open.
+    /// Before both, each group of the upstream with a change since its last
+    /// point, and no `-journal` in use, makes its point (R16.4), copied here:
+    /// the caller holds every group's gate of the upstream
+    /// ([`Recording::actor_holding_groups`]), so no member call runs.
     ///
     /// # Errors
     ///
@@ -1355,37 +1490,116 @@ impl TreeActor {
     where
         F: FnOnce(TreeId, RecordNo) -> Result<Vec<RowWrite>>,
     {
+        self.fork_from(upstream, None, rows)
+    }
+
+    /// One step: a fork of the root whose branch starts at `base`, a commit
+    /// the caller found on the root's line, its tree read as a take of
+    /// `base` reads it (the same object numbers and line versions), and the
+    /// rows `rows` builds, as [`TreeActor::fork_with`]. Its writer is
+    /// `agentfs`. The store adapter's alone (clippy.toml).
+    ///
+    /// # Errors
+    ///
+    /// As [`TreeActor::fork_with`]; [`Error::NotFound`] for a `base` that
+    /// is no commit of history.
+    #[cfg_attr(feature = "test-util", visibility::make(pub))]
+    pub(crate) fn fork_at_with<F>(&mut self, base: Oid, rows: F) -> Result<TreeId>
+    where
+        F: FnOnce(TreeId, RecordNo) -> Result<Vec<RowWrite>>,
+    {
+        self.fork_from(TreeId::Root, Some(base), rows)
+    }
+
+    /// [`TreeActor::fork_with`] at `at`, or at the upstream's saved head.
+    /// Either way no file at a path that never crosses (a git lock, a
+    /// temporary object) is in the fork's tree: with one at its start, the
+    /// fork's branch is one agentfs commit removing it (the owner's lock
+    /// rule; docs/trees.md, "Forks").
+    fn fork_from<F>(&mut self, upstream: TreeId, at: Option<Oid>, rows: F) -> Result<TreeId>
+    where
+        F: FnOnce(TreeId, RecordNo) -> Result<Vec<RowWrite>>,
+    {
         let _kind = stages::section(stages::Hold::ForkCopy);
         self.tree(upstream)?;
         if !upstream.is_root() {
             return Err(Error::NotFound);
         }
         self.run_pending_closes(upstream, None)?;
-        let seq = self.next;
+        for answered in self.on_forking(upstream)? {
+            if let due::Answered::Point(start) = answered {
+                self.point_here(start)?;
+            }
+        }
+        let decided = self.fork_start(upstream, at)?;
+        let chunks = decided.as_ref().map_or(0, |d| d.take.chunks);
+        // The start's chunk records come first: the step's number, which
+        // is the fork's, is after them.
+        let seq = self.next + chunks;
         let fork = TreeId::Fork(seq);
+        let event = EventNumber::new(seq);
+        let (start, bytes) = match decided {
+            Some(decided) => {
+                let held = history::objects_of(&self.tree(upstream)?.shape)?;
+                let take = decided
+                    .take
+                    .numbered(event, &held, &mut || self.mint_member())?;
+                let start = journal::ForkStart {
+                    at: decided.at.map(|at| at.to_string()),
+                    take,
+                    locks: decided.locks,
+                };
+                (Some(Box::new(start)), Some(decided.bytes))
+            }
+            None => (None, None),
+        };
         let rows = rows(fork, RecordNo::new(seq))?;
-        let head = self
+        let upstream_head = self
             .pointers
             .get(&refs::branch(upstream))
             .ok_or(Error::Format)?;
+        let head = match &start {
+            Some(start) if !start.locks.is_empty() => Target::Step(RecordNo::new(seq)),
+            Some(start) => start.at.clone().map_or(upstream_head, Target::Oid),
+            None => upstream_head,
+        };
         let pointers = vec![PointerChange {
             name: refs::branch(fork),
             new: Some(head),
             old: None,
         }];
+        let mut tree = self.tree(upstream)?.clone();
+        for object in tree.shape.anonymous.clone() {
+            tree.drop_object(object);
+        }
+        let start_take = start.as_ref().map(|start| Change::Take {
+            tree: fork.to_string(),
+            take: Box::new(start.take.clone()),
+        });
+        // The start's transition, tried before the record.
+        if let Some(change) = &start_take {
+            tree.shape.clone().apply(change, event, 0)?;
+        }
         let by = self.agentfs();
         self.areas.copy_area(upstream, fork)?;
+        let mut none = std::iter::empty();
+        let mut chunked = bytes.as_ref().map(|b| b.chunks());
+        let chunks: Chunks<'_> = match chunked.as_mut() {
+            Some(chunks) => chunks,
+            None => &mut none,
+        };
         let recorded = self.record(
             by,
             Change::Fork {
                 upstream: upstream.to_string(),
+                start,
             },
             pointers,
-            (&mut std::iter::empty(), &[]),
+            (chunks, &[]),
             rows,
         );
-        let recorded = match recorded {
-            Ok((recorded, _, _)) => recorded,
+        let (recorded, tails) = match recorded {
+            Ok((recorded, tails, _)) => (recorded, tails),
             Err(e) => {
                 if let Err(removed) = self.areas.remove(fork) {
                     eprintln!("tree AreaRemoveFailed: {fork}: {removed}");
@@ -1397,9 +1611,14 @@ impl TreeActor {
             return Err(Error::Format);
         }
         self.upstreams.add(seq, upstream);
-        let mut tree = self.tree(upstream)?.clone();
-        for object in tree.shape.anonymous.clone() {
-            tree.drop_object(object);
+        if let Some(change) = &start_take {
+            let at_ns = self.last_at_ns;
+            Self::apply_shape(&mut self.stopped, &mut tree, change, seq, at_ns);
+            if let Change::Take { take, .. } = change {
+                for (object, map) in take.maps(&tails, RecordNo::new(seq))? {
+                    tree.bytes.insert(object, map);
+                }
+            }
         }
         self.trees.insert(fork, tree);
         self.after_step();
@@ -1462,6 +1681,7 @@ impl TreeActor {
         }
         if self.pending_from(fork)
             || self.handles.values().any(|h| h.tree == fork)
+            || self.asking.has_member_open(fork)
             || self.has_child(fork)
         {
             return Err(Error::Busy);
@@ -1490,6 +1710,7 @@ impl TreeActor {
         }
         self.upstreams.remove(fork);
         self.trees.remove(&fork);
+        self.asking.dropped(fork);
         self.pages.retain(|(tree, _), _| *tree != fork);
         self.changed.retain(|(tree, _)| *tree != fork);
         self.heads.remove(&fork);
@@ -1560,35 +1781,46 @@ impl TreeActor {
         self.trees.get(&tree).ok_or(Error::NotFound)
     }
 
-    /// Take at most one eligible queue entry. Callers can release the actor
-    /// mutex between calls, so opens do not wait behind a waiting entry. A take
-    /// that fails stays queued for the next event and this answers `Ok(false)`.
+    /// Take at most one eligible queue entry: the root first, then the forks
+    /// by number. Callers can release the actor mutex between calls, so opens
+    /// do not wait behind a waiting entry. A sync that waits for its upstream
+    /// to decide ([`Error::Unruled`]) passes to the next tree; any other
+    /// failed take, counted in [`TreeActor::take_failures`] and written as
+    /// `tree TakeFailed`, is returned, its entry still queued.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`]; a failed take.
     pub fn progress(&mut self) -> Result<bool> {
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
-        match self.progress_one() {
-            Err(e) if !self.is_stopped() => {
-                eprintln!("tree SaveFailed: {e}");
-                Ok(false)
-            }
-            result => result,
-        }
-    }
-
-    fn progress_one(&mut self) -> Result<bool> {
-        // The root first, then the forks by number: `TreeId`'s order.
         for tree in self.trees() {
-            if self.take_next(tree)? == Took::Taken {
-                return Ok(true);
+            match self.take_next(tree) {
+                Ok(Took::Taken) => return Ok(true),
+                Ok(Took::Waiting | Took::Empty) | Err(Error::Unruled { .. }) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(false)
     }
 
+    /// The volume's failed takes: what `agentfs.takes.failing` and
+    /// `agentfs.takes.failed` read, without the actor's lock.
+    pub fn take_failures(&self) -> TakeFailures {
+        self.take_failures.clone()
+    }
+
+    /// The volume's landings that dropped a fork's save, by the tree each
+    /// landed in: what `agentfs.takes.collided` reads, without the actor's
+    /// lock.
+    pub fn collisions(&self) -> Collisions {
+        self.collisions.clone()
+    }
+
     /// One queue step in `tree`: its first entry P1 lets go is taken whole,
     /// decided on history built through every record appended before it
-    /// ([`takes`]). Failures are not swallowed, unlike [`TreeActor::progress`].
+    /// ([`takes`]). A failed take is counted and returned.
     pub fn take_next(&mut self, tree: TreeId) -> Result<Took> {
         if self.is_stopped() {
             return Err(Error::Stopped);
@@ -1696,10 +1928,13 @@ impl TreeActor {
         }
         let cost = change.build_cost()?;
         let ends = change.saved_open();
+        let group = change.group().map(str::to_owned);
         let rows: Vec<RowRecord> = rows.into_iter().map(RowWrite::record).collect();
         // A take's step, and a save's, comes after its chunk records.
         let ahead = match &change {
             Change::Take { take, .. } => take.chunks,
+            Change::Apply { chunks, .. } => *chunks,
+            Change::Fork { start, .. } => journal::ForkStart::chunks(start.as_deref()),
             Change::Save {
                 outcome: SaveOutcome::Saved { chunks, .. },
                 ..
@@ -1741,7 +1976,7 @@ impl TreeActor {
                     len: chunk.len() as u64,
                 });
             }
-            let (seq, pos) = self.append_record(
+            let (step, pos) = self.append_record(
                 Entry::Step {
                     by,
                     change,
@@ -1750,7 +1985,7 @@ impl TreeActor {
                 },
                 tail,
             )?;
-            Ok((seq, tails, pos, sources))
+            Ok((step.record().get(), tails, pos, sources))
         })();
         let (seq, tails, pos, sources) = match recorded {
             Ok(recorded) => recorded,
@@ -1773,7 +2008,8 @@ impl TreeActor {
         // The actor acts on the built point here: the switch record comes
         // right behind the step's, never between a step's records.
         let switched = self.switch_built();
-        self.history.appended_step(RecordNo::new(seq), cost, ends);
+        self.history
+            .appended_step(RecordNo::new(seq), cost, ends, group);
         // A batch already running may end one record short of the switch
         // record: the want makes the next one follow.
         if let Some(switched) = switched {
@@ -1787,6 +2023,10 @@ impl TreeActor {
     pub(in crate::tree_actor) fn apply_pointers(&mut self, changes: &[PointerChange]) {
         self.pointers.apply_targets(changes);
         for change in changes {
+            // An entry that left its queue is no longer failing.
+            if change.new.is_none() {
+                self.take_failures.cleared(&change.name);
+            }
             match &change.new {
                 Some(Target::Step(step)) => self.at_steps.insert(change.name.clone(), *step),
                 _ => self.at_steps.remove(&change.name),
@@ -1864,7 +2104,7 @@ impl TreeActor {
     /// let go at that build even if no step follows (docs/trees.md, "History
     /// trails the files").
     fn rebuild(&mut self) {
-        let Some((through, built)) = self.history.built_trees(self.rebuilt) else {
+        let Some((through, built, objects)) = self.history.built_trees(self.rebuilt) else {
             return;
         };
         let _kind = stages::section(stages::Hold::CatchUp);
@@ -1880,6 +2120,7 @@ impl TreeActor {
             left |= saved.overlay_bytes() > 0;
         }
         self.history.defer_drops(retired);
+        takes::rebase_take_objects(&mut self.take_objects, &self.trees, &built, &objects);
         self.rebuilt = through;
         if left && last.get() > through.get() {
             self.history.want_through(RecordNo::new(last.get()));
@@ -1897,6 +2138,16 @@ impl TreeActor {
     /// leaves history built through the last record. Once only; what a drop
     /// runs.
     pub(in crate::tree_actor) fn shut_down(&mut self) {
+        // The triggers' last word, before the stop's last step: a failure
+        // is said, and the stop goes on (what is appended is recovered).
+        if !self.is_stopped()
+            && let Err(e) = self.on_stopping()
+        {
+            eprintln!("tree StopFailed: {e}");
+        }
+        if !self.is_stopped() {
+            self.stop_groups();
+        }
         // Stopped first: from here the actor answers `Stopped`, so nothing
         // is applied to it after its builder has gone.
         self.stopped = true;
@@ -1915,6 +2166,142 @@ impl TreeActor {
         }
         // A deferred base file's drop removes its link: done before the lease goes.
         self.history.finish_drops();
+    }
+}
+
+impl TreeActor {
+    /// The keys of the groups `tree` holds ([`TreeActor::held_groups`]), in
+    /// [`agentfs_forms::when::GroupKey`] order.
+    pub(in crate::tree_actor) fn groups_of(
+        &self,
+        tree: TreeId,
+    ) -> std::collections::BTreeSet<agentfs_forms::when::GroupKey> {
+        self.held_groups()
+            .into_iter()
+            .filter(|(of, ..)| *of == tree)
+            .map(|(_, key, _)| key)
+            .collect()
+    }
+
+    /// The groups the trees hold, each by its tree, key and group: those
+    /// the shapes' members name and those adopted and not yet pointed.
+    fn held_groups(
+        &self,
+    ) -> Vec<(
+        TreeId,
+        agentfs_forms::when::GroupKey,
+        agentfs_contracts::forms::Group,
+    )> {
+        let mut groups = BTreeMap::new();
+        for ((tree, key), form) in self.asking.adopted() {
+            if let Some(group) = form.group() {
+                groups.insert((*tree, key.clone()), group);
+            }
+        }
+        for (tree, t) in &self.trees {
+            for (path, form) in t.members() {
+                let Some(group) = form.group() else {
+                    continue;
+                };
+                if let Some((main, _)) = group.kind.member(&path) {
+                    groups.insert(
+                        (*tree, agentfs_forms::when::GroupKey(main.to_owned())),
+                        group,
+                    );
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .map(|((tree, key), group)| (tree, key, group))
+            .collect()
+    }
+
+    /// At open: removes the clean stop's mark, durably, before any call;
+    /// without one, every group the trees hold, adopted ones with no point
+    /// yet among them, makes its recovery point, a copy of every member,
+    /// unless history's built point holds the group as the area does
+    /// ([`TreeActor::group_unchanged`]: a save of nothing commits nothing). A
+    /// group's failed point is said and left to its next point, which
+    /// copies all; the open goes on.
+    ///
+    /// # Errors
+    ///
+    /// The mark's removal.
+    fn recover_groups(&mut self) -> Result<()> {
+        let clean = match fs::remove_file(&self.clean_stop) {
+            Ok(()) => {
+                sync_dir(self.clean_stop.parent().unwrap_or(Path::new("/")))?;
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if clean {
+            return Ok(());
+        }
+        let groups = self.held_groups();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        for (tree, key, group) in groups {
+            let group_name = key.0.clone();
+            // A group its built point holds as the area does: nothing to
+            // record. Its state is a fresh one, so its next point copies all.
+            match self.group_unchanged(tree, &key) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => eprintln!(
+                    "tree PointFailed: tree={tree} group={group_name}: recovery's compare: {e}; recorded whole"
+                ),
+            }
+            let answered = self.on_group_recovering(tree, key, group);
+            let done = answered.and_then(|answered| match answered {
+                due::Answered::Point(start) => self.point_here(start).map(drop),
+                _ => Ok(()),
+            });
+            if let Err(e) = done {
+                eprintln!("tree PointFailed: tree={tree} group={group_name}: recovery: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// At the stop, before its last step: each group's point, copied here
+    /// (no call runs), then the clean stop's mark when every one was
+    /// recorded and durable. A failure is said; the next open recovers.
+    fn stop_groups(&mut self) {
+        let mut clean = true;
+        match self.on_groups_stopping() {
+            Ok(answers) => {
+                for answered in answers {
+                    if let due::Answered::Point(start) = answered
+                        && let Err(e) = self.point_here(start)
+                    {
+                        eprintln!("tree StopFailed: a group's point: {e}");
+                        clean = false;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("tree StopFailed: {e}");
+                clean = false;
+            }
+        }
+        if !clean || self.held_groups().is_empty() {
+            return;
+        }
+        let marked = self
+            .durability()
+            .make_all_durable()
+            .map_err(Error::from)
+            .and_then(|_| {
+                let root = self.clean_stop.parent().unwrap_or(Path::new("/"));
+                Ok(write_durably(root, CLEAN_STOP, b"")?)
+            });
+        if let Err(e) = marked {
+            eprintln!("tree StopFailed: the clean stop's mark: {e}");
+        }
     }
 }
 
@@ -1950,6 +2337,7 @@ pub(crate) mod test_support {
             segment_bytes: 1,
             compact_from: u64::MAX,
             gate: None,
+            ..Upkeep::default()
         }
     }
 

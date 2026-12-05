@@ -135,6 +135,7 @@ fn row(chain: Chain) -> RowRef {
         Chain::Volume => RowRef::Volume,
         Chain::Trees(fork) => RowRef::Trees(fork),
         Chain::Clients(tree) => RowRef::Clients(tree),
+        Chain::Patches => RowRef::Patches,
     }
 }
 

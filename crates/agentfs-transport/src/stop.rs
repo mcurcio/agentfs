@@ -7,7 +7,11 @@
 //! libgit2's local transport in this process: it writes the pack and then
 //! takes `<remote>/refs/...lock` to move each ref. A process that exits
 //! inside that step leaves the lock, and every later push of the ref is
-//! refused until someone removes it.
+//! refused (`Applied::Refused`, "failed to lock file") until the lock is
+//! removed. A tree volume's mirror removes those under the volume's own
+//! prefix when it next starts (`GitRemote::clear_stale_locks`); one on the
+//! published branch or `packed-refs.lock`, which other writers share, stays
+//! for an operator (docs/runbooks/stuck-pushes.md).
 //!
 //! So a shutdown (the recording engine's `Service::shutdown`, a tree
 //! volume's `Domains::stop_mirrors`) cancels each push at the grace's end. A

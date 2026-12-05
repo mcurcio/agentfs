@@ -111,7 +111,6 @@ mod tests {
         std::fs::write(dir.path().join(".gitattributes"), tree_attrs).unwrap();
         let options = RuleOptions {
             respect_tree_rules: respect,
-            ..RuleOptions::default()
         };
         let rules = Rules::new(dir.path(), options, b"", info.as_bytes());
         rules.attributes(&p(path)).unwrap()

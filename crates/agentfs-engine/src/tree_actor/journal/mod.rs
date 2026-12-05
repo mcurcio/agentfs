@@ -49,20 +49,23 @@ pub(super) mod readback;
 pub(super) mod segment;
 
 use agentfs_os::fsutil::sync_dir;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::pod::WriterAt;
 use serde::{Deserialize, Serialize};
 
+use super::history::Objects;
 use super::meta::{SetTime, Times};
 use super::recording::{Call, FileMap};
 use super::stages::{self, Timer, Which};
-use super::{Error, Result};
+use super::tree::{Taken, taken_number};
+use super::{Error, RecordError, Result};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::Meta;
 use agentfs_referee::{MergeFileIdentity, NameHistory};
@@ -181,6 +184,28 @@ pub(super) enum Entry {
     /// records no step follows (a replace cut short, or one that changed
     /// nothing) are never read.
     Bytes,
+    /// A batch of point `point`'s copy, in its tail: its members' copied
+    /// ranges laid end to end, in the order its [`Change::Point`] lists
+    /// them. The point's first record is one with an empty tail, appended
+    /// when the point is begun, whose own number is `point`. Batches no
+    /// point step reads (a copy that failed, or one a stop or a kill cut
+    /// short) are named by the group's next point (`dropped`) and never
+    /// read (docs/trees.md, "Members and points").
+    PointBytes {
+        point: u64,
+    },
+    /// Group `group` of `tree` adopted, whole, with `form`: appended and
+    /// made durable before the group's first file is made in the untracked
+    /// area, so a kill or a power cut after it leaves the group known at
+    /// open (docs/trees.md, "Members and points"). Not a step: no commit,
+    /// no lag. The fold keeps one per `(tree, group)` until a point of the
+    /// group, from which the tree's shape says, or its tree's drop.
+    Group {
+        tree: String,
+        group: String,
+        form: Form,
+        by: WriterAt,
+    },
     /// A step: the change itself, the commit point of it, and the pointer
     /// changes its build publishes. The builder makes its commits later:
     /// the change's, then one event commit per row, in order, on its chain.
@@ -246,6 +271,10 @@ pub(super) enum Change {
         tree: String,
         path: String,
         meta: Meta,
+        /// Its form, Rules' answer for its name; skipped where it is
+        /// [`Form::LINES`], so a lines file's record keeps its bytes.
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
     },
     /// A directory; its number is this record's.
     Mkdir {
@@ -285,6 +314,10 @@ pub(super) enum Change {
         tree: String,
         object: u64,
         path: String,
+        /// Its form, Rules' answer for its name; skipped where it is
+        /// [`Form::LINES`], so a lines file's record keeps its bytes.
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
     },
     /// A write-open's close: its own calls (every `Call` record of `handle`)
     /// with these page-write pieces, and the outcome the actor decided.
@@ -304,9 +337,38 @@ pub(super) enum Change {
         tree: String,
         path: String,
     },
-    /// A fork of `upstream`; fork id = this record's number.
+    /// A fork of `upstream`; fork id = this record's number. Without
+    /// `start`, its tree is the upstream's and its branch the upstream's
+    /// head. With one, its tree is the upstream's moved by the start's
+    /// take, whose bytes are in the [`Entry::Bytes`] records just before
+    /// it, as a take's are (docs/trees.md, "Forks").
     Fork {
         upstream: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<Box<ForkStart>>,
+    },
+    /// An integrator's change, one Apply step: every entry written, in
+    /// order, as one commit (docs/trees.md, "The Apply step"). Each file's
+    /// bytes are in the [`Entry::Bytes`] records just before it, laid end
+    /// to end in `entries`' order, `lens` long each. A file it writes where
+    /// one is keeps that object and identity, as a save; a new file is on
+    /// `taken_number(Taken::File, step, i)` and a new directory on
+    /// `taken_number(Taken::Dir, step, i)`, the `i`th of each it makes.
+    /// Each group in `groups` is written whole after the entries, as a
+    /// point lists it: every member's bytes whole, after the files' in the
+    /// same records, `lens` long each after theirs (docs/trees.md, "Members
+    /// and points").
+    Apply {
+        tree: String,
+        entries: Vec<ApplyRecord>,
+        lens: Vec<u64>,
+        chunks: u64,
+        /// Its subject's word: `Restore`, or `Apply`.
+        action: String,
+        /// Its commit's `Agentfs-Source` trailer's value.
+        source: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<PointGroup>,
     },
     /// Rows alone: no branch moves.
     Rows,
@@ -323,6 +385,19 @@ pub(super) enum Change {
         tree: String,
         take: Box<TakeRecord>,
     },
+    /// A point: every member of each group in `groups` at one instant,
+    /// recorded as one step. One group, or two for a rename that moved a
+    /// member from one group into another, so the change lands or loses
+    /// whole (rule 3e). A member of a listed group the tree held and no
+    /// group lists is gone; one listed at another path moved there.
+    /// `dropped` names earlier points whose batches no step reads.
+    Point {
+        tree: String,
+        groups: Vec<PointGroup>,
+        reason: agentfs_forms::when::PointReason,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<u64>,
+    },
     /// A whole-file replace: afterwards `path` holds the `len` bytes in the
     /// tails of the `chunks` [`Entry::Bytes`] records just before it, with
     /// `meta`. A file there keeps its object and identity, as a save; a
@@ -334,7 +409,109 @@ pub(super) enum Change {
         meta: Meta,
         len: u64,
         chunks: u64,
+        /// Its form, Rules' answer for its name; skipped where it is
+        /// [`Form::LINES`], so a lines file's record keeps its bytes.
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
     },
+}
+
+/// Where a fork made at a commit starts ([`Change::Fork`]): the commit its
+/// branch starts at (`None`: its upstream's head), and the take that moves
+/// a copy of its upstream's tree to that commit's snapshot with every file
+/// at a path that never crosses (a git lock, a temporary object) left out.
+/// `locks` names those left out: with any, the fork's branch is one
+/// agentfs commit removing them on top of `at` (the owner's lock rule).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::tree_actor) struct ForkStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    pub take: TakeRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
+}
+
+impl ForkStart {
+    /// How many [`Entry::Bytes`] records just before its step hold its files.
+    pub(in crate::tree_actor) fn chunks(start: Option<&Self>) -> u64 {
+        start.map_or(0, |start| start.take.chunks)
+    }
+}
+
+/// One entry of an Apply step as its record holds it ([`Change::Apply`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::tree_actor) enum ApplyRecord {
+    /// The file, link or empty directory at `path` removed.
+    Remove { path: String },
+    /// A directory with `meta`: made where none is, set where one is.
+    Dir { path: String, meta: Meta },
+    /// A file or a link (by `meta`'s kind) with the next `lens` bytes:
+    /// saved where one of its kind is, made where none is, with `form`.
+    File {
+        path: String,
+        meta: Meta,
+        #[serde(default = "Form::lines", skip_serializing_if = "Form::is_lines")]
+        form: Form,
+    },
+}
+
+/// A group adopted whole and not yet pointed, as a checkpoint carries it
+/// ([`Entry::Group`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::tree_actor) struct AdoptedGroup {
+    pub tree: String,
+    pub group: String,
+    pub form: Form,
+}
+
+/// One group of a point: the group whose main path is `group`, its
+/// members' form (which a new member takes), and its members (each with
+/// its object, path, length and the ranges the copy holds, in the
+/// [`Entry::PointBytes`] records of `point`). An Apply step's group holds
+/// each member whole, its bytes in the step's own records, and `point` is
+/// the step's number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PointGroup {
+    pub group: String,
+    pub form: Form,
+    pub members: Vec<PointMember>,
+    pub point: u64,
+}
+
+impl Change {
+    /// Every member a point or an Apply step holds, of every group; none
+    /// for another step.
+    pub(super) fn point_members(&self) -> impl Iterator<Item = &PointMember> {
+        let groups: &[PointGroup] = match self {
+            Self::Point { groups, .. } | Self::Apply { groups, .. } => groups,
+            _ => &[],
+        };
+        groups.iter().flat_map(|g| g.members.iter())
+    }
+}
+
+/// One member of a point: its object, its path in the tree, its length at
+/// the point and the byte ranges (start, end) its copy holds, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PointMember {
+    pub object: u64,
+    pub path: String,
+    /// Its metadata at the point, the area's file's.
+    pub meta: Meta,
+    pub len: u64,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+impl PointMember {
+    /// The bytes its copy holds.
+    pub(super) fn copied(&self) -> u64 {
+        self.ranges.iter().map(|(start, end)| end - start).sum()
+    }
+
+    /// Whether the copy holds the whole member.
+    pub(super) fn whole(&self) -> bool {
+        self.len == 0 || self.ranges.as_slice() == [(0, self.len)]
+    }
 }
 
 /// What one step adds to a commit besides its files' bytes: a commit, its
@@ -365,15 +542,30 @@ impl Change {
             | Self::Rename { tree, .. }
             | Self::Unlink { tree, .. } => (tree, 0),
             Self::Take { tree, take } => (tree, take.lens.iter().sum()),
+            Self::Point { tree, .. } => (tree, self.point_members().map(PointMember::copied).sum()),
             Self::Replace { tree, len, .. } => (tree, *len),
+            Self::Apply { tree, lens, .. } => (tree, lens.iter().sum()),
             Self::Save { tree, outcome, .. } => match outcome {
                 SaveOutcome::Saved { len, .. } => (tree, *len),
                 _ => (tree, 0),
             },
-            Self::Fork { upstream } => (upstream, 0),
+            Self::Fork { upstream, start } => (
+                upstream,
+                start.as_ref().map_or(0, |s| s.take.lens.iter().sum()),
+            ),
         };
         let tree = tree.parse().map_err(|_| Error::Format)?;
         Ok(Some((tree, bytes.saturating_add(STEP_LISTINGS))))
+    }
+
+    /// The group a point is of: its lag is the group's own. Of a point of
+    /// two groups (a rename between them), the group the member joined, the
+    /// last: the step counts in that group's lag alone.
+    pub fn group(&self) -> Option<&str> {
+        match self {
+            Self::Point { groups, .. } => groups.last().map(|g| g.group.as_str()),
+            _ => None,
+        }
     }
 
     /// The write-open this step ends: a save's, whatever its outcome. No
@@ -411,14 +603,18 @@ pub(super) enum SaveOutcome {
 /// A take as decided: how the head moves, and the files and names it leaves
 /// that differ from the tree before it, each file's line map here and its
 /// bytes in the chunk records before it.
+///
+/// `F` is a file as the record holds it: on its object in the receiving
+/// tree ([`agentfs_referee::File`]), as the journal keeps it; or as decided,
+/// on no object yet ([`DecidedFile`]), until [`TakeRecord::numbered`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct TakeRecord {
+pub(super) struct TakeRecord<F = agentfs_referee::File> {
     pub entry: String,
     pub whole: bool,
     /// Audit: the built point the decision read.
     pub decided_at: RecordNo,
     pub head: TakeHead,
-    pub files: Vec<(MergeFileIdentity, Option<agentfs_referee::File>)>,
+    pub files: Vec<(MergeFileIdentity, Option<F>)>,
     pub names: Vec<(MergeFileIdentity, Option<NameHistory>)>,
     pub collisions: Vec<agentfs_referee::Collision>,
     /// Each directory it adds, changes (`Some`) or removes (`None`).
@@ -428,6 +624,91 @@ pub(super) struct TakeRecord {
     /// How many [`Entry::Bytes`] records just before it hold those files'
     /// bytes, in order.
     pub chunks: u64,
+    /// The form of each file it adds or moves whose form is not
+    /// [`Form::LINES`]; skipped when empty, so a take of lines files keeps
+    /// its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<(MergeFileIdentity, Form)>,
+    /// The store's record of each file of an opaque value it leaves (a
+    /// member's length, a file kept whole's name of its store), which the
+    /// value does not hold; skipped when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
+}
+
+/// A file a take leaves, as decided: its value and metadata, on no object.
+/// The tree it lands in gives it one when the take is recorded
+/// ([`TakeRecord::numbered`]): no take reads another tree's object numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DecidedFile {
+    pub value: agentfs_referee::Value,
+    pub meta: Meta,
+}
+
+impl TakeRecord<DecidedFile> {
+    /// The record step `step` appends to a tree whose named files are on
+    /// `held` (each object by its identity's number, as the tree is when the
+    /// take is recorded): a file the tree holds stays on its object; the
+    /// `i`th file it lacks, in `files` order, is on
+    /// `taken_number(Taken::File, step, i)`, new or back after the tree
+    /// ended it (docs/trees.md, "Takes"); a member it lacks (its form in
+    /// `forms` of a group) is on the number `member` mints, in the members'
+    /// range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] past `TAKEN_INDEX` new files or `TAKEN_STEPS`;
+    /// `member`'s.
+    pub fn numbered(
+        self,
+        step: agentfs_referee::EventNumber,
+        held: &Objects,
+        member: &mut dyn FnMut() -> Result<u64>,
+    ) -> Result<TakeRecord> {
+        let mut added = 0;
+        let mut files = Vec::with_capacity(self.files.len());
+        let members: BTreeSet<MergeFileIdentity> = self
+            .forms
+            .iter()
+            .filter(|(_, form)| form.group().is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for (id, file) in self.files {
+            let file = match file {
+                Some(DecidedFile { value, meta }) => {
+                    let object = match held.get(&id.0) {
+                        Some(object) => *object,
+                        None if members.contains(&id) => member()?,
+                        None => {
+                            added += 1;
+                            taken_number(Taken::File, step, added - 1)?
+                        }
+                    };
+                    Some(agentfs_referee::File {
+                        object,
+                        value,
+                        meta,
+                    })
+                }
+                None => None,
+            };
+            files.push((id, file));
+        }
+        Ok(TakeRecord {
+            entry: self.entry,
+            whole: self.whole,
+            decided_at: self.decided_at,
+            head: self.head,
+            files,
+            names: self.names,
+            collisions: self.collisions,
+            dirs: self.dirs,
+            lens: self.lens,
+            chunks: self.chunks,
+            forms: self.forms,
+            kept: self.kept,
+        })
+    }
 }
 
 impl TakeRecord {
@@ -565,11 +846,15 @@ pub(super) struct OpenRecord {
 
 /// What a checkpoint keeps of one tree that history never holds: each
 /// directory's number and times by path (`""` the root), and each file's
-/// times by identity.
+/// times and form by identity.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct TreeLocals {
     pub dirs: BTreeMap<String, (u64, Times)>,
     pub files: BTreeMap<u64, Times>,
+    /// Each file's form by identity, where it is not [`Form::LINES`]:
+    /// history's leaves do not hold it. Skipped when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forms: BTreeMap<u64, Form>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1110,14 +1395,18 @@ impl Journal {
     ///
     /// A failed write whose rollback worked: the error, file as before. A
     /// failed rollback: the error, and [`Journal::unknown`] turns true.
-    pub fn append(&mut self, record: &Record, tail: &[u8]) -> Result<FramePos> {
+    pub fn append(
+        &mut self,
+        record: &Record,
+        tail: &[u8],
+    ) -> std::result::Result<FramePos, RecordError> {
         if self.unknown {
-            return Err(Error::Stopped);
+            return Err(RecordError::Stopped);
         }
         let _timer = Timer::start(Which::JournalAppend);
-        let head = record.head()?;
+        let head = record.head().map_err(io::Error::from)?;
         let bytes = frame_bytes(self.salt, record.seq, self.durability.mark(), &head, tail)
-            .ok_or(Error::TooLarge)?;
+            .ok_or(RecordError::TooLarge)?;
         stages::copied(tail.len() as u64);
         self.roll(record.seq, bytes.len() as u64)?;
         let segment = Arc::clone(&self.current);
@@ -1175,6 +1464,68 @@ mod tests {
     use super::compaction::{Below, CompactionError, JournalCompaction, Sealed};
     use super::*;
 
+    #[test]
+    fn numbered_gives_new_files_their_steps_numbers() {
+        use agentfs_contracts::meta::{Kind, Perm};
+        let meta = Meta {
+            kind: Kind::File,
+            mode: Perm::from_mode(0o644),
+            uid: 1,
+            gid: 1,
+        };
+        let file = |n: u8| DecidedFile {
+            // An empty file's value, as a record's JSON holds it.
+            value: serde_json::from_str(r#"{"lines":{"lines":[],"ancestors":[]}}"#).unwrap(),
+            meta: Meta {
+                uid: n.into(),
+                ..meta
+            },
+        };
+        let decided = TakeRecord {
+            entry: "refs/queue".to_owned(),
+            whole: true,
+            decided_at: RecordNo::new(3),
+            head: TakeHead::Stay,
+            files: vec![
+                (MergeFileIdentity(57), Some(file(1))),
+                (MergeFileIdentity(9), Some(file(2))),
+                (MergeFileIdentity(69), Some(file(3))),
+                (MergeFileIdentity(4), None),
+            ],
+            names: Vec::new(),
+            collisions: Vec::new(),
+            dirs: Vec::new(),
+            lens: vec![0, 0, 0],
+            chunks: 0,
+            forms: Vec::new(),
+            kept: Vec::new(),
+        };
+        // The tree holds identity 9 on its own object 12; 57 and 69 are new
+        // to it, whatever objects their writer's tree has them on.
+        let held: Objects = [(9_u64, 12_u64)].into_iter().collect();
+        let step = agentfs_referee::EventNumber::new(40);
+        let numbered = decided
+            .numbered(step, &held, &mut || unreachable!("no member"))
+            .unwrap();
+        let objects: Vec<Option<u64>> = numbered
+            .files
+            .iter()
+            .map(|(_, f)| f.as_ref().map(|f| f.object))
+            .collect();
+        assert_eq!(
+            objects,
+            [
+                Some(taken_number(Taken::File, step, 0).unwrap()),
+                Some(12),
+                Some(taken_number(Taken::File, step, 1).unwrap()),
+                None,
+            ]
+        );
+        assert_eq!(numbered.files[2].1.as_ref().unwrap().meta.uid, 3);
+        let json = serde_json::to_string(&numbered).unwrap();
+        assert_eq!(serde_json::from_str::<TakeRecord>(&json).unwrap(), numbered);
+    }
+
     fn checkpoint(built: u64) -> Checkpoint {
         checkpoint_with(built, Vec::new())
     }
@@ -1191,6 +1542,8 @@ mod tests {
             page_saved: Vec::new(),
             page_writes: Vec::new(),
             chunks: Vec::new(),
+            point_bytes: Vec::new(),
+            groups: Vec::new(),
             step_heads: BTreeMap::new(),
             carried: Vec::new(),
         }
@@ -1309,6 +1662,27 @@ mod tests {
         past.step_heads
             .insert("refs/heads/root".into(), RecordNo::new(2));
         seal(past, 2).unwrap();
+    }
+
+    /// The compactor's wait is no back door around the receipt: whatever
+    /// built point it names, it waits until every record appended is
+    /// durable, and proves no more than the mark it reached.
+    #[test]
+    fn the_compactors_wait_covers_every_record_appended() {
+        let (_tmp, dir, mut journal) = journal_of(1 << 20);
+        let (record, tail) = call(1, 7, b"x");
+        journal.append(&record, &tail).unwrap();
+        let port = JournalCompaction::new(dir, Arc::clone(journal.durability()), None);
+        port.wait_durable(RecordNo::new(1)).unwrap();
+        for seq in 2..=3 {
+            let (record, tail) = call(seq, 7, b"x");
+            journal.append(&record, &tail).unwrap();
+        }
+        let durable = port.wait_durable(RecordNo::new(1)).unwrap();
+        assert_eq!(journal.durability().mark(), RecordNo::new(3));
+        assert_eq!(durable.through(), RecordNo::new(1));
+        let durable = port.wait_durable(RecordNo::new(9)).unwrap();
+        assert_eq!(durable.through(), RecordNo::new(3));
     }
 
     #[test]
@@ -1430,7 +1804,7 @@ mod tests {
         let record = call(1, 1, b"").0;
         assert!(matches!(
             journal.append(&record, &huge),
-            Err(Error::TooLarge)
+            Err(RecordError::TooLarge)
         ));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(!journal.unknown());
@@ -1493,7 +1867,10 @@ mod tests {
         let second = call(2, 1, b"two");
         journal.append(&second.0, &second.1).unwrap();
         if durable {
-            journal.durability().make_durable(RecordNo::new(2)).unwrap();
+            journal
+                .durability()
+                .make_durable(durable::Recorded::new(RecordNo::new(2)))
+                .unwrap();
         }
         let third = call(3, 1, b"three");
         journal.append(&third.0, &third.1).unwrap();
@@ -1830,7 +2207,7 @@ mod tests {
         v.durability().make_all_durable().unwrap();
         let (appended, mark) = (v.durability().appended(), v.durability().mark());
         assert_eq!(mark, appended);
-        drop(v.close_begin(h).unwrap());
+        drop(v.release(h).unwrap());
         assert_eq!(v.durability().appended(), appended.next());
         assert_eq!(v.durability().mark(), mark, "an fsync at the close's start");
         drop(v);

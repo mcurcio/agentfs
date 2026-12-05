@@ -27,8 +27,9 @@ use super::{AttrChanges, Result};
 
 /// The start of the untracked entries' inodes, `[1 << 62, 1 << 63)`. Tracked
 /// inodes are outside it: a file's or link's object and a directory's number,
-/// plus 2, are below it, and a directory a take adds has bit 63 set
-/// (`taken_dir_number`); the view refuses any that is not (`tracked_inode`).
+/// plus 2, are below it, and a directory or file a take adds has bit 63 set
+/// (`taken_number`: a file bit 62 too, its step's number below bit 61); the
+/// view refuses any that is not (`tracked_inode`).
 pub(super) const UNTRACKED: u64 = 1 << 62;
 
 /// Whether `ino` is an untracked entry's.
@@ -177,19 +178,6 @@ impl Untracked {
     /// Whether the area has an entry at `path`.
     pub(super) fn exists(&self, path: &str) -> Result<bool> {
         Ok(self.area.stat(path).map_err(io)?.is_some())
-    }
-
-    /// Whether a directory above `path`, other than the root, holds `.git`.
-    pub(super) fn inside_repository(&self, path: &str) -> Result<bool> {
-        let mut end = 0;
-        let parts: Vec<&str> = path.split('/').collect();
-        for (i, part) in parts.iter().enumerate().take(parts.len().saturating_sub(1)) {
-            end += part.len() + usize::from(i > 0);
-            if self.exists(&format!("{}/.git", &path[..end]))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// The attributes of an untracked inode: through its open descriptor
@@ -615,9 +603,18 @@ impl Untracked {
         }
     }
 
+    /// A rename the engine made in the area (a member's): the inode at
+    /// `from` is now at `to`, and one `to` replaced is gone.
+    pub(super) fn renamed(&self, from: &str, to: &str) {
+        if from != to {
+            self.forget(to);
+        }
+        self.moved(from, to);
+    }
+
     /// The entry at `path` is gone: no inode has that path, and one left
     /// with none is forgotten.
-    fn forget(&self, path: &str) {
+    pub(super) fn forget(&self, path: &str) {
         let mut inodes = self.inodes();
         let mut gone = Vec::new();
         for (n, (file, paths)) in &mut inodes.entries {

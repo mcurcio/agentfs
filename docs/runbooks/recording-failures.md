@@ -8,7 +8,7 @@ usual cause is a state area that is full or cannot be written.
 
 Sections 1 to 4 are the recording engine's, on recording state areas, which no launcher runs any more ([moving.md](moving.md) moves the CSI volumes
 an older driver made); their `kubectl` lines apply to no volume today.
-Sections 5 to 9 are the tree views', which the sidecar, the Docker
+Sections 5 to 11 are the tree views', which the sidecar, the Docker
 examples, `agentfs mount` and the CSI driver run ([trees](../trees.md)); there `$STATE` is the volume's state area (the
 sidecar's and Docker's `/data/state`).
 
@@ -36,6 +36,8 @@ kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- agentfs --state "$STAT
 | `agentfs mount` exits 75 or 1 at start, or does not exit after SIGTERM | the mount's stderr | [7](#7-a-tree-mount-that-will-not-start-or-stop) |
 | `tree HistoryUnverified: step=<n> ...`, `tree HistoryEvidenceNotWritten`, `tree HistoryNotesUnreadable` or `tree HistoryVerifyFailed`; gauge `agentfs.history.unverified` above 0; alert `AgentfsHistoryUnverified` | a tree actor's stderr; telemetry | [8](#8-a-save-history-could-not-check) |
 | `tree SaveFailed: tree=<t> ... it stays pending`, or a tree view's metrics with `failed_saves` rising or `pending_saves` above 0 and `oldest_pending_save_ns` growing | a tree actor's stderr; `--metrics-output` | [9](#9-a-tree-views-save-has-not-landed) |
+| `tree PointFailed: tree=<t> group=<g>: <error>` (a member call failed with `EIO`), `tree StopFailed: ...` at a stop, `tree Unadopted: tree=<t> path=<p>: a name of group <g> that is not adopted ...` at an open, or a workload's SQLite call that does not return while other files' calls do | a tree actor's stderr; the workload | [11](#11-a-database-groups-point-or-adoption) |
+| `tree TakeFailed: tree=<t> entry=<ref>: <error>; its entry stays queued`; gauge `agentfs.takes.failing` above 0 or the metrics file's `failing_takes`; alert `AgentfsTakeFailing`; `tree DrainLeft: tree=<t> entry=<e>: <error>; it stays queued and is decided again at the next start` at a stop | a tree actor's stderr; telemetry; `--metrics-output` | [10](#10-a-tree-views-take-keeps-failing) |
 
 The `<error>` says what failed: `No space left on device` (`ENOSPC`),
 `Disk quota exceeded`, `Read-only file system` (`EROFS`), `Permission
@@ -295,11 +297,10 @@ volume is released. It waits while:
   state area's disk): the drain asks again at the stop, and the next mount's
   reconcile ends it. Fix the disk, or let the grace period end the process.
 - **a queue holds an entry.** An entry is taken only once history is built
-  behind it, so a failing builder holds the release: the volume stays
-  `Draining`, recording goes on, and the builder's alarm says why
-  ([6](#6-a-tree-volumes-history-is-not-built)). Fix the cause, or let the
-  grace period end the process: nothing recorded is lost, and the next mount
-  builds it.
+  behind it, so a slow builder holds the release until it has built the
+  entry. A take that fails, a failed builder's included, does not hold it: the
+  release leaves that tree's entries queued and names each, `tree DrainLeft`
+  ([10](#10-a-tree-views-take-keeps-failing)).
 - **a save is pending.** A view lands the saves its save worker holds before
   its client's end is recorded, so a hung save worker holds the stop
   ([9](#9-a-tree-views-save-has-not-landed)). Let the grace period end the
@@ -417,11 +418,120 @@ print(m["pending_saves"], m["oldest_pending_save_ns"] / 1e9, m["failed_saves"])'
   closes every open it finds there, a pending save's included. `ci/e2e-tree-pending-saves.sh` checks a failed, a
   panicked and a killed decision on a failpoints build.
 
+## 10. A tree view's take keeps failing
+
+A fork's changes reach its upstream, and the upstream's reach the fork, by
+queue takes ([trees](../trees.md#takes)). A take that fails leaves its entry
+queued and is tried again at each built event. Every later entry of that tree
+waits behind it, so later changes of the fork do not land. A stop does not wait
+for that tree: the volume is released with its entries queued, and stderr names
+each, `tree DrainLeft: tree=<t> entry=<e>: <error>; it stays queued and is
+decided again at the next start`. Recording is not affected: every save is
+still on record in the fork.
+
+stderr names the entry once, when it starts failing:
+`tree TakeFailed: tree=<t> entry=refs/queue/<t>/<n>: <error>; its entry stays
+queued`. The metrics file and the telemetry count it:
+
+```sh
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1]))
+print(m["failing_takes"], m["failed_takes"], m["queued"])' "$METRICS"
+```
+
+`failing_takes` is the trees with a failing entry; `failed_takes` rises at every
+attempt. A take that later lands, or an entry that leaves its queue (its fork
+dropped), clears it.
+
+1. Read the error. A full or failing state area is
+   [1](#1-the-state-area-is-full-or-unwritable); fix that and the next built
+   event takes the entry.
+2. Any other error is a bug of the release (`take of <ref> does not apply to
+   its tree`, `not a tree state area (or unsupported format)`): keep the state
+   area as it is (`cp -a "$STATE" "$STATE.saved"`), stderr and the metrics
+   file, and report them.
+3. Restart the mount with a release that fixes it. A restart decides the
+   entry again from history, as the next start after a stop that left it does;
+   nothing of the failed attempts was recorded.
+   Never remove a queue entry or edit the journal by hand: the entry is the
+   fork's change, and history holds it either way.
+
+## 11. A database group's point or adoption
+
+A database group ([members and points](../trees.md#members-and-points)) is
+recorded at its points: each copies the group's members from the untracked
+area into the journal, then its step. These things can go wrong.
+
+**`tree PointFailed: tree=<t> group=<g>: <error>`.** A point's copy or step
+failed: the call that made it failed with `EIO`, no step was recorded, its
+copied batches are never read, and the group's next point copies every
+member whole. Nothing the workload wrote is lost from the untracked area;
+what is missing is the point. A full or unwritable state area is
+[1](#1-the-state-area-is-full-or-unwritable): fix it and the group's next
+point (its next commit, or the last close) records the lot. Said at an open
+with `recovery`, it is one group's recovery point; the open went on and the
+group's next point covers it. Any other error is a bug of the release: keep
+the state area (`cp -a "$STATE" "$STATE.saved"`) and stderr, and report them.
+
+**`tree StopFailed: ...`.** A group's point at the stop failed, so the stop
+wrote no `clean-stop` mark. The next open makes every group's recovery
+point, a copy of every member whole, before it serves anything: nothing to
+do unless that point fails too (above).
+
+**`tree Unadopted: tree=<t> path=<p>: a name of group <g> that is not
+adopted ...`.** A file sits at a name of a group that was never adopted: an
+`x.db` left untracked by an older rule (`*.db -agentfs`), or put in the
+untracked area by hand. While it is there the group cannot be adopted: its
+new names (`x.db-journal`, `x.db-wal`) are made as untracked files and are
+not recorded. To record the database, adopt it whole: stop the workload's
+use of it, move every file of the group out of the mount and back in (with
+`mv` across the mount's boundary, which copies), then restart the workload.
+
+```sh
+mkdir /tmp/x && mv /mount/dir/x.db* /tmp/x/ && rm -f /tmp/x/x.db-shm
+for f in /tmp/x/x.db-*; do [ -e "$f" ] && mv "$f" /mount/dir/; done
+mv /tmp/x/x.db /mount/dir/
+```
+
+The first file moved back in adopts the group; the next open says nothing
+for it, and its first point holds every member. Move the database's
+journals back before the database itself when a `-journal` or `-wal` is
+among them, so no point between the moves holds the database without it.
+
+**`tree TakeAreaFailed: tree=<t> path=<p>: <error>`.** A take recorded a
+group's landing or sync but could not place a member in the untracked area
+(a full or unwritable state area is [1](#1-the-state-area-is-full-or-unwritable)).
+The take is in history; the area holds what it held, and the group's next
+point records that. To put the taken group in place, restore it from the
+take's commit ([runbook](recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume)).
+**`tree TakeRelaid: tree=<t> group=<g>`** at an open is not a failure: the
+stop came while a take placed the group's members, and the open laid the
+group out from history before serving anything.
+
+**A `tree-group` worker that does not answer.** Each group's member calls run
+on one thread, `tree-group`, in order. A workload's SQLite call that hangs
+while other files' calls answer is waiting at its group: for the point's
+copy (at most the bytes written since the last point; the whole database at
+a first point or after a failed copy), or for the group's lag
+([6](#6-a-tree-volumes-history-is-not-built)). Linux holds the directory's
+lock through a create, rename or unlink in it, so other files' creates,
+renames, unlinks and first lookups in that directory wait with it; a
+database in a directory of its own keeps them out of it. Check whether
+history builds ([6](#6-a-tree-volumes-history-is-not-built)) and whether
+the state area is full ([1](#1-the-state-area-is-full-or-unwritable)). A
+worker stuck with neither is a bug: keep the state area and the threads'
+stacks (`cat /proc/<pid>/task/*/stack`, or `gdb -p <pid> -batch -ex 'thread
+apply all bt'`), then restart the mount; the open after makes each group's
+recovery point.
+
 ## Verify
 
 - `RecordFailed`, `CommitFailed` and `RepackFailed` alarms have stopped,
   and the alerts resolved.
+- A tree view's `failing_takes` is 0 and `queued` drains to 0.
 - `agentfs status` shows the backlog draining, and `head:` moves.
 - `git log` shows the paths named by the alarms.
 - A tree view's metrics show `pending_saves` 0, and history has the file
   each `tree SaveFailed` named.
+- No `tree PointFailed` since the fix, and the group's latest `Point by`
+  commit is newer than the failure; an open says no `tree Unadopted` for a
+  group you adopted.

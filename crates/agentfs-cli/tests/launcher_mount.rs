@@ -123,14 +123,28 @@ impl Volume {
         out.status.success().then(|| text(&out.stdout))
     }
 
+    /// SIGKILL to `mount`, reaped, and returns once the volume's lease is
+    /// free: the mount's tree Git children share the lease and die of their
+    /// parent-death signal after it (`agentfs_os::inherited_lock`), so a
+    /// restart as soon as it is reaped could find the lease held. Taking
+    /// it, blocking, is the event that every holder is gone
+    /// (`TreeStateArea::wait_for_lease`). Every kill of a mount here ends
+    /// through this.
+    fn kill(&self, mount: &mut Running) {
+        mount.child.kill().unwrap();
+        mount.child.wait().unwrap();
+        agentfs_engine::state_area::TreeStateArea::at(&self.p("state"))
+            .wait_for_lease()
+            .unwrap();
+    }
+
     /// A stale mount at the root: a mount killed with SIGKILL after it
     /// saved `before`.
     fn stale(&self) {
         let mut mount = self.spawn(&[]);
         mount.wait_for("mounted volume t");
         std::fs::write(self.root().join("before"), "kept\n").unwrap();
-        mount.child.kill().unwrap();
-        mount.child.wait().unwrap();
+        self.kill(&mut mount);
         assert_eq!(self.probe(&["--allow-stale"]), Some(0), "stale is allowed");
         assert_eq!(self.probe(&[]), Some(1), "a stale mount is not live");
     }
@@ -199,7 +213,7 @@ fn a_command_runs_in_the_mount() {
 
 /// (b) A remote and a patch source in the operator settings: the remote
 /// logged as mirrored with its failures only logged (`alarms`), the patch
-/// source as not built, and the view records anyway.
+/// source built (its failed fetch logged), and the view records anyway.
 #[test]
 #[ignore = "needs root and /dev/fuse: ci/fuse-tests.sh"]
 fn not_built_settings_are_logged_and_the_view_records() {
@@ -223,10 +237,10 @@ fn not_built_settings_are_logged_and_the_view_records() {
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(err.contains("not built: remote.o.url (alarms)"), "{err}");
-    assert!(
-        err.contains("not built: agentfs.patchremote (patches)"),
-        "{err}"
-    );
+    // The patch source is built: its fetch from the unreachable remote is
+    // logged and the boot goes on.
+    assert!(!err.contains("not built: agentfs.patchremote"), "{err}");
+    assert!(err.contains("tree PatchFetchFailed: remote=o"), "{err}");
     assert_eq!(v.history("c").as_deref(), Some("c\n"));
 }
 
@@ -354,11 +368,17 @@ fn refuse_and_hold_leave_a_stale_mount_alone() {
 fn a_stop_is_sent_on_to_the_command() {
     let Some(v) = Volume::new() else { return };
     let root = v.root().display().to_string();
+    // `the command is up` only once the background child has exec'd
+    // `sleep`: a TERM that reached it while it was still the shell's fork
+    // would be lost, leaving `sleep` in the mount and the view busy. A line
+    // no path holds: a temporary directory's name can hold `up`.
     let script = format!(
-        "cd {root}; trap 'kill $! 2>/dev/null; exit 7' TERM; sleep 1000 & echo up >&2; wait"
+        "cd {root}; trap 'kill $! 2>/dev/null; exit 7' TERM; sleep 1000 & \
+         until read c </proc/$!/comm && [ \"$c\" = sleep ]; do :; done; \
+         echo 'the command is up' >&2; wait"
     );
     let mut mount = v.spawn(&["--", "sh", "-c", &script]);
-    mount.wait_for("up");
+    mount.wait_for("the command is up");
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&mount.child),
         rustix::process::Signal::TERM,
@@ -413,8 +433,7 @@ fn recover_never_stacks_a_new_fork_over_a_crashed_one() {
     let fork_arg = fork.to_str().unwrap();
     let mut mount = v.spawn(&["--fork-mount", fork_arg]);
     mount.wait_for("mounted volume t");
-    mount.child.kill().unwrap();
-    mount.child.wait().unwrap();
+    v.kill(&mut mount);
     let out = v.mount(&["--fork-mount", fork_arg, "--on-stale-mount", "recover"]);
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
@@ -463,12 +482,13 @@ fn requests_are_measured_by_op_at_the_fuse_edge() {
             .sum();
         assert_eq!(bucketed, count, "{op}: {op_figure}");
     }
-    // One wait per hold; the snapshot is read inside a hold, so that one
-    // hold's wait is counted and the hold itself not yet.
+    // One wait per hold. The snapshot is read inside a hold: that hold's
+    // wait is counted and the hold itself not yet, and every other hold,
+    // whichever thread made it, was counted before its lock was let go.
     let waits = stages["lock_wait"]["count"].as_u64().unwrap();
     let holds = stages["actor_lock"]["count"].as_u64().unwrap();
     assert!(
-        holds > 0 && waits - holds <= 1,
+        holds > 0 && waits.checked_sub(holds) == Some(1),
         "{waits} waits, {holds} holds"
     );
     assert!(stages["lock_hold"]["close"]["count"].as_u64().unwrap() > 0);

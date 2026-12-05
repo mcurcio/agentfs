@@ -3,29 +3,15 @@
 //! `mount`, `run` and `serve-history` serve the control socket
 //! ([`crate::control`]); [`handler`] answers its requests:
 //!
-//! - **push**: [`ServiceHandle::push_now`] commits everything recorded
-//!   (but a restore still running), wakes each chosen remote's push loop
+//! - **push**: [`ServiceHandle::push_now`] commits everything recorded,
+//!   wakes each chosen remote's push loop
 //!   past its interval or backoff, and waits up to the request's timeout
 //!   (clamped to [`MIN_TIMEOUT`]..=[`MAX_TIMEOUT`]). The reply carries the
 //!   lines `agentfs push` prints, rendered by the daemon so both modes
 //!   print the same. Misconfigured remotes are reported, never pushed.
-//! - **restore and revert**: served by a mount, through itself, and by
-//!   `serve-history`, into the backing tree with its fronts' help
-//!   ([`crate::recovery`]); `run` answers `busy` with the reason, so the
-//!   exit status stays 75 as when it held the lock without a socket.
-//!
 //! - **receive_fork**: a fork of this local-only volume publishes into its
 //!   history through the daemon that holds its lock
 //!   ([`crate::fork_cmd::serve_receive`], F8 S3).
-//! - **apply**: `agentfs patch apply` while a daemon holds the volume
-//!   ([`crate::patch_cmd::serve_apply`], bead agentfs-mia.5): a running
-//!   daemon always counts as attached, so the queue is judged and the
-//!   integrator notified, and nothing lands until the next mount.
-//!
-//! - **judge**: a push arrived at `agentfs serve-git`
-//!   ([`crate::patch_cmd::serve_judge`], bead agentfs-mia.9): the queue is
-//!   judged and the integrator notified, as for an apply; nothing lands.
-//!
 //! - **checkpoint**: `agentfs checkpoint` while a daemon holds the volume
 //!   ([`crate::checkpoint_cmd::serve`], bead agentfs-mia.6): the service's
 //!   commit loop cuts it ([`ServiceHandle::checkpoint`]).
@@ -47,8 +33,7 @@ use agentfs_core::service::{PushNowError, PushNowReport, RemoteResult, ServiceHa
 use agentfs_core::volume::StateDir;
 
 use crate::control::{self, ClientError, Op, PushReply, RemoteReply, Reply, Request};
-pub use crate::patch_cmd::Applier;
-use crate::{EXIT_LOCKED, describe, recovery};
+use crate::{EXIT_LOCKED, describe};
 
 /// The shortest and longest wait a push request may ask for.
 pub const MIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -60,38 +45,18 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// they stop.
 pub const CONTROL_GRACE: Duration = Duration::from_secs(5);
 
-/// What a daemon does with restores and reverts.
-pub enum Restores {
-    /// The history service writes the backing tree, calling its fronts.
-    ServeFronts(Box<recovery::ServiceDaemon>),
-    /// Answered `busy` with this message.
-    Refuse(&'static str),
-}
-
-/// `agentfs run`'s answer to a restore.
-pub const RUN_SERVES_NO_RESTORES: &str = "`agentfs run` holds the state area and serves no \
-     restores; stop it, then retry";
-
 /// The control socket's handler for a daemon of the state area `state`
 /// whose service is `service`. `misconfigured` lists the remotes the
-/// settings refused, with why; `applier` is what an apply is judged with.
+/// settings refused, with why.
 pub fn handler(
     state: StateDir,
     service: ServiceHandle,
     misconfigured: Vec<(String, String)>,
-    restores: Restores,
-    applier: Applier,
 ) -> control::Handler {
     Arc::new(move |request: Request, peer| match request.op {
         Op::Push => serve_push(&service, &misconfigured, &request),
         Op::ReceiveFork => crate::fork_cmd::serve_receive(&state, &request),
-        Op::Apply => crate::patch_cmd::serve_apply(&state, &applier, &request),
-        Op::Judge => crate::patch_cmd::serve_judge(&state, &applier),
         Op::Checkpoint => crate::checkpoint_cmd::serve(&service, &request, peer),
-        Op::Restore | Op::Revert => match &restores {
-            Restores::ServeFronts(daemon) => daemon.serve(request, peer),
-            Restores::Refuse(message) => Reply::Busy((*message).to_owned()),
-        },
     })
 }
 
@@ -271,11 +236,7 @@ pub fn client(state: &StateDir, remotes: &[String], timeout: Duration) -> Option
             eprintln!("error: {message}");
             ExitCode::from(EXIT_LOCKED)
         }
-        Reply::Ok(_)
-        | Reply::Received { .. }
-        | Reply::Attached { .. }
-        | Reply::Judged { .. }
-        | Reply::Checkpoint { .. } => {
+        Reply::Received { .. } | Reply::Checkpoint { .. } => {
             eprintln!("push failed: the daemon answered another request's reply");
             ExitCode::FAILURE
         }

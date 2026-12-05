@@ -535,158 +535,53 @@ fn gauge_last(collector: &Collector, name: &str) -> Option<i64> {
     last
 }
 
-/// A patch on `parent` in the volume's own repository, queued as `n`.
-fn queue_patch(git: &std::path::Path, n: u64, parent: git2::Oid, path: &str, content: &str) {
-    let repo = git2::Repository::open_bare(git).unwrap();
-    let parent = repo.find_commit(parent).unwrap();
-    let mut index = git2::Index::new().unwrap();
-    index.read_tree(&parent.tree().unwrap()).unwrap();
-    let blob = repo.blob(content.as_bytes()).unwrap();
-    index
-        .add(&git2::IndexEntry {
-            ctime: git2::IndexTime::new(0, 0),
-            mtime: git2::IndexTime::new(0, 0),
-            dev: 0,
-            ino: 0,
-            mode: 0o100644,
-            uid: 0,
-            gid: 0,
-            file_size: 0,
-            id: blob,
-            flags: 0,
-            flags_extended: 0,
-            path: path.as_bytes().to_vec(),
-        })
-        .unwrap();
-    let tree = repo.find_tree(index.write_tree_to(&repo).unwrap()).unwrap();
-    let sig = git2::Signature::now("Ada", "ada@example.com").unwrap();
-    let oid = repo
-        .commit(None, &sig, &sig, &format!("patch {n}"), &tree, &[&parent])
-        .unwrap();
-    repo.reference(
-        &format!("refs/agentfs/demo/inbox/{n:010}"),
-        oid,
-        true,
-        "test",
-    )
-    .unwrap();
-}
-
+/// The patch queue's gauges on a tree volume: a host's boot run holds a
+/// conflicting patch and lands the next, logs `tree PatchHeld`, and the
+/// serving host exports `agentfs.patch.queue_depth` 0, `agentfs.patch.held`
+/// 1 and `agentfs.patch.blocked` 0 as that run left them. No FUSE: the host
+/// opens no view.
 #[test]
-fn a_held_patch_exports_gauges_span_and_alarm() {
+fn a_held_patch_exports_gauges_on_a_tree_volume() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    use crate::cli_patch::{AGENT, Setup};
+    use crate::cli_restore::A0;
     let collector = Collector::start();
-    let v = Volume::new();
-    let git = v.dir.path().join("state/git");
-    fs::write(v.tree().join("a.txt"), "a0\n").unwrap();
-    fs::write(v.tree().join("b.txt"), "b0\n").unwrap();
-    let out = v.run(&["record", "a.txt", "b.txt"], &[]);
+    let (s, _) = Setup::new(&[("a", A0), ("a", AGENT)]);
+    let out = s.submit(&[], &[("a", "a1\na2\na3\nP4\n")]);
     assert!(out.status.success(), "{}", stderr(&out));
-    let base = git2::Repository::open_bare(&git)
-        .unwrap()
-        .refname_to_id("refs/heads/agentfs/demo")
+    let out = s.submit(&[], &[("b", "b\n")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let child =
+        s.v.command()
+            .args(["host", "--launcher", "csi", "--volume", "notes"])
+            .env("AGENTFS_REPLICA", "test-0")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint())
+            .env("OTEL_METRIC_EXPORT_INTERVAL", "100")
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+    let mut hello = String::new();
+    BufReader::new(ours.try_clone().unwrap())
+        .read_line(&mut hello)
         .unwrap();
-    queue_patch(&git, 1, base, "a.txt", "a1\n");
-    queue_patch(&git, 2, base, "b.txt", "b-from-iac\n");
-    queue_patch(&git, 3, base, "c.txt", "c\n");
-    fs::write(v.tree().join("b.txt"), "b-from-workload\n").unwrap();
-    let out = v.run(&["record", "b.txt"], &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
-
-    let out = v.run(
-        &["patch", "apply", "--no-fetch"],
-        &[("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.endpoint())],
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(stderr(&out).contains("alarm: "), "{}", stderr(&out));
-
-    assert_eq!(gauge_last(&collector, "agentfs.patch.queue_depth"), Some(1));
-    assert_eq!(gauge_last(&collector, "agentfs.patch.held"), Some(1));
+    assert!(hello.contains("\"volume\":\"notes\""), "{hello}");
+    wait_until("the patch gauges", || {
+        gauge_last(&collector, "agentfs.patch.held") == Some(1)
+    });
+    assert_eq!(gauge_last(&collector, "agentfs.patch.queue_depth"), Some(0));
     assert_eq!(gauge_last(&collector, "agentfs.patch.blocked"), Some(0));
-
-    let mut patches = Vec::new();
-    for body in collector.bodies("/v1/traces") {
-        let request = ExportTraceServiceRequest::decode(&body[..]).unwrap();
-        for rs in request.resource_spans {
-            for ss in rs.scope_spans {
-                patches.extend(ss.spans.into_iter().filter(|s| s.name == "agentfs.patch"));
-            }
-        }
-    }
-    let outcomes: Vec<Option<String>> = patches
-        .iter()
-        .map(|s| string_attr(&s.attributes, "agentfs.patch.outcome"))
-        .collect();
-    assert_eq!(
-        outcomes,
-        [
-            Some("applied".to_owned()),
-            Some("held".to_owned()),
-            Some("applied".to_owned())
-        ]
-    );
-    assert_eq!(
-        string_attr(&patches[1].attributes, "agentfs.patch.reason").as_deref(),
-        Some("conflict")
-    );
-
-    let mut logs = Vec::new();
-    for body in collector.bodies("/v1/logs") {
-        let request = ExportLogsServiceRequest::decode(&body[..]).unwrap();
-        for rl in request.resource_logs {
-            for sl in rl.scope_logs {
-                logs.extend(sl.log_records);
-            }
-        }
-    }
-    let held = logs
-        .iter()
-        .find(|r| r.event_name == "agentfs.patch_held")
-        .unwrap_or_else(|| panic!("no patch_held log: {logs:?}"));
-    assert_eq!(
-        string_attr(&held.attributes, "agentfs.patch.reason").as_deref(),
-        Some("conflict")
-    );
-    assert_eq!(
-        string_attr(&held.attributes, "agentfs.patch.verdict").as_deref(),
-        Some("held")
-    );
-    assert!(
-        !logs.iter().any(|r| r.event_name == "agentfs.patch_blocked"),
-        "a held patch does not block"
-    );
-    assert!(
-        !logs.iter().any(|r| r.event_name == "agentfs.patch_applied"),
-        "applied is not an alarm"
-    );
-}
-
-/// A patch phase that cannot run at all reads as blocked on the gauge,
-/// not as the previous run's state.
-#[test]
-fn a_queue_that_cannot_run_sets_the_blocked_gauge() {
-    let collector = Collector::start();
-    let v = Volume::new();
-    fs::write(v.tree().join("a.txt"), "a0\n").unwrap();
-    let out = v.run(&["record", "a.txt"], &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let out = v.run(&["patch", "apply", "--no-fetch"], &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    // The status ref cannot be written (a ref sits beneath its name; a
-    // lock file the open would remove as a crash's): the run fails as a
-    // whole.
-    let repo = git2::Repository::open_bare(v.dir.path().join("state/git")).unwrap();
-    let head = repo.refname_to_id("refs/heads/agentfs/demo").unwrap();
-    if let Ok(mut r) = repo.find_reference("refs/agentfs/demo/status") {
-        r.delete().unwrap();
-    }
-    repo.reference("refs/agentfs/demo/status/x", head, true, "block")
-        .unwrap();
-    let out = v.run(
-        &["patch", "apply", "--no-fetch"],
-        &[("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.endpoint())],
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert_eq!(gauge_last(&collector, "agentfs.patch.blocked"), Some(1));
+    drop(ours);
+    let out = child.wait_with_output().unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("tree PatchHeld: patch=0000000001"), "{err}");
+    assert!(err.contains("patch 0000000002 landed at"), "{err}");
 }
 
 /// Every value of gauge `name`, in the order the collector got them.
@@ -915,7 +810,6 @@ fn the_fronts_gauge_and_a_fronts_round_trip_are_exported() {
                 instance: u64::from(std::process::id()) << 16 | u64::from(lease.slot()),
                 pid: std::process::id(),
                 version: "test".into(),
-                views: Vec::new(),
             },
             Arc::new(NullSink),
             Telemetry::noop(),

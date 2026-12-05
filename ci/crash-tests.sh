@@ -5,9 +5,8 @@
 # - crates/agentfs-core/tests/crash_points.rs: every recording-engine
 #   failpoint, killed and failed, against the crash oracle (no FUSE, no
 #   root);
-# - crates/agentfs-cli/tests/crash_daemon.rs: `record`, `push`, `run`,
-#   `serve-history` with fronts and `patch apply`, killed (no FUSE, no
-#   root).
+# - crates/agentfs-cli/tests/crash_daemon.rs: `record`, `push`, `run` and
+#   `serve-history` with fronts, killed (no FUSE, no root).
 #
 # The tree engine's kill tests are its `it` program's (agentfs-engine's
 # tests/it/tree_actor.rs), run by the test job's all-features leg; the kill

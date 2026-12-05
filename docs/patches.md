@@ -1,272 +1,239 @@
 # Patches
 
 Change a volume's files from outside it: queue a patch, and the volume's
-next start applies it before the workload sees the tree. Producers are iac,
-an operator or CI. The patch queue is the recording engine's, on recording
-state areas, which no launcher runs any more. Tree volumes, which the
-sidecar, the Docker examples, the CLI's `agentfs init` and `agentfs mount`,
-and the CSI driver ([csi.md](csi.md)) run, do not apply patches yet: a configured patch source (`agentfs.patchRemote` or any other
-`agentfs.patch*` key) is logged at every boot as not built and counted by
-the `agentfs.not_built` gauge ([tree views](trees.md#operator-settings)),
-and the patch commands refuse a tree volume. This page is what the patch queue does and what it
-promises. The procedures for when it blocks are in the runbook
+next start lands it before any view serves the tree. Producers are iac, an
+operator or CI. A patch is landed like a fork's change: the workload's
+edits to the same files are kept unless they touch the same lines. This
+page is what the patch queue does and what it promises. The procedures for
+when it holds or stops are in the runbook
 [the patch queue](runbooks/patch-queue.md); every key is in the
 [configuration reference](configuration.md).
 
 ```sh
 # In the producer's git repository (its remote and credentials are used):
 agentfs patch submit --volume demo --put config/app.yaml=./app.yaml -m "Raise the limit"
-agentfs patch submit --volume demo HEAD          # a commit whose parent is on agentfs/demo
+agentfs patch submit --volume demo HEAD          # a commit in the volume's layout
 
-# On a recording volume (STATE and BACKING its state area and backing tree):
-agentfs --state "$STATE" status                  # patches:   last applied 3, 0 queued, ok (from origin)
-agentfs --state "$STATE" patch status            # the queue, a block and why
-agentfs --state "$STATE" --root "$BACKING" patch apply   # with the volume stopped
+# On the volume (STATE its state area):
+agentfs --state "$STATE" patch status            # the queue as the last run left it
+agentfs --state "$STATE" patch apply             # with the volume stopped
 ```
 
 ## What a patch is
 
-A patch is a branch: a line of one or more commits, each with exactly one
-parent, on a **base**. The base is the merge base of the patch's tip and
-the volume's branch head, so it is the head or any ancestor of it. A
-one-commit patch is a branch of one, whose base is its parent.
+A patch is one commit in the volume's layout (`files/<aa>/<bb>/<path>`, as
+history keeps a file; [trees](trees.md)) whose one parent is a commit of
+the root's line: the head it was written against. The producer pushes it
+to `refs/agentfs/<volume>/v0/inbox/<n>` on the volume's patch remote. `<n>`
+is ten zero-padded digits from `0000000001`. Any other name under `inbox/`
+is left out. A patch may change at most 4096 paths, only files and
+symbolic links under `files/` and directories under `dirs/`; modes and
+owners come from the parent.
 
-The producer pushes the tip to `refs/agentfs/<volume>/inbox/<n>` on the
-volume's patch remote. `<n>` is ten zero-padded digits from `0000000001`.
-Any other name under `inbox/` is ignored and reported. A patch may change
-at most 4096 paths from base to tip, and only regular files and symlinks.
+The volume fetches its inbox into `<state>/inbox.git`, a bare repository
+that shares `history.git`'s objects and never writes it. A producer can
+also push there directly, through
+[`agentfs serve-git`](#serving-the-queue-over-git).
 
 ## Submitting
 
 `agentfs patch submit` runs in the producer's own git repository and
 drives the producer's `git`, so its remote, credential helpers and SSH
-setup apply. Plain git works too. The command:
+setup apply. Plain git works too: push a commit in the layout to the next
+inbox number. The command:
 
-1. lists the branch, `inbox/*` and `applied/*` on the remote;
-2. fetches the head (`--depth` for shallow producers);
-3. takes either a given tip whose commits since the merge base are a line
-   of single-parent commits (a merge commit is refused), or builds one
-   commit on the remote head from `--put PATH=FILE` and `--delete PATH`,
-   with `-m` and `--author`. `--barrier` marks a built patch with the
-   trailer `Agentfs-Barrier: yes`, and a given tip must carry it;
-4. takes the number one past the highest inbox or applied number listed;
-5. pushes with `git push --force-with-lease=<ref>: <oid>:<ref>`, which
-   creates the ref only if it does not exist. A submitter that loses a
-   race lists again and tries the next number (`--attempts`, default 10).
+1. fetches the root's head as the remote holds it,
+   `refs/agentfs/<volume>/v0/root` (or takes `--on REV`);
+2. lists `inbox/*` on the remote;
+3. builds one commit on that head from `--put PATH=FILE` and
+   `--delete PATH` (`-m` the message, the producer's git identity the
+   author), or takes a given commit `TIP` and squashes it onto its merge
+   base with the head, keeping its author and message. `--barrier` adds
+   the trailer `Agentfs-Barrier: yes`. A path history keys (a database
+   group's member) is refused;
+4. pushes to the number one past the highest listed with
+   `git push --force-with-lease=<ref>:`, which creates the ref only if it
+   does not exist. A submitter that loses a race tries the next number, up
+   to 10 times;
+5. prints `queued <n>`.
 
-A commit that is already queued or applied is refused before anything is
-pushed. Two submits at once can both pass that check, and the duplicate
-rule below then guarantees the change lands once.
-
-To fix a queued patch, `--replace N` swaps it (leased on the oid listed)
-and `--skip N` replaces it with an empty commit on the head, so the queue
-moves on. Both also fill a **gap**: a number below the highest listed that
-the remote has neither as `inbox/N` nor as `applied/N`. Both refuse a
-number the volume has already applied. Applied refs reach the remote
-before inbox refs are deleted there, so the highest number listed never
-goes down and a number is never reused.
+To fix a queued patch, `--replace N` pushes the new commit over `inbox/N`
+and `--skip N` replaces it with an empty commit, so the queue moves on.
+Both are leased on the commit the remote listed, and both also fill a
+**gap**, a number below the highest listed that the remote does not have.
 
 ## When it runs
 
 Patches land only at a start with nothing attached. They never land while
-a workload may be using the volume (see
-[guarantees](guarantees.md)).
+a view serves the volume (see [guarantees](guarantees.md)).
 
-- **At the history service's start**, after journal replay and before it listens to fronts. `agentfs run` does
-  not run the queue.
-- **`agentfs patch apply`** with the volume stopped does the same. It
-  takes the operator's word that nothing is attached.
-- **While a daemon holds the volume**, `agentfs patch apply` asks it over
-  the control socket to judge the queue. Nothing lands, and the command
-  answers "workload attached; lands at next mount" (exit 75). With no
-  daemon it takes the state lock and runs the queue (exit 1 when blocked
-  or a patch is set aside, 75 when the lock is held).
-
-A start lands the queue only on evidence that no workload is attached.
-Otherwise it judges the queue without writing the tree, says why, raises
-`PatchQueueDeferred` when anything is queued, and leaves the patches for
-the next start with nothing attached. The evidence is:
-
-- **A history service** defers while a front holds a lease
-  (`fronts_running`), and when started with `--workload-attached`
-  (`workload_attached`), which a launcher passes whenever a workload may
-  be attached.
+- **At boot**: `agentfs mount` and `agentfs host` (which the CSI driver
+  starts) run the queue after any integration a crash left open is
+  finished and before any view is bound. The run never fails the boot: a
+  run that cannot record is one line, and the queue counts as blocked.
+- **`agentfs patch apply`** runs it on a volume nothing serves; it exits 75
+  while another process holds the volume. `--no-fetch` runs with what the
+  inbox holds. It exits 1 when this run held a patch or stopped.
 
 A run goes in this order:
 
-1. commit what is journaled, so the head is the tree's state;
-2. fetch `inbox/*` from the patch remote, best effort, within
+1. finish each integration a crash left open;
+2. fetch `inbox/*` from the patch remote within
    `agentfs.patchFetchTimeout` (default 30s; `0` or `off` skips it). A
-   failure raises `PatchFetchFailed` and the queue runs with what is
-   already fetched. Local inbox refs the remote no longer has are pruned;
-3. scan the branch for applied patches;
-4. apply the queue in order, from the last applied number plus one;
-5. move the refs and write the status.
+   failure logs `tree PatchFetchFailed` and the run goes on with what the
+   inbox already holds;
+3. land what is queued in the volume, so the root is the tree's state;
+4. finish each patch fork a crash left open (below);
+5. judge the inbox in number order from 1, recording each verdict on
+   `refs/agentfs/patches` before the next patch is judged.
 
-## Applying a patch
+## Landing a patch
 
-- **Merge.** The `git` program merges, chosen by `agentfs.patchIntegrate`.
-  `merge` (the default) is `git merge-tree --write-tree`: the patch's
-  whole diff, a three-way merge against its base. `rebase` replays the
-  patch's commits one by one and holds the patch as a `conflict` at the
-  first that conflicts. The merge runs in the state area's git directory
-  with `core.fsync=objects`, and only the operator's
-  `$GIT_DIR/info/attributes` steers it: a `merge=<name>` attribute picks a
-  built-in driver or a `merge.<name>.driver` of the repository's config,
-  such as `mergiraf`, which the image ships. A driver that cannot run
-  leaves the patch **not judged** (rule `merge`), never a conflict.
-- **Write.** The merged tree is written into the backing tree like a
-  restore: the paths whose head and merged entries differ are planned and
-  checked (an unrecorded change or something in the way refuses), then
-  written, with LFS content from the cache or the remotes.
-- **Record.** The write is one atomic record of kind `patch`, so it
-  becomes one commit, never grouped with workload changes, whatever the
-  patch's length. Its author is the tip's author and its committer is the
-  replica's identity. It carries `Agentfs-Trigger: patch`,
-  `Agentfs-Patch: <tip>` and `Agentfs-Inbox: <n>`. Its message is the
-  tip's, followed for a branch of several commits by one line per commit.
-- **A patch that changes nothing** gets a marker commit with the head's
-  tree and the same trailers.
-- **A duplicate** (the same patch commit queued under two numbers) is
-  consumed by a marker commit with the head's tree, carrying
-  `Agentfs-Inbox: <n>` and the subject `duplicate of patch <m>: <summary>`.
-  `PatchDuplicate` is raised. Nothing is merged or written, so a change
-  the workload reverted since stays reverted.
-- **Refused at record or commit time**, the patch's writes are put back
-  and the queue blocks. A write that fails part way is recorded as it
-  stands, as an operation without an inbox number, so the tree matches
-  history again.
+Each patch is taken as a keyed fork of the root, `patch/<n>/<tip>`, made
+at its parent ([forks made at a commit](trees.md#forks-made-at-a-commit)).
+Its change is written there as one Apply step (`Apply by <writer>`,
+trailer `Agentfs-Source: patch <n> <tip>`;
+[the Apply step](trees.md#the-apply-step)), the writer being the
+integrator's client `patches`. History does not copy the patch's author:
+it is the tip commit's, in `<state>/inbox.git` and on the patch remote. The fork then lands in the root by the fork rules: lines the
+workload changed since the parent are kept beside the patch's, and the
+same lines changed on both sides are a collision.
 
-## A patch that cannot land is set aside whole
+There is no merge driver: a `merge=<driver>` in the operator's
+`info/attributes` is logged at boot as not built.
 
-Nothing of a patch is ever written in part. A patch that cannot land stays
-queued with a verdict, every run judges it again, and the queue goes on.
-In order, a patch is:
+## Verdicts
 
-- **held** for a reason below marked held (`PatchHeld` is raised);
-- **waiting** behind an earlier set-aside patch that is a barrier, or that
-  changes one of its paths;
-- after a clean merge, judged by the **acceptance rule**,
-  `agentfs.patchAccept`. `cleanMerge` (the default) lands it. `approval`
-  lands it once `refs/agentfs/<volume>/approved/<n>` on the patch remote
-  names its tip (`agentfs patch approve`), else it is **awaiting**.
-  `command` runs `$GIT_DIR/hooks/patch-accept`: exit 0 lands, 1 holds it as
-  `refused`, 75 leaves it awaiting. A rule that cannot judge leaves it
-  **not judged**, raises `PatchRuleFailed` and `PatchHeld`, and never
-  lands it.
+A patch that cannot land whole is held, nothing of it written to the
+root, and the queue goes on. A held patch is never judged again for its
+tip: the producer fixes it with `--replace N` or `--skip N`.
 
-A run **stops** only at a `gap`, `unrecorded` changes or a failure. That
-patch and the later ones stay queued, unjudged, `PatchBlocked` is raised,
-and the volume mounts anyway.
-
-| Reason | When | Effect |
+| Verdict | When | Effect |
 |---|---|---|
-| `conflict` | The merge conflicts; the paths are listed | held |
-| `gap` | The next number is missing while later ones are queued | stops |
-| `parent_not_in_history` | The parent is not the head or one of its ancestors | held |
-| `merge_commit` | More than one parent | held |
-| `unsupported` | A root commit, a gitlink, a path agentfs does not record | held |
-| `too_large` | More than 4096 paths | held |
-| `refused` | The acceptance rule refused it | held |
-| `unrecorded` | The tree differs from history where the patch writes (an unrecorded change, a pending repair, something in the way) | stops |
-| `failed` | Writing or recording failed, or an LFS object is missing | stops |
+| landed | the fork landed; the row names the root's commit that brought it | done |
+| held `conflict` | the fork's change collided; the paths are listed, and its change is kept under `refs/collisions/root/<loser>`, named by the losing commit (the `tree Collision` line). Also a fork a crash left before its change was written that then took the root's later lines: nothing is written over them, no paths | held, the queue goes on |
+| held `parent_not_in_history` | the parent is not on the root's line | held |
+| held `merge_commit` | more than one parent | held |
+| held `too_large` | more than 4096 paths | held |
+| held `unsupported` | no parent, a path outside the layout or keyed, a mode no file has, an untracked path or a database group's member | held |
+| held `not_judged` | `agentfs.patchAccept` is `approval` or `command`, which are not built | judged again at every run |
+| waiting | an earlier barrier patch is held | judged again at every run |
+| duplicate | an earlier number holds the same commit | done, nothing written |
+| skipped | it changes nothing | done |
 
-The producer fixes a held patch by replacing it (`--replace N`, rebased
-onto the head) or skipping it (`--skip N`). An `unrecorded` block is the
-operator's: record the paths named (`agentfs record`), or finish the
-repair or restore that left them. The next mount, or `agentfs patch
-apply`, carries on.
+A run **stops** at a **gap** (a number missing below a higher queued one)
+or a **failure** (the queue could not land what the volume held, or a
+patch's take failed). The stop is recorded, the later patches stay
+queued, and the volume serves anyway. The next run starts over from 1 and
+passes each patch with a final verdict; one that reaches the end with no
+stop clears the recorded stop (`QueueCleared`), even with no patch left to
+judge.
 
-A queue that cannot run at all (the history or state area cannot be read,
-the tree or LFS cache cannot be opened, a ref cannot be written) raises
-`PatchBlocked` with reason `failed` and inbox 0. `agentfs.patch.blocked`
-and `agentfs status` show it, and the volume mounts anyway.
+## One change per patch, after any crash
 
-**Held marks.** Before it judges a number, the queue marks a set-aside
-number `n` with the local ref `refs/agentfs/<volume>/held/<n>`, never
-pushed. The mark keeps `inbox/<n>` from being treated as stale, even once
-later numbers land. It is deleted when `n` lands or when its inbox entry
-is gone (`PatchIgnored`, `withdrawn`).
-
-## One commit per patch, after any crash
-
-Whether patch `<n>` is applied is decided by the branch: the newest
-first-parent commit whose last message paragraph carries
-`Agentfs-Trigger: patch`, `Agentfs-Patch` and `Agentfs-Inbox: <n>`.
-`meta/patch.json` caches the scan and is never authoritative. Refs move
-only after the commit, so every crash converges on one commit per patch:
-
-| Crash after | Next run |
-|---|---|
-| the tree write, before the record | the check finds the content already there and records it without writing |
-| the tree write, before the record, and the producer then replaced, skipped or withdrew the patch | the patch being written is noted in `meta/patch.json` (`in_flight`) before the write; the run puts those paths back to the head's state, or records them as they stand without an inbox number, before applying anything |
-| the record, before the commit | journal replay commits it; the scan finds it |
-| the commit, before the ref moves | the scan finds it; the refs are moved |
-
-An inbox entry at or below the last applied number is bookkeeping when it
-names the applied patch. Otherwise, unless it has a held mark, it is
-`stale`: reported under `ignored`, raised as the warning `PatchIgnored`,
-never applied, and deleted on the remote by the next queue push.
+A patch's fork is keyed by its number and tip, and every record of the
+run is one journal step. A run killed part way leaves the fork open; the
+next run finishes it from its key, reading the patch by its tip whether or
+not `inbox/<n>` still names it, before anything else is judged; a fork
+killed before its change was written is ended instead when the producer
+has since replaced or skipped the patch, and waits while
+`agentfs.patchAccept` holds patches. A run
+killed after the fork landed and before its verdict was recorded leaves
+it ended; the next run records it landed from history first, so a moved
+ref meets a landed patch. So each patch lands once, whatever the crash.
 
 ## Refs, status and the patch remote
 
-- **Refs.** `applied/<n>` is the patch commit itself. `inbox/<n>` is
-  deleted locally once `applied/<n>` is written, and on the remote by the
-  queue push once `applied/<n>` is there (leased on the oid listed). See
-  [remotes](remotes.md).
-- **Status.** `refs/agentfs/<volume>/status` is a parentless commit holding
-  `status.json`, rewritten at every run and force-pushed: a snapshot, not
-  history. It lists the volume, branch and head, `last_applied`,
-  `applied_now`, `duplicate_now`, the `queue` (each set-aside patch with its
-  `verdict`: `held`, `waiting`, `awaiting` or `not_judged`), `blocked`,
-  `ignored` and `fetch`. `agentfs status` prints a `patches:` line, and
-  `agentfs patch status [--json]` the whole status.
+- **Inbox.** `refs/agentfs/<volume>/v0/inbox/<n>` on the patch remote and
+  in `<state>/inbox.git`. Nothing deletes an inbox ref.
+- **The queue's row.** `refs/agentfs/patches` in `history.git` holds each
+  number's tip and verdict and the run's stop, one row step per verdict.
+  `agentfs patch status [--json]` reads it with no lock and no network,
+  with the counts the gauges show (queued, held, blocked). Each mirror
+  carries it to its remote as `refs/agentfs/<volume>/v0/rows/patches`, so
+  a producer learns its verdicts there:
+  `git fetch <remote> refs/agentfs/<volume>/v0/rows/patches` and
+  `git log FETCH_HEAD`, one `PatchJudged`, `QueueStopped` or
+  `QueueCleared` commit each.
 - **The patch remote** is `agentfs.patchRemote`: a remote's name, or
   `none`. By default it is the only remote when exactly one is configured,
-  else none: no fetch and no queue push, while patches already in the local
-  inbox still apply. A name that matches no valid remote also means none.
-
-## Judging, notifying and approving
-
-A daemon that holds the volume only **judges**: it fetches the inbox
-(unless `--no-fetch`), runs the per-patch rules read only, and writes the
-status. A patch that would land gets the verdict `ready`, which is
-advisory, because it was judged against the head as it was.
-
-After every run and every judging, the verdicts are compared with those of
-the last delivered notice. When any changed, one notice goes to each
-configured method:
-
-- the hook `$GIT_DIR/hooks/patch-notify`, when it exists (run without a
-  shell, the notice on stdin);
-- the webhook `agentfs.patchNotifyUrl` (one POST with an
-  `Idempotency-Key` of `<volume>:<status commit>`, and a bearer token from
-  `agentfs.patchNotifyCredentialFile`).
-
-Both are bounded by `agentfs.patchNotifyTimeout`. A failure raises
-`NotifyFailed` and the next queue event sends the same changes again:
-at least once, with no timer and no retry loop. Patches a run landed whose
-notice failed are kept and sent with every notice until one is delivered.
-A receiver dedupes on volume, inbox, patch and verdict.
+  else none: no fetch, while patches already in the inbox still land.
 
 ## Serving the queue over git
 
-`agentfs serve-git` makes the volume's history repository a patch source:
-a git server over smart HTTP (`git http-backend`) for any producer that
-speaks git. It refuses to start while `agentfs.patchRemote` names a
-remote. Every request authenticates as a pusher of
-`[agentfsPusher "<name>"]` ([configuration](configuration.md)), whose
-rights (`offer`, `approve`, `barrier`, `integrator`) say what it may
-write. Replacing a barrier patch needs `barrier` too.
+`agentfs --state STATE serve-git --listen HOST:PORT` makes the volume its
+own patch source: a git server over smart HTTP (`git http-backend`) for
+any producer that speaks git. It runs beside the served volume, takes no
+lock and never writes `history.git`.
 
-Only the branch and the queue's refs are listed to clients. That hides
-names, not objects. A push is **admitted before git keeps it**: the
-`pre-receive` hook refuses the whole push unless every update is allowed
-and every offered tip reads as a patch against the head. On arrival the
-`post-receive` hook judges the queue and notifies, and never lands.
-`POST /agentfs/apply` (right `integrator`) is `agentfs patch apply`.
+- **Fetches** list what a plain git remote carrying the volume and holding
+  its inbox lists, so a producer has one contract against any remote: the
+  root's head, `refs/agentfs/<volume>/v0/root`, the queue's row,
+  `refs/agentfs/<volume>/v0/rows/patches`, and every patch in the inbox,
+  landed or queued, `refs/agentfs/<volume>/v0/inbox/<n>`. Each request
+  reads them from `history.git` and `inbox.git` as they are then. Every
+  pusher sees them, with or without `offer`; a fetch writes nothing. The
+  list names refs; it does not limit objects: a pusher can fetch any
+  object of either repository whose id it knows (gitnamespaces(7)
+  "SECURITY").
+- **Pushes** go into `<state>/inbox.git`. Its `pre-receive` hook judges
+  the whole push before git keeps any of it: every update must be a create
+  of `refs/agentfs/<volume>/v0/inbox/<n>`, or a move of one whose patch has
+  not landed, by a pusher with the `offer` right (and `barrier` to offer a
+  barrier or replace one), whose tip reads as a patch: one parent, at most
+  4096 paths, only `files/` and `dirs/` entries. Otherwise nothing is kept
+  and git shows the pusher why (`agentfs: push refused: patch 0000000001:
+  merge_commit: a patch has one parent`). A delete or any other ref is
+  refused.
+- **Nothing lands on a push.** An admitted patch waits in the inbox for
+  the next run: `agentfs patch apply`, or the next boot.
+- **Pushers** are the operator settings' `[agentfsPusher "<name>"]`
+  sections, read at every request ([configuration](configuration.md)):
+  HTTP Basic with the pusher's name and token, or a bearer token.
+- It refuses to start (exit 1) while `agentfs.patchRemote` names a
+  remote, as it does by default when exactly one remote is configured: set
+  it to `none`. A recording state area is refused too.
 
-## Checkpoints
+```sh
+agentfs patch submit --volume demo --remote http://iac:$TOKEN@host:8080/ \
+  --put config/app.yaml=./app.yaml
+agentfs patch submit --volume demo --remote http://iac:$TOKEN@host:8080/ --skip 1
+git push http://iac:$TOKEN@host:8080/ HEAD:refs/agentfs/demo/v0/inbox/0000000002
+```
+
+`patch submit` works against `serve-git` as against any remote: it builds
+on the root's head the fetch lists, takes the next number after the queued
+ones, and finds patch `N` for `--replace N` and `--skip N`.
+
+## Telemetry
+
+On a tree volume the gauges `agentfs.patch.queue_depth`,
+`agentfs.patch.held` and `agentfs.patch.blocked` (0 or 1) read the boot
+run's counts. Each held patch logs `tree PatchHeld: patch=<n> tip=<t>
+reason=<r>[ paths=<p,...>]`, a stop `tree PatchBlocked: patch=<n>
+reason=gap|failed[: <why>]`, and a failed fetch `tree PatchFetchFailed:
+remote=<r>: <why>`, on stderr. See [telemetry](telemetry.md).
+
+## Limits
+
+- Patches do not land while a view serves the volume: a patch queued then
+  waits for the next start.
+- `agentfs.patchAccept` builds only `cleanMerge`. Approvals and the
+  `patch-accept` command are not built: under them every patch is held
+  `not_judged`, and the key is logged as not built at boot.
+- No merge driver runs; `agentfs.patchIntegrate` and notices
+  (`agentfs.patchNotify*`) are not built on tree volumes.
+- `serve-git` is plain HTTP, one volume per process, and the CSI driver
+  runs none.
+
+## Recording state areas
+
+The recording engine's state areas, which no launcher runs, keep their own
+queue, on the volume's branch with `applied/<n>` refs and a status ref:
+`agentfs serve-history` lands it at its start with nothing attached. The
+`patch` commands and `serve-git` work on tree volumes only.
+
+### Checkpoints
 
 `agentfs checkpoint` cuts one commit per intent on
 `refs/agentfs/<volume>/change-line`: the head's tree, with the previous
@@ -275,46 +242,13 @@ commit merges it back into the branch, so the branch's first-parent history
 and the queue's trailer scan are unchanged. A remote with
 `agentfsPush = changeLine` receives the change line instead of the branch.
 
-## Forks of forks
+### Forks of forks
 
-A linked fork's patch remote is its fork remote, so it can itself be
-forked. A fork of a fork rolls its change up one level: its finisher pushes
-its history to the fork remote, lists `refs/agentfs/<parent>/` there, and
-queues its change create-only as the parent's next inbox number. A change
-the parent already applied, or one the parent queued while it has not
-finished, is not queued again. The parent's queue lands the change like any
-patch at its next mount with nothing attached, and the parent's own change
-then carries it up.
-
-- A parent that has finished cannot take it, so the child publishes as a
-  top-level fork and raises `ForkParentFinished`. It may be raised twice
-  after a crash and is never lost.
-- Finishing never runs the queue, so a child's change that arrives after
-  the parent's last mount is not in the parent's change. Each fork whose
-  `finish` ref is held lists its own inbox and raises `ForkInboxNotCarried`
-  for each entry its history did not land. The entry stays queued on the
-  remote and nothing lands it.
-- A fork's applied numbers are its own: it never inherits its source's. A
-  fork whose base is missing from its history is corrupt, and counting its
-  inbox numbers fails (`ForkBaseMissing`).
-
-See [forks](forks.md) and the runbook section on
+A recording fork's patch remote is its fork remote, so it can itself be
+forked. Its finisher queues its change create-only as the parent's next
+inbox number, and the parent's queue lands it at its next start. A parent
+that has finished cannot take it, so the child publishes as a top-level
+fork and raises `ForkParentFinished`; a fork published with inbox entries
+its history never landed raises `ForkInboxNotCarried`. See
+[forks](forks.md) and the runbook section on
 [forks of forks](runbooks/patch-queue.md#9-forks-of-forks).
-
-## Telemetry
-
-Gauges `agentfs.patch.queue_depth`, `agentfs.patch.blocked` and
-`agentfs.patch.held`; an `agentfs.patch` span per patch; alarms
-`PatchBlocked`, `PatchHeld`, `PatchRuleFailed`, `PatchFetchFailed` and
-`NotifyFailed`; warnings `PatchIgnored` and `PatchQueueDeferred`; events
-`PatchApplied` and `PatchDuplicate`. See [telemetry](telemetry.md).
-
-## Limits
-
-- Patches do not land while a workload runs. A queue held at a start with
-  something attached waits for the next start with nothing attached.
-- A patch lands whole or not at all. A clean merge is not assumed to be an
-  acceptable change: use `agentfs.patchAccept` to decide.
-- Patch commits must be single-parent lines. Merge commits, root commits
-  and gitlinks are held.
-- `agentfs serve-git` hides ref names from clients but not objects.

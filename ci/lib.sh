@@ -32,6 +32,32 @@ on_exit() { # command
   trap "case \$BASHPID in $BASHPID) $1 ;; esac" EXIT
 }
 
+# Pinned downloads for the ci/install-*.sh scripts that cache what they
+# verified (docs/development.md, "Runners, images and runbooks").
+#
+# have_sha256 <sha256> <file>: the file is there with that SHA-256.
+have_sha256() {
+  [ -f "$2" ] && echo "$1  $2" | sha256sum -c --status - 2>/dev/null
+}
+
+# download_pinned <url> <file> <sha256>: fails when the host refuses; exits
+# when what it sent has another SHA-256. Nothing unchecked is left at <file>.
+# Writes only to stderr, so a script's stdout stays its own.
+download_pinned() {
+  rm -f "$2.part"
+  if ! curl -fsSL --retry 4 --retry-all-errors -o "$2.part" "$1" >&2; then
+    rm -f "$2.part"
+    return 1
+  fi
+  if ! echo "$3  $2.part" | sha256sum -c --quiet - >&2; then
+    rm -f "$2.part"
+    echo "$1: not the pinned SHA-256 $3" >&2
+    exit 1
+  fi
+  chmod 0755 "$2.part"
+  mv "$2.part" "$2"
+}
+
 # In GitHub Actions, fails unless the runner's dockerd pulls Docker Hub
 # through mirror.gcr.io (ci/docker-hub-mirror.sh): a script that pulls calls
 # it first. A no-op elsewhere: the mirror is CI's setup, not a user's.

@@ -66,11 +66,6 @@ fn every_call_that_makes_a_name_refuses_one_the_rules_leave_out_and_journals_not
     let (_, reason) = untracked(v.write_open_truncating(TreeId::Root, "s.db", &w, Some(ATTRS)));
     assert_eq!(reason, "marked -agentfs in info/attributes");
     untracked(v.mkdir(TreeId::Root, "sessions", ATTRS, &w));
-    // A `.git` name is no git-safe name: the engine refuses it first.
-    assert!(matches!(
-        v.mkdir(TreeId::Root, ".git", ATTRS, &w),
-        Err(Error::Name)
-    ));
     let owner = FileOwner {
         uid: 1000,
         gid: 1000,
@@ -133,7 +128,7 @@ fn rules_decide_only_for_new_names() {
 fn a_rule_not_built_refuses_the_open_before_anything_is_written() {
     let tmp = tempfile::tempdir().unwrap();
     drop(new_actor(tmp.path()));
-    rules(tmp.path(), "", "# keep\n*.db agentfs.group=x\n");
+    rules(tmp.path(), "", "# keep\n*.db agentfs.size=x\n");
     let before = snapshot(tmp.path());
     let Err(error) = TreeActor::open(tmp.path(), &Default::default()) else {
         panic!("opened");
@@ -142,7 +137,7 @@ fn a_rule_not_built_refuses_the_open_before_anything_is_written() {
     assert_eq!(error.errno(), libc::EINVAL);
     assert_eq!(
         error.to_string(),
-        "operator rules: info/attributes line 2: agentfs.group=x is not built for tree volumes"
+        "operator rules: info/attributes line 2: agentfs.size=x is not built for tree volumes"
     );
     assert_eq!(snapshot(tmp.path()), before, "the state area is unchanged");
     let Err(error) = agentfs_engine::tree_actor::Recording::open(tmp.path(), &Default::default())
@@ -170,11 +165,14 @@ fn empty_or_missing_rule_files_change_nothing() {
             v.close(h).unwrap();
             v.unlink(TreeId::Root, path, &w).unwrap();
         }
-        // A `.git` name is still refused: it is no git-safe name.
-        assert!(matches!(
-            v.mkdir(TreeId::Root, ".git", ATTRS, &w),
-            Err(Error::Name)
-        ));
+        // A nested repository is recorded: no built-in rule leaves it out.
+        v.mkdir(TreeId::Root, ".git", ATTRS, &w).unwrap();
+        let h = v
+            .write_open(TreeId::Root, ".git/HEAD", &w, Some(ATTRS))
+            .unwrap();
+        v.close(h).unwrap();
+        v.unlink(TreeId::Root, ".git/HEAD", &w).unwrap();
+        v.rmdir(TreeId::Root, ".git", &w).unwrap();
     }
 }
 
@@ -686,8 +684,8 @@ fn a_fork_dropped_before_any_build_loses_its_area_at_the_drop() {
 
 /// Rules decide only for new names, in this direction too: an untracked
 /// file a looser rule would now record stays untracked, and the open names
-/// it. A nested repository's files, `.git` and an untracked directory's
-/// contents are not named.
+/// it. A nested repository's files in the area are named as any (Rules
+/// record them); an untracked directory's contents are not.
 #[test]
 fn untracked_files_a_looser_rule_would_record_are_named_not_moved() {
     let tmp = tempfile::tempdir().unwrap();
@@ -703,9 +701,13 @@ fn untracked_files_a_looser_rule_would_record_are_named_not_moved() {
     fs::create_dir(area.join("notes")).unwrap();
     fs::write(area.join("notes/n.log"), b"log").unwrap();
     fs::write(area.join("kept.log"), b"log").unwrap();
-    assert!(
-        v.unadopted().unwrap().is_empty(),
-        "the rules leave them all out"
+    assert_eq!(
+        v.unadopted().unwrap(),
+        [
+            (TreeId::Root, "repo/.git".to_owned()),
+            (TreeId::Root, "repo/x.md".to_owned()),
+        ],
+        "the rules leave the rest out"
     );
     drop(v);
     // `*.log` and `/sessions/` are no longer excluded.
@@ -716,6 +718,8 @@ fn untracked_files_a_looser_rule_would_record_are_named_not_moved() {
         [
             (TreeId::Root, "kept.log".to_owned()),
             (TreeId::Root, "notes/n.log".to_owned()),
+            (TreeId::Root, "repo/.git".to_owned()),
+            (TreeId::Root, "repo/x.md".to_owned()),
             (TreeId::Root, "sessions".to_owned()),
         ]
     );

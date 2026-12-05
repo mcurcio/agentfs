@@ -133,7 +133,7 @@ pub fn end_fork(state: &Path, launcher: Launcher, key: &ForkKey) -> Result<(), S
     let (minter, cap, at, upkeep, _) = launcher.into_parts();
     let mut area = TreeStateArea::at(state).with_upkeep(upkeep);
     area.open(&at)?;
-    let mut domains = Domains::restore(
+    let mut domains = Domains::restored(
         served(&area),
         (minter, cap, at),
         DomainEvents::default(),

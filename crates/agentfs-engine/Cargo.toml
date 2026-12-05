@@ -29,6 +29,9 @@ agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
 agentfs-os = { version = "0.1.0", path = "../agentfs-os" }
 # The git program's isolated environment (tree_git's `git` children).
 agentfs-align = { version = "0.1.0", path = "../agentfs-align" }
+# The storage forms: the triggers every call asks (tree_actor's `due`) and
+# where a name is served (the session's `serving`).
+agentfs-forms = { version = "0.1.0", path = "../agentfs-forms" }
 # Line maps: which version wrote each line of a tree's files (tree_actor).
 agentfs-lines = { version = "0.1.0", path = "../agentfs-lines" }
 # The landing rules, the queue and the values they read (tree_actor's takes).

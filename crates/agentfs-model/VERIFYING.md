@@ -31,31 +31,32 @@ not hours." So every `cargo test`, every push's CI and every slice run the **reg
 runs only when asked for.
 
 - **The regression tier** is every scenario (each past finding's regression test among them), and the random runs at
-  the regression seeds of [`tests/regression-seeds.txt`](tests/regression-seeds.txt): nine seeds of the random runs and
-  six of the rounds. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
+  the regression seeds of [`tests/regression-seeds.txt`](tests/regression-seeds.txt): nine seeds of the random runs,
+  six of the rounds, six of the database groups (rule 16) and two of the nested repositories (rule 17), among them a seed catching each of rule 16's planted bugs in the random runs alone. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
   reach every behaviour counter of the run's tally that any seed of the sweep reaches (so every tally floor holds on
   them), the mountable phase 1 seeds among them reach every counter the sweep's mountable seeds reach (so real mounts
   replay seeds too), and they keep the seed that catches the planted corpus's one bug no scenario catches. On this
-  tier the planted corpus is caught whole, 48 of 48, and `matrix.tsv` reproduces.
-- **The full sweep** is the random runs at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
+  tier the planted corpus is caught whole, 83 of 83, and `matrix.tsv` reproduces.
+- **The full sweep** is the random runs, the groups and the nested repositories at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
   `AGENTFS_MODEL_SEEDS=N` for 1..N, or `ci/model-digest.sh check --all` (500 seeds), or `run.py --sweep`, or a
   manual run of `phase-1.yml` (the conformance job records the sweep, and the library replays the phase 1
   generators at seeds 1 to 500 in four shards).
 
 | Tier | Regression | Full sweep |
 |---|---|---|
-| The model's tests, `cargo test --locked -p agentfs-model` | 73 s | 228 s (`AGENTFS_MODEL_SWEEP=1`) |
-| The digest, `ci/model-digest.sh check` | 66 s (the scenarios, then eleven seeds) | `check --all`: about 2054 s |
+| The model's tests, `cargo nextest run --locked -p agentfs-model` | 114 s | 1390 s (`AGENTFS_MODEL_SWEEP=1`; the groups alone 538 s) |
+| The digest, `ci/model-digest.sh check` | 96 s (the scenarios, then thirteen seeds) | `check --all`: about 3227 s |
 | The library's replay of the recorded traces, in CI | 140 s (77 scenario and 25 seed traces; 94 and 25 since rules 13 to 15) | 834 s (74 and 94) |
-| The planted corpus, `run.py` | 518 s, 48 of 48 caught | 590 s (`--sweep`) |
+| The planted corpus, `run.py` | 650 s, 52 of 52 caught | 590 s (`--sweep`, before rule 16) |
 | CI's `phase-1` conformance job | 448 s, on every pull request and push | 1400 s, and about 80 minutes with the shards, on a manual run |
 
-Times are one 4-core container on 2026-11-13, except the CI rows. The model is bound by its `git` processes: a
+Times are one 4-core container on 2026-11-13, except the CI rows and the model's, the digest's and the corpus's
+regression figures and the model's and the digest's full sweeps, measured on 2026-12-01 with rule 16's groups. The model is bound by its `git` processes: a
 release build ran a seed no faster (20.7 s against 21.3 s for eight seeds), and a library replay on tmpfs, with no
 fsync cost, took 21 s against 23 s. Fewer runs is what made it fast.
 
 When the generator changes (a new call, a new draw), every seed draws differently and the cover moves. Measure it
-again and put its two lines in `tests/regression-seeds.txt`, then run the corpus on the new set:
+again and put its lines in `tests/regression-seeds.txt`, then run the corpus on the new set:
 
 ```sh
 ci/model-docker.sh -- python3 ci/regression-seeds.py --work /work/cover --must 24   # about 3 minutes
@@ -84,7 +85,7 @@ workspace build is several GB. The commands below are what goes after `ci/model-
 # The model: every scenario, and the random runs at the regression seeds (what CI runs).
 cargo test --locked -p agentfs-model
 
-# The full sweep: the random runs at seeds 1..64, rounds at 1..16.
+# The full sweep: the random runs and the groups at seeds 1..64, rounds at 1..16.
 AGENTFS_MODEL_SWEEP=1 cargo test --locked -p agentfs-model --test interleavings
 
 # One rule's scenarios (they are named r<N>_... after the rule they show).
@@ -128,7 +129,7 @@ docker run --rm -v "$PWD":/src -w /src agentfs-dev sh -c '
   [ $s = 0 ] && ! grep -q WARN /tmp/mdbook.log'
 ```
 
-The output goes to `target/book`. CI checks the tarball's sha256 (`.github/workflows/docs.yml`); this
+The output goes to `target/book`. CI checks the tarball's sha256 (`ci/install-mdbook.sh`); this
 local build does not.
 
 A sweep's seeds are every seed in `1..=n`, and the regression seeds a measured cover, never a set picked because it
@@ -468,6 +469,17 @@ What a replay decides, each reported rather than hidden:
   runs do not, so these rules meet the others only where a scenario puts them together. Their seventeen scenarios
   are also kept as traces in `crates/agentfs-conformance/tests/rules/`, which `cargo test -p agentfs-conformance`
   replays on the model and the library (re-record them as that test's header says).
+  Database groups (rule 16) are in scope on the root: each member call is a `g-` call (`RecordedCall::Group`), and
+  after the first one every call's record holds each tree's groups as its head holds them (`Shown::groups`: the
+  point's writer and every member's bytes, which `EngineHistory::group` reads from `pieces/` in index order, cut to
+  the leaf's length). The library replays them through a bound session's member calls, with the untracked area's
+  file operations between their reports as a view makes them, under `*.db* agentfs.commit=fsync
+  agentfs.group=sqlite`. A failed `unlink`, `rename` or `link` is recorded with the errno a program reads (`ENOENT`,
+  `EEXIST` from the kernel, then the view's `EXDEV`). Group traces with forks, landings and syncs are in scope;
+  rule 16's two transaction scenarios stay out with every transaction trace. The library and the mounts replay
+  the model's scaled byte trigger (24 bytes) as theirs (`Upkeep::point_after`; a mount's `AGENTFS_POINT_AFTER`).
+  Every `groups` seed ends its forks (`drop`), so no seed of that generator is in scope; the root scenarios of rule
+  16 are.
 - **A take.** A take is one atomic step, at `take_next`, in the model as in the real system (the owner, 2026-11-08,
   finding 49: "Without any other information, B sounds reasonable. Obviously atomic operations are more reliable"): it
   chooses its entry, locks its keys and writes, with no call in between. So the trace is the order the calls ran in, a
@@ -475,7 +487,13 @@ What a replay decides, each reported rather than hidden:
   `world.rs`'s trace (`record_take`): a queue step that only marks a wait while another entry is free is not a call,
   since a real take goes on to the free entry. No take is in progress at a crash. Until 2026-11-08 the model's take
   was two steps, and a take recorded later than it began could pick another entry at its recorded place (finding 49).
-- **Mounts.** `mountable` takes at most one fork, made before any client call, and no open that both appends and
+- **Mounts.** `mountable` takes a trace's group calls only when each tree's are one writer's: a view writes as its
+  one client (`<label>#<n>@<launcher>/<tree>`), never as the trace's writer, so two writers' calls are one client's
+  there and the model's point before another writer's change is not made. Read through a mount
+  (`EngineHistory::viewed`), a point named by the view's client, or by `agentfs` (a restart's recovery point, which
+  the model names by the group's last writer), reads as the tree's one writer; any other writer reads as it is. The
+  harness writes the group rules into the volume's git directory before it mounts, and its walk leaves a group's
+  names out, as the model's trees do: members compare through history, and a `-shm` is an untracked file. It takes at most one fork, made before any client call, and no open that both appends and
   writes at an offset: Linux has no such descriptor. Nor a call of rules 13 to 15 that Linux makes in two system
   calls, which would be two changes: a metadata change of both mode and owner (`chmod(2)` and `lchown(2)`), a
   directory or link owned by anyone but the harness (root), or a directory mode `mkdir(2)` drops (set-user-ID,
@@ -497,13 +515,13 @@ What a replay decides, each reported rather than hidden:
 | Automatic takes (R1) | a mount takes only through the gate | mounted P1/P2 cases |
 | R1.3 an open's own read, R1.1 another reader | no calls: the replay makes neither read, so nothing compares them | byte and page-cache jobs |
 
-At the regression seeds the in-scope traces are 94 from scenarios (17 of them rules 13 to 15's) and 25 from seeds (9
-and 6 of the tree-library generators, and 10 of the ordinary ones that happened to stay in scope); 79 of the
-scenario traces (5 of the rules') and 14 of the seeds are mountable. At the full sweep they
+At the regression seeds the in-scope traces are 103 from scenarios (17 of them rules 13 to 15's, 9 rule 16's) and 25 from seeds (9
+and 6 of the tree-library generators, and 10 of the ordinary ones that happened to stay in scope); 87 of the
+scenario traces (5 of rules 13 to 15's, 8 of rule 16's) and 14 of the seeds are mountable. At the full sweep they
 were 74 and 94 (64 and 16 of the tree-library generators, and 14 of the ordinary ones), 16 of them mountable. The rest are
 excluded by the reasons above, and the replay prints the count of each. The floors in `.github/workflows/phase-1.yml` are
-what passes: on a push 74 and 25 on the library and 71 and 14 on mounts; on a manual run, the full sweep, 74 and 94 and
-71 and 16. Library and model replay every in-scope trace. `[phase1-seeds]` in a pushed commit message, or a manual run,
+what passes: on a push 103 and 25 on the model and the library and 87 and 14 on mounts; on a manual run, the full
+sweep, 103 and 94 and 87 and 16. Library and model replay every in-scope trace. `[phase1-seeds]` in a pushed commit message, or a manual run,
 replays the tree-library generators at seeds 1 to 500 on the library, in four shards (`ci/replay-seeds.sh`): too slow for
 every push, and fast enough for a job. `[phase1-measure]` runs every measurement mode, and `[phase1-held]`, `[phase1-calls]` or
 `[phase1-pilot]` one; the [tree views page](../../docs/trees.md#how-it-is-verified) has each exit row's run.

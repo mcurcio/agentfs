@@ -13,9 +13,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use agentfs_contracts::name::{PublishedName, RemoteName};
+use agentfs_contracts::patches::PatchAccept;
 use agentfs_contracts::replication::{CredentialFiles, RemoteSpec};
+use agentfs_contracts::settings;
 use agentfs_os::fsutil::sync_dir;
-use agentfs_transport::connection::ConnectionError;
 use agentfs_transport::git_remote::{self, BindError};
 
 /// The operator settings file's name in the state area.
@@ -28,6 +29,14 @@ pub const OVERLAY_LIMIT_KEY: &str = "agentfs.overlaylimit";
 /// `agentfs.overlayLimit` when unset: 32 MiB, about 40,000 unbuilt creates
 /// (a design choice; docs/trees.md, "History trails the files").
 pub const DEFAULT_OVERLAY_LIMIT: u64 = 32 << 20;
+
+/// The patch queue's keys tree volumes build whatever their value,
+/// lower-cased: [`OperatorSettings::patches`] reads and checks each.
+const BUILT_PATCH_KEYS: &[&str] = &["agentfs.patchremote", "agentfs.patchfetchtimeout"];
+
+/// The patch queue's accept rule, built at `cleanMerge` only
+/// ([`OperatorSettings::not_built`]).
+const PATCH_ACCEPT_KEY: &str = "agentfs.patchAccept";
 
 /// The keys a mirrored remote's section is built for, lower-cased
 /// (`remote.<n>.` stripped), and `http.proxy`: [`OperatorSettings::remotes`]
@@ -109,7 +118,10 @@ impl Capability {
                 "tree volumes do not build this push setting: a mirrored remote is pushed to \
                  without it, and a left-out remote's url pushes nothing"
             }
-            Self::Patches => "queued patches are not applied",
+            Self::Patches => {
+                "tree volumes do not build this patch setting: the queue runs without it, and a \
+                 patch an approval or a command would accept is held not_judged"
+            }
             Self::Lfs => "large files are recorded as ordinary git blobs",
             Self::Alarms => {
                 "pushes run; a failed, diverged or refused push is logged on stderr (tree \
@@ -151,6 +163,27 @@ pub enum SettingsError {
         value: String,
         expected: &'static str,
     },
+    /// A key agentfs no longer has ([`settings::DELETED_KEYS`]), set at any
+    /// value: the mount is refused, naming the key as written.
+    #[error("operator settings: {key} is deleted: {why}")]
+    Deleted { key: String, why: &'static str },
+}
+
+/// The patch queue's keys: `agentfs.patchRemote`,
+/// `agentfs.patchFetchTimeout` and `agentfs.patchAccept`, read by
+/// [`OperatorSettings::patches`]. `agentfs.patchAccept` set to `approval` or
+/// `command`, and the rest of `agentfs.patch*`, stay
+/// [`Capability::Patches`] in [`OperatorSettings::not_built`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchSettings {
+    /// The remote the inbox is fetched from; `None` for `none`, or when no
+    /// single remote is configured and the key is unset.
+    pub remote: Option<RemoteSpec>,
+    /// How long a run waits for the fetch; `None` for `0` or `off`, which
+    /// skips it. Default 30 s.
+    pub fetch_timeout: Option<std::time::Duration>,
+    /// Default `cleanMerge`.
+    pub accept: PatchAccept,
 }
 
 /// The settings `<state>/config` holds, its includes followed. Only
@@ -167,12 +200,15 @@ pub struct OperatorSettings {
 
 impl OperatorSettings {
     /// `<state>/config` with its includes followed (libgit2 follows
-    /// `include.path`); a missing file is empty settings.
+    /// `include.path`); a missing file is empty settings. Settings that set
+    /// a deleted key ([`settings::DELETED_KEYS`]) at any value are refused, naming the
+    /// key: no `OperatorSettings` holds one, so every mount and host refuses
+    /// it before the volume is staged.
     ///
     /// # Errors
     ///
     /// [`SettingsError::Read`] for a file or include that cannot be read or
-    /// parsed.
+    /// parsed; [`SettingsError::Deleted`] for a deleted key.
     pub fn read(state: &Path) -> Result<Self, SettingsError> {
         let path = state.join(FILE);
         let read = |source| SettingsError::Read {
@@ -195,7 +231,84 @@ impl OperatorSettings {
             settings.entries.push((key, value));
         }
         settings.includes = includes_of(&path)?;
+        settings.deleted()?;
         Ok(settings)
+    }
+
+    /// The patch queue's settings: the patch remote by the rule of
+    /// `docs/configuration.md` (the named remote; else the only remote,
+    /// when exactly one is configured; else none), bound as
+    /// [`OperatorSettings::remotes`] binds a mirrored one.
+    ///
+    /// # Errors
+    ///
+    /// [`SettingsError::BadValue`] for a fetch timeout that is no duration,
+    /// an accept that is none of the three values, or a patch remote that
+    /// names no remote the settings bind.
+    pub fn patches(&self) -> Result<PatchSettings, SettingsError> {
+        /// `agentfs.patchFetchTimeout` when unset.
+        const DEFAULT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        let bad = |key: &str, value: String, expected: &'static str| SettingsError::BadValue {
+            key: key.to_owned(),
+            value,
+            expected,
+        };
+        let remotes = self.remotes();
+        let remote = match self.last("agentfs.patchRemote") {
+            Some(value) if value == "none" => None,
+            Some(value) => Some(
+                remotes
+                    .mirrored
+                    .into_iter()
+                    .find(|spec| spec.name.as_str() == value)
+                    .ok_or_else(|| {
+                        bad(
+                            "agentfs.patchRemote",
+                            value,
+                            "the name of a remote these settings bind, or `none`",
+                        )
+                    })?,
+            ),
+            None => {
+                let configured = remotes.mirrored.len() + remotes.left_out.len();
+                match <[RemoteSpec; 1]>::try_from(remotes.mirrored) {
+                    Ok([only]) if configured == 1 => Some(only),
+                    _ => None,
+                }
+            }
+        };
+        let fetch_timeout = match self.last("agentfs.patchFetchTimeout") {
+            None => Some(DEFAULT_FETCH_TIMEOUT),
+            Some(value) if value == "0" || value == "off" => None,
+            Some(value) => match agentfs_contracts::units::parse_duration(&value) {
+                Some(timeout) if !timeout.is_zero() => Some(timeout),
+                Some(_) => None,
+                None => {
+                    return Err(bad(
+                        "agentfs.patchFetchTimeout",
+                        value,
+                        "a duration, such as 30s (ms, s, m, h), or 0 or off to skip the fetch",
+                    ));
+                }
+            },
+        };
+        let accept = match self.last("agentfs.patchAccept").as_deref() {
+            None | Some("cleanMerge") => PatchAccept::CleanMerge,
+            Some("approval") => PatchAccept::Approval,
+            Some("command") => PatchAccept::Command,
+            Some(other) => {
+                return Err(bad(
+                    "agentfs.patchAccept",
+                    other.to_owned(),
+                    "cleanMerge, approval or command",
+                ));
+            }
+        };
+        Ok(PatchSettings {
+            remote,
+            fetch_timeout,
+            accept,
+        })
     }
 
     /// Every `include.path` at any depth, in the order found, each resolved
@@ -218,7 +331,9 @@ impl OperatorSettings {
     /// key, one per key. Each `remote.<n>.url` is judged by
     /// [`Self::remotes`]: a mirrored remote's is [`Capability::Alarms`] (its
     /// pushes run, its failures are only logged), a left-out remote's
-    /// [`Capability::Push`]. Every other key by [`classify`].
+    /// [`Capability::Push`]. `agentfs.patchAccept` is built at `cleanMerge`
+    /// (its last value, git's rule) and [`Capability::Patches`] at any other.
+    /// Every other key by [`classify`].
     pub fn not_built(&self) -> Vec<NotBuilt> {
         let mirrored: std::collections::BTreeSet<String> = self
             .remotes()
@@ -227,7 +342,7 @@ impl OperatorSettings {
             .map(|spec| spec.name.as_str().to_owned())
             .collect();
         let mut found = std::collections::BTreeMap::new();
-        for (key, value) in &self.entries {
+        for (key, _) in &self.entries {
             let url_of = key
                 .strip_prefix("remote.")
                 .and_then(|rest| rest.rsplit_once('.'))
@@ -236,7 +351,11 @@ impl OperatorSettings {
             let capability = match url_of {
                 Some(name) if mirrored.contains(name) => Some(Capability::Alarms),
                 Some(_) => Some(Capability::Push),
-                None => classify(key, value),
+                None if key.eq_ignore_ascii_case(PATCH_ACCEPT_KEY) => {
+                    (self.last(PATCH_ACCEPT_KEY).as_deref() != Some("cleanMerge"))
+                        .then_some(Capability::Patches)
+                }
+                None => classify(key),
             };
             if let Some(capability) = capability {
                 found.entry(key.clone()).or_insert(capability);
@@ -299,6 +418,25 @@ impl OperatorSettings {
             .rev()
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, value)| value.clone())
+    }
+
+    /// Refuses settings that set a deleted key ([`settings::DELETED_KEYS`]), whatever
+    /// its value: the first such entry in file order, includes resolved in
+    /// place. [`Self::read`] is its one caller.
+    ///
+    /// # Errors
+    ///
+    /// [`SettingsError::Deleted`], naming the key as written.
+    fn deleted(&self) -> Result<(), SettingsError> {
+        for (key, _) in &self.entries {
+            if let Some(deleted) = settings::deleted(key) {
+                return Err(SettingsError::Deleted {
+                    key: key.clone(),
+                    why: deleted.why,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// `agentfs.overlayLimit`, the last value set (git's rule): a positive
@@ -438,26 +576,14 @@ fn remote_spec(
             why,
         }
     };
-    git_remote::check_keyed(&spec, &url_key)
-        .map_err(|e| refused(refused_key(&e, &url_key), e.to_string()))?;
+    git_remote::check_keyed(&spec, &url_key).map_err(|e| {
+        let key = match &e {
+            BindError::Connection(e) => e.key().to_owned(),
+            BindError::Userinfo { .. } => url_key.clone(),
+        };
+        refused(key, e.reason())
+    })?;
     Ok(spec)
-}
-
-/// The key a refused check names: a credential file's, the section's for
-/// an SSH identity, else the push URL's.
-fn refused_key(e: &BindError, url_key: &str) -> String {
-    match e {
-        BindError::Connection(
-            ConnectionError::SshOnly { key }
-            | ConnectionError::SshNeeds { key }
-            | ConnectionError::SshCredentials { key }
-            | ConnectionError::SshPassphraseWithoutKey { key, .. },
-        ) => key.clone(),
-        BindError::Connection(
-            ConnectionError::SshNoIdentity { remote } | ConnectionError::SshKeyAndAgent { remote },
-        ) => remote.clone(),
-        _ => url_key.to_owned(),
-    }
 }
 
 /// The `include.path` entries of `file` and, depth first, of each file it
@@ -618,20 +744,22 @@ fn quoted(value: &str) -> String {
 }
 
 /// Pure. `None` for `include.path` (structure) and for what tree volumes
-/// build (`agentfs.nested` = `exclude`, case-insensitive; `agentfs.overlaylimit`,
-/// whose value [`OperatorSettings::overlay_limit`] checks; every
+/// build (`agentfs.overlaylimit`, whose value
+/// [`OperatorSettings::overlay_limit`] checks; `agentfs.patchremote` and
+/// `agentfs.patchfetchtimeout`, whose values [`OperatorSettings::patches`]
+/// checks; `agentfspusher.*`, which `agentfs serve-git` reads; every
 /// [`BUILT_KEYS`] key). The key is compared lower-cased (libgit2 lower-cases
 /// section and variable names). First match wins: `agentfs.lfsthreshold`,
 /// `lfs.*`, `remote.<n>.lfsurl`, `remote.<n>.lfspushurl`,
 /// `remote.<n>.agentfslfscredentials`, `remote.<n>.agentfsmaxlfsobjectsize`
-/// → Lfs; `agentfs.patch*`, `agentfspusher.*` → Patches; `remote.<n>.url`,
+/// → Lfs; `agentfs.patch*` → Patches; `remote.<n>.url`,
 /// `remote.<n>.agentfsmaxblobsize`, `remote.<n>.agentfsmaxpushsize`,
 /// `remote.<n>.agentfspush`, `remote.<n>.agentfsforkremote`,
 /// `agentfs.pushinterval`, `agentfs.forkrefs` → Push (a mirrored remote's
 /// `url` is [`OperatorSettings::not_built`]'s to judge); every other
 /// `remote.<n>.<key>` (`fetch`, `push`, `mirror`, ...) and everything else →
 /// Other, `includeif.<c>.path` included (its target is never read).
-fn classify(key: &str, value: &str) -> Option<Capability> {
+fn classify(key: &str) -> Option<Capability> {
     let key = key.to_ascii_lowercase();
     let remote_variable = key
         .strip_prefix("remote.")
@@ -646,10 +774,10 @@ fn classify(key: &str, value: &str) -> Option<Capability> {
     if key.starts_with("includeif.") && key.ends_with(".path") {
         return Some(Capability::Other);
     }
-    if key == "agentfs.nested" && value.trim().eq_ignore_ascii_case("exclude") {
-        return None;
-    }
-    if key == OVERLAY_LIMIT_KEY {
+    if key == OVERLAY_LIMIT_KEY
+        || BUILT_PATCH_KEYS.contains(&key.as_str())
+        || key.starts_with("agentfspusher.")
+    {
         return None;
     }
     if key == "agentfs.lfsthreshold"
@@ -665,7 +793,7 @@ fn classify(key: &str, value: &str) -> Option<Capability> {
     {
         return Some(Capability::Lfs);
     }
-    if key.starts_with("agentfs.patch") || key.starts_with("agentfspusher.") {
+    if key.starts_with("agentfs.patch") {
         return Some(Capability::Patches);
     }
     if BUILT_KEYS.contains(&key.as_str())
@@ -704,6 +832,35 @@ mod tests {
         OperatorSettings::read(dir.path()).unwrap()
     }
 
+    /// A deleted key is refused by `read` at any value, named as written,
+    /// in the file or an include; settings without one read.
+    #[test]
+    fn a_deleted_key_is_refused_at_any_value() {
+        let refused = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(FILE), text).unwrap();
+            OperatorSettings::read(dir.path()).expect_err("refused")
+        };
+        let fragments = tempfile::tempdir().unwrap();
+        let fragment = fragments.path().join("nested");
+        fs::write(&fragment, "[agentfs]\n\tNested = exclude\n").unwrap();
+        let included = format!("[include]\n\tpath = {}\n", fragment.display());
+        let texts = ["exclude", "working-tree", "x"]
+            .map(|value| format!("[agentfs]\n\tnested = {value}\n"))
+            .into_iter()
+            .chain([included]);
+        for text in texts {
+            let refused = refused(&text);
+            assert!(
+                matches!(&refused, SettingsError::Deleted { key, .. } if key == "agentfs.nested"),
+                "{refused}"
+            );
+            assert!(refused.to_string().contains("agentfs.nested"), "{refused}");
+        }
+        let settings = settings_of("[agentfs]\n\toverlayLimit = 1m\n");
+        assert_eq!(settings.overlay_limit().unwrap(), 1 << 20);
+    }
+
     #[test]
     fn remotes_are_read_in_name_order_and_bad_ones_left_out() {
         let remotes = settings_of(
@@ -718,6 +875,7 @@ mod tests {
              [remote \"creds\"]\n\turl = http://git.example/c.git\n\tagentfsCredentials = /run/c\n\
              [remote \"tls\"]\n\turl = https://git.example/t.git\n\
              [remote \"ssh\"]\n\turl = ssh://git@git.example/s.git\n\tagentfsSshKey = /run/k\n\
+             [remote \"sshid\"]\n\turl = ssh://git@git.example/i.git\n\tagentfsKnownHosts = /run/kh\n\
              [remote \"cl\"]\n\turl = /srv/cl.git\n\tagentfsPush = changeLine\n\
              [remote \"pushodd\"]\n\turl = /srv/o.git\n\tagentfsPush = everything\n\
              [remote \"pushbranch\"]\n\turl = /srv/p.git\n\tagentfsPush = branch\n\
@@ -725,7 +883,7 @@ mod tests {
              \tproxy = http://alice:s3cret@proxy.example:3128\n\
              [remote \"pxsocks\"]\n\turl = https://git.example/s.git\n\tproxy = socks5://proxy.example:1080\n\
              [remote \"pxtls\"]\n\turl = https://git.example/t.git\n\tproxy = https://proxy.example\n\
-             [remote \"pxbare\"]\n\turl = https://git.example/b.git\n\tproxy = proxy.example\n",
+             [remote \"pxbare\"]\n\turl = http://git.example/b.git\n\tproxy = proxy.example\n",
         )
         .remotes();
         let mirrored: Vec<(&str, &str, Option<&str>)> = remotes
@@ -739,38 +897,61 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            mirrored,
-            [
-                ("alpha", "/srv/a.git", None),
-                ("creds", "http://git.example/c.git", None),
-                ("pushbranch", "/srv/p.git", None),
-                ("pxbare", "https://git.example/b.git", None),
-                ("tls", "https://git.example/t.git", None),
-                ("zed", "/srv/z.git", Some("main"))
-            ]
-        );
+        // An https remote needs the `https` feature: without it, left out.
+        let https = agentfs_transport::connection::HTTPS;
+        let mut want = vec![
+            ("alpha", "/srv/a.git", None),
+            ("creds", "http://git.example/c.git", None),
+            ("pushbranch", "/srv/p.git", None),
+            ("pxbare", "http://git.example/b.git", None),
+        ];
+        if https {
+            want.push(("tls", "https://git.example/t.git", None));
+        }
+        want.push(("zed", "/srv/z.git", Some("main")));
+        assert_eq!(mirrored, want);
         let left: Vec<(&str, &str)> = remotes
             .left_out
             .iter()
             .map(|l| (l.remote.as_str(), l.key.as_str()))
             .collect();
+        let mut want_left = vec![
+            ("bad branch", "remote.bad branch"),
+            ("branch", "remote.branch.agentfsRootBranch"),
+            ("cl", "remote.cl.agentfsPush"),
+            ("fork", "remote.fork.agentfsForkRemote"),
+            ("pushodd", "remote.pushodd.agentfsPush"),
+            ("pxpass", "remote.pxpass.proxy"),
+            ("pxsocks", "remote.pxsocks.proxy"),
+            ("pxtls", "remote.pxtls.proxy"),
+            ("relative", "remote.relative.agentfsCredentials"),
+            ("ssh", "remote.ssh.agentfsKnownHosts"),
+            ("sshid", "remote.sshid.agentfsSshKey"),
+        ];
+        if !https {
+            want_left.push(("tls", "remote.tls.url"));
+        }
+        want_left.push(("token", "remote.token.url"));
+        assert_eq!(left, want_left);
+        // The warning names the key once (docs/remotes.md): why never repeats it.
+        for l in &remotes.left_out {
+            assert!(!l.why.contains(&l.key), "{l:?}");
+        }
+        let sshid = remotes
+            .left_out
+            .iter()
+            .find(|l| l.remote == "sshid")
+            .unwrap();
+        assert_eq!(sshid.value, "");
         assert_eq!(
-            left,
-            [
-                ("bad branch", "remote.bad branch"),
-                ("branch", "remote.branch.agentfsRootBranch"),
-                ("cl", "remote.cl.agentfsPush"),
-                ("fork", "remote.fork.agentfsForkRemote"),
-                ("pushodd", "remote.pushodd.agentfsPush"),
-                ("pxpass", "remote.pxpass.proxy"),
-                ("pxsocks", "remote.pxsocks.proxy"),
-                ("pxtls", "remote.pxtls.proxy"),
-                ("relative", "remote.relative.agentfsCredentials"),
-                ("ssh", "remote.ssh.agentfsKnownHosts"),
-                ("token", "remote.token.url"),
-            ]
+            sshid.why,
+            "must be set for an ssh remote, or else remote.sshid.agentfsSshAgent: an absolute path"
         );
+        if !https {
+            let tls = remotes.left_out.iter().find(|l| l.remote == "tls").unwrap();
+            assert!(tls.why.contains("`https` cargo feature"), "{}", tls.why);
+            assert_eq!(tls.value, "https://git.example/t.git");
+        }
         let token = remotes
             .left_out
             .iter()
@@ -916,70 +1097,50 @@ mod tests {
         let cases = [
             // A remote's url is `not_built`'s to judge: `Push` here, for a
             // remote left out.
-            ("remote.origin.url", "x", Some(Capability::Push)),
-            (
-                "remote.origin.agentfsmaxblobsize",
-                "1m",
-                Some(Capability::Push),
-            ),
-            (
-                "remote.origin.agentfsMaxPushSize",
-                "1m",
-                Some(Capability::Push),
-            ),
-            ("remote.origin.agentfspush", "false", Some(Capability::Push)),
-            (
-                "remote.origin.agentfsforkremote",
-                "true",
-                Some(Capability::Push),
-            ),
+            ("remote.origin.url", Some(Capability::Push)),
+            ("remote.origin.agentfsmaxblobsize", Some(Capability::Push)),
+            ("remote.origin.agentfsMaxPushSize", Some(Capability::Push)),
+            ("remote.origin.agentfspush", Some(Capability::Push)),
+            ("remote.origin.agentfsforkremote", Some(Capability::Push)),
             // The keys a mirrored remote is built for.
-            ("remote.Origin.pushurl", "x", None),
-            ("remote.origin.agentfscredentials", "/c", None),
-            ("remote.origin.agentfsSshKey", "/k", None),
-            ("remote.origin.agentfssshkeypassphrase", "/p", None),
-            ("remote.origin.agentfssshagent", "/a", None),
-            ("remote.origin.agentfsknownhosts", "/h", None),
-            ("remote.origin.proxy", "http://p", None),
-            ("remote.origin.agentfsRootBranch", "main", None),
-            ("http.proxy", "http://p", None),
+            ("remote.Origin.pushurl", None),
+            ("remote.origin.agentfscredentials", None),
+            ("remote.origin.agentfsSshKey", None),
+            ("remote.origin.agentfssshkeypassphrase", None),
+            ("remote.origin.agentfssshagent", None),
+            ("remote.origin.agentfsknownhosts", None),
+            ("remote.origin.proxy", None),
+            ("remote.origin.agentfsRootBranch", None),
+            ("http.proxy", None),
             // Git's own remote keys tree volumes do not read.
-            (
-                "remote.origin.fetch",
-                "+refs/*:refs/*",
-                Some(Capability::Other),
-            ),
-            ("remote.origin.push", "refs/*", Some(Capability::Other)),
-            ("remote.origin.mirror", "true", Some(Capability::Other)),
+            ("remote.origin.fetch", Some(Capability::Other)),
+            ("remote.origin.push", Some(Capability::Other)),
+            ("remote.origin.mirror", Some(Capability::Other)),
             // The LFS rules come before the remote's.
-            ("remote.origin.lfsurl", "x", Some(Capability::Lfs)),
-            ("remote.origin.lfspushurl", "x", Some(Capability::Lfs)),
-            (
-                "remote.a.b.agentfslfscredentials",
-                "x",
-                Some(Capability::Lfs),
-            ),
+            ("remote.origin.lfsurl", Some(Capability::Lfs)),
+            ("remote.origin.lfspushurl", Some(Capability::Lfs)),
+            ("remote.a.b.agentfslfscredentials", Some(Capability::Lfs)),
             (
                 "remote.origin.agentfsmaxlfsobjectsize",
-                "1m",
                 Some(Capability::Lfs),
             ),
-            ("agentfs.lfsthreshold", "1m", Some(Capability::Lfs)),
-            ("lfs.url", "x", Some(Capability::Lfs)),
-            ("agentfs.patchremote", "x", Some(Capability::Patches)),
-            ("agentfs.patchAccept", "x", Some(Capability::Patches)),
-            ("agentfspusher.x.right", "x", Some(Capability::Patches)),
-            ("agentfs.pushinterval", "5m", Some(Capability::Push)),
-            ("agentfs.forkrefs", "x", Some(Capability::Push)),
-            ("agentfs.nested", "exclude", None),
-            ("agentfs.nested", "Exclude", None),
-            ("agentfs.nested", "working-tree", Some(Capability::Other)),
-            ("include.path", "/x", None),
-            ("includeif.gitdir:/x.path", "/x", Some(Capability::Other)),
-            ("core.autocrlf", "true", Some(Capability::Other)),
+            ("agentfs.lfsthreshold", Some(Capability::Lfs)),
+            ("lfs.url", Some(Capability::Lfs)),
+            ("agentfs.patchremote", None),
+            ("agentfs.patchFetchTimeout", None),
+            ("agentfs.patchIntegrate", Some(Capability::Patches)),
+            // Built at `cleanMerge` only: `not_built`'s to judge.
+            ("agentfs.patchAccept", Some(Capability::Patches)),
+            // Read by `serve-git`: quiet at boot.
+            ("agentfspusher.x.right", None),
+            ("agentfs.pushinterval", Some(Capability::Push)),
+            ("agentfs.forkrefs", Some(Capability::Push)),
+            ("include.path", None),
+            ("includeif.gitdir:/x.path", Some(Capability::Other)),
+            ("core.autocrlf", Some(Capability::Other)),
         ];
-        for (key, value, expected) in cases {
-            assert_eq!(classify(key, value), expected, "{key}={value}");
+        for (key, expected) in cases {
+            assert_eq!(classify(key), expected, "{key}");
         }
     }
 
@@ -1052,11 +1213,23 @@ mod tests {
             let built = BUILT_KEYS
                 .iter()
                 .any(|built| key == built || key.strip_prefix("remote.<name>.") == Some(*built));
+            let patch = BUILT_PATCH_KEYS.contains(&key.as_str())
+                || key.eq_ignore_ascii_case(PATCH_ACCEPT_KEY);
             assert!(
-                built || key == "remote.<name>.url" || key == OVERLAY_LIMIT_KEY,
+                built || patch || key == "remote.<name>.url" || key == OVERLAY_LIMIT_KEY,
                 "a row for a key tree volumes do not build: {line}"
             );
         }
+        for key in BUILT_PATCH_KEYS {
+            assert!(
+                documented(key),
+                "docs/configuration.md lacks a row for {key}"
+            );
+        }
+        assert!(
+            documented(&PATCH_ACCEPT_KEY.to_ascii_lowercase()),
+            "docs/configuration.md lacks a row for {PATCH_ACCEPT_KEY}"
+        );
     }
 
     fn with_config(text: &str) -> (tempfile::TempDir, OperatorSettings) {
@@ -1098,7 +1271,7 @@ mod tests {
 
     #[test]
     fn the_overlay_limit_is_built() {
-        assert_eq!(classify("agentfs.overlayLimit", "1m"), None);
+        assert_eq!(classify("agentfs.overlayLimit"), None);
         let (_state, settings) = with_config("[agentfs]\n\toverlayLimit = 1m\n");
         assert!(settings.not_built().is_empty());
     }
@@ -1118,9 +1291,9 @@ mod tests {
         let fragment = fragments.path().join("remotes");
         fs::write(
             &fragment,
-            "[remote \"origin\"]\n\turl = https://example.com/r.git\n\
-             \tlfsurl = https://example.com/lfs\n[agentfs]\n\tnested = exclude\n\
-             \tpatchRemote = queue\n",
+            "[remote \"origin\"]\n\turl = http://example.com/r.git\n\
+             \tlfsurl = https://example.com/lfs\n[agentfs]\n\tpatchRemote = queue\n\
+             \tpatchIntegrate = merge\n",
         )
         .unwrap();
         let absent = fragments.path().join("absent");
@@ -1135,11 +1308,35 @@ mod tests {
         assert_eq!(
             settings.not_built(),
             [
-                not_built("agentfs.patchremote", Capability::Patches),
+                not_built("agentfs.patchintegrate", Capability::Patches),
                 not_built("remote.origin.lfsurl", Capability::Lfs),
                 not_built("remote.origin.url", Capability::Alarms),
             ]
         );
+    }
+
+    /// `agentfs.patchRemote` and `agentfs.patchFetchTimeout` are built;
+    /// `agentfs.patchAccept` is built at `cleanMerge` (its last value) and
+    /// reported not built at `approval` or `command`.
+    #[test]
+    fn the_patch_queue_keys_are_built_and_approvals_are_not() {
+        let built = settings_of(
+            "[agentfs]\n\tpatchRemote = none\n\tpatchFetchTimeout = 5s\n\tpatchAccept = cleanMerge\n",
+        );
+        assert!(built.not_built().is_empty(), "{:?}", built.not_built());
+        for value in ["approval", "command"] {
+            let gated = settings_of(&format!(
+                "[agentfs]\n\tpatchAccept = cleanMerge\n\tpatchAccept = {value}\n"
+            ));
+            assert_eq!(
+                gated.not_built(),
+                [NotBuilt {
+                    key: "agentfs.patchaccept".to_owned(),
+                    capability: Capability::Patches,
+                }],
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -1221,6 +1418,70 @@ mod tests {
                 .unwrap()
                 .includes()
                 .is_empty()
+        );
+    }
+
+    /// `agentfs.patchRemote` (a bound remote, `none`, or unset with one
+    /// remote meaning it), `agentfs.patchFetchTimeout` (30 s unset, `0` and
+    /// `off` skip the fetch) and `agentfs.patchAccept` (`cleanMerge` unset).
+    #[test]
+    fn patches_reads_the_three_keys_and_their_defaults() {
+        let unset = settings_of("").patches().unwrap();
+        assert_eq!(unset.remote, None);
+        assert_eq!(
+            unset.fetch_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(unset.accept, PatchAccept::CleanMerge);
+
+        let one = "[remote \"origin\"]\n\turl = /srv/o.git\n";
+        let only = settings_of(one).patches().unwrap();
+        assert_eq!(only.remote.unwrap().name.as_str(), "origin");
+        let off = settings_of(&format!("{one}[agentfs]\n\tpatchRemote = none\n"))
+            .patches()
+            .unwrap();
+        assert_eq!(off.remote, None);
+
+        let two = format!("{one}[remote \"other\"]\n\turl = /srv/x.git\n");
+        assert_eq!(settings_of(&two).patches().unwrap().remote, None);
+        let named = settings_of(&format!("{two}[agentfs]\n\tpatchRemote = other\n"))
+            .patches()
+            .unwrap();
+        assert_eq!(named.remote.unwrap().name.as_str(), "other");
+        let missing = settings_of(&format!("{two}[agentfs]\n\tpatchRemote = gone\n")).patches();
+        assert!(
+            matches!(&missing, Err(SettingsError::BadValue { key, value, .. })
+                if key == "agentfs.patchRemote" && value == "gone"),
+            "{missing:?}"
+        );
+
+        for (value, want) in [
+            ("5s", Some(std::time::Duration::from_secs(5))),
+            ("2m", Some(std::time::Duration::from_secs(120))),
+            ("0", None),
+            ("off", None),
+        ] {
+            let settings = settings_of(&format!("[agentfs]\n\tpatchFetchTimeout = {value}\n"));
+            assert_eq!(settings.patches().unwrap().fetch_timeout, want, "{value}");
+        }
+        let soon = settings_of("[agentfs]\n\tpatchFetchTimeout = soon\n").patches();
+        assert!(
+            matches!(&soon, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.patchFetchTimeout"),
+            "{soon:?}"
+        );
+
+        for (value, want) in [
+            ("cleanMerge", PatchAccept::CleanMerge),
+            ("approval", PatchAccept::Approval),
+            ("command", PatchAccept::Command),
+        ] {
+            let settings = settings_of(&format!("[agentfs]\n\tpatchAccept = {value}\n"));
+            assert_eq!(settings.patches().unwrap().accept, want, "{value}");
+        }
+        let other = settings_of("[agentfs]\n\tpatchAccept = always\n").patches();
+        assert!(
+            matches!(&other, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.patchAccept"),
+            "{other:?}"
         );
     }
 }

@@ -31,8 +31,7 @@
 //!   [`Placement::Tree`].
 //! - **Existence-blind.** Every answer is a function of the path and the
 //!   kind alone. The gate never asks whether a name exists, so the answer
-//!   for a hidden name cannot depend on it. (Nested-repository detection,
-//!   which reads the tree, can only hide.)
+//!   for a hidden name cannot depend on it.
 //! - **Rules are fixed while mounted.** The gate reads the [`Rules`] built
 //!   when the volume opened; changing a rule file takes a remount. A volume
 //!   that reads rules from its tree (`agentfs.respectTreeRules`) cannot
@@ -94,8 +93,7 @@ pub enum Hidden {
     /// The rules would not record it (or, for a directory, anything
     /// beneath it).
     NotRecordable,
-    /// The rules could not decide (an I/O error probing for a nested
-    /// repository): hidden, failing closed.
+    /// The rules could not decide: hidden, failing closed.
     RulesError,
 }
 
@@ -429,7 +427,6 @@ mod tests {
             f.tree(),
             RuleOptions {
                 respect_tree_rules: true,
-                ..RuleOptions::default()
             },
             E.as_bytes(),
             b"",
@@ -544,8 +541,10 @@ mod tests {
             g.place_new(&p("cache"), NewKind::Directory),
             Placement::Refused(Denial::NotRecordable)
         );
-        assert_eq!(g.show(&p("skills/repo"), ExistingKind::Directory), HIDDEN);
-        assert_eq!(g.show(&p("skills/repo/x"), ExistingKind::File), HIDDEN);
+        // A nested repository is a directory like any other: its working
+        // files are shown.
+        assert_eq!(g.show(&p("skills/repo"), ExistingKind::Directory), SHOWN);
+        assert_eq!(g.show(&p("skills/repo/x"), ExistingKind::File), SHOWN);
     }
 
     #[test]
@@ -572,45 +571,24 @@ mod tests {
         assert_eq!(whole.show(&p("skills/db-shm"), ExistingKind::File), HIDDEN);
     }
 
+    /// A rules error answers hidden or refused, never shown or the tree.
+    /// The gate's rules read no file (a volume that reads tree rule files
+    /// has no gate), so the error is injected into the answers' one
+    /// mapping.
     #[test]
     fn a13_rules_errors_fail_closed() {
-        let f = Fixture::new();
-        let g = f.gate(E, "");
-        // Longer than any file name the host allows, so probing `D/.git`
-        // for a nested repository fails with ENAMETOOLONG, which is not
-        // "absent".
-        let long = "d".repeat(300);
-        let x = p(&format!("{long}/x"));
-        assert!(g.rules.nested_ancestor(&x).is_err());
-
-        assert_eq!(g.show(&x, ExistingKind::File), RULES_ERROR);
-        assert_eq!(g.show(&x, ExistingKind::Symlink), RULES_ERROR);
-        assert_eq!(g.show(&x, ExistingKind::Directory), RULES_ERROR);
-        assert_eq!(g.may_show(&x), RULES_ERROR);
+        let error = || {
+            Err(RulesError::Io {
+                path: "x".into(),
+                source: std::io::Error::other("injected"),
+            })
+        };
+        assert_eq!(visibility(error()), RULES_ERROR);
         assert_eq!(
-            g.place_new(&x, NewKind::File),
+            file_placement(error()),
             Placement::Refused(Denial::RulesError)
         );
-        assert_eq!(
-            g.place_new(&x, NewKind::Directory),
-            Placement::Refused(Denial::RulesError)
-        );
-        assert_eq!(
-            g.place_move(Source::TmpLayer(&p("a.tmp")), &x),
-            Placement::Refused(Denial::RulesError)
-        );
-        assert_eq!(
-            g.place_move(Source::Tree(&x, ExistingKind::File), &p("config.yaml")),
-            Placement::Refused(Denial::RulesError)
-        );
-        assert_eq!(
-            g.place_move(Source::Tree(&x, ExistingKind::Directory), &p("skills/b")),
-            Placement::Refused(Denial::RulesError)
-        );
-        assert_eq!(
-            g.place_move(Source::Tree(&p("config.yaml"), ExistingKind::File), &x),
-            Placement::Refused(Denial::RulesError)
-        );
+        assert_eq!(either_kind(error(), Ok(true)), RULES_ERROR);
     }
 
     /// I1 for `may_show`: an error from either predicate is a rules

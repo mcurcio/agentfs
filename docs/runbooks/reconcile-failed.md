@@ -39,7 +39,7 @@ Beneath `<to>` only, until each path changes again:
 - files that were not tracked before the move (renamed out of an ignored
   directory) are missing;
 - moved files the rules exclude at the new path (renamed into an ignored
-  directory or a nested repository) are still there;
+  directory) are still there;
 - a file changed within 60 s of the move whose last change was not
   journaled (another front's write that raced the rename, or a change
   made outside the mount) has its old content.

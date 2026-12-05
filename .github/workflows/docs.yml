@@ -3,7 +3,8 @@ name: docs
 # The documentation (docs/development.md "CI"), on every push and pull
 # request: the logo PNGs under docs/assets/ checked as fresh renders of
 # the SVGs beside them (ci/render-assets.sh); the mdBook of docs/
-# (book.toml, docs/SUMMARY.md) built, and deployed to GitHub Pages from
+# (book.toml, docs/SUMMARY.md) built with ci/install-mdbook.sh's mdBook,
+# whose crates.io fallback is drilled, and deployed to GitHub Pages from
 # main (https://mcurcio.github.io/agentfs/); the plain-git demo of the
 # fork and upstream rules (docs/target-architecture/demo/); and the
 # README's Docker quick start run as written against the image built from
@@ -29,12 +30,6 @@ defaults:
   run:
     shell: bash
 
-env:
-  MDBOOK_VERSION: v0.5.4
-  # sha256 of mdbook-$MDBOOK_VERSION-x86_64-unknown-linux-gnu.tar.gz, from
-  # the release's asset digests.
-  MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
-
 jobs:
   assets:
     runs-on: ubuntu-24.04
@@ -53,15 +48,31 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: install mdbook (pinned)
+      # mdBook from ci/install-mdbook.sh, the one home of its pins: the
+      # checked release tarball is kept in the Actions cache under a key
+      # made of them, so the job downloads it only on a miss. A mdBook
+      # built from crates.io, when the release download is refused, is not
+      # saved.
+      - id: mdbook-key
+        run: echo "key=$(ci/install-mdbook.sh --cache-key)" >>"$GITHUB_OUTPUT"
+      - id: mdbook-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mdbook/release
+          key: ${{ steps.mdbook-key.outputs.key }}
+      - id: mdbook
+        name: install mdbook (pinned)
         run: |
-          tarball=mdbook-$MDBOOK_VERSION-x86_64-unknown-linux-gnu.tar.gz
-          curl -fsSLo "$RUNNER_TEMP/$tarball" \
-            "https://github.com/rust-lang/mdBook/releases/download/$MDBOOK_VERSION/$tarball"
-          echo "$MDBOOK_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/mdbook"
-          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/mdbook"
-          echo "$RUNNER_TEMP/mdbook" >>"$GITHUB_PATH"
+          ci/install-mdbook.sh "$RUNNER_TEMP/mdbook"
+          echo "$RUNNER_TEMP/mdbook/bin" >>"$GITHUB_PATH"
+          if ci/install-mdbook.sh --verified "$RUNNER_TEMP/mdbook"; then
+            echo release=true >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.mdbook-restore.outputs.cache-hit != 'true' && steps.mdbook.outputs.release == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mdbook/release
+          key: ${{ steps.mdbook-key.outputs.key }}
       # A warning is text lost from a page (an unclosed HTML tag swallows
       # what follows it), so it fails the build.
       - name: mdbook build
@@ -79,6 +90,23 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: target/book
+
+  # The fallback runs only when GitHub refuses the release, so this job
+  # drills it on every run: mdBook built from crates.io, as a refused
+  # download builds it, and not the release's tarball.
+  book-fallback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: build mdbook as a refused download does
+        run: |
+          drill=$RUNNER_TEMP/mdbook-fallback
+          GITHUB_ACTIONS= MDBOOK_URL=http://127.0.0.1:9/refused ci/install-mdbook.sh "$drill"
+          if ci/install-mdbook.sh --verified "$drill"; then
+            echo "::error title=mdbook fallback::the drill installed the release tarball, not a crates.io build" >&2
+            exit 1
+          fi
 
   # The fork and upstream rules in plain git and coreutils: every scene's
   # assertions, then every line of its output quoted in the walkthrough, so

@@ -37,7 +37,8 @@ message FrontInfo {
   uint64 instance = 3;
   uint32 pid = 4;
   string version = 5;
-  repeated View views = 6;
+  reserved 6;
+  reserved "views";
 }
 
 message Origin {
@@ -46,11 +47,6 @@ message Origin {
   string pod_uid = 3;
   string node = 4;
   string replica = 5;
-}
-
-message View {
-  string at = 1;
-  string root = 2;
 }
 
 message Welcome {
@@ -185,10 +181,11 @@ message PatchAuthor {
 
 message Skip {
   string path = 1;
+  reserved 4;
+  reserved "nested";
   oneof reason {
     SkipKind kind = 2;
     Ignored ignored = 3;
-    Nested nested = 4;
     string group_refused_member = 5;
     string group_member_skipped = 6;
   }
@@ -208,19 +205,6 @@ enum SkipKind {
 message Ignored {
   optional string file = 1;
   string pattern = 2;
-}
-
-message Nested {
-  string repo = 1;
-  NestedKind kind = 2;
-}
-
-enum NestedKind {
-  NESTED_KIND_UNSPECIFIED = 0;
-  NESTED_KIND_GIT_DIR = 1;
-  NESTED_KIND_GIT_FILE = 2;
-  NESTED_KIND_GIT_SYMLINK = 3;
-  NESTED_KIND_BARE = 4;
 }
 
 // A call from the service to a listening front.

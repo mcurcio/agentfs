@@ -1,0 +1,474 @@
+commit 0000 6a8313c9b21b2c7cc8ea55a62d35de81877eeefa parents= refs=
+commit 0001 01911b02f5dfd5a20ca18683ca2160223dc07337 parents=0000 refs=
+commit 0002 8e921e9cc6b588b8026c3d441cd1ff788bed0f65 parents=0001 refs=
+commit 0003 bb052e57391055703dddc50e8e58e60e1f25a4ae parents=0002 refs=
+commit 0004 d00f685634f19d0d7f2cc2eedb58f3c57e27d378 parents=0003 refs=
+commit 0005 12dab8541ee0193c79a4a4c582e2fa5e22b41ff6 parents=0004 refs=
+commit 0006 ddb6e64a65e45e21a5c8df64d9a9524ef5dd3959 parents=0005 refs=
+commit 0007 d3a2c85ebe804cbc006fa9359f7c1580883547e3 parents=0006 refs=
+commit 0008 f451659dc14006974e7889c810c98d7f8a99656b parents=0007 refs=
+commit 0009 c933157c67f3602cdb20db7d77e06f2c556e0a24 parents=0008 refs=
+commit 0010 2a8cab909edb3d177efeeb7f254a0230ee549515 parents=0009 refs=
+commit 0011 f249724b2b1f2ee34d1423eb0d60506da1040fc9 parents=0010 refs=
+commit 0012 b534a7bff3d49a55862f8424ccb1e19c24b70218 parents=0011 refs=
+commit 0013 2952ed69052a1496555c68821ddaf9d2c533e3c3 parents=0012 refs=
+commit 0014 5961773003d7a8d06de873fae57ca2a80f2aa9e0 parents=0013 refs=
+commit 0015 c9292c1cac4075ba08eb171873e27fbddde3f741 parents=0014 refs=
+commit 0016 922134da4826346860ea4199cacf888535f5c917 parents=0015 refs=
+commit 0017 edd1325e88dc1f99ff2e83f809cce878daf80b97 parents=0016 refs=
+commit 0018 a77bba3985b9782584ec9cda72cdd105b58c6519 parents=0017 refs=
+commit 0019 f31c5b003c1d2711d7303f5815595077acf57509 parents=0017 refs=
+commit 0020 b24c94ad962552ee30aca95c0c7363b0dd88c382 parents=0019 refs=
+commit 0021 f63622acf27af7989888e69f893af26223c00ce1 parents=0020,0018 refs=
+commit 0022 342d0aa2d30322d5c9f5f55fa30f60db28912ae2 parents=0021 refs=
+commit 0023 fefbaca8dcad7f1b153d73df698d15ff587fd487 parents=0021 refs=refs/heads/fork/43,refs/queue/root/00000000000000000090
+commit 0024 f75d765ea7ca40d0f72e6babaf2444e9727aedca parents=0022 refs=
+commit 0025 6842f06aed81c61251560ef1bbbd230106ee268a parents=0024 refs=
+commit 0026 8632c27dc80f0abe0903d60c34713272ed35ee64 parents=0025 refs=
+commit 0027 5cc33f1f9ec21eacc55b710e3456f9576bc544ad parents=0026 refs=
+commit 0028 ef7835ae67746e85e91a3cac2150cbe75dbc78fd parents=0027 refs=
+commit 0029 f3a4a6186ed733c93533b298ef07e41487c7254e parents=0028 refs=refs/heads/root
+ref refs/queue/fork/43/00000000000000000060 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000062 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000067 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000073 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000079 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000084 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000096 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000102 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+ref refs/queue/fork/43/00000000000000000104 dcdd4815d3c4232b0c95bf3209b80c0ecd75c605
+message 0000 00 Root
+message 0000 01 
+message 0000 02 Agentfs-Writer: agentfs
+message 0000 03 Agentfs-Cause: Root
+message 0000 04 Agentfs-Tree: root
+message 0000 05 Agentfs-Event: 0
+message 0000 06 Agentfs-Volume: test
+message 0000 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0001 00 Create by w
+message 0001 01 
+message 0001 02 Agentfs-Writer: w
+message 0001 03 Agentfs-Cause: Direct
+message 0001 04 Agentfs-Tree: root
+message 0001 05 Agentfs-Event: 1
+message 0001 06 Agentfs-Volume: test
+message 0001 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0001 08 Agentfs-Format: envelope-2
+message 0002 00 Direct by w
+message 0002 01 
+message 0002 02 Agentfs-Writer: w
+message 0002 03 Agentfs-Cause: Direct
+message 0002 04 Agentfs-Tree: root
+message 0002 05 Agentfs-Event: 5
+message 0002 06 Agentfs-Volume: test
+message 0002 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0002 08 Agentfs-Format: envelope-2
+message 0002 09 Agentfs-Open: 1
+message 0003 00 Direct by w
+message 0003 01 
+message 0003 02 Agentfs-Writer: w
+message 0003 03 Agentfs-Cause: Direct
+message 0003 04 Agentfs-Tree: root
+message 0003 05 Agentfs-Event: 11
+message 0003 06 Agentfs-Volume: test
+message 0003 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0003 08 Agentfs-Format: envelope-2
+message 0003 09 Agentfs-Open: 6
+message 0004 00 Direct by w
+message 0004 01 
+message 0004 02 Agentfs-Writer: w
+message 0004 03 Agentfs-Cause: Direct
+message 0004 04 Agentfs-Tree: root
+message 0004 05 Agentfs-Event: 16
+message 0004 06 Agentfs-Volume: test
+message 0004 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0004 08 Agentfs-Format: envelope-2
+message 0004 09 Agentfs-Open: 12
+message 0005 00 Create by w
+message 0005 01 
+message 0005 02 Agentfs-Writer: w
+message 0005 03 Agentfs-Cause: Direct
+message 0005 04 Agentfs-Tree: root
+message 0005 05 Agentfs-Event: 17
+message 0005 06 Agentfs-Volume: test
+message 0005 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0005 08 Agentfs-Format: envelope-2
+message 0006 00 Direct by w
+message 0006 01 
+message 0006 02 Agentfs-Writer: w
+message 0006 03 Agentfs-Cause: Direct
+message 0006 04 Agentfs-Tree: root
+message 0006 05 Agentfs-Event: 21
+message 0006 06 Agentfs-Volume: test
+message 0006 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0006 08 Agentfs-Format: envelope-2
+message 0006 09 Agentfs-Open: 17
+message 0007 00 Create by w
+message 0007 01 
+message 0007 02 Agentfs-Writer: w
+message 0007 03 Agentfs-Cause: Direct
+message 0007 04 Agentfs-Tree: root
+message 0007 05 Agentfs-Event: 22
+message 0007 06 Agentfs-Volume: test
+message 0007 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0007 08 Agentfs-Format: envelope-2
+message 0008 00 Direct by w
+message 0008 01 
+message 0008 02 Agentfs-Writer: w
+message 0008 03 Agentfs-Cause: Direct
+message 0008 04 Agentfs-Tree: root
+message 0008 05 Agentfs-Event: 26
+message 0008 06 Agentfs-Volume: test
+message 0008 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0008 08 Agentfs-Format: envelope-2
+message 0008 09 Agentfs-Open: 22
+message 0009 00 Rename by w
+message 0009 01 
+message 0009 02 Agentfs-Writer: w
+message 0009 03 Agentfs-Cause: Direct
+message 0009 04 Agentfs-Tree: root
+message 0009 05 Agentfs-Event: 27
+message 0009 06 Agentfs-Volume: test
+message 0009 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0009 08 Agentfs-Format: envelope-2
+message 0010 00 Symlink by w
+message 0010 01 
+message 0010 02 Agentfs-Writer: w
+message 0010 03 Agentfs-Cause: Direct
+message 0010 04 Agentfs-Tree: root
+message 0010 05 Agentfs-Event: 28
+message 0010 06 Agentfs-Volume: test
+message 0010 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0010 08 Agentfs-Format: envelope-2
+message 0011 00 Mkdir by w
+message 0011 01 
+message 0011 02 Agentfs-Writer: w
+message 0011 03 Agentfs-Cause: Direct
+message 0011 04 Agentfs-Tree: root
+message 0011 05 Agentfs-Event: 29
+message 0011 06 Agentfs-Volume: test
+message 0011 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0011 08 Agentfs-Format: envelope-2
+message 0012 00 Create by w
+message 0012 01 
+message 0012 02 Agentfs-Writer: w
+message 0012 03 Agentfs-Cause: Direct
+message 0012 04 Agentfs-Tree: root
+message 0012 05 Agentfs-Event: 30
+message 0012 06 Agentfs-Volume: test
+message 0012 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0012 08 Agentfs-Format: envelope-2
+message 0013 00 Direct by w
+message 0013 01 
+message 0013 02 Agentfs-Writer: w
+message 0013 03 Agentfs-Cause: Direct
+message 0013 04 Agentfs-Tree: root
+message 0013 05 Agentfs-Event: 34
+message 0013 06 Agentfs-Volume: test
+message 0013 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0013 08 Agentfs-Format: envelope-2
+message 0013 09 Agentfs-Open: 30
+message 0014 00 Meta by w
+message 0014 01 
+message 0014 02 Agentfs-Writer: w
+message 0014 03 Agentfs-Cause: Direct
+message 0014 04 Agentfs-Tree: root
+message 0014 05 Agentfs-Event: 35
+message 0014 06 Agentfs-Volume: test
+message 0014 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0014 08 Agentfs-Format: envelope-2
+message 0015 00 Create by w
+message 0015 01 
+message 0015 02 Agentfs-Writer: w
+message 0015 03 Agentfs-Cause: Direct
+message 0015 04 Agentfs-Tree: root
+message 0015 05 Agentfs-Event: 38
+message 0015 06 Agentfs-Volume: test
+message 0015 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0015 08 Agentfs-Format: envelope-2
+message 0016 00 Direct by w
+message 0016 01 
+message 0016 02 Agentfs-Writer: w
+message 0016 03 Agentfs-Cause: Direct
+message 0016 04 Agentfs-Tree: root
+message 0016 05 Agentfs-Event: 41
+message 0016 06 Agentfs-Volume: test
+message 0016 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0016 08 Agentfs-Format: envelope-2
+message 0016 09 Agentfs-Open: 36
+message 0017 00 Unlink by w
+message 0017 01 
+message 0017 02 Agentfs-Writer: w
+message 0017 03 Agentfs-Cause: Direct
+message 0017 04 Agentfs-Tree: root
+message 0017 05 Agentfs-Event: 42
+message 0017 06 Agentfs-Volume: test
+message 0017 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0017 08 Agentfs-Format: envelope-2
+message 0018 00 Direct by w
+message 0018 01 
+message 0018 02 Agentfs-Writer: w
+message 0018 03 Agentfs-Cause: Direct
+message 0018 04 Agentfs-Tree: fork/43
+message 0018 05 Agentfs-Event: 49
+message 0018 06 Agentfs-Volume: test
+message 0018 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0018 08 Agentfs-Format: envelope-2
+message 0018 09 Agentfs-Open: 45
+message 0019 00 Direct by w
+message 0019 01 
+message 0019 02 Agentfs-Writer: w
+message 0019 03 Agentfs-Cause: Direct
+message 0019 04 Agentfs-Tree: root
+message 0019 05 Agentfs-Event: 54
+message 0019 06 Agentfs-Volume: test
+message 0019 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0019 08 Agentfs-Format: envelope-2
+message 0019 09 Agentfs-Open: 50
+message 0020 00 Direct by w
+message 0020 01 
+message 0020 02 Agentfs-Writer: w
+message 0020 03 Agentfs-Cause: Direct
+message 0020 04 Agentfs-Tree: root
+message 0020 05 Agentfs-Event: 60
+message 0020 06 Agentfs-Volume: test
+message 0020 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0020 08 Agentfs-Format: envelope-2
+message 0020 09 Agentfs-Open: 56
+message 0021 00 Landing by w
+message 0021 01 
+message 0021 02 Agentfs-Writer: w
+message 0021 03 Agentfs-Cause: Landing
+message 0021 04 Agentfs-Tree: root
+message 0021 05 Agentfs-Event: 62
+message 0021 06 Agentfs-Volume: test
+message 0021 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0021 08 Agentfs-Format: envelope-2
+message 0022 00 Direct by w
+message 0022 01 
+message 0022 02 Agentfs-Writer: w
+message 0022 03 Agentfs-Cause: Direct
+message 0022 04 Agentfs-Tree: root
+message 0022 05 Agentfs-Event: 67
+message 0022 06 Agentfs-Volume: test
+message 0022 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0022 08 Agentfs-Format: envelope-2
+message 0023 00 Direct by w
+message 0023 01 
+message 0023 02 Agentfs-Writer: w
+message 0023 03 Agentfs-Cause: Direct
+message 0023 04 Agentfs-Tree: fork/43
+message 0023 05 Agentfs-Event: 90
+message 0023 06 Agentfs-Volume: test
+message 0023 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0023 08 Agentfs-Format: envelope-2
+message 0023 09 Agentfs-Open: 85
+message 0024 00 Direct by w
+message 0024 01 
+message 0024 02 Agentfs-Writer: w
+message 0024 03 Agentfs-Cause: Direct
+message 0024 04 Agentfs-Tree: root
+message 0024 05 Agentfs-Event: 73
+message 0024 06 Agentfs-Volume: test
+message 0024 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0024 08 Agentfs-Format: envelope-2
+message 0024 09 Agentfs-Open: 68
+message 0025 00 Direct by w
+message 0025 01 
+message 0025 02 Agentfs-Writer: w
+message 0025 03 Agentfs-Cause: Direct
+message 0025 04 Agentfs-Tree: root
+message 0025 05 Agentfs-Event: 79
+message 0025 06 Agentfs-Volume: test
+message 0025 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0025 08 Agentfs-Format: envelope-2
+message 0025 09 Agentfs-Open: 74
+message 0026 00 Direct by w
+message 0026 01 
+message 0026 02 Agentfs-Writer: w
+message 0026 03 Agentfs-Cause: Direct
+message 0026 04 Agentfs-Tree: root
+message 0026 05 Agentfs-Event: 84
+message 0026 06 Agentfs-Volume: test
+message 0026 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0026 08 Agentfs-Format: envelope-2
+message 0026 09 Agentfs-Open: 80
+message 0027 00 Direct by w
+message 0027 01 
+message 0027 02 Agentfs-Writer: w
+message 0027 03 Agentfs-Cause: Direct
+message 0027 04 Agentfs-Tree: root
+message 0027 05 Agentfs-Event: 96
+message 0027 06 Agentfs-Volume: test
+message 0027 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0027 08 Agentfs-Format: envelope-2
+message 0027 09 Agentfs-Open: 92
+message 0028 00 Direct by w
+message 0028 01 
+message 0028 02 Agentfs-Writer: w
+message 0028 03 Agentfs-Cause: Direct
+message 0028 04 Agentfs-Tree: root
+message 0028 05 Agentfs-Event: 102
+message 0028 06 Agentfs-Volume: test
+message 0028 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0028 08 Agentfs-Format: envelope-2
+message 0028 09 Agentfs-Open: 98
+message 0029 00 Meta by w
+message 0029 01 
+message 0029 02 Agentfs-Writer: w
+message 0029 03 Agentfs-Cause: Direct
+message 0029 04 Agentfs-Tree: root
+message 0029 05 Agentfs-Event: 104
+message 0029 06 Agentfs-Volume: test
+message 0029 07 Agentfs-Volume-Id: 00000000-0000-0000-0000-000000000001
+message 0029 08 Agentfs-Format: envelope-2
+leaf refs/heads/fork/43 lines/2e/65/a [1,{"ancestors":[{"count":3,"version":"5:1"},{"count":1,"version":"11:1"},{"count":1,"over":"5:2","version":"16:1"},{"count":1,"over":"5:1","version":"49:1"},{"count":1,"over":"5:3","version":"54:1"},{"count":1,"over":"49:1","version":"90:1"},{"count":1,"over":"16:1","version":"90:2"},{"count":1,"over":"54:1","version":"90:3"},{"count":1,"over":"11:1","version":"90:4"}],"lines":[{"count":1,"identity":"5:1","version":"90:1"},{"count":2,"dead":true,"identity":"5:2","version":"90:2"},{"count":1,"dead":true,"identity":"11:1","version":"90:4"}]},{"gid":1000,"kind":"file","mode":"0644","uid":1000}]
+leaf refs/heads/fork/43 lines/32/f6/t [36,{"ancestors":[{"count":1,"version":"41:1"},{"count":1,"over":"41:1","version":"60:1"}],"lines":[{"count":1,"identity":"41:1","version":"60:1"}]},{"gid":1000,"kind":"file","mode":"0644","uid":1000}]
+leaf refs/heads/fork/43 lines/ba/f7/l [28,{"ancestors":[{"count":1,"version":"28:1"}],"lines":[{"count":1,"identity":"28:1","open":1,"version":"28:1"}]},{"gid":1000,"kind":"symlink","mode":"0777","uid":1000}]
+leaf refs/heads/fork/43 lines/c3/82/d/f [30,{"ancestors":[{"count":1,"version":"34:1"}],"lines":[{"count":1,"identity":"34:1","version":"34:1"}]},{"gid":1000,"kind":"file","mode":"0600","uid":1000}]
+leaf refs/heads/root lines/2e/65/a [1,{"ancestors":[{"count":3,"version":"5:1"},{"count":1,"version":"11:1"},{"count":1,"over":"5:2","version":"16:1"},{"count":1,"over":"5:1","version":"49:1"},{"count":1,"over":"5:3","version":"54:1"},{"count":1,"over":"49:1","version":"73:1"},{"count":1,"over":"16:1","version":"73:2"},{"count":1,"over":"54:1","version":"73:3"},{"count":1,"over":"11:1","version":"73:4"},{"count":1,"over":"73:1","version":"96:1"}],"lines":[{"count":1,"identity":"5:1","version":"96:1"},{"count":1,"identity":"5:2","version":"73:2"},{"count":1,"dead":true,"identity":"5:3","version":"73:3"},{"count":1,"dead":true,"identity":"11:1","version":"73:4"}]},{"gid":1000,"kind":"file","mode":"0600","uid":1000}]
+leaf refs/heads/root lines/32/f6/t [36,{"ancestors":[{"count":1,"version":"41:1"},{"count":1,"over":"41:1","version":"60:1"},{"count":1,"over":"60:1","version":"84:1"},{"count":1,"over":"84:1","version":"102:1"}],"lines":[{"count":1,"identity":"41:1","version":"102:1"}]},{"gid":1000,"kind":"file","mode":"0644","uid":1000}]
+leaf refs/heads/root lines/ba/f7/l [28,{"ancestors":[{"count":1,"version":"28:1"}],"lines":[{"count":1,"identity":"28:1","open":1,"version":"28:1"}]},{"gid":1000,"kind":"symlink","mode":"0777","uid":1000}]
+leaf refs/heads/root lines/c3/82/d/f [30,{"ancestors":[{"count":1,"version":"34:1"},{"count":1,"over":"34:1","version":"67:1"},{"count":1,"version":"67:2"},{"count":2,"over":"67:1","version":"79:1"}],"lines":[{"count":1,"identity":"34:1","version":"79:1"},{"count":1,"dead":true,"identity":"67:2","version":"79:2"}]},{"gid":1000,"kind":"file","mode":"0644","uid":1000}]
+leaf refs/queue/root/00000000000000000090 lines/2e/65/a [1,{"ancestors":[{"count":3,"version":"5:1"},{"count":1,"version":"11:1"},{"count":1,"over":"5:2","version":"16:1"},{"count":1,"over":"5:1","version":"49:1"},{"count":1,"over":"5:3","version":"54:1"},{"count":1,"over":"49:1","version":"90:1"},{"count":1,"over":"16:1","version":"90:2"},{"count":1,"over":"54:1","version":"90:3"},{"count":1,"over":"11:1","version":"90:4"}],"lines":[{"count":1,"identity":"5:1","version":"90:1"},{"count":2,"dead":true,"identity":"5:2","version":"90:2"},{"count":1,"dead":true,"identity":"11:1","version":"90:4"}]},{"gid":1000,"kind":"file","mode":"0644","uid":1000}]
+leaf refs/queue/root/00000000000000000090 lines/32/f6/t [36,{"ancestors":[{"count":1,"version":"41:1"},{"count":1,"over":"41:1","version":"60:1"}],"lines":[{"count":1,"identity":"41:1","version":"60:1"}]},{"gid":1000,"kind":"file","mode":"0644","uid":1000}]
+leaf refs/queue/root/00000000000000000090 lines/ba/f7/l [28,{"ancestors":[{"count":1,"version":"28:1"}],"lines":[{"count":1,"identity":"28:1","open":1,"version":"28:1"}]},{"gid":1000,"kind":"symlink","mode":"0777","uid":1000}]
+leaf refs/queue/root/00000000000000000090 lines/c3/82/d/f [30,{"ancestors":[{"count":1,"version":"34:1"}],"lines":[{"count":1,"identity":"34:1","version":"34:1"}]},{"gid":1000,"kind":"file","mode":"0600","uid":1000}]
+entry 0001 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Create":{"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"path":"a","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":1},"old":{"oid":"#0"}}]}}}
+entry 0002 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":14,"offset":0}},"handle":1}}} tail=14:4cb29ea38f70d7c61b2a3a25b02e3bdf44905402
+entry 0003 {"at_ns":"*","entry":{"CloseBegun":{"handle":1}}}
+entry 0004 {"at_ns":"*","entry":"Bytes"} tail=32:b17bf531941a91cd4dc673427a2e2eec1eab8824
+entry 0005 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":1,"outcome":{"Saved":{"chunks":1,"len":14}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":5},"old":{"step":1}}]}}}
+entry 0006 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":1,"path":"a","tree":"root"}}}
+entry 0007 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":0,"offset":0}},"handle":6}}}
+entry 0008 {"at_ns":"*","entry":{"Call":{"call":{"Append":{"len":5}},"handle":6}}} tail=5:8510665149157c2bc901848c3e0b746954e9cbd9
+entry 0009 {"at_ns":"*","entry":{"CloseBegun":{"handle":6}}}
+entry 0010 {"at_ns":"*","entry":"Bytes"} tail=32:c345e3856c25d4ab47cd0415484b4fe732aba241
+entry 0011 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":6,"outcome":{"Saved":{"chunks":1,"len":19}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":11},"old":{"step":5}}]}}}
+entry 0012 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":1,"path":"a","tree":"root"}}}
+entry 0013 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":3,"offset":4}},"handle":12}}} tail=3:17f548e79974656068a85acdc6111fc95b87a652
+entry 0014 {"at_ns":"*","entry":{"CloseBegun":{"handle":12}}}
+entry 0015 {"at_ns":"*","entry":"Bytes"} tail=32:311169cd8406b1fd5d7a7c752705f765de3cde86
+entry 0016 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":12,"outcome":{"Saved":{"chunks":1,"len":19}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":16},"old":{"step":11}}]}}}
+entry 0017 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Create":{"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"path":"b","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":17},"old":{"step":16}}]}}}
+entry 0018 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":4,"offset":0}},"handle":17}}} tail=4:af9c6fd168ea28cf99aa2c2dd9057a8b720e2262
+entry 0019 {"at_ns":"*","entry":{"CloseBegun":{"handle":17}}}
+entry 0020 {"at_ns":"*","entry":"Bytes"} tail=32:744a0ca6a449bb32c748f14b2a6963f8a8ee8b4a
+entry 0021 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":17,"outcome":{"Saved":{"chunks":1,"len":4}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":21},"old":{"step":17}}]}}}
+entry 0022 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Create":{"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"path":"c","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":22},"old":{"step":21}}]}}}
+entry 0023 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":8,"offset":0}},"handle":22}}} tail=8:447d13e1aa3089069d0182c1c3decd7b4372229b
+entry 0024 {"at_ns":"*","entry":{"CloseBegun":{"handle":22}}}
+entry 0025 {"at_ns":"*","entry":"Bytes"} tail=32:63dd2eae8838be050bbc2bffbdd0b6e541d81c42
+entry 0026 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":22,"outcome":{"Saved":{"chunks":1,"len":8}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":26},"old":{"step":22}}]}}}
+entry 0027 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Rename":{"from":"c","to":"b","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":27},"old":{"step":26}}]}}}
+entry 0028 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Symlink":{"meta":{"gid":1000,"kind":"symlink","mode":"0777","uid":1000},"path":"l","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":28},"old":{"step":27}}]}}} tail=1:2e65efe2a145dda7ee51d1741299f848e5bf752e
+entry 0029 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Mkdir":{"meta":{"gid":1000,"kind":"dir","mode":"0644","uid":1000},"path":"d","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":29},"old":{"step":28}}]}}}
+entry 0030 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Create":{"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"path":"d/f","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":30},"old":{"step":29}}]}}}
+entry 0031 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":4,"offset":0}},"handle":30}}} tail=4:8adea077e2077066fb4f5185158112cfd8a44dc3
+entry 0032 {"at_ns":"*","entry":{"CloseBegun":{"handle":30}}}
+entry 0033 {"at_ns":"*","entry":"Bytes"} tail=32:90cf74d9b7c7f05c7a076ca07e362ada767aef33
+entry 0034 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":30,"outcome":{"Saved":{"chunks":1,"len":4}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":34},"old":{"step":30}}]}}}
+entry 0035 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"SetMeta":{"meta":{"gid":1000,"kind":"file","mode":"0600","uid":1000},"path":"d/f","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":35},"old":{"step":34}}]}}}
+entry 0036 {"at_ns":"*","entry":{"AnonymousOpen":{"by":{"at":{},"writer":"w"},"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"tree":"root"}}}
+entry 0037 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":4,"offset":0}},"handle":36}}} tail=4:a9a5aecf429fd8a0d81fbd5fd37006bfa498d5c1
+entry 0038 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Link":{"object":36,"path":"t","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":38},"old":{"step":35}}]}}}
+entry 0039 {"at_ns":"*","entry":{"CloseBegun":{"handle":36}}}
+entry 0040 {"at_ns":"*","entry":"Bytes"} tail=32:218bcc5772702714d4be8b76755da49e97f8845a
+entry 0041 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":36,"outcome":{"Saved":{"chunks":1,"len":4}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":41},"old":{"step":38}}]}}}
+entry 0042 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Unlink":{"path":"b","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":42},"old":{"step":41}}]}}}
+entry 0043 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"agentfs"},"change":{"Fork":{"upstream":"root"}},"pointers":[{"name":"refs/heads/fork/43","new":{"step":42},"old":null}]}}}
+entry 0044 {"at_ns":"*","entry":{"Switch":{"pointers":[{"name":"refs/heads/root","oid":"#17","step":42}]}}}
+entry 0045 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":1,"path":"a","tree":"fork/43"}}}
+entry 0046 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":3,"offset":0}},"handle":45}}} tail=3:d298bda40b0ea6cf0634ef50f03aeb9e4504e7f2
+entry 0047 {"at_ns":"*","entry":{"CloseBegun":{"handle":45}}}
+entry 0048 {"at_ns":"*","entry":"Bytes"} tail=32:ce50ef497473968726a95bbe3cb127fbb4144b96
+entry 0049 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":45,"outcome":{"Saved":{"chunks":1,"len":19}},"pages":[],"tree":"fork/43"}},"pointers":[{"name":"refs/heads/fork/43","new":{"step":49},"old":{"step":42}},{"name":"refs/queue/root/00000000000000000049","new":{"step":49},"old":null}]}}}
+entry 0050 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":1,"path":"a","tree":"root"}}}
+entry 0051 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":5,"offset":8}},"handle":50}}} tail=5:08d24442192298d8ac4e55b26368db2095e88b79
+entry 0052 {"at_ns":"*","entry":{"CloseBegun":{"handle":50}}}
+entry 0053 {"at_ns":"*","entry":"Bytes"} tail=32:e22eff58798bd8f218580a059b8ea57e12cd03d9
+entry 0054 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":50,"outcome":{"Saved":{"chunks":1,"len":19}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":54},"old":{"oid":"#17"}},{"name":"refs/queue/fork/43/00000000000000000054","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0055 {"at_ns":"*","entry":{"Switch":{"pointers":[{"name":"refs/heads/fork/43","oid":"#18","step":49},{"name":"refs/queue/root/00000000000000000049","oid":"#18","step":49}]}}}
+entry 0056 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":36,"path":"t","tree":"root"}}}
+entry 0057 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":4,"offset":0}},"handle":56}}} tail=4:660915d36847315cabb6dc88902acffb7c2c4051
+entry 0058 {"at_ns":"*","entry":{"CloseBegun":{"handle":56}}}
+entry 0059 {"at_ns":"*","entry":"Bytes"} tail=32:a94ac46c60a69b88e85da076644d706e67c22590
+entry 0060 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":56,"outcome":{"Saved":{"chunks":1,"len":4}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":60},"old":{"step":54}},{"name":"refs/queue/fork/43/00000000000000000060","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0061 {"at_ns":"*","entry":"Bytes"} tail=19:5316d322ea57742495745858c6216e49262ce72e
+entry 0062 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"agentfs"},"change":{"Take":{"take":{"chunks":1,"collisions":[],"decided_at":60,"dirs":[],"entry":"refs/queue/root/00000000000000000049","files":[[1,{"lines":{"ancestors":[{"count":3,"version":"5:1"},{"count":1,"version":"11:1"},{"count":1,"over":"5:2","version":"16:1"},{"count":1,"over":"5:1","version":"49:1"},{"count":1,"over":"5:3","version":"54:1"}],"lines":[{"count":1,"identity":"5:1","version":"49:1"},{"count":1,"identity":"5:2","version":"16:1"},{"count":1,"identity":"5:3","version":"54:1"},{"count":1,"identity":"11:1","version":"11:1"}]},"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"object":1}]],"head":{"Landing":{"incoming":"#18"}},"lens":[19],"names":[],"whole":true},"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":62},"old":{"step":60}},{"name":"refs/queue/root/00000000000000000049","new":null,"old":{"oid":"#18"}},{"name":"refs/queue/fork/43/00000000000000000062","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0063 {"at_ns":"*","entry":"Bytes"} tail=23:5af277a81f6023e4b7edaf6a71621631459e45e4
+entry 0064 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"agentfs"},"change":{"Take":{"take":{"chunks":1,"collisions":[],"decided_at":62,"dirs":[],"entry":"refs/queue/fork/43/00000000000000000054","files":[[1,{"lines":{"ancestors":[{"count":3,"version":"5:1"},{"count":1,"version":"11:1"},{"count":1,"over":"5:2","version":"16:1"},{"count":1,"over":"5:1","version":"49:1"},{"count":1,"over":"5:3","version":"54:1"}],"lines":[{"count":1,"identity":"5:1","version":"49:1"},{"count":1,"identity":"5:2","version":"16:1"},{"count":1,"identity":"5:3","version":"54:1"},{"count":1,"identity":"11:1","version":"11:1"}]},"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"object":1}],[36,{"lines":{"ancestors":[{"count":1,"version":"41:1"},{"count":1,"over":"41:1","version":"60:1"}],"lines":[{"count":1,"identity":"41:1","version":"60:1"}]},"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"object":36}]],"head":{"FastForward":{"to":"#21"}},"lens":[19,4],"names":[],"whole":true},"tree":"fork/43"}},"pointers":[{"name":"refs/heads/fork/43","new":{"oid":"#21"},"old":{"oid":"#18"}},{"name":"refs/queue/fork/43/00000000000000000054","new":null,"old":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"}}]}}}
+entry 0065 {"at_ns":"*","entry":{"Switch":{"pointers":[{"name":"refs/heads/root","oid":"#21","step":62}]}}}
+entry 0066 {"at_ns":"*","entry":"Bytes"} tail=15:666598a3f90fe6a9b1ed3abe91bbb731cc28b2cf
+entry 0067 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Replace":{"chunks":1,"len":15,"meta":{"gid":1000,"kind":"file","mode":"0644","uid":1000},"path":"d/f","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":67},"old":{"oid":"#21"}},{"name":"refs/queue/fork/43/00000000000000000067","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0068 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":1,"path":"a","tree":"root"}}}
+entry 0069 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":11,"offset":0}},"handle":68}}} tail=11:fbbee861521bd5355538b096fa3998541cd33909
+entry 0070 {"at_ns":"*","entry":{"Call":{"call":{"Truncate":11},"handle":68}}}
+entry 0071 {"at_ns":"*","entry":{"CloseBegun":{"handle":68}}}
+entry 0072 {"at_ns":"*","entry":"Bytes"} tail=32:df6957134b7263449822b21ad59c1b7b86e33c5e
+entry 0073 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":68,"outcome":{"Saved":{"chunks":1,"len":11}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":73},"old":{"step":67}},{"name":"refs/queue/fork/43/00000000000000000073","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0074 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":30,"path":"d/f","tree":"root"}}}
+entry 0075 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":6,"offset":0}},"handle":74}}} tail=6:ab135eefea6f73b921c7fec469b5f0e9db86b910
+entry 0076 {"at_ns":"*","entry":{"Call":{"call":{"Truncate":6},"handle":74}}}
+entry 0077 {"at_ns":"*","entry":{"CloseBegun":{"handle":74}}}
+entry 0078 {"at_ns":"*","entry":"Bytes"} tail=32:ca9503fedfd963b8a409b30c4fceddbf4c4dcc02
+entry 0079 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":74,"outcome":{"Saved":{"chunks":1,"len":6}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":79},"old":{"step":73}},{"name":"refs/queue/fork/43/00000000000000000079","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0080 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":36,"path":"t","tree":"root"}}}
+entry 0081 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":4,"offset":0}},"handle":80}}} tail=4:614e8b6b250ac3615684f5b0b77d1cb1a3fcc2ca
+entry 0082 {"at_ns":"*","entry":{"CloseBegun":{"handle":80}}}
+entry 0083 {"at_ns":"*","entry":"Bytes"} tail=32:991e52e5b633cf6e419d36967256dc1ad72230c0
+entry 0084 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":80,"outcome":{"Saved":{"chunks":1,"len":4}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":84},"old":{"step":79}},{"name":"refs/queue/fork/43/00000000000000000084","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0085 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":1,"path":"a","tree":"fork/43"}}}
+entry 0086 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":7,"offset":0}},"handle":85}}} tail=7:b204a475890897d0cae5e8ee7ddc77607e2f9c5d
+entry 0087 {"at_ns":"*","entry":{"Call":{"call":{"Truncate":7},"handle":85}}}
+entry 0088 {"at_ns":"*","entry":{"CloseBegun":{"handle":85}}}
+entry 0089 {"at_ns":"*","entry":"Bytes"} tail=32:299b87dbb8f3ef2731e4041a90c38cf2ff33ed50
+entry 0090 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":85,"outcome":{"Saved":{"chunks":1,"len":7}},"pages":[],"tree":"fork/43"}},"pointers":[{"name":"refs/heads/fork/43","new":{"step":90},"old":{"oid":"#21"}},{"name":"refs/queue/root/00000000000000000090","new":{"step":90},"old":null}]}}}
+entry 0091 {"at_ns":"*","entry":{"Switch":{"pointers":[{"name":"refs/heads/root","oid":"#26","step":84}]}}}
+entry 0092 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":1,"path":"a","tree":"root"}}}
+entry 0093 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":5,"offset":0}},"handle":92}}} tail=5:cd5927f442dec624faffe02e33339b878ee56784
+entry 0094 {"at_ns":"*","entry":{"CloseBegun":{"handle":92}}}
+entry 0095 {"at_ns":"*","entry":"Bytes"} tail=32:27907561f1f3d5019d6833dcaf796495ced4dd16
+entry 0096 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":92,"outcome":{"Saved":{"chunks":1,"len":11}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":96},"old":{"oid":"#26"}},{"name":"refs/queue/fork/43/00000000000000000096","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0097 {"at_ns":"*","entry":{"Switch":{"pointers":[{"name":"refs/heads/fork/43","oid":"#23","step":90},{"name":"refs/queue/root/00000000000000000090","oid":"#23","step":90}]}}}
+entry 0098 {"at_ns":"*","entry":{"Open":{"by":{"at":{},"writer":"w"},"object":36,"path":"t","tree":"root"}}}
+entry 0099 {"at_ns":"*","entry":{"Call":{"call":{"Write":{"len":4,"offset":0}},"handle":98}}} tail=4:6abd74311a0b0be7f54d740f0637989405a10581
+entry 0100 {"at_ns":"*","entry":{"CloseBegun":{"handle":98}}}
+entry 0101 {"at_ns":"*","entry":"Bytes"} tail=32:bba22b8e26f1a96c3212da21d784255a5ce2a1a5
+entry 0102 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"Save":{"handle":98,"outcome":{"Saved":{"chunks":1,"len":4}},"pages":[],"tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":102},"old":{"step":96}},{"name":"refs/queue/fork/43/00000000000000000102","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+entry 0103 {"at_ns":"*","entry":{"Switch":{"pointers":[{"name":"refs/heads/root","oid":"#28","step":102}]}}}
+entry 0104 {"at_ns":"*","entry":{"Step":{"by":{"at":{},"writer":"w"},"change":{"SetMeta":{"meta":{"gid":1000,"kind":"file","mode":"0600","uid":1000},"path":"a","tree":"root"}},"pointers":[{"name":"refs/heads/root","new":{"step":104},"old":{"oid":"#28"}},{"name":"refs/queue/fork/43/00000000000000000104","new":{"oid":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605"},"old":null}]}}}
+checkpoint {"at_ns":"*","entry":{"Checkpoint":{"built":104,"carried":[],"chunks":[],"locals":{"fork/43":{"dirs":{"":[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}],"d":[29,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]},"files":{"1":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"},"28":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"},"30":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"},"36":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}}},"root":{"dirs":{"":[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}],"d":[29,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]},"files":{"1":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"},"28":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"},"30":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"},"36":{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}}}},"objects":{"fork/43":{"1":1,"28":28,"30":30,"36":36},"root":{"1":1,"28":28,"30":30,"36":36}},"opens":[],"page_saved":[],"page_writes":[],"pointers":{"refs/heads/fork/43":"#23","refs/heads/root":"#29","refs/queue/fork/43/00000000000000000060":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000062":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000067":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000073":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000079":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000084":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000096":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000102":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/fork/43/00000000000000000104":"dcdd4815d3c4232b0c95bf3209b80c0ecd75c605","refs/queue/root/00000000000000000090":"#23"},"salt":"*","step_heads":{"refs/heads/root":104},"upstreams":{"fork/43":"root"}}}}
+built {"moved":[],"through":103,"values":[]}
+built {"moved":[],"through":94,"values":[]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],["d",[29,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}],[28,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}],[30,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}],[36,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[[1,1],[28,28],[30,30],[36,36]],"tree":"fork/43","unnamed":[]}],"through":44,"values":[{"name":"refs/heads/fork/43","oid":"#17","step":42}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],["d",[29,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[],"objects":[],"tree":"root","unnamed":[]}],"through":29,"values":[{"name":"refs/heads/root","oid":"#11","step":29}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[[1,1]],"tree":"root","unnamed":[]}],"through":1,"values":[{"name":"refs/heads/root","oid":"#1","step":1}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[17,null]],"objects":[],"tree":"root","unnamed":[17]}],"through":42,"values":[{"name":"refs/heads/root","oid":"#17","step":42}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[17,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}],[22,null]],"objects":[[17,22]],"tree":"root","unnamed":[22]}],"through":27,"values":[{"name":"refs/heads/root","oid":"#9","step":27}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[17,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[[17,17]],"tree":"root","unnamed":[]}],"through":17,"values":[{"name":"refs/heads/root","oid":"#5","step":17}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[22,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[[22,22]],"tree":"root","unnamed":[]}],"through":22,"values":[{"name":"refs/heads/root","oid":"#7","step":22}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[28,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[[28,28]],"tree":"root","unnamed":[]}],"through":28,"values":[{"name":"refs/heads/root","oid":"#10","step":28}]}
+built {"moved":[{"dirs":[["",[0,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[36,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[[36,36]],"tree":"root","unnamed":[]}],"through":38,"values":[{"name":"refs/heads/root","oid":"#15","step":38}]}
+built {"moved":[{"dirs":[["d",[29,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]]],"dropped":false,"files":[[30,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[[30,30]],"tree":"root","unnamed":[]}],"through":30,"values":[{"name":"refs/heads/root","oid":"#12","step":30}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}],[36,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"fork/43","unnamed":[]}],"through":65,"values":[]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"fork/43","unnamed":[]}],"through":49,"values":[{"name":"refs/heads/fork/43","oid":"#18","step":49},{"name":"refs/queue/root/00000000000000000049","oid":"#18","step":49}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"fork/43","unnamed":[]}],"through":91,"values":[{"name":"refs/heads/fork/43","oid":"#23","step":90},{"name":"refs/queue/root/00000000000000000090","oid":"#23","step":90}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":104,"values":[{"name":"refs/heads/root","oid":"#29","step":104}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":11,"values":[{"name":"refs/heads/root","oid":"#3","step":11}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":16,"values":[{"name":"refs/heads/root","oid":"#4","step":16}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":5,"values":[{"name":"refs/heads/root","oid":"#2","step":5}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":55,"values":[{"name":"refs/heads/root","oid":"#19","step":54}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":62,"values":[{"name":"refs/heads/root","oid":"#21","step":62}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":73,"values":[{"name":"refs/heads/root","oid":"#24","step":73}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[1,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":97,"values":[{"name":"refs/heads/root","oid":"#27","step":96}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[17,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":21,"values":[{"name":"refs/heads/root","oid":"#6","step":21}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[22,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":26,"values":[{"name":"refs/heads/root","oid":"#8","step":26}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[30,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":34,"values":[{"name":"refs/heads/root","oid":"#13","step":34}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[30,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":35,"values":[{"name":"refs/heads/root","oid":"#14","step":35}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[30,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":67,"values":[{"name":"refs/heads/root","oid":"#22","step":67}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[30,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":79,"values":[{"name":"refs/heads/root","oid":"#25","step":79}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[36,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":102,"values":[{"name":"refs/heads/root","oid":"#28","step":102}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[36,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":41,"values":[{"name":"refs/heads/root","oid":"#16","step":41}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[36,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":60,"values":[{"name":"refs/heads/root","oid":"#20","step":60}]}
+built {"moved":[{"dirs":[],"dropped":false,"files":[[36,{"atime_ns":"*","ctime_ns":"*","mtime_ns":"*"}]],"objects":[],"tree":"root","unnamed":[]}],"through":84,"values":[{"name":"refs/heads/root","oid":"#26","step":84}]}

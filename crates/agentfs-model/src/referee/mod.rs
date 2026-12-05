@@ -56,7 +56,8 @@ fn key(i: &Incoming) -> (String, String) {
 /// Rules 3, 10 and 11 at the upstream's queue: one change (`incoming`, from
 /// commit `tip`) into the upstream's head `ours`, a fork's landing and a
 /// transaction's commit alike. `lost`: the change already lost by rule 13 or 14
-/// (`crate::entries`), so none of its lines applies (rule 3e).
+/// (`crate::entries`) or by rule 16 (`crate::groups`), so none of its lines
+/// applies (rule 3e).
 pub(crate) fn land<L: Lineage + ?Sized>(
     git: &L,
     ours: &str,

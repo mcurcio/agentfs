@@ -6,11 +6,12 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use agentfs_contracts::audit::Principal;
-use agentfs_contracts::caps::{LaunchCap, LaunchScope};
+use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope};
 use agentfs_contracts::clients::AttachedLookup;
 use agentfs_contracts::name::ForkKey;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, EventSink, ForkStore, StoreError};
+use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::{ForkId, TreeId};
 use agentfs_contracts::trees::{
     ForkFacts, ForkLookup, ForkPhase, ForkSettings, Landing, TreeError, Trees, TreesEvent,
@@ -140,6 +141,12 @@ where
             .values()
             .find(|facts| facts.key.as_ref() == Some(key))
     }
+
+    /// Every fork Trees holds, whatever its phase, dropped ones included:
+    /// how a launcher finds the keyed forks it made, ended or not.
+    pub fn all(&self) -> impl Iterator<Item = &ForkFacts> {
+        self.forks.values()
+    }
 }
 
 impl<S, E> ForkLookup for TreesService<S, E>
@@ -188,6 +195,36 @@ where
                 StoreError::Refused(_) => TreeError::UpstreamUnknown,
                 other => other.into(),
             })?;
+        let fork = row.value.fork;
+        self.forks.insert(fork, row.value);
+        self.events
+            .publish(Event::Trees(TreesEvent::ForkCreated(fork)));
+        Ok(fork)
+    }
+
+    /// The open fork under `key`, else `Ended` for an ended or dropped one,
+    /// else `NotOnLine` unless the store answers that `base` is on the
+    /// root's line (asked before anything is written, so no fork number is
+    /// taken), else the store's one step and `ForkCreated`.
+    fn create_at(
+        &mut self,
+        key: ForkKey,
+        base: CommitId,
+        by: &IntegratorCap,
+        at: &PodContext,
+    ) -> Result<ForkId, TreeError> {
+        if let Some(facts) = self.keyed(&key) {
+            return match facts.phase {
+                ForkPhase::Open => Ok(facts.fork),
+                ForkPhase::Ended | ForkPhase::Dropped => Err(TreeError::Ended),
+            };
+        }
+        if !self.store.on_line(base)? {
+            return Err(TreeError::NotOnLine(base));
+        }
+        let row = self
+            .store
+            .create_at(key, base, by.launch().launcher(), at)?;
         let fork = row.value.fork;
         self.forks.insert(fork, row.value);
         self.events
@@ -247,6 +284,8 @@ mod tests {
         held: BTreeSet<ForkId>,
         fail: Option<StoreError>,
         ends_at: Vec<Option<PodContext>>,
+        /// The commits on the root's line.
+        line: BTreeSet<CommitId>,
     }
 
     impl Store {
@@ -301,6 +340,20 @@ mod tests {
             };
             self.rows.push(row.clone());
             Ok(row)
+        }
+
+        fn on_line(&self, commit: CommitId) -> Result<bool, StoreError> {
+            Ok(self.line.contains(&commit))
+        }
+
+        fn create_at(
+            &mut self,
+            key: ForkKey,
+            _: CommitId,
+            created_by: &LauncherId,
+            at: &PodContext,
+        ) -> Result<Audited<ForkFacts>, StoreError> {
+            self.create(TreeId::Root, Some(key), SETTINGS, created_by, at)
         }
 
         fn end(
@@ -447,6 +500,65 @@ mod tests {
             restored.create(TreeId::Root, Some(key("pvc-2")), SETTINGS, &cap(), &pod()),
             Ok(other)
         );
+    }
+
+    fn commit(byte: u8) -> CommitId {
+        CommitId::from_bytes([byte; 20])
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test is its own composition root"
+    )]
+    fn integrator() -> IntegratorCap {
+        IntegratorCap::mint(&Minter::new())
+    }
+
+    /// A keyed fork at a commit of the root's line, made by the integrator;
+    /// a second create under its key returns it and writes nothing,
+    /// whatever its base; once ended, the key answers `Ended`.
+    #[test]
+    fn create_at_twice_returns_the_open_fork() {
+        let mut trees = trees();
+        trees.store.line.insert(commit(1));
+        let fork = trees
+            .create_at(key("revert-1"), commit(1), &integrator(), &pod())
+            .unwrap();
+        let facts = trees.facts(fork).unwrap();
+        assert_eq!(facts.created_by, LauncherId::parse("integrator").unwrap());
+        assert_eq!(facts.key, Some(key("revert-1")));
+        assert_eq!(facts.settings.landing, Landing::Automatic);
+        let writes = trees.store.writes;
+        assert_eq!(
+            trees.create_at(key("revert-1"), commit(2), &integrator(), &pod()),
+            Ok(fork)
+        );
+        assert_eq!(trees.store.writes, writes, "nothing written");
+        assert_eq!(trees.events.0, [trees_event(TreesEvent::ForkCreated(fork))]);
+        trees
+            .end_keyed(&key("revert-1"), integrator().launch(), &pod())
+            .unwrap();
+        assert_eq!(
+            trees.create_at(key("revert-1"), commit(1), &integrator(), &pod()),
+            Err(TreeError::Ended)
+        );
+    }
+
+    /// A base off the root's line is refused before anything is written:
+    /// no fork number is taken.
+    #[test]
+    fn create_at_off_the_line_is_refused() {
+        let mut trees = trees();
+        assert_eq!(
+            trees.create_at(key("revert-2"), commit(2), &integrator(), &pod()),
+            Err(TreeError::NotOnLine(commit(2)))
+        );
+        assert_eq!(trees.store.writes, 0, "nothing written");
+        assert!(trees.events.0.is_empty());
+        let next = trees
+            .create(TreeId::Root, None, SETTINGS, &cap(), &pod())
+            .unwrap();
+        assert_eq!(next, ForkId(1), "no fork number taken");
     }
 
     /// A fork that needs approval is refused before anything is written,

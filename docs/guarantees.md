@@ -8,7 +8,7 @@ agentfs has two engines. Every launcher runs tree views: the sidecar, the
 Docker examples, the CLI's `agentfs init` and `agentfs mount`, and the CSI
 driver. Their promises are under [tree views](#tree-views) below; they push
 to their remotes, never forcing or deleting a ref ([remotes](remotes.md#tree-volumes)),
-and apply no patches yet. Most of this page is about the recording engine,
+and land queued patches only at a start, before any view ([patches](patches.md)). Most of this page is about the recording engine,
 which serves recording state areas and which no launcher runs any more.
 
 Other pages hold the detail: [recording.md](recording.md) (what is recorded and
@@ -55,9 +55,12 @@ separately. A few boundaries can only be recorded after the fact (a write
 through a shared memory mapping, a file never closed); they are recorded by a
 backstop that runs a short time later.
 
-Empty directories are not recorded, because git cannot represent them.
-Ownership, permission bits other than the executable bit, timestamps and
-extended attributes are not recorded either.
+On the recording engine, empty directories are not recorded, because git
+cannot represent them, and ownership, permission bits other than the
+executable bit, timestamps and extended attributes are not recorded either.
+Tree views record every directory, empty or not, and each entry's owner and
+mode ([what a commit holds](trees.md#what-a-commit-holds)); they record no
+timestamps and support no extended attributes ([limits](trees.md#limits)).
 
 ## Recording comes first
 
@@ -65,8 +68,10 @@ extended attributes are not recorded either.
   its content frozen, and the journal is `fsync`ed, before the call that made it
   returns. Killing the daemon right after `close` returns, then remounting,
   shows the change in history.
-- **Or it fails loudly.** If recording fails (for example the state area is
-  full), the call returns `EIO` and agentfs raises an alarm (`RecordFailed`).
+- **Or it fails loudly.** On the recording engine, if recording fails (for
+  example the state area is full), the call returns `EIO` and agentfs raises
+  an alarm (`RecordFailed`). A tree view's failure is
+  [below](#tree-views).
   The inode stays marked as changed, or the path goes on a repair queue that
   survives restarts, so a later boundary or the next mount records it. Many
   programs ignore errors from `close`: the alarm is what people see.
@@ -140,16 +145,14 @@ stopped workload. See [recording.md](recording.md#files-changed-in-place-the-fsy
 
 ## Recovery is safe by default
 
-`agentfs restore` and `agentfs revert` check everything before they write. They
-never overwrite a change that is not in history, even with `--force`; they
-refuse paths agentfs would not record; and they refuse to write over untracked
-files. `--force` overrides only refusals where nothing is lost. Each path is
-re-checked just before it changes.
-
-One window remains: a workload that opens and writes a file between that
-re-check and the write, without closing it, has those writes replaced before
-they are recorded. Nothing unrecorded is lost only while the workload is
-paused. See [runbooks/recovery-and-undo.md](runbooks/recovery-and-undo.md).
+`agentfs restore` and `agentfs revert` run only on a stopped tree volume: while
+anything holds it they exit 75 and record nothing, so no workload write can
+race them. Every check runs before anything is recorded, and a refusal records
+nothing. Each adds commits and removes none. A revert never overwrites a line
+written after the commit it undoes: it lands by the fork rules, or loses whole
+and is kept under `refs/collisions/root/`. A kill at any point loses nothing,
+and the next run or the next mount finishes it, writing it at most once. See
+[runbooks/recovery-and-undo.md](runbooks/recovery-and-undo.md).
 
 ## Secrets
 
@@ -191,10 +194,6 @@ Accepted residuals of several pods on one volume:
 - **Clock steps.** A late record frozen before a backward step of the wall
   clock, and racing writes after it, are ordered by `ctime`, which the step
   makes arbitrary for up to its length.
-- **Live restores.** A pod that opens a file for writing between the service's
-  per-path question and the write is not seen. A restore stopped at shutdown
-  leaves the one path it was writing, if that outlasts `--shutdown-grace`,
-  written and unrecorded.
 - **Attribution.** A pod's late record (a close, or a sweep while it holds the
   file open) of a path another pod is writing may capture that pod's
   intermediate state, such as an empty file between its `O_TRUNC` and its write,
@@ -299,9 +298,56 @@ What a power cut can lose in a tree view:
   save to survive a power cut calls `fsync`.
 - **A failed disk shows late.** A journal fsync that fails is not a close's
   error. It stops the tree's recording, and the next call answers `EIO`.
+- **A full state area fails the call with `ENOSPC`.** A journal append that
+  fails answers the call that made it with the disk's own error, so a full
+  state area gives the workload `ENOSPC`, not `EIO`. stderr says
+  `tree SaveFailed`, `tree HistoryBuildFailed` and `tree HistoryStalled`;
+  tree views raise no alarm for it yet (their telemetry is the metrics
+  [telemetry](telemetry.md) lists, with no alert rules yet). What the journal holds is built into history
+  at the next start with space ([recording failures](runbooks/recording-failures.md)).
 - **One program's `fsync` pays for every view's unsynced writes.** An fsync
   makes the whole journal durable, so it waits for bytes other programs wrote
   and did not sync.
+- **A database is recorded at its commits.** The files of a database group
+  (`agentfs.commit=fsync agentfs.group=sqlite`) are recorded at points, not
+  at their closes ([members and points](trees.md#members-and-points)). The
+  call that commits a transaction (a `-journal`'s unlink, a `-wal`'s
+  `fsync`) returns only once its point is in the journal, and an `fsync` of
+  a member is answered once that point is durable. After a kill the next open
+  records a recovery point of the files as the database left them, so a hot
+  `-journal` is kept beside its database; a database whose files are its
+  last point's makes none. A database's calls wait for its
+  group alone, but its creates, renames and unlinks hold their directory's
+  lock while they do. Tests: `crates/agentfs-engine/tests/it/tree_groups.rs`
+  (points, recovery after a kill, adoption, the groups' workers), the
+  member tests in `crates/agentfs-fuse/src/tree_view.rs`, and
+  `ci/e2e-trees-groups.sh` (the `image` workflow, ext4): SQLite writers
+  through a mount (`delete` at `FULL` by two processes taking turns, WAL at
+  `FULL` and at `OFF`), the view killed at a seeded moment and inside a
+  point's copy, then every point restored from what a git server received
+  passes `integrity_check`, every commit a `FULL` writer saw return is a
+  point's last row, and each recovery point holds every commit that returned
+  before its kill. A rollback-journal commit at `synchronous=FULL` is not an
+  fsync: a power cut right after it may lose it with its point, as SQLite
+  allows; `EXTRA` keeps it. Power loss: the `groups` leg of
+  `ci/power-loss-trees.sh` (the `phase-1` workflow, ext4 and XFS) replays
+  each returned `COMMIT` of three databases (`delete` at `FULL` and `EXTRA`,
+  WAL at `FULL`) and every flush in the log. Every writer's point restores;
+  a recovery point holds the files as the database left them, and restores
+  once a commit of that database had returned; the reopened volume's head
+  and a writer's point hold every row committed before the cut (at `delete`
+  and `FULL`, every one before the last).
+- **One database per transaction is safe after a kill; a transaction across
+  attached databases is not.** SQLite commits a transaction that writes two
+  or more attached databases (`ATTACH`) by deleting a super-journal
+  (`<db>-mj…`) whose full path each database's `-journal` names, and agentfs
+  makes a point of one database (group) at a time. A kill in the middle of
+  that commit may leave a point that restores torn: one database half
+  written beside a `-journal` whose super-journal the point lacks, which
+  SQLite then does not roll back. A fork, or a restore at another path, can
+  never find the named super-journal at all. Nothing detects such a
+  transaction or prevents it: keep a transaction to one database where it
+  must be whole after a kill ([trees.md](trees.md#members-and-points)).
 
 Its git history is built
 behind the calls: a save is visible to its own client at its release, to the views once

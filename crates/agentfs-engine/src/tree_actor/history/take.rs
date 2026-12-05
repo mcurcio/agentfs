@@ -9,20 +9,22 @@ use git2::Oid;
 
 use std::io;
 
-use super::Objects;
 use super::built::{BuiltSnapshot, Owners};
-use super::format::{self, read_snapshot};
+use super::format::{self, read_commit_snapshot};
 use super::message;
+use super::ports::{Blobs, GitCommit};
 use super::refs;
-use crate::tree_actor::journal::{TAKE_CHUNK, TakeHead};
+use crate::tree_actor::journal::{DecidedFile, TAKE_CHUNK, TakeHead};
 use crate::tree_actor::stages::{Timer, Which};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{STREAMED_BLOB, TreeGit};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::Meta;
-use agentfs_lines::{FileImage, Image, Piece};
+use agentfs_forms::Part;
+use agentfs_forms::keep::{FileValue, Stores};
+use agentfs_lines::{FileImage, Image};
 use agentfs_referee::queue;
-use agentfs_referee::{EventNumber, Lines, MergeFileIdentity};
+use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, Value};
 
 /// A record's value in one commit, as [`LandedInto`] caches it: the commit, and the record (a
 /// file's identity, or none and a directory's path).
@@ -128,7 +130,9 @@ pub(in crate::tree_actor) struct Decided {
 /// is written from them without a line's bytes in any map.
 pub(in crate::tree_actor) struct TakeBytes {
     images: Vec<Box<dyn Image + Send + Sync>>,
-    files: Vec<Vec<Piece>>,
+    files: Vec<Vec<Part>>,
+    /// Each member's record (its length), by identity.
+    kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
 }
 
 impl std::fmt::Debug for TakeBytes {
@@ -141,6 +145,24 @@ impl std::fmt::Debug for TakeBytes {
 }
 
 impl TakeBytes {
+    /// Each member's record (its length), by identity: `TakeRecord.kept`.
+    pub(in crate::tree_actor) fn kept(
+        &self,
+    ) -> Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)> {
+        self.kept.clone()
+    }
+
+    /// The `index`th file's bytes, in order: what a take places in the
+    /// untracked area for a member.
+    pub(in crate::tree_actor) fn reader(&self, index: usize) -> impl io::Read + '_ {
+        PartsReader {
+            images: &self.images,
+            parts: self.files.get(index).map_or(&[][..], Vec::as_slice),
+            at: 0,
+            done: 0,
+        }
+    }
+
     /// Each file's length, in order.
     pub(in crate::tree_actor) fn lens(&self) -> Vec<u64> {
         self.files
@@ -153,7 +175,7 @@ impl TakeBytes {
     /// chunk in memory at a time.
     pub(in crate::tree_actor) fn chunks(&self) -> impl Iterator<Item = io::Result<Vec<u8>>> + '_ {
         let mut pieces = self.files.iter().flatten().copied();
-        let mut current: Option<Piece> = None;
+        let mut current: Option<Part> = None;
         std::iter::from_fn(move || {
             let mut buf = Vec::new();
             while (buf.len() as u64) < TAKE_CHUNK {
@@ -177,7 +199,7 @@ impl TakeBytes {
                         Err(e) => return Some(Err(e)),
                     }
                 }
-                current = Some(Piece {
+                current = Some(Part {
                     offset: piece.offset + n,
                     len: piece.len - n,
                     ..piece
@@ -188,9 +210,43 @@ impl TakeBytes {
     }
 }
 
+/// One file's parts read in order.
+struct PartsReader<'a> {
+    images: &'a [Box<dyn Image + Send + Sync>],
+    parts: &'a [Part],
+    /// The part being read, and how much of it is read.
+    at: usize,
+    done: u64,
+}
+
+impl io::Read for PartsReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(part) = self.parts.get(self.at) {
+            if self.done == part.len {
+                self.at += 1;
+                self.done = 0;
+                continue;
+            }
+            let n = usize::try_from(part.len - self.done)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let got = self.images[part.source].read_at(&mut buf[..n], part.offset + self.done)?;
+            if got == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.done += got as u64;
+            return Ok(got);
+        }
+        Ok(0)
+    }
+}
+
 /// A blob as an image: in memory up to [`STREAMED_BLOB`], else streamed by
 /// `git cat-file` into an unlinked file of the state area.
-fn blob_image(repo: &TreeGit, oid: Oid) -> Result<Box<dyn Image + Send + Sync>> {
+pub(in crate::tree_actor) fn blob_image(
+    repo: &TreeGit,
+    oid: Oid,
+) -> Result<Box<dyn Image + Send + Sync>> {
     if repo.blob_size(oid)? <= STREAMED_BLOB {
         return Ok(Box::new(repo.read_blob(oid)?));
     }
@@ -223,69 +279,78 @@ fn unlinked_file(dir: &std::path::Path) -> io::Result<std::fs::File> {
 }
 
 /// The bytes of each file `files` leaves, from the files of the same identity
-/// in the tree's head and in `sources`.
+/// in the tree's head and in `sources`: its store's parts of their blobs.
 pub(in crate::tree_actor) fn take_bytes(
     snapshot: &BuiltSnapshot,
     tree: TreeId,
-    files: &[(MergeFileIdentity, Option<agentfs_referee::File>)],
+    files: &[(MergeFileIdentity, Option<DecidedFile>)],
     sources: &[Oid],
 ) -> Result<TakeBytes> {
     let repo = snapshot.repo();
-    let commits: Vec<Oid> = snapshot
+    // Each blob is read once, however many commits and files hold it.
+    let blobs = Blobs::default();
+    let commits = snapshot
         .head(tree)
         .into_iter()
         .chain(sources.iter().copied())
-        .collect();
+        .map(|commit| Ok((commit, GitCommit::new(repo, commit, &blobs)?)))
+        .collect::<Result<Vec<_>>>()?;
     let mut images: Vec<Box<dyn Image + Send + Sync>> = Vec::new();
-    let mut by_blob: BTreeMap<Oid, usize> = BTreeMap::new();
+    let stores = Stores::new();
     let mut out = Vec::new();
+    let mut kept = Vec::new();
     for (identity, file) in files {
         let Some(file) = file else {
             continue;
         };
         let mut held = Vec::new();
-        for commit in &commits {
-            if let Some((lines, blob)) = format::file_of(repo, *commit, *identity)? {
-                let at = match by_blob.get(&blob) {
-                    Some(at) => *at,
-                    None => {
-                        images.push(blob_image(repo, blob)?);
-                        by_blob.insert(blob, images.len() - 1);
-                        images.len() - 1
-                    }
-                };
-                held.push((lines, at));
+        for (oid, commit) in &commits {
+            if let Some((value, name)) = format::file_of(repo, *oid, *identity)? {
+                images.push(stores.store(value.keep()).bytes(&value, &name, commit)?);
+                held.push((value, images.len() - 1));
             }
         }
-        let sources: Vec<(&Lines, &dyn Image)> = held
+        let sources: Vec<(&FileValue, &dyn Image)> = held
             .iter()
-            .map(|(lines, at)| (lines, &*images[*at] as &dyn Image))
+            .map(|(value, at)| (value, &*images[*at] as &dyn Image))
             .collect();
-        let pieces = agentfs_lines::pieces(&file.lines, &sources)?;
+        // A lines value's kind names its store; an opaque value's is the
+        // store of the source that shows it.
+        let shown: Vec<&FileValue> = held.iter().map(|(value, _)| value).collect();
+        let (value, parts) = stores
+            .of_decided(&file.value, &shown)?
+            .assemble(&file.value, &sources)?;
+        if value.needs_record() {
+            kept.push((*identity, value.kept().clone()));
+        }
         out.push(
-            pieces
+            parts
                 .into_iter()
-                .map(|p| Piece {
+                .map(|p| Part {
                     source: held[p.source].1,
                     ..p
                 })
                 .collect(),
         );
     }
-    Ok(TakeBytes { images, files: out })
+    Ok(TakeBytes {
+        images,
+        files: out,
+        kept,
+    })
 }
 
-/// Whether two snapshots show the same: the same files, each with the same line
-/// versions in the same order and the same metadata, the same name versions and
-/// the same directories. The versions each line version was written over may
-/// differ.
+/// Whether two snapshots show the same: the same files, each showing the same
+/// value ([`Value::shows_the_same`]: the same line versions in the same order)
+/// and the same metadata, the same name versions and the same directories.
+/// The versions each line version was written over may differ.
 fn shows_the_same(a: &agentfs_referee::Snapshot, b: &agentfs_referee::Snapshot) -> bool {
     a.files.len() == b.files.len()
         && a.names.len() == b.names.len()
         && a.dirs == b.dirs
         && a.files.iter().all(|(id, file)| {
             b.files.get(id).is_some_and(|other| {
-                other.lines.runs() == file.lines.runs() && other.meta == file.meta
+                other.value.shows_the_same(&file.value) && other.meta == file.meta
             })
         })
         && a.names.iter().all(|(id, history)| {
@@ -320,10 +385,9 @@ pub(in crate::tree_actor) fn plan_landing(
     let commit = repo.read_commit(incoming)?;
     let base = *commit.parents.first().ok_or(Error::Format)?;
     let source = message::tree_of(&commit.message)?.ok_or(Error::Format)?;
-    let objects = snapshot.objects(source);
     let files = agentfs_referee::touches(
-        &read_snapshot(repo, base, objects)?,
-        &read_snapshot(repo, incoming, objects)?,
+        &read_commit_snapshot(repo, base)?,
+        &read_commit_snapshot(repo, incoming)?,
     );
     Ok(queue::Plan { source, files })
 }
@@ -339,12 +403,11 @@ pub(in crate::tree_actor) fn decide_landing(
     let current = snapshot.head(tree).ok_or(Error::NotFound)?;
     let incoming_commit = repo.read_commit(incoming)?;
     let base_commit = *incoming_commit.parents.first().ok_or(Error::Format)?;
-    // A file new to `tree` comes on the object its writer's tree has it on.
-    let source = message::tree_of(&incoming_commit.message)?.ok_or(Error::Format)?;
-    let objects = snapshot.objects(source);
+    // Read with no tree's objects: a file new to `tree` is numbered by the
+    // take that lands it (`TakeRecord::numbered`).
     let (base, theirs) = (
-        read_snapshot(repo, base_commit, objects)?,
-        read_snapshot(repo, incoming, objects)?,
+        read_commit_snapshot(repo, base_commit)?,
+        read_commit_snapshot(repo, incoming)?,
     );
     let prior = prior_decisions(repo, current)?;
     let decision = {
@@ -354,14 +417,20 @@ pub(in crate::tree_actor) fn decide_landing(
     let reads = agentfs_referee::consulted(&base, &theirs)?;
     let head = if base_commit == current {
         // Made on the parent's current version: every line replaces the
-        // parent's, so nothing collides, and the save itself is the head.
-        if !decision.collisions.is_empty()
-            || !agentfs_referee::touches(&decision.snapshot, &theirs).is_empty()
-        {
+        // parent's, so nothing collides, and the save itself is the head;
+        // unless the crossing rules took part of it out (a lock, an object's
+        // delete: docs/trees.md, "Nested repositories"), when it is a landing.
+        if !decision.collisions.is_empty() {
             return Err(Error::Format);
         }
-        TakeHead::FastForward {
-            to: incoming.to_string(),
+        if agentfs_referee::touches(&decision.snapshot, &theirs).is_empty() {
+            TakeHead::FastForward {
+                to: incoming.to_string(),
+            }
+        } else {
+            TakeHead::Landing {
+                incoming: incoming.to_string(),
+            }
         }
     } else {
         TakeHead::Landing {
@@ -400,10 +469,9 @@ pub(in crate::tree_actor) fn plan_sync(
         cursor = *parent;
     }
     todo.reverse();
-    let objects = snapshot.objects(upstream);
     let mut values = BTreeMap::new();
     queue::cut(todo, open, |last: Option<&SyncStep>, oid| {
-        let parent = read_snapshot(repo, oid, objects)?;
+        let parent = read_commit_snapshot(repo, oid)?;
         let undecided = agentfs_referee::undecided(
             fork_snapshot,
             &parent,
@@ -416,10 +484,10 @@ pub(in crate::tree_actor) fn plan_sync(
                 values: &mut values,
             },
         )?;
-        let (last_lines, older) = last_lines(repo, &parent, oid, &undecided)?;
+        let (ended, older) = last_values(repo, &parent, oid, &undecided)?;
         let next = {
             let _timer = Timer::start(Which::SyncMerge);
-            agentfs_referee::sync(&parent, fork_snapshot, &undecided, &last_lines)?
+            agentfs_referee::sync(&parent, fork_snapshot, &undecided, &ended)?
         };
         let current = last.map_or(fork_snapshot, |step| &step.snapshot);
         let keys = agentfs_referee::touches(current, &next.snapshot);
@@ -435,29 +503,29 @@ pub(in crate::tree_actor) fn plan_sync(
     })
 }
 
-/// The lines each file held in the parent's last version of it, for the files
-/// the parent at `at` has ended and a fork keeps under an undecided name, and
-/// the commits they were read from. The parent's snapshot has no file to read
-/// them from (finding 44).
-fn last_lines(
+/// The value each file held in the parent's last version of it, for the
+/// files the parent at `at` has ended and a fork keeps under an undecided
+/// name, and the commits they were read from. The parent's snapshot has no
+/// file to read them from (finding 44).
+fn last_values(
     repo: &TreeGit,
     parent: &agentfs_referee::Snapshot,
     at: Oid,
     undecided: &agentfs_referee::Undecided,
-) -> Result<(BTreeMap<MergeFileIdentity, Lines>, Vec<Oid>)> {
+) -> Result<(BTreeMap<MergeFileIdentity, Value>, Vec<Oid>)> {
     let mut wanted = agentfs_referee::ended_files(parent, undecided)?;
-    let mut lines = BTreeMap::new();
+    let mut values = BTreeMap::new();
     let mut older = Vec::new();
     let mut cursor = at;
     while !wanted.is_empty() {
         let Some(previous) = repo.read_commit(cursor)?.parents.first().copied() else {
             break;
         };
-        let snapshot = read_snapshot(repo, previous, &Objects::new())?;
+        let snapshot = read_commit_snapshot(repo, previous)?;
         let before = wanted.len();
         wanted.retain(|id| match snapshot.files.get(id) {
             Some(file) => {
-                lines.insert(*id, file.lines.clone());
+                values.insert(*id, file.value.clone());
                 false
             }
             None => true,
@@ -467,7 +535,7 @@ fn last_lines(
         }
         cursor = previous;
     }
-    Ok((lines, older))
+    Ok((values, older))
 }
 
 /// Whether a landing of `tree` waits in `upstream`'s queue, as built.
@@ -514,7 +582,7 @@ pub(in crate::tree_actor) fn decide_sync(
     if let Some(path) = unruled {
         return Err(Error::Unruled { path });
     }
-    let parent = read_snapshot(snapshot.repo(), target, snapshot.objects(upstream))?;
+    let parent = read_commit_snapshot(snapshot.repo(), target)?;
     // R6.1: a sync that can fast-forward does. It can when nothing of the fork waits
     // for the upstream and the sync shows what the upstream's commit shows (the
     // model's `World::sync`). The fork then takes that commit's line maps and names,
@@ -522,7 +590,7 @@ pub(in crate::tree_actor) fn decide_sync(
     let head = if shows_the_same(&parent, &synced) && !pending_from(snapshot, tree, upstream)? {
         for (id, file) in &mut synced.files {
             if let Some(theirs) = parent.files.get(id) {
-                file.lines = theirs.lines.clone();
+                file.value = theirs.value.clone();
             }
         }
         synced.names = parent.names.clone();
@@ -544,4 +612,64 @@ pub(in crate::tree_actor) fn decide_sync(
         sources,
         reads: BTreeSet::new(),
     })
+}
+
+/// Whether the file at `path` never crosses between two trees (a git lock,
+/// a temporary object: `agentfs_referee::crossing`), judged against a tree
+/// whose files and directories `has_file` and `has_dir` answer: the bare
+/// repositories are the directories holding a file `HEAD`, a directory
+/// `objects` and a directory `refs`, as the landing rules find them.
+pub(in crate::tree_actor) fn never_crosses(
+    path: &str,
+    has_file: impl Fn(&str) -> bool,
+    has_dir: impl Fn(&str) -> bool,
+) -> bool {
+    use agentfs_referee::crossing::{Crossing, crossing};
+    let joined = |dir: &str, name: &str| {
+        if dir.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    crossing(path, |dir| {
+        has_file(&joined(dir, "HEAD"))
+            && has_dir(&joined(dir, "objects"))
+            && has_dir(&joined(dir, "refs"))
+    }) == Crossing::Never
+}
+
+/// `snapshot` with every live file at a path that never crosses taken out,
+/// its name with it, and those files' paths: what a new fork's start holds
+/// of a commit (the owner's lock rule; docs/trees.md, "Forks").
+///
+/// # Errors
+///
+/// [`Error::Format`] for a name history that does not read.
+pub(in crate::tree_actor) fn without_never(
+    snapshot: &agentfs_referee::Snapshot,
+) -> Result<(agentfs_referee::Snapshot, Vec<String>)> {
+    let mut live = BTreeMap::new();
+    for id in snapshot.files.keys() {
+        if let Some(path) = snapshot
+            .names
+            .get(id)
+            .map(NameHistory::path)
+            .transpose()?
+            .flatten()
+        {
+            live.insert(path.to_owned(), *id);
+        }
+    }
+    let has_dir = |dir: &str| snapshot.dirs.contains_key(dir);
+    let mut out = snapshot.clone();
+    let mut locks = Vec::new();
+    for (path, id) in &live {
+        if never_crosses(path, |p| live.contains_key(p), has_dir) {
+            out.files.remove(id);
+            out.names.remove(id);
+            locks.push(path.clone());
+        }
+    }
+    Ok((out, locks))
 }

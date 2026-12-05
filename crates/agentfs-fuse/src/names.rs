@@ -5,12 +5,10 @@
 //! - [`Class::Record`]: a valid repository path, handed to the recorder
 //!   (which still applies the path rules and checks);
 //! - [`Class::InGitDir`]: a path with a component that is exactly `.git`.
-//!   It is never recorded (git cannot store it). Whether it raises an alarm
-//!   depends on what that `.git` is, which only the backing tree can tell
-//!   ([`crate::boundary`]): git's own data (a `git init` at the mount root,
-//!   a nested clone's git directory, a gitfile) is skipped silently, since
-//!   `git clone` on the mount would otherwise raise one alarm per object;
-//!   anything else named `.git` raises `PathRefused`;
+//!   It is never recorded (git cannot store it) and raises `PathRefused`
+//!   once per `.git` per mount ([`crate::boundary`]), at the mount root or
+//!   in a nested repository alike, so `git clone` on the mount raises one
+//!   alarm, not one per object;
 //! - [`Class::Invalid`]: anything else git cannot store: a `.git`
 //!   look-alike (`.GIT`, `git~1`, `.git.`), a name that is not UTF-8, or an
 //!   empty, `.` or `..` component. These are not recorded and raise

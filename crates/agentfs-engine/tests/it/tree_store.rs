@@ -631,6 +631,101 @@ fn a_take_of_a_dropped_fork_is_empty() {
     );
 }
 
+/// A fork dropped while its take is decided (the upstream's settle on
+/// another thread, as a staged volume's take worker meets it): the take finds
+/// its queue gone and is empty, never a failure (no `tree TakeFailed`, no
+/// failed take counted).
+#[test]
+fn a_fork_dropped_while_its_take_is_decided_is_empty() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_engine::tree_actor::{TakeFailureCounts, Took};
+
+    /// Bounds only a take that never decides: nothing waits on it.
+    const HANG: Duration = Duration::from_secs(60);
+    let tmp = tempfile::tempdir().unwrap();
+    let recording = serve(tmp.path());
+    let mut trees = service(&recording);
+    let fork = create(&mut trees);
+    put(&recording, ROOT, "a", b"for the fork\n");
+    let (decided, paused) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let once = Mutex::new(Some((decided, resumed)));
+    recording.on_take_decided_with(move || {
+        let first = once.lock().unwrap().take();
+        if let Some((decided, resumed)) = first {
+            decided.send(()).unwrap();
+            let _ = resumed.recv_timeout(HANG);
+        }
+    });
+    let taking = Arc::clone(&recording);
+    let taken = std::thread::spawn(move || taking.take_next(fork.into()));
+    paused
+        .recv_timeout(HANG)
+        .expect("the fork's sync was decided");
+    trees.end(fork, &cap(), &at()).unwrap();
+    assert_eq!(phase(&trees, fork), ForkPhase::Dropped);
+    resume.send(()).unwrap();
+    assert_eq!(taken.join().unwrap().unwrap(), Took::Empty);
+    assert_eq!(
+        recording.actor().unwrap().take_failures().counts(),
+        TakeFailureCounts::default()
+    );
+}
+
+/// Takes run one at a time per volume, whoever calls them: a take begun
+/// while another is decided waits for it, then decides on what the first
+/// left, so a library caller's take beside a staged volume's take worker
+/// never decides the same entry twice.
+#[test]
+fn a_take_waits_for_the_take_in_progress() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_engine::tree_actor::Took;
+
+    /// Bounds only a take that never decides: nothing waits on it.
+    const HANG: Duration = Duration::from_secs(60);
+    /// Given to the second take to show it waits: only a take that should
+    /// have waited and did not can end within it.
+    const WAITS: Duration = Duration::from_millis(500);
+    let tmp = tempfile::tempdir().unwrap();
+    let recording = serve(tmp.path());
+    let mut trees = service(&recording);
+    let fork = create(&mut trees);
+    put(&recording, ROOT, "a", b"for the fork\n");
+    let (decided, paused) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let once = Mutex::new(Some((decided, resumed)));
+    recording.on_take_decided_with(move || {
+        let first = once.lock().unwrap().take();
+        if let Some((decided, resumed)) = first {
+            decided.send(()).unwrap();
+            let _ = resumed.recv_timeout(HANG);
+        }
+    });
+    let take = || {
+        let (took, taken) = mpsc::channel();
+        let recording = Arc::clone(&recording);
+        let tree = fork.into();
+        std::thread::spawn(move || took.send(recording.take_next(tree)).unwrap());
+        taken
+    };
+    let first = take();
+    paused
+        .recv_timeout(HANG)
+        .expect("the fork's sync was decided");
+    let second = take();
+    assert!(
+        second.recv_timeout(WAITS).is_err(),
+        "the second take waits for the first"
+    );
+    resume.send(()).unwrap();
+    assert_eq!(first.recv_timeout(HANG).unwrap().unwrap(), Took::Taken);
+    second.recv_timeout(HANG).unwrap().unwrap();
+}
+
 /// Trees shared by the test, as the composition root shares it: Clients
 /// asks it `facts` while the test dispatches events to it.
 #[derive(Clone)]

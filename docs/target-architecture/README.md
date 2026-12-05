@@ -41,14 +41,12 @@ Smaller slices, one page each:
 
 | Slice | Page |
 |---|---|
-| Moving every launcher onto the tree views and deleting the recording engine: milestones M5, M6 and M9 (M1, M2, M3, M4, M7 and M8 are built), the baseline (the first Hermes deploy, on a CSI volume claim), the deferred extras | [One engine](future/one-engine.md) |
+| Moving every launcher onto the tree views and deleting the recording engine: milestones M5 and M9 (M1, M2, M3, M4, M6, M7 and M8 are built), the baseline (the first Hermes deploy, on a CSI volume claim), the deferred extras | [One engine](future/one-engine.md) |
 | Cutting the tree actor into six modules | [Module cut](future/module-cut.md) |
 | Transactions | [Transactions](future/transactions.md) |
 | Nested forks on trees | [Nested forks](future/nested-forks.md) |
 | Telemetry export from the tree views | [Tree-view telemetry](future/tree-view-telemetry.md) |
 | Landing approvals and timing on trees | [Landing approvals](future/landing-approvals.md) |
-| Integrator patches, restore and revert on trees | [Integrator patches](future/integrator-patches.md) |
-| Files changed while open, database groups | [Open files and groups](future/files-open-groups.md) |
 | Large and binary files on trees | [Large and binary files](future/large-and-binary-files.md) |
 | Space limits and history truncation | [Space limits](future/space-limits.md) |
 | Where the line map lives; two renames to one path | [Line map and renames](future/line-map-and-renames.md) |

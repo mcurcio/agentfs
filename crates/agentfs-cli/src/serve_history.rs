@@ -9,12 +9,10 @@
 //! front holds a lease and `--workload-attached` was not given: patches
 //! write the backing tree, which fronts serve; else judged),
 //! the commit and push loops, the socket fronts use, then the control
-//! socket (`agentfs push` asks it to push now; `restore` and `revert` it
-//! serves live, writing the backing tree with its fronts' help, design). On SIGINT or SIGTERM it stops the control socket: a
-//! restore in progress stops before its next path, records what it wrote
-//! and replies, and the service waits for that (up to `--shutdown-grace`,
-//! and at least the control socket's own grace). Then it stops accepting
-//! fronts, lets their
+//! socket (`agentfs push` asks it to push now). On SIGINT or SIGTERM it
+//! stops the control socket, waiting for a request in progress (up to
+//! `--shutdown-grace`, and at least the control socket's own grace). Then
+//! it stops accepting fronts, lets their
 //! requests in progress finish (up to `--shutdown-grace`), then makes the
 //! final commit and pushes it, as every
 //! long-running mode does: every remote that lacks commits gets one more
@@ -24,8 +22,6 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -38,7 +34,7 @@ use agentfs_core::volume::StateDir;
 
 use crate::daemon::Daemon;
 use crate::{
-    Pod, Session, describe_wake, list, misconfigured, patch_cmd, push_now, recovery, start_control,
+    Pod, Session, describe_wake, list, misconfigured, push_now, recording_patches, start_control,
     stop_control_within, stop_service,
 };
 
@@ -77,7 +73,6 @@ pub(crate) fn serve(
     let session = Session::start(state, pod)?;
     let events = session.events.clone();
     let (recorder, committer, recovery) = session.open(state, &backing, pod)?;
-    let commit_window = committer.history().settings().commit_window;
     // Orders fronts' records that race for one path.
     recorder.enable_stamps();
     let settings = committer.history().settings().clone();
@@ -101,7 +96,7 @@ pub(crate) fn serve(
     } else {
         None
     };
-    patch_cmd::queue_at_start(
+    recording_patches::queue_at_start(
         state,
         &settings,
         &recorder,
@@ -113,43 +108,21 @@ pub(crate) fn serve(
     );
     let pushers = push::open_all(state, &settings, events.clone(), session.telemetry())?;
     let names: Vec<String> = pushers.iter().map(|p| p.name().to_owned()).collect();
-    let applier = patch_cmd::Applier::new(&committer, events.clone(), session.telemetry());
     let service = Service::start(committer, pushers, events).context("starting the service")?;
-    let server = match HistoryServer::start(
-        &address,
-        recorder.clone(),
-        state,
-        &settings,
-        session.telemetry(),
-    ) {
-        Ok(server) => server,
-        Err(e) => {
-            // Commits what recovery found.
-            let _ = stop_service(service, push_grace);
-            session.finish();
-            return Err(e).with_context(|| format!("listening on {address}"));
-        }
-    };
-    // `agentfs push` asks it to push now; restores and reverts it writes
-    // into the backing tree, calling its fronts.
-    // Set at shutdown: a restore in progress stops before its next path.
-    let stopping = Arc::new(AtomicBool::new(false));
+    let server =
+        match HistoryServer::start(&address, recorder, state, &settings, session.telemetry()) {
+            Ok(server) => server,
+            Err(e) => {
+                // Commits what recovery found.
+                let _ = stop_service(service, push_grace);
+                session.finish();
+                return Err(e).with_context(|| format!("listening on {address}"));
+            }
+        };
+    // `agentfs push` asks it to push now.
     let control = start_control(
         state,
-        push_now::handler(
-            state.clone(),
-            service.handle(),
-            misconfigured(&settings),
-            push_now::Restores::ServeFronts(Box::new(recovery::ServiceDaemon {
-                state: state.clone(),
-                recorder,
-                fronts: server.listening_fronts(),
-                backing: backing.clone(),
-                commit_window,
-                stopping: stopping.clone(),
-            })),
-            applier,
-        ),
+        push_now::handler(state.clone(), service.handle(), misconfigured(&settings)),
     );
     let address_file = state.history_dir().join(ADDRESS_FILE);
     if let Err(e) = std::fs::create_dir_all(state.history_dir())
@@ -174,20 +147,13 @@ pub(crate) fn serve(
          {push_grace:?} for the final push; signal again to exit now)",
         describe_wake(wake)
     );
-    // The control socket first: a restore in progress still calls fronts.
-    // It stops before its next path and records what it wrote; that, and
-    // its reply, are waited for.
-    stopping.store(true, Ordering::SeqCst);
+    // The control socket first: a request in progress is waited for.
     if !stop_control_within(
         &service,
         control,
         shutdown_grace.max(push_now::CONTROL_GRACE),
     ) {
-        eprintln!(
-            "a restore or revert was still writing one path at shutdown: what it wrote and \
-             did not record yet differs from history until it is run again (it then checks \
-             anew) or those paths change again"
-        );
+        eprintln!("a control request was still running at shutdown");
     }
     if !server.shutdown(shutdown_grace) {
         eprintln!("fronts' requests were still running at shutdown; they fail with EIO");

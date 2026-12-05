@@ -118,9 +118,6 @@ tests:
         values: '_x60 1x200'
       - series: 'agentfs_telemetry_export_failures_total{job="agentfs",instance="pod-0",signal="logs"}'
         values: '_x60 1x200'
-      # An observable counter, reported from 0: no alert until it counts.
-      - series: 'agentfs_nested_gitdir_heuristic_total{job="agentfs",instance="pod-0"}'
-        values: '0x60 1x200'
     promql_expr_test:
       - expr: ALERTS
         eval_time: 30m
@@ -135,8 +132,6 @@ tests:
           - labels: 'ALERTS{alertname="AgentfsHistoryServiceUnreachable",alertstate="firing",severity="critical",job="agentfs",instance="pod-0",stage="connect"}'
             value: 1
           - labels: 'ALERTS{alertname="AgentfsTelemetryExportFailing",alertstate="firing",severity="warning",job="agentfs",instance="pod-0",signal="logs"}'
-            value: 1
-          - labels: 'ALERTS{alertname="AgentfsWorktreeHeuristic",alertstate="firing",severity="info",job="agentfs",instance="pod-0"}'
             value: 1
       # Each resolves one window after its last count.
       - expr: ALERTS
@@ -250,4 +245,28 @@ tests:
               runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/recording-failures.md#8-a-save-history-could-not-check
       - eval_time: 8m
         alertname: AgentfsHistoryUnverified
+        exp_alerts: []
+
+  # A failing take is critical after 5 minutes: three minutes and a landing
+  # (the gauge back to 0) never fire, and a take that lands resolves it.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_takes_failing{job="agentfs",instance="pod-0",agentfs_volume="v"}'
+        values: '1x10 0x5'
+      - series: 'agentfs_takes_failing{job="agentfs",instance="pod-1",agentfs_volume="w"}'
+        values: '1x3 0x7'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AgentfsTakeFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AgentfsTakeFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: pod-0, agentfs_volume: v}
+            exp_annotations:
+              summary: "a queue take keeps failing (pod-0)"
+              description: "1 tree(s) of the volume have a queue entry whose take failed and is retried at each built event: every later change of a fork waits behind it, and a stop leaves its entries queued for the next start. Saves are still recorded. The mount's log names the entry (tree TakeFailed); see docs/runbooks/recording-failures.md, \"A tree view's take keeps failing\"."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing
+      - eval_time: 12m
+        alertname: AgentfsTakeFailing
         exp_alerts: []

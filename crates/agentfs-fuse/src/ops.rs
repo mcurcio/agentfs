@@ -421,7 +421,6 @@ impl Ops {
     pub fn new(backing: Backing, recorder: Recorder, config: OpsConfig) -> io::Result<Self> {
         let st = rustix::fs::fstat(backing.root())?;
         let (dev, ino) = dev_ino(&st);
-        let tree = backing.path().to_path_buf();
         let privileges = Privileges::current();
         Ok(Self {
             backing,
@@ -435,7 +434,7 @@ impl Ops {
                 let recorder = recorder.clone();
                 Groups::new(Arc::new(move |pid| recorder.in_operation(pid)))
             },
-            boundary: Boundary::new(recorder, tree),
+            boundary: Boundary::new(recorder),
             config,
             chown_new: privileges.can_chown_new(),
             create_as_caller: privileges.can_create_as_caller(),

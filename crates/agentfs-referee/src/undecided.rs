@@ -1,12 +1,12 @@
 //! A fork's undecided versions and records: those whose save is not in the upstream's history
 //! (R3a), the questions the referee asks of history (docs/target-architecture/git-model.md §8).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 
 use super::{Record, Snapshot};
 use crate::{Error, Result};
-use crate::{EventNumber, LineVersion, MergeFileIdentity};
+use crate::{EventNumber, LineVersion, MergeFileIdentity, Opaque, Value};
 use agentfs_lines::Id;
 
 /// History's answers the referee needs: whether the save numbered `save` is in the upstream's
@@ -28,10 +28,13 @@ pub struct Undecided {
     pub metas: BTreeSet<MergeFileIdentity>,
     /// Directory records that differ and are the fork's undecided value (rule 14).
     pub dirs: BTreeSet<String>,
+    /// Members whose value is a point of the fork's the upstream has not decided (R16.2): a
+    /// sync keeps each one's whole group as the fork holds it.
+    pub opaque: BTreeMap<MergeFileIdentity, Opaque>,
 }
 
 /// The fork's versions the upstream at `upstream` has not decided (R3a): files in identity
-/// order, lines in map order, then names; then the records where the two differ: each file's
+/// order, lines in map order or a member's point, then names; then the records where the two differ: each file's
 /// metadata, each directory's (rules 13 and 14).
 pub fn undecided<L: Landed + ?Sized>(
     fork: &Snapshot,
@@ -39,8 +42,17 @@ pub fn undecided<L: Landed + ?Sized>(
     landed: &mut L,
 ) -> Result<Undecided, L::Error> {
     let mut undecided = Undecided::default();
-    for file in fork.files.values() {
-        for run in file.lines.runs() {
+    for (id, file) in &fork.files {
+        let lines = match &file.value {
+            Value::Lines(lines) => lines,
+            Value::Opaque(opaque) => {
+                if !landed.landed(opaque.version)? {
+                    undecided.opaque.insert(*id, opaque.clone());
+                }
+                continue;
+            }
+        };
+        for run in lines.runs() {
             // A run's versions are one event's.
             if !landed.landed(run.version.event())? {
                 undecided

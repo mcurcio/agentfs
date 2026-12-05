@@ -42,7 +42,7 @@ page's; "speed" is [save and take speed](save-and-take-speed.md).
 | History knows the root by identity; no hardcoded `main` | module cut 5b |
 | Consumers configure the name the root is published under, and may change it | built: `remote.<name>.agentfsRootBranch`, read at every boot; a new name never deletes the old branch (M4, [remotes](../../remotes.md#the-published-branch)) |
 | The trailer records meaningful information | built: which tree, by identity (5b), and where, the volume and the pod (M1) |
-| Configuration: iac and the agent both edit it (`AGENTS.md`, "What agentfs is for") | M6, after the first Hermes deploy; until it lands, a configured patch source raises a standing alarm and logs the gap: built for the binary (M7, [operator settings](../../trees.md#operator-settings)) and each CSI volume's host (M8) |
+| Configuration: iac and the agent both edit it (`AGENTS.md`, "What agentfs is for") | built: iac's patches applied at mount, each a keyed fork made at its parent, landed by the fork rules (M6, [patches](../../patches.md)) |
 | Audit; recording is the baseline (principle 1) | built (a write is journaled before it returns; power loss replayed by `phase-1.yml`; where, and the volume's own events as commits: M1; every kind of change recorded or refused loudly: M2; only operator rules and named built-ins skip a path: M3) |
 | Invisible and untouchable (principle 2) | built (state outside the mount; the untracked area, M3; a view over a remote's credential file refused, M4) |
 | Git idioms (principle 3) | built: `info/exclude`, `info/attributes` (M3); operator settings as a git-config include (M7, [operator settings](../../trees.md#operator-settings)); git's own `[remote]` sections, and the published name's key beside them (M4) |
@@ -50,7 +50,7 @@ page's; "speed" is [save and take speed](save-and-take-speed.md).
 | Keep operating (principle 5) | built: a view restarted after a crash stacks over its stale mount (M7, [restarting](../../trees.md#restarting-after-a-crash)); a failed push retried and a divergence saved, the filesystem working on (M4); M5 (alarms, liveness, each of today's alerts and runbooks ported or dropped), both after the first Hermes deploy; until then what is not built is said with the `agentfs.not_built` gauge, `AgentfsNotBuilt` and a log line, never silently (built for the binary, M7, and the CSI driver, M8) |
 | Any remote, or none (principle 6) | built: the mirror leaves the model's world (module cut 6), and zero remotes is a valid volume (M1); any git remote, several volumes per repository under their own prefixes (M4) |
 | History is the product (principle 7) | built: identity (5b), where (M1); old state areas refused at boot, archived and never deleted, by the [upgrading runbook](../../runbooks/upgrading-the-sidecar.md) (M7); never forced, never deleted, a divergence saved (M4); built for CSI volumes: a deleted claim's volume is kept, and a recording-format one is never served or deleted (M8) |
-| Recovery is manual but supported (principle 8); merging is an extra (principle 9) | M6 (restore, revert; patches at mount only, and `serve-git` as a patch source), after the first Hermes deploy |
+| Recovery is manual but supported (principle 8); merging is an extra (principle 9) | built: `restore` and `revert`, a database group whole among them, and patches at mount only, with `serve-git` as a patch source (M6, [recovery runbook](../../runbooks/recovery-and-undo.md), [patches](../../patches.md)) |
 | Three layers; OpenTelemetry for everything observable (principle 10) | each milestone's library page; M5 (telemetry, and the recorder's engine source) |
 | The model stays the baseline proof | module cut 6 and 7; built: the tree engine's core tests on every PR ([CI tiers](#ci-tiers)) |
 | Old state formats are not supported | 5b (tree format 3); built: `init` and `mount` refuse a recording state area, naming the runbook (M7); the CSI driver never serves one, naming [moving](../../runbooks/moving.md) (M8) |
@@ -172,10 +172,10 @@ push size and blob limits, LFS, and a release that waits for remotes. Gate: a sh
 alert rules (`deploy/alerts/agentfs.rules.yml`: `AgentfsRecordFailed`, `AgentfsCommitsFailing`,
 `AgentfsRepackFailed`, `AgentfsReconcileFailed`, `AgentfsHistoryServiceUnreachable`, `AgentfsPushBacklogOld`,
 `AgentfsPushBacklogStale`, `AgentfsPushDiverged`, `AgentfsRemoteMisconfigured`, `AgentfsPatchQueueBlocked`,
-`AgentfsWorktreeHeuristic`, `AgentfsTelemetryExportFailing`; M7 added `AgentfsNotBuilt` for the tree mount) and 16 runbooks (`docs/runbooks/`: crashed sidecar,
+`AgentfsTelemetryExportFailing`; M7 added `AgentfsNotBuilt` for the tree mount) and 15 runbooks (`docs/runbooks/`: crashed sidecar,
 CSI recovery, divergence, fork refused, history rewrite, history service down, LFS storage, moving, patch queue,
 reconcile failed, recording failures, recovery and undo, start branch moved, stuck pushes,
-upgrading the sidecar, worktree heuristic) as ported or dropped, with the reason; a ported alert fires against the
+upgrading the sidecar) as ported or dropped, with the reason; a ported alert fires against the
 tree engine's own metrics in the alerts workflow's real Prometheus. A second PR series, which nothing later waits
 for, builds the recorder's engine source: agentfs-core's OpenTelemetry events feed the model's recorder
 (`calls::Sink`) through an adapter in agentfs-conformance, with content hashes, not bytes. The export never blocks a
@@ -183,11 +183,13 @@ save and so may drop data; the recorder needs a lossless, unsampled, in-process 
 is that series' first design question. Gate: a short run; a regression found on a mount replays in the model from
 the engine's own events.
 
-**M6. Patches, restore and revert on trees.** iac's patches applied at mount, `serve-git` as a patch source, and
-`restore` and `revert` on trees ([integrator patches](integrator-patches.md)). It needs M4's remotes and nothing
-later, and comes after the first Hermes deploy ([the baseline](#the-baseline)).
-Its gate names its commands, among them the producer's `patch submit`, so that no command serves both engines.
-Gate: a full run.
+**M6. Patches, restore and revert on trees.** Built. iac's patches applied at mount, `serve-git` as a patch source,
+and `restore` and `revert` on trees, a database group restored or reverted whole
+([patches](../../patches.md), [the Apply step](../../trees.md#the-apply-step),
+[recovery runbook](../../runbooks/recovery-and-undo.md)). Each patch and each revert is a keyed fork made at the
+commit it was written against, holding one Apply step, landed by the ordinary fork rules; a restore is one Apply step
+at the root's head. Not built: a patch writing a database group's member or a keyed path, `patchIntegrate = rebase`
+(a patch is one commit), and a restore inside a CSI fork claim ([nested forks](nested-forks.md)).
 
 **M7. The `agentfs` binary moves.** Built. The sidecar, the Docker examples and the CLI share one launcher, the
 binary's `init` and `mount`, on the tree engine; `agentfs trees` is gone ([tree views](../../trees.md#run-it)).
@@ -325,7 +327,7 @@ commit moves this table to [the target architecture's index](../README.md), so n
 | Recording without a mount | `agentfs run` (the commit and push loops with no mount), `record` and `flush` (named paths of the backing tree) | the recording engine's Rust tests (`cli_record.rs`, `cli_push.rs`) | [Recording without a mount](recording-without-a-mount.md) | `run`, `record` and `flush` refuse a tree volume from M7, and the migration Job copies through `mount -- COMMAND`; dropped at M9 until its slice lands |
 | Checkpoint and the change line | an integrator cuts one commit per change intent on `refs/agentfs/<volume>/change-line`; a remote may get only that line | `crates/agentfs-cli/tests/cli/cli_checkpoint.rs` | [Checkpoints and patch notices](integrator-hooks.md) | `checkpoint` refuses a tree volume from M7; dropped at M9 until its slice lands |
 | Patch notices | the `patch-notify` hook and the `agentfs.patchNotifyUrl` webhook, sent when the queue's verdicts change | `cli_patch.rs` | [Checkpoints and patch notices](integrator-hooks.md) | not built on tree volumes from M7: a patch setting is logged and alarmed; dropped at M9 until its slice lands |
-| Database groups | `agentfs.commit=fsync` and `agentfs.group`: a database and its journal recorded whole at `fsync` | `cli_record.rs`, `cli_restore.rs` | [Open files and groups](files-open-groups.md) | not built on tree volumes from M7: the attributes refuse the volume, naming the line; dropped at M9 until its slice lands |
+| Database groups | `agentfs.commit=fsync` and `agentfs.group`: a database and its journal recorded whole at `fsync` | `cli_record.rs`, `cli_restore.rs` | [Members and points](../../trees.md#members-and-points) | built on tree volumes: `agentfs.commit=fsync` and `agentfs.group=sqlite` make a database group, recorded at its points, landed and synced whole |
 | State areas on NFS | a CLI or sidecar state area on an NFS 4.1 export, its lock reaching other clients | nothing in CI | [State on NFS](state-on-nfs.md) | not built on tree volumes from M7; dropped at M9 until its slice lands |
 | Hidden fork history | `agentfs.forkRefs = hidden`: a fork's history outside `refs/heads/`; whether a forge runs CI on it is not verified | supported configurations, "Remote topology" | [Forge CI on hidden refs](forge-ci-on-hidden-refs.md) | not built on tree volumes from M7: `agentfs.forkRefs` is logged and alarmed as `push`; dropped at M9 until its slice lands |
 | A fork of a claim in use | a fork claim whose source a pod is writing; Kubernetes may one day refuse such a clone | image's `e2e-csi-forks` | [Clone in use](clone-in-use.md) | not dropped: CSI fork claims (M8) are clones too, and image's `e2e-csi-forks` clones a claim in use, so the page stays and applies to them |

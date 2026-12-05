@@ -78,6 +78,11 @@ The owner's words this model rests on:
 - 2026-11-05, on what a program has seen, ledger R3c.2, replacing two earlier readings: "i think we can only say that a
   client has had a chance to "see" a landing is if the file was closed when the landing occurred. that is -- only if the
   client can read the updated content through normal file I/O procedures."
+- 2026-11-30, on database groups (ledger R16 to R16.4), shown an expert panel's measurements and asked to adopt the
+  rules, fix the piece size at 4 KiB and keep the secrets beside the databases out: "yes, im good with this proposal".
+- 2026-12-01, on database groups, asked whether in rollback-journal mode a group makes no point while its `-journal`
+  is in use and one point when the `-journal` is deleted or truncated (one point per transaction), instead of a point
+  at every fsync (3 or 4 per transaction): "A makes sense" (rule 16's fsync trigger, R16.1).
 - Still binding from earlier: forks stay, kept in step by syncing quickly; forks are peers; a failed
   transaction is an implicit rollback.
 
@@ -112,6 +117,47 @@ each is open for him to change.
 | 13 | Metadata (`entries.rs`). A file's or a directory's metadata is one value: its kind (file, link or directory), mode bits, owner and group; history records no file times. `chmod` and `chown` (`World::set_meta`) write a new value, one commit. At the upstream's queue the change's value lands when the upstream holds the value its writer saw (in its first parent) or the same new value; otherwise the upstream wins and the change loses whole (rule 3e), recorded as `metadata`, naming the entry, the change's value and the upstream's. Being there or not is part of the value, so an unlink loses to an unseen `chmod`, and two trees making one directory with one value agree. Metadata follows a file's identity, so a rename and a `chmod` both apply; an atomic save (rule 11) carries the new file's metadata. A sync keeps the fork's undecided values, as it keeps undecided lines (rule 3d). A consequence, not a rule of its own: a value is compared, not its history, so an upstream that went from the seen value to another and back counts as unchanged and the change lands, and an unlink lands over an unseen `chmod` that was undone. *Choice:* the layout: `meta.<identity>` beside the file's blob, there only when the value is not the default (`file:0644:0:0`), and `dir.<path>` per directory (`/` written `%2F`); the root directory has none. | Approved by the owner (R13, 2026-11-18: "Yes"); the layout is a choice | `r13_a_chmod_lands_over_the_value_it_saw`, `r13_concurrent_chmods_the_upstream_wins_and_the_change_loses_whole`, `r13_the_same_new_value_agrees`, `r13_a_rename_and_a_chmod_both_apply`, `r13_an_atomic_save_carries_the_new_files_metadata` |
 | 14 | Directories. A directory is its path, with no identity (`World::mkdir`, `World::rmdir`, one commit each); an empty one is kept. A directory's rename (`World::rename` of a directory) is one change: each file under it a new name version (rule 11), each directory under it moved. At the upstream's queue a change loses whole, recorded as `directory-not-empty`, when it removes or moves a directory under which the upstream has an entry its first parent lacks, or moves a directory (with entries) onto a path where the upstream has an entry its first parent lacks; and, recorded as `directory-gone`, when it puts an entry into a directory the upstream no longer has, unless it made that directory. A sync keeps the fork's undecided directory changes and every directory one of its undecided entries needs, until the upstream's queue decides; a decided upstream `rmdir` or rename then reaches the fork. *Choice:* an entry onto a path where the upstream has an entry of the other kind its writer never saw (a file where a directory is) loses whole as `directory-not-empty`. | Approved by the owner (R14, 2026-11-18: "Yes"); the other-kind clash is a choice | `r14_two_trees_make_one_directory_and_agree`, `r14_an_empty_directory_is_kept`, `r14_renaming_a_directory_moves_everything_under_it_whole`, `r14_removing_a_directory_the_upstream_filled_loses_whole`, `r14_moving_a_directory_the_upstream_filled_loses_whole`, `r14_moving_onto_a_path_the_upstream_filled_loses_whole`, `r14_a_create_into_a_directory_the_upstream_removed_loses_whole`, `r14_a_sync_keeps_the_directory_of_an_undecided_entry`, `r14_an_upstream_rmdir_reaches_the_fork` |
 | 15 | Symbolic links. A link (`World::symlink`, one commit) is a file whose bytes are its target and whose kind is a link; every file rule applies, so of two concurrent retargets (each an atomic replace) the upstream's wins, and replacing a file by a link keeps its identity and changes its kind (rule 13). | Approved by the owner (R15, 2026-11-18: "Yes") | `r15_a_link_is_a_file_whose_bytes_are_its_target`, `r15_concurrent_retargets_the_upstream_wins`, `r15_replacing_a_file_by_a_link_changes_its_kind` |
+| 16 | Database groups (`groups.rs`, `world/points.rs`). A group is a database and its journal files; its kind `sqlite` names its members (`<db>`, `<db>-wal`, `<db>-journal`, a super-journal `<db>-mj*`, one name in the model: `-mj1`) and a `-shm` that is never recorded. A group exists from its first member file; a point that finds no member removes its records (the group is unadopted). A member is an ordinary file of its tree: a write is in the file at once for every open (no close-to-open: R1.1 and rule 12 govern tracked files), and history records it only by points (R16). A point is every recorded member's bytes at one instant, one commit (`Point by <writer>`) on its tree's head naming one writer, made before the call that triggered it returns, at every trigger of the table below, none dropped or folded (R16.1); a trigger with nothing changed since the group's last point makes none (that point holds the instant, as R8.2's save of nothing commits nothing). A group is one version, its point's: at the upstream's queue a change's point lands when the upstream still holds the version its writer saw (its first parent's) or the same one, else the upstream's wins whole, recorded as `group`, the fork's point kept under its collision ref; a sync keeps the fork's undecided version, as it keeps undecided lines (R16.2). A group is one lock key, `group:<db>`: a take writing any member waits until no member of it is open in that tree, and a member's open or close is such a write-open (R16.3). A fork starts from a point taken at its step (R16.4). A member joins no transaction. *Choice* (0.3 of the slice pages): a rename between a tracked file and a member, or a member and a `-shm`, and a `link(2)` of or onto a member, fail with `EXDEV` and change nothing, as across the untracked area; a rename between two members' names moves the member, a point after it; across two groups it is one point commit holding both, which lands or loses whole with every group it holds (rule 3e; "Whole seems best"). *Choice:* a member's unlink that leaves none of its group open is the group's last close. In rollback-journal mode no point of any kind is made while the group's `-journal` is in use, except before another writer's change and at a rename across two groups; the journal leaving use is the commit, one point per transaction (R16.1, the owner, 2026-12-01: "A makes sense"). *In use* (A1', a design choice, revisable) is read as SQLite reads it: with no member of the group open the journal is not in use; at an open with none open it is in use when it is not empty and its first byte is not zero (SQLite's hot-journal byte test); it enters use at a write to it, and leaves use at its unlink, its cut to nothing, or a write that makes its first byte zero (`delete`, `truncate`, `persist`, EXCLUSIVE locking; at `synchronous=FULL` the header's magic is written zeroed first, which is a write to a journal already in use). A fork made while in use starts from the group's last point, what SQLite recovers to. A crash keeps only bytes: the restart's recovery point holds every group whose members differ from its head's point, whole, and names the volume (`agentfs`), since member writes are not journaled and no one knows who wrote them. A take into a tree is a change of no group there. | Approved by the owner (R16 to R16.4, 2026-11-30: "yes, im good with this proposal"; one point per rollback transaction, 2026-12-01: "A makes sense"); the triggers' moments, `EXDEV`, the unlink's last close, the layout, `POINT_AFTER`, "in use" (A1'), the volume naming a recovery point, one commit for a rename across groups, and a trigger with nothing changed making no point are choices | `r16_a_member_is_an_ordinary_file_recorded_only_at_points`, `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`, `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`, `r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`, `r16_a_wal_commit_is_one_point_at_its_fsync`, `r16_a_write_by_another_writer_makes_a_point_first`, `r16_the_last_close_and_enough_bytes_make_points`, `r16_a_crash_makes_a_recovery_point`, `r16_a_shm_is_never_recorded`, `r16_rename_and_link_across_forms_fail_with_exdev`, `r16_2_a_forks_point_lands_whole_over_an_unchanged_group`, `r16_2_both_changed_the_upstreams_group_wins_whole`, `r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close`, `r16_3_a_sync_of_a_group_waits_for_the_forks_member_to_close`, `r16_4_a_fork_starts_from_a_point_taken_at_its_step`, `r16_1_no_point_of_any_kind_while_the_journal_is_in_use`, `r16_1_a_full_transaction_is_in_use_from_its_zeroed_header`, `r16_1_a_persist_transaction_makes_one_point_at_its_header_zeroed`, `r16_1_exclusive_locking_makes_one_point_per_transaction`, `r16_1_a_hot_rollback_at_open_makes_one_point`, `r16_1_another_writer_inside_a_transaction_points_first`, `r16_2_a_sync_keeps_the_forks_undecided_point`, `r16_2_r_db_the_upstream_wins_whole`, `r16_2_a_loss_needs_a_version_the_writer_never_saw`, `r16_a_rename_across_groups_lands_whole`, `r16_a_rename_across_groups_loses_whole`, `r16_a_tracked_rename_onto_a_member_name_fails_with_exdev`, `r16_a_recovery_point_holds_every_group_whole_named_by_the_volume`, `r16_a_first_file_then_a_kill_is_recorded_at_recovery`, `r16_a_point_with_no_member_leaves_the_group_unadopted`, `r16_a_super_journal_is_recorded`, `r16_a_point_inside_a_transaction_commits_on_the_forks_branch_at_once`, `r16_a_transactions_rollback_keeps_a_members_point`, `random_interleavings_groups` |
+| 17 | Nested repositories (`nested.rs`). A git repository inside a tree is recorded like any file (R17). A file created inside a `.git` is kept whole (R17.1): its bytes are one line, made empty at its create, so each save is one new version of it written over the version its writer saw, and rule 3 judges that one line: it lands over the upstream's version, or the whole file loses to it, never merged by lines; a file moved into a `.git` keeps its lines. The model saves at close, so a renamed file's content is in history before its rename (R17.2). A git directory is a `.git` (the component exactly, as git names it on Linux) or a bare repository, a directory holding `HEAD`, `objects/` and `refs/` in either snapshot judged (the tree's root among them); the innermost one above a path judges it, so a submodule's `.git/modules/<name>` judges its own files. Under its `objects/` a delete never lands and never syncs (R17.3): a landing keeps the upstream's object, a sync keeps the fork's own delete and its own object the upstream lacks. A lock (`*.lock`) anywhere in it and a temporary object (`objects/**/tmp_*`, `.tmp-*`) never land and never sync (R17.4): each tree keeps its own; a lock renamed onto a path that crosses lands as the file there. A new fork never holds one (R17.4, `World::without_locks`): when its upstream's head holds a lock or a temporary object, the fork's first head is one `Sync` commit by `agentfs` on that head holding each such file unborn, as the fork never had it, and a sync shows the upstream's file once it is where it crosses. A fork sees its own commit (finding 53): a sync keeps a file the fork made at a lock, its own bytes at its own name, while any version of it (its name's or its line's) is undecided, even where the upstream made the same name; the upstream's file there, which the fork never had, stays hidden while a kept file holds its path, as rule 11's names hide it (`World::crossing_sync`; the checker's one copy is `keeps_its_own`). *Representation:* the model's files are fixed slots, so "the fork never had file `g`" is spelled as `g`'s root record, unborn; the `one_writer` excuse (a one-parent `Sync` commit by `agentfs` adding exactly that unborn root record of an unborn path) and `crossing_sync`'s clause (a file the fork holds unborn shows the upstream's once it is where it crosses) are that spelling of absence, as a new file the upstream made reaches a fork that never had it, and cover nothing wider. The invariants except exactly these files (`check.rs`, `excuse: R17.1`, `R17.3`, `R17.4`). | Owner (2026-12-03, "that generally sounds correct"; a new fork's locks, 2026-12-04: "ok"; a fork sees its own commit, 2026-12-04: "ok"); *choice:* the one-line whole file, a fork's own object delete kept at a sync | `r17_a_nested_repositorys_files_are_recorded_like_any_other`, `r17_1_*`, `r17_2_*`, `r17_3_*`, `r17_4_*`, `f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands`, `random_interleavings_nested` |
+| 18 | Patches and reverts (R18). A patch or a revert is a fork's one change made at the commit it was written against, landed whole by rules 3 and 3e; a lost one stays in history. The model adds no call: a fork made at an old commit decides as a fork made when the head was that commit whose sync was not taken before its save, which it runs today. The library's `create_at` makes the fork at the commit; its test shows the same snapshot and collisions as the model's equivalent. | Owner (2026-12-04, "ideally, patches are just a kind of a fork") | `r18_a_change_made_at_an_old_base_keeps_the_agents_lines` |
+
+### Rule 16: when a point is made
+
+Each trigger makes a point of its group in its tree, at the moment named (0.3 of the storage-forms slice pages,
+"Event moments"): `writing` before the call's bytes change; every other call after its effect and before it returns.
+
+| Trigger | Moment | The commit it catches |
+|---|---|---|
+| the `-journal` leaves use: its unlink, its cut to nothing, or a write that makes its first byte zero while in use (`World::unlink_member`, `World::member_truncate`, `World::member_write`) | after | a rollback-journal commit (`delete`, `truncate`, `persist`, EXCLUSIVE locking) |
+| an `fsync`, `fdatasync` or `O_SYNC` write of a member (`World::member_fsync`); none while the `-journal` is in use | after | a WAL commit at `FULL`; a checkpoint; a database fsynced with no transaction open |
+| the group's last close (`World::close_member`; a member's unlink or rename leaving none open) | after | the last state |
+| a restart after a crash (`World::recover`, before any call): every group whose members differ from its head's point, named by the volume | after | the last state |
+| a change by another writer than the group's change since its last point (in use or not) | before | none: a point names one writer |
+| a fork made of the tree (`World::create_fork`); none while the `-journal` is in use | before the fork's base | the fork's base (R16.4) |
+| a write that takes the bytes written since the last point past `groups::POINT_AFTER` (24 bytes, the model's scale of the engine's 64 MiB, docs/library/forms.md); none while in use | before (`writing`) | commits that never sync (`synchronous=OFF`; WAL at `NORMAL`) |
+| a rename into or out of a group's names (`World::rename_member`); within one group none while in use | after; across two groups one commit holding both | the new membership |
+
+The model has no clean stop: a stop's point is the library's (DB2). Points per transaction at `synchronous=FULL`,
+each a scenario:
+
+| Mode | Points | Scenario |
+|---|---|---|
+| rollback (`delete`): journal written and fsynced twice, database written and fsynced, journal unlinked | 1, at the unlink, the database alone | `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink` |
+| rollback (`truncate`): the same, the journal cut to nothing | 1, at the cut, the database beside the empty journal | `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut` |
+| rollback (`persist`): the same, the journal's header zeroed and kept | 1, at the zeroing write | `r16_1_a_persist_transaction_makes_one_point_at_its_header_zeroed` |
+| rollback, EXCLUSIVE locking: the journal kept, its header zeroed at each commit, unlinked at the close | 1 per transaction | `r16_1_exclusive_locking_makes_one_point_per_transaction` |
+| rollback (`delete`) whose header's magic is written zeroed first and set after the first fsync | 1, at the unlink | `r16_1_a_full_transaction_is_in_use_from_its_zeroed_header` |
+| a hot journal rolled back at the next open (after a crash) | 1, at the journal's unlink | `r16_1_a_hot_rollback_at_open_makes_one_point` |
+| WAL: a commit's log fsync | 1, the log beside the database | `r16_a_wal_commit_is_one_point_at_its_fsync` |
+| WAL: a checkpoint's database fsync | 1 | `r16_a_wal_commit_is_one_point_at_its_fsync` |
+
+While the `-journal` is in use no trigger fires (`r16_1_no_point_of_any_kind_while_the_journal_is_in_use`) but
+two, each a call SQLite's locks never make inside a transaction: another writer's change points first (R16.1, one
+writer: `r16_1_another_writer_inside_a_transaction_points_first`), and a rename across two groups points both (rule
+3e). The last close and a crash's restart are never in use (nothing is open): a recovery point taken while a
+transaction was in flight holds the hot journal beside its database, which SQLite rolls back to the transaction's
+start on open, so it restores the last committed state
+(`r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`).
 
 ## What must always hold
 
@@ -154,6 +200,17 @@ nothing about what the model leaves out (below).
 | D1 (rule 14): in every live tree, read from git, every entry's parent is a directory of that tree, and no path names two entries. | `d1_entries` |
 | Rules 13 and 14 whole (rule 3e), read from git: a take whose change won writes exactly the records of directories and metadata the change wrote against its base; one that lost writes none. A loss by rule 13 or 14 has its cause in git: for `metadata`, the change's value and the upstream's differ, and its writer saw neither; for `directory-not-empty`, the upstream had an entry there its first parent lacked; for `directory-gone`, the upstream lacks the directory its first parent had. On the mirror, its losing change holds what it lost. | `entries_whole`, `upstream_wins` (`entry_lost`), `losers_pushed` |
 | Full lineage, read by ancestry alone: a tree's history reaches every change it took, won or lost. Across the CI seeds, changes really lose whole with clean lines in them. | `full_lineage`, `interleavings.rs` `run_all` |
+| G1 (rule 16): a point is one instant: the members a point holds, read from git, are exactly the recorded members of its group in its tree at its moment, by the checks' own member oracle (each tree's names and bytes and each open, updated from the group calls as made, `World::group_calls`, by the checks' own byte code; read from git only after a take wrote the group). Its moment is `writing`'s (before the call's bytes) when it names another writer than the call's of a group the call changes, else after the call. | `g1_point_is_one_instant` |
+| G2 (rule 16): no commit holds part of a group or a `-shm`: in every commit a tree's head reaches, read from git, every member record of a group names the group's version, the group's record lists exactly the members recorded with their lengths, and no `-shm` is recorded. | `g2_no_part_of_a_group` |
+| G3 (rule 16): every trigger the oracle finds due (by its own byte count, writers, opens and journal use) is covered by a point at its moment: before the call, another writer's change or bytes past `POINT_AFTER` not in use; after it, the journal leaving use, an fsync not in use, the last close (a close, or a path call leaving none open), a rename (both groups in one commit across two, else not in use), a fork's step not in use, a recovery (every group): when the call returns, its tree's head holds the group's members as the oracle has them. | `g3_every_trigger_covered` |
+| G4 (rule 16): a point names one writer: every change of its group in its tree since the group's last point, by the oracle's record of who made each call, is its writer's; a recovery point names the volume (`agentfs`), which made it. | `g4_point_one_writer` |
+| G5 (rule 16, R16.2), read from git: at each landing, each group the change made a point of lands iff the upstream before the take held the version the change's first parent held (its writer saw it) or the change's own; else a `group` collision names the change's version lost and the upstream's won, and the result keeps the upstream's. No group collision without that cause. | `group_upstream_wins` |
+| G6 (rule 16, R16.2), read from git: at each sync into a fork, a group whose version in the fork is one the upstream has not decided (no commit of the upstream's history holds it from the fork's lineage) keeps it; a removal (a point with no member, no version) is such a version, so an undecided removal keeps the group absent. | `group_sync_keeps_undecided` |
+| G7 (rule 16; principle 1, R16.1 "none dropped"): after every step, in every live tree, each group none of whose members is open there is recorded: its members as the oracle has them (names and bytes) equal its head's point. | `group_recorded` |
+| G8 (rule 16; R16.1, "A makes sense"): no point of a group while its `-journal` is in use (by the oracle's own reading), except before another writer's change and at a rename across two groups; at most one point of a group after one call; no point with nothing changed since the last, but a recovery's. | `group_one_point_per_transaction` |
+| G2 widened and rule 3e for groups: no commit holds a tracked file at a group's name; a change holding points of two groups lands or loses whole with every group and line it holds. | `g2_no_part_of_a_group`, `changes_whole` |
+| R16.3: a take that writes a group into a tree (a move no group call made whose group version differs, read from git) holds no open member of it there, by the oracle's opens. | `group_locks` |
+| Groups converge when writes stop: no member is open, and every live tree holds the root's version of each group. | `check_converged` |
 | No clock is read: the same calls with every commit dated before its parents decide the same trees. | `r2_no_clock_commit_dates_decide_nothing`, `random_interleavings_commit_dates_decide_nothing` |
 
 The checks' record of who saw what (`Lineage`) is read from the version records in git's blobs, which the model
@@ -181,6 +238,32 @@ behind it (it found findings 25 to 28; it went with the settings comparison and 
 assert that takes really wait for write-opens and opens for takes. Half the time a write goes to the line a fork wrote last, so runs
 often build "a fork edits over its own undecided line while its upstream writes it" (finding 8). Run more with `AGENTFS_MODEL_SEEDS=500`, or one with
 `AGENTFS_MODEL_SEED=<n>`.
+
+A third generator, `groups` (rule 16; seeds 1 to 64 in the sweep, its regression seeds by cover), makes database
+groups' calls on the root and its forks, nested ones included, each checked: member opens that make a member,
+writes at any offset (holes included), truncates (to nothing included), fsyncs, closes, unlinks, renames between two
+groups' names and across forms (`EXDEV`), links (`EXDEV`), a tracked file's rename onto a member's name (`EXDEV`);
+whole SQLite transactions in rollback mode (`delete`, `truncate`, `persist`, EXCLUSIVE locking, the header's magic
+zeroed first, a hot journal rolled back at the next open), some cut by a crash or a fork's step while the journal is
+in use, and in WAL mode (a commit, a checkpoint); runs of bytes past `POINT_AFTER`; saves of tracked files between
+them; queue steps, so points land, lose whole and sync, and takes wait for an open member; client deaths; and
+crashes, each followed, before any call, by every tree's recovery point (`World::crash`'s order). Its test is
+`random_interleavings_groups`. Its floors, counted from the calls as made and git once a schedule completed, assert
+points before another writer's change, at restarts (in a fork too), at forks' steps, at each call that ends a
+rollback transaction (unlink, cut, header zeroed), past `POINT_AFTER`, at last closes and renames (one holding two
+groups among them); rollback transactions in each journal mode whose journal left use at the call that should end
+it, with a point there; WAL commits (fsync points of a `-wal`) and checkpoints (fsync points of a database whose point
+holds its `-wal`); recovery points holding a `-journal`, and forks' steps while a journal was in use; groups lost whole; takes that waited for a group, and for its key alone;
+and renames and links that failed with `EXDEV`. It makes no transaction: a member joins none.
+
+A fourth generator, `nested` (rule 17; seeds 1 to 64 in the sweep, its regression seeds by cover), makes git's own
+calls on a nested repository in phase 1's scope: the root makes `r/.git` and its `objects/` and `refs/` first; then
+the root's clients and forks of the root write an object through `objects/ab/tmp_obj_*` renamed into place (or
+unlinked, where the object is there), a branch and the index through their `.lock` renamed onto them, rewrite the
+index and refs in place, delete objects as `git gc` does, and save any file, among queue steps. A run makes three
+creates at most (the unborn identities). Its test is `random_interleavings_nested`; its floors assert each of those
+calls, and a fork that ends converged with its own object delete its upstream still holds (R17.3). Every tree writes
+the same object names, `refs/heads/main` and the index, so two trees make one new name apart (finding 53).
 
 ## Coherence findings
 
@@ -441,7 +524,12 @@ An open or rejected finding has a test marked `#[ignore = "coherence finding N: 
    `an_old_writer_stays_orphaned_when_the_rename_over_loses`, fixed by the same line). No other path gives a view its own bytes:
    `Tree::install` writes each file's bytes from its line map, a save's commit from the same bytes it installs, and one object
    holding two files now fails the step before its record. The replay checks `commit_files_match_view` after every call,
-   and `one_object_one_file` at every take. `finding_39_a_losing_atomic_save_keeps_two_files_apart`.
+   and `one_object_one_file` at every take. `finding_39_a_losing_atomic_save_keeps_two_files_apart`. Later the same failure
+   came back by a third path: a landing read the fork's older commits through the fork's object map as it was now, so after
+   the fork's own atomic save over a file it had just created, a root that lagged put two identities on one object and the
+   take failed at every retry. Now the engine reads every other tree's commit with no object map, and the take's own step
+   numbers each file it adds, new or back; the referee's number (`referee/placing.rs`) is no longer read
+   (`a_fork_rename_over_lands_when_the_root_lags` in the engine's tests).
 40. **Resolved with finding 37: a line's place among repeated lines (1 of 94).** `random_interleavings_phase1_scope.seed50`'s open
    appends `-` and then writes at offsets. The old model made the appended bytes a new line first, then aligned; the library
    aligned the whole result, so one `}` sat one line apart. The old trace's calls now read the library's bytes on today's model.
@@ -540,8 +628,48 @@ An open or rejected finding has a test marked `#[ignore = "coherence finding N: 
    in the replay's invariants). The model before finding 49's fix gives the same trace, so the change did not cause it; the
    random calls reach it now. `finding_51_a_sync_after_a_lost_save_fast_forwards`.
 
+52. **Fixed (2026-12-04; the approved row R17.3, "each tree prunes its own objects"): the library undid a fork's own object delete at
+   the sync after its landing (2 scenario traces and the nested generator at seed 24).** A fork deletes an object under
+   `r/.git/objects/` (a `git gc`) and saves; its landing carries nothing of the delete, so the upstream keeps the object, as R17.3 says.
+   The fork's view after the take is a sync of the upstream's landing. The model kept the fork's delete; the library showed the
+   upstream's object again, because the referee's `crossing::syncing` kept only a fork's live file the upstream lacks, never a fork's
+   delete of a file the upstream holds. The library now shows such a file ended, as the fork holds it, as the model does
+   (`a_forks_object_delete_stays_its_own_after_the_sync`). `r17_3_an_object_delete_never_crosses`,
+   `r17_3_a_bare_repositorys_object_deletes_never_cross` and `random_interleavings_nested` at seed 24 replay on the library.
+
+53. **Closed by the owner (2026-12-04, asked whether a fork sees its own commit: "ok"): two trees that make one new name in a `.git`
+   apart (R17.4; the nested generator at seeds 46 and 62, before its steering).** A fork writes a new ref as git does: `main.lock`
+   created, written, renamed onto `refs/heads/main`; its upstream makes its own `refs/heads/main` the same way before the fork's rename
+   lands. The landings of the lock's create and write carry nothing (R17.4), yet the upstream has taken them, so the model's sync judged
+   the fork's ref's one line decided and showed the upstream's version of a file the fork never had. The rule now: a sync keeps the
+   fork's own file, its own bytes at its own name, while any version of it is undecided (R17.1 keeps a whole file's undecided version;
+   R16.2's kept names keep its name), and the upstream's file there is hidden from the fork while they clash; the fork's rename then
+   loses to the upstream's ref (R11.2) and the next sync shows the upstream's. The library already did this; the model's
+   `World::crossing_sync` and the checker's `keeps_its_own` changed. The nested generator's own names and its "only the root makes the
+   index" steering are gone. `f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands`, and `random_interleavings_nested` at
+   seeds 21, 46 and 62, replay on the library.
+
 ## Costs
 
+- A group's point lands only once no member of it is open in the upstream (R16.3): a program that holds its database
+  open for life holds back every fork's point of it, and the fork's later changes to it, until it exits (the landing
+  stall; the owner, 2026-11-04: "it seems low risk for them to be indefinitely delayed").
+- A member's writes between points are in the file only: a crash keeps them (the recovery point), but nothing
+  journals them (R16; rule 12 is the tracked half's).
+- A rollback transaction makes one point, at its commit (rule 16's table): a restore picks a committed state, never
+  one between a transaction's fsyncs. While its journal is in use nothing records the group, however large the
+  transaction (a `VACUUM` included): a fork made then starts from the group's last point, and a kill keeps the
+  bytes, recorded at the restart. "In use" is judged from the journal's first byte at a first open and then by the
+  calls (A1'); a journal a sync brings in, or a rename onto `-journal`, is judged at the group's next first open.
+  Two databases attached to one connection are two groups: a transaction across them is two points.
+- A recovery point names the volume, not a writer: after a kill no one knows who wrote the members' bytes. It holds
+  every group whose members differ from its head's point, whole.
+- A rename across two groups is one point commit holding both: it lands or loses whole, so a loss of either group
+  costs the other's change too (rule 3e).
+- The directory wait (trees.md, "The directory wait"): the library's, not a rule; the model has no groups inside
+  directories.
+- When both trees changed a group, the fork's whole point loses, every member of it, however little the two changed
+  in common (R16.2).
 - A sync of a file a fork keeps under an undecided rename, after the upstream unlinked it, reads the upstream's history back to its last
   version of that file (R11.5, finding 44). It costs one snapshot per commit walked, only in that case.
 - A landing on the upstream's head leaves no landing commit (R6.2, finding 45). The history does not show when that landing happened or
@@ -769,6 +897,17 @@ choices marked in the rules table:
   its alignment is that head, not the file as the program opened it (git-model.md §6). Appends never write over a line (checked); two offset writes to one
   line end with the last close's line, as two Linux writers at one offset end with the last write's.
 - **Where the line map lives** in a real tree: the model keeps it in each file's blob (git-model.md §16).
+- **Database groups, in part** (rule 16). One group kind, `sqlite`, and two groups (`q.db`, `r.db`); one super-journal
+  name (`-mj1`), recorded but never read (a transaction across attached databases is an open owner question), no
+  clean stop (its point is the library's), no reads of a member (every open sees its bytes at once, so
+  there is nothing to compare). No Rules change mid-life, so a group whose name another form holds (left untracked,
+  `tree Unadopted`, trees.md) is the library's. A point is one step inside its call: a kill inside a point (between
+  its copy and its append, a failed copy) is the library's failpoint tests' and the power-loss leg's. An `O_SYNC` write is a write and an fsync. The model keeps a member's bytes whole in
+  its record (`member.<path>`, beside `group.<db>`, a choice like rule 13's layout); the 4 KiB pieces of git-model.md
+  §6 are the library's storage, not a rule. Groups run only under the per-line policy (git's merge of a group's
+  records stops loudly). The recorded traces carry a group's calls (`RecordedCall::Group`), which the library
+  replays (at the model's `POINT_AFTER`, a test parameter of the library's byte trigger), forks, landings and syncs
+  of groups included.
 - Binary files (the alignment diffs as text, so a NUL byte cannot hide a change, but no binary rule is
   designed; the model's bytes are ASCII); approvals and when landings run; integrator patches; restarts beyond the crash's journal replay (rule 12)
   and power loss; space limits; history truncation.

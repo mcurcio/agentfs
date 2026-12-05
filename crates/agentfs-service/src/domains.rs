@@ -32,6 +32,7 @@ use crate::events::DomainEvents;
 use crate::launch::Launcher;
 use crate::mirrors::Mirrors;
 use crate::shared::Shared;
+use crate::takes::Takes;
 
 type Forks = TreesService<TreeStore, DomainEvents>;
 type ClientsOf = ClientsService<TreeStore, Sessions, Shared<Forks>, DomainEvents>;
@@ -62,26 +63,34 @@ pub enum Unstaged {
 pub struct Domains {
     /// The volume, staged; none for `end_fork`, which judges no release.
     volume: Option<VolumeOf>,
-    trees: Shared<Forks>,
-    /// Filled by [`Domains::restore`]: never empty once a `Domains` exists.
+    pub(crate) trees: Shared<Forks>,
+    /// Filled by [`Domains::restored`]: never empty once a `Domains` exists.
     clients: ClientsSlot,
     sessions: Sessions,
     events: DomainEvents,
     cap: LaunchCap,
     /// The launcher's pod context: every event its calls cause carries it.
-    at: PodContext,
+    pub(crate) at: PodContext,
     /// `VolumeDraining` consumed: [`Domains::unstage`] drains.
     draining: bool,
     /// `VolumeReleased` consumed.
     released: bool,
     /// One mirror per remote the settings mirror; none for `end_fork`.
     pub(crate) mirrors: Mirrors,
+    /// The take worker of a staged volume; none for `end_fork`.
+    pub(crate) takes: Takes,
+    /// The state area [`Domains::open`] opened, its lock held until the
+    /// domains drop; none when staged (Volume holds it) or for `end_fork`.
+    /// Last, so it is dropped after every field that reaches its volume.
+    area: Option<TreeStateArea>,
 }
 
-/// The stop with no grace, unless [`Domains::stop_mirrors`] ran: no mirror
-/// thread outlives the domains but one still sending over the network.
+/// The take worker stopped and joined, then the stop with no grace, unless
+/// [`Domains::stop_mirrors`] ran: no thread outlives the domains but a
+/// mirror still sending over the network.
 impl Drop for Domains {
     fn drop(&mut self) {
+        self.takes.stop(true);
         self.mirrors.stop(Duration::ZERO, true);
     }
 }
@@ -89,8 +98,10 @@ impl Drop for Domains {
 impl Domains {
     /// Volume staged as the launcher (it recovers the volume, and never
     /// creates one); `settings`' overlay limit set before any view opens;
-    /// Trees and Clients restored on one store; one mirror started for each
-    /// remote `settings.remotes()` mirrors, on its own thread
+    /// Trees and Clients restored on one store; the take worker started
+    /// (`tree-takes`: it lands each fork's change and syncs each fork, with
+    /// nothing else running; [`Domains::observe_takes`]); one mirror started
+    /// for each remote `settings.remotes()` mirrors, on its own thread
     /// (`tree-mirror-<remote>`), none for zero remotes. Holds the state
     /// area's lock until dropped. `settings` is the one read of the
     /// operator settings, of this volume's state area: nothing ties the two.
@@ -102,7 +113,8 @@ impl Domains {
     /// [`ServiceError::Settings`]: an overlay limit refused, before the
     /// volume is staged;
     /// [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not read;
-    /// [`ServiceError::MirrorThread`]: a mirror's thread not started.
+    /// [`ServiceError::MirrorThread`]: a mirror's thread not started;
+    /// [`ServiceError::TakeThread`]: the take worker's thread not started.
     pub fn stage(
         state: &Path,
         launcher: Launcher,
@@ -131,16 +143,45 @@ impl Domains {
             settings.remotes().mirrored,
             retry,
         )?;
+        let takes = Takes::start(&recording)?;
         let mut domains =
-            Self::restore(recording, (minter, cap, at), events, clients, Some(volume))?;
+            Self::restored(recording, (minter, cap, at), events, clients, Some(volume))?;
         domains.mirrors = mirrors;
+        domains.takes = takes;
+        Ok(domains)
+    }
+
+    /// The volume at `state` opened with nothing serving it: its state
+    /// area's lock taken and held until the domains drop
+    /// (`Busy` while another holds it), the volume recovered, Trees and
+    /// Clients restored as the launcher, with no Volume (no stage, no
+    /// release judged), no take worker and no mirror. What `restore`,
+    /// `revert` and `patch apply` run on; takes are made by the calls that
+    /// need them ([`Domains::take_until_quiet`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Volume`] (`Busy`, `NotCreated`, `OtherFormat`, ...);
+    /// [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not read.
+    pub fn open(state: &Path, launcher: Launcher) -> Result<Self, ServiceError> {
+        let (minter, cap, at, upkeep, _) = launcher.into_parts();
+        let mut area = TreeStateArea::at(state).with_upkeep(upkeep);
+        area.open(&at)?;
+        let mut domains = Self::restored(
+            served(&area),
+            (minter, cap, at),
+            DomainEvents::default(),
+            ClientsSlot::new(None),
+            None,
+        )?;
+        domains.area = Some(area);
         Ok(domains)
     }
 
     /// Trees and Clients restored over `recording`, as every start restores
     /// them, publishing to `events`; Clients fills `clients`, which `volume`
     /// asks. `cap` is the launcher every call is made as.
-    pub(crate) fn restore(
+    pub(crate) fn restored(
         recording: Arc<Recording>,
         (minter, cap, at): (Minter, LaunchCap, PodContext),
         events: DomainEvents,
@@ -172,6 +213,8 @@ impl Domains {
             draining: false,
             released: false,
             mirrors: Mirrors::default(),
+            takes: Takes::default(),
+            area: None,
         })
     }
 
@@ -181,11 +224,11 @@ impl Domains {
     }
 
     /// Clients, restored.
-    fn clients(&self) -> RefMut<'_, ClientsOf> {
+    pub(crate) fn clients(&self) -> RefMut<'_, ClientsOf> {
         RefMut::map(self.clients.get_mut(), |clients| {
             clients
                 .as_mut()
-                .expect("Domains::restore fills Clients before it answers")
+                .expect("Domains::restored fills Clients before it answers")
         })
     }
 
@@ -197,7 +240,7 @@ impl Domains {
     /// again; each end re-judges the release, and `VolumeReleased` is
     /// [`Domains::released`]. A consumer's failure is logged: the next boot
     /// re-judges from asked facts.
-    fn dispatch(&mut self) {
+    pub(crate) fn dispatch(&mut self) {
         while let Some(event) = self.events.next() {
             let handled = match event {
                 Event::Clients(ClientEvent::LastDetached { .. }) => {
@@ -266,7 +309,8 @@ impl Domains {
     /// The stop with no drain, which ends the domains: the volume stays
     /// staged and its clients attached, as a crash leaves them, and no
     /// drop of the domains runs (they are forgotten, so nothing waits on a
-    /// session). Every mirror is cancelled first, waiting only for a local
+    /// session). The take worker starts no other take (its thread is not
+    /// joined), and every mirror is cancelled, waiting only for a local
     /// update past its negotiation (at most `LOCAL_UPDATE_CAP`); no mirror's
     /// thread is joined. Before it returns, the engine has ended the volume's own
     /// processes (`Recording::end_git_children`): once the caller's process
@@ -277,6 +321,7 @@ impl Domains {
     /// As `Recording::end_git_children`: the lease is then free only once
     /// those processes have exited. The domains are forgotten all the same.
     pub fn abandon(mut self) -> std::io::Result<()> {
+        self.takes.stop(false);
         self.mirrors.abandon();
         let ended = self.sessions.recording().end_git_children();
         std::mem::forget(self);
@@ -366,8 +411,9 @@ impl Domains {
     }
 
     /// Ends every unkeyed fork no client is attached to and drops every
-    /// ended fork nothing holds, then re-judges the release: at boot and
-    /// after each landing.
+    /// ended fork nothing holds, then re-judges the release: at boot,
+    /// after each landing and after each failed take (the take worker's
+    /// [`crate::TakeEvent::Landed`] and [`crate::TakeEvent::Failed`]).
     pub fn settle(&mut self) {
         if let Err(e) = self.settle_trees() {
             eprintln!("tree SettleFailed: {e}");

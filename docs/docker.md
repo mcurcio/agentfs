@@ -165,12 +165,23 @@ push failures are not alarmed yet:
 
 ```sh
 docker compose -f compose.yaml -f compose.remote.yaml up -d
-docker compose -f compose.yaml -f compose.remote.yaml logs agentfs | grep -e '^not built' -e '^tree Push' -e '^final push'
+docker compose -f compose.yaml -f compose.remote.yaml logs --no-log-prefix agentfs | grep -e '^not built' -e '^tree Push' -e '^final push'
 # not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
 ```
 
-At `docker compose down` the mount gives the server one last push within
-its push grace and prints `final push: origin: <outcome>`. For a real
+At a stop the mount gives the server one last push within its push grace
+and prints `final push: origin: <outcome>`. `docker compose down` removes
+the containers and their logs with them, so to read that line, stop first
+and read the logs before `down`:
+
+```sh
+docker compose -f compose.yaml -f compose.remote.yaml stop
+docker compose -f compose.yaml -f compose.remote.yaml logs --no-log-prefix agentfs | grep '^final push'
+# final push: origin: pushed
+docker compose -f compose.yaml -f compose.remote.yaml down
+```
+
+For a real
 remote, put its URL in `config/remote`, your token in the secret (never
 committed), and drop the `git-server` service. The keys of each kind of
 remote are in
@@ -207,9 +218,13 @@ docker exec agentfs-example git --git-dir /data/state/history.git log --stat roo
 docker exec agentfs-example agentfs probe /agentfs/workspace
 ```
 
-(With Compose: `docker compose exec agentfs ...`.) `status`, `push`,
-`restore` and `revert` are not built on tree volumes yet: each refuses
-with a message naming what is not built.
+(With Compose: `docker compose exec agentfs ...`.) `status` and `push` are
+not built on tree volumes yet: each refuses with a message naming what is
+not built. `restore` and `revert` run with the container stopped, in a
+one-off container on the same state volume (`docker run --rm -v
+agentfs-<volume>:/data ghcr.io/mcurcio/agentfs --state /data/state restore
+...`; [recovery](runbooks/recovery-and-undo.md#2-stop-the-volume)); beside
+the running mount they exit 75.
 
 **A crashed daemon.** Writes fail with `ENOTCONN` until Docker restarts
 the container (`restart: unless-stopped`). The new daemon finds the

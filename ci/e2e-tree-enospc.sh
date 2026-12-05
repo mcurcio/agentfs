@@ -135,8 +135,7 @@ PY
   done
   tree_git_file "$work/volume/state/history.git" root source >/dev/null
   tree_at_rest "$work/metrics.json"
-  tree_kill_mount "$pid" "$work/setup-mount.log" "$work/main"; pid=
-  flock "$work/volume/state/actor.lock" true
+  tree_kill_mount "$pid" "$work/setup-mount.log" "$work/volume/state" "$work/main"; pid=
 }
 # mount_counted SPEC LOG: mounts the root of the volume `leave_root_attached`
 # left with the failpoints SPEC, and returns once the mount is at rest, with

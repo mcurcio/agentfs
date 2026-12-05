@@ -163,6 +163,41 @@ fn a_save_the_builder_cannot_reproduce_keeps_the_saved_bytes() {
     assert_eq!(v.verification().counts(), counts(1, 0));
 }
 
+/// R2: a flagged save's line map is derived from the bytes the workload
+/// saved, never the replay's. The replay drops the last write, a whole line;
+/// the skewed volume's leaf is the one an unskewed volume writes for the
+/// same calls, line versions and all.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_flagged_saves_lines_are_the_saved_bytes_lines() {
+    let lines = |skewed: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let skew = skewed
+            .then(|| agentfs_failpoints::configure("tree.build_replay_skew=error@*").unwrap());
+        let mut v = new_actor(tmp.path());
+        let h = v.write_open(ROOT, "a", &writer("w"), Some(ATTRS)).unwrap();
+        v.write(h, 0, b"one\n", false).unwrap();
+        v.write(h, 4, b"two\n", false).unwrap();
+        v.close(h).unwrap();
+        v.settle().unwrap();
+        let repo = repo(tmp.path());
+        let head = v.head(ROOT).unwrap();
+        assert_eq!(flags(&message(&repo, head)).len(), usize::from(skewed));
+        assert_eq!(
+            file_at(&repo, head, "a").as_deref(),
+            Some(&b"one\ntwo\n"[..])
+        );
+        drop(v);
+        drop(skew);
+        at_path(&repo, head, &format!("lines/{}", fanned("a"))).unwrap()
+    };
+    let saved = lines(false);
+    assert_eq!(
+        String::from_utf8(lines(true)).unwrap(),
+        String::from_utf8(saved).unwrap()
+    );
+}
+
 /// A7: a batch built again after a failure past its pack (the replay skews
 /// at every attempt) makes the same commit: its evidence is written once,
 /// the head carries one flag, and the flag counts once.

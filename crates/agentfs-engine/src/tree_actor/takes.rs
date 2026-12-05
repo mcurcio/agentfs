@@ -9,18 +9,20 @@
 //! take an atomic decision at the land would have made.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use super::history::built::{BuiltSnapshot, History};
 use super::history::take::{self as plan, Decided};
 use super::history::{self, refs};
 use super::journal::durable::RecordNo;
-use super::journal::{Change, TakeHead, TakeRecord, Target};
+use super::journal::{Change, DecidedFile, TakeHead, TakeRecord, Target};
 use super::stages::{Hold, Timer, Which, section};
 use super::{Error, Result, Took, TreeActor};
 use agentfs_contracts::TreeId;
-use agentfs_referee::EventNumber;
+use agentfs_forms::when::GroupKey;
 use agentfs_referee::queue::{self, Key};
+use agentfs_referee::{EventNumber, MergeFileIdentity, Value};
 
 /// What a decision needs from the actor, read under its lock.
 #[derive(Clone, Debug)]
@@ -41,6 +43,8 @@ pub(in crate::tree_actor) struct TakeInputs {
 #[derive(Debug)]
 pub(in crate::tree_actor) struct Decision {
     pub tree: TreeId,
+    /// The tree whose change it takes: a landing's fork, a sync's upstream.
+    pub source: TreeId,
     pub entry: String,
     /// The built point the decision read.
     pub decided_at: RecordNo,
@@ -50,7 +54,8 @@ pub(in crate::tree_actor) struct Decision {
     pub reads: BTreeSet<Key>,
     /// Its plan's keys (a losing change's files included, R9.1).
     pub writes: BTreeSet<Key>,
-    pub take: TakeRecord,
+    /// Its record, each file on no object until it lands.
+    pub take: TakeRecord<DecidedFile>,
     /// Where the bytes of the files it leaves are, written before its record.
     pub bytes: plan::TakeBytes,
     started: Instant,
@@ -72,7 +77,9 @@ pub(in crate::tree_actor) enum Refused {
 
 /// The tree's first entry P1 lets go, decided on `snapshot`; none when every
 /// entry waits, the queue as built is empty, or the snapshot is older than
-/// the inputs. Pure over the snapshot's Git reads and the inputs.
+/// the inputs. Pure over the snapshot's Git reads and the inputs. `deciding`
+/// is the entry it is deciding when it fails: the queue's first, or the one
+/// it planned or decided last.
 ///
 /// # Errors
 ///
@@ -80,6 +87,7 @@ pub(in crate::tree_actor) enum Refused {
 pub(in crate::tree_actor) fn decide(
     snapshot: &BuiltSnapshot,
     inputs: &TakeInputs,
+    deciding: &mut Option<String>,
 ) -> Result<Option<Decision>> {
     let started = Instant::now();
     let tree = inputs.tree;
@@ -87,13 +95,10 @@ pub(in crate::tree_actor) fn decide(
     if snapshot.at() < inputs.through || entries.is_empty() {
         return Ok(None);
     }
+    *deciding = Some(entries[0].0.clone());
+    agentfs_failpoints::hit("tree.take_decide")?;
     let open = &inputs.held;
-    let mine = history::tree_snapshot(
-        snapshot.repo(),
-        snapshot.pointers(),
-        snapshot.objects(tree),
-        tree,
-    )?;
+    let mine = history::tree_snapshot(snapshot.repo(), snapshot.tree_at(tree)?)?;
     let mut plans = Vec::new();
     let mut cuts = Vec::new();
     let planning = Timer::start(Which::QueuePlan);
@@ -104,7 +109,8 @@ pub(in crate::tree_actor) fn decide(
     } else {
         &entries[..]
     };
-    for (_, oid) in planned {
+    for (entry, oid) in planned {
+        *deciding = Some(entry.clone());
         match inputs.upstream {
             None => {
                 plans.push(plan::plan_landing(snapshot, *oid)?);
@@ -131,6 +137,7 @@ pub(in crate::tree_actor) fn decide(
         .flat_map(|p| p.files.intersection(open).cloned())
         .collect();
     let (entry, incoming) = entries[index].clone();
+    *deciding = Some(entry.clone());
     let decided = match (cuts.swap_remove(index), inputs.upstream) {
         (Some(cut), Some(upstream)) => {
             reads.extend(cut.held().iter().cloned());
@@ -161,6 +168,7 @@ pub(in crate::tree_actor) fn decide(
     let chunks = TakeRecord::chunks_for(lens.iter().sum());
     Ok(Some(Decision {
         tree,
+        source: plans[index].source,
         entry: entry.clone(),
         decided_at: snapshot.at(),
         head_at: inputs.head_step,
@@ -177,6 +185,10 @@ pub(in crate::tree_actor) fn decide(
             dirs,
             lens,
             chunks,
+            // Each member's form is Rules' answer for its name, given when
+            // the take lands ([`TreeActor::record_take`]).
+            forms: Vec::new(),
+            kept: bytes.kept(),
         },
         bytes,
         started,
@@ -191,18 +203,57 @@ pub(in crate::tree_actor) trait Lands {
     ///
     /// [`Error::Stopped`] when the actor stopped; `f`'s.
     fn with<R>(&mut self, f: impl FnOnce(&mut TreeActor) -> Result<R>) -> Result<R>;
+
+    /// Runs `f` on the actor, locked, with the gate of each of `tree`'s
+    /// `groups` held, each taken once no member call of its group is
+    /// queued, in [`GroupKey`] order, before the lock. A member write-open
+    /// refuses the land there (its group's key is held).
+    ///
+    /// # Errors
+    ///
+    /// As [`Lands::with`].
+    fn with_groups<R>(
+        &mut self,
+        tree: TreeId,
+        groups: &BTreeSet<GroupKey>,
+        f: impl FnOnce(&mut TreeActor) -> Result<R>,
+    ) -> Result<R>;
+
+    /// A take is decided and begins to land: before its groups are read.
+    /// Nothing but a test's hook (`Recording::on_take_decided_with`).
+    fn decided(&mut self) {}
+
+    /// The volume's failed takes, reached without the lock.
+    fn failures(&self) -> &TakeFailures;
 }
 
 impl Lands for &mut TreeActor {
     fn with<R>(&mut self, f: impl FnOnce(&mut TreeActor) -> Result<R>) -> Result<R> {
         f(self)
     }
+
+    /// The actor alone runs no member call: nothing to wait for.
+    fn with_groups<R>(
+        &mut self,
+        _: TreeId,
+        _: &BTreeSet<GroupKey>,
+        f: impl FnOnce(&mut TreeActor) -> Result<R>,
+    ) -> Result<R> {
+        f(self)
+    }
+
+    fn failures(&self) -> &TakeFailures {
+        &self.take_failures
+    }
 }
 
 /// One take in `tree`, as the view's worker, `take_next` and the CLI run it:
 /// inputs under the lock, the decision on history built through them with the
 /// actor unlocked, the land under the lock. A refused decision is decided
-/// again on the history that refused it.
+/// again on the history that refused it. The one place a take's failure is
+/// judged: [`Error::Stopped`] and [`Error::Unruled`] (a sync that waits for
+/// its upstream) are none; any other error is counted and named
+/// ([`TakeFailures::failed`]) and returned; a take clears its entry.
 ///
 /// # Errors
 ///
@@ -211,6 +262,54 @@ pub(in crate::tree_actor) fn take_one(
     actor: &mut impl Lands,
     history: &History,
     tree: TreeId,
+) -> Result<Took> {
+    let mut deciding = None;
+    let result = attempt(actor, history, tree, &mut deciding);
+    match &result {
+        Ok(Took::Taken) => {
+            if let Some(entry) = &deciding {
+                actor.failures().cleared(entry);
+            }
+        }
+        Ok(Took::Waiting | Took::Empty) | Err(Error::Stopped | Error::Unruled { .. }) => {}
+        // A fork dropped while its take ran (its upstream's settle, on
+        // another thread): its queue went with it, so the take is empty,
+        // whichever read found the fork gone. Not a failure.
+        Err(_) if dropped(actor, tree) => {
+            if let Some(entry) = &deciding {
+                actor.failures().cleared(entry);
+            }
+            return Ok(Took::Empty);
+        }
+        Err(error) => {
+            // Failed before a decision named an entry: the queue's first.
+            if deciding.is_none() {
+                deciding = actor
+                    .with(|a| Ok(a.pointers.under(&refs::queue(tree)).into_iter().next()))
+                    .ok()
+                    .flatten()
+                    .map(|(name, _)| name);
+            }
+            actor.failures().failed(tree, deciding.as_deref(), error);
+        }
+    }
+    result
+}
+
+/// Whether `tree` is a fork dropped since its take began: the actor runs and
+/// no longer serves it.
+fn dropped(actor: &mut impl Lands, tree: TreeId) -> bool {
+    actor
+        .with(|a| Ok(!a.is_stopped() && !a.trees.contains_key(&tree)))
+        .unwrap_or(false)
+}
+
+/// [`take_one`]'s take, `deciding` the entry it decides or lands last.
+fn attempt(
+    actor: &mut impl Lands,
+    history: &History,
+    tree: TreeId,
+    deciding: &mut Option<String>,
 ) -> Result<Took> {
     loop {
         let inputs = actor.with(|a| {
@@ -232,7 +331,7 @@ pub(in crate::tree_actor) fn take_one(
         };
         history.wait_built(inputs.through)?;
         let snapshot = history.snapshot();
-        let decision = decide(&snapshot, &inputs)?;
+        let decision = decide(&snapshot, &inputs, deciding)?;
         // The entries before the one decided, or all of them, wait.
         let waiting: Vec<String> = snapshot
             .queue(tree)
@@ -247,12 +346,168 @@ pub(in crate::tree_actor) fn take_one(
         let Some(decision) = decision else {
             return Ok(Took::Waiting);
         };
-        match actor.with(|a| a.land(decision))? {
+        *deciding = Some(decision.entry.clone());
+        actor.decided();
+        // A take writing a member waits for its group's queued calls, then
+        // holds its gate, before the actor's lock (R16.3).
+        let groups = actor.with(|a| a.take_groups(&decision))?;
+        match actor.with_groups(tree, &groups, |a| a.land(decision))? {
             Ok(_) => return Ok(Took::Taken),
             Err(refused) => {
                 eprintln!("tree TakeRefused: tree={tree} {refused:?}");
             }
         }
+    }
+}
+
+/// The volume's failed takes, shared with the gauge, which reads them without
+/// the actor's lock. Kept by queue entry: an entry is failing from its failed
+/// take until it is taken or leaves its queue (landed whole, its fork
+/// dropped), so another entry's take never hides it (docs/trees.md, "Takes").
+#[derive(Clone, Debug, Default)]
+pub struct TakeFailures {
+    inner: Arc<Mutex<FailedTakes>>,
+}
+
+#[derive(Debug, Default)]
+struct FailedTakes {
+    /// Each failing entry: its tree and its last error, as written.
+    failing: BTreeMap<String, (TreeId, String)>,
+    failed: u64,
+}
+
+/// What [`TakeFailures::counts`] answers: `failing`, the trees with a queue
+/// entry whose last take failed and that is still queued; `failed`, the takes
+/// failed since the volume opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TakeFailureCounts {
+    pub failing: u64,
+    pub failed: u64,
+}
+
+impl TakeFailures {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FailedTakes> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The failing trees and the failed takes now.
+    pub fn counts(&self) -> TakeFailureCounts {
+        let failed = self.lock();
+        let trees: BTreeSet<TreeId> = failed.failing.values().map(|(tree, _)| *tree).collect();
+        TakeFailureCounts {
+            failing: trees.len() as u64,
+            failed: failed.failed,
+        }
+    }
+
+    /// Each failing entry, by name: its tree and its last error. What a
+    /// release that leaves them queued names (docs/trees.md, "Volume
+    /// lifecycle").
+    pub fn failing(&self) -> Vec<(String, TreeId, String)> {
+        self.lock()
+            .failing
+            .iter()
+            .map(|(entry, (tree, error))| (entry.clone(), *tree, error.clone()))
+            .collect()
+    }
+
+    /// Counts a failed take of `tree`'s `entry` (none when its queue is
+    /// empty) and marks the entry failing. Writes `tree TakeFailed: tree=<t>
+    /// entry=<e>: <error>; its entry stays queued` to stderr when the entry
+    /// starts failing or fails otherwise: a take retried at every built event
+    /// writes once, and the counter carries the rate.
+    pub(in crate::tree_actor) fn failed(&self, tree: TreeId, entry: Option<&str>, error: &Error) {
+        let text = error.to_string();
+        let mut failed = self.lock();
+        failed.failed = failed.failed.saturating_add(1);
+        let Some(entry) = entry else {
+            eprintln!("tree TakeFailed: tree={tree}: {text}");
+            return;
+        };
+        let known = failed.failing.get(entry).map(|(_, last)| last);
+        if known != Some(&text) {
+            eprintln!("tree TakeFailed: tree={tree} entry={entry}: {text}; its entry stays queued");
+            failed.failing.insert(entry.to_owned(), (tree, text));
+        }
+    }
+
+    /// `entry` was taken, or left its queue: it is no longer failing.
+    pub(in crate::tree_actor) fn cleared(&self, entry: &str) {
+        self.lock().failing.remove(entry);
+    }
+}
+
+/// A landing that dropped a fork's save, as it landed: the tree it landed
+/// in, the fork, the ref that keeps the fork's commit, and its decisions'
+/// kinds.
+struct Collided {
+    tree: TreeId,
+    from: TreeId,
+    kept: String,
+    kinds: Vec<&'static str>,
+}
+
+/// The kinds of `collisions`, each once, in order of first appearance:
+/// `Line`, `Name`, `Whole`, `Opaque`, or `Entry` (rules 13 and 14).
+fn kinds_of(collisions: &[agentfs_referee::Collision]) -> Vec<&'static str> {
+    use agentfs_referee::CollisionKind;
+    let mut kinds = Vec::new();
+    for collision in collisions {
+        let kind = match collision.kind {
+            CollisionKind::Name => "Name",
+            CollisionKind::Line => "Line",
+            CollisionKind::Whole => "Whole",
+            CollisionKind::Entry(_) => "Entry",
+            CollisionKind::Opaque => "Opaque",
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+/// A tree volume's landings that dropped a fork's save (its loser kept under
+/// `refs/collisions/<tree>/<loser>`, named in the landing's
+/// `Agentfs-Collisions` trailer), counted by the tree each landed in:
+/// `agentfs.takes.collided` reads it (docs/trees.md, "Takes"). One home: the
+/// take's land, where the collision is recorded, says and counts it.
+#[derive(Clone, Debug, Default)]
+pub struct Collisions {
+    inner: Arc<Mutex<CollisionCounts>>,
+}
+
+/// What [`Collisions::counts`] answers: the landings that dropped a fork's
+/// save since the volume opened, by the tree each landed in.
+pub type CollisionCounts = BTreeMap<TreeId, u64>;
+
+impl Collisions {
+    /// The landings that collided since the volume opened, by tree.
+    pub fn counts(&self) -> CollisionCounts {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Counts one landing that collided, and writes `tree Collision:
+    /// tree=<t> from=<fork> kept=<ref> kinds=<k,...>: the fork's save lost to
+    /// the upstream's` to stderr.
+    fn collided(&self, collided: &Collided) {
+        let Collided {
+            tree,
+            from,
+            kept,
+            kinds,
+        } = collided;
+        eprintln!(
+            "tree Collision: tree={tree} from={from} kept={kept} kinds={}: the fork's save lost \
+             to the upstream's",
+            kinds.join(",")
+        );
+        let mut counts = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(*tree).or_default();
+        *count = count.saturating_add(1);
     }
 }
 
@@ -276,11 +531,17 @@ impl TreeActor {
     pub(in crate::tree_actor) fn take_inputs(&self, tree: TreeId) -> Result<TakeInputs> {
         let _kind = section(Hold::Take);
         let t = self.tree(tree)?;
-        let held = t.held(
+        let mut held = t.held(
             self.handles
                 .values()
                 .filter(|h| h.tree == tree)
                 .map(|h| h.object),
+        );
+        // A member's write-open holds its group (R16.3).
+        held.extend(
+            self.member_open_groups(tree)
+                .iter()
+                .map(|key| queue::group(&key.0)),
         );
         Ok(TakeInputs {
             tree,
@@ -400,6 +661,7 @@ impl TreeActor {
     fn record_take(&mut self, decision: Decision) -> Result<EventNumber> {
         let Decision {
             tree,
+            source,
             entry,
             take,
             bytes,
@@ -424,28 +686,62 @@ impl TreeActor {
         if take.whole {
             pointers.push(self.change(entry.clone(), None));
         }
+        let mut collided = None;
         if let TakeHead::Landing { incoming } = &take.head
             && !take.collisions.is_empty()
         {
             let incoming: git2::Oid = incoming.parse().map_err(|_| Error::Format)?;
             let name = refs::collision(tree, incoming);
             if self.pointers.get(&name).is_none() {
-                pointers.push(self.change(name, Some(Target::Oid(incoming.to_string()))));
+                pointers.push(self.change(name.clone(), Some(Target::Oid(incoming.to_string()))));
             }
+            collided = Some(Collided {
+                tree,
+                from: source,
+                kept: name,
+                kinds: kinds_of(&take.collisions),
+            });
         }
         let mut enqueued = 0;
         if landing {
             enqueued = self.enqueue_syncs(tree, event, &mut pointers);
         }
         let whole = take.whole;
+        // Each file the tree lacks on this step's own numbers, in the record:
+        // the actor, its replay and the builder read one number; a member's
+        // in the members' range, with its form, Rules' answer for its name.
+        let held = self.held_objects(tree)?;
+        let mut take = take;
+        take.forms = self.take_forms(tree, &take, &held)?;
         let change = Change::Take {
             tree: tree.to_string(),
-            take: Box::new(take),
+            take: Box::new(take.numbered(event, &held, &mut || self.mint_member())?),
         };
+        let before = self.tree(tree)?.clone();
         // The shape's transition, tried before the record: a take that would
         // put two files on one object or leave an entry without its
         // directory fails here (finding 39, D1).
-        self.tree(tree)?.shape.clone().apply(&change, event, 0)?;
+        let mut trial = before.clone();
+        agentfs_failpoints::hit("tree.take_apply")
+            .map_err(Error::from)
+            .and_then(|()| trial.shape.apply(&change, event, 0))
+            .map_err(|source| Error::TakeDoesNotApply {
+                entry: entry.clone(),
+                source: Box::new(source),
+            })?;
+        // The members it places, noted durably before its record: a stop
+        // before they are placed leaves the note, and the next open lays
+        // the groups out from history (`relay_placings`).
+        let placement = match &change {
+            Change::Take { take, .. } => self.placement(tree, (&before, &held), take, &trial),
+            _ => Placement::default(),
+        };
+        if !placement.groups.is_empty() {
+            self.areas.note_placing(
+                tree,
+                placement.groups.iter().map(|key| key.0.clone()).collect(),
+            )?;
+        }
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.
@@ -460,13 +756,24 @@ impl TreeActor {
         self.touch(tree, seq, keys);
         if let Change::Take { take, .. } = &change {
             // The view drops each taken file's pages: a take that left one
-            // as it was costs a page fill, never a byte compare.
+            // as it was costs a page fill, never a byte compare. A member's
+            // map keeps its length only: its bytes are the area's, placed
+            // by a rename onto its name (`place_members`), so its view's
+            // next lookup finds the new file and no page of it is old.
             for (object, map) in take.maps(&chunks, RecordNo::new(seq))? {
-                self.changed.push((tree, object));
+                let map = if after.is_member(object) {
+                    super::recording::FileMap::as_before(map.len())
+                } else {
+                    self.changed.push((tree, object));
+                    map
+                };
                 after.bytes.insert(object, map);
             }
         }
         self.trees.insert(tree, after);
+        if let Change::Take { take, .. } = &change {
+            self.place_members(tree, placement, take, &bytes);
+        }
         if let Some(since) = self.waiting_since.remove(&entry) {
             let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.metrics.wait_nanos = self.metrics.wait_nanos.saturating_add(nanos);
@@ -489,7 +796,274 @@ impl TreeActor {
             self.metrics.sync_nanos = self.metrics.sync_nanos.saturating_add(nanos);
         }
         self.after_step();
+        if let Some(collided) = collided {
+            self.collisions.collided(&collided);
+        }
         Ok(event)
+    }
+}
+
+impl TreeActor {
+    /// The groups of `tree` a decision writes a member of, by the names
+    /// each such member has before and after it: what a take waits on
+    /// and holds before it lands.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such tree.
+    pub(in crate::tree_actor) fn take_groups(
+        &mut self,
+        decision: &Decision,
+    ) -> Result<BTreeSet<GroupKey>> {
+        let held = self.held_objects(decision.tree)?;
+        let t = self.tree(decision.tree)?;
+        let mut groups = BTreeSet::new();
+        let mut paths: Vec<String> = Vec::new();
+        for (id, file) in &decision.take.files {
+            let object = held.get(&id.0).copied();
+            let member = match file {
+                Some(file) => matches!(file.value, Value::Opaque(_)),
+                None => object.is_some_and(|object| t.is_member(object)),
+            };
+            if !member {
+                continue;
+            }
+            if let Some(object) = object {
+                paths.extend(t.paths_of(object).map(str::to_owned));
+            }
+            if let Some((_, Some(history))) = decision.take.names.iter().find(|(of, _)| of == id)
+                && let Ok(Some(path)) = history.path()
+            {
+                paths.push(path.to_owned());
+            }
+        }
+        for path in paths {
+            if let Ok((key, ..)) = self.member_of(decision.tree, &path) {
+                groups.insert(key);
+            }
+        }
+        Ok(groups)
+    }
+
+    /// The form of each file of an opaque value (a member, a file kept
+    /// whole) the take adds or moves: the form at its new name
+    /// ([`TreeActor::file_form`], Rules' answer for a new name)
+    /// (`TakeRecord.forms`).
+    fn take_forms(
+        &self,
+        tree: TreeId,
+        take: &TakeRecord<DecidedFile>,
+        held: &history::Objects,
+    ) -> Result<Vec<(MergeFileIdentity, agentfs_contracts::forms::Form)>> {
+        let t = self.tree(tree)?;
+        let mut forms = Vec::new();
+        for (id, file) in &take.files {
+            let Some(file) = file else { continue };
+            if !matches!(file.value, Value::Opaque(_)) {
+                continue;
+            }
+            let moved = take.names.iter().find(|(of, _)| of == id);
+            let path = match moved {
+                Some((_, Some(history))) => history.path()?.map(str::to_owned),
+                _ => held
+                    .get(&id.0)
+                    .and_then(|object| t.paths_of(*object).next().map(str::to_owned)),
+            };
+            let path = path.ok_or(Error::Format)?;
+            if moved.is_some() || !held.contains_key(&id.0) {
+                forms.push((*id, self.file_form(tree, &path)?));
+            }
+        }
+        Ok(forms)
+    }
+
+    /// Where a take's members go in `tree`'s untracked area, from the tree
+    /// `before` it and `after` it: each member it leaves at its name, from
+    /// the `n`th file's bytes with its metadata; each member it moved or
+    /// ended gone from its old name (a rename leaves the old name first);
+    /// and the groups they are of.
+    fn placement(
+        &self,
+        tree: TreeId,
+        (before, held): (&super::tree::SavedTree, &history::Objects),
+        take: &super::journal::TakeRecord,
+        after: &super::tree::SavedTree,
+    ) -> Placement {
+        let mut placement = Placement::default();
+        let mut index = 0;
+        for (id, file) in &take.files {
+            let old: Vec<String> = held
+                .get(&id.0)
+                .copied()
+                .filter(|object| before.is_member(*object))
+                .map(|object| before.paths_of(object).map(str::to_owned).collect())
+                .unwrap_or_default();
+            let at = index;
+            if file.is_some() {
+                index += 1;
+            }
+            let new = match file {
+                Some(file) if after.is_member(file.object) => after
+                    .paths_of(file.object)
+                    .next()
+                    .map(|path| (path.to_owned(), (at, file.meta))),
+                _ => None,
+            };
+            for path in old {
+                if new.as_ref().is_none_or(|(to, _)| *to != path) {
+                    placement.work.push((path, None));
+                }
+            }
+            if let Some((path, place)) = new {
+                placement.placed.insert(path.clone());
+                placement.work.push((path, Some(place)));
+            }
+        }
+        placement
+            .work
+            .sort_by_key(|(path, place)| (place.is_some(), path.clone()));
+        for (path, _) in &placement.work {
+            if let Ok((key, ..)) = self.member_of(tree, path) {
+                placement.groups.insert(key);
+            }
+        }
+        placement
+    }
+
+    /// After a take recorded in `tree`: its [`Placement`] made in the
+    /// tree's untracked area, each member placed from its bytes whole and
+    /// atomically. Its groups' triggers start over from the take (their
+    /// next point copies every member). Run with the groups' gates held and
+    /// none of their members open, so no call sees a member half placed.
+    /// Then the take's note goes. A failure is said, never the take's: the
+    /// take is recorded, and the group's next point records what the area
+    /// holds. A stop before the end leaves the note, and the next open lays
+    /// the groups out from history ([`TreeActor::relay_placings`]).
+    fn place_members(
+        &mut self,
+        tree: TreeId,
+        placement: Placement,
+        take: &super::journal::TakeRecord,
+        bytes: &super::history::take::TakeBytes,
+    ) {
+        let Placement {
+            work,
+            placed,
+            groups,
+        } = placement;
+        if work.is_empty() {
+            return;
+        }
+        let Ok(after) = self.tree(tree).cloned() else {
+            return;
+        };
+        let dirs: BTreeMap<String, agentfs_contracts::meta::Meta> = after
+            .dirs
+            .iter()
+            .map(|(path, state)| (path.to_string(), state.meta))
+            .collect();
+        match self.areas.open(tree) {
+            Ok(area) => {
+                for (path, place) in work {
+                    let writing = area.writing();
+                    let done =
+                        agentfs_failpoints::hit("tree.take_place").and_then(|()| match place {
+                            None if placed.contains(&path) => Ok(()),
+                            None => match writing.unlink_file(&path) {
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                other => other,
+                            },
+                            Some((at, meta)) => {
+                                let len = take.lens.get(at).copied().unwrap_or(0);
+                                writing
+                                    .containers(&path, &mut |dir| dirs.get(dir).copied())
+                                    .and_then(|()| {
+                                        writing.place(&path, &mut bytes.reader(at), len, meta)
+                                    })
+                            }
+                        });
+                    if let Err(e) = done {
+                        eprintln!("tree TakeAreaFailed: tree={tree} path={path}: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("tree TakeAreaFailed: tree={tree}: {e}"),
+        }
+        for key in groups {
+            let members = after.group_members(&key.0);
+            self.group_taken(tree, &key, members);
+        }
+        if let Err(e) = self.areas.placed(tree) {
+            eprintln!(
+                "tree TakeAreaFailed: tree={tree}: its note stays, so the next open lays its groups out from history: {e}"
+            );
+        }
+    }
+
+    /// The object each named file of `tree` is on now, by identity: the
+    /// tree's shape under the lock is the one judge
+    /// ([`TakeRecord::numbered`]). Moved forward
+    /// ([`history::objects_after`]) from the builder's at the built point the
+    /// actor's shape rests on, or from the shape the tree's last take
+    /// classified against since, so a take costs what its tree changed since,
+    /// never every name; a tree no batch has moved since open visits its
+    /// names once.
+    fn held_objects(&mut self, tree: TreeId) -> Result<history::Objects> {
+        let shape = self.tree(tree)?.shape.clone();
+        let objects = match self.take_objects.get(&tree) {
+            Some((before, objects)) => history::objects_after(before, objects, &shape)?,
+            None => history::objects_of(&shape)?,
+        };
+        // The unit tests' check, at every take: moved forward, the map is
+        // the shape's.
+        #[cfg(test)]
+        {
+            let visits = history::VISITS.with(std::cell::Cell::get);
+            assert!(
+                history::objects_of(&shape).is_ok_and(|all| all == objects),
+                "{tree}: the objects moved forward disagree with its tree's"
+            );
+            history::VISITS.with(|v| v.set(visits));
+        }
+        let trees = &self.trees;
+        self.take_objects.retain(|t, _| trees.contains_key(t));
+        self.take_objects.insert(tree, (shape, objects.clone()));
+        Ok(objects)
+    }
+}
+
+/// Where a take's members go ([`TreeActor::placement`]): each name, gone
+/// (`None`) or placed from the `n`th file's bytes with its metadata, in
+/// order; the names placed; the groups they are of.
+#[derive(Debug, Default)]
+pub(in crate::tree_actor) struct Placement {
+    work: Vec<(String, Option<(usize, agentfs_contracts::meta::Meta)>)>,
+    placed: BTreeSet<String>,
+    groups: BTreeSet<GroupKey>,
+}
+
+/// Each tree's shape as its last take classified against, and the object of
+/// each named file there, by identity: where [`TreeActor::held_objects`]
+/// moves forward from. Exact for any pair of shapes, and O(changes) between
+/// two that share their maps' nodes, as a tree's shapes do.
+pub(in crate::tree_actor) type TakeObjects =
+    BTreeMap<TreeId, (super::tree::Shape, history::Objects)>;
+
+/// At a new built point, each saved tree's take objects become the
+/// builder's there, which its shape now rests on ([`TakeObjects`]): its
+/// trees and their object numbers, published together. A tree without
+/// published numbers, or no longer saved, has none.
+pub(in crate::tree_actor) fn rebase_take_objects(
+    take_objects: &mut TakeObjects,
+    trees: &BTreeMap<TreeId, super::tree::SavedTree>,
+    built: &imbl::OrdMap<TreeId, super::tree::Tree>,
+    objects: &history::built::BuiltObjects,
+) {
+    take_objects.clear();
+    for tree in trees.keys() {
+        if let (Some(t), Some(objects)) = (built.get(tree), objects.get(tree)) {
+            take_objects.insert(*tree, (t.shape.clone(), objects.clone()));
+        }
     }
 }
 
@@ -498,10 +1072,7 @@ pub(in crate::tree_actor) type Touched = BTreeMap<TreeId, BTreeMap<Key, RecordNo
 
 /// A take's changed files, names and directories, as its record holds them.
 pub(in crate::tree_actor) type TakeDiff = (
-    Vec<(
-        agentfs_referee::MergeFileIdentity,
-        Option<agentfs_referee::File>,
-    )>,
+    Vec<(agentfs_referee::MergeFileIdentity, Option<DecidedFile>)>,
     Vec<(
         agentfs_referee::MergeFileIdentity,
         Option<agentfs_referee::NameHistory>,
@@ -510,15 +1081,27 @@ pub(in crate::tree_actor) type TakeDiff = (
 );
 
 /// A take's decision on a built tree as a record: the files, names and
-/// directories that differ from `mine`.
+/// directories that differ from `mine`. A file is its value and metadata:
+/// the object it is on is the tree's, given when the take lands
+/// ([`TakeRecord::numbered`]).
 pub(in crate::tree_actor) fn take_diff(
     mine: &agentfs_referee::Snapshot,
     decided: &agentfs_referee::Snapshot,
 ) -> TakeDiff {
     let mut files = Vec::new();
     for (id, file) in &decided.files {
-        if mine.files.get(id) != Some(file) {
-            files.push((*id, Some(file.clone())));
+        let same = mine
+            .files
+            .get(id)
+            .is_some_and(|m| m.value == file.value && m.meta == file.meta);
+        if !same {
+            files.push((
+                *id,
+                Some(DecidedFile {
+                    value: file.value.clone(),
+                    meta: file.meta,
+                }),
+            ));
         }
     }
     for id in mine.files.keys() {
@@ -559,6 +1142,35 @@ mod tests {
 
     const ROOT: TreeId = TreeId::Root;
 
+    /// The `kinds=` of a `tree Collision` line: each kind's label once, in
+    /// the order the landing's decisions first name it.
+    #[test]
+    fn a_collisions_kinds_are_named_once_each() {
+        use agentfs_referee::{Cause, Collision, CollisionKind, Version};
+
+        let decision = |kind| Collision {
+            lost: Version::Entry { path: "a".into() },
+            winner: Version::Entry { path: "a".into() },
+            kind,
+        };
+        let collisions = [
+            CollisionKind::Line,
+            CollisionKind::Line,
+            CollisionKind::Name,
+            CollisionKind::Whole,
+            CollisionKind::Entry(Cause::Metadata),
+            CollisionKind::Opaque,
+            CollisionKind::Name,
+            CollisionKind::Entry(Cause::DirectoryGone),
+        ]
+        .map(decision);
+        assert_eq!(
+            kinds_of(&collisions),
+            ["Line", "Name", "Whole", "Entry", "Opaque"]
+        );
+        assert!(kinds_of(&[]).is_empty());
+    }
+
     fn put(v: &mut TreeActor, tree: TreeId, path: &str, bytes: &[u8]) {
         let create = v.read(tree, path).is_err();
         let h = v
@@ -588,7 +1200,9 @@ mod tests {
     fn decided(v: &TreeActor, tree: TreeId) -> Decision {
         let inputs = v.take_inputs(tree).unwrap();
         v.history.wait_built(inputs.through).unwrap();
-        decide(&v.history.snapshot(), &inputs).unwrap().unwrap()
+        decide(&v.history.snapshot(), &inputs, &mut None)
+            .unwrap()
+            .unwrap()
     }
 
     /// What history says of the root as built: its head's tree and the
@@ -606,6 +1220,35 @@ mod tests {
             .map(|c| format!("{c:?}"))
             .collect();
         (commit.tree, collisions)
+    }
+
+    /// A take classifies its files against the receiving tree's objects
+    /// moved forward from the built point, never by visiting every name of
+    /// the tree under the lock: a landing in a large root costs its own size.
+    #[test]
+    fn a_landing_never_visits_every_name_of_its_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        for i in 0..64 {
+            put(&mut v, ROOT, &format!("f{i}"), b"x\n");
+        }
+        let fork = rowless_fork(&mut v);
+        put(&mut v, fork, "f3", b"fork\n");
+        put(&mut v, fork, "new", b"new\n");
+        v.settle().unwrap();
+        // Saves since the built point: the overlay the classification moves over.
+        put(&mut v, ROOT, "f9", b"root\n");
+        history::VISITS.with(|visits| visits.set(0));
+        // Each of the fork's saves lands as its own take.
+        let mut taken = 0;
+        while v.take_next(ROOT).unwrap() == Took::Taken {
+            taken += 1;
+            assert_eq!(history::VISITS.with(std::cell::Cell::get), 0);
+        }
+        assert!(taken >= 2, "{taken}");
+        assert_eq!(v.read(ROOT, "f3").unwrap(), b"fork\n");
+        assert_eq!(v.read(ROOT, "new").unwrap(), b"new\n");
+        assert_eq!(v.read(ROOT, "f9").unwrap(), b"root\n");
     }
 
     #[test]
@@ -714,6 +1357,8 @@ mod tests {
             Err(Error::Unruled { path }) => assert_eq!(path, "q/x"),
             other => panic!("{other:?}"),
         }
+        // A sync that waits for its upstream is no failed take.
+        assert_eq!(v.take_failures().counts(), TakeFailureCounts::default());
         assert!(v.read(fork, "q/x").is_err());
         assert!(v.queue_holds(fork));
         while v.take_next(ROOT).unwrap() == Took::Taken {}
@@ -737,11 +1382,68 @@ mod tests {
         let mut decision = decided(&v, ROOT);
         decision.take.dirs.push(("q".to_owned(), None));
         let next = v.next;
-        assert!(matches!(v.land(decision), Err(Error::Format)));
+        match v.land(decision) {
+            Err(Error::TakeDoesNotApply { source, .. }) => {
+                assert!(matches!(*source, Error::Format), "{source}");
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(v.next, next, "nothing recorded");
         assert_eq!(v.read(ROOT, "q/x").unwrap(), b"x\n");
         assert_eq!(v.take_next(ROOT).unwrap(), Took::Taken);
         assert_eq!(v.read(ROOT, "a").unwrap(), b"fork\n");
+    }
+
+    /// An entry is failing until it is taken or leaves its queue: another
+    /// entry's take does not clear it.
+    #[test]
+    fn a_failing_entry_is_cleared_only_by_its_own_take_or_removal() {
+        let failures = TakeFailures::default();
+        let fork = TreeId::Fork(1);
+        failures.failed(ROOT, Some("e1"), &Error::Format);
+        failures.failed(ROOT, Some("e1"), &Error::Format);
+        failures.failed(fork, Some("f1"), &Error::Format);
+        failures.failed(ROOT, None, &Error::Format);
+        assert_eq!(
+            failures.counts(),
+            TakeFailureCounts {
+                failing: 2,
+                failed: 4
+            }
+        );
+        failures.cleared("e2");
+        assert_eq!(failures.counts().failing, 2);
+        failures.cleared("f1");
+        failures.cleared("e1");
+        assert_eq!(
+            failures.counts(),
+            TakeFailureCounts {
+                failing: 0,
+                failed: 4
+            }
+        );
+    }
+
+    /// A fork dropped while its sync entry fails is no longer failing.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a tree actor test drops a rowless fork below the store"
+    )]
+    fn a_dropped_forks_failing_entry_is_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        put(&mut v, ROOT, "a", b"one\n");
+        let fork = rowless_fork(&mut v);
+        put(&mut v, ROOT, "a", b"two\n");
+        {
+            let _guard = agentfs_failpoints::configure("tree.take_decide=error@*").unwrap();
+            assert!(v.take_next(fork).is_err());
+        }
+        assert_eq!(v.take_failures().counts().failing, 1);
+        v.drop_fork(fork, |_| Ok(Vec::new())).unwrap();
+        assert_eq!(v.take_failures().counts().failing, 0);
     }
 
     #[test]

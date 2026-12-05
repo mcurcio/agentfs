@@ -46,26 +46,27 @@ pub enum Visibility {
 | File in a group with a member skipped | Show | Hide (the whole group) |
 | Dir with nothing recordable possible beneath | Show | Hide |
 | Symlink at a recordable path | Show | Refuse |
-| Special, or inside a nested repository | Show | Hide |
+| Special (FIFO, socket, device) | Show | Hide |
 | matched by the profile's hide patterns | Hide | Hide |
 
 | Caller | Asks | When |
 |---|---|---|
 | Views | `visibility`, `group` | each lookup, listing, create, rename end, and each name a `TreeMoved` drops |
-| Trees | `group` | reporting containment; a pinned snapshot's checkout |
+| Trees | `group` | a pinned snapshot's checkout |
 | Clients | `view_profile`, `version` | narrowing a grant, building a `Binding` |
 
 ## 2. Database groups, size and store hints
 
 | Setting | Values | Default (design choice) |
 |---|---|---|
-| `agentfs.group` | a group kind name (`sqlite`: `""`, `-wal`, `-journal`; never `-shm`) | none (a group of one) |
+| `agentfs.group` | a group kind name (`sqlite`: `""`, `-wal`, `-journal`, `-mj*` super-journals; never `-shm`) | none (a group of one) |
 | `agentfs.maxSize` | a size, enforced at the write call | unset |
 | `agentfs.store`, `filter=lfs` | store hints | git's |
 | profiles | name, base, hide patterns | `everything`, `recordable` |
 
 A group is recorded, shown and hidden whole: a save that would record a member without the rest is refused
-(`GroupMemberSkipped`).
+(`GroupMemberSkipped`). How a tree volume records, lands and syncs a group is built:
+[members and points](../../trees.md#members-and-points).
 
 ## 3. Rule-set versions, tree rule files, bare repositories
 
@@ -74,8 +75,9 @@ A group is recorded, shown and hidden whole: a save that would record a member w
 - **Tree rule files** (`respectTreeRules`): today `.gitignore` and `.gitattributes` in the tree are ordinary content.
   Honouring them would let a program steer its own recording, and a rule-file edit change another tree's recording
   once it lands or syncs.
-- **Bare-repository detection.** Today a nested repository is a directory holding a `.git` entry, git's own rule. The
-  recording engine also detected bare repositories by their files.
+- **Nested repositories are recorded like any other files** (R17, built:
+  [nested repositories](../../trees.md#nested-repositories)). Rules never hide one; an operator keeps one out with
+  `info/exclude` or `-agentfs`. A bare repository is recognised only by the crossing rules, never by placement.
 
 ## 4. Invariants
 
@@ -83,7 +85,6 @@ A group is recorded, shown and hidden whole: a save that would record a member w
 |---|---|---|---|
 | RU3 | Visibility never depends on existence or on who wrote a name; a profile shows nothing its base hides | `visibility` takes no existence or writer argument; a profile holds only a base and hide patterns | compile + construction time |
 | RU4 | A database group is shown, hidden and recorded whole | `Group::members()` is computed, never supplied | construction time + test |
-| RU6 | A path whose containment is unknown is judged as inside a repository (fail closed) | one exhaustive `match` | compile time |
 | RU7 | Every view host judges with the history service's rule set | a `Binding` carries `RuleSetVersion`; another version reloads before serving | boot time per binding |
 
 ## 5. Tests
@@ -94,7 +95,7 @@ A group is recorded, shown and hidden whole: a save that would record a member w
 | A landing that adds a hidden name; the fork never sees it | a landed name judged differently from a written one |
 | A database with its `-wal` excluded: the fork sees neither file; a save is refused whole | half a database shown or recorded (RU4) |
 | An unknown group kind or profile base: the service refuses to start, naming the line | a typo turning a profile off |
-| Unit (pure): `Containment::Unknown` answers like `InRepository`; hide patterns never turn `Hide` into `Show` | fail-open on missing facts |
+| Unit (pure): hide patterns never turn `Hide` into `Show` | a profile showing what its base hides |
 
 ## 6. Costs
 
@@ -108,4 +109,3 @@ A group is recorded, shown and hidden whole: a save that would record a member w
 | rule-set version | the digest of every operator rule | RU7 | `RuleSet` |
 | group kind | a database group's member and never-recorded suffixes | RU4 | `agentfs.group` |
 | base, hide patterns, scratch | a view profile's parts; a private name never committed | the rule that a view shows only what a client may see | recordable names; the untracked area |
-| containment | inside a nested repository or not, as observed | RU6 | nested detection |

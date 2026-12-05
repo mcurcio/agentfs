@@ -458,14 +458,16 @@ outside stops the daemon, which unmounts the other.
 
 ## The `agentfs` command
 
-The binary runs two engines. `init`, `mount`, `host` and `fork end` run the tree
-views ([below](#tree-views), and [trees](../trees.md)): `mount` is the sidecar's,
+The binary runs two engines. `init`, `mount`, `host`, `fork end`, `verify`,
+`restore` and `revert` run the tree views ([below](#tree-views), and [trees](../trees.md)), and `probe`
+reads no state area: `mount` is the sidecar's,
 Docker's and the command line's launcher, and `host` is the CSI driver's
 ([csi](../csi.md)). The other commands run the recording engine, on recording
-state areas only. No flag selects an engine. Every recording command refuses a tree volume before it reads
+state areas only, which no launcher makes: on a volume `init` made they refuse.
+`agentfs --help` says so too. No flag selects an engine. Every recording command refuses a tree volume before it reads
 or writes anything (`` `agentfs push` runs on the recording engine only; <state>
 is a tree volume, where it is not built yet ``, exit 1), and `init` and `mount`
-refuse a recording state area, naming the
+and `restore` and `revert` refuse a recording state area, naming the
 [upgrading runbook](../runbooks/upgrading-the-sidecar.md).
 
 ### Commands
@@ -475,35 +477,36 @@ refuse a recording state area, naming the
 | `init` | Creates a tree volume, or finds it under the same name; prints `<name> <id> created\|found`. Safe to run at every start. Exit 1 for another name or format, 75 busy. `--include` sets the operator settings' includes; `--owner` the new root's owner |
 | `mount` | Serves a tree volume's root, and optionally a fork, as tree views until SIGINT, SIGTERM, the exit of `-- COMMAND` or an unmount |
 | `host` | Serves a tree volume's views on its parent's requests over its standard input, until EOF, SIGINT or SIGTERM ([below](#the-view-host-command)). The CSI node plugin runs one per volume in use |
-| `front` | A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service |
-| `run` | Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
-| `serve-history` | The history service of a volume, for fronts on the same node |
-| `serve-git` | Serves the volume's history repository over git's smart HTTP as the patch source. Takes no lock |
-| `record` | Records the given paths of a backing tree directly, with no mount, through the same recorder. A path in the fsync class records its whole group atomically |
-| `flush` | Commits every recorded change now |
-| `push` | Pushes once to every remote (or those named with `--remote`). With a daemon running, asks it over the control socket |
-| `status` | Read only: the head, the last committed sequence, the backlog, the lock holder, the LFS threshold and each remote's state. Takes no lock |
+| `verify` | Checks every save history flagged unverified again with this binary, one line per standing flag ([trees](../trees.md#when-history-cannot-check-a-save)). Exit 0 when no flag stands, 2 when one does, 1 on an error, 75 busy ([configuration](../configuration.md#commands)) |
+| `front` | Recording engine. A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service. No launcher starts it |
+| `run` | Recording engine. Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
+| `serve-history` | Recording engine. The history service of a volume, for fronts on the same node |
+| `serve-git` | Serves a tree volume over git's smart HTTP as its patch source: fetches list the root, the queue's row and the inbox under the volume's prefix, as any remote does; pushes go into `inbox.git` ([patches](../patches.md#serving-the-queue-over-git)). Takes no lock |
+| `record` | Recording engine. Records the given paths of a backing tree directly, with no mount, through the same recorder. A path in the fsync class records its whole group atomically |
+| `flush` | Recording engine. Commits every recorded change now |
+| `push` | Recording engine. Pushes once to every remote (or those named with `--remote`). With a daemon running, asks it over the control socket |
+| `status` | Recording engine. Read only: the head, the last committed sequence, the backlog, the lock holder, the LFS threshold and each remote's state. Takes no lock |
 | `probe` | Reports whether a mount point holds a live agentfs mount, a tree view or a front. Takes no lock and reads no state area |
-| `restore` | Writes a path back as it was in a commit |
-| `revert` | Undoes a commit's changes |
-| `checkpoint` | Cuts a checkpoint on the change line |
-| `patch` | The patch queue |
-| `lfs` | The local LFS object cache |
-| `fork` | Forked volumes, and `fork end` for a tree volume's keyed fork |
-| `start` | A volume started from another branch |
+| `restore` | Writes a path, or `.` for the whole tree, back as a commit holds it, at the root's head of a stopped tree volume, as one commit ([recovery runbook](../runbooks/recovery-and-undo.md)) |
+| `revert` | Undoes a commit's changes on a stopped tree volume: a fork made at the commit, landed by the fork rules ([recovery runbook](../runbooks/recovery-and-undo.md)) |
+| `checkpoint` | Recording engine. Cuts a checkpoint on the change line |
+| `patch` | The patch queue of a tree volume ([patches](../patches.md)) |
+| `lfs` | Recording engine. The local LFS object cache |
+| `fork` | Recording engine: forked volumes. `fork end` ends a tree volume's keyed fork |
+| `start` | Recording engine. A volume started from another branch |
 
 Nested commands:
 
 | Group | Commands |
 |---|---|
-| `patch` | `submit` (the producer's side, in its own git repository), `approve`, `apply`, `status` |
+| `patch` | `submit` (the producer's side, in its own git repository), `apply`, `status` |
 | `lfs` | `fetch`, `prune` |
 | `fork` | `create`, `finish`, `status`, `abandon`, `list`, `deliver`; `end` (tree volumes) |
 | `start` | `accept` |
-| `serve-git` | `admit` and `arrived`, the git hooks, hidden from help |
+| `serve-git` | `admit`, the `pre-receive` hook, hidden from help |
 
-A finished fork is read-only: `run`, `record`, `restore`, `revert` and `patch`
-`apply` refuse it; its front mounts read-only.
+A finished fork is read-only: `run` and `record` refuse it; its
+front mounts read-only.
 
 Details worth knowing before you script them:
 
@@ -512,17 +515,43 @@ Details worth knowing before you script them:
 - `probe MOUNTPOINT [--allow-stale]` exits 0 for a live agentfs mount; 1 for a
   stale one (0 with `--allow-stale`), for nothing, and for another
   filesystem. It is the startup and readiness probe.
-- `restore PATH COMMIT` and `revert COMMIT` take `--force` and `--dry-run`.
-  Through the history service, they go over the control socket. With nothing
-  running they write `--root` directly. Exit 0 done, 1 refused (with a reason
-  and a hint) or failed, 75 busy. A restore or revert is recorded as one
-  commit.
-- `patch apply` with nothing running fetches and applies the queue under the
-  lock. With a daemon running it asks the daemon, which judges without landing
-  and says so (exit 75, "workload attached; lands at next mount").
+- `restore PATH|. COMMIT` and `revert COMMIT` take `--writer LABEL` (default
+  `operator`) and `--dry-run`, and run on a stopped tree volume only: each
+  opens it with nothing serving it (`Domains::open`) and makes one call of
+  the [service](service.md#restores-and-reverts), written by a client of the
+  launcher `integrator`. Exit 0 recorded, landed or already done; 1 refused,
+  failed, lost or undecided; 75 while anything holds the volume. `mount` and
+  `host` finish what a kill left of either before they bind any view
+  (`tree IntegrationFailed: <error>` when that fails; the boot goes on).
+- `mount` and `host` then run the patch queue
+  ([service](service.md#the-patch-queue)), still before any view: each
+  held patch is a `tree PatchHeld` line, a stop a `tree PatchBlocked` line,
+  and a run that cannot start `tree PatchBlocked: the queue did not run:
+  <error>`; the boot goes on, and the run's counts are what the patch
+  gauges read. Each `merge=` line of the operator's `info/attributes` is
+  logged as not built.
+- `patch apply [--no-fetch]` runs the queue on a stopped tree volume
+  (`Domains::open`, as the launcher `integrator`) and prints one line per
+  fetched patch, verdict, stop and the counts. Exit 0; 1 when this run held
+  a patch or stopped; 75 while anything holds the volume. `patch status
+  [--json]` reads the queue with no lock (`queue_status`). `patch submit`
+  drives the producer's `git` ([submitting](../patches.md#submitting)).
+  The recording engine's queue, which `serve-history` still runs, is in
+  `recording_patches.rs`.
+- `serve-git --listen HOST:PORT` refuses to start (exit 1) for a recording
+  state area or while `agentfs.patchRemote` names a remote. Its
+  `pre-receive` hook reads each pushed tip with the engine's one reader of
+  a patch, `InboxRepo::read_patch` ([engine](engine.md)), over the push's
+  quarantined objects, and the queue's row with `patch_store::read_built`:
+  it admits or refuses the whole push, writes no ref of its own and never
+  writes `history.git`. Each fetch request is served from a scratch
+  repository under `<state>/serve-git/` holding only the refs of
+  `inbox::producer_refs` ([engine](engine.md)), read at that request, its
+  objects `inbox.git`'s and `history.git`'s through alternates; it is
+  removed when the request ends.
 - `lfs fetch` takes no state-area lock, holds the cache lock shared, and exits
   1 unless every object is cached afterwards. `lfs prune` takes the cache lock
-  exclusive and exits 75 while restores or fetches hold it.
+  exclusive and exits 75 while a queue run or a fetch holds it.
 - `fork finish` exits 0 when published, 1 when pending at the timeout or
   refused, 75 when busy. `fork status` reads state with no lock and no
   network. `fork list` reads published changes on a fork remote from a
@@ -532,18 +561,19 @@ Details worth knowing before you script them:
 
 ### The state-area lock and exit codes
 
-`run`, `serve-history`, `record`, `flush`, `patch apply`, `fork create`, `fork
+`run`, `serve-history`, `record`, `flush`, `fork create`, `fork
 finish` and `fork abandon` take the state-area lock. They exit **75**
 (`EX_TEMPFAIL`) while another process holds it, unless `--wait-lock DURATION`
-(`AGENTFS_WAIT_LOCK`) says to wait. `push`, `restore` and `revert` take it only
-in direct mode, with no daemon answering. Fronts take no lock. `init`, `mount`
-and `fork end` hold a tree volume's own lock (`actor.lock`) and exit 75 at once
-while another process holds it; they refuse `--wait-lock`.
+(`AGENTFS_WAIT_LOCK`) says to wait. `push` takes it only in direct mode, with
+no daemon answering. Fronts take no lock. `init`, `mount`, `fork end`,
+`restore`, `revert` and `patch apply` hold a tree volume's own lock (`actor.lock`) and exit
+75 at once while another process holds it; they refuse `--wait-lock`.
 
 | Code | Meaning |
 |---|---|
 | 0 | Done |
-| 1 | Refused or failed. The message says why and, where there is one, the next command |
+| 1 | Refused or failed. The message, on stderr after `error: `, says why and, where there is one, the next command |
+| 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
 | 75 | The state area, or the cache lock, is busy, or a remote is being pushed (`push --lease`): try again |
 | 127 | `mount -- COMMAND`: the command could not start |
 | 130 | A second signal arrived during shutdown: the process exits at once |
@@ -579,23 +609,15 @@ KiB, read within 10 s.
 
 | `op` | Request fields | Reply |
 |---|---|---|
-| `restore`, `revert` | `path` (restore only), `commit`, `force`, `dry_run` | `ok`, `refused` or `busy` |
 | `push` | `remotes` (optional), `timeout_ms` (optional) | `pushed` |
 | `receive_fork` | `path`: a finished fork's state area | `received` |
-| `apply` | none | `attached`: the queue judged, not applied, since this daemon holds the volume |
 | `checkpoint` | `message` (optional) | `checkpoint` (`change` and `marker`, both `null` when nothing is new) |
-| `judge` | none | `judged`: the queue judged and the integrator notified; nothing landed |
 
-A reply is `{"ok":{...}}`, `{"pushed":{...}}`, `{"received":{...}}`,
-`{"attached":{...}}`, `{"checkpoint":{...}}`, `{"judged":{...}}`,
+A reply is `{"pushed":{...}}`, `{"received":{...}}`, `{"checkpoint":{...}}`,
 `{"refused":{"kind":...,"message":...,"hint":...}}`, `{"busy":"..."}` or
 `{"error":"..."}`.
 
-One restore or revert runs at a time; a second gets `busy`. Pushes run beside
-them and each other.
-`serve-history` writes it into the backing tree after calling every live front
-to settle, report open files and drop caches. `run` serves no mount, so it
-answers `restore` and `revert` with `busy`. A daemon from before a newer operation answers `{"error":"malformed
+Requests run beside each other. A daemon from before a newer operation answers `{"error":"malformed
 request: unknown variant ..."}`, and the command then falls back to its direct
 path, which the lock refuses with exit 75.
 
@@ -658,8 +680,8 @@ composed by the service ([`agentfs-service`](service.md)), whose one
 dispatcher hands each domain event to its consumer after the call that
 caused it:
 `LastDetached` to Trees (an unkeyed fork ends), `ForkDropped` to Clients (its
-writer claim is released), and each landing the view host takes makes Trees
-judge the drops again ([forks](../trees.md#forks-keys-end-and-the-drop)).
+writer claim is released), and each landing the service's take worker makes
+has the loop settle, so Trees judges the drops again ([forks](../trees.md#forks-keys-end-and-the-drop)).
 `--writer` and `--fork-writer` are the clients' labels; `--read-only` and
 `--fork-read-only` make a client read-only. A fork's second read-write client
 exits 1. Once every view is up it prints `mounted volume NAME at ROOT[, fork
@@ -701,11 +723,13 @@ so the volume's lease is free once the parent has reaped it
 clients of other launchers it waits for: only their own launcher ends them.
 The last view ending does not stop the host.
 
-**Boot.** As `mount`'s, under `--launcher ID`: the volume found (exit 1 for
-another format, 75 while another process holds it) and checked against
-`--volume`, the operator settings read and each key not built logged and
-counted by `agentfs.not_built`, the volume staged and its domains restored as
-that launcher, and the view host started. It then writes `Hello` and reads
+**Boot.** As `mount`'s, under `--launcher ID` (`integrator`, agentfs's own,
+exits 2 before anything is read): the volume found (exit 1 for another
+format, 75 while another process holds it) and checked against `--volume`,
+the operator settings read and each key not built logged and counted by
+`agentfs.not_built`, the volume staged and its domains restored as that
+launcher, what a kill left of a restore or a revert finished, and the view
+host started. It then writes `Hello` and reads
 requests. `--namespace`, `--pod`, `--pod-uid` and `--node` are its own
 events' pod context and its telemetry resource's; each view's writer carries
 the pod context its `open` names.
@@ -814,9 +838,13 @@ let view = host.open(MountPoint(dir), binding, options)?;
 host.wait()?;
 ```
 
-`new` reads the volume's name and starts the take worker (one take at a time,
-off the actor's lock, woken by built and failed events) and, with a metrics
-output, the metrics worker. Each view mounts with the source
+`new` reads the volume's name and, with a metrics output, starts the
+metrics worker. The takes that land forks are the service's take worker's
+([service](service.md#reading-history-and-landing-forks)): the host gives
+it `page_dropper()`, which drops the kernel's pages of the files each take
+changed, in every open view of that file's tree, before the take's
+`Landed`; a file holds no dirty page then, because takes wait for
+write-opens. Each view mounts with the source
 `agentfs:<volume>` (`agentfs:<volume>:fork/<n>` for a fork's view) and the
 subtype `agentfs`, so `agentfs probe` and stale detection see it as an agentfs
 mount. `open` checks the session is bound (`UnknownSession`), then what is
@@ -876,11 +904,10 @@ the retry, which locks with `TreeSession::lock_retrying` and the first refusal, 
 it waits only for the saves begun before that refusal; a setattr retries only what it has not done, so its metadata step is
 not made twice. A move out whose unlink is refused after it placed its copy is
 retried whole, replacing that copy.
-A thread joins each view's session, drains its save worker, then sends
-`HostEvent::ViewEnded`; `Landed` follows each landed take,
-after its pages were dropped. `close` is a lazy unmount (`stale::detach`),
-idempotent. `wait`, after every view ended, joins the workers and fails when
-the actor stopped.
+A thread joins each view's session, drains its save worker, waits for every
+member call the view queued, then sends `HostEvent::ViewEnded`. `close` is a lazy unmount (`stale::detach`),
+idempotent. `wait`, after every view ended, joins the metrics worker and the
+views' threads, and fails when the actor stopped.
 
 Each view merges its tree's untracked area (`TreeSession::untracked_area`)
 into the tree ([trees](../trees.md#rules-and-the-untracked-area)), routing each
@@ -894,8 +921,8 @@ call to one half in `tree_view`, with the untracked half in
   whose inode would fall in `[1 << 62, 1 << 63)` answers `EOVERFLOW`.
 - **Names.** `lookup` finds the tracked entry first, then the area's. A new
   name (`create`, a regular file's `mknod`, `mkdir`, `symlink`) goes to the
-  half the rules place it in (`RuleSet::place`, judged under the actor's lock,
-  with `inside_repository` read from the area); an existing name stays in its
+  half the rules place it in (`RuleSet::place`, judged under the actor's
+  lock); an existing name stays in its
   half, and `O_EXCL` answers `EEXIST` for a name in either.
 - **Listings.** A tracked directory lists its tracked children at offsets 1
   on, then the area's entries at the same path that no tracked child hides, at
@@ -942,6 +969,35 @@ call to one half in `tree_view`, with the untracked half in
   directory with untracked entries is not empty (`ENOTEMPTY`), and its `rmdir`
   removes its empty container. `fsyncdir` makes the area's directory durable
   as well.
+- **Members** (`tree_view/members.rs`; [trees](../trees.md#members-and-points)).
+  A name `SessionGuard::is_member` answers for is a member's, present or
+  free, before the tracked half and the area are asked; a group-form name it
+  does not answer for (a group not adoptable) is untracked. A member is the
+  area's file and has an area inode. Every call that changes a member or may
+  make its point is queued with `TreeSession::member_then` on its group's
+  `tree-group` worker and answered from the job: `create` and a regular
+  file's `mknod` (`MemberCall::create`; a taken name without `O_EXCL` opened
+  instead), a write-open (`opened`, then the area's descriptor; `O_TRUNC`
+  reported as `truncating(0)`, `ftruncate`, `truncated(0)`), `write`
+  (`writing`, `pwrite`, and for an `O_SYNC` or `O_DSYNC` open `fdatasync`
+  and `synced`), a setattr with a size (`truncating`, the area's setattr,
+  `truncated`; a path truncate opens and closes its own), `fsync` (the
+  descriptor's `fsync` or `fdatasync`, `synced`), `release` (`closed`),
+  `unlink` (`MemberCall::unlink`) and a rename of a member onto a member's
+  name (`MemberCall::rename`, `RENAME_NOREPLACE` judged with both groups
+  held). None stands behind the lag gate: the call holds its group's lag.
+  A call that reports `synced` drops its call before it asks
+  `TreeSession::durable_all_then`, which answers. A refused `member_then`
+  is answered on the view's thread (`EINVAL` for a name of no group or of a
+  group not adoptable, `EIO` once stopped). Reads, `getattr`, `lookup`,
+  `readdir`, a read-only open, FLUSH and a setattr without a size stay on
+  the view's thread. A member's open is queued by its inode's current path,
+  else, once an unlink left it none, by the name it was opened at. A rename
+  of a member onto any other name or of another file onto a member's name,
+  and a hard link of or onto a member, answer `EXDEV`; a directory, a link,
+  a FIFO or a socket at a member's name `EINVAL`. In a job the lock order is
+  the group's gates, the actor, then the view's handles: no member call's
+  report is made under the view's handles.
 
 The views use zero entry and attribute TTLs and direct I/O. Read-only
 descriptors keep saved bytes; writable ones read their own calls and the

@@ -188,6 +188,10 @@ fn ranks() -> Vec<Rank> {
         ("shared-kernel", &[]),
         ("domain", &["shared-kernel"]),
         ("landing-rules", &["line-identity", "shared-kernel"]),
+        (
+            "forms",
+            &["line-identity", "shared-kernel", "landing-rules"],
+        ),
         ("transport", &["leaf", "shared-kernel"]),
         (
             "engine",
@@ -197,6 +201,7 @@ fn ranks() -> Vec<Rank> {
                 "shared-kernel",
                 "domain",
                 "landing-rules",
+                "forms",
                 "transport",
             ],
         ),
@@ -232,6 +237,7 @@ fn ranks() -> Vec<Rank> {
                 "shared-kernel",
                 "domain",
                 "landing-rules",
+                "forms",
                 "transport",
                 "engine",
                 "service",
@@ -245,7 +251,7 @@ fn ranks() -> Vec<Rank> {
     .map(|(name, uses)| Rank {
         name: name.to_owned(),
         uses: uses.iter().map(|u| (*u).to_owned()).collect(),
-        no_std: matches!(name, "domain" | "landing-rules"),
+        no_std: matches!(name, "domain" | "landing-rules" | "forms"),
     })
     .collect()
 }
@@ -2126,6 +2132,7 @@ fn the_pure_ranks_are_no_std() {
         .collect();
     assert!(
         pure.iter().any(|m| m.name == "agentfs-referee")
+            && pure.iter().any(|m| m.name == "agentfs-forms")
             && pure.iter().any(|m| m.name == "agentfs-trees"),
         "the pure libraries read: {:?}: is the scan broken?",
         pure.iter().map(|m| &m.name).collect::<Vec<_>>()
@@ -2168,4 +2175,289 @@ fn a_pure_crate_that_reaches_std_is_found() {
             "{declared}"
         );
     }
+}
+
+/// Every identifier of `code` (a [`crate::docs::rust_code`] text), in
+/// order: the names a source check matches, so `Form` is found in
+/// `forms::Form` and not in `Format`.
+fn identifiers(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+}
+
+/// What a view names that only the engine may: a form and its halves,
+/// Rules' tracked answer, the forms crate. The views ask the session where
+/// a name is served (`SessionGuard::serving`) and route by its `Serving`
+/// alone (docs/library/forms.md).
+const VIEWS_NEVER_NAME: [&str; 4] = ["Form", "When", "Keep", "agentfs_forms"];
+
+/// Where the views' source `source` (its path `shown`) names a form:
+/// an identifier of [`VIEWS_NEVER_NAME`], or `Placement::Tracked`, in its
+/// code (comments are not read). A name the file declares itself (`enum`,
+/// `struct`, `type` or `trait`) is its own type, not the form's: the
+/// recording engine's FUSE operations have a `When` of their own.
+fn view_form_problems(shown: &str, source: &str) -> Vec<String> {
+    let code = crate::docs::rust_code(source);
+    let declared: BTreeSet<&str> = {
+        let words: Vec<&str> = identifiers(&code).collect();
+        words
+            .windows(2)
+            .filter(|w| matches!(w[0], "enum" | "struct" | "type" | "trait"))
+            .map(|w| w[1])
+            .collect()
+    };
+    let mut problems: Vec<String> = identifiers(&code)
+        .filter(|word| VIEWS_NEVER_NAME.contains(word) && !declared.contains(word))
+        .map(|word| format!("{shown} names `{word}`: a view sees no form, only `Serving`"))
+        .collect();
+    if code.contains("Placement::Tracked") {
+        problems.push(format!(
+            "{shown} matches `Placement::Tracked`: a view asks the session's `serving`"
+        ));
+    }
+    problems
+}
+
+/// No view sees a form: no source under `crates/agentfs-fuse/src` names
+/// one ([`view_form_problems`]).
+#[test]
+fn no_view_names_a_form() {
+    let workspace = Workspace::load();
+    let root = root();
+    let src = root
+        .join(&workspace.member("agentfs-fuse").unwrap().dir)
+        .join("src");
+    let mut files = Vec::new();
+    files_under(&src, &mut files);
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    assert!(files.len() > 10, "only {} files read", files.len());
+    let problems: Vec<String> = files
+        .iter()
+        .flat_map(|file| {
+            let shown = file
+                .strip_prefix(&root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            view_form_problems(&shown, &std::fs::read_to_string(file).unwrap())
+        })
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_view_naming_a_form_is_found() {
+    assert_eq!(
+        view_form_problems("v.rs", "use agentfs_contracts::forms::Form;\n").len(),
+        1
+    );
+    assert_eq!(
+        view_form_problems("v.rs", "match p { Placement::Tracked(_) => 1 }").len(),
+        1
+    );
+    assert_eq!(
+        view_form_problems("v.rs", "agentfs_forms::serving(&f)").len(),
+        1
+    );
+    // A comment, a longer name and `Serving` are not a form.
+    assert!(view_form_problems("v.rs", "// a Form, When to Keep\n").is_empty());
+    assert!(
+        view_form_problems(
+            "v.rs",
+            "use std::fmt::Formatter;\nlet s = Serving::Journal;"
+        )
+        .is_empty()
+    );
+    // A `When` the file declares is its own.
+    assert!(view_form_problems("ops.rs", "enum When { Timer }\nlet w = When::Timer;").is_empty());
+    assert_eq!(view_form_problems("v.rs", "let w = When::Close;").len(), 1);
+}
+
+/// The one asker of the triggers, under `crates/agentfs-engine/src`.
+const ASKER: &str = "tree_actor/due.rs";
+
+/// What only [`ASKER`] names: the dispatch, a trigger's state and what it
+/// answers. Every call asks there and `record_due` consumes every `Due`
+/// (docs/library/forms.md).
+const ASKER_ONLY: [&str; 3] = ["Triggers", "TriggerState", "Due"];
+
+/// Where the engine source `source` (its path `shown`, not [`ASKER`])
+/// names an identifier of [`ASKER_ONLY`] in its code.
+fn asker_problems(shown: &str, source: &str) -> Vec<String> {
+    let code = crate::docs::rust_code(source);
+    identifiers(&code)
+        .filter(|word| ASKER_ONLY.contains(word))
+        .map(|word| format!("{shown} names `{word}`: only {ASKER} asks the triggers"))
+        .collect()
+}
+
+/// One asker: no source of the tree engine but [`ASKER`] names the
+/// triggers' dispatch, a state or a `Due` ([`asker_problems`]).
+#[test]
+fn only_the_asker_names_the_triggers() {
+    let workspace = Workspace::load();
+    let root = root();
+    let src = root
+        .join(&workspace.member("agentfs-engine").unwrap().dir)
+        .join("src");
+    assert!(src.join(ASKER).is_file(), "{ASKER} is the asker");
+    let mut files = Vec::new();
+    files_under(&src, &mut files);
+    let problems: Vec<String> = files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "rs") && **f != src.join(ASKER))
+        .flat_map(|file| {
+            let shown = file
+                .strip_prefix(&root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            asker_problems(&shown, &std::fs::read_to_string(file).unwrap())
+        })
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_second_asker_is_found() {
+    let found = asker_problems(
+        "tree_actor/call_path.rs",
+        "fn f(d: X) { if d == Due::Save { save() } }",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        asker_problems("a.rs", "use agentfs_forms::when::{TriggerState, Triggers};").len(),
+        2
+    );
+    // In a comment, or inside a longer name, it is not named.
+    assert!(asker_problems("a.rs", "// Due::Save is record_due's\nlet overdue = 1;").is_empty());
+}
+
+/// The one engine source that may name the line maps' alignment and
+/// versions: the engine's side of the stores' ports.
+const PORTS: &str = "tree_actor/history/ports.rs";
+
+/// What only the stores call, but for [`PORTS`]: a line map, the diff, the
+/// assembly of a take's parts and a step's versions. The engine derives,
+/// lays out, reads and assembles every file through `Stores`
+/// (docs/library/forms.md).
+const STORES_ONLY: [&str; 5] = [
+    "LineMap",
+    ".histogram(",
+    "align_bytes_with",
+    "agentfs_lines::pieces",
+    "Versions::of",
+];
+
+/// The identifiers no engine source names, an alias's `use` included: a
+/// form's halves, which only the forms' dispatch matches (`Triggers`,
+/// `Stores`). The engine passes a `Form` and asks a value's `keep()`, never
+/// naming what it holds. A store's own record (`Kept`) is not listed: its
+/// field is private and it has no constructor outside the forms crate, so
+/// the compiler keeps the engine from making or matching one, and a take's
+/// record carries it whole (`TakeRecord.kept`).
+const DISPATCH_ONLY: [&str; 2] = ["When", "Keep"];
+
+/// What no engine source writes: one store's value built, or one store
+/// picked by name, where the store of a file or a form decides.
+const ONE_STORE: [&str; 3] = ["Value::Lines", "LINES.keep", "no_lines"];
+
+/// Where the engine source `source` (its path `shown`, relative to the
+/// engine's `src`) names a call of [`STORES_ONLY`] outside [`PORTS`], an
+/// identifier of [`DISPATCH_ONLY`] or a text of [`ONE_STORE`] anywhere, in
+/// its code (comments are not read).
+fn stores_problems(shown: &str, source: &str) -> Vec<String> {
+    let code = crate::docs::rust_code(source);
+    let only = if shown.ends_with(PORTS) {
+        &[][..]
+    } else {
+        &STORES_ONLY[..]
+    };
+    let mut problems: Vec<String> = only
+        .iter()
+        .filter(|name| code.contains(**name))
+        .map(|name| format!("{shown} calls `{name}`: only the stores do, through {PORTS}"))
+        .collect();
+    problems.extend(
+        identifiers(&code)
+            .filter(|word| DISPATCH_ONLY.contains(word))
+            .map(|word| format!("{shown} names `{word}`: a form is the forms' dispatch's")),
+    );
+    problems.extend(
+        ONE_STORE
+            .iter()
+            .filter(|text| code.contains(**text))
+            .map(|text| format!("{shown} writes `{text}`: the file's own store decides")),
+    );
+    problems
+}
+
+/// Forms only: no source of the tree engine derives, aligns or assembles a
+/// file's lines itself, or matches a form's halves ([`stores_problems`]).
+#[test]
+fn only_the_stores_derive_a_files_value() {
+    let workspace = Workspace::load();
+    let root = root();
+    let src = root
+        .join(&workspace.member("agentfs-engine").unwrap().dir)
+        .join("src");
+    assert!(src.join(PORTS).is_file(), "{PORTS} is the stores' ports");
+    let mut files = Vec::new();
+    files_under(&src, &mut files);
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    assert!(files.len() > 30, "only {} files read", files.len());
+    let problems: Vec<String> = files
+        .iter()
+        .flat_map(|file| {
+            let shown = file
+                .strip_prefix(&root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            stores_problems(&shown, &std::fs::read_to_string(file).unwrap())
+        })
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_file_value_derived_outside_the_stores_is_found() {
+    let builder = "crates/agentfs-engine/src/tree_actor/history/builder.rs";
+    for planted in [
+        "fn f(old: &LineMap<V>) {}",
+        "let hunks = differ.histogram(&a, &b)?;",
+        "old.align_bytes_with(a, b, spawn, next)?",
+        "let parts = agentfs_lines::pieces(&map, &sources)?;",
+        "let mut versions = Versions::of(event);",
+        "match form.when { When::Close => 1 }",
+        "if form.keep == Keep::Lines {}",
+        // An alias is found at its `use`.
+        "use agentfs_contracts::forms::Keep as K;",
+        "fn empty(keep: Keep) -> Self { todo!() }",
+        "let v = Value::Lines(Lines::default());",
+        "let removed = stores.store(Form::LINES.keep);",
+        "let gone = tree::no_lines();",
+    ] {
+        assert_eq!(stores_problems(builder, planted).len(), 1, "{planted}");
+    }
+    // The ports name the alignment, never a form's halves.
+    let ports = format!("crates/agentfs-engine/src/{PORTS}");
+    assert!(stores_problems(&ports, "let mut v = Versions::of(e); x.histogram(a, b)").is_empty());
+    assert_eq!(stores_problems(&ports, "Keep::Lines").len(), 1);
+    // A form passed and a value's store asked are the dispatch's input.
+    assert!(
+        stores_problems(
+            builder,
+            "let s = stores.store(form.keep); stores.store(value.keep()); let k = Keeper;"
+        )
+        .is_empty()
+    );
+    // A comment is not code.
+    assert!(stores_problems(builder, "// a LineMap's Versions::of, When::Close\n").is_empty());
 }

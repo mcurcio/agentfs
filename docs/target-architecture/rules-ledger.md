@@ -49,6 +49,7 @@ of their day: "main" is the root, a "sandbox" is a fork, a "parent" is an upstre
   Open conflict: a call deferred by R5.3 is not in its tree at once (git-model, Questions for the owner).
   Tests: `r1_writes_never_wait_and_forks_sync_both_ways`
 - **R1.1** · owner · An open file is private until close: other readers see only saved content (close-to-open).
+  It governs tracked files; a database group's member is an ordinary file, its writes seen at once (R16).
   Source: "Go" (2026-11-03), accepting that recommendation. The replay does not compare reads (VERIFYING.md);
   the mounted page-cache job (`ci/trees-pagecache.py`) does.
   Tests: `two_writers_in_every_combination`, `a_writable_descriptor_reads_page_writes_and_a_read_only_one_keeps_its_snapshot`
@@ -429,6 +430,8 @@ of their day: "main" is the root, a "sandbox" is a fork, a "parent" is an upstre
 
 - **R12** · approved · Every write call is in its tree's journal before it returns. After a crash, each open
   file is saved from the journal as its close would have saved it, exactly once, before any tree is served again.
+  It governs tracked files; a database group's member is recorded only by points, a crash's recovery point
+  among them (R16, R16.1).
   An open inside a transaction is not: the crash rolls its transaction back first, so it ends unsaved
   (`r12_a_crash_rolls_back_an_open_transaction`). That exception is the model's choice, not part of the approval:
   it extends R5.3's pick to every open transaction, revisable, the owner to confirm (R5.3).
@@ -478,3 +481,119 @@ non-UTF-8 names, devices, pipes, sockets and extended attributes left out: "Yes"
   (R13). Owner, 2026-11-18: "Yes".
   Tests: `r15_a_link_is_a_file_whose_bytes_are_its_target`, `r15_concurrent_retargets_the_upstream_wins`,
   `r15_replacing_a_file_by_a_link_changes_its_kind`
+
+## 11. Database groups
+
+The owner, 2026-11-30, shown an expert panel's measurements and asked three questions on the database groups design
+(adopt R16 to R16.4; the piece size fixed at 4 KiB with no key; secrets beside the databases kept out), each
+recommended as yes, and whether pieces should apply globally, told they suit only files changed in place: "yes, im
+good with this proposal" (`OWNER-GUIDANCE.md`). A group is a database and its journal files: `agentfs.commit=fsync`
+and `agentfs.group` in `info/attributes`. Which calls make a point is MODEL.md's rule 16.
+
+- **R16** · approved · A member of a database group is an ordinary file of its tree, its writes seen at once by
+  every open, and history records it only by points (R1.1 and R12 govern tracked files). Owner, 2026-11-30: "yes, im
+  good with this proposal".
+  Tests: `r16_a_member_is_an_ordinary_file_recorded_only_at_points`, `r16_a_shm_is_never_recorded`,
+  `r16_rename_and_link_across_forms_fail_with_exdev`, `r16_a_tracked_rename_onto_a_member_name_fails_with_exdev`,
+  `r16_a_super_journal_is_recorded`, `r16_a_point_with_no_member_leaves_the_group_unadopted`,
+  `r16_a_first_file_then_a_kill_is_recorded_at_recovery`,
+  `r16_a_recovery_point_holds_every_group_whole_named_by_the_volume`,
+  `r16_a_point_inside_a_transaction_commits_on_the_forks_branch_at_once`,
+  `r16_a_transactions_rollback_keeps_a_members_point`
+- **R16.1** · approved · A point is made at every trigger, none dropped or folded: every recorded member's bytes at
+  one instant, one commit naming one writer, made before the call that triggered it returns. In rollback-journal
+  mode an fsync while the `-journal` is in use makes no point; its deletion or truncation is the commit, one point
+  per transaction. Owner, 2026-11-30: "yes, im good with this proposal"; 2026-12-01, asked whether a group makes
+  no point while its `-journal` is in use and one when it is deleted or truncated, instead of a point at every
+  fsync: "A makes sense". *Design choice* (the agent's, revisable, not the owner's words: asked what "in use"
+  means, the owner, 2026-12-01: "i dont have enough context to answer this"; decided as A1', `OWNER-GUIDANCE.md`):
+  "in use" is read as SQLite reads it. With no member of the group open the journal is not in use; at an open with
+  none open it is in use when it is not empty and its first byte is not zero; it enters use at a write to it, and
+  leaves use at its unlink, its cut to nothing, or a write that makes its first byte zero, which is the commit, one
+  point after the call. While it is in use no point of any kind is made, except before another writer's change and
+  at a rename across two groups. *Design choice:* a trigger with nothing changed since the group's last point makes
+  none (that point holds the instant, as R8.2's save of nothing).
+  Tests: `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`,
+  `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`,
+  `r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`,
+  `r16_a_wal_commit_is_one_point_at_its_fsync`,
+  `r16_a_write_by_another_writer_makes_a_point_first`, `r16_the_last_close_and_enough_bytes_make_points`,
+  `r16_a_crash_makes_a_recovery_point`, `r16_1_no_point_of_any_kind_while_the_journal_is_in_use`,
+  `r16_1_a_full_transaction_is_in_use_from_its_zeroed_header`,
+  `r16_1_a_persist_transaction_makes_one_point_at_its_header_zeroed`,
+  `r16_1_exclusive_locking_makes_one_point_per_transaction`, `r16_1_a_hot_rollback_at_open_makes_one_point`,
+  `r16_1_another_writer_inside_a_transaction_points_first`
+- **R16.2** · approved · A group is one version that lands, syncs and loses whole, the upstream winning: a fork's
+  point lands when the upstream still holds the version its writer saw; otherwise the upstream's version wins and
+  the fork's stays in history. Owner, 2026-11-30: "yes, im good with this proposal".
+  Tests: `r16_2_a_forks_point_lands_whole_over_an_unchanged_group`,
+  `r16_2_both_changed_the_upstreams_group_wins_whole`, `r16_2_r_db_the_upstream_wins_whole`,
+  `r16_2_a_loss_needs_a_version_the_writer_never_saw`, `r16_2_a_sync_keeps_the_forks_undecided_point`,
+  `r16_a_rename_across_groups_lands_whole`, `r16_a_rename_across_groups_loses_whole`
+- **R16.3** · approved · A group is one lock key: a sync or landing writing any member waits until no member is open
+  in that tree. Owner, 2026-11-30: "yes, im good with this proposal".
+  Tests: `r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close`,
+  `r16_3_a_sync_of_a_group_waits_for_the_forks_member_to_close`
+- **R16.4** · approved · A fork starts from a point taken at its step. Owner, 2026-11-30: "yes, im good with this
+  proposal".
+  Tests: `r16_4_a_fork_starts_from_a_point_taken_at_its_step`
+
+## 12. Nested repositories
+
+The owner, 2026-12-03, asked as general guidance to approve R17 to R17.4 and to have the crossing rules also
+recognise a bare repository, a folder holding `HEAD`, `objects/` and `refs/`: "that generally sounds correct"
+(`OWNER-GUIDANCE.md`). A nested repository is a git repository inside a tree, such as a skill cloned with
+`git clone`; its `.git` holds git's objects, refs, `HEAD`, the index, and short-lived locks and temporary files.
+Which file is kept whole and how the crossing rules read a path is MODEL.md's rule 17.
+
+- **R17** · approved · Every file of a nested repository is recorded like any other file, its `.git` included:
+  each call is in the journal before it returns, each close a save. Owner, 2026-12-03: "for the love of god, i want
+  to record everything"; asked how: "Whatever delivers the fastest operations"; and, the rule shown: "that generally
+  sounds correct".
+  Tests: `r17_a_nested_repositorys_files_are_recorded_like_any_other`
+- **R17.1** · approved · A file inside a `.git`, or one `info/attributes` marks `-merge` or `binary`, is kept whole:
+  each save is one version that lands, syncs and loses whole, the upstream winning a clash, as a database's version
+  does (R16.2). It is never merged line by line. Where a file is made decides it: a file moved into a `.git` keeps its
+  lines. Owner, 2026-12-03: "that generally sounds correct". The model has no attributes; the rules' own tests show
+  `-merge` and `binary` (`crates/agentfs-rules`).
+  Tests: `r17_1_a_whole_file_lands_over_the_version_its_writer_saw`,
+  `r17_1_both_changed_a_whole_file_the_upstreams_wins_whole`, `r17_1_a_sync_keeps_the_forks_undecided_whole_file`
+- **R17.2** · approved · History records a renamed file's content before its rename: a save of the file begun before
+  the rename (or of any file under a renamed folder) is committed just ahead of the rename. The rename still returns at
+  once; history waits for the save. Owner, 2026-12-03: "that generally sounds correct". The model saves at close, so
+  its history holds this order; the library's builder is tested in `crates/agentfs-engine` (`tree_rename_order.rs`).
+  Tests: `r17_2_a_renamed_files_content_is_in_history_before_the_rename`
+- **R17.3** · approved · A delete of a file under the `objects/` of a `.git`, or of a bare repository (`HEAD`,
+  `objects/` and `refs/`), never lands in the upstream and never syncs into a fork: each tree prunes its own objects.
+  Owner, 2026-12-03: "that generally sounds correct", the bare repository included. *Design choice* (the agent's,
+  revisable): a fork's own delete there stays the fork's after a sync, as the upstream's does, so neither tree's prune
+  is undone; trees that differ only there have converged.
+  Tests: `r17_3_an_object_delete_never_crosses`, `r17_3_objects_refs_and_the_index_cross_as_any_file`,
+  `r17_3_a_bare_repositorys_object_deletes_never_cross`
+- **R17.4** · approved · A lock file (`*.lock`) anywhere in a `.git` or a bare repository (`HEAD`, `objects/` and
+  `refs/`), and a temporary file under its `objects/` (git's `tmp_*` and `git repack`'s `.tmp-*`), never lands and
+  never syncs. A fork and its upstream need not agree on them. A lock renamed onto a path that crosses lands as the
+  file there. Owner, 2026-12-03: "that generally sounds correct". A new fork never holds one: when the commit it
+  starts from holds a lock or a temporary object, the fork's branch starts with one agentfs commit removing it, and
+  the fork shows such a file only once it is renamed where it crosses. Owner, 2026-12-04, asked whether a new fork
+  never copies git lock files: "ok". A fork sees its own commit: a file the fork made at a lock keeps its own bytes at
+  its own name in the fork while any version of it is undecided, even where the upstream made the same name (both
+  commit on `refs/heads/main`); the upstream's file there is hidden from the fork while they clash, and once the
+  fork's rename loses to it, the next sync shows the upstream's. Owner, 2026-12-04, asked whether a fork sees its own
+  commit (MODEL.md, finding 53): "ok".
+  Tests: `r17_4_locks_and_temporary_objects_never_cross`, `r17_4_a_lock_renamed_into_place_lands_as_the_file_there`,
+  `r17_3_a_bare_repositorys_object_deletes_never_cross`, `r17_4_a_new_fork_holds_no_lock`,
+  `a_new_fork_copies_no_lock_file`, `f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands`
+
+## 13. Patches and reverts
+
+The owner, 2026-12-04, asked with background whether an iac patch and a revert are judged as a fork made at the
+commit they were written against: "ideally, patches are just a kind of a fork" (`OWNER-GUIDANCE.md`). A restore is
+not judged: it writes a commit's files whole on a stopped volume.
+
+- **R18** · approved · A patch or a revert is a fork's one change made at the commit it was written against, landed
+  whole by rules 3 and 3e; a lost one stays in history. The fork is made at that commit of the root's line, as a fork
+  made when the root's head was that commit whose sync was not taken before its save. Owner, 2026-12-04: "ideally,
+  patches are just a kind of a fork".
+  Tests: `r18_a_change_made_at_an_old_base_keeps_the_agents_lines`,
+  `r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b`

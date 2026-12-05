@@ -2,7 +2,9 @@
 //! cannot check a save"; its exit status: `launcher/verify.rs`): nothing to
 //! check on a fresh volume; a flag made through the library checked by the
 //! binary, once per release, the release the binary's own hash; exit 2 while
-//! a flag stands, 75 while the volume is held. No FUSE.
+//! a flag stands, 75 while the volume is held; no volume at a missing or
+//! empty state area; and the binary's one-line error format (`main.rs`,
+//! docs/library/filesystem.md). No FUSE.
 //!
 //! The flag needs the `failpoints` feature: `cargo test -p agentfs-cli
 //! --features failpoints --test cli cli_verify::`.
@@ -68,6 +70,63 @@ fn a_fresh_volume_has_nothing_to_check() {
     let out = verify(&binary(), &state);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(text(&out.stdout), "");
+}
+
+/// A state area that is missing, empty, or whose store has no root branch
+/// holds no volume: exit 1, naming the command that makes one.
+#[test]
+fn verify_without_a_volume_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing");
+    let empty = tmp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let unborn = tmp.path().join("unborn");
+    let out = Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(unborn.join("history.git"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for state in [&missing, &empty, &unborn] {
+        let out = verify(&binary(), state);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "error: no volume here: run `agentfs init --volume NAME` first\n",
+            "{}",
+            state.display()
+        );
+        assert_eq!(text(&out.stdout), "");
+    }
+}
+
+/// A failure prints one line on stderr: `error: `, the context, then its
+/// causes after `: `, and no backtrace even with `RUST_BACKTRACE=1`.
+#[test]
+fn an_error_is_one_line_with_its_causes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    // A git directory git cannot open: the read fails under verify's context.
+    std::fs::create_dir_all(state.join("history.git")).unwrap();
+    let out = agentfs(&binary(), &state)
+        .arg("verify")
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = text(&out.stderr);
+    let prefix = format!(
+        "error: verifying the flagged saves of {}: ",
+        state.display()
+    );
+    assert!(stderr.starts_with(&prefix), "{stderr}");
+    assert!(stderr.len() > prefix.len() + 1, "no cause: {stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.ends_with('\n'), "{stderr}");
+    let lower = stderr.to_lowercase();
+    assert!(!lower.contains("caused by"), "{stderr}");
+    assert!(!lower.contains("backtrace"), "{stderr}");
 }
 
 #[test]

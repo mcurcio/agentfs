@@ -10,6 +10,7 @@ pub(super) mod feed;
 pub(super) mod format;
 pub(super) mod lag;
 pub(super) mod message;
+pub(super) mod ports;
 pub(super) mod refs;
 pub(super) mod repack;
 pub(super) mod retired;
@@ -23,6 +24,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentfs_contracts::forms::Form;
+use agentfs_forms::keep::Stores;
 use agentfs_os::inherited_lock::InheritedLock;
 use git2::Oid;
 
@@ -41,11 +44,21 @@ pub(in crate::tree_actor) type Objects = imbl::OrdMap<u64, u64>;
 
 /// The object each named file of `shape` is on, by identity.
 pub(in crate::tree_actor) fn objects_of(shape: &Shape) -> Result<Objects> {
+    #[cfg(test)]
+    VISITS.with(|visits| visits.set(visits.get() + 1));
     shape
         .names
         .values()
         .map(|object| Ok((shape.identity_of(*object).ok_or(Error::Format)?.0, *object)))
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread visited a whole tree's names
+    /// ([`objects_of`]): the unit tests' check that a take costs its own
+    /// changes.
+    pub(in crate::tree_actor) static VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`objects_of`] `after`, from `objects`, those of `before`, which `after`
@@ -95,6 +108,11 @@ pub(in crate::tree_actor) struct TreeMoved {
     /// Each identity whose file times the batch set, `None` for one it
     /// dropped.
     pub files: Vec<(u64, Option<super::Times>)>,
+    /// Each identity whose form the batch set, `None` for one now
+    /// [`Form::LINES`] or dropped. Skipped when empty, so a batch of lines
+    /// files keeps its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<(u64, Option<Form>)>,
 }
 
 impl TreeMoved {
@@ -130,6 +148,11 @@ impl TreeMoved {
                     .files
                     .into_iter()
                     .map(|(id, times)| (id, Some(times)))
+                    .collect();
+                moved.forms = locals
+                    .forms
+                    .into_iter()
+                    .map(|(id, form)| (id, Some(form)))
                     .collect();
             }
             (Some((was, was_objects)), Some((shape, objects))) => {
@@ -207,6 +230,13 @@ impl TreeMoved {
             if old != new {
                 self.files.push((id, new));
             }
+            let (old, new) = (
+                file_form(was, was_objects, id),
+                file_form(shape, objects, id),
+            );
+            if old != new {
+                self.forms.push((id, new));
+            }
         }
         Ok(())
     }
@@ -260,6 +290,12 @@ impl TreeMoved {
                 None => tree_locals.files.remove(id),
             };
         }
+        for (id, form) in &self.forms {
+            match form {
+                Some(form) => tree_locals.forms.insert(*id, *form),
+                None => tree_locals.forms.remove(id),
+            };
+        }
         Ok(())
     }
 }
@@ -288,6 +324,15 @@ fn file_times(
         .get(&id)
         .copied()
         .or_else(|| shape.times_of(*objects.get(&id)?).copied())
+}
+
+/// The form [`Shape::locals`] keeps for identity `id`: its named file's,
+/// where it is not [`Form::LINES`] (an object with no name is lines until
+/// its first name).
+fn file_form(shape: &Shape, objects: &Objects, id: u64) -> Option<Form> {
+    shape
+        .form_of(*objects.get(&id)?)
+        .filter(|form| !form.is_lines())
 }
 
 // What is lost of any pointer's commit, tree and blobs refuses to serve. The
@@ -360,20 +405,14 @@ pub(in crate::tree_actor) fn open_store(
     Ok(TreeGit::open_with_lease(git_dir, lease)?)
 }
 
-/// `tree`'s snapshot as built: its head's, each file on the object
-/// `objects` gives it. A named file `objects` lacks is [`Error::Format`].
+/// `tree`'s snapshot as built: its head's, each file on the object its tree's
+/// map at the same point gives it. A named file the map lacks is
+/// [`Error::Format`].
 pub(in crate::tree_actor) fn tree_snapshot(
     repo: &TreeGit,
-    pointers: &Pointers,
-    objects: &Objects,
-    tree: TreeId,
+    at: built::TreeAt<'_>,
 ) -> Result<agentfs_referee::Snapshot> {
-    let head = pointers.get(&refs::branch(tree)).ok_or(Error::NotFound)?;
-    let snapshot = format::read_snapshot(repo, head, objects)?;
-    if snapshot.files.keys().any(|id| !objects.contains_key(&id.0)) {
-        return Err(Error::Format);
-    }
-    Ok(snapshot)
+    format::read_tree(repo, at)
 }
 
 #[cfg(test)]
@@ -388,18 +427,19 @@ thread_local! {
 pub(in crate::tree_actor) fn read_trees(
     repo: &TreeGit,
     pointers: &Pointers,
-    objects: &BTreeMap<TreeId, Objects>,
-    mut map: impl FnMut(TreeId, u64, &str) -> Result<Arc<FileBytes>>,
+    objects: &built::BuiltObjects,
+    mut map: impl FnMut(TreeId, u64, &str) -> Result<FileBytes>,
 ) -> Result<BTreeMap<TreeId, Tree>> {
     #[cfg(test)]
     TREE_READS.with(|n| n.set(n.get() + 1));
     let mut trees = BTreeMap::new();
-    let none = Objects::new();
     for id in refs::branches(pointers)?.into_keys() {
         let mut tree = Tree::default();
-        let objects = objects.get(&id).unwrap_or(&none);
+        let (snapshot, kept) =
+            format::read_tree_kept(repo, built::TreeAt::of(pointers, objects, id)?)?;
         tree.install(
-            tree_snapshot(repo, pointers, objects, id)?,
+            snapshot,
+            |id, _| kept.get(&id).cloned(),
             |_, object, path| map(id, object, path),
         )?;
         trees.insert(id, tree);
@@ -429,37 +469,39 @@ pub(in crate::tree_actor) fn owners(
     Ok((owners, flagged))
 }
 
-/// Where `tree`'s checkout holds the file named `name`: its `files/` path
-/// under `trees/<tree>/` (`format::file_path`).
 /// The state area's directory of links to checked-out files as built
 /// (`recording::file_map::BaseFile`).
 pub(in crate::tree_actor) const BASES: &str = "bases";
 
+/// Where `tree`'s checkout holds the file named `name`: its `files/` path
+/// under `trees/<tree>/` (`format::entry_path`), a keyed file's under
+/// `trees/<tree>/keyed-files/`.
 pub(in crate::tree_actor) fn checkout_path(root: &Path, tree: TreeId, name: &str) -> PathBuf {
-    let (aa, bb) = format::fanout(name);
-    root.join("trees")
-        .join(tree.to_string())
-        .join(aa)
-        .join(bb)
-        .join(name)
+    // `files/<aa>/<bb>/<name>` at `<aa>/<bb>/<name>`; a keyed file's
+    // `keyed-files/<aa>/<bb>/<key>` as it is, a folder `files/`' checkout
+    // never names.
+    let at = format::entry_path(agentfs_forms::ports::Folder::Files.name(), name);
+    let at = at.strip_prefix("files/").unwrap_or(&at);
+    root.join("trees").join(tree.to_string()).join(at)
 }
 
 /// Makes `tree`'s checkout `head`'s files, rewriting only what differs from
-/// `previous`, the files tree the checkout holds now. Returns the files tree
-/// it holds after.
+/// `previous`, what the checkout holds now: the store's own checkout
+/// (lines: `files/` whole, then each keyed file changed). Returns what it
+/// holds after.
 pub(in crate::tree_actor) fn checkout(
     repo: &TreeGit,
     root: &Path,
     tree: TreeId,
     head: Oid,
-    previous: Option<Oid>,
-) -> Result<Oid> {
+    previous: Option<format::CheckedOut>,
+) -> Result<format::CheckedOut> {
     let _timer = Timer::start(Which::Checkout);
-    let dir = root.join("trees").join(tree.to_string());
-    fs::create_dir_all(&dir)?;
-    let files = format::files_tree(repo, head)?;
-    repo.checkout_tree(files, &dir, previous)?;
-    Ok(files)
+    let mut out = ports::PrivateCheckout::new(repo, root, tree, head, previous);
+    let blobs = ports::Blobs::default();
+    let to = ports::GitCommit::new(repo, head, &blobs)?;
+    Stores::new().check_out(&to, &mut out)?;
+    out.files()
 }
 
 /// The marker blob of a sync queue entry, written at create.
