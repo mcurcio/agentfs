@@ -281,14 +281,22 @@ pub(in crate::tree_actor) fn edits(
     let _timer = Timer::start(Which::Objects);
     let stores = Stores::new();
     let mut edits = Vec::new();
+    let whole = changed.is_none();
     let mut file = |edits: &mut Vec<Edit>, name: &str, object: u64| -> Result<()> {
         let file = after.files.get(&object).ok_or(Error::Format)?;
         let id = after.identity_of(object).ok_or(Error::Format)?;
         let meta = after.meta_of(object).ok_or(Error::Format)?;
         let mut entries = FeedEntries::new(file, git_mode(meta), edits, &mut blob);
-        stores
-            .store(file.value.keep())
-            .lay_out(name, &file.value, &*file.bytes, &mut entries)?;
+        let store = stores.store(file.value.keep());
+        // A whole commit empties its parent's entries first: each file's go
+        // over the base's, which hold what the file's own step did not
+        // write. Bytes laid out are never read: their entries are carried.
+        if whole || file.bytes.is_laid() {
+            let held = (!file.bytes.is_laid()).then_some(&*file.bytes as &dyn agentfs_lines::Image);
+            store.lay_out_over_base(name, &file.value, held, &mut entries)?;
+        } else {
+            store.lay_out(name, &file.value, &*file.bytes, &mut entries)?;
+        }
         let bytes = leaf::encode(id, &file.value, meta)?;
         let bytes = if keyed(name) {
             keyed_leaf(name, &bytes)?
@@ -600,10 +608,24 @@ fn read_snapshot(
 
 /// The object at `path` (slash-separated) under tree `tree`, if any.
 pub(in crate::tree_actor) fn lookup(repo: &TreeGit, tree: Oid, path: &str) -> Result<Option<Oid>> {
-    let mut at = tree;
+    Ok(lookup_entry(repo, tree, path)?.map(|(oid, _)| oid))
+}
+
+/// The object at `path` (slash-separated) under tree `tree` and its git
+/// mode, if any.
+pub(in crate::tree_actor) fn lookup_entry(
+    repo: &TreeGit,
+    tree: Oid,
+    path: &str,
+) -> Result<Option<(Oid, u32)>> {
+    let mut at = (tree, 0o040000);
     for part in path.split('/') {
-        match entry(&repo.list_tree(at)?, part) {
-            Some(oid) => at = oid,
+        match repo
+            .list_tree(at.0)?
+            .into_iter()
+            .find(|e| e.name == part.as_bytes())
+        {
+            Some(found) => at = (found.oid, found.mode),
             None => return Ok(None),
         }
     }

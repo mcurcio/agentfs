@@ -111,6 +111,11 @@ pub trait Entries {
     fn put_blob(&mut self, at: Place<'_>, id: BlobId);
     /// The entry at `at` deleted; with no `within`, everything under the name.
     fn delete(&mut self, at: Place<'_>);
+    /// The entry at `at` (with no `within`, everything under the name) as
+    /// the commit this layout builds on holds it, whatever the layout
+    /// emptied before: how a layout keeps entries of bytes it does not hold.
+    /// Fails, loudly, where that commit lacks them.
+    fn carry(&mut self, at: Place<'_>);
 }
 
 /// A commit read back.

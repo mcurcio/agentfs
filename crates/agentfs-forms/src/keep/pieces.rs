@@ -329,6 +329,32 @@ impl Store for Pieces {
         Ok(())
     }
 
+    /// The step's pieces over the base's folder: a step of ranges writes
+    /// only the pieces it changed, so the rest are the base's; a step of
+    /// unknown change replaces the folder and needs none of it. Without the
+    /// bytes, every piece is the base's (an empty member has none).
+    fn lay_out_over_base(
+        &self,
+        name: &str,
+        value: &FileValue,
+        after: Option<&dyn Image>,
+        out: &mut dyn Entries,
+    ) -> Result<(), StoreError> {
+        let (_, record) = record_of(value)?;
+        let kept = match (&record.step, after) {
+            (_, None) => record.length,
+            (Step::Ranges { before, .. }, Some(_)) => *before,
+            (Step::All, Some(_)) => 0,
+        };
+        if kept > 0 {
+            out.carry(place(name, None));
+        }
+        match after {
+            Some(after) => self.lay_out(name, value, after, out),
+            None => Ok(()),
+        }
+    }
+
     /// The name's folder, whole.
     fn remove(&self, name: &str, _: &FileValue, out: &mut dyn Entries) {
         out.delete(place(name, None));
@@ -501,6 +527,8 @@ mod tests {
         entries: BTreeMap<String, BlobId>,
         blobs: Vec<Vec<u8>>,
         put_images: u64,
+        /// The places carried from the base, in order.
+        carried: Vec<String>,
     }
 
     impl Tree {
@@ -553,6 +581,11 @@ mod tests {
             let folder = format!("{key}/");
             self.entries
                 .retain(|k, _| *k != key && !(at.within.is_none() && k.starts_with(&folder)));
+        }
+
+        /// The base is the tree laid out so far: what it holds stays.
+        fn carry(&mut self, at: Place<'_>) {
+            self.carried.push(Self::key(&at));
         }
     }
 
@@ -767,6 +800,58 @@ mod tests {
         let mut m = Member::new();
         m.step(&bytes(5 * PIECE as usize, 5), None);
         m.step(&bytes(2 * PIECE as usize, 6), None);
+        m.check();
+    }
+
+    /// Over the base, a member without its bytes is its base's folder,
+    /// nothing written; a step of ranges keeps the base's folder and writes
+    /// only what it changed; a step of unknown change needs no base.
+    #[test]
+    fn a_layout_over_the_base_never_writes_bytes_it_was_not_given() {
+        let mut m = Member::new();
+        m.step(&bytes(3 * PIECE as usize, 1), None);
+        let value = m.value.clone().unwrap();
+        let puts = m.tree.borrow().put_images;
+        Pieces
+            .lay_out_over_base("s.db", &value, None, &mut *m.tree.borrow_mut())
+            .unwrap();
+        assert_eq!(m.tree.borrow().put_images, puts, "nothing written");
+        assert_eq!(m.tree.borrow().carried, ["pieces/s.db"]);
+        let mut after = m.bytes.clone();
+        after[PIECE as usize] ^= 0xff;
+        let mut written = Ranges::new();
+        written.insert(PIECE..PIECE + 1);
+        let slice: &[u8] = &after;
+        let image: &dyn Image = &slice;
+        let ranges = Pieces
+            .derive(
+                EventNumber::new(9),
+                Prior::Same(&value, &&m.bytes[..]),
+                &&after[..],
+                Changed::Ranges(&written),
+                &mut NoDiff,
+            )
+            .unwrap();
+        Pieces
+            .lay_out_over_base("s.db", &ranges, Some(image), &mut *m.tree.borrow_mut())
+            .unwrap();
+        assert_eq!(m.tree.borrow().carried.len(), 2, "the base's folder kept");
+        assert_eq!(m.tree.borrow().put_images, puts + 1, "one piece written");
+        let fresh = Pieces
+            .derive(
+                EventNumber::new(10),
+                Prior::Fresh,
+                &&after[..],
+                Changed::Unknown,
+                &mut NoDiff,
+            )
+            .unwrap();
+        Pieces
+            .lay_out_over_base("s.db", &fresh, Some(image), &mut *m.tree.borrow_mut())
+            .unwrap();
+        assert_eq!(m.tree.borrow().carried.len(), 2, "no base needed");
+        m.bytes = after;
+        m.value = Some(fresh);
         m.check();
     }
 

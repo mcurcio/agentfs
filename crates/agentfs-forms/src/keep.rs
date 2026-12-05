@@ -71,6 +71,24 @@ pub trait Store: Sealed {
         out: &mut dyn Entries,
     ) -> Result<(), StoreError>;
 
+    /// The file's entries laid over those of the commit this one builds on
+    /// ([`Entries::carry`]): what a commit that lists the whole tree (its
+    /// parent's entries all emptied first) lays out, and what any commit
+    /// lays out for a file whose bytes the caller no longer holds (`after`
+    /// `None`: a member laid out at an earlier commit, its bytes its pieces
+    /// there). A store never writes an entry from bytes it was not given.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::lay_out`].
+    fn lay_out_over_base(
+        &self,
+        name: &str,
+        value: &FileValue,
+        after: Option<&dyn Image>,
+        out: &mut dyn Entries,
+    ) -> Result<(), StoreError>;
+
     /// The file's entries for a name that is gone or moved away. `prior` is
     /// the removed file's value, or this store's [`Store::empty`] where the
     /// caller asks every store ([`Stores::remove_gone`]): a store removes

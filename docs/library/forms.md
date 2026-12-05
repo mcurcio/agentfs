@@ -176,6 +176,7 @@ answers for one file:
 | `derive(event, prior, after, changed, diff)` | The file's value after step `event`, from the recorded bytes `after` alone: what the workload saved wins over a rebuild. `prior` is `Fresh` (none, or another store's), `Same` (the file's own value and bytes) or `Replaced` (a rename over a fresh file: the replaced file's); `changed` is `Appended`, `Ranges` or `Unknown` |
 | `empty()` | The value of a file with no bytes saved: what an object holds from its create to its first save |
 | `lay_out(name, value, after, entries)` | The file's entries in a commit, through the `Entries` port |
+| `lay_out_over_base(name, value, after, entries)` | The file's entries over those of the commit this one builds on, which `Entries::carry` keeps: what a commit that lists the whole tree lays out, and what any commit lays out for a file whose bytes the engine no longer holds (`after` is `None`) |
 | `remove(name, prior, entries)` | The entries of a name that is gone, whatever `prior` holds |
 | `check_out(to, checkout)` | The store's files of commit `to` in a tree's private checkout; the port owns what the checkout holds now and writes only what differs |
 | `bytes(value, name, commit)` | One file's bytes at a commit |
@@ -214,7 +215,9 @@ order; `check_out` writes nothing (a member is a file of the untracked area);
 `assemble` gives the decided version as the one source that holds it, its
 bytes whole in one part and its length as its record (a member is won or lost
 whole, never merged inside); a version no source holds is `Format`. The edits of one layout apply in order: the folder's deletion
-before its pieces.
+before its pieces. Over the base, a step of ranges keeps the base's folder
+and writes only what it changed, a step of unknown change needs no base, and
+a member whose bytes are not given is its base's folder, nothing written.
 
 A `FileValue` is a file's value: the landing value the rules judge
 (`landing()`, an `agentfs_referee::Value`) and the store's own record
@@ -237,7 +240,8 @@ The engine implements the ports in `tree_actor/history/ports.rs`, the one
 engine source that names the line maps' alignment and versions:
 `AlignDiffer` (git's histogram diff of two images written to the state
 area's `align/`), `FeedEntries` (a layout fed to the batch's packer, each blob
-once), `GitCommit` (a commit read back, each blob once by its id) and
+once; a carried entry resolved against the commit's first parent, and a
+batch that cannot carry one fails), `GitCommit` (a commit read back, each blob once by its id) and
 `PrivateCheckout` (a tree's checkout under `trees/<tree>/`). The builder
 derives every create, symlink, save, replace and rename over a fresh file
 through `Stores`, a prior of another store being `Fresh`; an object with no

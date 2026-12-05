@@ -113,6 +113,25 @@ impl Store for Whole {
         Ok(())
     }
 
+    /// The bytes given, whole, as [`Store::lay_out`]; without them, the
+    /// base's blob at the name.
+    fn lay_out_over_base(
+        &self,
+        name: &str,
+        value: &FileValue,
+        after: Option<&dyn Image>,
+        out: &mut dyn Entries,
+    ) -> Result<(), StoreError> {
+        match after {
+            Some(after) => self.lay_out(name, value, after, out),
+            None => {
+                opaque_of(value)?;
+                out.carry(entry(name));
+                Ok(())
+            }
+        }
+    }
+
     fn remove(&self, name: &str, _: &FileValue, out: &mut dyn Entries) {
         out.delete(entry(name));
     }
@@ -220,6 +239,10 @@ mod tests {
 
         fn delete(&mut self, at: Place<'_>) {
             self.0.remove(&key(&at));
+        }
+
+        fn carry(&mut self, _: Place<'_>) {
+            unreachable!("these tests hold every file's bytes")
         }
     }
 

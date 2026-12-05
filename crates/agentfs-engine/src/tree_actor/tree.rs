@@ -33,6 +33,10 @@ use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, queue};
 pub(super) struct FileBytes {
     map: FileMap,
     blob: Arc<OnceLock<Oid>>,
+    /// Laid out: the bytes are the file's entries in history (a member's
+    /// pieces), and the map holds only their length. A layout never reads
+    /// them; a commit carries the entries from the commit it builds on.
+    laid: bool,
 }
 
 impl FileBytes {
@@ -55,12 +59,30 @@ impl FileBytes {
 }
 
 impl FileBytes {
-    /// The same bytes on another map (a rebase), keeping the blob.
+    /// The same bytes on another map (a rebase), keeping the blob, and
+    /// laid out where these are.
     pub(super) fn with_map(&self, map: FileMap) -> Self {
         Self {
             map,
             blob: Arc::clone(&self.blob),
+            laid: self.laid,
         }
+    }
+
+    /// `len` bytes laid out: history holds them as the file's entries
+    /// (a member's pieces), and nothing here holds them.
+    pub(super) fn laid(len: u64) -> Self {
+        Self {
+            map: FileMap::as_before(len),
+            blob: Arc::default(),
+            laid: true,
+        }
+    }
+
+    /// Whether the bytes are laid out ([`FileBytes::laid`]): no layout may
+    /// read them.
+    pub(super) fn is_laid(&self) -> bool {
+        self.laid
     }
 }
 
@@ -69,6 +91,7 @@ impl From<FileMap> for FileBytes {
         Self {
             map,
             blob: Arc::default(),
+            laid: false,
         }
     }
 }

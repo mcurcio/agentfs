@@ -201,6 +201,11 @@ impl Entries for FeedEntries<'_> {
         let Some((file, mode, blob)) = &mut self.file else {
             return Err(PortError::new(Error::Format));
         };
+        // Laid out bytes are not held: their map reads as zeros. A blob of
+        // them would record zeros for the file, silently.
+        if file.bytes.is_laid() {
+            return Err(PortError::new(Error::Format));
+        }
         let len = file.bytes.len();
         let fed = if range == (0..len) && image.len() == len {
             blob(BlobOf::File(file))
@@ -225,6 +230,13 @@ impl Entries for FeedEntries<'_> {
 
     fn delete(&mut self, at: Place<'_>) {
         self.edits.push(Edit::Delete {
+            path: place_path(at),
+        });
+    }
+
+    /// Resolved against the commit's first parent before the feed.
+    fn carry(&mut self, at: Place<'_>) {
+        self.edits.push(Edit::Carry {
             path: place_path(at),
         });
     }

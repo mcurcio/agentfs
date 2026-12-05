@@ -2087,3 +2087,100 @@ fn a_take_killed_while_its_members_are_placed_is_laid_out_at_open() {
         );
     }
 }
+
+/// Writes `tick.txt`, a lines file, in `run`'s tree: a commit that touches
+/// no member.
+fn tick(run: &Run, n: u32) {
+    use agentfs_contracts::meta::{Attrs, Perm};
+    let bytes = n.to_string();
+    let attrs = Attrs {
+        perm: Perm::from_mode(0o644),
+        owner: owner(),
+    };
+    let mut guard = run.session.lock().unwrap();
+    let _ = guard
+        .replace_file("tick.txt", attrs, &mut bytes.as_bytes(), bytes.len() as u64)
+        .unwrap();
+}
+
+/// Each commit of `branch` that touches member `name` whose pieces do not
+/// read back as `bytes`, and whether they read back as zeros.
+fn not_holding(dir: &Path, branch: &str, name: &str, bytes: &[u8]) -> Vec<String> {
+    let lines = format!("lines/{}", fanned(name));
+    let pieces = format!("pieces/{}", fanned(name));
+    text(
+        dir,
+        &["log", "--format=%H %s", branch, "--", &lines, &pieces],
+    )
+    .lines()
+    .filter_map(|line| {
+        let held = member_at(dir, &line[..40], name);
+        (held.as_deref() != Some(bytes)).then(|| {
+            let zeros = held.is_some_and(|h| h.iter().all(|b| *b == 0));
+            format!("{line} zeros={zeros}")
+        })
+    })
+    .collect()
+}
+
+/// A fork's database written and fast-forwarded into the root: the root's
+/// next commit, of another file, lists the whole tree, and it carries the
+/// member's pieces as they are, never rewritten from bytes it no longer
+/// holds (once, every piece became 4096 zeros).
+#[test]
+fn a_database_landed_by_fast_forward_survives_the_roots_next_commit() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let root = open(tmp.path());
+    tick(&root, 1);
+    root.settle();
+    let fork_id: TreeId = new_fork(&root).into();
+    let fork = attach(Arc::clone(&root.recording), |_| fork_id);
+    let bytes: Vec<u8> = (0..19).flat_map(|i| page(30 + i)).collect();
+    let db = fork.open_member("g.db");
+    fork.write("g.db", db, 0, &bytes);
+    fork.close("g.db", db);
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+    tick(&root, 2);
+    root.settle();
+    let head = head_of(tmp.path(), "refs/heads/root");
+    let tick_at = format!("{head}:files/{}", fanned("tick.txt"));
+    assert_eq!(text(tmp.path(), &["show", &tick_at]), "2");
+    assert_eq!(
+        not_holding(tmp.path(), "refs/heads/root", "g.db", &bytes),
+        Vec::<String>::new()
+    );
+    assert_eq!(member_at(tmp.path(), &head, "g.db").unwrap(), bytes);
+}
+
+/// A fork made of the root while the root's next commit is to list the
+/// whole tree (just after a fast-forward) lists its whole tree too: its
+/// first commit carries the database's pieces from the commit it builds on.
+#[test]
+fn a_fork_of_a_root_just_fast_forwarded_keeps_the_database() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let root = open(tmp.path());
+    tick(&root, 1);
+    root.settle();
+    let first: TreeId = new_fork(&root).into();
+    let fork = attach(Arc::clone(&root.recording), |_| first);
+    let bytes: Vec<u8> = (0..5).flat_map(|i| page(60 + i)).collect();
+    let db = fork.open_member("g.db");
+    fork.write("g.db", db, 0, &bytes);
+    fork.close("g.db", db);
+    assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+    let second: TreeId = new_fork(&root).into();
+    let other = attach(Arc::clone(&root.recording), |_| second);
+    tick(&other, 3);
+    other.settle();
+    let branch = format!("refs/heads/{second}");
+    assert_eq!(
+        not_holding(tmp.path(), &branch, "g.db", &bytes),
+        Vec::<String>::new()
+    );
+    let head = head_of(tmp.path(), &branch);
+    assert_eq!(member_at(tmp.path(), &head, "g.db").unwrap(), bytes);
+}

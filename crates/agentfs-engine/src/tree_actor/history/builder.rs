@@ -32,7 +32,7 @@ use git2::Oid;
 
 use super::built::{BuildError, BuiltObjects, History, Owners};
 use super::built_log::{BuiltEntry, BuiltLog, BuiltValue};
-use super::feed::{BuildRef, CommitSpec, Feed, Parent};
+use super::feed::{BuildRef, CommitSpec, Edit, Feed, Parent};
 use super::format::{self, BlobRef};
 use super::message::{self, Action, Message};
 use super::ports::{AlignDiffer, BlobOf};
@@ -52,7 +52,7 @@ use crate::tree_actor::recording::file_map::{BaseFile, Source};
 use crate::tree_actor::recording::layout::{Layout, Positions};
 use crate::tree_actor::recording::{Call, FileMap, pages};
 use crate::tree_actor::stages::{Timer, Which};
-use crate::tree_actor::tree::{Tree, TreeFile};
+use crate::tree_actor::tree::{FileBytes, Tree, TreeFile};
 use crate::tree_actor::{Error, Result};
 use crate::tree_git::{RefUpdate, TreeGit};
 use agentfs_contracts::TreeId;
@@ -407,6 +407,41 @@ fn to_build_error(e: Error) -> BuildError {
 
 fn disagrees(step: u64) -> Error {
     build_error(BuildError::Disagrees(RecordNo::new(step)))
+}
+
+/// A commit's edits with each carried entry resolved against its first
+/// parent, `base`: the entry the base holds at the path, as it is. Over a
+/// parent of this batch (a mark, not yet readable) an edit commit already
+/// holds what its parent holds, and the carry is dropped; a whole commit,
+/// which empties its parent's tree first, cannot carry from one. A carry
+/// the base cannot meet fails the batch: history never records bytes it
+/// was not given.
+fn carried(
+    repo: &TreeGit,
+    edits: Vec<Edit>,
+    base: Option<&Parent>,
+    whole: bool,
+) -> Result<Vec<Edit>> {
+    if !edits.iter().any(|e| matches!(e, Edit::Carry { .. })) {
+        return Ok(edits);
+    }
+    let tree = match base {
+        Some(Parent::Built(oid)) => Some(repo.read_commit(*oid)?.tree),
+        Some(Parent::Mark(_)) if !whole => None,
+        _ => return Err(Error::Format),
+    };
+    let mut out = Vec::with_capacity(edits.len());
+    for edit in edits {
+        match (edit, tree) {
+            (Edit::Carry { .. }, None) => {}
+            (Edit::Carry { path }, Some(tree)) => {
+                let (oid, mode) = format::lookup_entry(repo, tree, &path)?.ok_or(Error::Format)?;
+                out.push(Edit::Stored { path, oid, mode });
+            }
+            (edit, _) => out.push(edit),
+        }
+    }
+    Ok(out)
 }
 
 /// A recorded layout that could not be read or laid: [`disagrees`]; any
@@ -775,6 +810,7 @@ impl BuildState {
             BlobOf::File(file) => batch.blob(file),
             BlobOf::Bytes(bytes) => batch.blob_bytes(bytes),
         })?;
+        let edits = carried(batch.repo, edits, parents.first(), whole)?;
         // A tree that holds a keyed entry is `envelope-4`'s, one that holds
         // a member's pieces `envelope-3`'s.
         let message = &message::with_envelope(message, after.envelope());
@@ -1523,7 +1559,7 @@ impl BuildState {
                 for member in change.point_members() {
                     if let Some(file) = t.files.get(&member.object) {
                         let laid = TreeFile {
-                            bytes: FileMap::as_before(member.len).into(),
+                            bytes: FileBytes::laid(member.len),
                             value: file.value.clone(),
                         };
                         t.files.insert(member.object, Arc::new(laid));
@@ -2020,7 +2056,7 @@ impl BuildState {
                 && let Some(len) = member.value.length()
             {
                 let laid = TreeFile {
-                    bytes: FileMap::as_before(len).into(),
+                    bytes: FileBytes::laid(len),
                     value: member.value.clone(),
                 };
                 t.files.insert(file.object, Arc::new(laid));
