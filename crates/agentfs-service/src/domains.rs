@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agentfs_clients::ClientsService;
 use agentfs_contracts::TreeId;
-use agentfs_contracts::caps::{LaunchCap, Minter};
+use agentfs_contracts::caps::{IntegratorCap, LaunchCap, Minter};
 use agentfs_contracts::clients::{
     Access, AttachedLookup as _, Binding, ClientError, ClientEvent, ClientId, ClientSet, Clients,
     Consistency, Grant,
@@ -69,6 +69,9 @@ pub struct Domains {
     sessions: Sessions,
     events: DomainEvents,
     cap: LaunchCap,
+    /// The integrator, minted beside the launcher: [`Domains::end_keyed`]
+    /// of an integrator's key ends its writers as the integrator.
+    integrator: IntegratorCap,
     /// The launcher's pod context: every event its calls cause carries it.
     pub(crate) at: PodContext,
     /// `VolumeDraining` consumed: [`Domains::unstage`] drains.
@@ -193,6 +196,7 @@ impl Domains {
             TreesService::restore(store.clone(), events.clone()).map_err(ServiceError::Forks)?,
         );
         let sessions = Sessions::new(recording);
+        let integrator = IntegratorCap::mint(&minter);
         let restored = ClientsService::restore(
             store,
             sessions.clone(),
@@ -209,6 +213,7 @@ impl Domains {
             sessions,
             events,
             cap,
+            integrator,
             at,
             draining: false,
             released: false,
@@ -441,8 +446,25 @@ impl Domains {
         Ok(fork?.into())
     }
 
-    /// Ends the keyed fork under `key`: it drops once nothing holds it.
+    /// Ends the keyed fork under `key`: it drops once nothing holds it. An
+    /// integrator's key (a patch's or a revert's) ends as the integrator
+    /// ends it, its writers first ([`Domains::end_integration`]), so none
+    /// is left to block a drain.
     pub fn end_keyed(&mut self, key: &ForkKey) -> Result<(), TreeError> {
+        if crate::integrate::integrators(key)
+            && let Some((fork, _)) = self.keyed(key)
+        {
+            let by = self.integrator.clone();
+            // A writer's detach refused as a row's end would be.
+            return self.end_integration(&by, key, fork).map_err(|e| match e {
+                crate::integrate::Ended::Trees(e) => e,
+                crate::integrate::Ended::Client(ClientError::NotDurable(kind)) => {
+                    TreeError::Io(kind)
+                }
+                crate::integrate::Ended::Client(ClientError::Stopped) => TreeError::Stopped,
+                crate::integrate::Ended::Client(_) => TreeError::NotPermitted,
+            });
+        }
         let ended = self.trees.get_mut().end_keyed(key, &self.cap, &self.at);
         self.dispatch();
         ended

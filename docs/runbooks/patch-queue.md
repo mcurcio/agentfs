@@ -145,9 +145,11 @@ for the next run, which rebinds it and writes the patch once: a fork's one
 writer claim outlives its client. Until then the stop's drain waits for it,
 `tree DrainBlocked: ... patches#<n>@integrator/fork/<f>`. Fix the cause
 and start the volume again, or `--replace N` / `--skip N`: the next run
-ends the stale fork with its writer. A second SIGTERM or SIGINT to a
-`mount` whose drain waits ends it at once (exit 130), as a kill does; the
-next start recovers the volume.
+ends the stale fork with its writer, as `agentfs fork end --fork-key
+patch/<N>/<tip>` does on the stopped volume. A `mount` whose drain waits ends at
+once (exit 130) at its second SIGTERM or SIGINT, as a kill does; the
+first only stops it, or, when the command's exit began the drain, leaves
+the drain going on. The next start recovers the volume.
 
 ## 6. Configuration
 

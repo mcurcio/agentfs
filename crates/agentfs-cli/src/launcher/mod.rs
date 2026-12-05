@@ -598,16 +598,28 @@ fn open_failure(at: &Path, error: &OpenError) -> String {
 struct MountDriver {
     running: Option<command::Running>,
     status: Option<u8>,
+    /// A signal has come already: the next one leaves.
+    signalled: bool,
 }
 
 impl serving::Driver<MountTrigger> for MountDriver {
-    /// A signal after the drain began (a drain that waits on another
-    /// launcher's client, `tree DrainBlocked`) leaves at once, as a kill
-    /// would: the next start recovers the volume.
+    /// The first signal stops the mount: the command is told to stop and
+    /// the drain begins, or, when the command's exit or the last view's end
+    /// began it already, the drain goes on and keeps the command's status.
+    /// A second signal (a drain that waits on another launcher's client,
+    /// `tree DrainBlocked`) leaves at once, as a kill would: the next start
+    /// recovers the volume.
     fn stopping(&mut self, serving: &mut Serving<MountTrigger>) {
-        if serving.stop_asked() {
+        if self.signalled {
             serving.leave();
             return;
+        }
+        self.signalled = true;
+        if serving.stop_asked() {
+            eprintln!(
+                "stop signal during the drain: the drain goes on; a second signal ends the \
+                 mount at once"
+            );
         }
         if let Some(command) = &self.running {
             command.terminate();
@@ -737,6 +749,7 @@ impl Mount {
         let mut driver = MountDriver {
             running: None,
             status: None,
+            signalled: false,
         };
         if serving.views.is_empty() {
             serving.stop();

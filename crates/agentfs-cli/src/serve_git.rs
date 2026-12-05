@@ -72,6 +72,7 @@ use agentfs_engine::inbox::{self, InboxRepo};
 use agentfs_engine::operator_settings::{self, OperatorSettings};
 use agentfs_engine::patch_store;
 use agentfs_git::git_cli;
+use agentfs_os::file_lock::{FileLock, Mode};
 
 use crate::daemon::Daemon;
 use crate::launcher;
@@ -148,7 +149,7 @@ pub(crate) fn serve(state: &Path, listen: &str, shutdown_grace: Duration) -> Res
     let prefix = Prefix::of(&identity.name);
     let inbox = InboxRepo::ensure(&state, &prefix).context("opening the inbox")?;
     let hooks = install_hooks(&state)?;
-    let swept = sweep(&state).with_context(|| format!("sweeping {DIR}/"))?;
+    let swept = sweep(&state);
     if swept > 0 {
         eprintln!("serve-git: removed {swept} scratch entr(ies) a stopped process left in {DIR}/");
     }
@@ -398,7 +399,9 @@ fn spool(backend: &Backend, request: &mut tiny_http::Request) -> io::Result<(Fil
     let n = backend.scratch.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("body-{}-{n}", std::process::id()));
     // A leftover of this pid's (a killed earlier process) is no body of
-    // this request's: `create_new` refuses it, and a start sweeps it.
+    // this request's: `create_new` refuses it, and a start sweeps it. Made
+    // and unlinked under the making lock, so a sweep never meets it named.
+    let making = making(&backend.state)?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -406,6 +409,7 @@ fn spool(backend: &Backend, request: &mut tiny_http::Request) -> io::Result<(Fil
         .mode(0o600)
         .open(&path)?;
     let _ = fs::remove_file(&path);
+    drop(making);
     let len = io::copy(request.as_reader(), &mut file)?;
     file.rewind()?;
     Ok((file, len))
@@ -726,17 +730,20 @@ fn unfit_reason(unfit: &Unfit) -> String {
 
 /// The kinds of scratch [`Scratch`] makes under `serve-git/`, and the
 /// spooled bodies: each entry is named `<kind>-<pid>-...` by the process
-/// that made it, so a start sweeps what dead processes left.
+/// that made it, so a start sweeps what dead processes left ([`sweep`]).
 const SCRATCH_KINDS: [&str; 3] = ["fetch", "admit", "body"];
 
 /// A bare repository made for one request under `serve-git/`, named
 /// `<kind>-<pid>-<random>` and created exclusively, so it is new by
-/// construction (never a leftover's), and removed when dropped. Its objects
-/// are other repositories' through alternates; nothing in it is kept, so it
-/// is made with no fsync. A fetch lists the producer's refs from one; a
-/// push's admission reads the pushed tip through one.
+/// construction (never a leftover's), locked as live ([`LIVE_LOCK`]) while
+/// it lives and removed when dropped. Its objects are other repositories'
+/// through alternates; nothing in it is kept, so it is made with no fsync.
+/// A fetch lists the producer's refs from one; a push's admission reads the
+/// pushed tip through one.
 struct Scratch {
+    /// First, so the repository is removed while still locked.
     dir: tempfile::TempDir,
+    _live: FileLock,
 }
 
 impl Scratch {
@@ -745,11 +752,16 @@ impl Scratch {
     fn make(state: &Path, kind: &str, alternates: &[PathBuf]) -> Result<Self, String> {
         let failed = |e: &dyn std::fmt::Display| format!("a scratch repository: {e}");
         let parent = own_dir(state, "").map_err(|e| failed(&e))?;
+        let making = making(state).map_err(|e| failed(&e))?;
         let dir = tempfile::Builder::new()
             .prefix(&format!("{kind}-{}-", std::process::id()))
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)
             .map_err(|e| failed(&e))?;
+        let live = FileLock::open(&dir.path().join(LIVE_LOCK))
+            .and_then(|file| FileLock::wait(file, Mode::Exclusive))
+            .map_err(|e| failed(&e))?;
+        drop(making);
         // A bare repository as git lays one out, written with plain file
         // writes: libgit2 here fsyncs everything it writes, and nothing of
         // this repository is kept.
@@ -763,7 +775,7 @@ impl Scratch {
         fs::create_dir(dir.path().join("refs")).map_err(|e| failed(&e))?;
         fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").map_err(|e| failed(&e))?;
         fs::write(info.join("alternates"), text).map_err(|e| failed(&e))?;
-        Ok(Self { dir })
+        Ok(Self { dir, _live: live })
     }
 
     /// `refs` written as the repository's `packed-refs`, sorted, its one
@@ -829,52 +841,84 @@ impl Scratch {
     }
 }
 
+/// The lock under `serve-git/` a [`sweep`] holds alone and the making of
+/// each scratch entry holds shared ([`making`]): a sweep never meets an
+/// entry made but not locked yet.
+const SWEEP_LOCK: &str = "sweep.lock";
+
+/// The lock file in each scratch repository, held by the process that made
+/// it for as long as it lives: a sweep that can take it knows its maker is
+/// gone, in whatever process or container (pid namespace) that ran.
+const LIVE_LOCK: &str = "live.lock";
+
+/// The making of a scratch entry, held shared until the entry is locked as
+/// live (or, a spooled body, unlinked).
+fn making(state: &Path) -> io::Result<FileLock> {
+    let dir = own_dir(state, "")?;
+    FileLock::wait(FileLock::open(&dir.join(SWEEP_LOCK))?, Mode::Shared)
+}
+
 /// Removes each scratch entry under `serve-git/` (a [`SCRATCH_KINDS`]
-/// name) whose process is gone: what a killed request or hook left. A live
-/// process's, another `serve-git`'s on the same state area included, is
-/// kept. Answers how many it removed.
-fn sweep(state: &Path) -> io::Result<usize> {
-    let dir = state.join(DIR);
-    let entries = match fs::read_dir(&dir) {
+/// name) whose maker is gone: what a killed request or hook left. Liveness
+/// is the entry's [`LIVE_LOCK`], never a process id: a live entry, another
+/// `serve-git`'s on the same state area in another container included, is
+/// kept. A spooled body lives unlinked, so a named one is a leftover. An
+/// entry that cannot be removed is a warning, and the start goes on.
+/// Answers how many it removed.
+fn sweep(state: &Path) -> usize {
+    let warn = |what: &dyn std::fmt::Display, e: &io::Error| {
+        eprintln!("serve-git: warning: sweeping {DIR}/: {what}: {e}");
+    };
+    let alone = own_dir(state, "")
+        .and_then(|dir| FileLock::open(&dir.join(SWEEP_LOCK)))
+        .and_then(|file| FileLock::wait(file, Mode::Exclusive));
+    let _alone = match alone {
+        Ok(lock) => lock,
+        Err(e) => {
+            warn(&SWEEP_LOCK, &e);
+            return 0;
+        }
+    };
+    let entries = match fs::read_dir(state.join(DIR)) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
+        Err(e) => {
+            warn(&"reading it", &e);
+            return 0;
+        }
     };
     let mut removed = 0;
     for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(pid) = scratch_pid(&name.to_string_lossy()) else {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn(&"reading it", &e);
+                continue;
+            }
         };
-        // This process has made nothing yet, so its own pid's entry is a
-        // dead process's whose pid it reuses.
-        let alive = pid != std::process::id()
-            && i32::try_from(pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-                .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok());
-        if alive {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name
+            .split_once('-')
+            .is_some_and(|(kind, _)| SCRATCH_KINDS.contains(&kind))
+        {
             continue;
         }
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
+        let gone = match entry.file_type().map(|kind| kind.is_dir()) {
+            Ok(true) => match FileLock::try_take(&path.join(LIVE_LOCK), Mode::Exclusive) {
+                Ok(Some(_dead)) => fs::remove_dir_all(&path),
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            },
+            Ok(false) => fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        match gone {
+            Ok(()) => removed += 1,
+            Err(e) => warn(&name, &e),
         }
-        removed += 1;
     }
-    Ok(removed)
-}
-
-/// The process id a scratch entry's name `<kind>-<pid>-...` carries.
-fn scratch_pid(name: &str) -> Option<u32> {
-    let (kind, rest) = name.split_once('-')?;
-    if !SCRATCH_KINDS.contains(&kind) {
-        return None;
-    }
-    rest.split('-').next()?.parse().ok()
+    removed
 }
 
 #[cfg(test)]
@@ -932,6 +976,30 @@ mod tests {
         assert!(RefUpdate::parse(&format!("{tip} {tip}")).is_none());
         assert!(RefUpdate::parse(&format!("{tip} {tip} refs/x extra")).is_none());
         assert!(RefUpdate::parse("nothex nothex refs/x").is_none());
+    }
+
+    /// A start sweeps only the scratch entries it can lock: a live scratch
+    /// repository is kept whatever pid its name carries (this process's
+    /// own here, as two servers in two containers, each PID 1, would
+    /// share); a dead one's and a leftover body are removed, whatever pid
+    /// theirs carry (1 is alive here).
+    #[test]
+    fn the_sweep_keeps_what_is_alive() {
+        let state = tempfile::tempdir().unwrap();
+        let live = Scratch::make(state.path(), "fetch", &[]).unwrap();
+        let dir = state.path().join(DIR);
+        let dead = dir.join("admit-1-dead");
+        fs::create_dir_all(dead.join("objects")).unwrap();
+        let body = dir.join(format!("body-{}-7", std::process::id()));
+        fs::write(&body, "x").unwrap();
+        fs::write(dir.join("unrelated"), "kept").unwrap();
+        assert_eq!(sweep(state.path()), 2);
+        assert!(live.path().join("HEAD").exists());
+        assert!(!dead.exists());
+        assert!(!body.exists());
+        assert!(dir.join("unrelated").exists());
+        drop(live);
+        assert_eq!(sweep(state.path()), 0);
     }
 
     #[test]

@@ -580,7 +580,7 @@ no daemon answering. Fronts take no lock. `init`, `mount`, `fork end`,
 | 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
 | 75 | The state area, or the cache lock, is busy, or a remote is being pushed (`push --lease`): try again |
 | 127 | `mount -- COMMAND`: the command could not start |
-| 130 | A second signal arrived during shutdown (`front`), or during a tree `mount`'s drain: the process exits at once |
+| 130 | A second signal arrived during shutdown (`front`), or during a tree `mount`'s drain (the first signal stops the mount, or leaves a drain its command's exit began going on): the process exits at once |
 
 ### `front`: order and shutdown
 

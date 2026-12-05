@@ -485,20 +485,52 @@ impl Setup {
             .unwrap();
         bounded(child, "mount -- true")
     }
+
+    /// The content of `path` at the root's head, read at its own entry
+    /// (`layout::file_entry`), so a nested path is checked whole.
+    fn at_path(&self, path: &str) -> Option<String> {
+        let entry = agentfs_engine::layout::file_entry(
+            &agentfs_contracts::paths::TreeName::new(path).unwrap(),
+        )
+        .unwrap();
+        let out = Command::new("git")
+            .env("GIT_DIR", self.history())
+            .args(["show", &format!("refs/heads/root:{entry}")])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap())
+    }
+}
+
+/// A [`Setup::mount_bounded`] that drained and exited by itself, with no
+/// drain blocked on a client (a drain that waits hangs, and [`bounded`]
+/// fails it). With FUSE `true` ran and the mount exits 0; without it (the
+/// test job's unprivileged runner) the view does not open and the mount
+/// exits 1 after its drain, as [`Setup::mount`] says.
+fn assert_drained(out: &Output) {
+    let err = stderr(out);
+    assert!(!err.contains("DrainBlocked"), "{err}");
+    assert!(
+        out.status.success()
+            || (out.status.code() == Some(1) && err.contains("the view could not be mounted")),
+        "{:?}: {err}",
+        out.status
+    );
 }
 
 /// A patch that writes a file in a directory the tree does not hold lands:
 /// the plan makes each missing directory first, as the docs' own example
-/// (`--put config/app.yaml=...`) needs. The next mount exits 0.
+/// (`--put config/app.yaml=...`) needs. The next mount drains.
 #[test]
 fn a_patch_in_a_new_directory_lands() {
     let (s, _) = Setup::new(&[("a", A0)]);
     ok(&s.submit(&[], &[("config/deep/app.yaml", "k: v\n")]));
     let text = ok(&s.run(&["patch", "apply"]));
     assert!(text.contains("patch 0000000001 landed at"), "{text}");
-    assert_eq!(s.v.at_head("app.yaml").as_deref(), Some("k: v\n"));
-    let out = s.mount_bounded();
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(s.at_path("config/deep/app.yaml").as_deref(), Some("k: v\n"));
+    assert_drained(&s.mount_bounded());
 }
 
 /// A patch pushed with plain git (no `patch submit`) is a git tree, which
@@ -552,12 +584,12 @@ fn a_plain_git_patch_at_a_nested_path_lands() {
     );
     let text = ok(&s.run(&["patch", "apply"]));
     assert!(text.contains("patch 0000000001 landed at"), "{text}");
-    assert_eq!(s.v.at_head("app.yaml").as_deref(), Some("plain\n"));
+    assert_eq!(s.at_path("etc/app/app.yaml").as_deref(), Some("plain\n"));
 }
 
 /// A take that fails after the integrator's writer is attached (the
 /// failpoint), then the producer's `--skip 1`: no integrator's client is
-/// left to block a drain, so the next mount drains and exits 0.
+/// left to block a drain, so the next mount drains and exits.
 #[cfg(feature = "failpoints")]
 #[test]
 fn a_failed_take_leaves_no_client_and_the_next_mount_exits() {
@@ -575,15 +607,44 @@ fn a_failed_take_leaves_no_client_and_the_next_mount_exits() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     s.publish(&heads[0]);
     ok(&s.submit(&["--skip", "1"], &[]));
-    let out = s.mount_bounded();
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!stderr(&out).contains("DrainBlocked"), "{}", stderr(&out));
+    assert_drained(&s.mount_bounded());
+}
+
+/// `agentfs fork end` of a patch's key, after a take failed with its
+/// writer attached, ends that writer with the fork: the next mount drains.
+#[cfg(feature = "failpoints")]
+#[test]
+fn fork_end_of_a_patch_key_ends_its_writer() {
+    let (s, _) = Setup::new(&[("a", A0)]);
+    ok(&s.submit(&[], &[("b", "b\n")]));
+    let out =
+        s.v.command()
+            .env(
+                agentfs_failpoints::ENV_VAR,
+                "service.integrate_attached=error",
+            )
+            .args(["patch", "apply"])
+            .output()
+            .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let tip = git_at(
+        &s.remote(),
+        &["rev-parse", "refs/agentfs/notes/v0/inbox/0000000001"],
+    );
+    ok(&s.run(&[
+        "fork",
+        "end",
+        "--fork-key",
+        &format!("patch/0000000001/{tip}"),
+    ]));
+    assert_drained(&s.mount_bounded());
 }
 
 /// A drain that waits on another launcher's client (`tree DrainBlocked`:
 /// here the integrator's writer, left by a boot take that fails each time)
-/// does not swallow a signal: a SIGTERM after the drain began ends the
-/// mount at once, exit 130, and the next start recovers the volume.
+/// does not swallow signals: the first SIGTERM, the drain having begun
+/// without one, leaves it going on; a second ends the mount at once, exit
+/// 130, and the next start recovers the volume.
 #[cfg(feature = "failpoints")]
 #[test]
 fn a_signal_during_a_blocked_drain_ends_the_mount() {
@@ -613,34 +674,50 @@ fn a_signal_during_a_blocked_drain_ends_the_mount() {
             }
         }
     });
-    let mut seen = String::new();
-    while let Ok(line) = lines.recv_timeout(std::time::Duration::from_secs(60)) {
-        seen.push_str(&line);
-        seen.push('\n');
-        if line.contains("tree DrainBlocked") {
-            break;
+    // The lines up to one holding `needle`, added to `seen`: failed when
+    // the mount's stderr closed (or a minute passed) before it.
+    fn until(lines: &std::sync::mpsc::Receiver<String>, seen: &mut String, needle: &str) {
+        while let Ok(line) = lines.recv_timeout(std::time::Duration::from_secs(60)) {
+            seen.push_str(&line);
+            seen.push('\n');
+            if line.contains(needle) {
+                return;
+            }
         }
+        panic!("no line holding {needle:?}: {seen}");
     }
-    assert!(seen.contains("tree DrainBlocked"), "{seen}");
-    // SAFETY: kill with the child's pid and a signal number.
-    assert_eq!(
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
-        0
+    let mut seen = String::new();
+    let sigterm = |child: &std::process::Child| {
+        // SAFETY: kill with the child's pid and a signal number.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+    };
+    // The drain began without a signal (`true` exited, or no view opened).
+    until(&lines, &mut seen, "tree DrainBlocked");
+    // The first signal does not abandon it: the drain goes on.
+    sigterm(&child);
+    until(
+        &lines,
+        &mut seen,
+        "stop signal during the drain: the drain goes on",
     );
-    let out = bounded(child, "mount after SIGTERM");
+    // The second ends the mount at once.
+    sigterm(&child);
+    until(&lines, &mut seen, "stopped by a second signal");
+    let out = bounded(child, "mount after a second SIGTERM");
     reader.join().unwrap();
-    let rest: Vec<String> = lines.try_iter().collect();
-    assert_eq!(out.status.code(), Some(130), "{seen}{}", rest.join("\n"));
-    assert!(
-        rest.iter()
-            .any(|l| l.contains("stopped by a second signal")),
-        "{}",
-        rest.join("\n")
-    );
+    assert_eq!(out.status.code(), Some(130), "{seen}");
     // The next start, with the take no longer failing, lands the patch and
-    // exits 0.
+    // drains.
     let out = s.mount_bounded();
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("patch 0000000001 landed at"),
+        "{}",
+        stderr(&out)
+    );
+    assert_drained(&out);
     assert_eq!(s.v.at_head("b").as_deref(), Some("b\n"));
 }
 

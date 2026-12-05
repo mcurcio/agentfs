@@ -575,7 +575,7 @@ fn refused_verdict(refused: PlanRefusal) -> Verdict {
 /// The patch number and tip a patch fork's key names; none for any other
 /// key. [`fork_key`] is the format's one home: a key is a patch's only when
 /// it spells back the same.
-fn patch_of(key: &ForkKey) -> Option<(PatchNumber, CommitId)> {
+pub(crate) fn patch_of(key: &ForkKey) -> Option<(PatchNumber, CommitId)> {
     let (number, tip) = key.as_str().strip_prefix("patch/")?.split_once('/')?;
     let number: PatchNumber = number.parse().ok()?;
     let tip: CommitId = tip.parse().ok()?;

@@ -413,6 +413,12 @@ impl Domains {
     }
 }
 
+/// Whether `key` is one the integrator makes: a patch's
+/// ([`agentfs_patches::fork_key`]) or a revert's ([`crate::revert_key`]).
+pub(crate) fn integrators(key: &ForkKey) -> bool {
+    crate::patches::patch_of(key).is_some() || reverted(key).is_some()
+}
+
 /// Why an integrator's key did not end.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Ended {

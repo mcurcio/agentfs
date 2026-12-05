@@ -723,7 +723,7 @@ fn each_fetch_has_a_new_scratch_repository_removed_after_it() {
     let left: Vec<String> = fs::read_dir(&scratch_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "hooks")
+        .filter(|name| name != "hooks" && name != "sweep.lock")
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }

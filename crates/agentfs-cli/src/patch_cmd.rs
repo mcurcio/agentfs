@@ -41,6 +41,7 @@ use agentfs_engine::layout;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::tree_actor::rules_dir;
 use agentfs_service::{Domains, Fetch, QueueRun};
+use agentfs_transport::remote_url::without_userinfo;
 
 use crate::launcher;
 use crate::pod_args::PodArgs;
@@ -514,8 +515,8 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
 }
 
 /// Pushes `tip` to `name` on `remote`, leased on `expect` (empty: the ref
-/// must not exist). `false` when the lease is refused: git's porcelain
-/// status of `name`, on stdout, is `!` and `[rejected]`.
+/// must not exist). `false` when the lease is refused, here or at the
+/// remote's lock ([`lease_refused`]).
 fn push(producer: &Producer, remote: &str, tip: &str, name: &str, expect: &str) -> Result<bool> {
     let lease = format!("--force-with-lease={name}:{expect}");
     let refspec = format!("{tip}:{name}");
@@ -524,7 +525,11 @@ fn push(producer: &Producer, remote: &str, tip: &str, name: &str, expect: &str) 
     if out.status.success() {
         return Ok(true);
     }
-    if lease_refused(&String::from_utf8_lossy(&out.stdout), name) {
+    if lease_refused(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        name,
+    ) {
         return Ok(false);
     }
     bail!(
@@ -534,15 +539,25 @@ fn push(producer: &Producer, remote: &str, tip: &str, name: &str, expect: &str) 
     )
 }
 
-/// Whether `git push --porcelain`'s stdout says `name` was taken first: its
-/// line `!\t<src>:<name>\t<summary>`, where the summary is git's local
-/// refusal, `[rejected] (<why>)` (a stale lease or a ref that moved), or
-/// the remote's refusal to lock a ref another push moved after git's
-/// check, `[remote rejected] (cannot lock ref ...: reference already
-/// exists)` or `(... is at <a> but expected <b>)`. Any other remote
-/// refusal (a hook's, no rights) is not a lost race.
-fn lease_refused(porcelain: &str, name: &str) -> bool {
-    porcelain.lines().any(|line| {
+/// Whether `git push --porcelain` says `name` was taken first. Its stdout
+/// line for `name` is `!\t<src>:<name>\t<summary>`, where the summary is
+/// git's local refusal, `[rejected] (<why>)` (a stale lease or a ref that
+/// moved), or the remote's, `[remote rejected] (<why>)`. A remote that
+/// could not lock a ref another push made or moved after git's check says
+/// `(failed to update ref)`, and why only on `stderr`: `remote: error:
+/// cannot lock ref '<name>': reference already exists` or `... is at <a>
+/// but expected <b>`. Any other remote refusal (a hook's, no rights, a
+/// full disk) is not a lost race.
+fn lease_refused(stdout: &str, stderr: &str, name: &str) -> bool {
+    let locked_first = || {
+        let lock = format!("cannot lock ref '{name}': ");
+        stderr.lines().any(|line| {
+            line.split_once(&lock).is_some_and(|(_, why)| {
+                why.starts_with("reference already exists") || why.contains(" but expected ")
+            })
+        })
+    };
+    stdout.lines().any(|line| {
         let mut fields = line.split('\t');
         fields.next() == Some("!")
             && fields
@@ -551,32 +566,24 @@ fn lease_refused(porcelain: &str, name: &str) -> bool {
                 .is_some_and(|(_, dst)| dst == name)
             && fields.next().is_some_and(|summary| {
                 summary.starts_with("[rejected]")
-                    || (summary.starts_with("[remote rejected]")
-                        && summary.contains("cannot lock ref")
-                        && (summary.contains("reference already exists")
-                            || summary.contains("but expected")))
+                    || (summary.starts_with("[remote rejected]") && locked_first())
             })
     })
 }
 
 /// `text` with the user information (a user, a password or a token) of
 /// every URL in it dropped: `https://user:token@host/x` reads
-/// `https://host/x`. A remote's name or path is left as it is.
+/// `https://host/x`. A remote's name or path is left as it is. Each word
+/// (between blanks and quotes) goes through the transport's one redactor,
+/// [`without_userinfo`].
 fn redacted(text: &str) -> String {
+    let apart = |c: char| c.is_whitespace() || c == '\'';
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        let authority = tail
-            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '\'')
-            .unwrap_or(tail.len());
-        match tail[..authority].rfind('@') {
-            Some(user) => rest = &tail[user + 1..],
-            None => rest = tail,
-        }
+    for piece in text.split_inclusive(apart) {
+        let word = piece.strip_suffix(apart).unwrap_or(piece);
+        out.push_str(&without_userinfo(word));
+        out.push_str(&piece[word.len()..]);
     }
-    out.push_str(rest);
     out
 }
 
@@ -738,7 +745,7 @@ mod tests {
         git(&["init", "-q", repo.to_str().unwrap()]);
         let tree = git(&["-C", repo.to_str().unwrap(), "mktree"]);
         let commit = |m: &str| git(&["-C", repo.to_str().unwrap(), "commit-tree", &tree, "-m", m]);
-        let (first, second) = (commit("first"), commit("second"));
+        let (first, second, third) = (commit("first"), commit("second"), commit("third"));
         let producer = Producer { repo };
         let remote = remote.to_str().unwrap();
         let name = "refs/agentfs/v/v0/inbox/0000000001";
@@ -755,31 +762,67 @@ mod tests {
             .unwrap()
         );
         assert!(push(&producer, "/nonexistent/remote.git", &first, name, "").is_err());
+        // Another push makes or moves the ref after git's lease check and
+        // before the remote's lock (the remote's `update` hook does it
+        // here): the remote refuses to lock it, which is a lost race too.
+        let hook = Path::new(remote).join("hooks/update");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\nexec git update-ref \"$1\" {first}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = "refs/agentfs/v/v0/inbox/0000000003";
+        assert!(!push(&producer, remote, &second, made, "").unwrap());
+        let moved = "refs/agentfs/v/v0/inbox/0000000002";
+        assert!(!push(&producer, remote, &third, moved, &second).unwrap());
     }
 
+    /// What git 2.47's `push --porcelain` prints, on stdout and stderr.
     #[test]
     fn a_remote_refusal_is_not_a_lost_race() {
         let name = "refs/x/1";
         assert!(lease_refused(
             "To r\n!\tHEAD:refs/x/1\t[rejected] (stale info)\nDone\n",
+            "error: failed to push some refs to 'r'\n",
             name
         ));
+        // A hook's refusal, or no rights.
         assert!(!lease_refused(
-            "!\tHEAD:refs/x/1\t[remote rejected] (no rights)\n",
+            "To r\n!\tHEAD:refs/x/1\t[remote rejected] (hook declined)\nDone\n",
+            "remote: no\nerror: failed to push some refs to 'r'\n",
             name
         ));
-        // Another push created or moved the ref between git's check and the
+        // Another push made or moved the ref between git's check and the
         // remote's lock: a lost race, so the next number is tried.
+        let refused = "To r\n!\tHEAD:refs/x/1\t[remote rejected] (failed to update ref)\nDone\n";
         assert!(lease_refused(
-            "!\tHEAD:refs/x/1\t[remote rejected] (cannot lock ref 'refs/x/1': reference already exists)\n",
+            refused,
+            "remote: error: cannot lock ref 'refs/x/1': reference already exists        \n\
+             error: failed to push some refs to 'r'\n",
             name
         ));
         assert!(lease_refused(
-            "!\tHEAD:refs/x/1\t[remote rejected] (cannot lock ref 'refs/x/1': is at 1111 but expected 2222)\n",
+            refused,
+            "remote: error: cannot lock ref 'refs/x/1': is at bf5d29f7 but expected 5f67e64b        \n\
+             error: failed to push some refs to 'r'\n",
+            name
+        ));
+        // A ref update that failed for another reason (a full disk).
+        assert!(!lease_refused(
+            refused,
+            "remote: error: unable to write file refs/x/1.lock: No space left on device\n",
+            name
+        ));
+        // Another ref's lock.
+        assert!(!lease_refused(
+            refused,
+            "remote: error: cannot lock ref 'refs/x/10': reference already exists\n",
             name
         ));
         assert!(!lease_refused(
             "!\tHEAD:refs/x/2\t[rejected] (stale info)\n",
+            "",
             name
         ));
     }

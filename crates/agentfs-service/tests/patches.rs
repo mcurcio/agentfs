@@ -90,6 +90,18 @@ fn git_in(repo: &Path, index: Option<&Path>, args: &[&str], stdin: &[u8]) -> Str
 /// A patch in `repo` on `base`: each `(path, bytes)` written as a file in
 /// the volume's layout, with `message`. Its tip.
 fn patch(repo: &Path, base: CommitId, files: &[(&str, &[u8])], message: &str) -> CommitId {
+    patch_removing(repo, base, files, &[], message)
+}
+
+/// [`patch`], each layout entry of `removed` (a `files/` or `dirs/`
+/// entry) removed first.
+fn patch_removing(
+    repo: &Path,
+    base: CommitId,
+    files: &[(&str, &[u8])],
+    removed: &[&str],
+    message: &str,
+) -> CommitId {
     let index = repo.join("test-index");
     let _ = std::fs::remove_file(&index);
     let index = Some(index.as_path());
@@ -105,6 +117,9 @@ fn patch(repo: &Path, base: CommitId, files: &[(&str, &[u8])], message: &str) ->
         },
     ));
     let mut info = String::new();
+    for entry in removed {
+        info.push_str(&format!("0 {}\t{entry}\n", "0".repeat(40)));
+    }
     for (path, bytes) in files {
         let blob = git_in(repo, index, &["hash-object", "-w", "--stdin"], bytes);
         let entry = layout::file_entry(&TreeName::new(*path).unwrap()).unwrap();
@@ -529,6 +544,58 @@ fn a_patch_makes_its_new_directories_and_one_under_a_file_is_held() {
     assert_eq!(root_file(&v, "c").unwrap(), b"c\n");
 }
 
+/// A patch that removes the file `a` and writes `a/b` lands: the plan makes
+/// the directory `a` where the file was. One that removes the directory
+/// `d` and writes a file under it is held `unsupported` naming `d`.
+#[test]
+fn a_removed_file_makes_way_for_a_directory_and_a_removed_directory_takes_no_file() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    queue(&inbox, 1, patch(&inbox, heads[0], &[("d/f", b"f\n")], "d"));
+    let first = run(&v, &no_fetch());
+    assert!(landed(&first), "{first:?}");
+    let head: CommitId = git(v.dir(), &["rev-parse", "refs/heads/root"])
+        .parse()
+        .unwrap();
+    let name = |path: &str| TreeName::new(path).unwrap();
+    let file_a = layout::file_entry(&name("a")).unwrap();
+    let file_df = layout::file_entry(&name("d/f")).unwrap();
+    let dir_d = layout::dir_entry(&name("d"));
+    queue(
+        &inbox,
+        2,
+        patch_removing(&inbox, head, &[("a/b", b"b\n")], &[&file_a], "a to a/b"),
+    );
+    queue(
+        &inbox,
+        3,
+        patch_removing(
+            &inbox,
+            head,
+            &[("d/g", b"g\n")],
+            &[&dir_d, &file_df],
+            "under a removed d",
+        ),
+    );
+    let second = run(&v, &no_fetch());
+    assert_eq!(second.stopped, None, "{second:?}");
+    assert!(
+        matches!(second.verdicts[0], (_, Verdict::Landed { .. })),
+        "{second:?}"
+    );
+    assert_eq!(root_file(&v, "a/b").unwrap(), b"b\n");
+    assert_eq!(root_file(&v, "a"), None);
+    assert_eq!(
+        second.verdicts[1].1,
+        Verdict::Held {
+            reason: HoldReason::Unsupported,
+            paths: vec![name("d")],
+        }
+    );
+    assert_eq!(root_file(&v, "d/f").unwrap(), b"f\n");
+}
+
 /// A take that fails after its writer is attached leaves that writer for
 /// the next take (a fork's writer claim outlives its client); the
 /// producer then moves the patch's ref, and the next run ends the stale
@@ -560,8 +627,30 @@ fn a_moved_patch_ends_its_stale_fork_with_its_writer() {
         .run_patches(&integrator(), v.dir(), &no_fetch())
         .unwrap();
     assert!(landed(&run), "{run:?}");
+    // A fork's queue may still hold an entry the take worker lands after
+    // the run returns: the drain releases at the `Landed` that follows, as
+    // a launcher settles at each take (`Domains::observe_takes`). With the
+    // stale fork's writer left attached it never would.
+    let (heard, takes) = std::sync::mpsc::channel();
+    let heard = std::sync::Mutex::new(heard);
+    domains.observe_takes(std::sync::Arc::new(
+        move |event: agentfs_service::TakeEvent<'_>| {
+            if matches!(
+                event,
+                agentfs_service::TakeEvent::Landed | agentfs_service::TakeEvent::Failed
+            ) {
+                let _ = heard.lock().unwrap().send(());
+            }
+        },
+    ));
     assert_eq!(domains.unstage(&[]), agentfs_service::Unstaged::Draining);
-    assert!(domains.released());
+    // The bound only fails a drain that never releases: nothing waits on it.
+    while !domains.released() {
+        takes
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("no take released the drain");
+        domains.settle();
+    }
     drop(domains);
     assert_eq!(root_file(&v, "b").unwrap(), b"moved\n");
 }
