@@ -1,21 +1,19 @@
-//! Edges of `agentfs serve-git` and `agentfs patch apply` (beads agentfs-5sg, agentfs-g09): what hiding a ref does not hide, and
-//! the answer of a daemon from before the control socket's `apply` and
-//! `judge`.
+//! Edges of `agentfs serve-git` (beads agentfs-5sg, agentfs-g09): what
+//! hiding a ref does not hide, and the answer of a daemon from before the
+//! control socket's `judge`.
 //!
 //! The real binary serves a state area on 127.0.0.1 with `git
-//! http-backend` behind it; the real `git` and `agentfs patch` push to it.
-//! An old daemon is a fake control socket in the test that answers every
-//! request the way a daemon from before `apply` and `judge` does. Skipped,
-//! with a message, when `git` is not installed.
+//! http-backend` behind it; the real `git` pushes to it. An old daemon is a
+//! fake control socket in the test that answers every request the way a
+//! daemon from before `judge` does. Skipped, with a message, when `git` is
+//! not installed.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use agentfs_os::listening_socket::Listener;
 use git2::{Oid, Repository};
@@ -86,10 +84,6 @@ impl Setup {
 
     fn local(&self) -> Repository {
         Repository::open_bare(self.state().join("git")).unwrap()
-    }
-
-    fn read(&self, name: &str) -> String {
-        fs::read_to_string(self.tree().join(name)).unwrap()
     }
 
     fn hermetic(&self, cmd: &mut Command) {
@@ -210,33 +204,6 @@ impl Served {
     fn url(&self) -> String {
         format!("http://iac:iac-token@{}/", self.address)
     }
-
-    /// `POST /agentfs/apply` as `iac`: the status code and body.
-    fn apply(&self) -> (u16, String) {
-        let mut stream = TcpStream::connect(&self.address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
-            .unwrap();
-        write!(
-            stream,
-            "POST /agentfs/apply HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer \
-             iac-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            self.address
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let status = response
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| panic!("{response:?}"));
-        let body = response
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b.to_owned())
-            .unwrap_or_default();
-        (status, body)
-    }
 }
 
 impl Drop for Served {
@@ -246,7 +213,7 @@ impl Drop for Served {
     }
 }
 
-/// A daemon from before the control socket's `apply` and `judge`: it
+/// A daemon from before the control socket's `judge`: it
 /// listens on the volume's control socket and answers every request with
 /// the error its protocol parser gives an op it does not know. It does not
 /// hold the state-area lock, so a client's lock path runs to the end.
@@ -289,11 +256,9 @@ impl OldDaemon {
 }
 
 /// An old daemon's "unknown variant" answer to `judge` leaves the arrival
-/// to its next run, and to `apply` sends `agentfs patch apply` down its
-/// lock path, which lands the queue here (no lock is held). Without that
-/// fallback the command fails with the daemon's error.
+/// to its next run.
 #[test]
-fn patch_apply_falls_back_when_an_old_daemon_cannot_apply() {
+fn an_old_daemons_answer_leaves_the_arrival_to_its_next_run() {
     if !have_git() {
         return;
     }
@@ -307,36 +272,6 @@ fn patch_apply_falls_back_when_an_old_daemon_cannot_apply() {
         "{err}"
     );
     assert_eq!(daemon.asked(), ["judge"]);
-
-    let out = s.agentfs(&["patch", "apply"]);
-    assert!(
-        out.status.success(),
-        "{}{}",
-        text(&out.stdout),
-        text(&out.stderr)
-    );
-    assert_eq!(daemon.asked(), ["judge", "apply"], "the daemon was asked");
-    assert_eq!(s.read("a.txt"), "a1\n", "landed by the lock path");
-}
-
-/// `POST /agentfs/apply` against an old daemon runs `agentfs patch apply`,
-/// which falls back the same way and lands the queue: 200 with its run.
-#[test]
-fn serve_git_apply_falls_back_when_an_old_daemon_cannot_apply() {
-    if !have_git() {
-        return;
-    }
-    let s = Setup::new();
-    let daemon = OldDaemon::start(&s.state());
-    let served = s.serve();
-    s.submit(&served);
-    let (status, body) = served.apply();
-    assert_eq!(status, 200, "{body}");
-    let run: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
-    assert_eq!(run["ran"]["exit"], 0, "{body}");
-    // serve-git asked, then the `patch apply` it ran.
-    assert_eq!(daemon.asked(), ["judge", "apply", "apply"]);
-    assert_eq!(s.read("a.txt"), "a1\n", "{body}");
 }
 
 /// `transfer.hideRefs` hides ref names, not objects: protocol v2's

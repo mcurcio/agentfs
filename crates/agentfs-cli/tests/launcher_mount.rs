@@ -213,7 +213,7 @@ fn a_command_runs_in_the_mount() {
 
 /// (b) A remote and a patch source in the operator settings: the remote
 /// logged as mirrored with its failures only logged (`alarms`), the patch
-/// source as not built, and the view records anyway.
+/// source built (its failed fetch logged), and the view records anyway.
 #[test]
 #[ignore = "needs root and /dev/fuse: ci/fuse-tests.sh"]
 fn not_built_settings_are_logged_and_the_view_records() {
@@ -237,10 +237,10 @@ fn not_built_settings_are_logged_and_the_view_records() {
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(err.contains("not built: remote.o.url (alarms)"), "{err}");
-    assert!(
-        err.contains("not built: agentfs.patchremote (patches)"),
-        "{err}"
-    );
+    // The patch source is built: its fetch from the unreachable remote is
+    // logged and the boot goes on.
+    assert!(!err.contains("not built: agentfs.patchremote"), "{err}");
+    assert!(err.contains("tree PatchFetchFailed: remote=o"), "{err}");
     assert_eq!(v.history("c").as_deref(), Some("c\n"));
 }
 

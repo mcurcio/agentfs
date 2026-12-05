@@ -577,7 +577,7 @@ by the operator) and owns a branch and a ref namespace in it:
 | `refs/agentfs/<volume>/applied/<n>` | The patch commit applied as `<n>`; pushed before `inbox/<n>` is deleted on the remote |
 | `refs/agentfs/<volume>/status` | The queue's status for iac: a parentless commit with `status.json`, force-pushed |
 | `refs/agentfs/<volume>/held/<n>` | Local only, never pushed: marks a set-aside patch number so its inbox entry is not treated as stale |
-| `refs/agentfs/<volume>/approved/<n>` | Written by `agentfs patch approve` on the patch remote: names the tip of patch `n`, for the `approval` acceptance rule |
+| `refs/agentfs/<volume>/approved/<n>` | Written by a pusher with the `approve` right through `agentfs serve-git`: names the tip of patch `n`, for the `approval` acceptance rule |
 | `refs/agentfs/<volume>/change-line` | The checkpoints `agentfs checkpoint` cuts and the patches they merged; pushed in place of the branch to a remote with `agentfsPush = changeLine` |
 | `refs/agentfs/<volume>/diverged/<timestamp>` | A saved divergence |
 | `refs/agentfs/<volume>/accepted/<tip>` | A start-branch tip the operator accepted; created once, never moved |

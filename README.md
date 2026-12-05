@@ -104,7 +104,12 @@ On tree volumes (every launcher):
   never forced, a divergence reported and kept. Its commits hold agentfs's
   own layout (each file under `files/`), not a checkout of the files. A failed push is a stderr line, not yet an alarm
   ([remotes](docs/remotes.md#tree-volumes)).
-- **Said, never silent.** A patch source or other setting tree volumes
+- **A patch queue** landed in order at each start, before any view serves
+  the tree: each patch is landed like a fork's change, so infrastructure as
+  code changes a few files without overwriting what the workload changed,
+  and one that cannot land whole is held while the rest go on
+  ([patches](docs/patches.md)).
+- **Said, never silent.** A patch setting or other setting tree volumes
   do not build yet, and each remote's URL while its push alarms are not
   built, is logged at every boot and counted by the `agentfs.not_built` gauge
   ([operator settings](docs/trees.md#operator-settings)).
@@ -114,11 +119,8 @@ On the recording engine (recording state areas, run by hand):
 - **Any remote, several, or none.** Local paths, `file://`, `http(s)://`
   with a token file, and SSH with verified host keys; fast-forward only,
   never forced, a divergence saved and alarmed ([remotes](docs/remotes.md)).
-- **A patch queue** applied in order before anything sees the tree, so
-  infrastructure as code changes a few files without overwriting what the
-  workload changed ([patches](docs/patches.md)). Tree volumes apply no
-  patches yet: that is milestone M6
-  ([one engine](docs/target-architecture/future/one-engine.md)).
+- **A patch queue** of its own, served over git by `serve-git`
+  ([patches](docs/patches.md#recording-state-areas)).
 - **Recovery.** `agentfs restore` and `agentfs revert` on a stopped volume:
   a restore is one new commit, a revert a fork made at the commit it undoes,
   landed by the fork rules ([recovery](docs/runbooks/recovery-and-undo.md)).
@@ -248,8 +250,10 @@ flowchart LR
 6. A mirror per remote pushes what is built, in the background, under the
    volume's own prefix: created or fast-forwarded, never forced, never
    deleted ([remotes](docs/remotes.md#tree-volumes)).
+7. Queued patches land at each start, before any view is bound
+   ([patches](docs/patches.md)).
 
-Tree volumes apply no patches yet. Under the CSI
+Under the CSI
 driver each volume in use on a node has one `agentfs host`, and each pod's
 mount is a view it serves ([csi.md](docs/csi.md)). The full model:
 [docs/architecture.md](docs/architecture.md) and
@@ -283,7 +287,8 @@ passes its tests, and the Helm charts as `<version>-main.<run>`.
 | Tree views behind the sidecar, the Docker examples, the CLI and the CSI driver (`init`, `mount`, `host`, `fork end`): recording, directories, links, owners and modes, operator rules and the untracked area, forks, restart after a crash, the not-built alarm | Built, tested end to end in CI including a kind cluster and upstream Hermes |
 | On tree volumes: database groups (`agentfs.commit=fsync`, `agentfs.group=sqlite`): a SQLite database recorded whole at its commits, its forks landing it whole ([members and points](docs/trees.md#members-and-points)) | Built, tested in CI including a fork claim landing a database in its source on kind |
 | On tree volumes: a mirror per remote, pushing the volume's prefix and optionally the root's history on a branch ([remotes](docs/remotes.md#tree-volumes)) | Built, tested in CI (the Docker, kind and chart git server examples); a failed push is a stderr line, not yet an alarm |
-| On tree volumes: the patch queue, alarms for pushes, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
+| On tree volumes: the patch queue at each start, `patch submit`, `patch apply` and `patch status` ([patches](docs/patches.md)) | Built, tested in CI; landing approvals and serving the queue over git are not built |
+| On tree volumes: alarms for pushes, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
 | The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes | Built, tested in CI on kind (with upstream Hermes) and csi-sanity |
 | Under the CSI driver: deleting a volume, several pods on one claim, moving a volume, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
 | The recording engine (`serve-history`, `front`, `run` and the one-shot commands): push to any remote, the patch queue, recovery, Git LFS, databases, forked volumes | Built, on recording state areas; no launcher runs it. A recording-format CSI volume is never served ([moving](docs/runbooks/moving.md)) |

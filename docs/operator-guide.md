@@ -82,8 +82,8 @@ the backing tree is caught too.
 
 While it runs, the history service listens on
 `<state>/meta/control/agentfs.sock` (directory `0700`, socket `0600`; only
-root and the service's own user may connect) for `agentfs push` and the
-patch commands (section 9). It is removed
+root and the service's own user may connect) for `agentfs push`, `checkpoint` and the
+queue's judging on a push to `serve-git` (section 9). It is removed
 at shutdown; a stale one left by a crash is replaced at the next start.
 
 ## 3. How it runs
@@ -297,8 +297,7 @@ beyond `--push-grace`; commits still unpushed go out at the next start.
 
 One process uses a state area at a time. Every command that
 writes it takes an exclusive lock on `<state>/meta/lock` before opening
-the volume: `serve-history`, `run`, `record`, `flush`,
-`patch apply`, `fork create`, `fork finish` and `fork abandon`; and
+the volume: `serve-history`, `run`, `record`, `flush`, `fork create`, `fork finish` and `fork abandon`; and
 `push` when no daemon answers on the control socket. A front (`front`, or `record` with `--history-service`) takes
 none (section 16). A second one exits with status 75 and names the
 holder:
@@ -315,8 +314,8 @@ shows the holder:
 lock:      held by pid=4711 command=serve-history since=20261012T110302Z
 ```
 
-While a daemon runs, `agentfs push` and the patch commands `agentfs
-patch apply`, `judge` and `checkpoint` are not refused: they go to it over
+While a daemon runs, `agentfs push`, `checkpoint` and `serve-git`'s
+judging of an arrival are not refused: they go to it over
 its control socket. `push` asks `run` or `serve-history` to commit and push
 now (below). The kernel
 releases the lock when the holder dies, even after `kill -9`.
@@ -438,15 +437,14 @@ Runbooks, with the full procedures:
 - [start-branch-moved.md](runbooks/start-branch-moved.md): the old branch
   received commits after a move (`StartBranchMoved`).
 
-**Patches** ([patches](patches.md)) are the other way to change the tree from outside:
-producers queue them on the remote (`agentfs patch submit`), and the
-history service applies them, in order, after journal recovery and
+**Patches** ([patches](patches.md#recording-state-areas)) are the other way to change the tree from outside:
+producers push them to the remote's inbox, or to `agentfs serve-git`, and
+the history service applies them, in order, after journal recovery and
 before it listens, when no front runs. `agentfs status` shows a
-`patches:` line, `agentfs patch status` the whole queue, and `agentfs
-patch apply` applies it with the volume stopped. A patch that cannot be
-applied blocks the queue (`PatchBlocked`) without stopping the service.
-Tree volumes do not apply patches yet: a configured patch source is
-logged and alarmed as not built ([tree views](trees.md#operator-settings)). See [patches.md](patches.md).
+`patches:` line. A patch that cannot be applied blocks the queue
+(`PatchBlocked`) without stopping the service. The `patch` commands
+(`submit`, `apply`, `status`) work on tree volumes only
+([patches](patches.md)).
 
 ## 13. Large files (LFS)
 
@@ -609,7 +607,7 @@ whole, consistent groups instead.
   `Diverged`, `PushLimited`, `RemoteMisconfigured`, `PatchBlocked`,
   `PatchFetchFailed`, `PatchIgnored` (a stale or malformed inbox entry
   that is never applied), `PatchQueueDeferred` (a start that may have a
-  workload attached held the patch queue: [patch-queue.md](runbooks/patch-queue.md#10-patches-held-while-a-workload-may-be-attached)),
+  workload attached held the patch queue until a start with nothing attached),
   `ForkRefused`, `HistoryServiceUnavailable` and
   `IdentityFallback` (a pod's records committed with the service's own
   committer). `PathRefused`, `PatchFetchFailed`, `PatchIgnored`,
@@ -622,8 +620,7 @@ whole, consistent groups instead.
   after it that do not wait on it are applied. **`patches: blocked at N
   (<reason>)`**: the run stopped at N (a gap, unrecorded changes or a
   failure); the volume serves without it and the patches after it. Each
-  reason and its fix are in
-  [patch-queue.md](runbooks/patch-queue.md#4-a-patch-set-aside).
+  reason is in [patches](patches.md#recording-state-areas).
 - **`patches: the queue could not run`** at start (and `blocked at 0
   (failed)` in `agentfs status`): the patch phase failed as a whole, so no
   patch was applied; the message says why (the LFS cache, the backing

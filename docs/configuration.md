@@ -132,7 +132,9 @@ libgit2, which follows the includes, and:
   `agentfsMaxBlobSize`, `agentfsMaxPushSize`, `agentfsPush`,
   `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`: a
   mirrored remote is pushed to without them),
-  `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs`
+  `patches` (`agentfs.patchAccept` set to `approval` or `command`, every
+  other `agentfs.patch*` key but the two below, `agentfsPusher.*`: the queue
+  runs without them), `lfs`
   (`agentfs.lfsThreshold`, `lfs.*`, a remote's LFS keys) and `other` (every
   other key, a remote's `fetch`, `push` and `mirror` among them, but the
   keys below, which tree volumes build).
@@ -179,6 +181,9 @@ delaying a save, and gets one last push within `--push-grace` at a stop
 | `remote.<name>.agentfsKnownHosts` | absolute path | none | SSH only, and required there: the known_hosts file the host key is checked against |
 | `remote.<name>.proxy` | as `http.proxy`, or empty | `http.proxy` | This remote's HTTP proxy; empty: none ([Proxies](#proxies)) |
 | `http.proxy` | `http://host[:port]` or `host[:port]` | unset: no proxy | The proxy of every remote without its own `proxy` |
+| `agentfs.patchRemote` | a mirrored remote's name, or `none` | the only remote, when exactly one is mirrored; else none | Where each patch run fetches the volume's inbox from (`refs/agentfs/<volume>/v<major>/inbox/*`, into `<state>/inbox.git`; [patches](patches.md)). With none, the patches already in the inbox still run. A name that is no mirrored remote refuses the patch run (logged `tree PatchBlocked`); the volume serves anyway |
+| `agentfs.patchFetchTimeout` | duration, or `0`/`off` | `30s` | How long a boot's patch run (or `agentfs patch apply`) waits for the inbox fetch; on timeout or failure it logs `tree PatchFetchFailed` and runs what the inbox holds. `0` or `off` skips the fetch |
+| `agentfs.patchAccept` | `cleanMerge`, `approval` or `command` | `cleanMerge` | `cleanMerge` lands each patch the fork rules land. `approval` and `command` are not built: logged `not built: agentfs.patchaccept (patches)`, and a patch they would accept is held `not_judged`. Any other value refuses the patch run (logged `tree PatchBlocked`) |
 
 A mirrored remote holds the volume's refs under
 `refs/agentfs/<volume>/v<major>/` (`root`, collision refs, rows) and its
@@ -197,11 +202,11 @@ branch `agentfsRootBranch` names ([the layout](remotes.md#the-layout-on-a-remote
 | `agentfs.sweepInterval` | duration, at least `1s` | `30s` | How often the mount records files held open and retries failed records |
 | `agentfs.repackInterval` | duration, at least `1m`, or `0`/`off` | `1h` | How often the commit loop (`run`, `serve-history`) repacks the history with `git repack -d --geometric=2`, delta-compressing versions of files changed in place. Needs the `git` CLI; skipped when nothing is loose, and tried again a second later while a push runs; a failure raises `RepackFailed`. git runs with one thread and bounded windows, about 256 MiB, in a cleared environment; commits wait while it runs, and a stop kills it. `0` or `off` never repacks |
 | `agentfs.patchRemote` | remote name, or `none` | the only remote, when exactly one is configured; else none | Where the patch queue is fetched from at mount, and the only remote that gets the queue push (status ref, `applied/<n>`, deleted `inbox/<n>`). A name that is not a valid remote means none. With none, patches already in the local inbox still apply. A linked fork does not read this key: its queue is always on its fork remote, so `none` on a source (as `serve-git` needs) leaves its forks' queues on |
-| `agentfs.patchFetchTimeout` | duration, or `0`/`off` | `30s` | How long a mount (or `agentfs patch apply`) waits for the inbox fetch; on timeout or failure it raises `PatchFetchFailed` and applies what is already fetched. `0` or `off` skips the fetch |
-| `agentfs.patchAccept` | `cleanMerge`, `approval` or `command` | `cleanMerge` | The acceptance rule: whether a patch that merges cleanly onto the head may land. `cleanMerge` lands it. `approval` lands it once `refs/agentfs/<volume>/approved/<n>` on the patch remote names its tip (`agentfs patch approve N`); until then it is set aside, awaiting approval, and a replaced patch needs approving again. `command` runs `$GIT_DIR/hooks/patch-accept` without a shell, in an empty environment but `PATH`, with the candidate as JSON on stdin (schema 1: `volume`, `inbox`, `tip`, `base`, `head`, `merged_tree`, `commits`, `paths`, `barrier`): exit 0 lands it, 1 holds it as `refused` (its first line of stderr is the message), 75 sets it aside awaiting the hook; any other status, a signal, the timeout or a hook that cannot start leaves it not judged and raises `PatchRuleFailed`. A set-aside patch is judged again at every run. Any other value fails the volume (`BadChoice`) |
+| `agentfs.patchFetchTimeout` | duration, or `0`/`off` | `30s` | How long the history service's start waits for the inbox fetch; on timeout or failure it raises `PatchFetchFailed` and applies what is already fetched. `0` or `off` skips the fetch |
+| `agentfs.patchAccept` | `cleanMerge`, `approval` or `command` | `cleanMerge` | The acceptance rule: whether a patch that merges cleanly onto the head may land. `cleanMerge` lands it. `approval` lands it once `refs/agentfs/<volume>/approved/<n>` on the patch remote names its tip (pushed through `serve-git` by a pusher with `approve`); until then it is set aside, awaiting approval, and a replaced patch needs approving again. `command` runs `$GIT_DIR/hooks/patch-accept` without a shell, in an empty environment but `PATH`, with the candidate as JSON on stdin (schema 1: `volume`, `inbox`, `tip`, `base`, `head`, `merged_tree`, `commits`, `paths`, `barrier`): exit 0 lands it, 1 holds it as `refused` (its first line of stderr is the message), 75 sets it aside awaiting the hook; any other status, a signal, the timeout or a hook that cannot start leaves it not judged and raises `PatchRuleFailed`. A set-aside patch is judged again at every run. Any other value fails the volume (`BadChoice`) |
 | `agentfs.patchAcceptTimeout` | duration above zero | `60s` | How long the `patch-accept` hook may run; at the timeout its process group is killed and the patch is not judged. `0` is refused (`TooShort`) |
 | `agentfs.patchIntegrate` | `merge` or `rebase` | `merge` | How a patch is merged onto the branch head, by the `git` program. `merge` merges the patch's whole diff (`git merge-tree` against its base); `rebase` replays its commits one by one and holds it as a `conflict` at the first that conflicts. Either way it lands as one commit. Both use the merge drivers the operator's `$GIT_DIR/info/attributes` names: a built-in one (`merge=union`) or a `merge.<name>.driver` of the repository's config; the tree's `.gitattributes` never steer a merge. A configured driver whose program is not an executable file (looked up in a fixed `PATH`), or one that is killed or exits above 128, leaves the patch not judged (`merge driver <name>`) and raises `PatchRuleFailed` (rule `merge`); one that exits 1 to 128 is a conflict. The image ships `mergiraf` for a `merge.mergiraf.driver` (docs: its `--git` form). Any other value fails the volume (`BadChoice`) |
-| `agentfs.patchNotifyUrl` | an `http://` URL, or `https://` in a build with the `https` feature, with no user or password | unset: no webhook | Where every change of the patch queue's verdicts is POSTed ([patches](patches.md)): after each queue run (at mount or `agentfs patch apply`) and each judging under a daemon, one notice as `application/json` (schema 1: `schema`, `volume`, `branch`, `head`, `status`, `changes` of `inbox`, `patch`, `from`, `to`, `landed`, and `apply` when it answers an apply call: `{"kind":"landed","landed":[...]}` or `{"kind":"attached","message":...}`), with `Idempotency-Key: <volume>:<status commit>`, no redirects followed. A 2xx is delivered; anything else raises `NotifyFailed`, and the next queue run or apply sends the same changes again (at least once: dedupe on volume, inbox, patch and verdict). The `$GIT_DIR/hooks/patch-notify` hook, when it exists, gets the same notice on stdin, run without a shell in an empty environment but `PATH`; exit 0 is delivered. Under CSI a profile's config sets it. Another scheme, or a URL carrying userinfo (`user:token@`), fails the volume (`NotifyUrl`, the value echoed with its userinfo as `***`): the token goes in `agentfs.patchNotifyCredentialFile` |
+| `agentfs.patchNotifyUrl` | an `http://` URL, or `https://` in a build with the `https` feature, with no user or password | unset: no webhook | Where every change of the patch queue's verdicts is POSTed ([patches](patches.md)): after each queue run (at the history service's start) and each judging under a daemon, one notice as `application/json` (schema 1: `schema`, `volume`, `branch`, `head`, `status`, `changes` of `inbox`, `patch`, `from`, `to`, `landed`, and `apply` when it answers an apply call: `{"kind":"landed","landed":[...]}` or `{"kind":"attached","message":...}`), with `Idempotency-Key: <volume>:<status commit>`, no redirects followed. A 2xx is delivered; anything else raises `NotifyFailed`, and the next queue run or apply sends the same changes again (at least once: dedupe on volume, inbox, patch and verdict). The `$GIT_DIR/hooks/patch-notify` hook, when it exists, gets the same notice on stdin, run without a shell in an empty environment but `PATH`; exit 0 is delivered. Under CSI a profile's config sets it. Another scheme, or a URL carrying userinfo (`user:token@`), fails the volume (`NotifyUrl`, the value echoed with its userinfo as `***`): the token goes in `agentfs.patchNotifyCredentialFile` |
 | `agentfs.patchNotifyCredentialFile` | absolute path | unset: no `Authorization` header | A file whose contents (trimmed) the notify webhook sends as `Authorization: Bearer <token>`; read at each notice, and one that cannot be read fails that notice (`NotifyFailed`). A relative path fails the volume (`RelativePath`) |
 | `agentfs.patchNotifyTimeout` | duration above zero | `30s` | How long the `patch-notify` hook (its process group is then killed) and the notify webhook may take; past it the notice failed (`NotifyFailed`). `0` is refused (`TooShort`) |
 | `agentfs.lfsThreshold` | positive size | unset: no size rule | Content larger than this (strictly `>`) is stored as Git LFS instead of a git blob. Unset, only `agentfs.store=lfs` and `filter=lfs` in `info/attributes` select LFS. Setting it needs an LFS server for every remote (see [Git LFS](#git-lfs)) |
@@ -744,7 +749,7 @@ whole before git keeps anything:
 | Key | Type | Default | Meaning and validation |
 |---|---|---|---|
 | `tokenFile` | absolute path | none: required | A file whose contents, trimmed, are the pusher's token; read at each request, compared in constant time. An unreadable or empty file authenticates no one. Keep it outside the mount |
-| `right` | `offer`, `approve`, `barrier` or `integrator`; repeatable | none: fetch only | `offer`: create or replace `refs/agentfs/<volume>/inbox/<n>` with a tip that reads as a patch against the branch head (else the push is refused with the queue's reason, such as `parent_not_in_history`). `barrier`: offer a tip carrying `Agentfs-Barrier: yes`, or replace a barrier patch with any tip (with `offer`). `approve`: create or move `approved/<n>`. `integrator`: `POST /agentfs/apply`, which is `agentfs patch apply` (409 with the daemon's JSON reply while a daemon holds the volume; otherwise `{"ran":{"exit":N,"output":...}}`, 200 for exit 0, 422 for 1, 409 for 75). No right writes the branch, `applied/*` or the status, or deletes a ref |
+| `right` | `offer`, `approve`, `barrier` or `integrator`; repeatable | none: fetch only | `offer`: create or replace `refs/agentfs/<volume>/inbox/<n>` with a tip that reads as a patch against the branch head (else the push is refused with the queue's reason, such as `parent_not_in_history`). `barrier`: offer a tip carrying `Agentfs-Barrier: yes`, or replace a barrier patch with any tip (with `offer`). `approve`: create or move `approved/<n>`. `integrator`: accepted, and grants nothing: serve-git has no apply endpoint (the queue runs on tree volumes, at their boot or `agentfs patch apply`). No right writes the branch, `applied/*` or the status, or deletes a ref |
 
 ## Git LFS
 
@@ -784,7 +789,7 @@ at the next start of `serve-history` or `run`.
 Where each remote's objects go, in git-lfs's order (the first that is set
 wins):
 
-| Uploads (push) | Downloads (`lfs fetch`, a patch apply) |
+| Uploads (push) | Downloads (`lfs fetch`, the recording patch queue) |
 |---|---|
 | `lfs.pushurl` | |
 | `lfs.url` | `lfs.url` |
@@ -1018,8 +1023,12 @@ section. A subcommand with its own subcommands lists them after it.
   volume. `--force` is no flag of theirs (exit 2).
 - `checkpoint`: cut one commit on the change line
   ([patches](patches.md#checkpoints)).
-- `patch`: the patch queue ([patches](patches.md)), with `submit`,
-  `approve`, `apply` and `status`.
+- `patch`: a tree volume's patch queue ([patches](patches.md)), with
+  `submit` (in the producer's git repository: prints `queued <n>`; exit 1
+  refused), `apply` (the queue run on a stopped volume: exit 0 nothing held
+  and no stop, 1 a patch held or the run stopped, 75 while anything holds
+  the volume) and `status` (no lock). A recording state area is refused
+  (exit 1).
 - `lfs`: the LFS cache, with `fetch` and `prune`
   ([operator guide](operator-guide.md#13-large-files-lfs)).
 - `verify`: check every save history flagged unverified again with this
@@ -1038,7 +1047,7 @@ section. A subcommand with its own subcommands lists them after it.
 - `start`: for a volume started from another worktree's branch
   ([moving](runbooks/moving.md)), with `accept`, which accepts a tip of
   the start branch and clears the start-branch alarm. It takes no lock.
-`init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert` and `probe` are the tree engine's (`probe`
+`init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert`, `patch` and `probe` are the tree engine's (`probe`
 reads no state area). Every other command runs the recording engine and
 refuses a tree volume before it reads or writes
 anything: `` error: `agentfs push` runs on the recording engine only; <state>
@@ -1058,16 +1067,16 @@ variable). `agentfs <command> --help` prints them too.
 | Flag | Environment | Default | Commands |
 |---|---|---|---|
 | `--state DIR` | `AGENTFS_STATE` | `.` | all |
-| `--root DIR` | `AGENTFS_ROOT` | the current directory | all: the recording commands' only. Required by `record` and `serve-history`; used by `flush`, `checkpoint`, `run` and `patch apply` (and `serve-git`'s `POST /agentfs/apply`); must match the backing tree for `front`. `init`, `mount`, `host`, `fork end`, `verify`, `restore` and `revert` refuse it (exit 1): a tree volume has no backing tree |
-| `--wait-lock DURATION` | `AGENTFS_WAIT_LOCK` | `0s`: exit 75 at once | all: those that take the state-area lock wait this long for it; `lfs prune` waits this long for the LFS cache lock that patch applies and fetches hold. `init`, `mount`, `host`, `fork end`, `verify`, `restore` and `revert` refuse a nonzero one (exit 1): a busy tree volume exits 75 at once |
+| `--root DIR` | `AGENTFS_ROOT` | the current directory | all: the recording commands' only. Required by `record` and `serve-history`; used by `flush`, `checkpoint` and `run`; must match the backing tree for `front`. `init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert` and `patch` refuse it (exit 1): a tree volume has no backing tree |
+| `--wait-lock DURATION` | `AGENTFS_WAIT_LOCK` | `0s`: exit 75 at once | all: those that take the state-area lock wait this long for it; `lfs prune` waits this long for the LFS cache lock that fetches hold. `init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert` and `patch` refuse a nonzero one (exit 1): a busy tree volume exits 75 at once |
 
 **Pod flags**, which name where the volume is mounted (see [recording](recording.md)). They fill the identity
 templates' variables, the commit trailers and the telemetry resource:
 
 | Flag | Environment | Default | Commands |
 |---|---|---|---|
-| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME`, `--replica NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE`, `AGENTFS_REPLICA` | empty; `--pod-uid` defaults to the replica, and `--replica` (the committer's `{replica}`) to the pod name, else the host name | `front`, `run`, `record`, `flush`, `push`, `checkpoint`, `serve-history`, `serve-git` (passed to its hooks and `patch apply` as the variables), `patch apply`, `fork finish`, `status` (accepted and ignored) |
-| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE` | empty: absent from the commits. Each is 1 to 253 bytes of printable ASCII with no whitespace | `init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert`: the pod context of a tree volume's commits, as `Agentfs-Namespace`, `Agentfs-Pod`, `Agentfs-Pod-Uid` and `Agentfs-Node` ([trees](trees.md#volume-identity-and-trailers)); `verify`'s names the committer of its verdicts' notes commits. `mount`'s are its views' writers' and its own syncs', and its telemetry resource's (the replica is the pod name, else the host name); `init`'s are the Root commit's; `host`'s are its own events' and its telemetry resource's, while each view's writer carries the pod context its open request names; `restore`'s and `revert`'s are their integrator's client's |
+| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME`, `--replica NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE`, `AGENTFS_REPLICA` | empty; `--pod-uid` defaults to the replica, and `--replica` (the committer's `{replica}`) to the pod name, else the host name | `front`, `run`, `record`, `flush`, `push`, `checkpoint`, `serve-history`, `serve-git` (passed to its hooks as the variables), `fork finish`, `status` (accepted and ignored) |
+| `--namespace NAME`, `--pod NAME`, `--pod-uid UID`, `--node NAME` | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE` | empty: absent from the commits. Each is 1 to 253 bytes of printable ASCII with no whitespace | `init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert`, `patch apply`: the pod context of a tree volume's commits, as `Agentfs-Namespace`, `Agentfs-Pod`, `Agentfs-Pod-Uid` and `Agentfs-Node` ([trees](trees.md#volume-identity-and-trailers)); `verify`'s names the committer of its verdicts' notes commits. `mount`'s are its views' writers' and its own syncs', and its telemetry resource's (the replica is the pod name, else the host name); `init`'s are the Root commit's; `host`'s are its own events' and its telemetry resource's, while each view's writer carries the pod context its open request names; `restore`'s, `revert`'s and `patch apply`'s are their integrator's client's |
 
 **Tree volume flags** (`init`, `mount`, `host`, `fork end`, `restore`, `revert`; see [trees](trees.md)):
 
@@ -1088,7 +1097,7 @@ templates' variables, the commit trailers and the telemetry resource:
 | `--on-stale-mount refuse\|hold\|recover` | `AGENTFS_ON_STALE_MOUNT` | `refuse` | `mount`: when a view's mount point is an agentfs mount whose daemon died, `refuse` exits 1 naming the fix, `hold` mounts nothing and takes no lock, waits for SIGTERM, detaches every stale layer and exits 1, `recover` stacks each view over its stale mount of this volume (needs `CAP_SYS_ADMIN`; a stale mount of another volume exits 1) ([trees](trees.md#restarting-after-a-crash)) |
 | `--seal-mountpoint` | `AGENTFS_SEAL_MOUNTPOINT` | off | `mount`: before mounting, make each bare mount point root's with mode 0000, so a non-root workload that reaches it while no view is mounted (a `subPath` bound while a sidecar restarts) gets `EACCES` instead of writing unrecorded; needs root |
 
-`init`, `mount`, `host`, `fork end`, `verify`, `restore` and `revert` accept the global `--state` and its
+`init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert` and `patch` accept the global `--state` and its
 environment equivalent. They refuse `--root` (and `AGENTFS_ROOT`) and a
 nonzero `--wait-lock`, exit 1, so an old manifest fails loudly; a busy
 volume exits 75 at once. `mount ROOT [FLAGS] -- COMMAND [ARG]...` runs
@@ -1100,8 +1109,7 @@ working directory, which is the caller's, not the view's
 
 | Flag | Environment | Default | Commands |
 |---|---|---|---|
-| `--volume NAME` | `AGENTFS_VOLUME` | none: required | `patch submit`, `patch approve`: the volume the patch is for |
-| `--branch NAME` | | `agentfs/<volume>` | `patch submit`: the volume's branch |
+| `--volume NAME` | `AGENTFS_VOLUME` | none: required | `patch submit`: the tree volume the patch is for |
 | `--passthrough auto\|on\|off` | `AGENTFS_PASSTHROUGH` | `auto` | `front`: kernel passthrough for files opened read-only; files opened for writing always go through the daemon (see [library/filesystem](library/filesystem.md)) |
 | `--threads N` | `AGENTFS_THREADS` | CPUs, 2 to 16 | `front` |
 | `--unmount-grace DURATION` | | `10s` | `front`: how long shutdown waits for the session to end |
@@ -1121,20 +1129,17 @@ working directory, which is the caller's, not the view's
 | `--dry-run` | | | `restore`, `revert`: open the stopped volume (exit 75 while it is held), print the plan and record nothing; a revert's cannot say whether it would land; `lfs fetch`: report the objects (and bytes) missing from the cache, contacting no server; `lfs prune`: report what would be deleted, deleting nothing |
 | `--older-than DURATION` | | every object | `lfs prune`: keep objects cached less than DURATION ago |
 | `--all` | | the branch head | `lfs fetch`: every object any commit on the branch references, instead of the head's (or the revisions given) |
-| `--no-fetch` | | | `patch apply`: apply (or, under a running daemon, judge) what is already fetched, without contacting the patch remote |
-| `--json` | | | `patch status`: the status document and the local cache as JSON |
-| `--remote NAME\|URL` | | `origin` | `patch submit`, `patch approve`: the remote the volume pushes to |
-| `--repo DIR` | | `.` | `patch submit`, `patch approve`: the producer's git repository |
-| `--put PATH=FILE` (repeatable) | | | `patch submit`: write PATH with FILE's content, in a patch built on the remote branch head |
-| `--delete PATH` (repeatable) | | | `patch submit`: remove PATH, in a built patch |
-| `-m`, `--message TEXT` | | empty; `checkpoint`: `checkpoint` | `patch submit`: the built patch's commit message; `checkpoint`: the checkpoint's message (its author is the caller, its committer the replica) |
-| `--author 'NAME <EMAIL>'` | | git's user | `patch submit`: the built patch's author |
-| `--replace N` | | | `patch submit`: replace queued patch N (it must still be what was listed) |
+| `--no-fetch` | | | `patch apply`: run what the inbox already holds, without contacting the patch remote |
+| `--json` | | | `patch status`: the Patches row and the queue's counts (`queued`, `held`, `blocked`) as JSON |
+| `--remote NAME\|URL` | | `origin` | `patch submit`: the remote the volume pushes to, where its published root is read and the patch is queued |
+| `--on REV` | | the root's head as the remote holds it (`refs/agentfs/<volume>/v<major>/root`) | `patch submit`: the commit the patch is built on, a commit on the root's line |
+| `--repo DIR` | | `.` | `patch submit`: the producer's git repository |
+| `--put PATH=FILE` (repeatable) | | | `patch submit`: write PATH with FILE's content (a link as a link, the owner's execute bit kept), in the volume's layout |
+| `--delete PATH` (repeatable) | | | `patch submit`: remove the file or link PATH; refused when the base has none there |
+| `-m`, `--message TEXT` | | `patch submit`: `agentfs patch`; `checkpoint`: `checkpoint` | `patch submit`: the built patch's commit message (its author is git's user); `checkpoint`: the checkpoint's message (its author is the caller, its committer the replica) |
+| `--replace N` | | | `patch submit`: replace queued patch N, leased on the tip the remote lists |
 | `--skip N` | | | `patch submit`: replace queued patch N with an empty patch, so the queue moves on |
-| `--depth N` | | full history | `patch submit`: fetch only this many commits (shallow producers) |
-| `--attempts N` | | `10` | `patch submit`: inbox numbers to try when other submitters race |
-| `--barrier` | | off | `patch submit`: make the patch a barrier: while it is set aside, every later patch of the volume waits behind it (see [patches](patches.md)). A built or `--skip` patch gets the trailer `Agentfs-Barrier: yes`; a given COMMIT must already carry it in its last message paragraph, else it is refused |
-| `--patch OID` | | the tip listed | `patch approve`: the tip you mean, a full commit id; refused when the queued patch N is now another commit |
+| `--barrier` | | off | `patch submit`: make the patch a barrier: while it is held, every later patch of the volume waits behind it (see [patches](patches.md)); the commit gets the trailer `Agentfs-Barrier: yes` |
 | `--source-state DIR` | | none: required | `fork create`: the source volume's state area, read without its lock; its settings must be in included files, which the fork includes too |
 | `--name NAME` | | the source's name | `fork create`: the fork's name before its random suffix (`<name>-<8 hex digits>`) |
 | `--link linked\|unlinked` | | `linked` | `fork create`: whether the fork delivers back to its source (`agentfs.fork.link`, fixed at create); `unlinked` makes an independent fork, which `fork finish` refuses and which has no `fork status` |
@@ -1202,7 +1207,7 @@ equivalents above; a flag given on the command line wins.
 | `AGENTFS_ROOT` | `--root` | the recording commands; `init`, `mount`, `host` and `fork end` refuse it |
 | `AGENTFS_WAIT_LOCK` | `--wait-lock` | all commands |
 | `AGENTFS_NAMESPACE`, `AGENTFS_POD`, `AGENTFS_POD_UID`, `AGENTFS_NODE`, `AGENTFS_REPLICA` | `--namespace`, `--pod`, `--pod-uid`, `--node`, `--replica` | the commands with pod flags, `init`, `mount`, `host` and `fork end` among them (not `--replica`) |
-| `AGENTFS_VOLUME` | `--volume` | `init`, `mount`, `host`, `patch submit`, `patch approve` |
+| `AGENTFS_VOLUME` | `--volume` | `init`, `mount`, `host`, `patch submit` |
 | `AGENTFS_OWNER` | `--owner` | `init` |
 | `AGENTFS_PASSTHROUGH` | `--passthrough` | `front` |
 | `AGENTFS_THREADS` | `--threads` | `front` |

@@ -1,15 +1,12 @@
 //! End-to-end tests of `agentfs fork` against
 //! `file://` bare remotes, no FUSE: init, record, fork create, record in
-//! the fork, fork finish, then the change submitted twice with
-//! `agentfs patch submit` (which drives the real `git`) and applied once;
-//! refused and abandoned forks, settings that fail closed, finished forks
+//! the fork, fork finish; refused and abandoned forks, settings that fail closed, finished forks
 //! read-only, `fork status` and `fork list`.
 //!
 //! The git-driven parts are skipped, with a message, when `git` is not
 //! installed. The CI `test` job runs them against the runner's git.
 
 use std::fs;
-use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -22,31 +19,6 @@ use crate::fork_setup;
 use fork_setup::{Setup, have_git, text};
 
 impl Setup {
-    /// On the source's first-parent history, the commits applying patch
-    /// commit `oid`: (applied, duplicate markers).
-    fn patch_commits(&self, oid: &str) -> (usize, usize) {
-        let repo = Repository::open_bare(self.path("state/git")).unwrap();
-        let mut walk = repo.revwalk().unwrap();
-        walk.push(self.source_head()).unwrap();
-        walk.simplify_first_parent().unwrap();
-        let line = format!("Agentfs-Patch: {oid}\n");
-        let messages: Vec<String> = walk
-            .map(|o| {
-                repo.find_commit(o.unwrap())
-                    .unwrap()
-                    .message()
-                    .unwrap()
-                    .to_owned()
-            })
-            .filter(|m| m.contains(&line))
-            .collect();
-        let duplicates = messages
-            .iter()
-            .filter(|m| m.starts_with("duplicate of patch "))
-            .count();
-        (messages.len() - duplicates, duplicates)
-    }
-
     /// `fork create` of the source into `state` and `tree`; returns the
     /// fork's name.
     fn create_fork_in(&self, state: &str, tree: &str) -> String {
@@ -62,15 +34,6 @@ impl Setup {
     fn own_config(&self, state: &str, key: &str) -> Option<String> {
         let path = self.path(state).join("git/config");
         git2::Config::open(&path).unwrap().get_string(key).ok()
-    }
-
-    fn submit_command(&self, producer: &Path, commit: &str) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentfs"));
-        cmd.args(["patch", "submit", commit, "--volume", "src", "--repo"])
-            .arg(producer)
-            .args(["--attempts", "20"]);
-        self.hermetic(&mut cmd);
-        cmd
     }
 }
 
@@ -115,10 +78,9 @@ fn a_source_never_pushes_to_its_fork_remote() {
 
 /// A11: exit statuses of `fork finish`: 75 while the state area is held,
 /// 1 at --timeout with the remote unreachable, 0 once published, with the
-/// same record each time. A10: the change, submitted twice at once,
-/// applies once.
+/// same record each time.
 #[test]
-fn finish_publishes_to_the_patch_remote_and_the_change_applies_once() {
+fn finish_publishes_to_the_patch_remote() {
     let s = Setup::new(false);
     s.record("state", "tree", "a.txt", "a\n");
     s.ok("state", "tree", &["push"]);
@@ -146,112 +108,14 @@ fn finish_publishes_to_the_patch_remote_and_the_change_applies_once() {
     let out = s.ok("fork", "fork-tree", &["fork", "finish"]);
     assert_eq!(out.lines().next().unwrap(), first);
     assert!(out.contains("published to origin"), "{out}");
-    let change = s
-        .remote_ref("origin.git", &format!("refs/agentfs/{fork}/change"))
-        .unwrap();
+    assert!(
+        s.remote_ref("origin.git", &format!("refs/agentfs/{fork}/change"))
+            .is_some()
+    );
     // The source's branch is not moved by the fork.
     assert_eq!(
         s.remote_ref("origin.git", "refs/heads/agentfs/src"),
         Some(s.source_head())
-    );
-
-    if !have_git() {
-        return;
-    }
-    // A receiver fetches the change and submits it, twice at once.
-    let producer = s.path("producer");
-    let mut clone = Command::new("git");
-    clone
-        .args(["clone", "--quiet", &s.url("origin.git")])
-        .arg(&producer);
-    s.hermetic(&mut clone);
-    let out = clone.output().unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let spec = format!("refs/agentfs/{fork}/change:refs/heads/change");
-    let out = s.git(&producer, &["fetch", "--quiet", "origin", &spec]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let oid = change.to_string();
-    let handles: Vec<_> = (0..2)
-        .map(|_| {
-            let mut cmd = s.submit_command(&producer, &oid);
-            std::thread::spawn(move || cmd.output().unwrap())
-        })
-        .collect();
-    // Each queues it, or is refused early if the other's push landed
-    // before its listing (B7); never anything else.
-    let mut queued = 0;
-    for h in handles {
-        let out = h.join().unwrap();
-        if out.status.success() {
-            queued += 1;
-        } else {
-            assert!(
-                text(&out.stderr).contains("a change lands at most once"),
-                "{}",
-                text(&out.stderr)
-            );
-        }
-    }
-    assert!(queued >= 1, "neither submit queued the change");
-    // Two submitters of one commit at once may share an inbox number: the
-    // second push finds the ref already at that commit.
-    s.ok("state", "tree", &["patch", "apply"]);
-    assert_eq!(
-        fs::read_to_string(s.path("tree/b.txt")).unwrap(),
-        "from the fork\n"
-    );
-    let (applied, duplicates) = s.patch_commits(&oid);
-    assert_eq!(applied, 1, "one commit applies the change");
-    // B7: the same change submitted again is refused early, queued or
-    // applied, and pushes nothing.
-    let before = s.refs("origin.git");
-    let out = s.submit_command(&producer, &oid).output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stderr).contains("a change lands at most once"),
-        "{}",
-        text(&out.stderr)
-    );
-    assert_eq!(s.refs("origin.git"), before, "the refused submit pushed");
-    s.ok("state", "tree", &["push"]);
-    let before = s.refs("origin.git");
-    let out = s.submit_command(&producer, &oid).output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stderr).contains("applied as Some("),
-        "{}",
-        text(&out.stderr)
-    );
-    assert_eq!(s.refs("origin.git"), before, "the refused submit pushed");
-    // The workload reverts the file; the same change queued again by a
-    // producer that passed the early check (plain git here) is a
-    // duplicate, and the file stays reverted.
-    s.record("state", "tree", "b.txt", "reverted\n");
-    let next = s
-        .refs("origin.git")
-        .iter()
-        .filter_map(|(name, _)| {
-            name.strip_prefix("refs/agentfs/src/applied/")
-                .or_else(|| name.strip_prefix("refs/agentfs/src/inbox/"))
-                .and_then(|n| n.parse::<u64>().ok())
-        })
-        .max()
-        .unwrap()
-        + 1;
-    let spec = format!("{oid}:refs/agentfs/src/inbox/{next:010}");
-    let out = s.git(&producer, &["push", "--quiet", "origin", &spec]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    s.ok("state", "tree", &["patch", "apply"]);
-    let (applied, more) = s.patch_commits(&oid);
-    assert_eq!(applied, 1, "still one commit applies it");
-    assert_eq!(
-        more,
-        duplicates + 1,
-        "the resubmission is a duplicate marker"
-    );
-    assert_eq!(
-        fs::read_to_string(s.path("tree/b.txt")).unwrap(),
-        "reverted\n"
     );
 }
 
@@ -479,7 +343,7 @@ fn a_finished_fork_is_read_only() {
         assert!(text_status.contains(line), "{line}: {text_status}");
     }
     fs::write(s.path("fork-tree/c.txt"), "c\n").unwrap();
-    for args in [vec!["record", "c.txt"], vec!["run"], vec!["patch", "apply"]] {
+    for args in [vec!["record", "c.txt"], vec!["run"]] {
         let out = s.agentfs("fork", "fork-tree", &args);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr_of(&out));
         assert!(

@@ -490,7 +490,7 @@ and `restore` and `revert` refuse a recording state area, naming the
 | `restore` | Writes a path, or `.` for the whole tree, back as a commit holds it, at the root's head of a stopped tree volume, as one commit ([recovery runbook](../runbooks/recovery-and-undo.md)) |
 | `revert` | Undoes a commit's changes on a stopped tree volume: a fork made at the commit, landed by the fork rules ([recovery runbook](../runbooks/recovery-and-undo.md)) |
 | `checkpoint` | Recording engine. Cuts a checkpoint on the change line |
-| `patch` | Recording engine. The patch queue |
+| `patch` | The patch queue of a tree volume ([patches](../patches.md)) |
 | `lfs` | Recording engine. The local LFS object cache |
 | `fork` | Recording engine: forked volumes. `fork end` ends a tree volume's keyed fork |
 | `start` | Recording engine. A volume started from another branch |
@@ -499,13 +499,13 @@ Nested commands:
 
 | Group | Commands |
 |---|---|
-| `patch` | `submit` (the producer's side, in its own git repository), `approve`, `apply`, `status` |
+| `patch` | `submit` (the producer's side, in its own git repository), `apply`, `status` |
 | `lfs` | `fetch`, `prune` |
 | `fork` | `create`, `finish`, `status`, `abandon`, `list`, `deliver`; `end` (tree volumes) |
 | `start` | `accept` |
 | `serve-git` | `admit` and `arrived`, the git hooks, hidden from help |
 
-A finished fork is read-only: `run`, `record` and `patch apply` refuse it; its
+A finished fork is read-only: `run` and `record` refuse it; its
 front mounts read-only.
 
 Details worth knowing before you script them:
@@ -523,12 +523,24 @@ Details worth knowing before you script them:
   failed, lost or undecided; 75 while anything holds the volume. `mount` and
   `host` finish what a kill left of either before they bind any view
   (`tree IntegrationFailed: <error>` when that fails; the boot goes on).
-- `patch apply` with nothing running fetches and applies the queue under the
-  lock. With a daemon running it asks the daemon, which judges without landing
-  and says so (exit 75, "workload attached; lands at next mount").
+- `mount` and `host` then run the patch queue
+  ([service](service.md#the-patch-queue)), still before any view: each
+  held patch is a `tree PatchHeld` line, a stop a `tree PatchBlocked` line,
+  and a run that cannot start `tree PatchBlocked: the queue did not run:
+  <error>`; the boot goes on, and the run's counts are what the patch
+  gauges read. Each `merge=` line of the operator's `info/attributes` is
+  logged as not built.
+- `patch apply [--no-fetch]` runs the queue on a stopped tree volume
+  (`Domains::open`, as the launcher `integrator`) and prints one line per
+  fetched patch, verdict, stop and the counts. Exit 0; 1 when this run held
+  a patch or stopped; 75 while anything holds the volume. `patch status
+  [--json]` reads the queue with no lock (`queue_status`). `patch submit`
+  drives the producer's `git` ([submitting](../patches.md#submitting)).
+  The recording engine's queue, which `serve-history` and `serve-git` still
+  run, is in `recording_patches.rs`.
 - `lfs fetch` takes no state-area lock, holds the cache lock shared, and exits
   1 unless every object is cached afterwards. `lfs prune` takes the cache lock
-  exclusive and exits 75 while patch applies or fetches hold it.
+  exclusive and exits 75 while a queue run or a fetch holds it.
 - `fork finish` exits 0 when published, 1 when pending at the timeout or
   refused, 75 when busy. `fork status` reads state with no lock and no
   network. `fork list` reads published changes on a fork remote from a
@@ -538,12 +550,12 @@ Details worth knowing before you script them:
 
 ### The state-area lock and exit codes
 
-`run`, `serve-history`, `record`, `flush`, `patch apply`, `fork create`, `fork
+`run`, `serve-history`, `record`, `flush`, `fork create`, `fork
 finish` and `fork abandon` take the state-area lock. They exit **75**
 (`EX_TEMPFAIL`) while another process holds it, unless `--wait-lock DURATION`
 (`AGENTFS_WAIT_LOCK`) says to wait. `push` takes it only in direct mode, with
 no daemon answering. Fronts take no lock. `init`, `mount`, `fork end`,
-`restore` and `revert` hold a tree volume's own lock (`actor.lock`) and exit
+`restore`, `revert` and `patch apply` hold a tree volume's own lock (`actor.lock`) and exit
 75 at once while another process holds it; they refuse `--wait-lock`.
 
 | Code | Meaning |

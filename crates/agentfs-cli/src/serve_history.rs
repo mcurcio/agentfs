@@ -34,7 +34,7 @@ use agentfs_core::volume::StateDir;
 
 use crate::daemon::Daemon;
 use crate::{
-    Pod, Session, describe_wake, list, misconfigured, patch_cmd, push_now, start_control,
+    Pod, Session, describe_wake, list, misconfigured, push_now, recording_patches, start_control,
     stop_control_within, stop_service,
 };
 
@@ -96,7 +96,7 @@ pub(crate) fn serve(
     } else {
         None
     };
-    patch_cmd::queue_at_start(
+    recording_patches::queue_at_start(
         state,
         &settings,
         &recorder,
@@ -108,7 +108,7 @@ pub(crate) fn serve(
     );
     let pushers = push::open_all(state, &settings, events.clone(), session.telemetry())?;
     let names: Vec<String> = pushers.iter().map(|p| p.name().to_owned()).collect();
-    let applier = patch_cmd::Applier::new(&committer, events.clone(), session.telemetry());
+    let applier = recording_patches::Applier::new(&committer, events.clone(), session.telemetry());
     let service = Service::start(committer, pushers, events).context("starting the service")?;
     let server =
         match HistoryServer::start(&address, recorder, state, &settings, session.telemetry()) {

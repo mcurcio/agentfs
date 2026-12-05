@@ -5,7 +5,7 @@ engine ([docs/trees.md](../../../docs/trees.md)):
 
 | File | Becomes | What it does |
 |---|---|---|
-| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: a remote the volume pushes to (its root also as `main`), its failures logged, and a patch source, logged as not built at every boot until the patch queue is built |
+| [`config`](config) | the ConfigMap key `config`, included by `agentfs init --include` | the operator settings: a remote the volume pushes to (its root also as `main`), its failures logged, and the patch source each boot runs the patch queue from |
 | [`exclude`](exclude) | `<state>/history.git/info/exclude` | nothing: comments only, so that it replaces the sidecar's default `exclude`, whose `*.log` and `tmp/` would leave Hermes' logs out |
 | [`attributes`](attributes) | `<state>/history.git/info/attributes` | `agentfs.commit=fsync agentfs.group=sqlite` on the SQLite databases (`*.db`, `*.sqlite`, `*.sqlite3` and their `-wal`, `-journal`, `-mj*` and `-shm` files): each is a [database group](../../../docs/trees.md#members-and-points), recorded whole at its commits, and its `-shm`, which SQLite rebuilds, never; `binary` on `checkpoints/**`, Hermes' checkpoints (bare git repositories), so each of their files is kept whole, never merged by lines |
 

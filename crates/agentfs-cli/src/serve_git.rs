@@ -10,8 +10,7 @@
 //!   (`tiny_http`). Only the smart endpoints are served
 //!   (`GET /info/refs?service=...`, `POST /git-upload-pack`, `POST
 //!   /git-receive-pack`), never dumb HTTP, which would hand out every
-//!   object. Every pusher speaks plain git: `agentfs patch submit` and
-//!   `patch approve` work against its URL unchanged.
+//!   object. Every pusher speaks plain git.
 //! - **The patch source.** It refuses to start while
 //!   `agentfs.patchRemote` names a remote: the queue's fetch would prune
 //!   what pushers wrote. It never takes the state-area lock; git writes
@@ -43,9 +42,6 @@
 //!   live landing yet"). Through a running daemon's control socket
 //!   (`judge`), else under the state-area lock taken without waiting; when
 //!   another command holds the lock, that command's own run judges.
-//! - **Integrator.** `POST /agentfs/apply`, for a pusher with the
-//!   `integrator` right, is `agentfs patch apply`: a running daemon judges
-//!   and answers 409 with its reply; otherwise `agentfs patch apply` runs.
 //!
 //! Costs: plain HTTP only (TLS belongs to a fronting proxy), one volume per
 //! process, no SSH transport. Request bodies are spooled to a file under
@@ -56,28 +52,27 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use git2::Repository;
-use serde::Serialize;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use agentfs_core::config::Settings;
 use agentfs_core::identity::IdentityRenderer;
 use agentfs_core::lock::{LockError, StateLock};
-use agentfs_core::patch::admit::{self, Pusher, RefUpdate, Right};
+use agentfs_core::patch::admit::{self, Pusher, RefUpdate};
 use agentfs_core::patch::{Verdict, applied_prefix, approved_prefix, inbox_prefix, status_ref};
 use agentfs_core::volume::StateDir;
 use agentfs_git::git_cli;
 
 use crate::control::{self, ClientError, Reply, Request};
 use crate::daemon::Daemon;
-use crate::patch_cmd::{self, Applier};
-use crate::{EXIT_LOCKED, Pod, Session};
+use crate::recording_patches::{self, Applier};
+use crate::{Pod, Session};
 
 /// How long a stopping `serve-git` waits for requests in progress.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -94,11 +89,9 @@ struct Backend {
     git_dir: PathBuf,
     /// The state area, absolute.
     state: StateDir,
-    root: Option<PathBuf>,
-    exe: PathBuf,
     /// `-c` settings for `git http-backend`.
     config: Vec<String>,
-    /// Passed to git, and so to the hooks and `patch apply`.
+    /// Passed to git, and so to the hooks.
     env: Vec<(String, String)>,
     spooled: AtomicU64,
 }
@@ -108,7 +101,6 @@ struct Backend {
 /// progress.
 pub(crate) fn serve(
     state: &StateDir,
-    root: Option<&Path>,
     listen: &str,
     pod: &Pod,
     shutdown_grace: Duration,
@@ -148,8 +140,6 @@ pub(crate) fn serve(
         git_dir: state.git(),
         config: git_config(&settings.volume, &settings.branch_ref, &hooks),
         env: child_env(pod),
-        root: root.map(Path::to_path_buf),
-        exe: std::env::current_exe().context("finding the agentfs binary")?,
         state,
         spooled: AtomicU64::new(0),
     });
@@ -244,8 +234,8 @@ fn git_config(volume: &str, branch_ref: &str, hooks: &Path) -> Vec<String> {
     config
 }
 
-/// The pod's flags as environment variables, so the hooks and `patch
-/// apply` see the same pod; and the telemetry variables, so they export
+/// The pod's flags as environment variables, so the hooks see the same
+/// pod; and the telemetry variables, so they export
 /// where this process does.
 fn child_env(pod: &Pod) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = [
@@ -362,21 +352,6 @@ fn handle(backend: &Backend, request: tiny_http::Request) {
         (Method::Post, "/git-upload-pack" | "/git-receive-pack") => {
             cgi(backend, request, pusher, path, query)
         }
-        (Method::Post, "/agentfs/apply") if pusher.rights.contains(&Right::Integrator) => {
-            let (status, body) = apply(backend);
-            request.respond(
-                Response::from_data(body)
-                    .with_status_code(status)
-                    .with_header(content_type("application/json")),
-            )
-        }
-        (Method::Post, "/agentfs/apply") => request.respond(plain(
-            403,
-            format!(
-                "{} may not apply the queue (Integrator right needed)",
-                pusher.name
-            ),
-        )),
         _ => request.respond(plain(404, "not found")),
     };
     if let Err(e) = result {
@@ -548,61 +523,6 @@ fn read_cgi_head(reader: &mut impl BufRead) -> io::Result<CgiHead> {
     }
 }
 
-/// What `POST /agentfs/apply` answers when `patch apply` ran.
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ApplyRun {
-    /// `agentfs patch apply`'s exit status and what it printed.
-    Ran { exit: i32, output: String },
-}
-
-/// `POST /agentfs/apply`: `agentfs patch apply` (a running daemon first).
-/// Its status and JSON body: a daemon's reply (409 when attached), or the
-/// command's run (200 exit 0, 422 exit 1, 409 exit 75, else 500).
-fn apply(backend: &Backend) -> (u16, Vec<u8>) {
-    let json = |reply: &Reply| serde_json::to_vec(reply).unwrap_or_default();
-    match control::call(&backend.state.control_dir(), &Request::apply(true)) {
-        Ok(reply @ (Reply::Attached { .. } | Reply::Busy(_))) => return (409, json(&reply)),
-        // A daemon from before `apply`: the command's lock path refuses.
-        Ok(Reply::Error(m)) if m.contains("unknown variant") => {}
-        Ok(reply) => return (500, json(&reply)),
-        Err(ClientError::NotRunning | ClientError::Protocol(_)) => {}
-        Err(ClientError::Io(e)) => {
-            return (500, json(&Reply::Error(format!("the control socket: {e}"))));
-        }
-    }
-    let mut cmd = Command::new(&backend.exe);
-    cmd.arg("--state").arg(backend.state.root());
-    if let Some(root) = &backend.root {
-        cmd.arg("--root").arg(root);
-    }
-    cmd.args(["patch", "apply"])
-        .envs(backend.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null());
-    let (status, run) = match cmd.output() {
-        Ok(out) => {
-            let exit = out.status.code().unwrap_or(-1);
-            let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
-            output.push_str(&String::from_utf8_lossy(&out.stderr));
-            let status = match exit {
-                0 => 200,
-                1 => 422,
-                e if e == i32::from(EXIT_LOCKED) => 409,
-                _ => 500,
-            };
-            (status, ApplyRun::Ran { exit, output })
-        }
-        Err(e) => (
-            500,
-            ApplyRun::Ran {
-                exit: -1,
-                output: format!("running agentfs patch apply: {e}"),
-            },
-        ),
-    };
-    (status, serde_json::to_vec(&run).unwrap_or_default())
-}
-
 /// The `pre-receive` hook (`serve-git admit`): exit 0 admits the push;
 /// 1 refuses it whole, with the reason on stderr, which git relays to the
 /// pusher.
@@ -654,7 +574,7 @@ fn admit_push(state: &StateDir, input: &str) -> Result<(), String> {
 /// The `post-receive` hook (`serve-git arrived`): judges and notifies,
 /// never lands. Always exit 0: a push git already kept is never failed
 /// afterwards. A judging failure is printed (the pusher sees it); a
-/// notify failure raises `NotifyFailed` ([`patch_cmd::judge`]).
+/// notify failure raises `NotifyFailed` ([`recording_patches::judge`]).
 pub(crate) fn arrived_hook(state: &StateDir, pod: &Pod) -> Result<ExitCode> {
     // git writes the updates to stdin; they are not needed.
     let _ = io::copy(&mut io::stdin(), &mut io::sink());
@@ -672,7 +592,7 @@ pub(crate) fn arrived_hook(state: &StateDir, pod: &Pod) -> Result<ExitCode> {
 
 fn print_verdicts(verdicts: &[(u64, Verdict)]) {
     for (n, verdict) in verdicts {
-        let (label, detail) = patch_cmd::verdict_parts(verdict);
+        let (label, detail) = recording_patches::verdict_parts(verdict);
         eprintln!("agentfs: patch {n} {label}{detail}");
     }
 }
@@ -700,7 +620,7 @@ fn judge_locked(state: &StateDir, pod: &Pod) {
                 .clone();
         let applier =
             Applier::with_identity(committer, session.events.clone(), session.telemetry());
-        let judged = patch_cmd::judge(state, &applier);
+        let judged = recording_patches::judge(state, &applier);
         session.finish();
         print_verdicts(&judged?);
         Ok(())

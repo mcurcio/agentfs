@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # End-to-end test of a tree mount's telemetry against a real OpenTelemetry
 # Collector: a volume whose operator settings (docs/trees.md, "Operator
-# settings") name a mirrored remote, a push interval and a patch source is
-# mounted with OTEL_* set, runs one command and drains. Its stderr must
-# carry one `not built:` line per key, and the collector must get
-# `agentfs.not_built` points for capability=alarms (the remote's url),
-# push and patches, and none for a capability no key names, from a
-# resource carrying agentfs.volume and service.name.
+# settings") name a mirrored remote, a push interval, a patch source and an
+# approval rule is mounted with OTEL_* set, runs one command and drains. Its
+# stderr must carry one `not built:` line per key tree volumes do not build
+# (the patch source is built: its failed fetch is logged instead), and the
+# collector must get `agentfs.not_built` points for capability=alarms (the
+# remote's url), push and patches (the approval rule), and none for a
+# capability no key names, from a resource carrying agentfs.volume and
+# service.name.
 #
 # Needs OTEL_OUT, the file the collector from ci/otelcol.yaml writes, the
 # collector listening on localhost:4318, jq, /dev/fuse and fusermount3. Runs
@@ -24,7 +26,7 @@ WORK=$(mktemp -d)
 STATE=$WORK/state
 VOLUME=telem
 
-step "a tree volume whose settings name a remote, a push interval and a patch source"
+step "a tree volume whose settings name a remote, a push interval, a patch source and an approval rule"
 # A local path that does not exist: mirrored on every build, each push
 # fails and is logged.
 cat >"$WORK/settings" <<EOF
@@ -33,6 +35,7 @@ cat >"$WORK/settings" <<EOF
 [agentfs]
 	pushInterval = 60s
 	patchRemote = origin
+	patchAccept = approval
 EOF
 "$AGENTFS_BIN" --state "$STATE" init --volume "$VOLUME" --include "$WORK/settings" >/dev/null
 pass "init --include"
@@ -45,7 +48,10 @@ mkdir "$WORK/mnt"
 ERR=$(cat "$WORK/mount.err")
 assert_contains "$ERR" "not built: remote.origin.url (alarms): " "stderr names the remote as mirrored, its failures only logged"
 assert_contains "$ERR" "not built: agentfs.pushinterval (push): " "stderr names the push interval as not built"
-assert_contains "$ERR" "not built: agentfs.patchremote (patches): " "stderr names the patch source as not built"
+assert_contains "$ERR" "not built: agentfs.patchaccept (patches): " "stderr names the approval rule as not built"
+assert_contains "$ERR" "tree PatchFetchFailed: remote=origin" "stderr logs the patch source's failed fetch"
+case "$ERR" in *"not built: agentfs.patchremote"*) echo "$ERR"; fail "the patch source is built" ;; esac
+pass "the patch source is not logged as not built"
 case "$ERR" in *"warning: telemetry"*) echo "$ERR"; fail "telemetry warned" ;; esac
 pass "no telemetry warning"
 

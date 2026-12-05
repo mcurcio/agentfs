@@ -43,8 +43,8 @@ The driver's name is `agentfs.mcurcio.github.io`.
 ([remotes](remotes.md#tree-volumes)): the history stays in the volume's state
 area on its node and reaches each remote in the background.
 
-**What is not built yet**, and says so: alarms for those pushes, the patch
-queue and LFS. A profile's remotes, push settings and patch settings are
+**What is not built yet**, and says so: alarms for those pushes, patch
+approvals and LFS. A profile's remotes, push settings and patch settings are
 accepted, and each volume host logs what it does not build at every start as
 `not built: <key> (<capability>): ...` and counts them in the
 `agentfs.not_built` gauge (§9). Deleting a volume, several pods on one
@@ -182,8 +182,9 @@ volume's host pushes the volume's history there under
 set ([remotes](remotes.md#tree-volumes)). Every claim of a class shares its
 profile, so a published branch in a shared profile is the first claim's;
 the others report it as diverged and keep their prefix. A setting that tree
-volumes do not build yet (push intervals and limits, patch settings, LFS)
-is logged as not built at each start, and the volume serves anyway.
+volumes do not build yet (push intervals and limits, patch approvals, LFS)
+is logged as not built at each start, and the volume serves anyway. Each
+start runs the volume's patch queue before it serves ([patches](patches.md)).
 
 **Credentials.** The `agentfs-csi-credentials` Secret is mounted into the node
 plugin at `/etc/agentfs-csi/credentials` (mode 0400), for a profile's
@@ -522,8 +523,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - Not built, and refused: deleting a volume (`onDelete: delete`), `startFrom`,
   `workloadMounts`, unlinked forks, landing approvals and forks of forks.
 - Not built, logged and gauged as not built at each host start: alarms for
-  pushes (failures are stderr lines), push intervals and limits, the patch
-  queue and LFS.
+  pushes (failures are stderr lines), push intervals and limits, patch
+  approvals (`agentfs.patchAccept` other than `cleanMerge`) and LFS.
 - Kept volumes use disk until an operator removes them by hand.
 - Draining a node leaves its agentfs pods `Pending` until its plugin returns.
   A fork claim's pod needs affinity to its source's pod (§14).
@@ -595,8 +596,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   (a fork claim of a fork claim refused with `forks of forks are not built`,
   while the first fork keeps landing in its source).
 - **Hermes** (`ci/e2e-hermes-kind.sh csi`, the hermes workflow): upstream
-  Hermes on a claim of the driver with a `hermes` profile, its remote and patch
-  source logged as not built, and a pod restart onto a new host that reads what
+  Hermes on a claim of the driver with a `hermes` profile, its remote logged as
+  mirrored and its patch source built, and a pod restart onto a new host that reads what
   Hermes wrote.
 - **NFS**: the unit tests of `agentfs_os::shared_fs` check that a base path
   on a network filesystem is recognised from the mount table and refused,

@@ -3063,3 +3063,22 @@ S3c stopped before landing. Its library half is done and green: `wip/m6-S3c` (se
   stops at the patch the walk would act on first, else the number after the inbox's last. A run that ends with no
   verdict leaves a stale `row.stopped` from an earlier failed run in place (no event clears it), so `blocked` stays 1
   until the next verdict: say whether a cleared stop needs its own event.
+
+## 2026-12-05, M6 S3d (m6-slices.md §S3c, the CLI half): mechanical edits outside the owned files, and page notes
+
+S3d landed; nothing here stopped it.
+
+- **Mechanical edits outside the owned list:**
+  - `crates/agentfs-cli/src/recovery.rs`: `open` made `pub(crate)`, so `patch apply` opens the volume as restore and revert do.
+  - `crates/agentfs-cli/src/checkpoint_cmd.rs` and `fork_cmd.rs`: the `Reply::Attached` match arms, gone with `Op::Apply`.
+  - `crates/agentfs-cli/src/serve_history.rs`: it calls `recording_patches` (`queue_at_start`, `Applier`) in place of `patch_cmd`.
+  - `crates/agentfs-cli/tests/cli/{cli_checkpoint,cli_history,cli_serve_git,serve_git_edges}.rs` and `tests/crash_daemon.rs`: the recording-engine patch-command tests are deleted (orchestrator decision 1); the rest of each file is kept.
+  - `crates/agentfs-engine/src/operator_settings.rs` test `every_built_key_has_a_row_in_the_configuration_reference`: it now accepts, and requires, rows for `agentfs.patchRemote`, `agentfs.patchFetchTimeout` and `agentfs.patchAccept` in the tree operator-settings table.
+  - Wording only: `ci/hermes/k8s/{csi-driver,sidecar}/kustomization.yaml`, `ci/e2e-hermes.sh`, `ci/e2e-hermes-kind.sh` (comments and one step title), `docs/library/kubernetes.md`, `docs/csi.md`, `docs/guarantees.md`, `docs/remotes.md` (the `approved/<n>` row no longer names `patch approve`).
+- **Page notes:**
+  - `patch status` reads through a new service function, `agentfs_service::queue_status(state, volume)`, rather than adding an `agentfs-patches` dependency to the CLI.
+  - A second `patch apply` that judges nothing exits 0 even while patches stay held: `held_or_stopped` reads only this run's verdicts (the library's contract).
+  - Gauges registered inside a short `mount` die before its last OTLP flush, so `cli_telemetry` checks the patch gauges on `host` with a periodic export.
+  - The boot fetch can hold a boot for up to `agentfs.patchFetchTimeout` (30 s) when the patch remote does not answer. A refused connection fails fast; an address that drops packets waits the whole timeout. The Hermes examples name `patchRemote = origin`, which no git server answers in CI.
+  - `agentfs-core` still has `patch::submit::{submit, approve}`, `admit`'s `POST /agentfs/apply` right, and the "applies no patches" refusal. No CLI command reaches them now. They are dead library code until M9 (not S3d's files).
+  - `docs/target-architecture/future/m6-patches-restore-revert.md` still says a tree volume logs `patchremote` as not built. S5 closes that page.

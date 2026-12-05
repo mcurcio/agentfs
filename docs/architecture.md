@@ -12,7 +12,7 @@ is. The libraries behind it, and why each was chosen, are under
 |---|---|---|
 | `agentfs-core` | library | The recording engine: path rules, the journal, frozen copies, commits, pushes, restores, the patch queue, the history service, LFS, telemetry. No FUSE and no CLI |
 | `agentfs-engine` | library | The tree engine, the recording engine's sibling: the tree views' one actor per volume over its journal, history and rows (`tree_actor`), its git store (`tree_git`), sessions, the domains' store adapters, the state area, the operator's settings and its OpenTelemetry instruments ([library](library/engine.md)). No FUSE, no CLI and no remote |
-| `agentfs-service` | library | One tree volume composed: the Volume, Trees and Clients domains wired onto the engine's store as one launcher, the one queue that dispatches their events, the take worker that lands each fork, one Replication mirror per remote on its own thread over agentfs-transport, and the drain and last push at a stop, from the capabilities its caller mints ([library](library/service.md)). The `agentfs` binary serves its views on it; the domains decide |
+| `agentfs-service` | library | One tree volume composed: the Volume, Trees and Clients domains wired onto the engine's store as one launcher, the one queue that dispatches their events, the take worker that lands each fork, one Replication mirror per remote on its own thread over agentfs-transport, the patch queue's run (the Patches domain's walk, each patch integrated as a keyed fork), and the drain and last push at a stop, from the capabilities its caller mints ([library](library/service.md)). The `agentfs` binary serves its views on it; the domains decide |
 | `agentfs` | library | The library under one name, the one crate a consumer depends on: re-exports only, the tree engine, the shared kernel, the domains and the service each as a module, whole ([library](library/agentfs.md)). No crate of the workspace depends on it |
 | `agentfs-fuse` | library | The FUSE layer: a passthrough filesystem over the backing tree that calls the engine at every change boundary |
 | `agentfs-cli` | binary | The `agentfs` command, the package's one binary (every subcommand is listed in [configuration](configuration.md#commands)); OpenTelemetry export |
@@ -399,7 +399,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `mirrors.rs` | A staged volume's mirrors: one thread per remote the operator settings mirror, which only waits and offers built refs to its `Mirror`, printing a line for each change; `mirrors`, `settle_mirrors`, the stop's last push within the grace (`stop_mirrors`) and `credentials_under` |
 | `integrate.rs` | An integrator's change written and judged: a keyed fork made at its base, its Apply step by the integrator's client (one left by a kill rebound), the root's takes run on the caller's thread until none can land now (`take_until_quiet`, `TakeFailing`), its outcome read from history (`Integrated`), and what a kill left finished from the keys alone (`finish_integrations`) |
 | `recover.rs` | Restore and revert on a stopped volume: a commit resolved, a restore's plan written at the root's head (`Restored`), a revert integrated on its keyed fork (`revert_key`) |
-| `patches.rs` | The queue at mount: the inbox fetched, each patch decided by `agentfs-patches`'s run, taken through `integrate`, and its verdict on the row (`QueueRun`) |
+| `patches.rs` | The queue at mount: the inbox fetched, each patch decided by `agentfs-patches`'s run, taken through `integrate`, and its verdict on the row (`QueueRun`); `queue_status`, the row and counts read with no lock |
 
 ### `agentfs`
 
@@ -440,7 +440,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `launcher/mod.rs` | The tree engine's composition root: the launcher minted (`Launcher`, with the upkeep of a failpoints build's compaction gate), then `init`, `mount` and `fork end` through the service (`agentfs-service`; `mount` prepares its mount points, reads the operator settings, stages the volume; a fork; per view a client rebound or attached, the rest reconciled, each served by the view host and detached as its view ends; SIGTERM, SIGINT, the command's exit or the last view's end unstages, and it exits once Volume releases) |
-| `launcher/serving.rs` | What `mount` and `host` share: the volume staged through the service with the settings read at boot, the stop on signals installed, the view host started and its page dropper given to the service's take worker, the domains settled at each landing and failed take, each view's client detached as its view ends, and every unstage, closing the views once the drain begins, until Volume releases, or the stop with views open (`abandon`: the engine's git children ended, the domains and the view host forgotten, every mount left stale); one channel carries every trigger of the loop, and each command adds its own |
+| `launcher/serving.rs` | What `mount` and `host` share: the volume staged through the service with the settings read at boot, the patch queue run before any view (`patch_cmd::at_boot`, its counts the patch gauges read), the stop on signals installed, the view host started and its page dropper given to the service's take worker, the domains settled at each landing and failed take, each view's client detached as its view ends, and every unstage, closing the views once the drain begins, until Volume releases, or the stop with views open (`abandon`: the engine's git children ended, the domains and the view host forgotten, every mount left stale); one channel carries every trigger of the loop, and each command adds its own |
 | `launcher/host.rs` | `agentfs host`: its standard input checked as a Unix stream socket, the boot as `mount`'s under `--launcher`, the hello line, then each request of its parent answered in order (a view opened, rebinding or attaching its client with the request's pod context and stacking over a stale mount of its own source; closed once it has ended; reconcile; a keyed fork created or ended); EOF, SIGTERM or SIGINT drains it |
 | `launcher/mountpoint.rs` | Each view's mount point before staging: a live or foreign mount refused, a stale one refused, held or stacked over (`--on-stale-mount`), a bare one created, checked empty and sealed |
 | `launcher/settings.rs` | The operator settings at every mount, read once: includes under a view refused, missing ones warned of, a bad overlay limit refused, each not-built key logged and counted; the volume is staged with the settings read |
@@ -454,10 +454,11 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `serve_history.rs` | `agentfs serve-history`: the history service of a volume |
 | `serve_git.rs` | `agentfs serve-git`: the history repository as a git server for patch pushes (`git http-backend` behind an HTTP server), and its `pre-receive` and `post-receive` hooks |
 | `hold.rs` | `mount --on-stale-mount hold`: a restarted sidecar waiting out a stale mount (`recover`, which stacks over it, is the view host's) |
-| `control.rs` | The control socket of a running daemon (`run`, `serve-history`), through which `push`, `patch apply`, `checkpoint`, `fork finish` and `serve-git`'s hook act |
+| `control.rs` | The control socket of a running daemon (`run`, `serve-history`), through which `push`, `checkpoint`, `fork finish` and `serve-git`'s hook act |
 | `push_now.rs` | `agentfs push` through a running daemon: the daemon's handler and the client |
 | `recovery.rs` | `agentfs restore` and `agentfs revert` on a stopped tree volume: the composition root that mints the `cli` launcher and the integrator's capability, opens the volume (`Domains::open`), makes one service call and reports |
-| `patch_cmd.rs` | `agentfs patch` and the history service's patch phase |
+| `patch_cmd.rs` | `agentfs patch` on a tree volume: `submit` (one commit in the volume's layout pushed to the next inbox number, leased, through the producer's `git`), `apply` (the queue run on a stopped volume), `status` (the row and counts with no lock), and the queue's run at a `mount`'s or `host`'s boot, which never fails it |
+| `recording_patches.rs` | The recording engine's patch queue as `serve-history` and `serve-git` still run it: the queue at the history service's start, and judging an arrival through a running daemon or under the lock |
 | `checkpoint_cmd.rs` | `agentfs checkpoint`: through a running daemon's control socket (its commit loop cuts it), else under the state-area lock |
 | `fork_cmd.rs` | `agentfs fork create`, `finish` (`--retry`), `status`, `abandon`, `list` and `deliver` (`fork end` is the launcher's) |
 | `start_cmd.rs` | `agentfs start accept --tip`: a started volume's answer to the start-branch alarm |
@@ -594,7 +595,7 @@ journal.rs + pending/ ──▶ service.rs commit loop (every commitWindow)
 
 `agentfs mount` takes the state-area lock (`lock.rs`), opens the volume
 (`volume.rs`: journal replay, dropping committed records, removing orphan
-frozen copies), runs the patch phase (`patch_cmd.rs`, `patch/fetch.rs`,
+frozen copies), runs the patch phase (`recording_patches.rs`, `patch/fetch.rs`,
 `patch/queue.rs`) before anything can see the tree, then mounts
 (`mount.rs`) and starts the background loops (`service.rs`). A front
 (`front.rs`) instead leases a pending slot and connects to

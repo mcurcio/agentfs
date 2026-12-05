@@ -374,11 +374,12 @@ fn the_hermes_rules_record_everything_in_hermes_home() {
 }
 
 #[test]
-fn the_hermes_settings_mirror_the_remote_and_log_the_patch_source() {
+fn the_hermes_settings_mirror_the_remote_and_build_the_patch_source() {
     let gaps = not_built("deploy/examples/hermes/config");
     assert_mirrored(&gaps);
+    // The patch source is built: no patch key is a gap.
     assert!(
-        gaps.contains(&("agentfs.patchremote".to_owned(), "patches".to_owned())),
+        !gaps.iter().any(|(_, capability)| capability == "patches"),
         "{gaps:?}"
     );
     // `agentfs.nested` is deleted: a config that sets it does not read,

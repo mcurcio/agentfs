@@ -311,7 +311,6 @@ fn recording_commands_refuse_a_tree_volume() {
         ("push", &["push"]),
         ("checkpoint", &["checkpoint"]),
         ("run", &["run"]),
-        ("patch", &["patch", "status"]),
         ("lfs", &["lfs", "fetch", "--all"]),
         ("fork", &["fork", "finish"]),
         ("start", &["start", "accept", "--tip", "0000"]),

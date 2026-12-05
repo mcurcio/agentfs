@@ -314,6 +314,17 @@ only for a row not read or recorded (`Patches`) or an inbox not made or
 read (`Inbox`). A second run over the same inbox records nothing: a held
 patch is never judged again for its tip.
 
+The binary's `mount` and `host` call it at boot, after
+`finish_integrations` and before any view is bound, with the settings read
+at boot; a run that answers an error is one line and never fails the boot
+([filesystem](filesystem.md)). `agentfs patch apply` calls it on
+`Domains::open`.
+
+`queue_status(state, volume)` reads how the queue stands with no lock and
+no network, as `patch status` does: the row as `history.git` built it
+(`patch_store::read_built`, an empty row before any run) and the inbox's
+patches (`InboxRepo::open`, none before any run), with their `counts`.
+
 ## Dispatch
 
 Each domain publishes its event once its step is durable. After the call

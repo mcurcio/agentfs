@@ -1,8 +1,6 @@
 //! End-to-end tests of `agentfs checkpoint` (bead agentfs-mia.6): one change-line commit per intent, merged back
 //! into the branch, with and without a daemon, and a remote that pushes
-//! the change line instead of the branch. The patch tests drive the real
-//! `git` through `patch submit`; they are skipped, with a message, when it
-//! is not installed.
+//! the change line instead of the branch.
 
 use std::fs;
 use std::path::PathBuf;
@@ -13,14 +11,6 @@ use git2::{Oid, Repository};
 
 const BRANCH: &str = "refs/heads/agentfs/demo";
 const CHANGE_LINE: &str = "refs/agentfs/demo/change-line";
-
-fn have_git() -> bool {
-    let found = Command::new("git").arg("--version").output().is_ok();
-    if !found {
-        eprintln!("skipping: git is not installed");
-    }
-    found
-}
 
 /// A volume `demo` in a temporary directory.
 struct Volume {
@@ -161,30 +151,6 @@ impl Volume {
             Oid::from_str(rest.trim()).unwrap(),
         ))
     }
-
-    /// `agentfs patch submit --put NAME=<content>` in a fresh clone of
-    /// `remote`.
-    fn submit_put(&self, remote: &str, name: &str, content: &str, clone: &str) {
-        let producer = self.dir.path().join(clone);
-        let mut cmd = Command::new("git");
-        cmd.args(["clone", "--quiet", remote]).arg(&producer);
-        self.hermetic(&mut cmd);
-        assert!(cmd.output().unwrap().status.success());
-        let file = self.dir.path().join(format!("{clone}.content"));
-        fs::write(&file, content).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentfs"));
-        cmd.args(["patch", "submit", "--volume", "demo", "--repo"])
-            .arg(&producer)
-            .args([
-                "--put",
-                &format!("{name}={}", file.display()),
-                "-m",
-                &format!("patch {name}"),
-            ]);
-        self.hermetic(&mut cmd);
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{}", text(&out.stderr));
-    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -246,57 +212,6 @@ fn nothing_new() {
         "{}",
         text(&out.stderr)
     );
-}
-
-/// Acceptance 3 and 6: patch 1, landed between two checkpoints, is the
-/// second's second parent; the queue still numbers, finds and lands
-/// patches across the markers.
-#[test]
-fn patches_become_parents() {
-    if !have_git() {
-        return;
-    }
-    let v = Volume::new();
-    let origin = v.bare("origin");
-    v.config(&[("remote.origin.url", &origin)]);
-    v.record("a.txt", "a\n");
-    let (first, _) = v.checkpoint(&["-m", "first"]).expect("nothing cut");
-    v.ok(&["push"]);
-    v.submit_put(&origin, "p1.txt", "one\n", "producer1");
-    let out = v.run(&["patch", "apply"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("patch 1 applied as "));
-    let applied1 = v
-        .local()
-        .refname_to_id("refs/agentfs/demo/applied/0000000001")
-        .unwrap();
-    let (second, _) = v.checkpoint(&["-m", "second"]).expect("nothing cut");
-    let repo = v.local();
-    assert_eq!(parents(&repo, second), [first, applied1]);
-    assert_eq!(
-        repo.find_commit(second).unwrap().tree_id(),
-        repo.find_commit(v.head()).unwrap().tree_id()
-    );
-
-    // The queue across a checkpoint marker: patch 2 is numbered 2 and
-    // lands; the next checkpoint merges it alone.
-    v.ok(&["push"]);
-    v.submit_put(&origin, "p2.txt", "two\n", "producer2");
-    let out = v.run(&["patch", "apply"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let err = text(&out.stderr);
-    assert!(err.contains("patch 2 applied as "), "{err}");
-    assert!(!err.contains("stale"), "{err}");
-    assert_eq!(
-        fs::read_to_string(v.tree().join("p2.txt")).unwrap(),
-        "two\n"
-    );
-    let applied2 = repo
-        .refname_to_id("refs/agentfs/demo/applied/0000000002")
-        .unwrap();
-    let (third, _) = v.checkpoint(&[]).expect("nothing cut");
-    assert_eq!(parents(&repo, third), [second, applied2]);
-    v.record("after.txt", "x\n");
 }
 
 fn wait_until_running(child: &mut Child) {

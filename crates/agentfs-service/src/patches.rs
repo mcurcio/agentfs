@@ -13,7 +13,7 @@ use std::path::Path;
 use agentfs_contracts::apply::Source;
 use agentfs_contracts::audit::Principal;
 use agentfs_contracts::caps::IntegratorCap;
-use agentfs_contracts::name::{ClientLabel, ForkKey};
+use agentfs_contracts::name::{ClientLabel, ForkKey, VolumeName};
 use agentfs_contracts::patches::{
     HoldReason, InboxPatch, PatchNumber, PatchesEvent, PatchesRow, QueueCounts, QueueStop,
     StopReason, Verdict,
@@ -24,6 +24,7 @@ use agentfs_contracts::trees::{ForkLookup as _, ForkPhase, Trees as _};
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::inbox::InboxRepo;
 use agentfs_engine::operator_settings::PatchSettings;
+use agentfs_engine::patch_store::read_built;
 use agentfs_engine::store::TreeStore;
 use agentfs_engine::tree_actor::{PlanError, PlanRefusal};
 use agentfs_patches::{Next, PatchRun, Take, counts, fork_key};
@@ -68,6 +69,31 @@ impl QueueRun {
                 .iter()
                 .any(|(_, verdict)| matches!(verdict, Verdict::Held { .. }))
     }
+}
+
+/// How the queue of the volume `volume` at `state` stands, read with no
+/// lock and no volume opened (`patch status`): the Patches row
+/// `history.git` holds (`read_built`, which trails the journal; empty
+/// before any run) and its counts against what the inbox holds now.
+///
+/// # Errors
+///
+/// [`ServiceError::Patches`] for a row that cannot be read,
+/// [`ServiceError::Inbox`] for an inbox that cannot be read.
+pub fn queue_status(
+    state: &Path,
+    volume: &VolumeName,
+) -> Result<(PatchesRow, QueueCounts), ServiceError> {
+    let row = read_built(state)
+        .map_err(ServiceError::Patches)?
+        .map(|audited| audited.value)
+        .unwrap_or_default();
+    let inbox = match InboxRepo::open(state, &Prefix::of(volume))? {
+        Some(inbox) => inbox.patches()?,
+        None => Vec::new(),
+    };
+    let counts = counts(&row, &inbox);
+    Ok((row, counts))
 }
 
 impl Domains {

@@ -24,8 +24,8 @@ agentfs --state ./fork --root ./fork-tree fork finish    # finish once, publish
 agentfs --state ./fork fork status                         # state and publish result
 # A receiver lists the published changes, each checked, from its own clone:
 agentfs fork list --remote origin --source src
-# and lands the exact change it reviewed in the source:
-agentfs patch submit --volume src <change commit>
+# and lands the exact change it reviewed by pushing it to the source's next inbox number:
+git push --force-with-lease=refs/agentfs/src/inbox/0000000007: origin <change commit>:refs/agentfs/src/inbox/0000000007
 ```
 
 ## Where a fork publishes
@@ -106,7 +106,7 @@ file's path are fixed at create.
   (unreachable, bad credentials, a busy remote, a moved branch) are
   retried with backoff.
 - **Read-only after finish.** A fork whose branch head is its finish commit
-  takes no changes: `run`, `record` and `patch apply` refuse it, and its fronts mount it read-only, so the
+  takes no changes: `run` and `record` refuse it, and its fronts mount it read-only, so the
   kernel answers every write with `EROFS`.
 - **Status** (`fork status [--json]`, no lock and no network) is `active`
   before the finish commit, then `finished`, then `published` or `refused`,

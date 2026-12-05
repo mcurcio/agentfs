@@ -260,8 +260,10 @@ its `git` children read.
   skipped); `accept`, `agentfs.patchAccept` (`cleanMerge` unset, or
   `approval` or `command`). A timeout that is no duration, an accept that is
   none of the three, or a patch remote naming no remote the settings bind is
-  `SettingsError::BadValue`. `not_built()` still reports the keys as
-  `Patches`: no launcher runs the queue at mount.
+  `SettingsError::BadValue`. `patchRemote` and `patchFetchTimeout` are
+  built (`BUILT_PATCH_KEYS`), and `patchAccept` is built at `cleanMerge`:
+  `not_built()` reports it as `Patches` at any other value, since the queue
+  holds every patch `not_judged` under it.
 
 `classify(key, value)` is the one table. It compares the key lower-cased, and
 the first match wins:
@@ -271,7 +273,9 @@ the first match wins:
 | `include.path`, `includeIf.<condition>.path` | none: structure |
 | `agentfs.overlayLimit` | none: tree volumes build it |
 | `agentfs.lfsThreshold`, `lfs.*`, `remote.<name>.lfsurl`, `remote.<name>.lfspushurl`, `remote.<name>.agentfsLfsCredentials`, `remote.<name>.agentfsMaxLfsObjectSize` | `Lfs` |
-| `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
+| `BUILT_PATCH_KEYS`: `agentfs.patchRemote`, `agentfs.patchFetchTimeout` | none: tree volumes build them |
+| `agentfs.patchAccept` | none at `cleanMerge` (the last value set), else `Patches` |
+| every other `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
 | `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, and `http.proxy` | none: tree volumes build them |
 | `remote.<name>.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
 | `remote.<name>.url` | by `remotes()`: `Alarms` or `Push` |

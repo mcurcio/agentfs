@@ -145,6 +145,27 @@ version. An attempt's `Outcome` is `Pushed { root_held, diverged, refused }`,
 `HeldBy { holder }`, `Failed { kind, message, retry_in }` or `Cancelled`;
 `root_held` is settlement: the prefix's root holds the carried root.
 
+## Patches
+
+`agentfs_patches::PatchRun` is one run of a volume's patch queue
+([patches](../patches.md)), pure over the values in
+`agentfs_contracts::patches`. It reads no store and makes no fork: the
+service's `run_patches` ([the patch queue](service.md#the-patch-queue))
+drives it, takes each patch through `integrate`, and records each verdict
+it returns on the row `refs/agentfs/patches` (`PatchStore`).
+
+| Call | What it does |
+|---|---|
+| `PatchRun::new(row, inbox, accept)` | A run over the inbox's patches (`InboxPatch`, sorted by number) from the row as recorded (`PatchesRow`), under `agentfs.patchAccept` |
+| `next_action()` | The next action, in number order from 1: `Next::Take` (a patch to take as the keyed fork `fork_key(n, tip)`, `patch/<n>/<tip>`, at its parent), `Next::Decide` (a verdict with no fork: a duplicate, skipped, held for an unfit commit, waiting behind a held barrier, held `not_judged` under `approval` or `command`), `Next::Stop` (a gap) or `Next::Done`. A number whose row holds a final verdict for the tip the inbox holds now, or `landed` for any tip, is passed over |
+| `judged(n, tip, verdict)`, `stopped(stop)` | The row's next value and the event to record (`PatchJudged`, `QueueStopped`); `stopped` answers `None` when the row already holds that stop |
+| `counts(row, inbox)` | How the queue stands (`QueueCounts`: `queued`, `held`, `blocked`), which the patch gauges read |
+
+A verdict is final for its tip: landed, duplicate, skipped and held for any
+reason but `not_judged` are never judged again while the inbox holds that
+tip; `waiting` and `not_judged` are judged at every run. Only a held
+barrier holds later patches.
+
 ## Domain invariants
 
 The Volume, Clients and Trees domains hold these, and the code cites them by

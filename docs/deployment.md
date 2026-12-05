@@ -222,8 +222,8 @@ mount point: a view over one is refused. At a stop the sidecar gives each
 remote one last push within `--push-grace` (5 s).
 
 **What is not built yet.** Tree volumes do not build push alarms, push
-intervals and limits, the patch queue or LFS yet. A key of one of them
-(`agentfs.pushInterval`, `agentfs.patch*`, `lfs.*`, ...) does nothing, and
+intervals and limits, landing approvals or LFS yet. A key of one of them
+(`agentfs.pushInterval`, `agentfs.patchAccept = approval`, `lfs.*`, ...) does nothing, and
 a mirrored remote's `url` is logged because its failures are not alarmed:
 the sidecar serves anyway, and logs each such key at every boot, one line
 per key:
@@ -231,7 +231,7 @@ per key:
 ```text
 not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
 not built: agentfs.pushinterval (push): tree volumes do not build this push setting: a mirrored remote is pushed to without it, and a left-out remote's url pushes nothing
-not built: agentfs.patchremote (patches): queued patches are not applied
+not built: agentfs.patchaccept (patches): tree volumes do not build this patch setting: the queue runs without it, and a patch an approval or a command would accept is held not_judged
 ```
 
 and exports the `agentfs.not_built` gauge, by `capability`
@@ -582,8 +582,9 @@ The rule files become `/data/state/history.git/info/exclude` and
   rebuilds it. Its `checkpoints/** binary` line keeps each file of Hermes'
   checkpoints (bare git repositories) whole, never merged by lines.
 - [`config`](../deploy/examples/hermes/config), the operator settings,
-  names a remote and a patch source (`patchRemote`), which the sidecar
-  logs as not built at every boot.
+  names a remote and a patch source (`patchRemote`): each boot fetches
+  the patches iac queued there and lands them before Hermes sees its
+  files ([patches](patches.md)).
 
 So every file in Hermes' home is recorded and pushed to every remote the
 volume pushes to: its skills, persona, profiles and settings; its `.env`
@@ -758,12 +759,17 @@ through the mount.
 
 ### Restarts and patches
 
-The patch queue is not built on tree volumes yet: iac's patches to
-Hermes' files are not applied. The Hermes settings name the patch source
-(`agentfs.patchRemote`), so every boot of the sidecar logs `not built:
-agentfs.patchremote (patches): queued patches are not applied` and the
-`AgentfsNotBuilt` alert fires, instead of the queue being silently
-ignored.
+iac changes Hermes' files with patches: `agentfs patch submit --volume
+hermes --put <path>=<file>` in iac's own repository, against the patch
+remote (`agentfs.patchRemote`). Each boot of the sidecar fetches the
+inbox and lands the queued patches before the view is bound, keeping
+Hermes' own edits to the same files unless they change the same lines; a
+patch that cannot land whole is held (`tree PatchHeld` on stderr, the
+`agentfs.patch.held` gauge) and the sidecar serves anyway
+([patch queue runbook](runbooks/patch-queue.md)). A patch queued while
+Hermes runs lands at the next restart of the pod. A fetch that fails is
+`tree PatchFetchFailed` on stderr, and the boot goes on with what was
+fetched before.
 
 A restart of the sidecar alone under running Hermes (a crash, or a
 SIGTERM to it) is §7's: after a crash the restarted sidecar stacks over
@@ -800,7 +806,8 @@ that:
   [runbook](runbooks/recovery-and-undo.md#8-restoring-a-database-on-a-tree-volume)
   passes `integrity_check`;
 - the remote (mirrored, its pushes failing on stderr: no git server
-  answers it in CI) and the patch source are logged as not built at each boot,
+  answers it in CI) is logged as not built at each boot, the patch source
+  is not, and its failed fetch is a `tree PatchFetchFailed` line,
   across a restart of agentfs with Hermes and docker-in-docker stopped,
   after which Hermes reads the files it had;
 - with `terminal.docker_volumes` emptied, a tool container's write to
@@ -832,7 +839,7 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
 - **csi**: Hermes and docker-in-docker in one pod on a claim of the CSI
   driver ([csi.md](csi.md)), with a `hermes` profile holding these
   rules: the volume's `agentfs host` in the node plugin, the import
-  recorded, the remote and the patch source logged as not built, then a
+  recorded, the remote logged as not built and the patch source not, then a
   restart onto a new host: with Hermes scaled to zero, `state.db` and its
   journals in the volume are its group's last point in history, which
   passes `integrity_check`; scaled back up, a new host serves the volume,
@@ -850,7 +857,7 @@ source volume (`ci/e2e-csi-forks.sh`), not on Hermes.
 ## 11. Limitations
 
 - `linux/amd64` images only.
-- Push alarms, push intervals and limits, the patch queue and LFS are not
+- Push alarms, push intervals and limits, landing approvals and LFS are not
   built on tree volumes yet: their settings are logged and gauged (§4), and
   a failed push is a stderr line, not an alarm. `status`, `push` and `flush` refuse a tree volume
   (§6).

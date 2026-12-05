@@ -65,7 +65,9 @@ target/debug/agentfs --state /tmp/agentfs-trees/state mount \
   /tmp/agentfs-trees/root --fork-mount /tmp/agentfs-trees/fork --fork-key trial
 ```
 
-Use ordinary file calls in either view. Once every view is up the command prints
+Before any view is bound, the mount runs the volume's patch queue: it fetches
+the patches queued on the patch remote and lands them
+([patches](patches.md)). Use ordinary file calls in either view. Once every view is up the command prints
 `mounted volume trial at /tmp/agentfs-trees/root, fork fork/N at
 /tmp/agentfs-trees/fork; stop with SIGINT or SIGTERM` on stderr, after `fork tree:
 fork/N`. Without `--fork-key` every mount makes a new fork, which ends when its view
@@ -130,13 +132,14 @@ the directory of the file naming it, as git does) is checked:
 
   ```text
   not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
-  not built: agentfs.patchremote (patches): queued patches are not applied
+  not built: agentfs.patchaccept (patches): tree volumes do not build this patch setting: the queue runs without it, and a patch an approval or a command would accept is held not_judged
   ```
 
   The capabilities are `alarms` (a mirrored remote's `url`), `push` (a
   left-out remote's `url`, the push size and blob limits, `agentfsPush`,
   `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`),
-  `patches` (`agentfs.patch*`, `agentfsPusher.*`), `lfs` and `other` (a
+  `patches` (`agentfs.patch*` but `patchRemote`, `patchFetchTimeout` and
+  `patchAccept = cleanMerge`, and `agentfsPusher.*`), `lfs` and `other` (a
   remote's `fetch`, `push` and `mirror` among them). The `agentfs.not_built`
   gauge counts them by `capability` ([telemetry](telemetry.md)), the
   standing alarm for a setting that does nothing yet. `agentfs.overlayLimit`
@@ -244,7 +247,8 @@ agentfs --state STATE host --launcher ID --volume NAME   # stdin: the parent's s
 
 It boots as `mount` does, under the launcher `ID`: the volume checked against
 `--volume`, the operator settings read and each key not built logged, the
-volume staged and its domains restored, the view host started. It then writes
+volume staged and its domains restored, the patch queue run
+([patches](patches.md)), the view host started. It then writes
 a hello line and answers each request by its id, at once unless a pending
 `close` holds the mount point, client or fork it names: `open` a view of the root or
 of the open fork under a key at a mount point, with a client label, an access
@@ -1966,13 +1970,14 @@ What the tree views do not support:
   extended attributes on untracked files are not built. A lookup that misses
   and each create cost an `lstat` in the area, plus one per directory above
   the name.
-- **Patches are not built, and pushes in part**: a tree volume applies no patch
-  queue, and its pushes raise no alarm (failures are stderr lines), have no
+- **Patches in part, and pushes in part**: a tree volume lands its patch
+  queue at each start ([patches](patches.md)), without landing approvals,
+  merge drivers or notices, and serves no patch source over git; its pushes raise no alarm (failures are stderr lines), have no
   spacing, size or blob limits and no LFS, push no fork's line, and never replace
   a diverged ref ([remotes](remotes.md#what-tree-volumes-pushes-do-not-do)). A
-  configured patch source or push setting not built is said at every boot and
+  patch or push setting not built is said at every boot and
   counted by `agentfs.not_built` ([operator settings](#operator-settings)). The
-  recording commands (`status`, `push`, `patch` and the rest) refuse a tree volume with `not built yet`.
+  recording commands (`status`, `push` and the rest) refuse a tree volume with `not built yet`.
 - **Nested forks, transactions, `Client::Outside`, view profiles, several
   view hosts, upgrades and snapshot opens** are not built. The designs for them
   are in [target-architecture](target-architecture/README.md).

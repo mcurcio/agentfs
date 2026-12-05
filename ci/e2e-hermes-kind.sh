@@ -17,8 +17,8 @@
 #             with their owners, .env among them, and adopts each database
 #             whole; its logs are recorded too, and so is a nested
 #             repository), then
-#             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
-#             source (not built) logged (4); then a clean exit of only the
+#             1, 2, 5 and 3; the remote (mirrored, `alarms`) logged
+#             as not built and the patch source not (4); then a clean exit of only the
 #             sidecar under
 #             running Hermes: it drains and waits for the kubelet's subPath
 #             binds, the pod turns NotReady, it is killed as the kubelet
@@ -32,8 +32,8 @@
 #   csi       Hermes and dind in one pod on an agentfs claim of the CSI
 #             driver (ci/hermes/k8s/csi-driver, ci/hermes/k8s/csi), on the
 #             tree engine: the volume's `agentfs host` in the node plugin;
-#             1, 2, 5 and 3; the remote (mirrored, `alarms`) and the patch
-#             source (not built) logged (4); then a restart onto a new
+#             1, 2, 5 and 3; the remote (mirrored, `alarms`) logged
+#             as not built and the patch source not (4); then a restart onto a new
 #             host: Hermes scaled to zero, its database files in the
 #             volume are those of its group's last point in history,
 #             which passes integrity_check; scaled back, the plugin starts
@@ -381,7 +381,7 @@ hermes_check_skill create-skill
 hermes_check_tool_edit
 hermes_check_recorded
 
-step "4. the remote and the patch source are logged at boot"
+step "4. the remote is logged as not built at boot, the patch source is not"
 hermes_check_not_built 1
 
 if [ "$MODE" = sidecar ]; then

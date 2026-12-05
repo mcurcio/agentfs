@@ -82,7 +82,7 @@ pub struct RevertArgs {
 /// # Errors
 ///
 /// The pod flags, the state area or the volume's rows not read.
-fn open(
+pub(crate) fn open(
     state: &Path,
     pod: &PodArgs,
     minter: Minter,

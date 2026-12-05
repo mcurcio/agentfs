@@ -30,6 +30,14 @@ pub const OVERLAY_LIMIT_KEY: &str = "agentfs.overlaylimit";
 /// (a design choice; docs/trees.md, "History trails the files").
 pub const DEFAULT_OVERLAY_LIMIT: u64 = 32 << 20;
 
+/// The patch queue's keys tree volumes build whatever their value,
+/// lower-cased: [`OperatorSettings::patches`] reads and checks each.
+const BUILT_PATCH_KEYS: &[&str] = &["agentfs.patchremote", "agentfs.patchfetchtimeout"];
+
+/// The patch queue's accept rule, built at `cleanMerge` only
+/// ([`OperatorSettings::not_built`]).
+const PATCH_ACCEPT_KEY: &str = "agentfs.patchAccept";
+
 /// The keys a mirrored remote's section is built for, lower-cased
 /// (`remote.<n>.` stripped), and `http.proxy`: [`OperatorSettings::remotes`]
 /// reads each, and [`classify`] answers `None` for it. A remote's `url` is
@@ -110,7 +118,10 @@ impl Capability {
                 "tree volumes do not build this push setting: a mirrored remote is pushed to \
                  without it, and a left-out remote's url pushes nothing"
             }
-            Self::Patches => "queued patches are not applied",
+            Self::Patches => {
+                "tree volumes do not build this patch setting: the queue runs without it, and a \
+                 patch an approval or a command would accept is held not_judged"
+            }
             Self::Lfs => "large files are recorded as ordinary git blobs",
             Self::Alarms => {
                 "pushes run; a failed, diverged or refused push is logged on stderr (tree \
@@ -160,7 +171,8 @@ pub enum SettingsError {
 
 /// The patch queue's keys: `agentfs.patchRemote`,
 /// `agentfs.patchFetchTimeout` and `agentfs.patchAccept`, read by
-/// [`OperatorSettings::patches`]. The rest of `agentfs.patch*` stays
+/// [`OperatorSettings::patches`]. `agentfs.patchAccept` set to `approval` or
+/// `command`, and the rest of `agentfs.patch*`, stay
 /// [`Capability::Patches`] in [`OperatorSettings::not_built`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchSettings {
@@ -319,7 +331,9 @@ impl OperatorSettings {
     /// key, one per key. Each `remote.<n>.url` is judged by
     /// [`Self::remotes`]: a mirrored remote's is [`Capability::Alarms`] (its
     /// pushes run, its failures are only logged), a left-out remote's
-    /// [`Capability::Push`]. Every other key by [`classify`].
+    /// [`Capability::Push`]. `agentfs.patchAccept` is built at `cleanMerge`
+    /// (its last value, git's rule) and [`Capability::Patches`] at any other.
+    /// Every other key by [`classify`].
     pub fn not_built(&self) -> Vec<NotBuilt> {
         let mirrored: std::collections::BTreeSet<String> = self
             .remotes()
@@ -337,6 +351,10 @@ impl OperatorSettings {
             let capability = match url_of {
                 Some(name) if mirrored.contains(name) => Some(Capability::Alarms),
                 Some(_) => Some(Capability::Push),
+                None if key.eq_ignore_ascii_case(PATCH_ACCEPT_KEY) => {
+                    (self.last(PATCH_ACCEPT_KEY).as_deref() != Some("cleanMerge"))
+                        .then_some(Capability::Patches)
+                }
                 None => classify(key),
             };
             if let Some(capability) = capability {
@@ -727,8 +745,9 @@ fn quoted(value: &str) -> String {
 
 /// Pure. `None` for `include.path` (structure) and for what tree volumes
 /// build (`agentfs.overlaylimit`, whose value
-/// [`OperatorSettings::overlay_limit`] checks; every
-/// [`BUILT_KEYS`] key). The key is compared lower-cased (libgit2 lower-cases
+/// [`OperatorSettings::overlay_limit`] checks; `agentfs.patchremote` and
+/// `agentfs.patchfetchtimeout`, whose values [`OperatorSettings::patches`]
+/// checks; every [`BUILT_KEYS`] key). The key is compared lower-cased (libgit2 lower-cases
 /// section and variable names). First match wins: `agentfs.lfsthreshold`,
 /// `lfs.*`, `remote.<n>.lfsurl`, `remote.<n>.lfspushurl`,
 /// `remote.<n>.agentfslfscredentials`, `remote.<n>.agentfsmaxlfsobjectsize`
@@ -754,7 +773,7 @@ fn classify(key: &str) -> Option<Capability> {
     if key.starts_with("includeif.") && key.ends_with(".path") {
         return Some(Capability::Other);
     }
-    if key == OVERLAY_LIMIT_KEY {
+    if key == OVERLAY_LIMIT_KEY || BUILT_PATCH_KEYS.contains(&key.as_str()) {
         return None;
     }
     if key == "agentfs.lfsthreshold"
@@ -1103,7 +1122,10 @@ mod tests {
             ),
             ("agentfs.lfsthreshold", Some(Capability::Lfs)),
             ("lfs.url", Some(Capability::Lfs)),
-            ("agentfs.patchremote", Some(Capability::Patches)),
+            ("agentfs.patchremote", None),
+            ("agentfs.patchFetchTimeout", None),
+            ("agentfs.patchIntegrate", Some(Capability::Patches)),
+            // Built at `cleanMerge` only: `not_built`'s to judge.
             ("agentfs.patchAccept", Some(Capability::Patches)),
             ("agentfspusher.x.right", Some(Capability::Patches)),
             ("agentfs.pushinterval", Some(Capability::Push)),
@@ -1186,11 +1208,23 @@ mod tests {
             let built = BUILT_KEYS
                 .iter()
                 .any(|built| key == built || key.strip_prefix("remote.<name>.") == Some(*built));
+            let patch = BUILT_PATCH_KEYS.contains(&key.as_str())
+                || key.eq_ignore_ascii_case(PATCH_ACCEPT_KEY);
             assert!(
-                built || key == "remote.<name>.url" || key == OVERLAY_LIMIT_KEY,
+                built || patch || key == "remote.<name>.url" || key == OVERLAY_LIMIT_KEY,
                 "a row for a key tree volumes do not build: {line}"
             );
         }
+        for key in BUILT_PATCH_KEYS {
+            assert!(
+                documented(key),
+                "docs/configuration.md lacks a row for {key}"
+            );
+        }
+        assert!(
+            documented(&PATCH_ACCEPT_KEY.to_ascii_lowercase()),
+            "docs/configuration.md lacks a row for {PATCH_ACCEPT_KEY}"
+        );
     }
 
     fn with_config(text: &str) -> (tempfile::TempDir, OperatorSettings) {
@@ -1253,7 +1287,8 @@ mod tests {
         fs::write(
             &fragment,
             "[remote \"origin\"]\n\turl = http://example.com/r.git\n\
-             \tlfsurl = https://example.com/lfs\n[agentfs]\n\tpatchRemote = queue\n",
+             \tlfsurl = https://example.com/lfs\n[agentfs]\n\tpatchRemote = queue\n\
+             \tpatchIntegrate = merge\n",
         )
         .unwrap();
         let absent = fragments.path().join("absent");
@@ -1268,11 +1303,35 @@ mod tests {
         assert_eq!(
             settings.not_built(),
             [
-                not_built("agentfs.patchremote", Capability::Patches),
+                not_built("agentfs.patchintegrate", Capability::Patches),
                 not_built("remote.origin.lfsurl", Capability::Lfs),
                 not_built("remote.origin.url", Capability::Alarms),
             ]
         );
+    }
+
+    /// `agentfs.patchRemote` and `agentfs.patchFetchTimeout` are built;
+    /// `agentfs.patchAccept` is built at `cleanMerge` (its last value) and
+    /// reported not built at `approval` or `command`.
+    #[test]
+    fn the_patch_queue_keys_are_built_and_approvals_are_not() {
+        let built = settings_of(
+            "[agentfs]\n\tpatchRemote = none\n\tpatchFetchTimeout = 5s\n\tpatchAccept = cleanMerge\n",
+        );
+        assert!(built.not_built().is_empty(), "{:?}", built.not_built());
+        for value in ["approval", "command"] {
+            let gated = settings_of(&format!(
+                "[agentfs]\n\tpatchAccept = cleanMerge\n\tpatchAccept = {value}\n"
+            ));
+            assert_eq!(
+                gated.not_built(),
+                [NotBuilt {
+                    key: "agentfs.patchaccept".to_owned(),
+                    capability: Capability::Patches,
+                }],
+                "{value}"
+            );
+        }
     }
 
     #[test]

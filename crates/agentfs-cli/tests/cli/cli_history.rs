@@ -444,7 +444,7 @@ fn a_service_told_a_workload_is_attached_lands_no_patch() {
     );
     assert!(!log.contains("patch 1 applied"), "{log}");
     assert_eq!(fs::read_to_string(v.tree().join("a.txt")).unwrap(), "a0\n");
-    let out = v.run(["patch", "status"]);
+    let out = v.run(["status"]);
     assert!(stdout(&out).contains("1 queued"), "{}", stdout(&out));
 
     let log = v.serve().stop();

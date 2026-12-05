@@ -2,11 +2,10 @@
 # with `agentfs init --include /etc/agentfs/config`.
 #
 # The volume pushes its history to origin, under refs/agentfs/hermes/v<major>/
-# and the root as the branch agentfsRootBranch names. The patch queue is not
-# built on tree volumes yet. At every boot it logs `not built:
-# remote.origin.url (alarms): ...` (pushes run, failures are only logged)
-# and `not built: agentfs.patchremote (patches): ...`, counted by the
-# agentfs.not_built gauge.
+# and the root as the branch agentfsRootBranch names. At every boot it logs
+# `not built: remote.origin.url (alarms): ...` (pushes run, failures are
+# only logged), counted by the agentfs.not_built gauge, then fetches the
+# patches queued on origin and runs the patch queue before serving.
 [agentfs]
 	pushInterval = 60s
 	# Where iac queues patches to Hermes' files.

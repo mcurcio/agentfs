@@ -2,6 +2,7 @@
 //! through the Volume domain; `mount` prepares each view's mount point
 //! ([`mountpoint`]), reads the operator settings ([`settings`]), stages the
 //! volume through Volume, restores Trees and Clients on the store adapter,
+//! runs the patch queue before any view is bound (`crate::patch_cmd::at_boot`),
 //! makes or finds its fork through Trees (a new unkeyed one, or the open one
 //! under `--fork-key`), attaches (or, after a kill, rebinds) one client per
 //! view through Clients, serves each view through the view host on its
@@ -38,6 +39,7 @@ use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::clients::{Access, Binding, ClientError, ClientId, ClientSet};
 use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
+use agentfs_contracts::patches::QueueCounts;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea};
 use agentfs_contracts::trees::{ForkSettings, Landing, TreeError};
@@ -69,14 +71,16 @@ const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 
 /// The volume's gauges, registered on `meter`: its flagged saves
 /// (`agentfs.history.unverified`), its failed takes
-/// (`agentfs.takes.failing`, `agentfs.takes.failed`) and its landings that
-/// dropped a fork's save (`agentfs.takes.collided`). They read the staged
-/// volume's counts while the returned handles live, never the actor's lock.
+/// (`agentfs.takes.failing`, `agentfs.takes.failed`), its landings that
+/// dropped a fork's save (`agentfs.takes.collided`) and its patch queue as
+/// the boot's run left it (`agentfs.patch.queue_depth`, `agentfs.patch.held`,
+/// `agentfs.patch.blocked`). They read the staged volume's counts while the
+/// returned handles live, never the actor's lock.
 ///
 /// # Errors
 ///
 /// The actor stopped before the gauges could be registered.
-fn observe_volume(meter: &Meter, domains: &Domains) -> Result<VolumeGauges> {
+fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Result<VolumeGauges> {
     let (verification, takes, collisions, volume) = {
         let actor = domains
             .sessions()
@@ -96,10 +100,13 @@ fn observe_volume(meter: &Meter, domains: &Domains) -> Result<VolumeGauges> {
     telemetry::observe_takes(meter, std::sync::Arc::downgrade(&takes));
     let collided: CollisionsGauge = std::sync::Arc::new(move || collisions.counts());
     telemetry::observe_collisions(meter, &volume, std::sync::Arc::downgrade(&collided));
+    let patches: PatchesGauge = std::sync::Arc::new(move || patches);
+    telemetry::observe_patches(meter, std::sync::Arc::downgrade(&patches));
     Ok(VolumeGauges {
         _unverified: unverified,
         _takes: takes,
         _collided: collided,
+        _patches: patches,
     })
 }
 
@@ -108,6 +115,7 @@ struct VolumeGauges {
     _unverified: UnverifiedGauge,
     _takes: TakesGauge,
     _collided: CollisionsGauge,
+    _patches: PatchesGauge,
 }
 
 /// What keeps `agentfs.history.unverified` read.
@@ -115,6 +123,9 @@ type UnverifiedGauge = std::sync::Arc<dyn Fn() -> tree_actor::UnverifiedCounts +
 
 /// What keeps the failed takes' figures read.
 type TakesGauge = std::sync::Arc<dyn Fn() -> tree_actor::TakeFailureCounts + Send + Sync>;
+
+/// What keeps the patch queue's gauges read.
+type PatchesGauge = std::sync::Arc<dyn Fn() -> QueueCounts + Send + Sync>;
 
 /// What keeps `agentfs.takes.collided` read.
 type CollisionsGauge = std::sync::Arc<dyn Fn() -> tree_actor::CollisionCounts + Send + Sync>;
@@ -653,7 +664,7 @@ impl Mount {
             Ok(staged) => staged,
             Err(code) => return Ok(code),
         };
-        let _gauges = observe_volume(&self.meter, &staged.domains)?;
+        let _gauges = observe_volume(&self.meter, &staged.domains, staged.patches)?;
         let domains = &mut staged.domains;
         let mut specs = vec![root];
         if let Some(ForkView { mut spec, key }) = fork {

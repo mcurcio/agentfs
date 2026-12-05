@@ -31,6 +31,6 @@ pub use self::error::ServiceError;
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
 pub use self::launch::{Launcher, end_fork, init};
 pub use self::mirrors::{CredentialUnderView, MirrorStatus, credentials_under};
-pub use self::patches::{Fetch, QueueRun};
+pub use self::patches::{Fetch, QueueRun, queue_status};
 pub use self::recover::{RecoverError, Restored, revert_key};
 pub use self::takes::{TakeEvent, TakeObserver};

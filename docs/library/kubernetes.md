@@ -225,9 +225,9 @@ runbook](../runbooks/csi-recovery.md).
 
 - It records nothing itself: the hosts it runs do.
 - It pushes nothing itself, lands no patches and runs no release scan: each
-  volume's host pushes to its profile's remotes ([remotes](../remotes.md#tree-volumes)),
-  the patch queue is not built on tree volumes, and each host logs those
-  settings as not built.
+  volume's host pushes to its profile's remotes ([remotes](../remotes.md#tree-volumes))
+  and runs its patch queue at each start ([patches](../patches.md)), and
+  logs the settings it does not build as not built.
 - It does not delete a volume: DeleteVolume keeps the directory.
 - It serves one pod per claim, and never a volume on two nodes.
 - It never serves a recording-format volume.

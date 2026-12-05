@@ -5,11 +5,11 @@ configured with the standard `OTEL_*` environment variables. With no
 endpoint set, telemetry is off and costs nothing. This page lists every metric, span, log
 record and alarm event, with its attributes, and how to turn export on.
 
-`mount`, `run`, `record`, `flush`, `push`, `serve-history`, `patch apply`,
+`mount`, `run`, `record`, `flush`, `push`, `serve-history`,
 `fork finish` and `fork abandon` export telemetry (`restore` and `revert`
 export none); a front (`mount` or `record` with `--history-service`)
 exports its own. `host`, the CSI driver's per-volume process, exports
-the `agentfs.not_built` gauge, the latency figures ([below](#the-volume-lock)) and the
+the `agentfs.not_built` gauge, the patch gauges, the latency figures ([below](#the-volume-lock)) and the
 export-failure counter through the
 `OTEL_*` variables the node plugin passes on ([csi.md](csi.md#9-operations));
 the plugin itself exports nothing.
@@ -75,9 +75,9 @@ SDK and the exporter.
 | `agentfs.not_built` | gauge, by `capability` | Operator settings a tree volume has configured whose capability it does not build in full yet: `alarms` (a mirrored remote: its pushes run, and their failures are stderr lines, never alarms; [remotes](remotes.md#the-log-lines)), `push`, `patches`, `lfs` or `other`; no point for a capability with none ([engine](library/engine.md#operator-settings)) |
 | `agentfs.remotes.mode` | gauge, by `mode` | 1, with the volume's remotes mode: `pushed`, `none_valid` or `local_only` |
 | `agentfs.precheck.rejected_paths` | counter | Paths refused by fsck or limit checks, by stage and reason |
-| `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included |
-| `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked |
-| `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run |
+| `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included. On a tree volume (`mount`, `host`): the inbox's patches with no final verdict after the boot run |
+| `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked. On a tree volume: 1 when the boot run stopped (a gap or a failure) or could not run |
+| `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run. On a tree volume: patches held for the tip the inbox holds (`not_judged` included) after the boot run |
 | `agentfs.state.bytes` | gauge | Size of the state area by part; part `tmp_layer` is the sandbox overlay's tmp files |
 | `agentfs.telemetry.export_failures` | counter, per signal | Telemetry exports (traces, metrics, logs) that failed; counted by the binary, exported once metrics get through |
 | `agentfs.front.round_trip` | histogram, by request | A front's round trip to the history service (`record`, `tracked`, `ping`), in seconds |
@@ -245,6 +245,14 @@ path, a failed patch fetch, an ignored patch, a deferred patch queue, an
 identity fallback and a limited push, and ERROR for every other alarm, the event's message as the body and its fields
 (path, reason, remote, kind, heads, ...) as attributes; a push failure
 carries its stage as `agentfs.push.stage`.
+
+A tree volume's patch queue logs on stderr, not as alarms
+([patches](patches.md#telemetry)): `tree PatchHeld: patch=<n> tip=<t>
+reason=<r>[ paths=<p,...>]` for each patch held, `tree PatchBlocked:
+patch=<n> reason=gap|failed[: <why>]` when a run stops (and `tree
+PatchBlocked: the queue did not run: <why>` at a boot whose run could not
+start), and `tree PatchFetchFailed: remote=<r>: <why>` for a failed
+fetch. The gauges above carry the counts.
 
 ## Events
 

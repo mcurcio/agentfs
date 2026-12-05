@@ -1,8 +1,9 @@
 //! What `mount` and `host` share once their flags are read (docs/trees.md,
 //! "Volume lifecycle"): the volume staged and its domains restored as one
 //! launcher through the service (`agentfs_service::Domains`), whose take
-//! worker lands the forks, what a kill left of a restore or a revert
-//! finished before any view is bound, the view host started and its page dropper given
+//! worker lands the forks, what a kill left of a restore, a revert or a
+//! patch finished and the patch queue run before any view is bound
+//! (`crate::patch_cmd::at_boot`), the view host started and its page dropper given
 //! to that worker, the domains settled at each landing and failed take,
 //! each view's client detached as its view ends (a view at a mounted point
 //! holding a mirrored remote's credential refused before it mounts), the drain at a stop (every client of the launcher ended, every
@@ -19,6 +20,7 @@ use std::time::Duration;
 
 use agentfs_contracts::caps::IntegratorCap;
 use agentfs_contracts::clients::{Binding, ClientId};
+use agentfs_contracts::patches::QueueCounts;
 use agentfs_contracts::views::{MountOptions, MountPoint, ViewError, ViewId, Views};
 use agentfs_contracts::volume::VolumeError;
 use agentfs_engine::operator_settings::OperatorSettings;
@@ -46,6 +48,9 @@ pub(super) enum Trigger<T> {
 /// A volume staged and its domains restored, before its view host starts.
 pub(super) struct Staged<T> {
     pub(super) domains: Domains,
+    /// How the patch queue stood after the boot's run: what the patch
+    /// gauges read until the next boot.
+    pub(super) patches: QueueCounts,
     pub(super) sender: mpsc::Sender<Trigger<T>>,
     triggers: mpsc::Receiver<Trigger<T>>,
 }
@@ -56,8 +61,9 @@ pub(super) struct Staged<T> {
 /// are restored on one store), finishes what a kill left of an integrator's
 /// change as `by`, before any view is bound
 /// ([`Domains::finish_integrations`]: a failure is the line `tree
-/// IntegrationFailed: <error>` and never fails the boot), then installs the
-/// stop on SIGTERM and SIGINT. `Err` holds the exit status of a refusal:
+/// IntegrationFailed: <error>` and never fails the boot), runs the patch
+/// queue as `by` (`crate::patch_cmd::at_boot`, which never fails the boot
+/// either), then installs the stop on SIGTERM and SIGINT. `Err` holds the exit status of a refusal:
 /// busy (75) or another format (1).
 ///
 /// # Errors
@@ -81,10 +87,12 @@ pub(super) fn stage<T: Send + 'static>(
     if let Err(e) = domains.finish_integrations(by) {
         eprintln!("tree IntegrationFailed: {e}");
     }
+    let patches = crate::patch_cmd::at_boot(&mut domains, by, state, settings);
     let (sender, triggers) = mpsc::channel();
     stop_on_signals(sender.clone())?;
     Ok(Ok(Staged {
         domains,
+        patches,
         sender,
         triggers,
     }))
@@ -168,6 +176,7 @@ impl<T: Send + 'static> Serving<T> {
             mut domains,
             sender,
             triggers,
+            ..
         } = staged;
         let notify = {
             let sender = sender.clone();

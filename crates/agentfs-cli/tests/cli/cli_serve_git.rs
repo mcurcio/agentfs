@@ -1,6 +1,6 @@
 //! End-to-end tests of `agentfs serve-git` (bead agentfs-mia.9): the real binary serving a state area over git's
 //! smart HTTP on 127.0.0.1, `git http-backend` behind it, and the real
-//! `git` and `agentfs patch` as pushers.
+//! `git` as pusher.
 //!
 //! Skipped, with a message, when `git` is not installed. The CI `test` job
 //! runs them against the runner's git.
@@ -237,22 +237,6 @@ impl Setup {
         Oid::from_str(&self.git_ok(producer, &["rev-parse", "HEAD"])).unwrap()
     }
 
-    fn submit(&self, producer: &Path, url: &str, args: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentfs"));
-        cmd.args(["patch", "submit", "--volume", "demo", "--repo"])
-            .arg(producer)
-            .args(["--remote", url])
-            .args(args);
-        self.hermetic(&mut cmd);
-        cmd.output().unwrap()
-    }
-
-    fn file(&self, name: &str, content: &str) -> String {
-        let path = self.dir.path().join(name);
-        fs::write(&path, content).unwrap();
-        path.display().to_string()
-    }
-
     /// Installs `$GIT_DIR/hooks/patch-notify`, appending each notice as a
     /// JSON line to `notices.jsonl`.
     fn notify_hook(&self) {
@@ -362,51 +346,6 @@ fn basic(user: &str, token: &str) -> String {
         }
     }
     out
-}
-
-/// Acceptance 1: `agentfs patch submit` against serve-git queues
-/// `inbox/1`, `patch approve` records the approval, and `patch apply`
-/// with no daemon lands it.
-#[test]
-fn submit_against_serve_git() {
-    if !have_git() {
-        return;
-    }
-    let s = Setup::new();
-    s.pusher("iac", &["offer", "approve"]);
-    let served = s.serve();
-    let url = served.url("iac", "iac-token");
-    let p = s.producer("p");
-    let a1 = s.file("a1", "a1\n");
-    let out = s.submit(&p, &url, &["--put", &format!("a.txt={a1}"), "-m", "one"]);
-    assert!(
-        out.status.success(),
-        "{}{}",
-        text(&out.stdout),
-        text(&out.stderr)
-    );
-    let tip = s.local_ref(&inbox(1)).expect("queued as inbox/1");
-    assert_eq!(s.read("a.txt").as_deref(), Some("a0\n"), "not landed yet");
-
-    let mut approve = Command::new(env!("CARGO_BIN_EXE_agentfs"));
-    approve
-        .args(["patch", "approve", "1", "--volume", "demo", "--repo"])
-        .arg(&p)
-        .args(["--remote", &url]);
-    s.hermetic(&mut approve);
-    let out = approve.output().unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(s.local_ref(&approved(1)), Some(tip));
-
-    s.ok(&["patch", "apply"]);
-    assert_eq!(s.read("a.txt").as_deref(), Some("a1\n"));
-    let repo = s.local();
-    let landed = repo.find_commit(s.branch_head()).unwrap();
-    assert!(
-        landed.message().unwrap().contains("Agentfs-Inbox: 1\n"),
-        "{:?}",
-        landed.message()
-    );
 }
 
 /// Acceptance 2: a push is admitted whole by the pusher's rights or not
@@ -542,15 +481,14 @@ fn an_unlandable_patch_is_not_kept() {
 }
 
 /// Acceptance 4: with `agentfs run` holding the volume, a push is judged
-/// and the integrator told it is ready; nothing lands. The integrator's
-/// apply is answered 409, attached.
+/// and the integrator told it is ready; nothing lands.
 #[test]
 fn arrival_judges_and_notifies_never_lands() {
     if !have_git() {
         return;
     }
     let s = Setup::new();
-    s.pusher("iac", &["offer", "integrator"]);
+    s.pusher("iac", &["offer"]);
     s.notify_hook();
     let head = s.branch_head();
     let mut run = s
@@ -571,10 +509,9 @@ fn arrival_judges_and_notifies_never_lands() {
     }
     let served = s.serve();
     let url = served.url("iac", "iac-token");
-    let p = s.producer("p");
-    let a1 = s.file("a1", "a1\n");
-    let out = s.submit(&p, &url, &["--put", &format!("a.txt={a1}"), "-m", "one"]);
-    let (apply, body) = served.http("POST", "/agentfs/apply", Some("Bearer iac-token"));
+    let p = s.producer_on_branch("p", &url);
+    s.commit(&p, "a1\n", "one");
+    let out = s.git(&p, &["push", &url, &format!("HEAD:{}", inbox(1))]);
     let _ = run.kill();
     let _ = run.wait();
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -590,44 +527,6 @@ fn arrival_judges_and_notifies_never_lands() {
         "the tree is unchanged"
     );
     assert_eq!(s.branch_head(), head, "nothing landed");
-    assert_eq!(apply, 409, "{body}");
-    let reply: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
-    assert_eq!(
-        reply["attached"]["message"],
-        "workload attached; lands at next mount"
-    );
-}
-
-/// `POST /agentfs/apply` needs the Integrator right: no credentials is a
-/// 401, a pusher with only `offer` a 403 that lands nothing, and one with
-/// the right lands the queue (nothing attached).
-#[test]
-fn apply_needs_the_integrator_right() {
-    if !have_git() {
-        return;
-    }
-    let s = Setup::new();
-    s.pusher("iac", &["offer"]);
-    s.pusher("ops", &["integrator"]);
-    let head = s.branch_head();
-    let served = s.serve();
-    let url = served.url("iac", "iac-token");
-    let p = s.producer("p");
-    let a1 = s.file("a1", "a1\n");
-    let out = s.submit(&p, &url, &["--put", &format!("a.txt={a1}"), "-m", "one"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(s.local_ref(&inbox(1)).is_some());
-
-    assert_eq!(served.http("POST", "/agentfs/apply", None).0, 401);
-    let (status, body) = served.http("POST", "/agentfs/apply", Some("Bearer iac-token"));
-    assert_eq!(status, 403, "{body}");
-    assert!(body.contains("iac may not apply the queue"), "{body}");
-    assert_eq!(s.read("a.txt").as_deref(), Some("a0\n"), "nothing landed");
-    assert_eq!(s.branch_head(), head, "nothing landed");
-
-    let (status, body) = served.http("POST", "/agentfs/apply", Some("Bearer ops-token"));
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(s.read("a.txt").as_deref(), Some("a1\n"), "{body}");
 }
 
 /// Acceptance 5: serve-git is the patch source, so a patch remote refuses

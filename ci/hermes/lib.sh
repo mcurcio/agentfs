@@ -258,18 +258,21 @@ hermes_check_recorded() {
   done
 }
 
-# On the tree engine the patch queue is not built and push failures are
-# only logged: every boot of the volume's agentfs process (the sidecar, or
-# the CSI driver's host of the volume) logs the remote it mirrors
-# (`alarms`) and the patch source the operator settings name
-# (deploy/examples/hermes/config), one line per key, and serves anyway.
-# <boots> is how many times it has started.
+# On the tree engine push failures are only logged: every boot of the
+# volume's agentfs process (the sidecar, or the CSI driver's host of the
+# volume) logs the remote it mirrors (`alarms`) and serves anyway. The patch
+# source the operator settings name (deploy/examples/hermes/config) is
+# built: it is never logged as not built. <boots> is how many times it has
+# started.
 hermes_check_not_built() { # boots
   local logs key n
   logs=$(agentfs_logs)
-  for key in 'remote.origin.url (alarms)' 'agentfs.patchremote (patches)'; do
-    n=$(printf '%s\n' "$logs" | grep -cF "not built: $key: " || true)
-    [ "$n" -ge "$1" ] || fail "not built: $key was logged $n time(s) in $1 boot(s)"
-    pass "not built: $key, logged at each of $1 boot(s)"
-  done
+  key='remote.origin.url (alarms)'
+  n=$(printf '%s\n' "$logs" | grep -cF "not built: $key: " || true)
+  [ "$n" -ge "$1" ] || fail "not built: $key was logged $n time(s) in $1 boot(s)"
+  pass "not built: $key, logged at each of $1 boot(s)"
+  if printf '%s\n' "$logs" | grep -F "not built: agentfs.patchremote" >/dev/null; then
+    fail "the patch source was logged as not built"
+  fi
+  pass "the patch source is built"
 }

@@ -1,758 +1,675 @@
-//! `agentfs patch` and the mount's patch phase.
+//! `agentfs patch` on tree volumes (docs/patches.md,
+//! docs/runbooks/patch-queue.md), each a thin call of the service or of
+//! `git`, and the queue's run at a boot.
 //!
-//! - `patch submit` and `patch approve` are the producer side: they run in
-//!   the producer's git repository and drive its `git`
-//!   ([`agentfs_core::patch::submit`]).
-//! - `patch apply` asks a running daemon first (the control socket's
-//!   `apply`, bead agentfs-mia.5): a daemon always counts as attached, so
-//!   it only judges the queue ([`Queue::judge`]), notifies, and answers
-//!   "workload attached; lands at next mount" (exit 75). With no daemon it
-//!   fetches and applies the queue with the volume stopped (it takes the
-//!   state-area lock), as a mount does before it serves.
-//! - A push arriving at `agentfs serve-git` judges the queue the same way
-//!   ([`serve_judge`] under a daemon, [`judge`] under the lock; bead
-//!   agentfs-mia.9), notifying without an apply answer.
-//! - Every queue run and every judging tells the integrator what changed
-//!   ([`notify`]: the `patch-notify` hook, the notify webhook).
-//! - `patch status` reads `meta/patch.json` and the status ref without
-//!   the lock.
+//! - `patch apply` runs the queue on a stopped volume
+//!   ([`agentfs_service::Domains::run_patches`], exit 75 while another
+//!   process holds it): the inbox fetched from the patch remote (not with
+//!   `--no-fetch`), then each patch taken as a keyed fork made at its parent
+//!   and landed by the fork rules, or held. Exit 1 when a patch is held or
+//!   the run stopped.
+//! - `mount` and `host` run the same queue at boot ([`at_boot`]), after
+//!   what a kill left of an integrator's change is finished and before any
+//!   view is bound; the run never fails a boot, and its counts are what the
+//!   patch gauges read until the next boot.
+//! - `patch status` reads the Patches row `history.git` holds and the
+//!   inbox, with no lock ([`agentfs_service::queue_status`]).
+//! - `patch submit` runs in the producer's git repository: one commit in
+//!   the volume's layout ([`agentfs_engine::layout`]) on the root's head as
+//!   the remote holds it (or `--on REV`), pushed to the next free
+//!   `refs/agentfs/<volume>/v0/inbox/<n>`, leased.
+//!
+//! A recording state area is refused (exit 1), naming the upgrading
+//! runbook.
 
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::Mutex;
+use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use serde::Serialize;
 
-use agentfs_core::config::Settings;
-use agentfs_core::events::{Event, Events};
-use agentfs_core::history::History;
-use agentfs_core::identity::Identity;
-use agentfs_core::lfs::fetch::Fetcher;
-use agentfs_core::lock::StateLock;
-use agentfs_core::patch::accept;
-use agentfs_core::patch::attached::Deferred;
-use agentfs_core::patch::fetch::{FetchOutcome, fetch_inbox};
-use agentfs_core::patch::integrate;
-use agentfs_core::patch::notify::{self, ApplyAnswer};
-use agentfs_core::patch::queue::{JudgeContext, Queue, QueueContext, QueueReport, record_failure};
-use agentfs_core::patch::status::{PatchState, StatusDoc, read_status};
-use agentfs_core::patch::status_ref;
-use agentfs_core::patch::submit::{self, ApproveRequest, GitCli, Source, SubmitRequest};
-use agentfs_core::patch::{BlockReason, PatchError, Verdict};
-use agentfs_core::record::Caller;
-use agentfs_core::telemetry::Telemetry;
-use agentfs_core::volume::{Committer, Recorder, StateDir};
-use agentfs_os::confined::Dir;
+use agentfs_contracts::caps::{IntegratorCap, Minter};
+use agentfs_contracts::name::VolumeName;
+use agentfs_contracts::patches::{
+    PatchNumber, PatchesRow, QueueCounts, QueueStop, StopReason, Verdict,
+};
+use agentfs_contracts::paths::TreeName;
+use agentfs_contracts::replication::{CarriedRef, Prefix};
+use agentfs_engine::layout;
+use agentfs_engine::operator_settings::OperatorSettings;
+use agentfs_engine::tree_actor::rules_dir;
+use agentfs_service::{Domains, Fetch, QueueRun};
 
-use crate::control::{self, ClientError, Reply, Request};
-use crate::{EXIT_LOCKED, Pod, Session, current_gid, current_uid};
+use crate::launcher;
+use crate::pod_args::PodArgs;
 
-/// What `patch apply` is answered while a daemon holds the volume.
-pub const ATTACHED: &str = "workload attached; lands at next mount";
+/// The trailer that makes a patch a barrier.
+const BARRIER: &str = "Agentfs-Barrier: yes";
+
+/// How many inbox numbers `patch submit` tries when other submitters take
+/// the next one first.
+const ATTEMPTS: u32 = 10;
 
 #[derive(Subcommand)]
 pub enum PatchCommand {
-    /// Queue a patch for a volume (run in the producer's git repository):
-    /// a branch, given by its tip COMMIT, whose commits since the volume's
-    /// branch are the patch, or one commit built on the remote branch head
-    /// from --put/--delete. Pushed to the next free inbox number; a race
-    /// with another submitter takes the next.
+    /// Queue a patch for a tree volume (run in the producer's git
+    /// repository): one commit in the volume's layout on the root's head as
+    /// the remote holds it (or --on REV), built from --put/--delete, or a
+    /// given TIP squashed onto its merge base with that head. Pushed to the
+    /// next free inbox number, leased; prints `queued <n>`.
     Submit(SubmitArgs),
-    /// Approve queued patch N for a volume whose agentfs.patchAccept is
-    /// `approval` (run in the producer's git repository): its tip as the
-    /// remote lists it goes to refs/agentfs/<volume>/approved/<N>. A
-    /// replaced patch needs approving again.
-    Approve(ApproveArgs),
-    /// Fetch and apply the volume's patch queue now, with the volume
-    /// stopped (takes the state-area lock; exit 75 when it is busy). Exit
-    /// 1 when the queue is blocked or a patch was set aside. While a daemon
-    /// holds the volume, it judges the queue instead and nothing lands:
-    /// "workload attached; lands at next mount", exit 75.
-    Apply {
-        /// Apply what is already fetched; do not contact the patch remote.
-        #[arg(long)]
-        no_fetch: bool,
-        #[command(flatten)]
-        pod: Pod,
-    },
+    /// Run the volume's patch queue now, with the volume stopped (exit 75
+    /// while another process holds it): fetch the inbox, then take each
+    /// patch as a keyed fork at its parent, landed by the fork rules. Exit 1
+    /// when a patch is held or the run stopped.
+    Apply(ApplyArgs),
     /// Show the patch queue as the last run left it (no lock, no network).
     Status {
-        /// The status document (`status.json`) and the local cache, as JSON.
+        /// The Patches row and the queue's counts, as JSON.
         #[arg(long)]
         json: bool,
     },
 }
 
 #[derive(Args)]
+pub struct ApplyArgs {
+    /// Run with what the inbox holds; do not contact the patch remote.
+    #[arg(long)]
+    no_fetch: bool,
+    #[command(flatten)]
+    pod: PodArgs,
+}
+
+#[derive(Args)]
 pub struct SubmitArgs {
-    /// The tip of the branch to queue (any revision); its commits since the
-    /// volume's branch are the patch. Omit to build one commit from
-    /// --put/--delete on the remote branch head.
-    commit: Option<String>,
+    /// A commit in the volume's layout whose tree is the patch (any
+    /// revision): squashed onto its merge base with the head. Omit to build
+    /// one commit from --put/--delete.
+    tip: Option<String>,
     /// The volume.
     #[arg(long, env = "AGENTFS_VOLUME")]
     volume: String,
-    /// The remote (name or URL) the volume pushes to.
+    /// The remote (name or URL) the volume pushes to and fetches its inbox
+    /// from.
     #[arg(long, default_value = "origin")]
     remote: String,
-    /// The volume's branch (default: agentfs/<volume>).
-    #[arg(long)]
-    branch: Option<String>,
+    /// The commit to build on (default: the root's head as the remote holds
+    /// it, refs/agentfs/<volume>/v0/root).
+    #[arg(long, value_name = "REV")]
+    on: Option<String>,
     /// The producer's git repository.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Write PATH in the tree with the content of FILE; repeatable.
     #[arg(long = "put", value_name = "PATH=FILE")]
     puts: Vec<String>,
-    /// Remove PATH from the tree; repeatable.
+    /// Remove the file or link PATH from the tree; repeatable.
     #[arg(long = "delete", value_name = "PATH")]
     deletes: Vec<String>,
     /// The commit message of a built patch.
-    #[arg(short = 'm', long = "message", default_value = "")]
+    #[arg(short = 'm', long = "message", default_value = "agentfs patch")]
     message: String,
-    /// `Name <email>`, the author of a built patch (default: git's user).
+    /// Make the patch a barrier: while it is held, every later patch waits
+    /// (the `Agentfs-Barrier: yes` trailer).
     #[arg(long)]
-    author: Option<String>,
-    /// Replace queued patch N (it must still be what was listed).
+    barrier: bool,
+    /// Replace queued patch N, leased on what the remote lists.
     #[arg(long, value_name = "N")]
     replace: Option<u64>,
     /// Replace queued patch N with an empty patch, so the queue moves on.
-    #[arg(long, value_name = "N", conflicts_with_all = ["commit", "puts", "deletes", "replace"])]
+    #[arg(long, value_name = "N", conflicts_with_all = ["tip", "puts", "deletes", "replace"])]
     skip: Option<u64>,
-    /// Fetch only this many commits of history (shallow producers).
-    #[arg(long)]
-    depth: Option<u32>,
-    /// Inbox numbers to try when other submitters race.
-    #[arg(long, default_value_t = submit::DEFAULT_ATTEMPTS)]
-    attempts: u32,
-    /// Make the patch a barrier: while it is set aside, every later patch
-    /// waits. A built or skip patch gets the `Agentfs-Barrier: yes`
-    /// trailer; a given COMMIT must already carry it.
-    #[arg(long)]
-    barrier: bool,
 }
 
-#[derive(Args)]
-pub struct ApproveArgs {
-    /// The queued patch's inbox number.
-    inbox: u64,
-    /// The volume.
-    #[arg(long, env = "AGENTFS_VOLUME")]
-    volume: String,
-    /// The remote (name or URL) the volume pushes to.
-    #[arg(long, default_value = "origin")]
-    remote: String,
-    /// The producer's git repository.
-    #[arg(long, default_value = ".")]
-    repo: PathBuf,
-    /// The tip you mean (a full commit id): refused if the queue holds
-    /// another.
-    #[arg(long = "patch", value_name = "OID")]
-    patch: Option<String>,
-}
-
-pub fn run(
-    command: PatchCommand,
-    state: &StateDir,
-    root: Option<&Path>,
-    wait_lock: std::time::Duration,
-) -> Result<ExitCode> {
+/// `agentfs patch ...`.
+///
+/// # Errors
+///
+/// The command's own failures (the volume not opened, `git` not run).
+pub fn run(command: PatchCommand, state: &Path, minter: Minter) -> Result<ExitCode> {
     match command {
-        PatchCommand::Submit(args) => submit_cmd(args),
-        PatchCommand::Approve(args) => approve_cmd(args),
-        PatchCommand::Apply { no_fetch, pod } => {
-            crate::refuse_finished(state)?;
-            if let Some(code) = apply_client(state, !no_fetch) {
-                return Ok(code);
-            }
-            let Some(root) = root else {
-                bail!("patch apply needs --root (or AGENTFS_ROOT): the backing tree");
-            };
-            let _lock = StateLock::acquire(state, "patch apply", wait_lock)?;
-            let session = Session::start(state, &pod)?;
-            let (recorder, committer, _) = session.open(state, root, &pod)?;
-            let settings = committer.history().settings().clone();
-            let report = run_queue(
-                state,
-                &settings,
-                &recorder,
-                &committer,
-                root,
-                session.telemetry(),
-                &session.events,
-                !no_fetch,
-                true,
-            );
-            // Telemetry is flushed on failure too: the alarm and gauges.
-            session.finish();
-            let report = report?;
-            Ok(
-                if report.blocked.is_some() || !report.set_aside.is_empty() {
-                    ExitCode::FAILURE
-                } else {
-                    ExitCode::SUCCESS
-                },
-            )
-        }
-        PatchCommand::Status { json } => status_cmd(state, json),
+        PatchCommand::Submit(args) => submit(args),
+        PatchCommand::Apply(args) => apply(state, &args, minter),
+        PatchCommand::Status { json } => status(state, json),
     }
 }
 
-fn submit_cmd(args: SubmitArgs) -> Result<ExitCode> {
-    let source = if let Some(n) = args.skip {
-        Source::Skip(n)
-    } else if let Some(commit) = args.commit {
-        if !args.puts.is_empty() || !args.deletes.is_empty() {
-            bail!("give either COMMIT or --put/--delete, not both");
-        }
-        Source::Commit(commit)
+/// `patch apply`: the queue run on the volume opened with nothing serving
+/// it.
+fn apply(state: &Path, args: &ApplyArgs, minter: Minter) -> Result<ExitCode> {
+    let (mut domains, by) = match crate::recovery::open(state, &args.pod, minter)? {
+        Ok(opened) => opened,
+        Err(code) => return Ok(code),
+    };
+    let operator = OperatorSettings::read(state).context("reading the operator settings")?;
+    log_merge_drivers(state);
+    let mut settings = operator.patches()?;
+    if args.no_fetch {
+        settings.fetch_timeout = None;
+    }
+    let run = domains.run_patches(&by, state, &settings)?;
+    for line in run_lines(&run) {
+        println!("{line}");
+    }
+    Ok(if run.held_or_stopped() {
+        ExitCode::FAILURE
     } else {
-        if args.puts.is_empty() && args.deletes.is_empty() {
-            bail!("nothing to submit: give COMMIT, --put/--delete, or --skip N");
-        }
-        let mut puts = Vec::new();
-        for put in &args.puts {
-            let Some((path, file)) = put.split_once('=') else {
-                bail!("--put {put:?} is not PATH=FILE");
-            };
-            puts.push((path.to_owned(), PathBuf::from(file)));
-        }
-        Source::Build {
-            puts,
-            deletes: args.deletes,
-            message: args.message,
-            author: args.author,
-        }
-    };
-    let request = SubmitRequest {
-        branch: args
-            .branch
-            .unwrap_or_else(|| format!("agentfs/{}", args.volume)),
-        remote: args.remote,
-        volume: args.volume,
-        source,
-        replace: args.replace,
-        attempts: args.attempts,
-        depth: args.depth,
-        barrier: args.barrier,
-    };
-    let done = submit::submit(&GitCli::new(&args.repo), &request)?;
-    println!(
-        "queued patch {} as {} ({}, {} commit(s) on {})",
-        done.inbox, done.ref_name, done.oid, done.commits, done.base
-    );
-    if done.raced > 0 {
-        println!("{} number(s) taken by other submitters first", done.raced);
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn approve_cmd(args: ApproveArgs) -> Result<ExitCode> {
-    let request = ApproveRequest {
-        remote: args.remote,
-        volume: args.volume,
-        inbox: args.inbox,
-        expect: args.patch,
-    };
-    let done = submit::approve(&GitCli::new(&args.repo), &request)?;
-    println!(
-        "approved patch {} ({}) as {}",
-        done.inbox, done.tip, done.ref_name
-    );
-    Ok(ExitCode::SUCCESS)
-}
-
-/// A verdict as `patch status` and `patch apply` print it: its label
-/// (`held`, `waiting`, `awaiting`, `not judged`) and what follows the
-/// patch's number.
-pub(crate) fn verdict_parts(verdict: &Verdict) -> (&'static str, String) {
-    match verdict {
-        Verdict::Held {
-            reason, message, ..
-        } => ("held", format!(" ({reason}): {message}")),
-        Verdict::Waiting { why, behind } => (
-            "waiting",
-            format!(
-                " behind {} ({})",
-                behind
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-                why.as_str()
-            ),
-        ),
-        Verdict::Awaiting { what } => ("awaiting", format!(" ({})", what.as_str())),
-        Verdict::NotJudged { rule, message } => ("not judged", format!(" ({rule}): {message}")),
-        Verdict::Ready => ("ready", String::new()),
-    }
-}
-
-/// `patch apply` through a running daemon: its exit status, or `None`
-/// when no daemon answers (no socket, a reply this build cannot read, or
-/// a daemon from before `apply`), and the command takes the lock path.
-fn apply_client(state: &StateDir, fetch: bool) -> Option<ExitCode> {
-    let reply = match control::call(&state.control_dir(), &Request::apply(fetch)) {
-        Ok(reply) => reply,
-        Err(ClientError::NotRunning | ClientError::Protocol(_)) => return None,
-        Err(ClientError::Io(e)) => {
-            eprintln!(
-                "error: a daemon seems to be running, but its control socket in {} cannot be \
-                 used: {e}",
-                state.control_dir().display()
-            );
-            eprintln!("hint: run as root or as the user the daemon runs as");
-            return Some(ExitCode::FAILURE);
-        }
-    };
-    Some(match reply {
-        Reply::Attached { message, verdicts } => {
-            for (n, verdict) in &verdicts {
-                let (label, detail) = verdict_parts(verdict);
-                eprintln!("patch {n} {label}{detail}");
-            }
-            eprintln!("patches: {message}");
-            ExitCode::from(EXIT_LOCKED)
-        }
-        // A daemon from before `apply`: the lock path, which refuses.
-        Reply::Error(message) if message.contains("unknown variant") => return None,
-        Reply::Error(message) => {
-            eprintln!("patch apply failed: {message}");
-            ExitCode::FAILURE
-        }
-        Reply::Refused { message, hint, .. } => {
-            eprintln!("patch apply refused: {message}");
-            if let Some(hint) = hint {
-                eprintln!("hint: {hint}");
-            }
-            ExitCode::FAILURE
-        }
-        Reply::Busy(message) => {
-            eprintln!("error: {message}");
-            ExitCode::from(EXIT_LOCKED)
-        }
-        Reply::Pushed(_)
-        | Reply::Received { .. }
-        | Reply::Checkpoint { .. }
-        | Reply::Judged { .. } => {
-            eprintln!("patch apply failed: the daemon answered another request's reply");
-            ExitCode::FAILURE
-        }
+        ExitCode::SUCCESS
     })
 }
 
-/// What a daemon judges an apply with (bead agentfs-mia.5): its alarms,
-/// its telemetry and its committer identity, which signs the status.
-#[derive(Clone)]
-pub struct Applier {
-    events: Events,
-    telemetry: Telemetry,
-    committer: Identity,
-}
-
-impl Applier {
-    pub fn new(committer: &Committer, events: Events, telemetry: &Telemetry) -> Self {
-        Self::with_identity(committer.committer_identity(), events, telemetry)
-    }
-
-    /// With no volume open (`serve-git`'s arrival hook under the lock):
-    /// the committer identity rendered from the settings.
-    pub fn with_identity(committer: Identity, events: Events, telemetry: &Telemetry) -> Self {
-        Self {
-            events,
-            telemetry: telemetry.clone(),
-            committer,
-        }
-    }
-}
-
-/// One apply judged at a time: they write one status ref and one cursor.
-static APPLYING: Mutex<()> = Mutex::new(());
-
-/// The control socket's `apply` (bead agentfs-mia.5): a running daemon
-/// always counts as attached (a front may attach mid-landing), so the
-/// queue is fetched (unless the request says not to) and judged against
-/// the head as it is, read only, with its own history handle
-/// ([`Queue::judge`]); the status is written and the integrator notified
-/// with `apply.kind = attached`. Nothing lands.
-pub fn serve_apply(state: &StateDir, applier: &Applier, request: &Request) -> Reply {
-    let _one = APPLYING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let answer = ApplyAnswer::Attached {
-        message: ATTACHED.to_owned(),
+/// The queue's run at a `mount`'s or a `host`'s boot, as the integrator
+/// `by`, with the operator settings read at boot: after
+/// `Domains::finish_integrations` and before any view is bound. Never
+/// fails the boot: settings it cannot read or a run that cannot record are
+/// one line each, and the counts then say the queue is blocked. Its counts
+/// are what the patch gauges read until the next boot.
+pub(crate) fn at_boot(
+    domains: &mut Domains,
+    by: &IntegratorCap,
+    state: &Path,
+    settings: &OperatorSettings,
+) -> QueueCounts {
+    let blocked = QueueCounts {
+        blocked: true,
+        ..QueueCounts::default()
     };
-    match judge_and_tell(state, applier, !request.no_fetch, Some(answer)) {
-        Ok(verdicts) => Reply::Attached {
-            message: ATTACHED.to_owned(),
-            verdicts,
-        },
-        Err(e) => Reply::Error(format!("judging the patch queue: {e:#}")),
-    }
-}
-
-/// The control socket's `judge` (bead agentfs-mia.9): [`judge`].
-pub fn serve_judge(state: &StateDir, applier: &Applier) -> Reply {
-    match judge(state, applier) {
-        Ok(verdicts) => Reply::Judged { verdicts },
-        Err(e) => Reply::Error(format!("judging the patch queue: {e:#}")),
-    }
-}
-
-/// A push arrived at `serve-git` (bead agentfs-mia.9): the queue as it is
-/// is judged ([`Queue::judge`], no fetch: serve-git is the patch source)
-/// and the integrator notified, with no apply answer. Nothing lands. Run by
-/// a daemon, or by the arrival hook holding the state-area lock.
-pub(crate) fn judge(state: &StateDir, applier: &Applier) -> Result<Vec<(u64, Verdict)>> {
-    let _one = APPLYING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    judge_and_tell(state, applier, false, None)
-}
-
-/// Fetches (when `fetch`), judges and notifies; `answer` is what the notice
-/// says to an apply call, if one asked.
-fn judge_and_tell(
-    state: &StateDir,
-    applier: &Applier,
-    fetch: bool,
-    answer: Option<ApplyAnswer>,
-) -> Result<Vec<(u64, Verdict)>> {
-    let settings = Settings::load(&state.git())
-        .with_context(|| format!("reading {}", state.git().display()))?;
-    let fetched = fetch_queue(state, &settings, &applier.events, fetch);
-    // Opened after the fetch, so it sees the objects it brought.
-    let history = History::open(&state.git())
-        .with_context(|| format!("opening {}", state.root().display()))?;
-    let settings = history.settings();
-    let integrator = integrate::integrator(settings.patch_integrate, &state.git());
-    let rule = accept::rule(
-        settings.patch_accept,
-        &state.git(),
-        settings.patch_accept_timeout,
-    );
-    let judgement = Queue::judge(&JudgeContext {
-        state,
-        history: &history,
-        integrator: integrator.as_ref(),
-        rule: rule.as_ref(),
-        events: &applier.events,
-        telemetry: &applier.telemetry,
-        committer: &applier.committer,
-        fetch: fetched.as_ref(),
-    })
-    .context("judging patches")?;
-    warn_unnotified(notify::tell(
-        state,
-        &history,
-        judgement.status,
-        &[],
-        answer,
-        &applier.events,
-    ));
-    Ok(judgement.verdicts)
-}
-
-/// A failed notify method is alarmed by [`notify::deliver`]; failing to
-/// read or write the state is a warning: the queue's work stands.
-fn warn_unnotified(result: std::result::Result<notify::Delivery, PatchError>) {
-    if let Err(e) = result {
-        eprintln!("warning: telling the integrator of the patch queue's changes: {e}");
-    }
-}
-
-#[derive(Serialize)]
-struct StatusJson {
-    /// `meta/patch.json`.
-    cache: PatchState,
-    /// The local status ref's `status.json`, if there is one.
-    status: Option<StatusDoc>,
-}
-
-fn status_cmd(state: &StateDir, json: bool) -> Result<ExitCode> {
-    let history = History::open(&state.git())
-        .with_context(|| format!("opening {}", state.root().display()))?;
-    let cache = PatchState::load(&state.patch_state());
-    let repo = history.repo();
-    let status = repo
-        .refname_to_id(&status_ref(&history.settings().volume))
-        .ok()
-        .and_then(|oid| read_status(repo, oid).ok());
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&StatusJson { cache, status })?
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
-    println!("patches:   {}", cache.summary());
-    match history.settings().patch_remote() {
-        Some(remote) => println!("remote:    {}", remote.name),
-        None => println!("remote:    none (agentfs.patchRemote)"),
-    }
-    if let Some(status) = status {
-        if let Some(fetch) = &status.fetch
-            && !fetch.ok
-        {
-            println!(
-                "fetch:     failed from {}: {}",
-                fetch.remote,
-                fetch.error.as_deref().unwrap_or("unknown")
-            );
+    log_merge_drivers(state);
+    let settings = match settings.patches() {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("tree PatchBlocked: the queue did not run: {e}");
+            return blocked;
         }
-        for q in &status.queue {
-            println!("queued:    {} {}", q.inbox, q.patch);
-        }
-        for q in &status.queue {
-            if let Some(verdict) = &q.verdict {
-                let (label, detail) = verdict_parts(verdict);
-                println!("{:<10} {}{detail}", format!("{label}:"), q.inbox);
+    };
+    match domains.run_patches(by, state, &settings) {
+        Ok(run) => {
+            // On stderr with the boot's other lines; a quiet queue says
+            // nothing.
+            let quiet = run.verdicts.is_empty()
+                && run.stopped.is_none()
+                && run.counts == QueueCounts::default();
+            if !quiet {
+                for line in run_lines(&run) {
+                    eprintln!("{line}");
+                }
             }
+            run.counts
         }
-        if let Some(b) = &status.blocked {
-            println!("blocked:   {} ({}): {}", b.inbox, b.reason, b.message);
-            println!("           {}", b.hint());
-        }
-        for i in &status.ignored {
-            println!("ignored:   {} ({})", i.ref_name, i.why);
+        Err(e) => {
+            eprintln!("tree PatchBlocked: the queue did not run: {e}");
+            blocked
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
-/// The patch phase of a daemon's start: with
-/// nothing attached (`deferred` is `None`) the queue lands
-/// ([`apply_queue`]). Otherwise it is judged as an apply under a daemon
-/// is ([`Queue::judge`], fetching the inbox), the integrator is told, and
-/// when anything is queued `PatchQueueDeferred` is raised: those patches
-/// land at the next start with nothing attached. Never fails: the volume
-/// serves anyway.
-#[allow(clippy::too_many_arguments)]
-pub fn queue_at_start(
-    state: &StateDir,
-    settings: &Settings,
-    recorder: &Recorder,
-    committer: &Committer,
-    root: &Path,
-    telemetry: &Telemetry,
-    events: &Events,
-    deferred: Option<Deferred>,
-) {
-    let Some(reason) = deferred else {
-        if let Err(e) = apply_queue(
-            state, settings, recorder, committer, root, telemetry, events, true,
-        ) {
-            eprintln!("patches: the queue could not run: {e:#}");
-        }
+/// Each `merge=<driver>` in the operator's `info/attributes`, logged as
+/// not built: a patch lands by the fork rules, never through a merge
+/// driver.
+fn log_merge_drivers(state: &Path) {
+    let Ok(text) = std::fs::read_to_string(rules_dir(state).join("attributes")) else {
         return;
     };
-    let applier = Applier::new(committer, events.clone(), telemetry);
-    let judged = {
-        let _one = APPLYING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        judge_and_tell(state, &applier, true, None)
-    };
-    if let Err(e) = &judged {
-        eprintln!("patches: judging the queue: {e:#}");
-    }
-    let queued = PatchState::load(&state.patch_state()).queue_depth as usize;
-    eprintln!(
-        "patches: not applied at this start: {}; {queued} patch(es) stay queued and land at the \
-         next start with nothing attached",
-        reason.describe()
-    );
-    if queued > 0 {
-        events.emit(Event::PatchQueueDeferred {
-            reason: reason.as_str(),
-            queued,
-        });
-    }
-}
-
-/// The patch phase: with the volume open and nothing
-/// serving the tree, fetch the inbox from the patch remote (best effort,
-/// unless `fetch` is false or `agentfs.patchFetchTimeout` is 0) and apply
-/// the queue. A blocked queue is an alarm, not an error: the volume
-/// serves anyway. An `Err` is a failure to run the queue at all (reading
-/// the history or the state area, opening the tree or the LFS cache): it
-/// raises a `PatchBlocked` alarm (reason `failed`, inbox 0) and is recorded
-/// as blocked in `meta/patch.json` and the status ref, so the gauges and
-/// `agentfs status` show it.
-#[allow(clippy::too_many_arguments)]
-fn apply_queue(
-    state: &StateDir,
-    settings: &Settings,
-    recorder: &Recorder,
-    committer: &Committer,
-    root: &Path,
-    telemetry: &Telemetry,
-    events: &Events,
-    fetch: bool,
-) -> Result<QueueReport> {
-    run_queue(
-        state, settings, recorder, committer, root, telemetry, events, fetch, false,
-    )
-}
-
-/// [`apply_queue`], then the notice of what changed; `answering` when an
-/// apply call ran it (the notice carries `apply.kind = landed`), not a
-/// mount.
-#[allow(clippy::too_many_arguments)]
-fn run_queue(
-    state: &StateDir,
-    settings: &Settings,
-    recorder: &Recorder,
-    committer: &Committer,
-    root: &Path,
-    telemetry: &Telemetry,
-    events: &Events,
-    fetch: bool,
-    answering: bool,
-) -> Result<QueueReport> {
-    let report = apply_queue_inner(
-        state, settings, recorder, committer, root, telemetry, events, fetch,
-    )
-    .inspect_err(|e| {
-        let message = format!("the patch queue could not run: {e:#}");
-        record_failure(state, Some(committer), &message);
-        events.emit(Event::PatchBlocked {
-            inbox: 0,
-            patch: None,
-            reason: BlockReason::Failed.as_str(),
-            message,
-            queued: 0,
-        });
-    })?;
-    warn_unnotified(notify::tell(
-        state,
-        committer.history(),
-        report.status,
-        &report.applied,
-        answering.then(|| ApplyAnswer::Landed {
-            landed: report.applied.iter().map(|(n, _)| *n).collect(),
-        }),
-        events,
-    ));
-    Ok(report)
-}
-
-/// Fetches the inbox from the patch remote, best effort, unless `fetch`
-/// is false, there is no patch remote, or `agentfs.patchFetchTimeout` is
-/// 0; a failure is alarmed (`PatchFetchFailed`) and the queue runs with
-/// what it has.
-fn fetch_queue(
-    state: &StateDir,
-    settings: &Settings,
-    events: &Events,
-    fetch: bool,
-) -> Option<FetchOutcome> {
-    let remote = settings.patch_remote()?;
-    if !fetch || settings.patch_fetch_timeout.is_zero() {
-        return None;
-    }
-    let outcome = fetch_inbox(
-        &state.git(),
-        remote,
-        &settings.volume,
-        settings.patch_fetch_timeout,
-    );
-    if !outcome.ok {
-        events.emit(Event::PatchFetchFailed {
-            remote: outcome.remote.clone(),
-            kind: outcome
-                .kind
-                .unwrap_or(agentfs_contracts::replication::PushFailureKind::Unreachable),
-            message: outcome.message.clone().unwrap_or_default(),
-        });
-    }
-    Some(outcome)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_queue_inner(
-    state: &StateDir,
-    settings: &Settings,
-    recorder: &Recorder,
-    committer: &Committer,
-    root: &Path,
-    telemetry: &Telemetry,
-    events: &Events,
-    fetch: bool,
-) -> Result<QueueReport> {
-    let fetched = fetch_queue(state, settings, events, fetch);
-    let tree = Dir::open(root).with_context(|| format!("opening {}", root.display()))?;
-    let objects = Fetcher::new(state, settings).context("opening the LFS cache")?;
-    let integrator = integrate::integrator(settings.patch_integrate, &state.git());
-    let rule = accept::rule(
-        settings.patch_accept,
-        &state.git(),
-        settings.patch_accept_timeout,
-    );
-    let mut queue = Queue::new(QueueContext {
-        state,
-        recorder,
-        committer,
-        tree: &tree,
-        objects: &objects,
-        telemetry,
-        caller: Caller {
-            uid: current_uid(),
-            gid: current_gid(),
-            pid: std::process::id(),
-        },
-        integrator: integrator.as_ref(),
-        rule: rule.as_ref(),
-    });
-    let report = queue
-        .process(fetched.as_ref())
-        .context("applying patches")?;
-    for (n, commit) in &report.applied {
-        eprintln!("patch {n} applied as {commit}");
-    }
-    if !report.already.is_empty() {
+    for line in merge_drivers(&text) {
         eprintln!(
-            "patch(es) {} were already applied; their refs are moved",
-            report
-                .already
+            "not built: {line} in info/attributes (patches): a patch lands by the fork rules; \
+             merge drivers are not run"
+        );
+    }
+}
+
+/// The lines of an attributes file that set a merge driver
+/// (`<pattern> merge=<driver>`), trimmed.
+fn merge_drivers(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| {
+            line.split_whitespace()
+                .skip(1)
+                .any(|attr| attr.starts_with("merge="))
+        })
+        .collect()
+}
+
+/// One verdict as the queue's lines say it: what follows `patch <n>`.
+fn verdict_line(verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::Landed { at } => format!("landed at {at}"),
+        Verdict::Held { reason, paths } if paths.is_empty() => {
+            format!("held ({})", reason.as_str())
+        }
+        Verdict::Held { reason, paths } => format!(
+            "held ({}): {}",
+            reason.as_str(),
+            paths
                 .iter()
-                .map(u64::to_string)
+                .map(TreeName::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
+        ),
+        Verdict::Waiting { behind } => format!("waiting behind {behind}"),
+        Verdict::Duplicate { of } => format!("duplicate of {of}"),
+        Verdict::Skipped => "skipped (it changes nothing)".to_owned(),
+    }
+}
+
+/// Where a run stopped, as one line.
+fn stop_line(stop: &QueueStop) -> String {
+    match &stop.reason {
+        StopReason::Gap => format!(
+            "stopped at {}: a gap (no patch {} in the inbox)",
+            stop.at, stop.at
+        ),
+        StopReason::Failed { detail } => format!("stopped at {}: {detail}", stop.at),
+    }
+}
+
+/// The counts as one line.
+fn counts_line(counts: &QueueCounts) -> String {
+    format!(
+        "{} queued, {} held{}",
+        counts.queued,
+        counts.held,
+        if counts.blocked { ", blocked" } else { "" }
+    )
+}
+
+/// A run's fetched patches, its verdicts, its stop and its counts, one
+/// line each.
+fn run_lines(run: &QueueRun) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Fetch::Fetched(fetched) = &run.fetch {
+        for (n, tip) in &fetched.updated {
+            lines.push(format!("fetched patch {n} at {tip}"));
+        }
+    }
+    for (n, verdict) in &run.verdicts {
+        lines.push(format!("patch {n} {}", verdict_line(verdict)));
+    }
+    if let Some(stop) = &run.stopped {
+        lines.push(format!("patches: {}", stop_line(stop)));
+    }
+    lines.push(format!("patches: {}", counts_line(&run.counts)));
+    lines
+}
+
+/// `patch status`: the row `history.git` holds and the inbox, no lock.
+fn status(state: &Path, json: bool) -> Result<ExitCode> {
+    let identity = match launcher::found(state)? {
+        Ok(identity) => identity,
+        Err(code) => return Ok(code),
+    };
+    let (row, counts) = agentfs_service::queue_status(state, &identity.name)?;
+    if json {
+        let doc = serde_json::json!({
+            "row": row,
+            "counts": {
+                "queued": counts.queued,
+                "held": counts.held,
+                "blocked": counts.blocked,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    print_status(&row, &counts);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_status(row: &PatchesRow, counts: &QueueCounts) {
+    println!("patches:   {}", counts_line(counts));
+    for (n, record) in &row.patches {
+        println!(
+            "patch {n} {} ({})",
+            verdict_line(&record.verdict),
+            record.tip
         );
     }
-    for ignored in &report.ignored {
-        eprintln!(
-            "patch queue: ignoring {} ({})",
-            ignored.ref_name, ignored.why
+    if let Some(stop) = &row.stopped {
+        println!("blocked:   {}", stop_line(stop));
+    }
+}
+
+/// `git` in the producer's repository.
+struct Producer {
+    repo: PathBuf,
+}
+
+impl Producer {
+    /// `git -C <repo> args`, with `index` as its index and `stdin` fed to
+    /// it: its stdout, trimmed.
+    fn git(&self, args: &[&str], index: Option<&Path>, stdin: &[u8]) -> Result<String> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&self.repo).args(args);
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("running git")?;
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(stdin).context("writing to git")?;
+        }
+        let out = child.wait_with_output().context("running git")?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// The commit `rev` names.
+    fn commit(&self, rev: &str) -> Result<String> {
+        self.git(
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ],
+            None,
+            b"",
+        )
+    }
+
+    /// Each ref under `pattern` the remote lists: `(name, oid)`.
+    fn listed(&self, remote: &str, pattern: &str) -> Result<Vec<(String, String)>> {
+        let out = self.git(&["ls-remote", "--refs", remote, pattern], None, b"")?;
+        Ok(out
+            .lines()
+            .filter_map(|line| {
+                let (oid, name) = line.split_once('\t')?;
+                Some((name.to_owned(), oid.to_owned()))
+            })
+            .collect())
+    }
+}
+
+/// `patch submit`.
+fn submit(args: SubmitArgs) -> Result<ExitCode> {
+    let volume = VolumeName::parse(&args.volume).context("reading --volume")?;
+    let prefix = Prefix::of(&volume);
+    let producer = Producer {
+        repo: args.repo.clone(),
+    };
+    if args.tip.is_some() && (!args.puts.is_empty() || !args.deletes.is_empty()) {
+        bail!("give either TIP or --put/--delete, not both");
+    }
+    let base = match &args.on {
+        Some(rev) => producer.commit(rev)?,
+        None => {
+            let root = prefix.carried(CarriedRef::Root);
+            producer
+                .git(
+                    &["fetch", "--quiet", "--no-tags", &args.remote, root.as_str()],
+                    None,
+                    b"",
+                )
+                .with_context(|| {
+                    format!(
+                        "fetching the root's head {} from {}: has the volume pushed?",
+                        root.as_str(),
+                        args.remote
+                    )
+                })?;
+            producer.commit("FETCH_HEAD")?
+        }
+    };
+    let queued = producer.listed(&args.remote, &format!("{}*", prefix.inbox_refs()))?;
+    let leased = match args.replace.or(args.skip) {
+        Some(n) => {
+            let n = PatchNumber::new(n).with_context(|| format!("{n} is not a patch number"))?;
+            let name = prefix.inbox(n);
+            let Some((_, oid)) = queued.iter().find(|(r, _)| r == name.as_str()) else {
+                bail!("patch {n} is not queued on {}", args.remote);
+            };
+            Some((n, oid.clone()))
+        }
+        None => None,
+    };
+    let tip = if args.skip.is_some() {
+        let tree = producer.git(&["rev-parse", &format!("{base}^{{tree}}")], None, b"")?;
+        let message = with_barrier(
+            &format!("skip patch {}", args.skip.unwrap_or_default()),
+            args.barrier,
+        );
+        producer.git(
+            &["commit-tree", &tree, "-p", &base, "-F", "-"],
+            None,
+            message.as_bytes(),
+        )?
+    } else if let Some(tip) = &args.tip {
+        squash(&producer, tip, &base, args.barrier)?
+    } else {
+        if args.puts.is_empty() && args.deletes.is_empty() {
+            bail!("nothing to submit: give TIP, --put/--delete, or --skip N");
+        }
+        build(&producer, &args, &base)?
+    };
+    let number = match leased {
+        Some((n, oid)) => push(
+            &producer,
+            &args.remote,
+            &tip,
+            prefix.inbox(n).as_str(),
+            &oid,
+        )?
+        .then_some(n)
+        .with_context(|| format!("patch {n} moved on {} meanwhile", args.remote))?,
+        None => {
+            let last = queued
+                .iter()
+                .filter_map(|(name, _)| name.strip_prefix(&prefix.inbox_refs()))
+                .filter_map(|n| n.parse::<PatchNumber>().ok())
+                .max()
+                .map_or(0, PatchNumber::get);
+            let mut pushed = None;
+            for next in (last + 1..).take(ATTEMPTS as usize) {
+                let n = PatchNumber::new(next).context("the inbox's numbers are used up")?;
+                if push(&producer, &args.remote, &tip, prefix.inbox(n).as_str(), "")? {
+                    pushed = Some(n);
+                    break;
+                }
+            }
+            pushed.with_context(|| {
+                format!("other submitters took {ATTEMPTS} inbox numbers first: submit again")
+            })?
+        }
+    };
+    println!("queued {number}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Pushes `tip` to `name` on `remote`, leased on `expect` (empty: the ref
+/// must not exist). `false` when the lease is refused.
+fn push(producer: &Producer, remote: &str, tip: &str, name: &str, expect: &str) -> Result<bool> {
+    let lease = format!("--force-with-lease={name}:{expect}");
+    match producer.git(
+        &[
+            "push",
+            "--quiet",
+            "--porcelain",
+            &lease,
+            remote,
+            &format!("{tip}:{name}"),
+        ],
+        None,
+        b"",
+    ) {
+        Ok(_) => Ok(true),
+        Err(e) if e.to_string().contains("stale info") || e.to_string().contains("rejected") => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `message` with the barrier trailer when `barrier` and it lacks one.
+fn with_barrier(message: &str, barrier: bool) -> String {
+    let message = message.trim_end();
+    if !barrier
+        || message
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case(BARRIER))
+    {
+        return format!("{message}\n");
+    }
+    format!("{message}\n\n{BARRIER}\n")
+}
+
+/// `tip`'s tree as one commit on its merge base with `head`, its author
+/// and message kept.
+fn squash(producer: &Producer, tip: &str, head: &str, barrier: bool) -> Result<String> {
+    let tip = producer.commit(tip)?;
+    let base = producer
+        .git(&["merge-base", &tip, head], None, b"")
+        .with_context(|| format!("{tip} shares no history with the root's head {head}"))?;
+    let tree = producer.git(&["rev-parse", &format!("{tip}^{{tree}}")], None, b"")?;
+    let author = producer.git(
+        &["log", "-1", "--format=%an%x00%ae%x00%ad", &tip],
+        None,
+        b"",
+    )?;
+    let message = producer.git(&["log", "-1", "--format=%B", &tip], None, b"")?;
+    let mut fields = author.split('\0');
+    let (name, email, date) = (
+        fields.next().unwrap_or_default(),
+        fields.next().unwrap_or_default(),
+        fields.next().unwrap_or_default(),
+    );
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(&producer.repo)
+        .args(["commit-tree", &tree, "-p", &base, "-F", "-"])
+        .env("GIT_AUTHOR_NAME", name)
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_AUTHOR_DATE", date)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("running git")?;
+    if let Some(mut input) = child.stdin.take() {
+        input
+            .write_all(with_barrier(&message, barrier).as_bytes())
+            .context("writing to git")?;
+    }
+    let out = child.wait_with_output().context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git commit-tree: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    for (n, verdict) in &report.set_aside {
-        let (label, detail) = verdict_parts(verdict);
-        eprintln!("patch {n} {label}{detail}");
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// One commit on `base` writing each `--put` and removing each `--delete`
+/// in the volume's layout.
+fn build(producer: &Producer, args: &SubmitArgs, base: &str) -> Result<String> {
+    let index = PathBuf::from(producer.git(&["rev-parse", "--absolute-git-dir"], None, b"")?)
+        .join("agentfs-submit-index");
+    let _ = std::fs::remove_file(&index);
+    let built = build_in(producer, args, base, &index);
+    let _ = std::fs::remove_file(&index);
+    built
+}
+
+fn build_in(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) -> Result<String> {
+    let index = Some(index);
+    producer.git(&["read-tree", base], index, b"")?;
+    let mut info = String::new();
+    for put in &args.puts {
+        let Some((path, file)) = put.split_once('=') else {
+            bail!("--put {put:?} is not PATH=FILE");
+        };
+        let entry = entry_of(path)?;
+        let file = Path::new(file);
+        let meta = std::fs::symlink_metadata(file)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let (bytes, mode) = if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(file)?;
+            (target.into_os_string().into_encoded_bytes(), 0o120000)
+        } else if meta.is_file() {
+            let executable = meta.permissions().mode() & 0o100 != 0;
+            (
+                std::fs::read(file)?,
+                if executable { 0o100755 } else { 0o100644 },
+            )
+        } else {
+            bail!("--put {path}: {} is no file or link", file.display());
+        };
+        let blob = producer.git(&["hash-object", "-w", "--stdin"], None, &bytes)?;
+        info.push_str(&format!("{mode:o} {blob}\t{entry}\n"));
     }
-    match &report.blocked {
-        Some(b) => eprintln!(
-            "patches: blocked at {} ({}): {}; {} queued. {}",
-            b.inbox,
-            b.reason,
-            b.message,
-            report.queue_depth,
-            b.hint()
-        ),
-        None if !report.set_aside.is_empty() => eprintln!(
-            "patches: through {} applied, {} queued ({} set aside)",
-            report.last_applied,
-            report.queue_depth,
-            report.set_aside.len()
-        ),
-        None if !report.applied.is_empty() || fetched.is_some() => eprintln!(
-            "patches: through {} applied, none queued",
-            report.last_applied
-        ),
-        None => {}
+    for path in &args.deletes {
+        let entry = entry_of(path)?;
+        if producer
+            .git(&["ls-files", "--cached", "--", &entry], index, b"")?
+            .is_empty()
+        {
+            bail!("--delete {path}: no file or link there on {base}");
+        }
+        info.push_str(&format!("0 {}\t{entry}\n", "0".repeat(40)));
     }
-    Ok(report)
+    producer.git(&["update-index", "--index-info"], index, info.as_bytes())?;
+    let tree = producer.git(&["write-tree"], index, b"")?;
+    let message = with_barrier(&args.message, args.barrier);
+    producer.git(
+        &["commit-tree", &tree, "-p", base, "-F", "-"],
+        None,
+        message.as_bytes(),
+    )
+}
+
+/// `path`'s `files/` entry in the volume's layout.
+fn entry_of(path: &str) -> Result<String> {
+    let name = TreeName::new(path).with_context(|| format!("{path:?} is no tree path"))?;
+    Ok(layout::file_entry(&name)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_merge_driver_is_found_and_unset_merge_is_not() {
+        let text = "# merge=x\n*.json merge=union\n*.bin -merge\n*.db binary\n";
+        assert_eq!(merge_drivers(text), ["*.json merge=union"]);
+    }
+
+    #[test]
+    fn the_barrier_trailer_is_added_once() {
+        assert_eq!(with_barrier("one", false), "one\n");
+        assert_eq!(with_barrier("one\n", true), "one\n\nAgentfs-Barrier: yes\n");
+        assert_eq!(
+            with_barrier("one\n\nAgentfs-Barrier: yes\n", true),
+            "one\n\nAgentfs-Barrier: yes\n"
+        );
+    }
+
+    #[test]
+    fn verdicts_read_as_lines() {
+        let n = PatchNumber::new(2).unwrap();
+        assert_eq!(
+            verdict_line(&Verdict::Waiting { behind: n }),
+            "waiting behind 0000000002"
+        );
+        assert_eq!(
+            verdict_line(&Verdict::Held {
+                reason: agentfs_contracts::patches::HoldReason::Conflict,
+                paths: vec![TreeName::new("a/b").unwrap()],
+            }),
+            "held (conflict): a/b"
+        );
+    }
 }

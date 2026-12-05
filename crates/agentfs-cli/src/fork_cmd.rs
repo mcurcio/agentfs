@@ -656,7 +656,6 @@ impl Receiver for ThroughService {
                 Err(unavailable(format!("the source's daemon: {message}")))
             }
             control::Reply::Pushed(_)
-            | control::Reply::Attached { .. }
             | control::Reply::Judged { .. }
             | control::Reply::Checkpoint { .. } => Err(unavailable(
                 "the source's daemon answered another request's reply".into(),
