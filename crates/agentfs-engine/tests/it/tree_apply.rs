@@ -931,6 +931,89 @@ fn a_group_restored_to_a_point_passes_integrity_check() {
     assert!(area_member(&mut v, ROOT, "state.db").unwrap() == first);
 }
 
+/// A stop after a group restore's Apply step is recorded and before its
+/// group is laid out (the failpoint, then a kill): the next open lays the
+/// group out from history, and it passes `integrity_check` at the point.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_group_restore_stopped_before_its_layout_is_laid_out_at_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = scratch.path().join("state.db");
+    let mut v = db_volume(dir.path());
+    let agent = v.agent();
+    let first = sqlite(&db, 10);
+    put_member(&agent, "state.db", &first);
+    let point = v.head();
+    let later = sqlite(&db, 200);
+    put_member(&agent, "state.db", &later);
+    let scope = RestoreScope::Under(tree_name("state.db"));
+    let plan = v.rec.plan_restore(ROOT, &scope, point).unwrap();
+    let source = Source::Restore { from: point, scope };
+    let session = v.client(ROOT, IntegratorCap::LAUNCHER, "integrator");
+    {
+        let _guard = agentfs_failpoints::configure("tree.apply_before_lay=error").unwrap();
+        assert!(session.lock().unwrap().apply(&plan, &source).is_err());
+    }
+    assert!(area_member(&mut v, ROOT, "state.db").unwrap() == later);
+    v.rec.kill();
+    drop((agent, session, v));
+    trees::wait_for_lease(dir.path());
+    let rec = Recording::open(dir.path(), &PodContext::default()).unwrap();
+    let sessions = Sessions::new(Arc::clone(&rec));
+    let trees = TreesService::restore(TreeStore::new(Arc::clone(&rec)), Events).unwrap();
+    let mut v = Volume {
+        rec,
+        sessions,
+        trees,
+        ordinal: 0,
+    };
+    let restored = area_member(&mut v, ROOT, "state.db").unwrap();
+    assert!(restored == first, "{} bytes", restored.len());
+    assert_eq!(sqlite_check(&restored), ("ok".to_owned(), 10));
+}
+
+/// A group restore while a member is open for writing is refused `Busy`
+/// and records nothing; once the member is closed it is recorded.
+#[test]
+fn a_group_restore_with_a_member_write_open_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = scratch.path().join("state.db");
+    let mut v = db_volume(dir.path());
+    let agent = v.agent();
+    let first = sqlite(&db, 10);
+    put_member(&agent, "state.db", &first);
+    let point = v.head();
+    put_member(&agent, "state.db", &sqlite(&db, 200));
+    let scope = RestoreScope::Under(tree_name("state.db"));
+    let plan = v.rec.plan_restore(ROOT, &scope, point).unwrap();
+    let source = Source::Restore { from: point, scope };
+    let handle = agent
+        .member(agentfs_engine::session::MemberAt::Name("state.db"))
+        .unwrap()
+        .opened()
+        .unwrap();
+    let appended = v.appended();
+    let session = v.client(ROOT, IntegratorCap::LAUNCHER, "integrator");
+    let refused = session.lock().unwrap().apply(&plan, &source);
+    assert!(
+        matches!(refused, Err(agentfs_engine::tree_actor::Error::Busy)),
+        "{refused:?}"
+    );
+    assert_eq!(v.appended(), appended, "nothing recorded");
+    agent
+        .member(agentfs_engine::session::MemberAt::Name("state.db"))
+        .unwrap()
+        .closed(handle)
+        .unwrap();
+    assert!(matches!(
+        v.apply(ROOT, &plan, &source),
+        Applied::Recorded { .. }
+    ));
+    assert!(area_member(&mut v, ROOT, "state.db").unwrap() == first);
+}
+
 /// A revert of a point is one `Group` entry at the point's parent, written
 /// on a keyed fork made at the point and judged whole: it lands while the
 /// root's database is still the point's, and loses whole, kept under

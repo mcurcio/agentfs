@@ -483,8 +483,16 @@ impl Recording {
                 let placed = self
                     .rules()
                     .place(path, kind, agentfs_rules::PathFacts::default());
-                if let agentfs_rules::Placement::Untracked(_) = placed {
-                    return Err(PlanRefusal::Untracked(tree_name(path)?).into());
+                match placed {
+                    agentfs_rules::Placement::Untracked(_) => {
+                        return Err(PlanRefusal::Untracked(tree_name(path)?).into());
+                    }
+                    // A new name the rules make a database group's member:
+                    // no plan writes a member as a file.
+                    agentfs_rules::Placement::Tracked(form) if form.group().is_some() => {
+                        return Err(PlanRefusal::GroupMember(tree_name(path)?).into());
+                    }
+                    agentfs_rules::Placement::Tracked(_) => {}
                 }
             }
             match entry {
@@ -1168,6 +1176,9 @@ impl TreeActor {
         for object in gone {
             self.on_unlinked(object, by)?;
         }
+        // A stop here leaves the step recorded and its groups not laid
+        // out: its note makes the next open lay them out from history.
+        agentfs_failpoints::hit("tree.apply_before_lay")?;
         self.lay_groups(tree, &written);
         self.after_step();
         Ok(Applied::Recorded {

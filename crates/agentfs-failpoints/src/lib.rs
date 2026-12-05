@@ -52,6 +52,9 @@ pub const POINTS: &[&str] = &[
     "tree.segment_after_create",
     "tree.wal_after_fsync",
     "tree.before_step",
+    // An Apply step recorded, its database groups not yet laid out in the
+    // untracked area.
+    "tree.apply_before_lay",
     "tree.replace_before_step",
     "tree.point_copy",
     "tree.point_before_step",

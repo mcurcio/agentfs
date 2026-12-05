@@ -703,6 +703,50 @@ fn a_run_with_no_stop_clears_a_left_stop() {
     assert!(log.contains("QueueCleared"), "{log}");
 }
 
+/// A patch the rules refuse is held `unsupported` naming the path: one
+/// writing a path the operator's `info/exclude` keeps untracked, one
+/// writing a database group's member. The next patch still lands.
+#[test]
+fn patches_the_rules_refuse_are_held_unsupported_and_the_next_lands() {
+    let v = Volume::new();
+    let info = v.dir().join("history.git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("exclude"), "/scratch\n").unwrap();
+    std::fs::write(
+        info.join("attributes"),
+        "*.db* agentfs.commit=fsync agentfs.group=sqlite\n",
+    )
+    .unwrap();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let base = heads[0];
+    queue(
+        &inbox,
+        1,
+        patch(&inbox, base, &[("scratch", b"x\n")], "untracked"),
+    );
+    queue(
+        &inbox,
+        2,
+        patch(&inbox, base, &[("app.db", b"db\n")], "member"),
+    );
+    queue(&inbox, 3, patch(&inbox, base, &[("b", b"b\n")], "lands"));
+    let run = run(&v, &no_fetch());
+    let held = |path: &str| Verdict::Held {
+        reason: HoldReason::Unsupported,
+        paths: vec![TreeName::new(path).unwrap()],
+    };
+    assert_eq!(run.verdicts.len(), 3, "{run:?}");
+    assert_eq!(run.verdicts[0], (number(1), held("scratch")));
+    assert_eq!(run.verdicts[1], (number(2), held("app.db")));
+    assert!(
+        matches!(run.verdicts[2], (_, Verdict::Landed { .. })),
+        "{run:?}"
+    );
+    assert_eq!(root_file(&v, "b").unwrap(), b"b\n");
+    assert_eq!(root_file(&v, "scratch"), None);
+}
+
 /// The inbox is fetched from the patch remote before the walk; an
 /// unreachable remote is `Fetch::Failed` and the run goes on with what the
 /// inbox holds.
