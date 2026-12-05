@@ -161,6 +161,10 @@ impl Domains {
             if !recording.at_start(fork, base)? {
                 return Err(IntegrateError::Moved { key });
             }
+            // An error from here on leaves the writer attached, as a kill
+            // does: the fork's one writer claim outlives its client (C4),
+            // so ending it would leave the fork unwritable; the next
+            // integration of the key rebinds it and writes once.
             let binding = self.bind_writer(by, fork, writer)?;
             agentfs_failpoints::hit("service.integrate_attached").map_err(tree_actor::Error::Io)?;
             let applied = self.apply_through(&binding, plan, source)?;
@@ -169,12 +173,10 @@ impl Domains {
                     .map_err(tree_actor::Error::Io)?;
             }
         }
-        for client in self.integrators_on(fork, by) {
-            self.detach_as(by, &client)?;
-        }
-        let ended = self.trees.get_mut().end_keyed(&key, by.launch(), &self.at);
-        self.dispatch();
-        ended.map_err(IntegrateError::Trees)?;
+        self.end_integration(by, &key, fork).map_err(|e| match e {
+            Ended::Client(e) => IntegrateError::Client(e),
+            Ended::Trees(e) => IntegrateError::Trees(e),
+        })?;
         let quiet = self.take_until_quiet();
         let outcome = recording.outcome(fork, base)?;
         Ok(match (quiet, outcome) {
@@ -271,9 +273,7 @@ impl Domains {
             // A moved fork is never written: its client is ended, and the
             // next `revert C` reports it.
             if !written && !recording.at_start(fork, commit)? {
-                for client in left {
-                    self.detach_as(by, &client)?;
-                }
+                self.end_writers(by, fork)?;
                 continue;
             }
             let plan = recording.plan_revert(commit).map_err(|e| match e {
@@ -295,9 +295,7 @@ impl Domains {
             let integrated = self.integrate(by, &writer, key.clone(), commit, &plan, &source)?;
             finished.push((key, integrated));
         }
-        for client in self.integrators_on(TreeId::Root, by) {
-            self.detach_as(by, &client)?;
-        }
+        self.end_writers(by, TreeId::Root)?;
         Ok(finished)
     }
 
@@ -314,6 +312,36 @@ impl Domains {
             .into_iter()
             .filter(|client| client.launcher == *integrator)
             .collect()
+    }
+
+    /// Every integrator's client on `tree` ended, its opens saved first.
+    pub(crate) fn end_writers(
+        &mut self,
+        by: &IntegratorCap,
+        tree: TreeId,
+    ) -> Result<(), ClientError> {
+        for client in self.integrators_on(tree, by) {
+            let detached = self.clients().detach(&client, by.launch(), &self.at);
+            self.dispatch();
+            detached?;
+        }
+        Ok(())
+    }
+
+    /// The integrator's keyed fork `key` (`fork`) ended: its integrator's
+    /// clients first ([`Domains::end_writers`]), so an ended fork never
+    /// keeps one to block a drain; the fork drops at the next settle. The
+    /// one way an integrator ends its key.
+    pub(crate) fn end_integration(
+        &mut self,
+        by: &IntegratorCap,
+        key: &ForkKey,
+        fork: TreeId,
+    ) -> Result<(), Ended> {
+        self.end_writers(by, fork).map_err(Ended::Client)?;
+        let ended = self.trees.get_mut().end_keyed(key, by.launch(), &self.at);
+        self.dispatch();
+        ended.map_err(Ended::Trees)
     }
 
     /// The integrator's one read-write client on `tree`, on a new session:
@@ -347,17 +375,6 @@ impl Domains {
         };
         self.dispatch();
         bound
-    }
-
-    /// Ends the integrator's `client`, its opens saved first.
-    pub(crate) fn detach_as(
-        &mut self,
-        by: &IntegratorCap,
-        client: &ClientId,
-    ) -> Result<(), ClientError> {
-        let detached = self.clients().detach(client, by.launch(), &self.at);
-        self.dispatch();
-        detached
     }
 
     /// `plan` written as one Apply step through `binding`'s session: a call
@@ -394,6 +411,15 @@ impl Domains {
             }
         }
     }
+}
+
+/// Why an integrator's key did not end.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Ended {
+    #[error(transparent)]
+    Client(ClientError),
+    #[error(transparent)]
+    Trees(TreeError),
 }
 
 /// The client label `finish_integrations` hands `integrate` for a fork whose

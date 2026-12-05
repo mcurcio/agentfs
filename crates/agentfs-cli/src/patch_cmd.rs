@@ -91,8 +91,8 @@ pub struct SubmitArgs {
     /// The volume.
     #[arg(long, env = "AGENTFS_VOLUME")]
     volume: String,
-    /// The remote (name or URL) the volume pushes to and fetches its inbox
-    /// from.
+    /// The remote (name or URL) that carries the volume and holds its
+    /// inbox: the volume's patch remote, or serve-git's URL.
     #[arg(long, default_value = "origin")]
     remote: String,
     /// The commit to build on (default: the root's head as the remote holds
@@ -115,10 +115,12 @@ pub struct SubmitArgs {
     /// (the `Agentfs-Barrier: yes` trailer).
     #[arg(long)]
     barrier: bool,
-    /// Replace queued patch N, leased on what the remote lists.
+    /// Replace queued patch N, leased on what the remote lists, or fill gap
+    /// N (a number below the next that the remote does not list).
     #[arg(long, value_name = "N")]
     replace: Option<u64>,
-    /// Replace queued patch N with an empty patch, so the queue moves on.
+    /// Replace queued patch N, or fill gap N, with an empty patch, so the
+    /// queue moves on.
     #[arg(long, value_name = "N", conflicts_with_all = ["tip", "puts", "deletes", "replace"])]
     skip: Option<u64>,
 }
@@ -130,7 +132,11 @@ pub struct SubmitArgs {
 /// The command's own failures (the volume not opened, `git` not run).
 pub fn run(command: PatchCommand, state: &Path, minter: Minter) -> Result<ExitCode> {
     match command {
-        PatchCommand::Submit(args) => submit(args),
+        // Every message `submit` prints names its remote, and git's own
+        // may too: each URL's credentials are dropped here, once.
+        PatchCommand::Submit(args) => {
+            submit(args).map_err(|e| anyhow::anyhow!(redacted(&format!("{e:#}"))))
+        }
         PatchCommand::Apply(args) => apply(state, &args, minter),
         PatchCommand::Status { json } => status(state, json),
     }
@@ -436,14 +442,27 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
         }
     };
     let queued = producer.listed(&args.remote, &format!("{}*", prefix.inbox_refs()))?;
+    let last = queued
+        .iter()
+        .filter_map(|(name, _)| name.strip_prefix(&prefix.inbox_refs()))
+        .filter_map(|n| n.parse::<PatchNumber>().ok())
+        .max()
+        .map_or(0, PatchNumber::get);
+    // A listed number is leased on what the remote lists; a gap (a number
+    // below the next that is not listed) on its absence, so it is filled.
     let leased = match args.replace.or(args.skip) {
         Some(n) => {
             let n = PatchNumber::new(n).with_context(|| format!("{n} is not a patch number"))?;
             let name = prefix.inbox(n);
-            let Some((_, oid)) = queued.iter().find(|(r, _)| r == name.as_str()) else {
-                bail!("patch {n} is not queued on {}", args.remote);
-            };
-            Some((n, oid.clone()))
+            match queued.iter().find(|(r, _)| r == name.as_str()) {
+                Some((_, oid)) => Some((n, oid.clone())),
+                None if n.get() < last => Some((n, String::new())),
+                None => bail!(
+                    "patch {n} is not queued on {} and is no gap (the next number is {})",
+                    args.remote,
+                    last + 1
+                ),
+            }
         }
         None => None,
     };
@@ -477,12 +496,6 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
         .then_some(n)
         .with_context(|| format!("patch {n} moved on {} meanwhile", args.remote))?,
         None => {
-            let last = queued
-                .iter()
-                .filter_map(|(name, _)| name.strip_prefix(&prefix.inbox_refs()))
-                .filter_map(|n| n.parse::<PatchNumber>().ok())
-                .max()
-                .map_or(0, PatchNumber::get);
             let mut pushed = None;
             for next in (last + 1..).take(ATTEMPTS as usize) {
                 let n = PatchNumber::new(next).context("the inbox's numbers are used up")?;
@@ -521,9 +534,13 @@ fn push(producer: &Producer, remote: &str, tip: &str, name: &str, expect: &str) 
     )
 }
 
-/// Whether `git push --porcelain`'s stdout refuses `name` locally: its line
-/// `!\t<src>:<name>\t[rejected] (<why>)`, a stale lease or a ref that
-/// moved. A remote's refusal (`[remote rejected]`) is not a lost race.
+/// Whether `git push --porcelain`'s stdout says `name` was taken first: its
+/// line `!\t<src>:<name>\t<summary>`, where the summary is git's local
+/// refusal, `[rejected] (<why>)` (a stale lease or a ref that moved), or
+/// the remote's refusal to lock a ref another push moved after git's
+/// check, `[remote rejected] (cannot lock ref ...: reference already
+/// exists)` or `(... is at <a> but expected <b>)`. Any other remote
+/// refusal (a hook's, no rights) is not a lost race.
 fn lease_refused(porcelain: &str, name: &str) -> bool {
     porcelain.lines().any(|line| {
         let mut fields = line.split('\t');
@@ -532,10 +549,35 @@ fn lease_refused(porcelain: &str, name: &str) -> bool {
                 .next()
                 .and_then(|spec| spec.rsplit_once(':'))
                 .is_some_and(|(_, dst)| dst == name)
-            && fields
-                .next()
-                .is_some_and(|summary| summary.starts_with("[rejected]"))
+            && fields.next().is_some_and(|summary| {
+                summary.starts_with("[rejected]")
+                    || (summary.starts_with("[remote rejected]")
+                        && summary.contains("cannot lock ref")
+                        && (summary.contains("reference already exists")
+                            || summary.contains("but expected")))
+            })
     })
+}
+
+/// `text` with the user information (a user, a password or a token) of
+/// every URL in it dropped: `https://user:token@host/x` reads
+/// `https://host/x`. A remote's name or path is left as it is.
+fn redacted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let authority = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '\'')
+            .unwrap_or(tail.len());
+        match tail[..authority].rfind('@') {
+            Some(user) => rest = &tail[user + 1..],
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `message` with the barrier trailer when `barrier` and it lacks one.
@@ -726,10 +768,35 @@ mod tests {
             "!\tHEAD:refs/x/1\t[remote rejected] (no rights)\n",
             name
         ));
+        // Another push created or moved the ref between git's check and the
+        // remote's lock: a lost race, so the next number is tried.
+        assert!(lease_refused(
+            "!\tHEAD:refs/x/1\t[remote rejected] (cannot lock ref 'refs/x/1': reference already exists)\n",
+            name
+        ));
+        assert!(lease_refused(
+            "!\tHEAD:refs/x/1\t[remote rejected] (cannot lock ref 'refs/x/1': is at 1111 but expected 2222)\n",
+            name
+        ));
         assert!(!lease_refused(
             "!\tHEAD:refs/x/2\t[rejected] (stale info)\n",
             name
         ));
+    }
+
+    #[test]
+    fn urls_lose_their_credentials() {
+        assert_eq!(
+            redacted(
+                "fetching x from https://bot:ghp_secret@example.com/o/r.git: 'https://t@h/p' failed"
+            ),
+            "fetching x from https://example.com/o/r.git: 'https://h/p' failed"
+        );
+        assert_eq!(redacted("origin and /srv/r.git"), "origin and /srv/r.git");
+        assert_eq!(
+            redacted("ssh://git@example.com:22/r and file:///a@b/c"),
+            "ssh://example.com:22/r and file:///a@b/c"
+        );
     }
 
     #[test]

@@ -161,6 +161,17 @@ impl InboxRepo {
         }))
     }
 
+    /// The bare repository at `path` read as an inbox under `prefix`,
+    /// nothing made or checked: `serve-git`'s `pre-receive` reads a pushed
+    /// tip ([`InboxRepo::read_patch`]) through a scratch repository whose
+    /// alternates hold the push's quarantined objects.
+    pub fn reading(path: &Path, prefix: &Prefix) -> Self {
+        Self {
+            path: path.to_owned(),
+            prefix: prefix.clone(),
+        }
+    }
+
     /// The repository's path, which a fetch and `serve-git` write.
     pub fn path(&self) -> &Path {
         &self.path

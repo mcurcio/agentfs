@@ -294,6 +294,18 @@ impl Served {
     }
 }
 
+impl Served {
+    /// Stops it with SIGTERM and waits for its exit: requests in progress
+    /// finish first, each scratch repository removed with its request.
+    pub(crate) fn stop(mut self) {
+        // SAFETY: kill with the child's pid and a signal number.
+        let sent = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(sent, 0);
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "{status:?}");
+    }
+}
+
 impl Drop for Served {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -627,4 +639,91 @@ fn a_fetch_shows_the_root_the_row_and_the_inbox() {
     assert_eq!(status, 200);
     assert!(body.contains(&inbox(1)), "{body}");
     assert!(!body.contains(ROOT), "{body}");
+}
+
+/// Each fetch is served from a scratch repository made new for it and
+/// removed when it ends, over git's protocol v2 and v0 alike: a leftover a
+/// killed process left (a repository listing a patch 99 the inbox never
+/// held) is swept at the start and never listed; once the server stops,
+/// `serve-git/` holds no scratch entry. A fetch whose refs cannot be read
+/// answers 500 and leaves none either.
+#[test]
+fn each_fetch_has_a_new_scratch_repository_removed_after_it() {
+    if !have_git() {
+        return;
+    }
+    let s = Setup::new(&[("a", A0)]);
+    let dead = Command::new("true").spawn().unwrap();
+    let pid = dead.id();
+    let _ = dead.wait_with_output();
+    let scratch_dir = s.state().join("serve-git");
+    for name in [format!("fetch-{pid}-left"), format!("admit-{pid}-left")] {
+        let left = scratch_dir.join(&name);
+        s.git_ok(
+            s.v.dir.path(),
+            &["init", "--quiet", "--bare", &left.display().to_string()],
+        );
+        fs::write(
+            left.join("objects/info/alternates"),
+            format!("{}\n", s.state().join("history.git/objects").display()),
+        )
+        .unwrap();
+        s.git_ok(&left, &["update-ref", &inbox(99), &s.heads[0]]);
+    }
+    let served = s.serve();
+    let url = served.url("iac");
+    let p = s.producer("producer", &url);
+    for version in ["2", "0"] {
+        let listed = s.git_ok(
+            &p,
+            &[
+                "-c",
+                &format!("protocol.version={version}"),
+                "ls-remote",
+                &url,
+            ],
+        );
+        assert!(listed.contains(ROOT), "v{version}: {listed}");
+        assert!(!listed.contains(&inbox(99)), "v{version}: {listed}");
+        s.git_ok(
+            &p,
+            &[
+                "-c",
+                &format!("protocol.version={version}"),
+                "fetch",
+                "--quiet",
+                &url,
+                ROOT,
+            ],
+        );
+    }
+    let one = s.commit(&p, "a", PRODUCER, "one");
+    s.git_ok(
+        &p,
+        &["push", "--quiet", &url, &format!("{one}:{}", inbox(1))],
+    );
+    // The inbox unreadable: the fetch answers 500, and its scratch goes.
+    let inbox_git = s.state().join("inbox.git");
+    let kept = s.dir_for("inbox.git.kept");
+    fs::rename(&inbox_git, &kept).unwrap();
+    fs::write(&inbox_git, "not a repository\n").unwrap();
+    let (status, body) = served.http(
+        "GET",
+        "/info/refs?service=git-upload-pack",
+        Some(&basic("iac", "iac-token")),
+    );
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body.contains("the volume's refs could not be read"),
+        "{body}"
+    );
+    fs::remove_file(&inbox_git).unwrap();
+    fs::rename(&kept, &inbox_git).unwrap();
+    served.stop();
+    let left: Vec<String> = fs::read_dir(&scratch_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "hooks")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }

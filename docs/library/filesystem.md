@@ -547,8 +547,12 @@ Details worth knowing before you script them:
   writes `history.git`. Each fetch request is served from a scratch
   repository under `<state>/serve-git/` holding only the refs of
   `inbox::producer_refs` ([engine](engine.md)), read at that request, its
-  objects `inbox.git`'s and `history.git`'s through alternates; it is
-  removed when the request ends.
+  objects `inbox.git`'s and `history.git`'s through alternates, written
+  with no fsync (nothing in it is kept). It is created under a new name
+  (`fetch-<pid>-<random>`, created exclusively, so never a leftover's) and
+  removed when the request ends; the hook reads a push through one the same
+  way (`admit-<pid>-<random>`). A killed process leaves its own behind: each
+  start removes those whose process is gone.
 - `lfs fetch` takes no state-area lock, holds the cache lock shared, and exits
   1 unless every object is cached afterwards. `lfs prune` takes the cache lock
   exclusive and exits 75 while a queue run or a fetch holds it.
@@ -576,7 +580,7 @@ no daemon answering. Fronts take no lock. `init`, `mount`, `fork end`,
 | 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
 | 75 | The state area, or the cache lock, is busy, or a remote is being pushed (`push --lease`): try again |
 | 127 | `mount -- COMMAND`: the command could not start |
-| 130 | A second signal arrived during shutdown: the process exits at once |
+| 130 | A second signal arrived during shutdown (`front`), or during a tree `mount`'s drain: the process exits at once |
 
 ### `front`: order and shutdown
 

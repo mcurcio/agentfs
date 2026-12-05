@@ -157,6 +157,8 @@ pub(super) struct Serving<T> {
     triggers: mpsc::Receiver<Trigger<T>>,
     /// [`Self::leave`] was asked: the loop ends with the views left mounted.
     left: bool,
+    /// [`Self::stop`] has run: the drain was asked for.
+    stop_asked: bool,
 }
 
 impl<T: Send + 'static> Serving<T> {
@@ -206,6 +208,7 @@ impl<T: Send + 'static> Serving<T> {
                 views: BTreeMap::new(),
                 triggers,
                 left: false,
+                stop_asked: false,
             },
             sender,
         ))
@@ -265,6 +268,7 @@ impl<T> Serving<T> {
     /// is closed then, or at once when the actor has stopped, as it records
     /// nothing more. Every unstage goes through here.
     pub(super) fn stop(&mut self) {
+        self.stop_asked = true;
         let views: Vec<ClientId> = self.views.values().cloned().collect();
         let unstaged = self.domains.unstage(&views);
         if unstaged == Unstaged::Draining || self.domains.stopped() {
@@ -279,6 +283,11 @@ impl<T> Serving<T> {
     /// stacks over it (docs/csi.md, "Recovery").
     pub(super) fn leave(&mut self) {
         self.left = true;
+    }
+
+    /// Whether a stop has asked for the drain already ([`Self::stop`]).
+    pub(super) fn stop_asked(&self) -> bool {
+        self.stop_asked
     }
 
     /// Whether [`Self::leave`] ended the loop.

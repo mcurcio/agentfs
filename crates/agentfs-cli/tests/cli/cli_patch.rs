@@ -307,16 +307,9 @@ fn a_gap_stops_the_run_until_it_is_filled() {
         "{status}"
     );
 
-    // The published head the skip is built on.
+    // The published head the skip is built on; number 1 is a gap the
+    // remote does not list, which `--skip 1` fills.
     s.publish(&heads[0]);
-    git_at(
-        &s.remote(),
-        &[
-            "update-ref",
-            "refs/agentfs/notes/v0/inbox/0000000001",
-            &heads[0],
-        ],
-    );
     let text = ok(&s.submit(&["--skip", "1"], &[]));
     assert_eq!(text.trim(), "queued 0000000001");
     let text = ok(&s.run(&["patch", "apply"]));
@@ -380,7 +373,7 @@ fn submit_refuses_what_it_cannot_queue() {
         (&[][..], &[][..], "nothing to submit"),
         (&["HEAD"][..], &[("a", "x\n")][..], "not both"),
         (&[][..], &[("x/.git/config", "x\n")][..], "keyed entry"),
-        (&["--replace", "7"][..], &[("a", "x\n")][..], "not queued"),
+        (&["--replace", "7"][..], &[("a", "x\n")][..], "is no gap"),
     ] {
         let out = s.submit(extra, puts);
         assert_eq!(out.status.code(), Some(1), "{why}: {}", stderr(&out));
@@ -458,4 +451,229 @@ fn a_run_interrupted_mid_patch_converges_on_one_change() {
     assert!(text.contains("patch 0000000001 landed at"), "{text}");
     assert_eq!(s.v.at_head("a").as_deref(), Some(MERGED));
     assert_eq!(s.changes_of(1), 1);
+}
+
+/// `child` waited for up to a minute: its output, or a panic naming
+/// `what` once it has been killed. A mount whose drain never ends would
+/// otherwise hang the test program.
+fn bounded(mut child: std::process::Child, what: &str) -> Output {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            let out = child.wait_with_output().unwrap();
+            panic!("{what} never exited: {}", stderr(&out));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+impl Setup {
+    /// [`Setup::mount`], killed and failed after a minute.
+    fn mount_bounded(&self) -> Output {
+        let child = self
+            .v
+            .command()
+            .arg("mount")
+            .arg(self.dir.path().join("mnt"))
+            .args(["--", "true"])
+            .env("AGENTFS_REPLICA", "test-0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        bounded(child, "mount -- true")
+    }
+}
+
+/// A patch that writes a file in a directory the tree does not hold lands:
+/// the plan makes each missing directory first, as the docs' own example
+/// (`--put config/app.yaml=...`) needs. The next mount exits 0.
+#[test]
+fn a_patch_in_a_new_directory_lands() {
+    let (s, _) = Setup::new(&[("a", A0)]);
+    ok(&s.submit(&[], &[("config/deep/app.yaml", "k: v\n")]));
+    let text = ok(&s.run(&["patch", "apply"]));
+    assert!(text.contains("patch 0000000001 landed at"), "{text}");
+    assert_eq!(s.v.at_head("app.yaml").as_deref(), Some("k: v\n"));
+    let out = s.mount_bounded();
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// A patch pushed with plain git (no `patch submit`) is a git tree, which
+/// holds no directory records: a file at a nested path still lands.
+#[test]
+fn a_plain_git_patch_at_a_nested_path_lands() {
+    let (s, heads) = Setup::new(&[("a", A0)]);
+    let producer = s.producer();
+    git_at(
+        &producer,
+        &["fetch", "--quiet", "origin", "refs/agentfs/notes/v0/root"],
+    );
+    let entry = agentfs_engine::layout::file_entry(
+        &agentfs_contracts::paths::TreeName::new("etc/app/app.yaml").unwrap(),
+    )
+    .unwrap();
+    std::fs::write(producer.join("app.yaml"), "plain\n").unwrap();
+    let blob = git_at(&producer, &["hash-object", "-w", "app.yaml"]);
+    let index = producer.join(".git/plain-index");
+    let indexed = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&producer)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    indexed(&["read-tree", &heads[0]]);
+    indexed(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{blob},{entry}"),
+    ]);
+    let tree = indexed(&["write-tree"]);
+    let commit = git_at(
+        &producer,
+        &["commit-tree", &tree, "-p", &heads[0], "-m", "plain"],
+    );
+    git_at(
+        &producer,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{commit}:refs/agentfs/notes/v0/inbox/0000000001"),
+        ],
+    );
+    let text = ok(&s.run(&["patch", "apply"]));
+    assert!(text.contains("patch 0000000001 landed at"), "{text}");
+    assert_eq!(s.v.at_head("app.yaml").as_deref(), Some("plain\n"));
+}
+
+/// A take that fails after the integrator's writer is attached (the
+/// failpoint), then the producer's `--skip 1`: no integrator's client is
+/// left to block a drain, so the next mount drains and exits 0.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_take_leaves_no_client_and_the_next_mount_exits() {
+    let (s, heads) = Setup::new(&[("a", A0)]);
+    ok(&s.submit(&[], &[("b", "b\n")]));
+    let out =
+        s.v.command()
+            .env(
+                agentfs_failpoints::ENV_VAR,
+                "service.integrate_attached=error",
+            )
+            .args(["patch", "apply"])
+            .output()
+            .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    s.publish(&heads[0]);
+    ok(&s.submit(&["--skip", "1"], &[]));
+    let out = s.mount_bounded();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("DrainBlocked"), "{}", stderr(&out));
+}
+
+/// A drain that waits on another launcher's client (`tree DrainBlocked`:
+/// here the integrator's writer, left by a boot take that fails each time)
+/// does not swallow a signal: a SIGTERM after the drain began ends the
+/// mount at once, exit 130, and the next start recovers the volume.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_signal_during_a_blocked_drain_ends_the_mount() {
+    use std::io::BufRead as _;
+    let (s, _) = Setup::new(&[("a", A0)]);
+    ok(&s.submit(&[], &[("b", "b\n")]));
+    let mut child =
+        s.v.command()
+            .arg("mount")
+            .arg(s.dir.path().join("mnt"))
+            .args(["--", "true"])
+            .env("AGENTFS_REPLICA", "test-0")
+            .env(
+                agentfs_failpoints::ENV_VAR,
+                "service.integrate_attached=error",
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+    let stderr_pipe = child.stderr.take().unwrap();
+    let (sent, lines) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr_pipe).lines() {
+            if sent.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = String::new();
+    while let Ok(line) = lines.recv_timeout(std::time::Duration::from_secs(60)) {
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains("tree DrainBlocked") {
+            break;
+        }
+    }
+    assert!(seen.contains("tree DrainBlocked"), "{seen}");
+    // SAFETY: kill with the child's pid and a signal number.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let out = bounded(child, "mount after SIGTERM");
+    reader.join().unwrap();
+    let rest: Vec<String> = lines.try_iter().collect();
+    assert_eq!(out.status.code(), Some(130), "{seen}{}", rest.join("\n"));
+    assert!(
+        rest.iter()
+            .any(|l| l.contains("stopped by a second signal")),
+        "{}",
+        rest.join("\n")
+    );
+    // The next start, with the take no longer failing, lands the patch and
+    // exits 0.
+    let out = s.mount_bounded();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(s.v.at_head("b").as_deref(), Some("b\n"));
+}
+
+/// `--replace N` fills a gap too: a number below the next that the remote
+/// does not list is pushed where none stands.
+#[test]
+fn a_replace_fills_a_gap() {
+    let (s, _) = Setup::new(&[("a", A0)]);
+    ok(&s.submit(&[], &[("b", "b\n")]));
+    ok(&s.submit(&[], &[("c", "c\n")]));
+    git_at(
+        &s.remote(),
+        &["update-ref", "-d", "refs/agentfs/notes/v0/inbox/0000000001"],
+    );
+    let text = ok(&s.submit(&["--replace", "1"], &[("d", "d\n")]));
+    assert_eq!(text.trim(), "queued 0000000001");
+    let text = ok(&s.run(&["patch", "apply"]));
+    assert!(text.contains("patch 0000000001 landed at"), "{text}");
+    assert!(text.contains("patch 0000000002 landed at"), "{text}");
+    assert_eq!(s.v.at_head("d").as_deref(), Some("d\n"));
+}
+
+/// `patch submit`'s errors never print a remote URL's credentials: a
+/// token in an unreachable remote's URL is dropped from every message.
+#[test]
+fn submit_errors_drop_a_urls_credentials() {
+    let (s, _) = Setup::new(&[("a", A0)]);
+    let out = s.submit(
+        &["--remote", "http://bot:s3cr3t-token@127.0.0.1:9/r.git"],
+        &[("b", "b\n")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("http://127.0.0.1:9/r.git"), "{err}");
+    assert!(!err.contains("s3cr3t"), "{err}");
 }

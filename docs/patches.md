@@ -28,7 +28,11 @@ to `refs/agentfs/<volume>/v0/inbox/<n>` on the volume's patch remote. `<n>`
 is ten zero-padded digits from `0000000001`. Any other name under `inbox/`
 is left out. A patch may change at most 4096 paths, only files and
 symbolic links under `files/` and directories under `dirs/`; modes and
-owners come from the parent.
+owners come from the parent. A file in a directory the tree lacks needs no
+`dirs/` entry (a git tree holds none, and `patch submit` writes none): the
+patch makes each missing directory when it lands, mode `0755`, owned as
+the directory above it. A file under a path the tree, or the patch, holds
+as a file is held `unsupported`, naming that path.
 
 The volume fetches its inbox into `<state>/inbox.git`, a bare repository
 that shares `history.git`'s objects and never writes it. A producer can
@@ -54,13 +58,18 @@ inbox number. The command:
 4. pushes to the number one past the highest listed with
    `git push --force-with-lease=<ref>:`, which creates the ref only if it
    does not exist. A submitter that loses a race tries the next number, up
-   to 10 times;
-5. prints `queued <n>`.
+   to 10 times, whether git or the remote refused the lost lease;
+5. prints `queued <n>`, the number in ten digits (`queued 0000000003`).
+
+Every message it prints drops the user and token of each URL in it
+(`http://iac:<token>@host/` reads `http://host/`).
 
 To fix a queued patch, `--replace N` pushes the new commit over `inbox/N`
 and `--skip N` replaces it with an empty commit, so the queue moves on.
 Both are leased on the commit the remote listed, and both also fill a
-**gap**, a number below the highest listed that the remote does not have.
+**gap**, a number below the highest listed that the remote does not have,
+leased on its absence. A number at or above the next free one is refused
+(`patch <n> is not queued on <remote> and is no gap`).
 
 ## When it runs
 
@@ -171,8 +180,12 @@ lock and never writes `history.git`.
   root's head, `refs/agentfs/<volume>/v0/root`, the queue's row,
   `refs/agentfs/<volume>/v0/rows/patches`, and every patch in the inbox,
   landed or queued, `refs/agentfs/<volume>/v0/inbox/<n>`. Each request
-  reads them from `history.git` and `inbox.git` as they are then. Every
-  pusher sees them, with or without `offer`; a fetch writes nothing. The
+  reads them from `history.git` and `inbox.git` as they are then, into a
+  scratch repository under `<state>/serve-git/` made new for that request
+  and removed when it ends; a fetch writes nothing the volume reads, and a
+  start removes what a killed process left there. A fetch that cannot read
+  the refs answers HTTP 500 (`the volume's refs could not be read`). Every
+  pusher sees them, with or without `offer`. The
   list names refs; it does not limit objects: a pusher can fetch any
   object of either repository whose id it knows (gitnamespaces(7)
   "SECURITY").

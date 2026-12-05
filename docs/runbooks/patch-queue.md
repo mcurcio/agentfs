@@ -12,7 +12,7 @@ Throughout:
 ```sh
 STATE=/var/lib/agentfs-csi/volumes/<pv>/state     # the state area (under CSI)
 VOL=demo                                           # the volume
-REMOTE=origin                                      # the volume's patch remote
+REMOTE=origin   # the volume's patch remote, or serve-git's URL (section 8)
 ```
 
 ## What a patch is
@@ -36,7 +36,7 @@ credentials are used):
 # Build a patch on the root's head from files.
 agentfs patch submit --volume $VOL --remote $REMOTE \
   --put config/app.yaml=./app.yaml --delete old.conf -m "Raise the limit"
-# queued 3
+# queued 0000000003
 
 # Or queue a commit you made in the layout: its tree, squashed onto its
 # merge base with the head, is the patch.
@@ -56,12 +56,17 @@ path history keys (a database group's member).
 ```sh
 git fetch $REMOTE refs/agentfs/$VOL/v0/root
 # ... a commit on FETCH_HEAD writing files/<aa>/<bb>/<path> ...
+# (<aa>/<bb>: the first four hex digits of `printf %s <path> | git hash-object --stdin`)
 N=$(printf %010d 3)   # one past the highest inbox number listed
 git push --force-with-lease=refs/agentfs/$VOL/v0/inbox/$N: \
   $REMOTE HEAD:refs/agentfs/$VOL/v0/inbox/$N
 ```
 
-The empty lease creates the ref only if nobody has it.
+The empty lease creates the ref only if nobody has it. `<aa>` and `<bb>`
+are computed as [trees](../trees.md#what-a-commit-holds) says
+([recovery and undo](recovery-and-undo.md#9-restoring-a-file-on-a-tree-volume)
+reads them the same way). A git tree holds no directory records: a file at
+a new path's directories are made when the patch lands.
 
 ## 2. When patches land
 
@@ -111,7 +116,7 @@ tip. Fix it from the producer:
 | `parent_not_in_history` | Its parent is not on the root's line (another volume's head, a rewritten history) | Rebuild it on `refs/agentfs/$VOL/v0/root` and `--replace N` |
 | `merge_commit` | More than one parent | Squash it and `--replace N` |
 | `too_large` | More than 4096 changed paths | Split it: `--replace N` with part, then submit the rest |
-| `unsupported` | No parent; a path outside `files/` and `dirs/`, keyed, or misplaced; a mode no file has; a path the operator's rules keep untracked; a database group's member | Fix the paths and `--replace N`, or `--skip N` |
+| `unsupported` | No parent; a path outside `files/` and `dirs/`, keyed, or misplaced; a mode no file has; a path the operator's rules keep untracked; a database group's member; a file under a path the tree (or the patch) holds as a file, the path named | Fix the paths and `--replace N`, or `--skip N` |
 | `not_judged` | `agentfs.patchAccept` is `approval` or `command`, not built on tree volumes | Set it to `cleanMerge` (or remove it); the next run judges the patch |
 
 ```sh
@@ -134,6 +139,15 @@ unjudged.
 | `gap` | No `inbox/<n>`, while a higher number is queued | Fill it: `agentfs patch submit --volume $VOL --skip <n>` (or `--replace <n>` with the patch meant for it) |
 | `failed: <why>` | The run could not land what the volume held, or a patch's take failed (the reason follows) | Fix the cause the line names (a full disk, a broken store), then `patch apply`: a run that reaches its end clears the stop, and `agentfs.patch.blocked` reads 0; a kill part way is finished by the next run |
 | `the queue did not run: <why>` | The operator settings could not be read, or the row could not be recorded | Fix `$STATE/config` or the state area, then restart the volume |
+
+A take that failed after its fork's writer was attached leaves that writer
+for the next run, which rebinds it and writes the patch once: a fork's one
+writer claim outlives its client. Until then the stop's drain waits for it,
+`tree DrainBlocked: ... patches#<n>@integrator/fork/<f>`. Fix the cause
+and start the volume again, or `--replace N` / `--skip N`: the next run
+ends the stale fork with its writer. A second SIGTERM or SIGINT to a
+`mount` whose drain waits ends it at once (exit 130), as a kill does; the
+next start recovers the volume.
 
 ## 6. Configuration
 
@@ -202,6 +216,7 @@ the reason as `remote: agentfs: push refused: <why>`:
 | `patch <n>: <reason>: <message>` | The tip does not read as a patch (`merge_commit`, `unsupported`, `too_large`) | Squash, fix or split it and push again |
 | `<ref> is not a ref pushers write: only refs/agentfs/<volume>/v0/inbox/<n>, ...` | Any other ref | Push only inbox refs |
 | `deleting <ref> is not allowed` | A push that deletes a ref | `--skip N`: push an empty commit over it |
+| HTTP 500 `the volume's refs could not be read` (a fetch, `git ls-remote`, `patch submit`) | `serve-git` could not read `history.git` or `inbox.git` for the request; its stderr says why (`serve-git: reading the volume's refs: ...`), or could not make the request's scratch repository under `$STATE/serve-git/` (`a scratch repository: ...`, a full disk) | Fix the state area the line names; nothing is kept between requests, so the next fetch reads afresh |
 
 An admitted push lands nothing: the patch waits in the inbox for the next
 run, `patch apply` or the next start. A fetch lists

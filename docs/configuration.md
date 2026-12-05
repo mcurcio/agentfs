@@ -978,7 +978,8 @@ section. A subcommand with its own subcommands lists them after it.
   saved first), each view unmounted lazily, and the process exits once the
   volume is released, with the command's status when that is not 0 (127
   when it could not start). Exit 75 while another process holds the
-  volume; exit 1 after a recording failure stopped it
+  volume; exit 1 after a recording failure stopped it; exit 130 when a
+  signal after the drain began ended it before the release, as a kill does
   ([lifecycle](trees.md#volume-lifecycle)). It never creates a volume.
 - `host`: serve one tree volume's views on its launcher's requests, which
   it reads from its standard input: a Unix stream socket whose other end
@@ -1134,14 +1135,14 @@ working directory, which is the caller's, not the view's
 | `--all` | | the branch head | `lfs fetch`: every object any commit on the branch references, instead of the head's (or the revisions given) |
 | `--no-fetch` | | | `patch apply`: run what the inbox already holds, without contacting the patch remote |
 | `--json` | | | `patch status`: the Patches row and the queue's counts (`queued`, `held`, `blocked`) as JSON |
-| `--remote NAME\|URL` | | `origin` | `patch submit`: the remote the volume pushes to, where its published root is read and the patch is queued |
+| `--remote NAME\|URL` | | `origin` | `patch submit`: the remote that carries the volume and holds its inbox, where its published root is read and the patch is queued: the volume's patch remote, or `serve-git`'s URL when the volume serves its own queue. Its errors print each URL without its user and token |
 | `--on REV` | | the root's head as the remote holds it (`refs/agentfs/<volume>/v<major>/root`) | `patch submit`: the commit the patch is built on, a commit on the root's line |
 | `--repo DIR` | | `.` | `patch submit`: the producer's git repository |
 | `--put PATH=FILE` (repeatable) | | | `patch submit`: write PATH with FILE's content (a link as a link, the owner's execute bit kept), in the volume's layout |
 | `--delete PATH` (repeatable) | | | `patch submit`: remove the file or link PATH; refused when the base has none there |
 | `-m`, `--message TEXT` | | `patch submit`: `agentfs patch`; `checkpoint`: `checkpoint` | `patch submit`: the built patch's commit message (its author is git's user); `checkpoint`: the checkpoint's message (its author is the caller, its committer the replica) |
-| `--replace N` | | | `patch submit`: replace queued patch N, leased on the tip the remote lists |
-| `--skip N` | | | `patch submit`: replace queued patch N with an empty patch, so the queue moves on |
+| `--replace N` | | | `patch submit`: replace queued patch N, leased on the tip the remote lists, or fill gap N (a number below the next that the remote does not list), leased on its absence |
+| `--skip N` | | | `patch submit`: replace queued patch N, or fill gap N, with an empty patch, so the queue moves on |
 | `--barrier` | | off | `patch submit`: make the patch a barrier: while it is held, every later patch of the volume waits behind it (see [patches](patches.md)); the commit gets the trailer `Agentfs-Barrier: yes` |
 | `--source-state DIR` | | none: required | `fork create`: the source volume's state area, read without its lock; its settings must be in included files, which the fork includes too |
 | `--name NAME` | | the source's name | `fork create`: the fork's name before its random suffix (`<name>-<8 hex digits>`) |

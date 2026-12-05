@@ -66,6 +66,9 @@ const EXIT_BUSY: u8 = 75;
 /// Exit status when `-- COMMAND` could not be started (as a shell answers).
 const EXIT_NOT_STARTED: u8 = 127;
 
+/// `mount`'s status when a second signal ends it before its drain did.
+const EXIT_SECOND_SIGNAL: u8 = 130;
+
 /// What the runbook that moves an old state area aside is called.
 const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 
@@ -598,7 +601,14 @@ struct MountDriver {
 }
 
 impl serving::Driver<MountTrigger> for MountDriver {
-    fn stopping(&mut self, _: &mut Serving<MountTrigger>) {
+    /// A signal after the drain began (a drain that waits on another
+    /// launcher's client, `tree DrainBlocked`) leaves at once, as a kill
+    /// would: the next start recovers the volume.
+    fn stopping(&mut self, serving: &mut Serving<MountTrigger>) {
+        if serving.stop_asked() {
+            serving.leave();
+            return;
+        }
         if let Some(command) = &self.running {
             command.terminate();
         }
@@ -753,6 +763,14 @@ impl Mount {
         }
         drop(sender);
         serving.run(&mut driver);
+        if serving.left() {
+            let open = serving.abandon();
+            eprintln!(
+                "stopped by a second signal before the drain finished ({open} view(s) still \
+                 open): the volume is left as a kill leaves it, for the next start to recover"
+            );
+            return Ok(ExitCode::from(EXIT_SECOND_SIGNAL));
+        }
         // The views are gone: a command still running is told to stop, and
         // its status is waited for.
         if let Some(command) = driver.running.take() {

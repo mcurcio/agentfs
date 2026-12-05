@@ -17,8 +17,10 @@
 //!   patch in the inbox, under the volume's prefix, read only. Each fetch
 //!   request is served from a scratch repository under `serve-git/` holding
 //!   just those refs, read from `history.git` and `inbox.git` at that
-//!   request, whose objects are theirs through alternates; it is removed
-//!   when the request ends, so nothing is cached. Only the engine writes
+//!   request, whose objects are theirs through alternates ([`Scratch`]):
+//!   made under a new name, written with no fsync and removed when the
+//!   request ends, so nothing is cached; a start sweeps what a killed
+//!   process left ([`sweep`]). Only the engine writes
 //!   `history.git`: nothing here does. Listing names does not limit
 //!   objects: a pusher can fetch any object of either repository whose id
 //!   it knows (gitnamespaces(7) "SECURITY"). Every client is a pusher the
@@ -109,7 +111,7 @@ struct Backend {
     fetch: Vec<String>,
     /// Pushes: `inbox.git`.
     push: Repo,
-    /// Numbers spooled bodies and fetch repositories apart.
+    /// Numbers spooled bodies apart.
     scratch: AtomicU64,
 }
 
@@ -146,6 +148,10 @@ pub(crate) fn serve(state: &Path, listen: &str, shutdown_grace: Duration) -> Res
     let prefix = Prefix::of(&identity.name);
     let inbox = InboxRepo::ensure(&state, &prefix).context("opening the inbox")?;
     let hooks = install_hooks(&state)?;
+    let swept = sweep(&state).with_context(|| format!("sweeping {DIR}/"))?;
+    if swept > 0 {
+        eprintln!("serve-git: removed {swept} scratch entr(ies) a stopped process left in {DIR}/");
+    }
     let server = Server::http(listen).map_err(|e| anyhow!("listening on {listen}: {e}"))?;
     let address = server
         .server_addr()
@@ -356,7 +362,7 @@ fn handle(backend: &Backend, request: tiny_http::Request) {
         | (Method::Post, "/git-upload-pack", _) => match Scratch::fetch(backend) {
             Ok(view) => cgi(
                 backend,
-                view.inbox.path(),
+                view.path(),
                 &backend.fetch,
                 request,
                 pusher,
@@ -391,6 +397,8 @@ fn spool(backend: &Backend, request: &mut tiny_http::Request) -> io::Result<(Fil
     let dir = own_dir(&backend.state, "")?;
     let n = backend.scratch.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("body-{}-{n}", std::process::id()));
+    // A leftover of this pid's (a killed earlier process) is no body of
+    // this request's: `create_new` refuses it, and a start sweeps it.
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -612,7 +620,7 @@ fn admit_push(state: &Path, input: &str) -> Result<(), String> {
         .map_err(|e| format!("reading the patch queue's row: {e}"))?
         .map(|row| row.value)
         .unwrap_or_default();
-    let mut pushed: Option<Scratch> = None;
+    let mut pushed: Option<(Scratch, InboxRepo)> = None;
     for update in &updates {
         let Some(new) = update.new else {
             return Err(format!("deleting {} is not allowed", update.name));
@@ -640,10 +648,14 @@ fn admit_push(state: &Path, input: &str) -> Result<(), String> {
         }
         let reader = match &pushed {
             Some(reader) => reader,
-            None => pushed.insert(Scratch::pushed(state, &prefix)?),
+            None => {
+                let scratch = Scratch::pushed(state)?;
+                let inbox = InboxRepo::reading(scratch.path(), &prefix);
+                pushed.insert((scratch, inbox))
+            }
         };
         let patch = reader
-            .inbox
+            .1
             .read_patch(number, new)
             .map_err(|e| format!("patch {number}: its tip cannot be read as a commit: {e}"))?;
         if let Some(unfit) = &patch.unfit {
@@ -660,7 +672,7 @@ fn admit_push(state: &Path, input: &str) -> Result<(), String> {
         // be read counts as one.
         if let Some(old) = update.old
             && reader
-                .inbox
+                .1
                 .read_patch(number, old)
                 .map_or(true, |old: InboxPatch| old.barrier)
         {
@@ -712,54 +724,68 @@ fn unfit_reason(unfit: &Unfit) -> String {
     }
 }
 
-/// A scratch inbox under `serve-git/`, removed when dropped: a bare
-/// repository whose objects are other repositories' through alternates, and
-/// which writes nothing the volume reads.
+/// The kinds of scratch [`Scratch`] makes under `serve-git/`, and the
+/// spooled bodies: each entry is named `<kind>-<pid>-...` by the process
+/// that made it, so a start sweeps what dead processes left.
+const SCRATCH_KINDS: [&str; 3] = ["fetch", "admit", "body"];
+
+/// A bare repository made for one request under `serve-git/`, named
+/// `<kind>-<pid>-<random>` and created exclusively, so it is new by
+/// construction (never a leftover's), and removed when dropped. Its objects
+/// are other repositories' through alternates; nothing in it is kept, so it
+/// is made with no fsync. A fetch lists the producer's refs from one; a
+/// push's admission reads the pushed tip through one.
 struct Scratch {
-    inbox: InboxRepo,
-    dir: PathBuf,
+    dir: tempfile::TempDir,
 }
 
 impl Scratch {
-    /// The scratch inbox `serve-git/<label>`, its alternates `alternates`
+    /// A new scratch repository of `kind`, its alternates `alternates`
     /// (absolute) in that order.
-    fn open(
-        state: &Path,
-        prefix: &Prefix,
-        label: &str,
-        alternates: &[PathBuf],
-    ) -> Result<Self, String> {
+    fn make(state: &Path, kind: &str, alternates: &[PathBuf]) -> Result<Self, String> {
         let failed = |e: &dyn std::fmt::Display| format!("a scratch repository: {e}");
-        let dir = own_dir(state, label).map_err(|e| failed(&e))?;
-        // Built before `Self`, so a failure removes the directory here.
-        let opened = (|| -> Result<InboxRepo, String> {
-            let inbox = InboxRepo::ensure(&dir, prefix).map_err(|e| failed(&e))?;
-            let mut text = String::new();
-            for alternate in alternates {
-                text.push_str(&alternate.to_string_lossy());
-                text.push('\n');
-            }
-            fs::write(
-                inbox.path().join("objects").join("info").join("alternates"),
-                text,
-            )
+        let parent = own_dir(state, "").map_err(|e| failed(&e))?;
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{kind}-{}-", std::process::id()))
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
             .map_err(|e| failed(&e))?;
-            Ok(inbox)
-        })();
-        match opened {
-            Ok(inbox) => Ok(Self { inbox, dir }),
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                Err(e)
-            }
+        // A bare repository as git lays one out, written with plain file
+        // writes: libgit2 here fsyncs everything it writes, and nothing of
+        // this repository is kept.
+        let mut text = String::new();
+        for alternate in alternates {
+            text.push_str(&alternate.to_string_lossy());
+            text.push('\n');
         }
+        let info = dir.path().join("objects").join("info");
+        fs::create_dir_all(&info).map_err(|e| failed(&e))?;
+        fs::create_dir(dir.path().join("refs")).map_err(|e| failed(&e))?;
+        fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").map_err(|e| failed(&e))?;
+        fs::write(info.join("alternates"), text).map_err(|e| failed(&e))?;
+        Ok(Self { dir })
     }
 
-    /// The inbox as the push sees it: its alternates are the push's
-    /// quarantined objects (`GIT_QUARANTINE_PATH`), the inbox's objects and
-    /// `history.git`'s, so [`InboxRepo::read_patch`] reads a tip git has not
-    /// kept yet.
-    fn pushed(state: &Path, prefix: &Prefix) -> Result<Self, String> {
+    /// `refs` written as the repository's `packed-refs`, sorted, its one
+    /// file of refs.
+    fn list(&self, mut refs: Vec<(String, CommitId)>) -> io::Result<()> {
+        refs.sort();
+        let mut text = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for (name, tip) in refs {
+            text.push_str(&format!("{tip} {name}\n"));
+        }
+        fs::write(self.path().join("packed-refs"), text)
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The repository a push's tips are read through: its alternates are
+    /// the push's quarantined objects (`GIT_QUARANTINE_PATH`), the inbox's
+    /// objects and `history.git`'s, so [`InboxRepo::read_patch`] reads a tip
+    /// git has not kept yet.
+    fn pushed(state: &Path) -> Result<Self, String> {
         let mut alternates = Vec::new();
         if let Some(quarantine) = std::env::var_os("GIT_QUARANTINE_PATH")
             .or_else(|| std::env::var_os("GIT_OBJECT_DIRECTORY"))
@@ -774,13 +800,8 @@ impl Scratch {
         }
         alternates.push(state.join("inbox.git").join("objects"));
         alternates.push(state.join(HISTORY).join("objects"));
-        Self::open(
-            state,
-            prefix,
-            &format!("admit-{}", std::process::id()),
-            &alternates,
-        )
-        .map_err(|e| format!("reading the pushed objects: {e}"))
+        Self::make(state, "admit", &alternates)
+            .map_err(|e| format!("reading the pushed objects: {e}"))
     }
 
     /// What one fetch request is served from: the refs a producer reads
@@ -788,11 +809,9 @@ impl Scratch {
     /// `history.git`'s objects.
     fn fetch(backend: &Backend) -> Result<Self, String> {
         let state = &backend.state;
-        let n = backend.scratch.fetch_add(1, Ordering::Relaxed);
-        let view = Self::open(
+        let view = Self::make(
             state,
-            &backend.prefix,
-            &format!("fetch-{}-{n}", std::process::id()),
+            "fetch",
             &[
                 state.join("inbox.git").join("objects"),
                 state.join(HISTORY).join("objects"),
@@ -800,22 +819,62 @@ impl Scratch {
         )?;
         let refs = inbox::producer_refs(state, &backend.prefix)
             .map_err(|e| format!("reading the volume's refs: {e}"))?;
-        let repo = git2::Repository::open_bare(view.inbox.path())
-            .map_err(|e| format!("a scratch repository: {e}"))?;
-        for (name, tip) in refs {
-            let oid = git2::Oid::from_bytes(tip.as_bytes())
-                .map_err(|e| format!("{}: {e}", name.as_str()))?;
-            repo.reference(name.as_str(), oid, true, "serve-git")
-                .map_err(|e| format!("listing {}: {e}", name.as_str()))?;
-        }
+        view.list(
+            refs.into_iter()
+                .map(|(name, tip)| (name.as_str().to_owned(), tip))
+                .collect(),
+        )
+        .map_err(|e| format!("a scratch repository: {e}"))?;
         Ok(view)
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+/// Removes each scratch entry under `serve-git/` (a [`SCRATCH_KINDS`]
+/// name) whose process is gone: what a killed request or hook left. A live
+/// process's, another `serve-git`'s on the same state area included, is
+/// kept. Answers how many it removed.
+fn sweep(state: &Path) -> io::Result<usize> {
+    let dir = state.join(DIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(pid) = scratch_pid(&name.to_string_lossy()) else {
+            continue;
+        };
+        // This process has made nothing yet, so its own pid's entry is a
+        // dead process's whose pid it reuses.
+        let alive = pid != std::process::id()
+            && i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+                .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok());
+        if alive {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+        removed += 1;
     }
+    Ok(removed)
+}
+
+/// The process id a scratch entry's name `<kind>-<pid>-...` carries.
+fn scratch_pid(name: &str) -> Option<u32> {
+    let (kind, rest) = name.split_once('-')?;
+    if !SCRATCH_KINDS.contains(&kind) {
+        return None;
+    }
+    rest.split('-').next()?.parse().ok()
 }
 
 #[cfg(test)]

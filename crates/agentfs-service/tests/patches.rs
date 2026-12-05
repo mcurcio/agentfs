@@ -488,6 +488,84 @@ fn a_parent_off_the_roots_line_is_held() {
     assert_eq!(root_file(&v, "b"), None);
 }
 
+/// A patch writing a file in directories the tree lacks lands, each
+/// directory made by the plan; one writing a file under a path the tree
+/// holds as a file is held `unsupported` naming that path, and the next
+/// patch still lands.
+#[test]
+fn a_patch_makes_its_new_directories_and_one_under_a_file_is_held() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    queue(
+        &inbox,
+        1,
+        patch(&inbox, heads[0], &[("x/y/z", b"z\n")], "nested"),
+    );
+    queue(
+        &inbox,
+        2,
+        patch(&inbox, heads[0], &[("a/b", b"b\n")], "under a"),
+    );
+    queue(&inbox, 3, patch(&inbox, heads[0], &[("c", b"c\n")], "next"));
+    let run = run(&v, &no_fetch());
+    assert_eq!(run.stopped, None, "{run:?}");
+    assert!(
+        matches!(run.verdicts[0], (_, Verdict::Landed { .. })),
+        "{run:?}"
+    );
+    assert_eq!(
+        run.verdicts[1].1,
+        Verdict::Held {
+            reason: HoldReason::Unsupported,
+            paths: vec![TreeName::new("a").unwrap()],
+        }
+    );
+    assert!(
+        matches!(run.verdicts[2], (_, Verdict::Landed { .. })),
+        "{run:?}"
+    );
+    assert_eq!(root_file(&v, "x/y/z").unwrap(), b"z\n");
+    assert_eq!(root_file(&v, "c").unwrap(), b"c\n");
+}
+
+/// A take that fails after its writer is attached leaves that writer for
+/// the next take (a fork's writer claim outlives its client); the
+/// producer then moves the patch's ref, and the next run ends the stale
+/// fork with its writer: the moved patch lands and the stop's drain
+/// releases with no integrator's client left.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_moved_patch_ends_its_stale_fork_with_its_writer() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    queue(&inbox, 1, patch(&inbox, heads[0], &[("b", b"b\n")], "b"));
+    {
+        let mut domains = v.open();
+        let guard = agentfs_failpoints::configure("service.integrate_attached=error").unwrap();
+        let stopped = domains
+            .run_patches(&integrator(), v.dir(), &no_fetch())
+            .unwrap();
+        drop(guard);
+        assert!(stopped.stopped.is_some(), "{stopped:?}");
+    }
+    queue(
+        &inbox,
+        1,
+        patch(&inbox, heads[0], &[("b", b"moved\n")], "moved"),
+    );
+    let mut domains = v.stage();
+    let run = domains
+        .run_patches(&integrator(), v.dir(), &no_fetch())
+        .unwrap();
+    assert!(landed(&run), "{run:?}");
+    assert_eq!(domains.unstage(&[]), agentfs_service::Unstaged::Draining);
+    assert!(domains.released());
+    drop(domains);
+    assert_eq!(root_file(&v, "b").unwrap(), b"moved\n");
+}
+
 /// A run interrupted after a patch's Apply is recorded (the failpoint, then
 /// the domains dropped) is finished by the next run from the fork's key
 /// alone, even after the producer moved the patch's ref: one change for the

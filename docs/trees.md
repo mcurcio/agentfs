@@ -548,6 +548,11 @@ row and counts as released.
   again at the next start`. A take waits for history built behind its entry, so
   a failed builder fails it the same way. Nothing recorded is lost: the next
   mount recovers every record, builds it and decides each entry again.
+- **A second signal ends a waiting drain.** A drain waits for another
+  launcher's attached clients (`tree DrainBlocked`). A SIGTERM or SIGINT
+  after the drain began ends the mount at once with exit 130, as a kill
+  does: views still mounted are left stale and every client stays attached,
+  for the next start to recover and rebind.
 - **A stopped actor ends serving.** After a recording failure stops the actor,
   nothing more can be recorded, so no drain can finish. Once its views have
   ended, the mount exits 1 with the actor's error; a stop closes its views first.

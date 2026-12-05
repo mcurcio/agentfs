@@ -654,7 +654,8 @@ first-parent line), `RootCommit`, `NothingAt` (a scope neither side holds),
 file history keeps whole outside any group, or a group's member in a patch,
 which writes no group), `NestedObjects` (a revert
 changing a path the crossing rules never carry whole: a nested repository's
-objects or locks) and `RevertsNothing`. An `ApplyPlan` names its volume's
+objects or locks), `NotADirectory` (a patch's file under a path held as a
+file) and `RevertsNothing`. An `ApplyPlan` names its volume's
 state area and is applied only there (`Invalid`).
 
 `SessionGuard::apply(plan, source)` records the plan as one Apply step,
@@ -683,7 +684,7 @@ writes `history.git`.
 | `InboxRepo::open(state, prefix)` | The inbox read only, `None` when there is none yet: what `patch status` reads with no lock |
 | `patches()` | Every ref under `inbox/` named by a patch number (any other name is left out), in number order, each read by `read_patch` |
 | `read_patch(number, tip)` | The one reader of a patch, from its commit alone (`InboxPatch`): its one parent (`base`), author, `Agentfs-Barrier: yes` trailer, whether it changes nothing (`empty`), and why it is unfit: `MergeCommit`, `TooLarge` (more than `MAX_PATCH_PATHS` changed paths), `Unsupported` (no parent, or each changed path outside `files/` and `dirs/`, keyed, misplaced, of a mode no file has, or the root directory's record) |
-| `plan(patch, &recording)` | The patch's `ApplyPlan`: every `files/` and `dirs/` entry its tip changed from its parent, written over the parent's version of those paths. A file keeps the parent's owner and permissions, the owner's execute bit as its git mode says; a new file takes its directory's owner, `0644` or `0755`. Its blobs are read from the inbox when the step is applied. `NotOnLine`, `Untracked` and `GroupMember` refuse it; an unfit patch is `Invalid` |
+| `plan(patch, &recording)` | The patch's `ApplyPlan`: every `files/` and `dirs/` entry its tip changed from its parent, written over the parent's version of those paths. A file keeps the parent's owner and permissions, the owner's execute bit as its git mode says; a new file takes its directory's owner, `0644` or `0755`. Each directory a new file needs that neither the parent nor the patch holds is made, `0755`, owned as the directory above it (a git tree holds no directory records). Its blobs are read from the inbox when the step is applied. `NotOnLine`, `Untracked`, `GroupMember` and `NotADirectory` (a file under a path the parent keeps, or the patch writes, as a file) refuse it; an unfit patch is `Invalid` |
 
 `layout` spells the volume's layout for a producer: `file_entry(path)`
 (`files/<aa>/<bb>/<path>`, `KeyedPath` for a path history keys),
@@ -695,8 +696,12 @@ holds its inbox names it: the root's head and the Patches row as
 `history.git` built them (`refs/agentfs/<volume>/v0/root`,
 `refs/agentfs/<volume>/v0/rows/patches`) and each patch in the inbox, landed
 or queued (`refs/agentfs/<volume>/v0/inbox/<n>`). A ref not built yet, or an
-inbox not made yet, is left out. `serve-git` lists exactly these to a fetch. A test
-holds each to history's own format, the layout's one home.
+inbox not made yet, is left out. `serve-git` lists exactly these to a fetch.
+`cli_serve_git.rs` holds what a fetch lists to the commits `history.git` and
+`inbox.git` name, over git's protocol v2 and v0.
+`InboxRepo::reading(path, prefix)` reads any bare repository as an inbox,
+nothing made: `serve-git`'s hook reads a pushed tip through a scratch
+repository whose alternates hold the push's quarantined objects.
 
 A revert's or a patch's change is made in a keyed fork of the root started at
 the commit it was written against (the store's `create_at`, below; the actor's

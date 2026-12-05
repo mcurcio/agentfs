@@ -99,6 +99,10 @@ pub enum PlanRefusal {
         "the commit changes a nested repository's objects or locks at {0}: restore its directory instead"
     )]
     NestedObjects(TreeName),
+    /// A patch writing a file under a path where it keeps or writes a
+    /// file, or removes a directory: no directory can be made there.
+    #[error("{0} is not a directory the patch can write a file under")]
+    NotADirectory(TreeName),
     /// A revert of a commit that changed no entry (an event commit, a merge
     /// that took nothing).
     #[error("the commit changes nothing to revert")]
@@ -404,6 +408,10 @@ impl Recording {
             else {
                 continue;
             };
+            // A git tree holds no directory records of its own, so a patch
+            // pushed with plain git (or built by `patch submit`) names none
+            // for a new directory: each one its file needs is made here.
+            parents(path, &before, &held, &mut wanted, root)?;
             let kind = if *mode == 0o120000 {
                 Kind::Symlink
             } else {
@@ -415,25 +423,11 @@ impl Recording {
                     with_execute(*meta, executable)
                 }
                 _ => {
-                    let mut dir = agentfs_contracts::paths::parent_of(path.as_str());
-                    let owner = loop {
-                        match wanted.get(dir).or_else(|| before.get(dir)) {
-                            Some(Held::Dir(meta)) => break Some(*meta),
-                            _ if dir.is_empty() => break root,
-                            _ => dir = agentfs_contracts::paths::parent_of(dir),
-                        }
-                    };
-                    let owner = owner.map_or(
-                        agentfs_contracts::clients::FileOwner { uid: 0, gid: 0 },
-                        |meta| meta.attrs().owner,
-                    );
                     let perm = if executable { 0o755 } else { 0o644 };
-                    Meta::new(
+                    new_meta(
                         kind,
-                        agentfs_contracts::meta::Attrs {
-                            perm: agentfs_contracts::meta::Perm::from_mode(perm),
-                            owner,
-                        },
+                        perm,
+                        owner_above(path.as_str(), &before, &wanted, root),
                     )
                 }
             };
@@ -662,6 +656,80 @@ impl Recording {
         let read = repo.read_commit(head)?;
         Ok(read.parents.as_slice() == [base] && message::tree_of(&read.message)? == Some(fork))
     }
+}
+
+/// Each directory above `path` that neither `wanted` nor `before` holds
+/// (or that `before` holds as a file the patch removes) added to `wanted`
+/// as a new directory, top first, owned as the directory above it and mode
+/// `0755`: what a patch whose tree holds no directory records needs.
+///
+/// # Errors
+///
+/// [`PlanRefusal::NotADirectory`]: a file the patch keeps or writes, or a
+/// directory it removes, stands where one of `path`'s directories goes.
+fn parents(
+    path: &TreeName,
+    before: &BTreeMap<String, Held>,
+    held: &BTreeMap<String, Held>,
+    wanted: &mut BTreeMap<String, Held>,
+    root: Option<Meta>,
+) -> Result<(), PlanError> {
+    let mut above = Vec::new();
+    let mut dir = agentfs_contracts::paths::parent_of(path.as_str());
+    while !dir.is_empty() {
+        above.push(dir);
+        dir = agentfs_contracts::paths::parent_of(dir);
+    }
+    for dir in above.into_iter().rev() {
+        let removed = held.contains_key(dir) && !wanted.contains_key(dir);
+        let free = match (wanted.get(dir), before.get(dir)) {
+            (Some(Held::Dir(_)), _) => continue,
+            (Some(_), _) => false,
+            (None, Some(Held::Dir(_))) if !removed => continue,
+            (None, Some(Held::Dir(_))) => false,
+            (None, Some(_)) => removed,
+            (None, None) => true,
+        };
+        if !free {
+            return Err(PlanRefusal::NotADirectory(tree_name(dir)?).into());
+        }
+        let meta = new_meta(Kind::Dir, 0o755, owner_above(dir, before, wanted, root));
+        wanted.insert(dir.to_owned(), Held::Dir(meta));
+    }
+    Ok(())
+}
+
+/// The owner of the nearest directory above `path` that `wanted` or
+/// `before` holds, else the root's (`root`), else root's own.
+fn owner_above(
+    path: &str,
+    before: &BTreeMap<String, Held>,
+    wanted: &BTreeMap<String, Held>,
+    root: Option<Meta>,
+) -> agentfs_contracts::clients::FileOwner {
+    let mut dir = agentfs_contracts::paths::parent_of(path);
+    let owner = loop {
+        match wanted.get(dir).or_else(|| before.get(dir)) {
+            Some(Held::Dir(meta)) => break Some(*meta),
+            _ if dir.is_empty() => break root,
+            _ => dir = agentfs_contracts::paths::parent_of(dir),
+        }
+    };
+    owner.map_or(
+        agentfs_contracts::clients::FileOwner { uid: 0, gid: 0 },
+        |meta| meta.attrs().owner,
+    )
+}
+
+/// A new entry's metadata: `kind`, `perm`, `owner`.
+fn new_meta(kind: Kind, perm: u32, owner: agentfs_contracts::clients::FileOwner) -> Meta {
+    Meta::new(
+        kind,
+        agentfs_contracts::meta::Attrs {
+            perm: agentfs_contracts::meta::Perm::from_mode(perm),
+            owner,
+        },
+    )
 }
 
 /// One entry of a commit's layout as a plan reads it.

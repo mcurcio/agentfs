@@ -137,7 +137,7 @@ impl Domains {
             scope: scope.clone(),
         };
         let applied = self.apply_through(&binding, &plan, &source);
-        let detached = self.detach_as(by, &binding.client);
+        let detached = self.end_writers(by, TreeId::Root);
         let applied = applied?;
         detached?;
         Ok(match applied {

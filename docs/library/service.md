@@ -164,16 +164,21 @@ any view is bound.
   is written and the fork is left open, because an Apply over the sync
   would land over those lines. A key another launcher's fork holds is
   `IntegrateError::KeyTaken { key }`, nothing written: the integrator's
-  keys are its own. Then each integrator's client on the
-  fork is detached, the key is ended, the takes run until quiet again, and
+  keys are its own. Then the key is ended through `end_integration`, the
+  one way an integrator ends a key: each integrator's client on the fork is
+  detached first, so an ended fork never keeps one to block a drain. The
+  takes run until quiet again, and
   the outcome is read from history: `Landed { at }`, `Lost { kept, paths }`
   (kept under `refs/collisions/root/<kept>`), `Waiting { failing }` (its
   landing not decided; `failing` when the root's take failed after the
   Apply), or `Unchanged` (the plan wrote nothing). A key whose fork has
   ended answers that fork's outcome and records nothing. The writer of an
-  integrator's fork ends only here, after its Apply returned, so a
-  `ClientError::ForkTaken` on an open fork that holds no Apply is an error,
-  never read as `Unchanged`.
+  integrator's fork ends only here, after its Apply returned, or with its
+  key, so a `ClientError::ForkTaken` on an open fork that holds no Apply is
+  an error, never read as `Unchanged`. An error between the writer's attach
+  and its Apply leaves the writer attached, as a kill does: the fork's one
+  writer claim outlives its client (Clients, C4), so ending it would leave
+  the fork unwritable, and the next integration of the key rebinds it.
 - `finish_integrations(by)` finishes what a kill left: each open fork
   `revert/<C>` the integrator made is finished as `revert C` would, when
   it holds its Apply or an integrator's client is attached to it; one with
@@ -309,7 +314,8 @@ reconcile ends the client).
 4. Each open fork the integrator keyed `patch/<n>/<tip>` (a kill's leftover)
    is finished from its key: its plan read from the inbox by the tip's id,
    whether or not `inbox/<n>` still names it, then `integrate`; one that
-   holds no Apply yet has decided nothing, so it is ended unwritten when
+   holds no Apply yet has decided nothing, so it is ended unwritten, its
+   writer with it (`end_integration`), when
    `inbox/<n>` no longer names its tip, and left open while
    `agentfs.patchAccept` is not `cleanMerge`. Then each
    ended or dropped fork so keyed whose verdict the row lacks (a kill after
@@ -323,7 +329,8 @@ reconcile ends the client).
    is the verdict: `Landed` landed, `Lost` held `conflict` (its paths),
    `Unchanged` skipped, `NotOnLine` held `parent_not_in_history`, `Moved`
    held `conflict` with its key ended (a replaced tip is a new key); a plan the
-   rules refuse (an untracked path, a group member) held `unsupported`;
+   rules refuse (an untracked path, a group member, a file under a path
+   held as a file) held `unsupported`;
    `Waiting` and every other failure the stop `failed`.
 
 Each verdict and stop is one row step on `refs/agentfs/patches`

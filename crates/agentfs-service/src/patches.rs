@@ -205,12 +205,7 @@ impl Domains {
                 };
                 let queued = patches.iter().any(|p| p.number == number && p.tip == tip);
                 if unwritten && !queued {
-                    let ended = self
-                        .trees
-                        .get_mut()
-                        .end_keyed(&take.key, by.launch(), &self.at);
-                    self.dispatch();
-                    if let Err(e) = ended {
+                    if let Err(e) = self.end_integration(by, &take.key, fork) {
                         let detail = format!("ending {}: {e}", take.key);
                         run.stop(&self.at, failed_at(number, detail))?;
                         return Ok(run.finish(fetch, &patches));
@@ -385,9 +380,10 @@ impl Domains {
             // is written, the key is ended (a replaced tip is a new key) and
             // the patch is held as a conflict, for its producer to replace.
             Err(IntegrateError::Moved { key }) => {
-                let ended = self.trees.get_mut().end_keyed(&key, by.launch(), &self.at);
-                self.dispatch();
-                ended.map_err(|e| failed(format!("ending {key}: {e}")))?;
+                if let Some((fork, _)) = self.keyed(&key) {
+                    self.end_integration(by, &key, fork)
+                        .map_err(|e| failed(format!("ending {key}: {e}")))?;
+                }
                 Ok(Verdict::Held {
                     reason: HoldReason::Conflict,
                     paths: Vec::new(),
@@ -568,6 +564,7 @@ fn refused_verdict(refused: PlanRefusal) -> Verdict {
         PlanRefusal::Untracked(path)
         | PlanRefusal::GroupMember(path)
         | PlanRefusal::NestedObjects(path)
+        | PlanRefusal::NotADirectory(path)
         | PlanRefusal::NothingAt(path) => held(HoldReason::Unsupported, vec![path]),
         PlanRefusal::RootCommit | PlanRefusal::RevertsNothing => {
             held(HoldReason::Unsupported, Vec::new())
