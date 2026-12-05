@@ -1,5 +1,6 @@
-//! One run of the patch queue (M6 slice S3a): the order, the gaps, the
-//! duplicates, the barriers and which verdicts are final.
+//! One run of the patch queue (docs/patches.md): the order, the gaps, the
+//! duplicates, the barriers and which verdicts are final, and how the queue
+//! stands after a run.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -52,16 +53,34 @@ pub fn fork_key(number: PatchNumber, tip: CommitId) -> ForkKey {
 }
 
 /// How the queue stands for `row` and the inbox's patches: what the
-/// gauges read (M6 slice S3c). `queued` counts the inbox's numbers whose
-/// tip the row holds no final verdict for (none, `Held { NotJudged }`,
-/// `Waiting`); `held` the row's `Held` records whose tip is the inbox's
-/// tip for that number; `blocked` whether `row.stopped` is set.
-#[expect(
-    unused_variables,
-    reason = "the interface of M6 slice S3c; its body lands with the slice"
-)]
+/// gauges read. `queued` counts the inbox's numbers whose tip the row holds
+/// no final verdict for (none, `Held { NotJudged }`, `Waiting`, or a
+/// verdict for another tip that is not `landed`: a moved landed ref is
+/// ignored, as the run ignores it); `held` the row's `Held` records whose
+/// tip is the inbox's tip for that number (`not_judged` among them);
+/// `blocked` whether `row.stopped` is set.
 pub fn counts(row: &PatchesRow, inbox: &[InboxPatch]) -> QueueCounts {
-    unimplemented!("M6 slice S3c: agentfs_patches::counts")
+    let mut counts = QueueCounts {
+        queued: 0,
+        held: 0,
+        blocked: row.stopped.is_some(),
+    };
+    for patch in inbox {
+        let record = row.patches.get(&patch.number);
+        let decided = record.is_some_and(|record| {
+            matches!(record.verdict, Verdict::Landed { .. })
+                || (record.tip == patch.tip && is_final(&record.verdict))
+        });
+        if !decided {
+            counts.queued += 1;
+        }
+        if record.is_some_and(|record| {
+            record.tip == patch.tip && matches!(record.verdict, Verdict::Held { .. })
+        }) {
+            counts.held += 1;
+        }
+    }
+    counts
 }
 
 /// One run: the row as it was when the run began, the inbox's patches, and
@@ -383,6 +402,47 @@ mod tests {
 
     fn actions(row: PatchesRow, inbox: Vec<InboxPatch>, accept: PatchAccept) -> Vec<Next> {
         drive(PatchRun::new(row, inbox, accept), |_| landed()).0
+    }
+
+    #[test]
+    fn counts_read_the_queue_the_held_and_the_stop() {
+        let mut before = row(&[
+            (1, 1, landed()),
+            (2, 2, held(HoldReason::Conflict)),
+            (3, 3, held(HoldReason::NotJudged)),
+            (4, 4, Verdict::Waiting { behind: number(2) }),
+            (5, 5, Verdict::Skipped),
+            (6, 9, held(HoldReason::Conflict)),
+        ]);
+        let inbox = vec![
+            // Landed, its ref moved: ignored.
+            patch(1, 7),
+            patch(2, 2),
+            patch(3, 3),
+            patch(4, 4),
+            patch(5, 5),
+            // Replaced since it was held: queued, not held.
+            patch(6, 6),
+            patch(7, 7),
+        ];
+        assert_eq!(
+            counts(&before, &inbox),
+            QueueCounts {
+                queued: 4,
+                held: 2,
+                blocked: false,
+            }
+        );
+        before.stopped = Some(QueueStop {
+            at: number(8),
+            reason: StopReason::Gap,
+        });
+        assert!(counts(&before, &inbox).blocked);
+        assert_eq!(
+            counts(&PatchesRow::default(), &[]),
+            QueueCounts::default(),
+            "an empty queue reads zero"
+        );
     }
 
     #[test]

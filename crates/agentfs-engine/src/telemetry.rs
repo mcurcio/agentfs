@@ -3,7 +3,8 @@
 //! latency figures of the volume lock, the lag gate, the tree views' FUSE
 //! requests and the journal's checkpoints, `agentfs.history.unverified`, and
 //! the failed takes (`agentfs.takes.failing`, `agentfs.takes.failed`), and
-//! the landings that dropped a fork's save (`agentfs.takes.collided`).
+//! the landings that dropped a fork's save (`agentfs.takes.collided`), and
+//! the patch queue (`agentfs.patch.queue_depth`, `.held`, `.blocked`).
 //! docs/telemetry.md lists them. Telemetry that is off is the API's no-op
 //! meter, which drops every callback: no caller branches.
 
@@ -25,6 +26,9 @@ mod names {
     pub const TAKES_FAILING: &str = "agentfs.takes.failing";
     pub const TAKES_FAILED: &str = "agentfs.takes.failed";
     pub const TAKES_COLLIDED: &str = "agentfs.takes.collided";
+    pub const PATCH_QUEUE_DEPTH: &str = "agentfs.patch.queue_depth";
+    pub const PATCH_HELD: &str = "agentfs.patch.held";
+    pub const PATCH_BLOCKED: &str = "agentfs.patch.blocked";
     pub const LOCK_HOLD: &str = "agentfs.lock.hold";
     pub const LOCK_HOLDS: &str = "agentfs.lock.holds";
     pub const LOCK_HOLD_LONGEST: &str = "agentfs.lock.hold.longest";
@@ -209,18 +213,44 @@ pub fn observe_unverified(meter: &Meter, counts: Weak<dyn Fn() -> UnverifiedCoun
         .build();
 }
 
-/// Registers a tree volume's patch queue on `meter` (docs/patches.md; M6
-/// slice S3c), read from `counts` at each collection while it lives:
+/// Registers a tree volume's patch queue on `meter` (docs/patches.md),
+/// read from `counts` at each collection while it lives:
 /// `agentfs.patch.queue_depth` (gauge, unit `{patch}`), the patches still
 /// queued; `agentfs.patch.held` (gauge, unit `{patch}`), the patches held;
 /// `agentfs.patch.blocked` (gauge, 0 or 1), whether the last run stopped.
 /// Each always observed, zero included. Call once per served volume.
-#[expect(
-    unused_variables,
-    reason = "the interface of M6 slice S3c; its body lands with the slice"
-)]
 pub fn observe_patches(meter: &Meter, counts: Weak<dyn Fn() -> QueueCounts + Send + Sync>) {
-    unimplemented!("M6 slice S3c: telemetry::observe_patches")
+    let held = counts.clone();
+    let blocked = counts.clone();
+    meter
+        .u64_observable_gauge(names::PATCH_QUEUE_DEPTH)
+        .with_unit("{patch}")
+        .with_description("Patches in the inbox the queue has not decided for their tip")
+        .with_callback(move |observer| {
+            if let Some(counts) = counts.upgrade() {
+                observer.observe(counts().queued, &[]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_gauge(names::PATCH_HELD)
+        .with_unit("{patch}")
+        .with_description("Patches held for the tip the inbox lists")
+        .with_callback(move |observer| {
+            if let Some(counts) = held.upgrade() {
+                observer.observe(counts().held, &[]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_gauge(names::PATCH_BLOCKED)
+        .with_description("Whether the patch queue's last run stopped (a gap or a failure)")
+        .with_callback(move |observer| {
+            if let Some(counts) = blocked.upgrade() {
+                observer.observe(u64::from(counts().blocked), &[]);
+            }
+        })
+        .build();
 }
 
 /// Registers a tree volume's failed takes on `meter` (docs/trees.md,

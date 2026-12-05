@@ -172,7 +172,7 @@ any view is bound.
   it holds its Apply or an integrator's client is attached to it; one with
   neither is left open for the next `revert C`. Then each integrator's
   client on the root (a restore's) is ended, so none blocks a drain. A
-  fork `patch/...` is left to the patch run. It answers each fork it
+  fork `patch/...` is left to the patch run ([the patch queue](#the-patch-queue)). It answers each fork it
   finished with its outcome.
 - `restore(by, writer, scope, from)` finishes integrations and takes until
   quiet (a `TakeFailing` is the line `tree TakeFailing: tree=<t>
@@ -274,6 +274,45 @@ from asked facts. The names are `EventFailed` (an event's consumer failed),
 `UnstageFailed` (the volume stays staged, and the next stop asks again),
 `ReconcileFailed`, `SettleFailed` and `DetachFailed` (the next boot's
 reconcile ends the client).
+
+## The patch queue
+
+`run_patches(by, state, settings)` is one run of the volume's patch queue
+([patches](../patches.md)), on a volume no view serves, as the integrator
+`by`. `settings` is `OperatorSettings::patches()`, or that with
+`fetch_timeout: None` to skip the fetch. In order:
+
+1. `finish_integrations(by)`, then `<state>/inbox.git` made if missing
+   (`InboxRepo::ensure`).
+2. The fetch of `inbox/*` from `settings.remote` within
+   `settings.fetch_timeout`: `Fetch::Skipped` with no patch remote or the
+   fetch off, `Fetch::Fetched` with the refs it moved, or `Fetch::Failed`
+   with the line `tree PatchFetchFailed: remote=<r>: <why>`; the run goes
+   on with what the inbox holds.
+3. `take_until_quiet()`. A failure here, or in step 1's finishing, is the
+   stop `failed`, recorded, and the run ends.
+4. Each open fork the integrator keyed `patch/<n>/<tip>` (a kill's leftover)
+   is finished from its key: its plan read from the inbox by the tip's id,
+   whether or not `inbox/<n>` still names it, then `integrate`.
+5. The Patches domain's walk (`PatchRun::next_action`) until it is done or
+   stops. Each take is `integrate(by, "patches", patch/<n>/<tip>, parent,
+   plan, Source::Patch { .. })` with the plan `InboxRepo::plan`; its outcome
+   is the verdict: `Landed` landed, `Lost` held `conflict` (its paths),
+   `Unchanged` skipped, `NotOnLine` held `parent_not_in_history`; a plan the
+   rules refuse (an untracked path, a group member) held `unsupported`;
+   `Waiting` and every other failure the stop `failed`.
+
+Each verdict and stop is one row step on `refs/agentfs/patches`
+(`PatchStore::record`) before the next action is asked; a held patch logs
+`tree PatchHeld: patch=<n> tip=<t> reason=<r>[ paths=<p,...>]` and a stop
+`tree PatchBlocked: patch=<n> reason=gap|failed[: <why>]`. The answer,
+`QueueRun`, holds the fetch, the verdicts in order, the stop, and `counts`
+(`agentfs_patches::counts` of the row and the inbox after the run), which
+`agentfs_engine::telemetry::observe_patches` reads. `held_or_stopped()` is
+whether a patch was held or the run stopped. `ServiceError` is answered
+only for a row not read or recorded (`Patches`) or an inbox not made or
+read (`Inbox`). A second run over the same inbox records nothing: a held
+patch is never judged again for its tip.
 
 ## Dispatch
 

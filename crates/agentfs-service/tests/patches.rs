@@ -1,0 +1,451 @@
+//! The patch queue's run through the service, on a real state area and no
+//! FUSE (docs/patches.md; docs/library/service.md, "The patch queue"):
+//! content written through a staged volume's bound client, patches built
+//! in the volume's layout in its `inbox.git` (or a remote's), then the
+//! volume opened with nothing serving it and `Domains::run_patches` run.
+//! Each patch taken is a keyed fork made at its parent, landed by the fork
+//! rules; each verdict a row step on `refs/agentfs/patches`.
+
+#[path = "support/recover.rs"]
+#[expect(
+    dead_code,
+    reason = "the restore tests' support: this program uses part of it"
+)]
+mod support;
+
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use agentfs_contracts::meta::{Kind, Meta, Perm};
+use agentfs_contracts::name::VolumeName;
+use agentfs_contracts::patches::{
+    HoldReason, PatchAccept, PatchNumber, QueueCounts, QueueStop, StopReason, Verdict,
+};
+use agentfs_contracts::paths::TreeName;
+use agentfs_contracts::replication::{CommitId, Prefix};
+use agentfs_contracts::trees::ForkPhase;
+use agentfs_engine::inbox::InboxRepo;
+use agentfs_engine::layout;
+use agentfs_engine::operator_settings::{OperatorSettings, PatchSettings};
+use agentfs_engine::patch_store::read_built;
+use agentfs_patches::fork_key;
+use agentfs_service::{Fetch, QueueRun};
+use support::{Volume, git, integrator, read};
+
+const A0: &[u8] = b"a1\na2\na3\na4\n";
+/// The agent's later line: line 4.
+const AGENT: &[u8] = b"a1\na2\na3\nagent\n";
+/// The producer's line: line 2.
+const PATCHED: &[u8] = b"a1\nproducer\na3\na4\n";
+/// The agent's later write of the producer's own line.
+const OVER: &[u8] = b"a1\nagent\na3\na4\n";
+
+fn number(n: u64) -> PatchNumber {
+    PatchNumber::new(n).unwrap()
+}
+
+fn prefix() -> Prefix {
+    Prefix::of(&VolumeName::parse("notes").unwrap())
+}
+
+/// No fetch, `cleanMerge`: what `patch apply --no-fetch` runs.
+fn no_fetch() -> PatchSettings {
+    PatchSettings {
+        remote: None,
+        fetch_timeout: None,
+        accept: PatchAccept::CleanMerge,
+    }
+}
+
+/// `git` on the bare repository `repo` as the producer, `stdin` fed to it;
+/// its stdout, trimmed.
+fn git_in(repo: &Path, index: Option<&Path>, args: &[&str], stdin: &[u8]) -> String {
+    let mut command = Command::new("git");
+    command
+        .env("GIT_DIR", repo)
+        .env("GIT_AUTHOR_NAME", "producer")
+        .env("GIT_AUTHOR_EMAIL", "producer@example.invalid")
+        .env("GIT_COMMITTER_NAME", "producer")
+        .env("GIT_COMMITTER_EMAIL", "producer@example.invalid");
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// A patch in `repo` on `base`: each `(path, bytes)` written as a file in
+/// the volume's layout, with `message`. Its tip.
+fn patch(repo: &Path, base: CommitId, files: &[(&str, &[u8])], message: &str) -> CommitId {
+    let index = repo.join("test-index");
+    let _ = std::fs::remove_file(&index);
+    let index = Some(index.as_path());
+    git_in(repo, index, &["read-tree", &base.to_string()], b"");
+    let mode = layout::file_mode(&Meta::new(
+        Kind::File,
+        agentfs_contracts::meta::Attrs {
+            perm: Perm::from_mode(0o644),
+            owner: agentfs_contracts::clients::FileOwner {
+                uid: 1000,
+                gid: 1000,
+            },
+        },
+    ));
+    let mut info = String::new();
+    for (path, bytes) in files {
+        let blob = git_in(repo, index, &["hash-object", "-w", "--stdin"], bytes);
+        let entry = layout::file_entry(&TreeName::new(*path).unwrap()).unwrap();
+        info.push_str(&format!("{mode:o} {blob}\t{entry}\n"));
+    }
+    git_in(
+        repo,
+        index,
+        &["update-index", "--index-info"],
+        info.as_bytes(),
+    );
+    let tree = git_in(repo, index, &["write-tree"], b"");
+    let tip = git_in(
+        repo,
+        None,
+        &["commit-tree", &tree, "-p", &base.to_string(), "-m", message],
+        b"",
+    );
+    tip.parse().unwrap()
+}
+
+/// Patch `n`'s ref in `repo` set to `tip`, as a producer's push sets it.
+fn queue(repo: &Path, n: u64, tip: CommitId) {
+    let name = prefix().inbox(number(n));
+    git_in(
+        repo,
+        None,
+        &["update-ref", name.as_str(), &tip.to_string()],
+        b"",
+    );
+}
+
+/// The volume's inbox, made.
+fn inbox(v: &Volume) -> std::path::PathBuf {
+    InboxRepo::ensure(v.dir(), &prefix())
+        .unwrap()
+        .path()
+        .to_path_buf()
+}
+
+/// One run on the volume opened with nothing serving it.
+fn run(v: &Volume, settings: &PatchSettings) -> QueueRun {
+    let mut domains = v.open();
+    domains
+        .run_patches(&integrator(), v.dir(), settings)
+        .unwrap()
+}
+
+/// The commits anywhere in the store whose `Agentfs-Source` is patch `n`.
+fn changes_of(v: &Volume, n: u64) -> usize {
+    let log = git(v.dir(), &["log", "--all", "--format=%B"]);
+    log.matches(&format!("Agentfs-Source: patch {} ", number(n)))
+        .count()
+}
+
+fn root_file(v: &Volume, path: &str) -> Option<Vec<u8>> {
+    read(&mut v.open(), path)
+}
+
+fn landed(run: &QueueRun) -> bool {
+    run.verdicts
+        .iter()
+        .all(|(_, verdict)| matches!(verdict, Verdict::Landed { .. }))
+}
+
+#[test]
+fn a_patch_keeps_the_agents_later_edit_and_lands() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    v.written(&[("a", AGENT)]);
+    let inbox = inbox(&v);
+    let tip = patch(&inbox, heads[0], &[("a", PATCHED)], "iac's change");
+    queue(&inbox, 1, tip);
+
+    let run = run(&v, &no_fetch());
+    assert_eq!(run.fetch, Fetch::Skipped);
+    let [(n, Verdict::Landed { at })] = run.verdicts.as_slice() else {
+        panic!("{run:?}");
+    };
+    assert_eq!(*n, number(1));
+    assert_eq!(run.stopped, None);
+    assert!(!run.held_or_stopped());
+    assert_eq!(run.counts, QueueCounts::default());
+    assert_eq!(root_file(&v, "a").unwrap(), b"a1\nproducer\na3\nagent\n");
+    assert_eq!(*at, v.head(&v.open()));
+    assert_eq!(changes_of(&v, 1), 1);
+    // Recorded on the row, and the fork made for it gone.
+    let row = read_built(v.dir()).unwrap().unwrap().value;
+    assert_eq!(row.patches[&number(1)].tip, tip);
+    let (_, phase) = v.open().keyed(&fork_key(number(1), tip)).unwrap();
+    assert_eq!(phase, ForkPhase::Dropped);
+}
+
+#[test]
+fn a_conflicting_patch_is_held_and_the_next_lands() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0), ("b", b"b1\n")]);
+    v.written(&[("a", OVER)]);
+    let inbox = inbox(&v);
+    let one = patch(&inbox, heads[1], &[("a", PATCHED)], "line 2");
+    let two = patch(&inbox, heads[1], &[("b", b"b2\n")], "b");
+    queue(&inbox, 1, one);
+    queue(&inbox, 2, two);
+
+    let run = run(&v, &no_fetch());
+    let [(_, held), (_, next)] = run.verdicts.as_slice() else {
+        panic!("{run:?}");
+    };
+    assert_eq!(
+        *held,
+        Verdict::Held {
+            reason: HoldReason::Conflict,
+            paths: vec![TreeName::new("a").unwrap()],
+        }
+    );
+    assert!(matches!(next, Verdict::Landed { .. }), "{next:?}");
+    assert!(run.held_or_stopped());
+    assert_eq!(
+        run.counts,
+        QueueCounts {
+            queued: 0,
+            held: 1,
+            blocked: false,
+        }
+    );
+    assert_eq!(root_file(&v, "a").unwrap(), OVER, "the agent's line stays");
+    assert_eq!(root_file(&v, "b").unwrap(), b"b2\n");
+    // The held patch is in history, kept under a collision ref.
+    let collisions = git(v.dir(), &["for-each-ref", "refs/collisions/"]);
+    assert!(!collisions.is_empty());
+}
+
+#[test]
+fn a_gap_stops_the_run_and_leaves_the_rest_queued() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let one = patch(&inbox, heads[0], &[("b", b"b\n")], "b");
+    let three = patch(&inbox, heads[0], &[("c", b"c\n")], "c");
+    queue(&inbox, 1, one);
+    queue(&inbox, 3, three);
+
+    let run = run(&v, &no_fetch());
+    assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
+    let gap = QueueStop {
+        at: number(2),
+        reason: StopReason::Gap,
+    };
+    assert_eq!(run.stopped, Some(gap.clone()));
+    assert!(run.held_or_stopped());
+    assert_eq!(
+        run.counts,
+        QueueCounts {
+            queued: 1,
+            held: 0,
+            blocked: true,
+        }
+    );
+    assert_eq!(root_file(&v, "c"), None);
+    assert_eq!(
+        read_built(v.dir()).unwrap().unwrap().value.stopped,
+        Some(gap)
+    );
+}
+
+#[test]
+fn a_second_run_with_the_same_inbox_records_nothing() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0), ("b", b"b1\n")]);
+    v.written(&[("a", OVER)]);
+    let inbox = inbox(&v);
+    queue(
+        &inbox,
+        1,
+        patch(&inbox, heads[1], &[("a", PATCHED)], "held"),
+    );
+    queue(
+        &inbox,
+        2,
+        patch(&inbox, heads[1], &[("b", b"b2\n")], "lands"),
+    );
+    let first = run(&v, &no_fetch());
+    assert_eq!(first.verdicts.len(), 2, "{first:?}");
+    let before = git(
+        v.dir(),
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+
+    let again = run(&v, &no_fetch());
+    assert!(again.verdicts.is_empty(), "{again:?}");
+    assert_eq!(again.stopped, None);
+    assert_eq!(again.counts, first.counts);
+    let after = git(
+        v.dir(),
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert_eq!(before, after, "no ref moved: nothing recorded");
+}
+
+#[test]
+fn a_replaced_held_patch_lands() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    v.written(&[("a", OVER)]);
+    let inbox = inbox(&v);
+    queue(
+        &inbox,
+        1,
+        patch(&inbox, heads[0], &[("a", PATCHED)], "held"),
+    );
+    let first = run(&v, &no_fetch());
+    assert!(first.held_or_stopped(), "{first:?}");
+
+    // The producer's `--replace 1`, built on the published head.
+    let head = v.head(&v.open());
+    let replaced = patch(&inbox, head, &[("a", b"a1\nagent\na3\niac\n")], "again");
+    queue(&inbox, 1, replaced);
+    let run = run(&v, &no_fetch());
+    assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
+    assert_eq!(root_file(&v, "a").unwrap(), b"a1\nagent\na3\niac\n");
+    assert_eq!(run.counts, QueueCounts::default());
+}
+
+#[test]
+fn a_parent_off_the_roots_line_is_held() {
+    let v = Volume::new();
+    v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    // A base the volume never recorded.
+    let tree = git_in(&inbox, None, &["mktree"], b"");
+    let foreign: CommitId = git_in(
+        &inbox,
+        None,
+        &["commit-tree", &tree, "-m", "elsewhere"],
+        b"",
+    )
+    .parse()
+    .unwrap();
+    queue(
+        &inbox,
+        1,
+        patch(&inbox, foreign, &[("b", b"b\n")], "off line"),
+    );
+    let run = run(&v, &no_fetch());
+    assert_eq!(
+        run.verdicts,
+        [(
+            number(1),
+            Verdict::Held {
+                reason: HoldReason::ParentNotInHistory,
+                paths: Vec::new(),
+            }
+        )]
+    );
+    assert_eq!(root_file(&v, "b"), None);
+}
+
+/// A run interrupted after a patch's Apply is recorded (the failpoint, then
+/// the domains dropped) is finished by the next run from the fork's key
+/// alone, even after the producer moved the patch's ref: one change for the
+/// patch, and no fork left open.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_run_interrupted_mid_patch_converges_on_one_change() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let tip = patch(&inbox, heads[0], &[("a", PATCHED)], "first");
+    queue(&inbox, 1, tip);
+    {
+        let mut domains = v.open();
+        let guard = agentfs_failpoints::configure("service.integrate_applied=error").unwrap();
+        let stopped = domains
+            .run_patches(&integrator(), v.dir(), &no_fetch())
+            .unwrap();
+        drop(guard);
+        assert!(
+            matches!(
+                &stopped.stopped,
+                Some(QueueStop {
+                    reason: StopReason::Failed { .. },
+                    ..
+                })
+            ),
+            "{stopped:?}"
+        );
+        let (_, phase) = domains.keyed(&fork_key(number(1), tip)).unwrap();
+        assert_eq!(phase, ForkPhase::Open);
+    }
+    // The producer moves patch 1 before the next run.
+    let moved = patch(&inbox, heads[0], &[("a", PATCHED)], "moved");
+    queue(&inbox, 1, moved);
+
+    let run = run(&v, &no_fetch());
+    assert_eq!(run.stopped, None, "{run:?}");
+    assert_eq!(root_file(&v, "a").unwrap(), PATCHED);
+    assert_eq!(changes_of(&v, 1), 1, "one change for patch 1");
+    let domains = v.open();
+    let (_, phase) = domains.keyed(&fork_key(number(1), tip)).unwrap();
+    assert_ne!(phase, ForkPhase::Open);
+    assert_eq!(domains.keyed(&fork_key(number(1), moved)), None);
+}
+
+/// The inbox is fetched from the patch remote before the walk; an
+/// unreachable remote is `Fetch::Failed` and the run goes on with what the
+/// inbox holds.
+#[test]
+fn the_inbox_is_fetched_from_the_patch_remote_and_a_failed_fetch_goes_on() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let remote = tempfile::tempdir().unwrap();
+    let published = remote.path().join("origin.git");
+    let cloned = Command::new("git")
+        .args(["clone", "--quiet", "--bare"])
+        .arg(v.dir().join("history.git"))
+        .arg(&published)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{cloned:?}");
+    let tip = patch(&published, heads[0], &[("b", b"b\n")], "fetched");
+    queue(&published, 1, tip);
+    let settings_with = |url: &str| {
+        std::fs::write(
+            v.dir().join("config"),
+            format!("[remote \"origin\"]\n\turl = {url}\n\tagentfsRootBranch = main\n"),
+        )
+        .unwrap();
+        OperatorSettings::read(v.dir()).unwrap().patches().unwrap()
+    };
+
+    let gone = settings_with(&format!(
+        "file://{}",
+        remote.path().join("gone.git").display()
+    ));
+    let failed = run(&v, &gone);
+    assert!(matches!(failed.fetch, Fetch::Failed(_)), "{failed:?}");
+    assert!(failed.verdicts.is_empty());
+
+    let settings = settings_with(&format!("file://{}", published.display()));
+    let run = run(&v, &settings);
+    let Fetch::Fetched(fetched) = &run.fetch else {
+        panic!("{run:?}");
+    };
+    assert_eq!(fetched.updated, [(number(1), tip)]);
+    assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
+    assert_eq!(root_file(&v, "b").unwrap(), b"b\n");
+}

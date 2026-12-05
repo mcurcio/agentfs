@@ -384,6 +384,7 @@ dependencies = [
  "agentfs-contracts",
  "agentfs-engine",
  "agentfs-failpoints",
+ "agentfs-patches",
  "agentfs-replication",
  "agentfs-transport",
  "agentfs-trees",

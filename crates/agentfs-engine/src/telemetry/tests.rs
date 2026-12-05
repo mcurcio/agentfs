@@ -152,3 +152,25 @@ fn failed_takes_are_observed_zero_included() {
     assert_eq!(metrics.gauge_u64(names::TAKES_FAILING, &[]), Some(1));
     assert_eq!(metrics.sum(names::TAKES_FAILED, &[]), Some(3));
 }
+
+/// The three patch gauges are observed at every collection, zeros
+/// included, read from the counts as they are then.
+#[test]
+fn the_patch_queue_is_observed_zero_included() {
+    let metrics = MetricReader::new();
+    let counts = Arc::new(std::sync::Mutex::new(QueueCounts::default()));
+    let read = Arc::clone(&counts);
+    let gauge: Arc<dyn Fn() -> QueueCounts + Send + Sync> = Arc::new(move || *read.lock().unwrap());
+    observe_patches(&metrics.meter(scope()), Arc::downgrade(&gauge));
+    assert_eq!(metrics.gauge_u64(names::PATCH_QUEUE_DEPTH, &[]), Some(0));
+    assert_eq!(metrics.gauge_u64(names::PATCH_HELD, &[]), Some(0));
+    assert_eq!(metrics.gauge_u64(names::PATCH_BLOCKED, &[]), Some(0));
+    *counts.lock().unwrap() = QueueCounts {
+        queued: 3,
+        held: 1,
+        blocked: true,
+    };
+    assert_eq!(metrics.gauge_u64(names::PATCH_QUEUE_DEPTH, &[]), Some(3));
+    assert_eq!(metrics.gauge_u64(names::PATCH_HELD, &[]), Some(1));
+    assert_eq!(metrics.gauge_u64(names::PATCH_BLOCKED, &[]), Some(1));
+}
