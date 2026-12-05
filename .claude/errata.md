@@ -2964,3 +2964,41 @@ only, so it lacks the `check.rs` change quoted below.
   `ci/regression-seeds.py --only nested`), and the gates.
 - **Process:** S1b and S3b had already stopped (their entries above), so this run had the checkout alone. Its code
   was built and tested in a private worktree with its own target directory.
+
+## 2026-12-05, M6 S1b re-cut (m6-slices.md §S1b): the service may not depend on `agentfs-failpoints` (ranks)
+
+S1b's code, docs and tests are done and green but for one gate; the run stopped before landing. Work:
+`wip/m6-S1b` at 663cad2 (its tree is this run's work on ef8e8fa; its second parent keeps the earlier run's tip).
+
+- **The rule:** S1b's owned files: "`crates/agentfs-service/Cargo.toml` (`agentfs-failpoints`, and `failpoints =
+  ["agentfs-engine/failpoints", "agentfs-failpoints/failpoints"]`)", and `Domains::integrate` calls
+  `agentfs_failpoints::hit("service.integrate_attached")` and `hit("service.integrate_applied")`.
+- **Why it cannot land in the owned files:** `agentfs-failpoints` is rank `leaf`; `agentfs-service` is rank
+  `service`, whose `uses` (root `Cargo.toml`, `[workspace.metadata.agentfs] ranks`, and docs/architecture.md
+  "Ranks") are `shared-kernel, domain, transport, engine`. `cargo nextest run -p agentfs-repo` fails
+  `crates::dependencies_follow_the_ranks`: "agentfs-service -> agentfs-failpoints (service does not use leaf)".
+  The checker has no optional-dependency exception, and the engine re-exports nothing of the failpoints crate. The
+  root `Cargo.toml` is not in S1b's files.
+- **Smallest fix (for the re-cut), either:**
+  1. Add `leaf` to the `service` rank's `uses` in the root `Cargo.toml` and in docs/architecture.md's Ranks table
+     (one word each; `filesystem` and `kubernetes` already use `leaf`). Then the wip tree lands as it is: give S1b
+     the root `Cargo.toml` and run the gates. Every other gate passed on it (below).
+  2. Or drop the two service failpoints: the tests build what a kill leaves as their own composition root (the
+     keyed fork through `TreesService::create_at` on the engine's store, as `tests/support/recover.rs`'s `fork_at`
+     already does; the integrator's client bound on it through `Domains::open` with the integrator's launcher, as
+     `left_integrator_client` already does; for "after its Apply", that client's session's `apply` of
+     `plan_revert(C)`), then drop the domains. No dependency, no POINTS change, no `failpoints` feature change.
+     Option 1 keeps the page as written; option 2 is smaller in code.
+- **Gates on the wip tree:** `cargo fmt --all --check` pass; `cargo clippy -p agentfs-contracts -p agentfs-clients
+  -p agentfs-trees -p agentfs-volume -p agentfs-engine -p agentfs-service -p agentfs-cli --all-targets -- -D
+  warnings` pass (also `-p agentfs-service --features failpoints`); `cargo nextest run -p agentfs-contracts -p
+  agentfs-clients -p agentfs-trees -p agentfs-volume -p agentfs-failpoints` 81/81; `cargo nextest run -p
+  agentfs-service --features failpoints` 51/51 (the 13 of `tests/recover.rs` among them); `cargo nextest run -p
+  agentfs-repo` fails on the rank only. The four mutation probes each turn a test red (the first one at the
+  content check: a second Apply after the fork synced overwrites the agent's later line, R18's hazard).
+- **Page faults found on the way (not blocking):** `take_until_quiet_returns_while_a_root_entry_waits` uses a
+  fork's landing held by the root's open write of the file (`Progress::Waiting`), not a database group's point
+  (R16.3): the same `Waiting` path, without the group setup. The fourth probe ("end every integrator client before
+  finishing revert forks") makes `finish_integrations` see an unwritten fork with no client and leave it (the
+  test's `[(key, Landed)]` match fails), not `ForkTaken`. `take_until_quiet`'s frozen signature has no room for an
+  engine failure: a stopped actor ends it with `Ok` and the next recording call answers `Stopped` (said in its doc).
