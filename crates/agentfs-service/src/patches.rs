@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+use agentfs_contracts::TreeId;
 use agentfs_contracts::apply::Source;
 use agentfs_contracts::audit::Principal;
 use agentfs_contracts::caps::IntegratorCap;
@@ -27,7 +28,7 @@ use agentfs_engine::inbox::InboxRepo;
 use agentfs_engine::operator_settings::PatchSettings;
 use agentfs_engine::patch_store::read_built;
 use agentfs_engine::store::TreeStore;
-use agentfs_engine::tree_actor::{PlanError, PlanRefusal};
+use agentfs_engine::tree_actor::{ForkOutcome, PlanError, PlanRefusal};
 use agentfs_patches::{Next, PatchRun, Take, counts, fork_key};
 use agentfs_transport::git_remote::{FetchedInbox, GitRemote};
 
@@ -199,6 +200,44 @@ impl Domains {
                 }
             }
         }
+        // A patch fork that ended without its verdict on the row (a kill
+        // after its landing and before the row step) is judged from its
+        // outcome first, so a moved or skipped ref meets a patch already
+        // landed or held, never a second change.
+        for (fork, number, tip) in self.ended_patch_forks(by) {
+            let record = run.run.row().patches.get(&number);
+            if record.is_some_and(|r| matches!(r.verdict, Verdict::Landed { .. }) || r.tip == tip) {
+                continue;
+            }
+            let base = match inbox.read_patch(number, tip) {
+                Ok(InboxPatch {
+                    base: Some(base), ..
+                }) => base,
+                // Never taken: a fork is made only at a patch's base.
+                Ok(_) => continue,
+                Err(e) => {
+                    let detail = format!("reading patch {number} at {tip}: {e}");
+                    run.stop(&self.at, failed_at(number, detail))?;
+                    return Ok(run.finish(fetch, &patches));
+                }
+            };
+            let verdict = match recording.outcome(fork, base) {
+                Ok(ForkOutcome::Landed { at }) => Verdict::Landed { at },
+                Ok(ForkOutcome::Lost { paths, .. }) if record.is_none() => Verdict::Held {
+                    reason: HoldReason::Conflict,
+                    paths,
+                },
+                // Unwritten, waiting, or lost behind a later verdict: the
+                // walk decides it as before.
+                Ok(_) => continue,
+                Err(e) => {
+                    let detail = format!("reading patch {number}'s outcome: {e}");
+                    run.stop(&self.at, failed_at(number, detail))?;
+                    return Ok(run.finish(fetch, &patches));
+                }
+            };
+            run.judged(&self.at, number, tip, verdict)?;
+        }
         loop {
             match run.run.next_action() {
                 Next::Take(take) => {
@@ -245,6 +284,23 @@ impl Domains {
             .collect()
     }
 
+    /// The fork, patch and tip of each ended or dropped fork the integrator
+    /// keyed `patch/<n>/<tip>`, by number.
+    fn ended_patch_forks(&self, by: &IntegratorCap) -> Vec<(TreeId, PatchNumber, CommitId)> {
+        let integrator = by.launch().launcher();
+        let trees = self.trees.get_mut();
+        let mut ended: Vec<_> = trees
+            .all()
+            .filter(|facts| facts.phase != ForkPhase::Open && facts.created_by == *integrator)
+            .filter_map(|facts| {
+                let (number, tip) = patch_of(facts.key.as_ref()?)?;
+                Some((TreeId::from(facts.fork), number, tip))
+            })
+            .collect();
+        ended.sort_by_key(|(_, number, _)| *number);
+        ended
+    }
+
     /// One patch taken: its plan from the inbox, then
     /// [`Domains::integrate`] under its key at its base. Its verdict, or the
     /// run's stop.
@@ -270,7 +326,11 @@ impl Domains {
         };
         let writer = ClientLabel::parse(WRITER)
             .expect("`patches` is a safe client label (ClientLabel::parse's rule)");
-        match self.integrate(by, &writer, take.key.clone(), take.base, &plan, &source) {
+        let integrated = self.integrate(by, &writer, take.key.clone(), take.base, &plan, &source);
+        // A kill after the patch's fork ended, before its verdict's row step.
+        agentfs_failpoints::hit("service.patch_integrated")
+            .map_err(|e| failed(format!("patch {}: {e}", take.number)))?;
+        match integrated {
             Ok(Integrated::Landed { at }) => Ok(Verdict::Landed { at }),
             Ok(Integrated::Lost { paths, .. }) => Ok(Verdict::Held {
                 reason: HoldReason::Conflict,
@@ -285,6 +345,18 @@ impl Domains {
                 reason: HoldReason::ParentNotInHistory,
                 paths: Vec::new(),
             }),
+            // The fork took the root's later lines before its Apply: nothing
+            // is written, the key is ended (a replaced tip is a new key) and
+            // the patch is held as a conflict, for its producer to replace.
+            Err(IntegrateError::Moved { key }) => {
+                let ended = self.trees.get_mut().end_keyed(&key, by.launch(), &self.at);
+                self.dispatch();
+                ended.map_err(|e| failed(format!("ending {key}: {e}")))?;
+                Ok(Verdict::Held {
+                    reason: HoldReason::Conflict,
+                    paths: Vec::new(),
+                })
+            }
             Err(e) => Err(failed(format!("integrating patch {}: {e}", take.number))),
         }
     }
@@ -309,7 +381,9 @@ impl Recorder {
         verdict: Verdict,
     ) -> Result<(), ServiceError> {
         let (row, event) = self.run.judged(number, tip, verdict.clone());
-        self.record(at, row, &event)?;
+        if let Some(row) = row {
+            self.record(at, row, &event)?;
+        }
         report(&event);
         self.verdicts.push((number, verdict));
         Ok(())

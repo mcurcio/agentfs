@@ -141,6 +141,12 @@ where
             .values()
             .find(|facts| facts.key.as_ref() == Some(key))
     }
+
+    /// Every fork Trees holds, whatever its phase, dropped ones included:
+    /// how a launcher finds the keyed forks it made, ended or not.
+    pub fn all(&self) -> impl Iterator<Item = &ForkFacts> {
+        self.forks.values()
+    }
 }
 
 impl<S, E> ForkLookup for TreesService<S, E>

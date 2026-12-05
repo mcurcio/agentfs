@@ -157,7 +157,12 @@ any view is bound.
   (`Recording::outcome(fork, base)` is `Unwritten`), its one writer writes
   `plan` as one Apply step authored as `source`: the integrator's client a
   kill left attached to the fork, rebound whatever its label, else a new
-  read-write client labelled `writer`. Then each integrator's client on the
+  read-write client labelled `writer`. It writes only while the fork stands
+  at its start (`Recording::at_start`: its head is `base`, or the one
+  commit its start made leaving out lock files). A fork that took a sync of
+  the root's later lines first is `IntegrateError::Moved { key }`: nothing
+  is written and the fork is left open, because an Apply over the sync
+  would land over those lines. Then each integrator's client on the
   fork is detached, the key is ended, the takes run until quiet again, and
   the outcome is read from history: `Landed { at }`, `Lost { kept, paths }`
   (kept under `refs/collisions/root/<kept>`), `Waiting { failing }` (its
@@ -170,7 +175,8 @@ any view is bound.
 - `finish_integrations(by)` finishes what a kill left: each open fork
   `revert/<C>` the integrator made is finished as `revert C` would, when
   it holds its Apply or an integrator's client is attached to it; one with
-  neither is left open for the next `revert C`. Then each integrator's
+  neither is left open for the next `revert C`, and so is one that holds
+  no Apply and moved past its start, its client ended. Then each integrator's
   client on the root (a restore's) is ended, so none blocks a drain. A
   fork `patch/...` is left to the patch run ([the patch queue](#the-patch-queue)). It answers each fork it
   finished with its outcome.
@@ -244,8 +250,9 @@ same names; without them an `https://` or SSH remote is left out at boot.
 `failpoints`, for test builds only, lets a test drive the takes through
 `AGENTFS_TAKE_GATE` ([configuration](../configuration.md)), and turns on the
 service's failpoints `service.integrate_attached` (after an integration's
-writer is attached or rebound) and `service.integrate_applied` (after its
-Apply is recorded).
+writer is attached or rebound), `service.integrate_applied` (after its
+Apply is recorded) and `service.patch_integrated` (after a patch's
+integration returns, before its verdict is recorded).
 
 ## Errors
 
@@ -299,12 +306,18 @@ reconcile ends the client).
    recorded, and the run ends.
 4. Each open fork the integrator keyed `patch/<n>/<tip>` (a kill's leftover)
    is finished from its key: its plan read from the inbox by the tip's id,
-   whether or not `inbox/<n>` still names it, then `integrate`.
+   whether or not `inbox/<n>` still names it, then `integrate`. Then each
+   ended or dropped fork so keyed whose verdict the row lacks (a kill after
+   its landing, before the row step) is judged from its outcome: `Landed`
+   is recorded landed, and `Lost` held `conflict` when the row holds no
+   record for the number. A ref moved by `--replace` or `--skip` then meets
+   a patch already landed, never a second change.
 5. The Patches domain's walk (`PatchRun::next_action`) until it is done or
    stops. Each take is `integrate(by, "patches", patch/<n>/<tip>, parent,
    plan, Source::Patch { .. })` with the plan `InboxRepo::plan`; its outcome
    is the verdict: `Landed` landed, `Lost` held `conflict` (its paths),
-   `Unchanged` skipped, `NotOnLine` held `parent_not_in_history`; a plan the
+   `Unchanged` skipped, `NotOnLine` held `parent_not_in_history`, `Moved`
+   held `conflict` with its key ended (a replaced tip is a new key); a plan the
    rules refuse (an untracked path, a group member) held `unsupported`;
    `Waiting` and every other failure the stop `failed`.
 

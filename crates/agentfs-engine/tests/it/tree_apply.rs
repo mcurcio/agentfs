@@ -380,6 +380,14 @@ fn a_new_fork_copies_no_lock_file() {
     }
     // The root keeps its lock.
     assert_eq!(v.read(ROOT, "r/.git/index.lock").unwrap(), b"lock\n");
+    // A start holding a lock is still the fork's start; a sync of the
+    // root's later lines moves it past (R18: no Apply over a sync).
+    let at = TreeId::from(at);
+    assert!(v.rec.at_start(at, base).unwrap());
+    save(&agent, "later", b"later again\n");
+    v.take_all();
+    assert_eq!(v.read(at, "later").unwrap(), b"later again\n");
+    assert!(!v.rec.at_start(at, base).unwrap());
 }
 
 /// The files of a commit's layout, as `git ls-tree -r` lists them: every

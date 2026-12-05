@@ -399,6 +399,37 @@ fn a_second_run_with_the_same_inbox_records_nothing() {
     assert_eq!(before, after, "no ref moved: nothing recorded");
 }
 
+/// Under `approval` every patch is held `not_judged` and judged again at
+/// each run; a second run with the same inbox moves no ref, nor does one
+/// with a patch waiting behind a held barrier.
+#[test]
+fn a_second_run_under_approval_records_nothing() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    queue(
+        &inbox,
+        1,
+        patch(&inbox, heads[0], &[("a", PATCHED)], "not judged"),
+    );
+    let approval = PatchSettings {
+        accept: PatchAccept::Approval,
+        ..no_fetch()
+    };
+    let first = run(&v, &approval);
+    assert!(first.held_or_stopped(), "{first:?}");
+    let refs = || {
+        git(
+            v.dir(),
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )
+    };
+    let before = refs();
+    let again = run(&v, &approval);
+    assert!(again.held_or_stopped(), "{again:?}");
+    assert_eq!(before, refs(), "no ref moved: nothing recorded");
+}
+
 #[test]
 fn a_replaced_held_patch_lands() {
     let v = Volume::new();
@@ -501,6 +532,80 @@ fn a_run_interrupted_mid_patch_converges_on_one_change() {
     let (_, phase) = domains.keyed(&fork_key(number(1), tip)).unwrap();
     assert_ne!(phase, ForkPhase::Open);
     assert_eq!(domains.keyed(&fork_key(number(1), moved)), None);
+}
+
+/// A kill after a patch's fork ended and landed, before its verdict's row
+/// step, then the producer's `--replace 1`: the next run judges the ended
+/// fork from its outcome, so patch 1 lands once and the moved ref is
+/// ignored.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_kill_before_the_verdict_then_a_replace_lands_one_change() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let tip = patch(&inbox, heads[0], &[("a", PATCHED)], "first");
+    queue(&inbox, 1, tip);
+    {
+        let mut domains = v.open();
+        let guard = agentfs_failpoints::configure("service.patch_integrated=error").unwrap();
+        let stopped = domains
+            .run_patches(&integrator(), v.dir(), &no_fetch())
+            .unwrap();
+        drop(guard);
+        assert!(stopped.verdicts.is_empty(), "{stopped:?}");
+        assert_ne!(
+            domains.keyed(&fork_key(number(1), tip)).unwrap().1,
+            ForkPhase::Open
+        );
+    }
+    assert_eq!(root_file(&v, "a").unwrap(), PATCHED);
+    let replaced = patch(&inbox, heads[0], &[("a", b"a1\nagain\na3\na4\n")], "again");
+    queue(&inbox, 1, replaced);
+
+    let run = run(&v, &no_fetch());
+    assert_eq!(run.stopped, None, "{run:?}");
+    let [(n, Verdict::Landed { .. })] = run.verdicts.as_slice() else {
+        panic!("{run:?}");
+    };
+    assert_eq!(*n, number(1));
+    assert_eq!(root_file(&v, "a").unwrap(), PATCHED);
+    assert_eq!(changes_of(&v, 1), 1, "one change for patch 1");
+    let row = read_built(v.dir()).unwrap().unwrap().value;
+    assert_eq!(row.patches[&number(1)].tip, tip);
+    assert_eq!(v.open().keyed(&fork_key(number(1), replaced)), None);
+}
+
+/// A patch fork made at its parent with no Apply (a kill after its create)
+/// that took a sync of a later root save is never written: the patch is
+/// held `conflict`, its key ended, and the agent's line stays (rules
+/// ledger, R18).
+#[test]
+fn a_patch_fork_that_took_a_sync_before_its_apply_is_held() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let tip = patch(&inbox, heads[0], &[("a", PATCHED)], "iac's change");
+    queue(&inbox, 1, tip);
+    v.fork_at(&fork_key(number(1), tip), heads[0]);
+    v.written(&[("a", OVER)]);
+
+    let run = run(&v, &no_fetch());
+    assert_eq!(
+        run.verdicts,
+        [(
+            number(1),
+            Verdict::Held {
+                reason: HoldReason::Conflict,
+                paths: Vec::new(),
+            }
+        )],
+        "{run:?}"
+    );
+    assert_eq!(root_file(&v, "a").unwrap(), OVER);
+    assert_eq!(changes_of(&v, 1), 0);
+    let (_, phase) = v.open().keyed(&fork_key(number(1), tip)).unwrap();
+    assert_ne!(phase, ForkPhase::Open);
 }
 
 /// The inbox is fetched from the patch remote before the walk; an

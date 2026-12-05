@@ -68,6 +68,15 @@ pub enum IntegrateError {
     /// Trees refused the fork's start: `base` is not on the root's line.
     #[error("commit {0} is not on the root's line")]
     NotOnLine(CommitId),
+    /// The fork under `key` holds no Apply and has moved past its start (it
+    /// took a sync of the root's later changes): an Apply written over it
+    /// would land over those changes, so nothing is written and the fork is
+    /// left open.
+    #[error(
+        "the fork {key} took the root's later changes before its change was written; \
+         nothing was written"
+    )]
+    Moved { key: ForkKey },
     /// The root's queue was failing before anything was recorded.
     #[error(transparent)]
     TakeFailing(#[from] TakeFailing),
@@ -87,7 +96,10 @@ impl Domains {
     /// is `Unwritten`; never "the fork's head is `base`": a start holding a
     /// lock is one agentfs commit past it), its one writer writes the Apply
     /// step of `plan` as `source`: the integrator's client on the fork whose
-    /// view host died with a kill, rebound, else a new one labelled `writer`.
+    /// view host died with a kill, rebound, else a new one labelled `writer`;
+    /// only while the fork stands at its start (`Recording::at_start`):
+    /// one that moved, a sync of the root taken in, is
+    /// [`IntegrateError::Moved`], nothing written and the fork left open.
     /// Then the client detached, the key ended (the fork drops at the next
     /// settle), the root's queue taken until quiet again, and the outcome
     /// read. A key whose fork has ended answers that fork's outcome and
@@ -132,6 +144,11 @@ impl Domains {
             }
         };
         if recording.outcome(fork, base)? == ForkOutcome::Unwritten {
+            // R18: an Apply is written only over the fork's start, never over
+            // a sync of the root's later lines (rules ledger, R18).
+            if !recording.at_start(fork, base)? {
+                return Err(IntegrateError::Moved { key });
+            }
             let binding = self.bind_writer(by, fork, writer)?;
             agentfs_failpoints::hit("service.integrate_attached").map_err(tree_actor::Error::Io)?;
             let applied = self.apply_through(&binding, plan, source)?;
@@ -198,7 +215,9 @@ impl Domains {
     /// finished as a rerun of that revert would (its plan
     /// `Recording::plan_revert(C)`), when it holds its Apply already or an
     /// integrator's client is still attached to it; one that holds no Apply
-    /// and has no client is left open, for the next `revert C` to finish.
+    /// and has no client is left open, for the next `revert C` to finish;
+    /// one that holds no Apply and moved past its start has its client
+    /// ended and is left open, for the next `revert C` to report.
     /// Then each integrator's client attached to the root (a restore's) is
     /// ended: a restore killed before its Apply wrote nothing, and one
     /// killed after it is recorded. A fork keyed `patch/...` is left to the
@@ -235,6 +254,14 @@ impl Domains {
             let left = self.integrators_on(fork, by);
             let written = recording.outcome(fork, commit)? != ForkOutcome::Unwritten;
             if !written && left.is_empty() {
+                continue;
+            }
+            // A moved fork is never written: its client is ended, and the
+            // next `revert C` reports it.
+            if !written && !recording.at_start(fork, commit)? {
+                for client in left {
+                    self.detach_as(by, &client)?;
+                }
                 continue;
             }
             let plan = recording.plan_revert(commit).map_err(|e| match e {

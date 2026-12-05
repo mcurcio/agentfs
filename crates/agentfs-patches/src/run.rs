@@ -201,23 +201,26 @@ impl PatchRun {
     }
 
     /// The row with patch `number`'s verdict (at `tip`) and the run's stop
-    /// cleared, and the event to record with it.
+    /// cleared, and the event to record with it; no row when the row
+    /// already holds this verdict at this tip and no stop (nothing to
+    /// record: a verdict judged again at every run, `waiting` or
+    /// `not_judged`, adds no row step while it stands).
     pub fn judged(
         &mut self,
         number: PatchNumber,
         tip: CommitId,
         verdict: Verdict,
-    ) -> (PatchesRow, PatchesEvent) {
-        self.row.patches.insert(
-            number,
-            PatchRecord {
-                tip,
-                verdict: verdict.clone(),
-            },
-        );
+    ) -> (Option<PatchesRow>, PatchesEvent) {
+        let record = PatchRecord {
+            tip,
+            verdict: verdict.clone(),
+        };
+        let unchanged =
+            self.row.stopped.is_none() && self.row.patches.get(&number) == Some(&record);
+        self.row.patches.insert(number, record);
         self.row.stopped = None;
         (
-            self.row.clone(),
+            (!unchanged).then(|| self.row.clone()),
             PatchesEvent::PatchJudged {
                 number,
                 tip,
@@ -809,6 +812,17 @@ mod tests {
     }
 
     #[test]
+    fn judged_again_unchanged_records_nothing() {
+        let not_judged = held(HoldReason::NotJudged);
+        let before = row(&[(1, 1, not_judged.clone())]);
+        let mut run = PatchRun::new(before, Vec::new(), PatchAccept::Approval);
+        let (after, _) = run.judged(number(1), commit(1), not_judged.clone());
+        assert_eq!(after, None, "the row already holds it");
+        let (after, _) = run.judged(number(1), commit(2), not_judged);
+        assert!(after.is_some(), "another tip is recorded");
+    }
+
+    #[test]
     fn judged_replaces_one_record_never_shrinks_and_clears_the_stop() {
         let mut before = row(&[(1, 1, landed()), (2, 2, held(HoldReason::Conflict))]);
         before.stopped = Some(QueueStop {
@@ -819,6 +833,7 @@ mod tests {
         });
         let mut run = PatchRun::new(before, Vec::new(), PatchAccept::CleanMerge);
         let (after, event) = run.judged(number(2), commit(3), landed());
+        let after = after.unwrap();
         assert_eq!(after.patches.len(), 2);
         assert_eq!(after.patches[&number(1)].verdict, landed());
         assert_eq!(

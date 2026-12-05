@@ -622,6 +622,31 @@ impl Recording {
         }
         Ok(ForkOutcome::Unwritten)
     }
+
+    /// Whether `fork`, made at `base`, still stands at its start: its head
+    /// is `base`, or the one commit of its own made at its creation on
+    /// `base` (the start that leaves out a nested repository's lock files).
+    /// A fork that took a sync from the root, or anything else, has moved:
+    /// an integrator's Apply written over it would be judged against the
+    /// root's later lines and land over them (rules ledger, R18).
+    ///
+    /// # Errors
+    ///
+    /// The engine's.
+    pub fn at_start(&self, fork: TreeId, base: CommitId) -> Result<bool, Error> {
+        self.settle()?;
+        let snapshot = self.history().snapshot();
+        let repo = snapshot.repo();
+        let base = oid(base);
+        let Some(head) = snapshot.head(fork) else {
+            return Ok(false);
+        };
+        if head == base {
+            return Ok(true);
+        }
+        let read = repo.read_commit(head)?;
+        Ok(read.parents.as_slice() == [base] && message::tree_of(&read.message)? == Some(fork))
+    }
 }
 
 /// One entry of a commit's layout as a plan reads it.
