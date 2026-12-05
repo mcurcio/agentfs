@@ -383,6 +383,7 @@ dependencies = [
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
+ "agentfs-failpoints",
  "agentfs-replication",
  "agentfs-transport",
  "agentfs-trees",

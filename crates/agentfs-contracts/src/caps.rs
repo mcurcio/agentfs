@@ -65,7 +65,9 @@ impl LaunchCap {
 /// (docs/target-architecture/future/m6-patches-restore-revert.md until M6
 /// lands). Only it may create a keyed fork at a commit
 /// ([`crate::trees::Trees::create_at`]), so no view's launcher can make one.
-/// Its launcher creates only its own forks.
+/// Its launcher's scope is [`LaunchScope::Integrator`]: its clients attach
+/// on the forks it created and on the root (a restore's writer), never on
+/// another launcher's fork, and it never stages or unstages the volume.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IntegratorCap {
     launch: LaunchCap,
@@ -80,7 +82,7 @@ impl IntegratorCap {
         let launcher = LauncherId::parse(Self::LAUNCHER)
             .expect("`integrator` is a safe launcher name (LauncherId::parse's rule)");
         Self {
-            launch: LaunchCap::mint(minter, launcher, LaunchScope::ForksItCreates),
+            launch: LaunchCap::mint(minter, launcher, LaunchScope::Integrator),
         }
     }
 

@@ -71,6 +71,10 @@ pub const POINTS: &[&str] = &[
     "tree.build_after_pack",
     "tree.build_after_built_log",
     "tree.build_after_ref_copy",
+    // An integrator's change on its keyed fork (agentfs_service::Domains::
+    // integrate): its writer attached or rebound, and its Apply recorded.
+    "service.integrate_attached",
+    "service.integrate_applied",
     // The recording engine, and its FUSE layer and daemon.
     //
     // The synchronous step.

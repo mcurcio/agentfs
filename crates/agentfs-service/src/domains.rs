@@ -63,14 +63,14 @@ pub enum Unstaged {
 pub struct Domains {
     /// The volume, staged; none for `end_fork`, which judges no release.
     volume: Option<VolumeOf>,
-    trees: Shared<Forks>,
+    pub(crate) trees: Shared<Forks>,
     /// Filled by [`Domains::restored`]: never empty once a `Domains` exists.
     clients: ClientsSlot,
     sessions: Sessions,
     events: DomainEvents,
     cap: LaunchCap,
     /// The launcher's pod context: every event its calls cause carries it.
-    at: PodContext,
+    pub(crate) at: PodContext,
     /// `VolumeDraining` consumed: [`Domains::unstage`] drains.
     draining: bool,
     /// `VolumeReleased` consumed.
@@ -79,6 +79,10 @@ pub struct Domains {
     pub(crate) mirrors: Mirrors,
     /// The take worker of a staged volume; none for `end_fork`.
     pub(crate) takes: Takes,
+    /// The state area [`Domains::open`] opened, its lock held until the
+    /// domains drop; none when staged (Volume holds it) or for `end_fork`.
+    /// Last, so it is dropped after every field that reaches its volume.
+    area: Option<TreeStateArea>,
 }
 
 /// The take worker stopped and joined, then the stop with no grace, unless
@@ -147,8 +151,8 @@ impl Domains {
         Ok(domains)
     }
 
-    /// The volume at `state` opened with nothing serving it (M6 slice
-    /// S1b): its state area's lock taken and held until the domains drop
+    /// The volume at `state` opened with nothing serving it: its state
+    /// area's lock taken and held until the domains drop
     /// (`Busy` while another holds it), the volume recovered, Trees and
     /// Clients restored as the launcher, with no Volume (no stage, no
     /// release judged), no take worker and no mirror. What `restore`,
@@ -159,12 +163,19 @@ impl Domains {
     ///
     /// [`ServiceError::Volume`] (`Busy`, `NotCreated`, `OtherFormat`, ...);
     /// [`ServiceError::Forks`] or [`ServiceError::Clients`]: rows not read.
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S1b; its body lands with the slice"
-    )]
     pub fn open(state: &Path, launcher: Launcher) -> Result<Self, ServiceError> {
-        unimplemented!("M6 slice S1b: Domains::open")
+        let (minter, cap, at, upkeep, _) = launcher.into_parts();
+        let mut area = TreeStateArea::at(state).with_upkeep(upkeep);
+        area.open(&at)?;
+        let mut domains = Self::restored(
+            served(&area),
+            (minter, cap, at),
+            DomainEvents::default(),
+            ClientsSlot::new(None),
+            None,
+        )?;
+        domains.area = Some(area);
+        Ok(domains)
     }
 
     /// Trees and Clients restored over `recording`, as every start restores
@@ -203,6 +214,7 @@ impl Domains {
             released: false,
             mirrors: Mirrors::default(),
             takes: Takes::default(),
+            area: None,
         })
     }
 
@@ -212,7 +224,7 @@ impl Domains {
     }
 
     /// Clients, restored.
-    fn clients(&self) -> RefMut<'_, ClientsOf> {
+    pub(crate) fn clients(&self) -> RefMut<'_, ClientsOf> {
         RefMut::map(self.clients.get_mut(), |clients| {
             clients
                 .as_mut()
@@ -228,7 +240,7 @@ impl Domains {
     /// again; each end re-judges the release, and `VolumeReleased` is
     /// [`Domains::released`]. A consumer's failure is logged: the next boot
     /// re-judges from asked facts.
-    fn dispatch(&mut self) {
+    pub(crate) fn dispatch(&mut self) {
         while let Some(event) = self.events.next() {
             let handled = match event {
                 Event::Clients(ClientEvent::LastDetached { .. }) => {
