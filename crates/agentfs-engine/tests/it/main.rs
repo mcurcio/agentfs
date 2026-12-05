@@ -39,6 +39,7 @@ mod tree_keyed;
 mod tree_line_rules;
 mod tree_overlay_limit;
 mod tree_pages;
+mod tree_patches;
 mod tree_pending_saves;
 mod tree_rename_order;
 mod tree_replace;

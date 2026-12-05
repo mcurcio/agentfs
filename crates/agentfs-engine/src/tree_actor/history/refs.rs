@@ -23,6 +23,7 @@ pub(in crate::tree_actor) const ROWS: &str = "refs/agentfs/";
 const VOLUME_ROW: &str = "refs/agentfs/volume";
 const TREES_ROWS: &str = "refs/agentfs/trees/";
 const CLIENTS_ROWS: &str = "refs/agentfs/clients/";
+const PATCHES_ROW: &str = "refs/agentfs/patches";
 
 /// A tree's branch: `refs/heads/<tree>`.
 pub(in crate::tree_actor) fn branch(tree: TreeId) -> String {
@@ -80,11 +81,12 @@ pub(in crate::tree_actor) fn collision_of(name: &str) -> Option<(TreeId, Oid)> {
     Some((tree.parse().ok()?, loser.parse().ok()?))
 }
 
-/// A row chain's ref: `refs/agentfs/volume`, `refs/agentfs/trees/fork/<n>` or
-/// `refs/agentfs/clients/<tree>`.
+/// A row chain's ref: `refs/agentfs/volume`, `refs/agentfs/trees/fork/<n>`,
+/// `refs/agentfs/clients/<tree>` or `refs/agentfs/patches`.
 pub(in crate::tree_actor) fn row_chain(chain: Chain) -> String {
     match chain {
         Chain::Volume => VOLUME_ROW.to_owned(),
+        Chain::Patches => PATCHES_ROW.to_owned(),
         Chain::Trees(fork) => format!("{TREES_ROWS}{}", TreeId::from(fork)),
         Chain::Clients(tree) => format!("{CLIENTS_ROWS}{tree}"),
     }
@@ -94,6 +96,9 @@ pub(in crate::tree_actor) fn row_chain(chain: Chain) -> String {
 pub(in crate::tree_actor) fn chain_of_row(name: &str) -> Option<Chain> {
     if name == VOLUME_ROW {
         return Some(Chain::Volume);
+    }
+    if name == PATCHES_ROW {
+        return Some(Chain::Patches);
     }
     if let Some(tree) = name.strip_prefix(TREES_ROWS) {
         let fork: ForkId = tree.parse::<TreeId>().ok()?.fork()?;
@@ -186,6 +191,7 @@ mod tests {
             row_chain(Chain::Clients(FORK_70)),
             "refs/agentfs/clients/fork/70"
         );
+        assert_eq!(row_chain(Chain::Patches), "refs/agentfs/patches");
     }
 
     #[test]
@@ -195,6 +201,7 @@ mod tests {
             Chain::Trees(ForkId(7)),
             Chain::Clients(TreeId::Root),
             Chain::Clients(FORK_70),
+            Chain::Patches,
         ] {
             assert_eq!(chain_of_row(&row_chain(chain)), Some(chain));
         }
@@ -204,6 +211,7 @@ mod tests {
             "refs/agentfs/trees/main",
             "refs/agentfs/clients/main",
             "refs/agentfs/volume/x",
+            "refs/agentfs/patches/x",
             "refs/agentfs/objects/root",
         ] {
             assert_eq!(chain_of_row(name), None, "{name}");

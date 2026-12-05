@@ -252,6 +252,16 @@ its `git` children read.
 - `overlay_limit()` gives `agentfs.overlayLimit`, the last value set, as a
   positive size, or `DEFAULT_OVERLAY_LIMIT` (32 MiB) unset; any other value is
   `SettingsError::BadValue { key, value, expected }`.
+- `patches()` gives the patch queue's settings (`PatchSettings`):
+  `remote`, the remote `agentfs.patchRemote` names, bound as `remotes()`
+  binds a mirrored one (`none`: no remote; unset: the only remote, when
+  exactly one is configured and it binds; else none); `fetch_timeout`,
+  `agentfs.patchFetchTimeout` (30 s unset; `0` or `off`: `None`, the fetch
+  skipped); `accept`, `agentfs.patchAccept` (`cleanMerge` unset, or
+  `approval` or `command`). A timeout that is no duration, an accept that is
+  none of the three, or a patch remote naming no remote the settings bind is
+  `SettingsError::BadValue`. `not_built()` still reports the keys as
+  `Patches`: no launcher runs the queue at mount.
 
 `classify(key, value)` is the one table. It compares the key lower-cased, and
 the first match wins:
@@ -649,6 +659,25 @@ pending save; it skips each entry already as planned and answers
 The step is checked on a copy of the tree before it is recorded, so a refused
 step leaves the tree as it was.
 
+A patch's plan comes from the volume's inbox (`inbox::InboxRepo`,
+`<state>/inbox.git`: a bare repository whose objects are `history.git`'s
+through an alternate, holding the patches under the volume's prefix exactly
+as a remote names them, `refs/agentfs/<volume>/v0/inbox/<n>`). Nothing in it
+writes `history.git`.
+
+| Call | Does |
+|---|---|
+| `InboxRepo::ensure(state, prefix)` | The inbox, made when missing (under a temporary name, fsynced, renamed) |
+| `InboxRepo::open(state, prefix)` | The inbox read only, `None` when there is none yet: what `patch status` reads with no lock |
+| `patches()` | Every ref under `inbox/` named by a patch number (any other name is left out), in number order, each read by `read_patch` |
+| `read_patch(number, tip)` | The one reader of a patch, from its commit alone (`InboxPatch`): its one parent (`base`), author, `Agentfs-Barrier: yes` trailer, whether it changes nothing (`empty`), and why it is unfit: `MergeCommit`, `TooLarge` (more than `MAX_PATCH_PATHS` changed paths), `Unsupported` (no parent, or each changed path outside `files/` and `dirs/`, keyed, misplaced, of a mode no file has, or the root directory's record) |
+| `plan(patch, &recording)` | The patch's `ApplyPlan`: every `files/` and `dirs/` entry its tip changed from its parent, written over the parent's version of those paths. A file keeps the parent's owner and permissions, the owner's execute bit as its git mode says; a new file takes its directory's owner, `0644` or `0755`. Its blobs are read from the inbox when the step is applied. `NotOnLine`, `Untracked` and `GroupMember` refuse it; an unfit patch is `Invalid` |
+
+`layout` spells the volume's layout for a producer: `file_entry(path)`
+(`files/<aa>/<bb>/<path>`, `KeyedPath` for a path history keys),
+`file_mode(meta)`, `dir_entry(path)` and `dir_record(path, meta)`. A test
+holds each to history's own format, the layout's one home.
+
 A revert's or a patch's change is made in a keyed fork of the root started at
 the commit it was written against (the store's `create_at`, below; the actor's
 crate-private `TreeActor::fork_at_with(base, rows)`). Every fork's start leaves
@@ -665,8 +694,12 @@ the domains](domains.md). `store::TreeStore::new(recording)` implements the
 ports over a served volume (`Arc<Recording>`): Trees' `ForkStore` (`load`,
 `create`, `create_at`, `on_line`, `end`, `drop_fork`; `create_at` makes a keyed
 fork of the root at a commit of the root's line, and `on_line` says whether a
-commit is on it), Clients' `ClientStore`, Volume's `VolumeStore`
-and `QueueFacts`. Each write is one journal step, the same commit point as a
+commit is on it), Clients' `ClientStore`, Volume's `VolumeStore`, Patches'
+`PatchStore` (the queue's row on `refs/agentfs/patches`, one row step per
+`PatchJudged` or `QueueStopped`, the event's detail the number, tip and
+verdict or the stop as JSON) and `QueueFacts`. `patch_store::read_built(state)`
+reads that row as `history.git` built it, with no lock, as `patch status`
+does: `None` before any run, and it trails the journal while history lags. Each write is one journal step, the same commit point as a
 save: a fork's branch and its row are one record, or a row step holds rows
 alone. The store makes it durable (one group-commit fsync, outside the
 actor's lock) before it returns. Each row is the domain's value with its
@@ -674,7 +707,7 @@ audit stamps (`agentfs_contracts::audit::Audited`): the store sets `created`
 at a row's first write and keeps it, and sets `changed` at every write.
 
 The actor names the chains but not their meaning: a row names its chain
-(`tree_actor::Chain`: `Volume`, `Trees(fork)` or `Clients(tree)`), whose ref
+(`tree_actor::Chain`: `Volume`, `Trees(fork)`, `Clients(tree)` or `Patches`), whose ref
 form the actor checks, and its event (`RowEvent`: a kind such as
 `ForkCreated`, a detail, the principal as `Agentfs-By` text, and its pod
 context); what a row holds is the store's. `TreeActor::row(chain)` and
@@ -796,11 +829,12 @@ consumer's `main` is its composition root and mints.
   layer](filesystem.md#tree-views).
 - It has no command line, takes no signals and starts no OpenTelemetry
   exporter. The `agentfs` binary does those.
-- It opens no remote: it does not push, fetch or apply the patch queue. It
-  reads which remotes a volume mirrors (`OperatorSettings::remotes`) and what
-  they carry (`built_refs::BuiltRefs`); the service's mirrors push
-  ([service](service.md#mirrors)). The patch queue's settings are reported as
-  not built (`agentfs.not_built`).
+- It opens no remote: it does not push, fetch or run the patch queue. It
+  reads which remotes a volume mirrors (`OperatorSettings::remotes`), the
+  patch queue's settings (`OperatorSettings::patches`) and what they carry
+  (`built_refs::BuiltRefs`); the service's mirrors push
+  ([service](service.md#mirrors)), and the transport fetches the inbox
+  (`GitRemote::fetch_inbox`, [transport](transport.md#the-inbox-fetch)).
 - It does not share the recording engine's state format, and neither engine
   depends on the other.
 - Its public types may change between versions; the Rust API is not

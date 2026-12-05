@@ -587,21 +587,18 @@ impl VolumeStore for TreeStore {
     }
 }
 
-/// The Patches domain's row on `refs/agentfs/patches` (`Chain::Patches`,
-/// M6 slice S3b): one step per judgement or stop, the row alone, stamped
-/// as every row is; `crate::patch_store::read_built` reads what history
-/// built of it.
+/// The Patches domain's row on `refs/agentfs/patches` (`Chain::Patches`):
+/// one step per judgement or stop, the row alone, stamped as every row is;
+/// `crate::patch_store::read_built` reads what history built of it.
 impl PatchStore for TreeStore {
     fn load(&self) -> Result<Option<Audited<PatchesRow>>, StoreError> {
-        unimplemented!("M6 slice S3b: PatchStore::load")
+        Ok(TreeStore::load(self, RowDomain::Patches)?
+            .into_iter()
+            .next())
     }
 
     /// `PatchJudged` or `QueueStopped` as the event commit's kind; its
     /// detail the number, tip and verdict, or the stop.
-    #[expect(
-        unused_variables,
-        reason = "the interface of M6 slice S3b; its body lands with the slice"
-    )]
     fn record(
         &mut self,
         row: PatchesRow,
@@ -609,7 +606,24 @@ impl PatchStore for TreeStore {
         by: &Principal,
         at: &PodContext,
     ) -> Result<Audited<PatchesRow>, StoreError> {
-        unimplemented!("M6 slice S3b: PatchStore::record")
+        /// The kinds of the events on the patch queue's chain.
+        const PATCH_JUDGED: &str = "PatchJudged";
+        const QUEUE_STOPPED: &str = "QueueStopped";
+        let damaged = |e: serde_json::Error| StoreError::Damaged(format!("the patches event: {e}"));
+        let event = match event {
+            PatchesEvent::PatchJudged {
+                number,
+                tip,
+                verdict,
+            } => {
+                let verdict = serde_json::to_string(verdict).map_err(damaged)?;
+                (PATCH_JUDGED, format!("{number} {tip} {verdict}"))
+            }
+            PatchesEvent::QueueStopped(stop) => {
+                (QUEUE_STOPPED, serde_json::to_string(stop).map_err(damaged)?)
+            }
+        };
+        self.write_row(Chain::Patches, row, event, by, Some(at))
     }
 }
 

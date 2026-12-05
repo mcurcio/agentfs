@@ -80,6 +80,23 @@ from the volume's store when it holds the commit, in place from a local or
 `file://` remote opened read-only, else fetched alone, at depth 1, into the
 scratch repository, never into the volume's store.
 
+## The inbox fetch
+
+`GitRemote::fetch_inbox(inbox, &prefix, timeout)` fetches a tree volume's
+patch queue from its patch remote into the volume's inbox repository
+(`agentfs_engine::inbox::InboxRepo`), authenticated as a push is. It lists the
+remote's refs first and fetches only those under the prefix's `inbox/` named
+by a patch number; it downloads their objects with no ref written, then sets
+each local ref to the remote's value in one transaction (a producer's
+`--replace` moves one). It never writes the volume's `history.git` and
+deletes no ref. It runs on its own thread: past `timeout` the transfer is told
+to stop at its next progress callback and the call answers
+`RemoteError::Failed` (`Unreachable`); a fetch that has not begun setting refs
+by then never does, so a failed fetch leaves every local ref as it was. The
+remote's stop cancels it (`RemoteError::Cancelled`). The answer,
+`FetchedInbox`, names each patch whose ref was created or moved, with its new
+tip, in number order.
+
 ## Credentials and connections
 
 `remote_auth::RemoteAuth::new(&spec)` holds a remote's credentials, bound to

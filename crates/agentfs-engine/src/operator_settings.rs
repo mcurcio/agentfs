@@ -158,7 +158,7 @@ pub enum SettingsError {
     Deleted { key: String, why: &'static str },
 }
 
-/// The patch queue's keys (M6 slice S3b): `agentfs.patchRemote`,
+/// The patch queue's keys: `agentfs.patchRemote`,
 /// `agentfs.patchFetchTimeout` and `agentfs.patchAccept`, read by
 /// [`OperatorSettings::patches`]. The rest of `agentfs.patch*` stays
 /// [`Capability::Patches`] in [`OperatorSettings::not_built`].
@@ -223,9 +223,9 @@ impl OperatorSettings {
         Ok(settings)
     }
 
-    /// The patch queue's settings (M6 slice S3b): the patch remote by the
-    /// rule of `docs/configuration.md` (the named remote; else the only
-    /// remote, when exactly one is configured; else none), bound as
+    /// The patch queue's settings: the patch remote by the rule of
+    /// `docs/configuration.md` (the named remote; else the only remote,
+    /// when exactly one is configured; else none), bound as
     /// [`OperatorSettings::remotes`] binds a mirrored one.
     ///
     /// # Errors
@@ -234,7 +234,69 @@ impl OperatorSettings {
     /// an accept that is none of the three values, or a patch remote that
     /// names no remote the settings bind.
     pub fn patches(&self) -> Result<PatchSettings, SettingsError> {
-        unimplemented!("M6 slice S3b: OperatorSettings::patches")
+        /// `agentfs.patchFetchTimeout` when unset.
+        const DEFAULT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        let bad = |key: &str, value: String, expected: &'static str| SettingsError::BadValue {
+            key: key.to_owned(),
+            value,
+            expected,
+        };
+        let remotes = self.remotes();
+        let remote = match self.last("agentfs.patchRemote") {
+            Some(value) if value == "none" => None,
+            Some(value) => Some(
+                remotes
+                    .mirrored
+                    .into_iter()
+                    .find(|spec| spec.name.as_str() == value)
+                    .ok_or_else(|| {
+                        bad(
+                            "agentfs.patchRemote",
+                            value,
+                            "the name of a remote these settings bind, or `none`",
+                        )
+                    })?,
+            ),
+            None => {
+                let configured = remotes.mirrored.len() + remotes.left_out.len();
+                match <[RemoteSpec; 1]>::try_from(remotes.mirrored) {
+                    Ok([only]) if configured == 1 => Some(only),
+                    _ => None,
+                }
+            }
+        };
+        let fetch_timeout = match self.last("agentfs.patchFetchTimeout") {
+            None => Some(DEFAULT_FETCH_TIMEOUT),
+            Some(value) if value == "0" || value == "off" => None,
+            Some(value) => match agentfs_contracts::units::parse_duration(&value) {
+                Some(timeout) if !timeout.is_zero() => Some(timeout),
+                Some(_) => None,
+                None => {
+                    return Err(bad(
+                        "agentfs.patchFetchTimeout",
+                        value,
+                        "a duration, such as 30s (ms, s, m, h), or 0 or off to skip the fetch",
+                    ));
+                }
+            },
+        };
+        let accept = match self.last("agentfs.patchAccept").as_deref() {
+            None | Some("cleanMerge") => PatchAccept::CleanMerge,
+            Some("approval") => PatchAccept::Approval,
+            Some("command") => PatchAccept::Command,
+            Some(other) => {
+                return Err(bad(
+                    "agentfs.patchAccept",
+                    other.to_owned(),
+                    "cleanMerge, approval or command",
+                ));
+            }
+        };
+        Ok(PatchSettings {
+            remote,
+            fetch_timeout,
+            accept,
+        })
     }
 
     /// Every `include.path` at any depth, in the order found, each resolved
@@ -1292,6 +1354,70 @@ mod tests {
                 .unwrap()
                 .includes()
                 .is_empty()
+        );
+    }
+
+    /// `agentfs.patchRemote` (a bound remote, `none`, or unset with one
+    /// remote meaning it), `agentfs.patchFetchTimeout` (30 s unset, `0` and
+    /// `off` skip the fetch) and `agentfs.patchAccept` (`cleanMerge` unset).
+    #[test]
+    fn patches_reads_the_three_keys_and_their_defaults() {
+        let unset = settings_of("").patches().unwrap();
+        assert_eq!(unset.remote, None);
+        assert_eq!(
+            unset.fetch_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(unset.accept, PatchAccept::CleanMerge);
+
+        let one = "[remote \"origin\"]\n\turl = /srv/o.git\n";
+        let only = settings_of(one).patches().unwrap();
+        assert_eq!(only.remote.unwrap().name.as_str(), "origin");
+        let off = settings_of(&format!("{one}[agentfs]\n\tpatchRemote = none\n"))
+            .patches()
+            .unwrap();
+        assert_eq!(off.remote, None);
+
+        let two = format!("{one}[remote \"other\"]\n\turl = /srv/x.git\n");
+        assert_eq!(settings_of(&two).patches().unwrap().remote, None);
+        let named = settings_of(&format!("{two}[agentfs]\n\tpatchRemote = other\n"))
+            .patches()
+            .unwrap();
+        assert_eq!(named.remote.unwrap().name.as_str(), "other");
+        let missing = settings_of(&format!("{two}[agentfs]\n\tpatchRemote = gone\n")).patches();
+        assert!(
+            matches!(&missing, Err(SettingsError::BadValue { key, value, .. })
+                if key == "agentfs.patchRemote" && value == "gone"),
+            "{missing:?}"
+        );
+
+        for (value, want) in [
+            ("5s", Some(std::time::Duration::from_secs(5))),
+            ("2m", Some(std::time::Duration::from_secs(120))),
+            ("0", None),
+            ("off", None),
+        ] {
+            let settings = settings_of(&format!("[agentfs]\n\tpatchFetchTimeout = {value}\n"));
+            assert_eq!(settings.patches().unwrap().fetch_timeout, want, "{value}");
+        }
+        let soon = settings_of("[agentfs]\n\tpatchFetchTimeout = soon\n").patches();
+        assert!(
+            matches!(&soon, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.patchFetchTimeout"),
+            "{soon:?}"
+        );
+
+        for (value, want) in [
+            ("cleanMerge", PatchAccept::CleanMerge),
+            ("approval", PatchAccept::Approval),
+            ("command", PatchAccept::Command),
+        ] {
+            let settings = settings_of(&format!("[agentfs]\n\tpatchAccept = {value}\n"));
+            assert_eq!(settings.patches().unwrap().accept, want, "{value}");
+        }
+        let other = settings_of("[agentfs]\n\tpatchAccept = always\n").patches();
+        assert!(
+            matches!(&other, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.patchAccept"),
+            "{other:?}"
         );
     }
 }

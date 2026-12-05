@@ -931,4 +931,41 @@ mod tests {
             assert_eq!((&*record.path, record.meta), (path, meta));
         }
     }
+
+    /// The producer's spelling of the layout (`crate::layout`) is this
+    /// module's, entry for entry: a patch built with it is read back here.
+    #[test]
+    fn the_producers_layout_is_this_one() {
+        let meta = Meta::new(Kind::Dir, crate::tree_actor::test_support::ATTRS);
+        for path in ["a", "a/b", "50%/x", "d/.gitignore", "x y/z"] {
+            let name = TreeName::new(path).unwrap();
+            assert_eq!(
+                crate::layout::file_entry(&name).unwrap(),
+                entry_path(Folder::Files.name(), path),
+                "{path}"
+            );
+            assert_eq!(crate::layout::dir_entry(&name), dir_path(path), "{path}");
+            assert_eq!(
+                crate::layout::dir_record(&name, &meta).into_bytes(),
+                dir_record(path, &meta).unwrap(),
+                "{path}"
+            );
+        }
+        for kind in [Kind::File, Kind::Symlink, Kind::Dir] {
+            for perm in [0o644, 0o755, 0o700, 0o655] {
+                let meta = Meta {
+                    kind,
+                    mode: agentfs_contracts::meta::Perm::from_mode(perm),
+                    uid: 0,
+                    gid: 0,
+                };
+                assert_eq!(crate::layout::file_mode(&meta), git_mode(&meta));
+            }
+        }
+        for path in [".GIT", "r/.git/HEAD"] {
+            let name = TreeName::new(path).unwrap();
+            assert!(crate::layout::file_entry(&name).is_err(), "{path}");
+            assert!(keyed(path), "{path}");
+        }
+    }
 }

@@ -37,15 +37,18 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// An integrator's change as planned: its entries, in the order the Apply
 /// step writes them ([`ApplyEntry`]'s order). Only the engine's planners
-/// make one ([`Recording::plan_restore`], [`Recording::plan_revert`] and,
-/// from slice S3b, `InboxRepo::plan`), so every blob a plan names is in the
-/// store it was planned from: slice S1a adds the private field naming that
-/// store, slice S3b its inbox case.
+/// make one ([`Recording::plan_restore`], [`Recording::plan_revert`] and
+/// `InboxRepo::plan`), so every blob a plan names is in the store it was
+/// planned from: its volume's `history.git`, or for a patch's plan the
+/// volume's inbox, which borrows `history.git`'s objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyPlan {
     entries: Vec<ApplyEntry>,
-    /// The store every blob it names is in: its volume's `history.git`.
+    /// The volume's `history.git`, which the plan was read against.
     store: PathBuf,
+    /// The inbox every blob it names is read from (it borrows `store`'s
+    /// objects): a patch's plan. `None`: the blobs are `store`'s.
+    inbox: Option<PathBuf>,
 }
 
 impl ApplyPlan {
@@ -254,6 +257,7 @@ impl Recording {
         Ok(ApplyPlan {
             entries,
             store: repo.path().to_owned(),
+            inbox: None,
         })
     }
 
@@ -311,6 +315,106 @@ impl Recording {
         Ok(ApplyPlan {
             entries,
             store: repo.path().to_owned(),
+            inbox: None,
+        })
+    }
+
+    /// A patch's plan (`crate::inbox::InboxRepo::plan`): `changes`, every
+    /// `files/` and `dirs/` entry the patch's tip changed from its parent
+    /// `base`, as the entries that make `base`'s version of those paths the
+    /// tip's, to be written on a fork made at `base`; their blobs read from
+    /// the volume's inbox `inbox`. A file keeps `base`'s owner and
+    /// permissions, the owner's execute bit as the tip's git mode says; a new
+    /// file takes the owner of the directory above it, mode `0644` or
+    /// `0755` by its git mode.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanRefusal`]: `NotOnLine` (`base` is not on the root's line),
+    /// `Untracked` (a new name the rules keep untracked), `GroupMember`
+    /// (until slice S5); the engine's.
+    pub(crate) fn plan_inbox(
+        &self,
+        inbox: &std::path::Path,
+        base: CommitId,
+        changes: &[crate::inbox::PatchChange],
+    ) -> Result<ApplyPlan, PlanError> {
+        use crate::inbox::PatchChange;
+        if !self.on_line(base)? {
+            return Err(PlanRefusal::NotOnLine(base).into());
+        }
+        let snapshot = self.history().snapshot();
+        let repo = snapshot.repo();
+        let before = layout(repo, oid(base))?;
+        let root = format::read_commit_snapshot(repo, oid(base))?
+            .dirs
+            .get("")
+            .copied();
+        let mut held = BTreeMap::new();
+        let mut wanted = BTreeMap::new();
+        for change in changes {
+            let path = change.path().as_str();
+            if let Some(entry) = before.get(path) {
+                held.insert(path.to_owned(), entry.clone());
+            }
+            if let PatchChange::Dir { to: Some(meta), .. } = change {
+                wanted.insert(path.to_owned(), Held::Dir(*meta));
+            }
+        }
+        for change in changes {
+            let PatchChange::File {
+                path,
+                to: Some((blob, mode)),
+            } = change
+            else {
+                continue;
+            };
+            let kind = if *mode == 0o120000 {
+                Kind::Symlink
+            } else {
+                Kind::File
+            };
+            let executable = *mode == 0o100755;
+            let meta = match before.get(path.as_str()) {
+                Some(Held::File { meta, .. }) if meta.kind == kind => {
+                    with_execute(*meta, executable)
+                }
+                _ => {
+                    let mut dir = agentfs_contracts::paths::parent_of(path.as_str());
+                    let owner = loop {
+                        match wanted.get(dir).or_else(|| before.get(dir)) {
+                            Some(Held::Dir(meta)) => break Some(*meta),
+                            _ if dir.is_empty() => break root,
+                            _ => dir = agentfs_contracts::paths::parent_of(dir),
+                        }
+                    };
+                    let owner = owner.map_or(
+                        agentfs_contracts::clients::FileOwner { uid: 0, gid: 0 },
+                        |meta| meta.attrs().owner,
+                    );
+                    let perm = if executable { 0o755 } else { 0o644 };
+                    Meta::new(
+                        kind,
+                        agentfs_contracts::meta::Attrs {
+                            perm: agentfs_contracts::meta::Perm::from_mode(perm),
+                            owner,
+                        },
+                    )
+                }
+            };
+            wanted.insert(
+                path.as_str().to_owned(),
+                Held::File {
+                    blob: Some(*blob),
+                    meta,
+                },
+            );
+        }
+        let entries = self.plan(&held, &wanted)?;
+        Ok(ApplyPlan {
+            entries,
+            store: repo.path().to_owned(),
+            inbox: Some(inbox.to_owned()),
         })
     }
 
@@ -556,6 +660,22 @@ fn lost_paths(snapshot: &BuiltSnapshot, incoming: Oid) -> Result<Vec<TreeName>> 
     paths.into_iter().map(|p| tree_name(&p)).collect()
 }
 
+/// `meta` with the owner's execute bit as a git mode says (`100755` or
+/// not): set, it is added where the mode may read; cleared, every execute
+/// bit goes. A link's is kept.
+fn with_execute(meta: Meta, executable: bool) -> Meta {
+    let bits = meta.mode.bits();
+    let mode = match (meta.kind, executable, bits & 0o100 != 0) {
+        (Kind::File, true, false) => bits | ((bits & 0o444) >> 2) | 0o100,
+        (Kind::File, false, true) => bits & !0o111,
+        _ => bits,
+    };
+    Meta {
+        mode: agentfs_contracts::meta::Perm::from_mode(mode),
+        ..meta
+    }
+}
+
 /// A path's depth: its components.
 fn depth(path: &str) -> usize {
     path.split('/').count()
@@ -714,6 +834,15 @@ impl TreeActor {
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
+        // A patch's blobs are its inbox's, which borrows this store's objects.
+        let inbox = plan
+            .inbox
+            .as_deref()
+            .map(|inbox| {
+                agentfs_git::init();
+                git2::Repository::open_bare(inbox)
+            })
+            .transpose()?;
         let t = self.tree(tree)?;
         let mut records = Vec::new();
         let mut bytes: Vec<Vec<u8>> = Vec::new();
@@ -744,7 +873,11 @@ impl TreeActor {
                     });
                 }
                 ApplyEntry::File { blob, meta, .. } => {
-                    let content = repo.read_blob(Oid::from_bytes(blob.as_bytes())?)?;
+                    let blob = Oid::from_bytes(blob.as_bytes())?;
+                    let content = match &inbox {
+                        Some(inbox) => inbox.find_blob(blob)?.content().to_vec(),
+                        None => repo.read_blob(blob)?,
+                    };
                     let existing = t
                         .names
                         .get(path)
