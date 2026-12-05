@@ -16,20 +16,57 @@ use std::path::Path;
 use agentfs_contracts::meta::Meta;
 use agentfs_contracts::patches::{InboxPatch, MAX_PATCH_PATHS, PatchAuthor, PatchNumber, Unfit};
 use agentfs_contracts::paths::TreeName;
-use agentfs_contracts::replication::{CommitId, Prefix};
+use agentfs_contracts::replication::{CarriedRef, CommitId, Prefix, RemoteRef, RowRef};
 use agentfs_os::fsutil::sync_dir;
 use git2::{Delta, Oid, Repository};
 
 use crate::layout;
-use crate::tree_actor::{self, ApplyPlan, PlanError, Recording};
+use crate::tree_actor::{self, ApplyPlan, Chain, PlanError, Recording};
 
 /// The inbox's directory in the state area.
 const INBOX: &str = "inbox.git";
+/// The volume's history repository in the state area.
+const HISTORY: &str = "history.git";
 /// Its alternate, relative to its `objects/`: `history.git`'s objects.
 const ALTERNATE: &str = "../../history.git/objects";
 /// The trailer that makes a patch a barrier, its key in any case as git
 /// reads trailer keys.
 const BARRIER_TRAILER: &str = "Agentfs-Barrier";
+
+/// What a producer reads of a tree volume, named as a plain git remote that
+/// carries the volume and holds its inbox names them (docs/patches.md, one
+/// producer contract against any remote): the root's head and the Patches
+/// row as `<state>/history.git` built them, at [`Prefix::carried`], and each
+/// patch in `<state>/inbox.git`, landed or queued, at [`Prefix::inbox`].
+/// Read with no lock, as `patch status` reads; what `serve-git` shows a
+/// fetch. A ref not built yet, or an inbox not made yet, is left out.
+///
+/// # Errors
+///
+/// [`InboxError`]: a repository that cannot be read.
+pub fn producer_refs(
+    state: &Path,
+    prefix: &Prefix,
+) -> Result<Vec<(RemoteRef, CommitId)>, InboxError> {
+    let history = state.join(HISTORY);
+    let engine = |e: tree_actor::Error| InboxError::Git(e.to_string());
+    let mut refs = Vec::new();
+    if let Some(root) = tree_actor::root_built(&history).map_err(engine)? {
+        refs.push((prefix.carried(CarriedRef::Root), commit_id(root)));
+    }
+    if let Some(row) = Chain::Patches.tip_built(&history).map_err(engine)? {
+        refs.push((
+            prefix.carried(CarriedRef::Row(RowRef::Patches)),
+            commit_id(row),
+        ));
+    }
+    if let Some(inbox) = InboxRepo::open(state, prefix)? {
+        for (number, tip) in inbox.tips()? {
+            refs.push((prefix.inbox(number), commit_id(tip)));
+        }
+    }
+    Ok(refs)
+}
 
 /// The inbox could not be opened or read.
 #[derive(Debug, thiserror::Error)]
@@ -150,6 +187,16 @@ impl InboxRepo {
     ///
     /// [`InboxError`].
     pub fn patches(&self) -> Result<Vec<InboxPatch>, InboxError> {
+        self.tips()?
+            .into_iter()
+            .map(|(number, tip)| self.read_patch(number, commit_id(tip)))
+            .collect()
+    }
+
+    /// Every ref under the prefix's `inbox/` named by a patch number, and
+    /// its tip, in number order; a ref whose name is no patch number is
+    /// left out.
+    fn tips(&self) -> Result<BTreeMap<PatchNumber, Oid>, InboxError> {
         let repo = self.repo()?;
         let under = self.prefix.inbox_refs();
         let mut tips = BTreeMap::new();
@@ -169,10 +216,7 @@ impl InboxRepo {
                 .ok_or_else(|| InboxError::Git(format!("{under}{number} names no object")))?;
             tips.insert(number, tip);
         }
-        drop(repo);
-        tips.into_iter()
-            .map(|(number, tip)| self.read_patch(number, commit_id(tip)))
-            .collect()
+        Ok(tips)
     }
 
     /// One tip read as patch `number`'s facts, as [`InboxRepo::patches`]

@@ -171,7 +171,8 @@ twice.
 ## 8. Serving the queue over git (`serve-git`)
 
 `agentfs serve-git` serves a tree volume's queue to producers over git's
-smart HTTP: fetches read `history.git`, and pushes go into
+smart HTTP: fetches list the root, the queue's row and the inbox under the
+volume's prefix, as any remote does, and pushes go into
 `<state>/inbox.git` ([patches](../patches.md#serving-the-queue-over-git)).
 Pushers are `[agentfsPusher "<name>"]` sections of the operator settings,
 `$STATE/config` ([configuration](../configuration.md#agentfspusher-name)),
@@ -186,8 +187,9 @@ git config --file "$STATE/config" --add agentfsPusher.iac.right offer
 agentfs --state "$STATE" serve-git --listen 0.0.0.0:8418
 ```
 
-A producer then uses `http://iac:<token>@<host>:8418/` as its remote and
-pushes to `refs/agentfs/$VOL/v0/inbox/<n>`. It is plain HTTP: put TLS in
+A producer then uses `http://iac:<token>@<host>:8418/` as its remote: `patch
+submit --remote <url>`, with `--replace N` and `--skip N`, as against any
+remote, or plain git pushing to `refs/agentfs/$VOL/v0/inbox/<n>`. It is plain HTTP: put TLS in
 front, and keep the token files outside the mount. A push is judged whole
 before git keeps any of it; a refused push keeps nothing, and git prints
 the reason as `remote: agentfs: push refused: <why>`:
@@ -202,9 +204,10 @@ the reason as `remote: agentfs: push refused: <why>`:
 | `deleting <ref> is not allowed` | A push that deletes a ref | `--skip N`: push an empty commit over it |
 
 An admitted push lands nothing: the patch waits in the inbox for the next
-run, `patch apply` or the next start. A fetch lists only `refs/heads/root`
-and `refs/agentfs/patches`, not the inbox: `patch submit` against
-`serve-git` needs `--on`, and sees no queued number
+run, `patch apply` or the next start. A fetch lists
+`refs/agentfs/$VOL/v0/root`, `refs/agentfs/$VOL/v0/rows/patches` and every
+`refs/agentfs/$VOL/v0/inbox/<n>`, to any pusher: `git ls-remote <url>` shows
+what is queued
 ([patches](../patches.md#serving-the-queue-over-git)).
 
 The recording engine's state areas, which no launcher runs, keep their

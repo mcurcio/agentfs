@@ -166,10 +166,16 @@ own patch source: a git server over smart HTTP (`git http-backend`) for
 any producer that speaks git. It runs beside the served volume, takes no
 lock and never writes `history.git`.
 
-- **Fetches** read `history.git` and list only the root's branch,
-  `refs/heads/root`, and the queue's row, `refs/agentfs/patches`. That
-  hides names, not objects: a pusher can fetch an object whose id it knows
-  (git-config(1) `transfer.hideRefs`).
+- **Fetches** list what a plain git remote carrying the volume and holding
+  its inbox lists, so a producer has one contract against any remote: the
+  root's head, `refs/agentfs/<volume>/v0/root`, the queue's row,
+  `refs/agentfs/<volume>/v0/rows/patches`, and every patch in the inbox,
+  landed or queued, `refs/agentfs/<volume>/v0/inbox/<n>`. Each request
+  reads them from `history.git` and `inbox.git` as they are then. Every
+  pusher sees them, with or without `offer`; a fetch writes nothing. The
+  list names refs; it does not limit objects: a pusher can fetch any
+  object of either repository whose id it knows (gitnamespaces(7)
+  "SECURITY").
 - **Pushes** go into `<state>/inbox.git`. Its `pre-receive` hook judges
   the whole push before git keeps any of it: every update must be a create
   of `refs/agentfs/<volume>/v0/inbox/<n>`, or a move of one whose patch has
@@ -189,18 +195,15 @@ lock and never writes `history.git`.
   it to `none`. A recording state area is refused too.
 
 ```sh
-git fetch http://iac:$TOKEN@host:8080/ refs/heads/root
-git push http://iac:$TOKEN@host:8080/ HEAD:refs/agentfs/demo/v0/inbox/0000000001
 agentfs patch submit --volume demo --remote http://iac:$TOKEN@host:8080/ \
-  --on FETCH_HEAD --put config/app.yaml=./app.yaml
+  --put config/app.yaml=./app.yaml
+agentfs patch submit --volume demo --remote http://iac:$TOKEN@host:8080/ --skip 1
+git push http://iac:$TOKEN@host:8080/ HEAD:refs/agentfs/demo/v0/inbox/0000000002
 ```
 
-`patch submit` against `serve-git` needs `--on`: a fetch lists the root as
-`refs/heads/root`, not `refs/agentfs/<volume>/v0/root`. A fetch does not
-list the inbox either, so `patch submit` sees no queued number: it pushes
-to `0000000001`, which the lease refuses once that number is taken, and
-`--replace N` and `--skip N` find nothing to replace. Push those with
-plain git.
+`patch submit` works against `serve-git` as against any remote: it builds
+on the root's head the fetch lists, takes the next number after the queued
+ones, and finds patch `N` for `--replace N` and `--skip N`.
 
 ## Telemetry
 

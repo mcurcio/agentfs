@@ -1,9 +1,10 @@
 //! `agentfs serve-git` on a tree volume (docs/patches.md, "Serving the
 //! queue over git"): the real binary serving the volume over git's smart
 //! HTTP on 127.0.0.1, `git http-backend` behind it, and the real `git` as
-//! pusher and fetcher. A fetch reads `history.git`; a push goes into
-//! `inbox.git` through the `pre-receive` hook, and lands only at the next
-//! `patch apply`. The tree is written through the library, as `cli_restore`
+//! pusher and fetcher. A fetch lists the root, the Patches row and the
+//! inbox under the volume's prefix, as a plain git remote names them; a
+//! push goes into `inbox.git` through the `pre-receive` hook, and lands only
+//! at the next `patch apply`. The tree is written through the library, as `cli_restore`
 //! writes it.
 //!
 //! Skipped, with a message, when `git` is not installed. The CI `test` job
@@ -36,6 +37,12 @@ pub(crate) fn text(bytes: &[u8]) -> String {
 pub(crate) fn inbox(n: u64) -> String {
     format!("refs/agentfs/notes/v0/inbox/{n:010}")
 }
+
+/// The root's head, as a remote carrying the volume `notes` names it.
+pub(crate) const ROOT: &str = "refs/agentfs/notes/v0/root";
+
+/// The Patches row, as a remote carrying the volume `notes` names it.
+pub(crate) const ROW: &str = "refs/agentfs/notes/v0/rows/patches";
 
 /// A tree volume `notes` (no remote, so no patch remote) with `saves`
 /// written on the root, and pusher `iac` (token `iac-token`, rights `offer`
@@ -103,6 +110,26 @@ impl Setup {
             .env("GIT_TERMINAL_PROMPT", "0");
     }
 
+    /// `agentfs patch submit --volume notes --remote <url> <args>` run in
+    /// the producer repository `producer`.
+    pub(crate) fn submit(&self, producer: &Path, url: &str, args: &[&str]) -> Output {
+        let mut cmd = self.v.command();
+        self.hermetic(&mut cmd);
+        cmd.current_dir(producer)
+            .args(["patch", "submit", "--volume", "notes", "--remote", url])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// A file `name` in the test's directory holding `content`, for
+    /// `--put`.
+    pub(crate) fn file(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        fs::write(&path, content).unwrap();
+        path
+    }
+
     /// `agentfs` on the volume.
     pub(crate) fn agentfs(&self, args: &[&str]) -> Output {
         let mut cmd = self.v.command();
@@ -146,7 +173,7 @@ impl Setup {
         );
         self.git_ok(
             &dir,
-            &["fetch", "--quiet", url, "refs/heads/root:refs/heads/base"],
+            &["fetch", "--quiet", url, &format!("{ROOT}:refs/heads/base")],
         );
         self.git_ok(&dir, &["checkout", "--quiet", "base"]);
         dir
@@ -299,15 +326,14 @@ pub(crate) fn basic(user: &str, token: &str) -> String {
     out
 }
 
-/// A `patch submit` against the server, and a hand-built commit in the
-/// volume's layout pushed with plain git, are both admitted into the inbox
-/// and both land at the next `patch apply`, the agent's later edit kept.
-/// The hand-built tip's objects are new to the volume: the hook read them
-/// from the push's quarantine. The submit gives `--on` (a fetch lists the
-/// root as `refs/heads/root`) and goes first: a fetch does not list the
-/// inbox, so `patch submit` sees no queued number.
+/// A `patch submit` against the server with no `--on`, as against any
+/// remote, and a hand-built commit in the volume's layout pushed with plain
+/// git, are both admitted into the inbox and both land at the next mount's
+/// boot, the agent's later edit kept. The submit built on the root's head
+/// the fetch listed; the hand-built tip's objects are new to the volume:
+/// the hook read them from the push's quarantine.
 #[test]
-fn patch_submit_and_a_plain_push_both_land_at_the_next_apply() {
+fn patch_submit_and_a_plain_push_both_land_at_the_next_mount() {
     if !have_git() {
         return;
     }
@@ -316,19 +342,17 @@ fn patch_submit_and_a_plain_push_both_land_at_the_next_apply() {
     let url = served.url("iac");
     let p = s.producer("producer", &url);
 
-    let put = s.dir.path().join("b.txt");
-    fs::write(&put, "b\n").unwrap();
-    let mut submit = s.v.command();
-    s.hermetic(&mut submit);
-    let out = submit
-        .current_dir(&p)
-        .args(["patch", "submit", "--volume", "notes", "--remote", &url])
-        .args(["--on", "base", "--put"])
-        .arg(format!("b={}", put.display()))
-        .output()
-        .unwrap();
+    let put = s.file("b.txt", "b\n");
+    let out = s.submit(&p, &url, &["--put", &format!("b={}", put.display())]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout).trim(), "queued 0000000001");
+    let queued = s.inbox_refs();
+    let tip = queued
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{} ", inbox(1))))
+        .unwrap_or_else(|| panic!("no patch 1: {queued}"));
+    let parent = s.git_ok(&p, &["rev-parse", &format!("{tip}^")]);
+    assert_eq!(parent, s.heads[1], "built on the root's head");
 
     // Built on the head before the agent's edit, as a producer that read
     // the volume then would build it.
@@ -342,13 +366,76 @@ fn patch_submit_and_a_plain_push_both_land_at_the_next_apply() {
     assert!(s.inbox_refs().contains(&format!("{} {tip}", inbox(2))));
     drop(served);
 
+    let mut mount = s.v.command();
+    s.hermetic(&mut mount);
+    let out = mount
+        .arg("mount")
+        .arg(s.dir_for("mnt"))
+        .args(["--", "true"])
+        .env("AGENTFS_REPLICA", "test-0")
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(err.contains("patch 0000000001 landed at"), "{err}");
+    assert!(err.contains("patch 0000000002 landed at"), "{err}");
+    assert_eq!(s.v.at_head("a").as_deref(), Some(MERGED));
+    assert_eq!(s.v.at_head("b").as_deref(), Some("b\n"));
+}
+
+/// `patch submit --replace N` and `--skip N` find a queued patch in what
+/// the server lists, as on any remote: patch 1 replaced lands as replaced,
+/// and patch 2 skipped changes nothing.
+#[test]
+fn patch_submit_replaces_and_skips_a_queued_patch() {
+    if !have_git() {
+        return;
+    }
+    let s = Setup::new(&[("a", A0)]);
+    let served = s.serve();
+    let url = served.url("iac");
+    let p = s.producer("producer", &url);
+    let first = s.file("first.txt", "first\n");
+    let second = s.file("second.txt", "second\n");
+    for (put, queued) in [
+        (&first, "queued 0000000001"),
+        (&second, "queued 0000000002"),
+    ] {
+        let out = s.submit(&p, &url, &["--put", &format!("b={}", put.display())]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout).trim(), queued);
+    }
+    let before = s.inbox_refs();
+
+    let replacement = s.file("replacement.txt", "replaced\n");
+    let out = s.submit(
+        &p,
+        &url,
+        &[
+            "--replace",
+            "1",
+            "--put",
+            &format!("b={}", replacement.display()),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "queued 0000000001");
+    let out = s.submit(&p, &url, &["--skip", "2"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "queued 0000000002");
+    let after = s.inbox_refs();
+    assert_eq!(after.lines().count(), 2, "{after}");
+    assert!(
+        after.lines().all(|l| !before.contains(l)),
+        "both moved: {before} -> {after}"
+    );
+    drop(served);
+
     let out = s.agentfs(&["patch", "apply"]);
     let stdout = text(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
     assert!(stdout.contains("patch 0000000001 landed at"), "{stdout}");
-    assert!(stdout.contains("patch 0000000002 landed at"), "{stdout}");
-    assert_eq!(s.v.at_head("a").as_deref(), Some(MERGED));
-    assert_eq!(s.v.at_head("b").as_deref(), Some("b\n"));
+    assert!(stdout.contains("patch 0000000002 skipped"), "{stdout}");
+    assert_eq!(s.v.at_head("b").as_deref(), Some("replaced\n"));
 }
 
 /// A push by a pusher without `offer` is refused whole: none of its refs
@@ -469,36 +556,68 @@ fn a_patch_remote_and_a_recording_area_are_refused() {
     );
 }
 
-/// A fetch lists the root's branch and the Patches row only, never forks,
-/// queues or rows of other domains; a push's advertisement is the inbox's.
+/// A fetch lists the root, the Patches row and every patch in the inbox,
+/// landed or queued, under the volume's prefix and at the commits the
+/// volume holds, never forks, queues or rows of other domains. Listing is
+/// read only: a pusher without `offer` sees the inbox and still cannot push
+/// to it. A push's advertisement is the inbox's.
 #[test]
-fn a_fetch_shows_the_root_and_the_row_only() {
+fn a_fetch_shows_the_root_the_row_and_the_inbox() {
     if !have_git() {
         return;
     }
     let s = Setup::new(&[("a", A0)]);
+    s.pusher("ops", &["barrier"]);
     let served = s.serve();
     let url = served.url("iac");
     let p = s.producer("producer", &url);
-    let tip = s.commit(&p, "a", PRODUCER, "one");
+    let one = s.commit(&p, "a", PRODUCER, "one");
     s.git_ok(
         &p,
-        &["push", "--quiet", &url, &format!("{tip}:{}", inbox(1))],
+        &["push", "--quiet", &url, &format!("{one}:{}", inbox(1))],
     );
     let out = s.agentfs(&["patch", "apply"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
+    let two = s.commit(&p, "a", A0, "two");
+    s.git_ok(
+        &p,
+        &["push", "--quiet", &url, &format!("{two}:{}", inbox(2))],
+    );
 
-    let listed: BTreeSet<String> = s
-        .git_ok(&p, &["ls-remote", &url])
-        .lines()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_owned))
-        .collect();
-    let shown: BTreeSet<String> = ["refs/heads/root", "refs/agentfs/patches"]
-        .map(str::to_owned)
-        .into();
-    assert_eq!(listed, shown);
+    let held = |repo: &str, name: &str| text(&s.in_repo(repo, &["rev-parse", name]).stdout);
+    let expected: BTreeSet<String> = [
+        format!("{} {ROOT}", held("history.git", "refs/heads/root").trim()),
+        format!(
+            "{} {ROW}",
+            held("history.git", "refs/agentfs/patches").trim()
+        ),
+        format!("{one} {}", inbox(1)),
+        format!("{two} {}", inbox(2)),
+    ]
+    .into();
+    for user in ["iac", "ops"] {
+        let listed: BTreeSet<String> = s
+            .git_ok(&p, &["ls-remote", &served.url(user)])
+            .lines()
+            .map(|l| l.replace('\t', " "))
+            .collect();
+        assert_eq!(listed, expected, "{user}");
+    }
     let all = text(&s.in_repo("history.git", &["for-each-ref"]).stdout);
-    assert!(all.lines().count() > shown.len(), "{all}");
+    assert!(all.lines().count() > 2, "{all}");
+
+    let three = s.commit(&p, "a", PRODUCER, "three");
+    let out = s.git(
+        &p,
+        &["push", &served.url("ops"), &format!("{three}:{}", inbox(3))],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("ops may not offer patch 0000000003"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!s.inbox_refs().contains(&inbox(3)));
 
     let (status, body) = served.http(
         "GET",
@@ -507,5 +626,5 @@ fn a_fetch_shows_the_root_and_the_row_only() {
     );
     assert_eq!(status, 200);
     assert!(body.contains(&inbox(1)), "{body}");
-    assert!(!body.contains("refs/heads/root"), "{body}");
+    assert!(!body.contains(ROOT), "{body}");
 }

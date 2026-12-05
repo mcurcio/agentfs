@@ -113,6 +113,17 @@ pub use untracked::{AreaWrite, UntrackedArea};
 
 const FORMAT: &str = "agentfs-trees-15\n";
 
+/// The root's head as the bare repository `store` (a volume's `history.git`)
+/// built it, read with no lock: `None` before its first build. It trails the
+/// journal while history lags.
+///
+/// # Errors
+///
+/// [`Error::Git`] for a store libgit2 cannot read.
+pub(crate) fn root_built(store: &Path) -> Result<Option<Oid>> {
+    history::refs::built_tip(store, &history::refs::head())
+}
+
 /// How one open volume keeps its journal, and its groups' byte trigger
 /// (docs/library/engine.md, "Git-backed tree views"). Fixed for the life of
 /// the open; nothing of it is stored in the state area.

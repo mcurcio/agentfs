@@ -11,16 +11,22 @@
 //!   (`GET /info/refs?service=...`, `POST /git-upload-pack`, `POST
 //!   /git-receive-pack`), never dumb HTTP, which would hand out every
 //!   object. Every pusher speaks plain git.
-//! - **Two repositories behind one URL.** A fetch is served from
-//!   `<state>/history.git`, showing only the root's branch and the Patches
-//!   row (`transfer.hideRefs`); a push goes into `<state>/inbox.git`
-//!   ([`InboxRepo`]), which borrows `history.git`'s objects as an alternate,
-//!   so a push sends only new objects. Only the engine writes
-//!   `history.git`: nothing here does. Hiding names does not hide objects:
-//!   a pusher can fetch a hidden object whose id it knows (git-config(1)
-//!   `transfer.hideRefs`, gitnamespaces(7) "SECURITY"). Every client is a
-//!   pusher the operator configured, and the threat is mistakes, not
-//!   malice, so this is kept.
+//! - **One producer contract.** A fetch lists what a plain git remote
+//!   carrying the volume and holding its inbox lists to `patch submit`
+//!   ([`inbox::producer_refs`]): the root's head, the Patches row and every
+//!   patch in the inbox, under the volume's prefix, read only. Each fetch
+//!   request is served from a scratch repository under `serve-git/` holding
+//!   just those refs, read from `history.git` and `inbox.git` at that
+//!   request, whose objects are theirs through alternates; it is removed
+//!   when the request ends, so nothing is cached. Only the engine writes
+//!   `history.git`: nothing here does. Listing names does not limit
+//!   objects: a pusher can fetch any object of either repository whose id
+//!   it knows (gitnamespaces(7) "SECURITY"). Every client is a pusher the
+//!   operator configured, and the threat is mistakes, not malice, so this
+//!   is kept.
+//! - **Pushes** go into `<state>/inbox.git` ([`InboxRepo`]), which borrows
+//!   `history.git`'s objects as an alternate, so a push sends only new
+//!   objects.
 //! - **The patch source.** It refuses to start while
 //!   `agentfs.patchRemote` names a remote: that remote's inbox, not
 //!   pushers, would be the queue. It takes no lock: git writes the inbox's
@@ -60,7 +66,7 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 use agentfs_contracts::patches::{HoldReason, InboxPatch, PatchNumber, Unfit, Verdict};
 use agentfs_contracts::replication::{CommitId, Prefix};
 use agentfs_core::patch::admit::{self, Pusher, Right};
-use agentfs_engine::inbox::InboxRepo;
+use agentfs_engine::inbox::{self, InboxRepo};
 use agentfs_engine::operator_settings::{self, OperatorSettings};
 use agentfs_engine::patch_store;
 use agentfs_git::git_cli;
@@ -78,13 +84,9 @@ const DIR: &str = "serve-git";
 /// Its git hooks, under [`DIR`].
 const HOOKS: &str = "hooks";
 
-/// The volume's history repository in the state area, which fetches read.
+/// The volume's history repository in the state area, whose objects
+/// fetches read.
 const HISTORY: &str = "history.git";
-
-/// The refs a fetch shows, as `history.git` names them
-/// (docs/target-architecture/git-model.md §4): the root's branch and the
-/// Patches row.
-const SHOWN: [&str; 2] = ["refs/heads/root", "refs/agentfs/patches"];
 
 /// The all-zero object id git gives a created or deleted ref's other side.
 const ZERO: &str = "0000000000000000000000000000000000000000";
@@ -101,11 +103,14 @@ struct Backend {
     git: PathBuf,
     /// The state area, absolute.
     state: PathBuf,
-    /// Fetches: `history.git`.
-    fetch: Repo,
+    /// The volume's prefix, under which a fetch lists its refs.
+    prefix: Prefix,
+    /// A fetch's `-c` settings, for its scratch repository.
+    fetch: Vec<String>,
     /// Pushes: `inbox.git`.
     push: Repo,
-    spooled: AtomicU64,
+    /// Numbers spooled bodies and fetch repositories apart.
+    scratch: AtomicU64,
 }
 
 /// `agentfs serve-git --listen ADDR` (see the module docs): serves until
@@ -148,16 +153,14 @@ pub(crate) fn serve(state: &Path, listen: &str, shutdown_grace: Duration) -> Res
         .map_or_else(|| listen.to_owned(), |a| a.to_string());
     let backend = Arc::new(Backend {
         git,
-        fetch: Repo {
-            dir: state.join(HISTORY),
-            config: fetch_config(),
-        },
+        fetch: fetch_config(),
         push: Repo {
             dir: inbox.path().to_owned(),
             config: push_config(&hooks),
         },
         state,
-        spooled: AtomicU64::new(0),
+        prefix,
+        scratch: AtomicU64::new(0),
     });
     println!("serve-git: listening on http://{address}/");
     io::stdout().flush()?;
@@ -233,21 +236,16 @@ fn common_config() -> Vec<String> {
     ]
 }
 
-/// A fetch's settings: upload-pack only, showing only [`SHOWN`] (the last
-/// match wins; a pattern matches a ref or a prefix ending at `/`).
+/// A fetch's settings: upload-pack only, on a scratch repository that
+/// holds only the refs it shows; its `HEAD`, which names no ref of the
+/// volume, is hidden.
 fn fetch_config() -> Vec<String> {
     let mut config = common_config();
     config.extend([
         "http.uploadpack=true".to_owned(),
         "http.receivepack=false".to_owned(),
-        "transfer.hideRefs=refs".to_owned(),
         "transfer.hideRefs=HEAD".to_owned(),
     ]);
-    config.extend(
-        SHOWN
-            .iter()
-            .map(|shown| format!("transfer.hideRefs=!{shown}")),
-    );
     config
 }
 
@@ -353,16 +351,34 @@ fn handle(backend: &Backend, request: tiny_http::Request) {
         .split('&')
         .find_map(|pair| pair.strip_prefix("service="));
     let method = request.method().clone();
-    let repo = match (&method, path, service) {
+    let result = match (&method, path, service) {
         (Method::Get, "/info/refs", Some("git-upload-pack"))
-        | (Method::Post, "/git-upload-pack", _) => Some(&backend.fetch),
+        | (Method::Post, "/git-upload-pack", _) => match Scratch::fetch(backend) {
+            Ok(view) => cgi(
+                backend,
+                view.inbox.path(),
+                &backend.fetch,
+                request,
+                pusher,
+                path,
+                query,
+            ),
+            Err(e) => {
+                eprintln!("serve-git: {e}");
+                request.respond(plain(500, "the volume's refs could not be read"))
+            }
+        },
         (Method::Get, "/info/refs", Some("git-receive-pack"))
-        | (Method::Post, "/git-receive-pack", _) => Some(&backend.push),
-        _ => None,
-    };
-    let result = match repo {
-        Some(repo) => cgi(backend, repo, request, pusher, path, query),
-        None => request.respond(plain(404, "not found")),
+        | (Method::Post, "/git-receive-pack", _) => cgi(
+            backend,
+            &backend.push.dir,
+            &backend.push.config,
+            request,
+            pusher,
+            path,
+            query,
+        ),
+        _ => request.respond(plain(404, "not found")),
     };
     if let Err(e) = result {
         eprintln!("serve-git: {method} {path}: {e}");
@@ -373,7 +389,7 @@ fn handle(backend: &Backend, request: tiny_http::Request) {
 /// back from its start: git's stdin.
 fn spool(backend: &Backend, request: &mut tiny_http::Request) -> io::Result<(File, u64)> {
     let dir = own_dir(&backend.state, "")?;
-    let n = backend.spooled.fetch_add(1, Ordering::Relaxed);
+    let n = backend.scratch.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("body-{}-{n}", std::process::id()));
     let mut file = OpenOptions::new()
         .read(true)
@@ -387,11 +403,12 @@ fn spool(backend: &Backend, request: &mut tiny_http::Request) -> io::Result<(Fil
     Ok((file, len))
 }
 
-/// Runs `git http-backend` on `repo` for one request and streams its
-/// answer.
+/// Runs `git http-backend` on the repository `dir` with the `-c` settings
+/// `config` for one request and streams its answer.
 fn cgi(
     backend: &Backend,
-    repo: &Repo,
+    dir: &Path,
+    config: &[String],
     mut request: tiny_http::Request,
     pusher: &Pusher,
     path: &str,
@@ -404,9 +421,9 @@ fn cgi(
             return request.respond(plain(500, "the request could not be read"));
         }
     };
-    let mut cmd = git_cli::command(&backend.git, &repo.dir);
+    let mut cmd = git_cli::command(&backend.git, dir);
     cmd.env_remove("GIT_DIR");
-    for setting in &repo.config {
+    for setting in config {
         cmd.arg("-c").arg(setting);
     }
     cmd.arg("http-backend")
@@ -415,7 +432,7 @@ fn cgi(
         .env("REQUEST_METHOD", request.method().as_str())
         .env("PATH_INFO", path)
         .env("QUERY_STRING", query)
-        .env("GIT_PROJECT_ROOT", &repo.dir)
+        .env("GIT_PROJECT_ROOT", dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("REMOTE_USER", &pusher.name)
         .env("CONTENT_LENGTH", len.to_string())
@@ -595,7 +612,7 @@ fn admit_push(state: &Path, input: &str) -> Result<(), String> {
         .map_err(|e| format!("reading the patch queue's row: {e}"))?
         .map(|row| row.value)
         .unwrap_or_default();
-    let mut pushed: Option<Pushed> = None;
+    let mut pushed: Option<Scratch> = None;
     for update in &updates {
         let Some(new) = update.new else {
             return Err(format!("deleting {} is not allowed", update.name));
@@ -623,7 +640,7 @@ fn admit_push(state: &Path, input: &str) -> Result<(), String> {
         }
         let reader = match &pushed {
             Some(reader) => reader,
-            None => pushed.insert(Pushed::open(state, &prefix)?),
+            None => pushed.insert(Scratch::pushed(state, &prefix)?),
         };
         let patch = reader
             .inbox
@@ -695,39 +712,30 @@ fn unfit_reason(unfit: &Unfit) -> String {
     }
 }
 
-/// The inbox as the push sees it: a scratch inbox under `serve-git/`
-/// whose alternates are the push's quarantined objects
-/// (`GIT_QUARANTINE_PATH`), the inbox's objects and `history.git`'s, so
-/// [`InboxRepo::read_patch`] reads a tip git has not kept yet. Removed when
-/// dropped; it holds no ref and writes nothing the volume reads.
-struct Pushed {
+/// A scratch inbox under `serve-git/`, removed when dropped: a bare
+/// repository whose objects are other repositories' through alternates, and
+/// which writes nothing the volume reads.
+struct Scratch {
     inbox: InboxRepo,
-    scratch: PathBuf,
+    dir: PathBuf,
 }
 
-impl Pushed {
-    fn open(state: &Path, prefix: &Prefix) -> Result<Self, String> {
-        let failed = |e: &dyn std::fmt::Display| format!("reading the pushed objects: {e}");
-        let scratch =
-            own_dir(state, &format!("admit-{}", std::process::id())).map_err(|e| failed(&e))?;
+impl Scratch {
+    /// The scratch inbox `serve-git/<label>`, its alternates `alternates`
+    /// (absolute) in that order.
+    fn open(
+        state: &Path,
+        prefix: &Prefix,
+        label: &str,
+        alternates: &[PathBuf],
+    ) -> Result<Self, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("a scratch repository: {e}");
+        let dir = own_dir(state, label).map_err(|e| failed(&e))?;
+        // Built before `Self`, so a failure removes the directory here.
         let opened = (|| -> Result<InboxRepo, String> {
-            let inbox = InboxRepo::ensure(&scratch, prefix).map_err(|e| failed(&e))?;
-            let mut alternates = Vec::new();
-            if let Some(quarantine) = std::env::var_os("GIT_QUARANTINE_PATH")
-                .or_else(|| std::env::var_os("GIT_OBJECT_DIRECTORY"))
-            {
-                alternates.push(PathBuf::from(quarantine));
-            }
-            alternates.push(state.join("inbox.git").join("objects"));
-            alternates.push(state.join(HISTORY).join("objects"));
+            let inbox = InboxRepo::ensure(&dir, prefix).map_err(|e| failed(&e))?;
             let mut text = String::new();
             for alternate in alternates {
-                let alternate = if alternate.is_absolute() {
-                    alternate
-                } else {
-                    // receive-pack runs its hooks in the inbox.
-                    state.join("inbox.git").join(alternate)
-                };
                 text.push_str(&alternate.to_string_lossy());
                 text.push('\n');
             }
@@ -739,18 +747,74 @@ impl Pushed {
             Ok(inbox)
         })();
         match opened {
-            Ok(inbox) => Ok(Self { inbox, scratch }),
+            Ok(inbox) => Ok(Self { inbox, dir }),
             Err(e) => {
-                let _ = fs::remove_dir_all(&scratch);
+                let _ = fs::remove_dir_all(&dir);
                 Err(e)
             }
         }
     }
+
+    /// The inbox as the push sees it: its alternates are the push's
+    /// quarantined objects (`GIT_QUARANTINE_PATH`), the inbox's objects and
+    /// `history.git`'s, so [`InboxRepo::read_patch`] reads a tip git has not
+    /// kept yet.
+    fn pushed(state: &Path, prefix: &Prefix) -> Result<Self, String> {
+        let mut alternates = Vec::new();
+        if let Some(quarantine) = std::env::var_os("GIT_QUARANTINE_PATH")
+            .or_else(|| std::env::var_os("GIT_OBJECT_DIRECTORY"))
+        {
+            let quarantine = PathBuf::from(quarantine);
+            alternates.push(if quarantine.is_absolute() {
+                quarantine
+            } else {
+                // receive-pack runs its hooks in the inbox.
+                state.join("inbox.git").join(quarantine)
+            });
+        }
+        alternates.push(state.join("inbox.git").join("objects"));
+        alternates.push(state.join(HISTORY).join("objects"));
+        Self::open(
+            state,
+            prefix,
+            &format!("admit-{}", std::process::id()),
+            &alternates,
+        )
+        .map_err(|e| format!("reading the pushed objects: {e}"))
+    }
+
+    /// What one fetch request is served from: the refs a producer reads
+    /// ([`inbox::producer_refs`]), read now, over the inbox's and
+    /// `history.git`'s objects.
+    fn fetch(backend: &Backend) -> Result<Self, String> {
+        let state = &backend.state;
+        let n = backend.scratch.fetch_add(1, Ordering::Relaxed);
+        let view = Self::open(
+            state,
+            &backend.prefix,
+            &format!("fetch-{}-{n}", std::process::id()),
+            &[
+                state.join("inbox.git").join("objects"),
+                state.join(HISTORY).join("objects"),
+            ],
+        )?;
+        let refs = inbox::producer_refs(state, &backend.prefix)
+            .map_err(|e| format!("reading the volume's refs: {e}"))?;
+        let repo = git2::Repository::open_bare(view.inbox.path())
+            .map_err(|e| format!("a scratch repository: {e}"))?;
+        for (name, tip) in refs {
+            let oid = git2::Oid::from_bytes(tip.as_bytes())
+                .map_err(|e| format!("{}: {e}", name.as_str()))?;
+            repo.reference(name.as_str(), oid, true, "serve-git")
+                .map_err(|e| format!("listing {}: {e}", name.as_str()))?;
+        }
+        Ok(view)
+    }
 }
 
-impl Drop for Pushed {
+impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.scratch);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -781,19 +845,16 @@ mod tests {
         assert!(read_cgi_head(&mut &b"Status: soon\r\n\r\n"[..]).is_err());
     }
 
-    /// A fetch shows the root's branch and the Patches row only; a push
-    /// runs agentfs's hooks and no upload-pack.
+    /// A fetch hides only its scratch repository's `HEAD` and takes no
+    /// push; a push runs agentfs's hooks and no upload-pack.
     #[test]
-    fn a_fetch_shows_the_root_and_the_row_only() {
+    fn a_fetch_hides_head_and_takes_no_push() {
         let hide: Vec<String> = fetch_config()
             .iter()
             .filter_map(|c| c.strip_prefix("transfer.hideRefs="))
             .map(str::to_owned)
             .collect();
-        assert_eq!(
-            hide,
-            ["refs", "HEAD", "!refs/heads/root", "!refs/agentfs/patches"]
-        );
+        assert_eq!(hide, ["HEAD"]);
         assert!(fetch_config().contains(&"http.receivepack=false".to_owned()));
         let push = push_config(Path::new("/h"));
         assert!(push.contains(&"core.hooksPath=/h".to_owned()));

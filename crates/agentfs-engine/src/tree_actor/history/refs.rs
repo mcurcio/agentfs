@@ -35,6 +35,20 @@ pub(in crate::tree_actor) fn head() -> String {
     branch(TreeId::Root)
 }
 
+/// The commit `name` names in the bare repository `store`, read with libgit2
+/// and no lock, so another process reads it while the volume is served:
+/// `None` while the ref does not exist. What is built trails the journal
+/// while history lags.
+pub(in crate::tree_actor) fn built_tip(store: &std::path::Path, name: &str) -> Result<Option<Oid>> {
+    agentfs_git::init();
+    let repo = git2::Repository::open_bare(store)?;
+    match repo.refname_to_id(name) {
+        Ok(tip) => Ok(Some(tip)),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Every branch's tree and head; [`Error::Format`] for a `refs/heads/` name that is no
 /// [`TreeId`].
 pub(in crate::tree_actor) fn branches(pointers: &Pointers) -> Result<BTreeMap<TreeId, Oid>> {

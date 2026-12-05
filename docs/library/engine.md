@@ -687,7 +687,15 @@ writes `history.git`.
 
 `layout` spells the volume's layout for a producer: `file_entry(path)`
 (`files/<aa>/<bb>/<path>`, `KeyedPath` for a path history keys),
-`file_mode(meta)`, `dir_entry(path)` and `dir_record(path, meta)`. A test
+`file_mode(meta)`, `dir_entry(path)` and `dir_record(path, meta)`.
+
+`inbox::producer_refs(state, prefix)` reads, with no lock, what a producer
+reads of the volume, named as a plain git remote that carries the volume and
+holds its inbox names it: the root's head and the Patches row as
+`history.git` built them (`refs/agentfs/<volume>/v0/root`,
+`refs/agentfs/<volume>/v0/rows/patches`) and each patch in the inbox, landed
+or queued (`refs/agentfs/<volume>/v0/inbox/<n>`). A ref not built yet, or an
+inbox not made yet, is left out. `serve-git` lists exactly these to a fetch. A test
 holds each to history's own format, the layout's one home.
 
 A revert's or a patch's change is made in a keyed fork of the root started at

@@ -2,7 +2,7 @@
 //! "Serving the queue over git"): which updates its `pre-receive` admits
 //! beyond a plain create (a replacement of a patch not landed, a barrier,
 //! an empty patch), which it refuses (a landed number, a delete, a ref
-//! outside the inbox), and what hiding a ref does not hide.
+//! outside the inbox), and what an unlisted ref does not hide.
 //!
 //! The real binary serves the volume on 127.0.0.1 with `git http-backend`
 //! behind it; the real `git` pushes to it. Skipped, with a message, when
@@ -145,10 +145,11 @@ fn deletes_and_other_refs_are_refused_whole() {
     assert_eq!(root.trim(), s.heads[0]);
 }
 
-/// `transfer.hideRefs` hides ref names, not objects: protocol v2's
-/// upload-pack serves any object a client names by id (git-config(1)
-/// `transfer.hideRefs`; gitnamespaces(7) SECURITY), here a fork's head the
-/// fetch does not list. This pins what the docs say hiding gives.
+/// A fetch's list names refs and does not limit objects: protocol v2's
+/// upload-pack serves any object a client names by id (gitnamespaces(7)
+/// SECURITY), here a fork's head the fetch does not list, which its scratch
+/// repository reads from `history.git` through an alternate. This pins what
+/// the docs say the list gives.
 #[test]
 fn hidden_refs_hide_names_not_objects() {
     if !have_git() {

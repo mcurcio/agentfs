@@ -56,6 +56,17 @@ impl Chain {
         }
     }
 
+    /// The chain's tip as the bare repository `store` (a volume's
+    /// `history.git`) built it, read with no lock: `None` before its first
+    /// row is built.
+    ///
+    /// # Errors
+    ///
+    /// [`super::Error::Git`] for a store libgit2 cannot read.
+    pub(crate) fn tip_built(self, store: &Path) -> Result<Option<git2::Oid>> {
+        refs::built_tip(store, &refs::row_chain(self))
+    }
+
     /// The chain's row as the bare repository `store` (a volume's `history.git`)
     /// built it: the `row.json` of its ref's tip, read with libgit2 and no lock,
     /// so another process reads it while the volume is served. `None` before the
@@ -67,13 +78,10 @@ impl Chain {
     /// [`super::Error::Format`] for a tip with no `row.json`, or one that is not
     /// UTF-8.
     pub(crate) fn read_built(self, store: &Path) -> Result<Option<String>> {
-        agentfs_git::init();
-        let repo = git2::Repository::open_bare(store)?;
-        let tip = match repo.refname_to_id(&refs::row_chain(self)) {
-            Ok(tip) => tip,
-            Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(tip) = self.tip_built(store)? else {
+            return Ok(None);
         };
+        let repo = git2::Repository::open_bare(store)?;
         let tree = repo.find_commit(tip)?.tree()?;
         let entry = tree
             .get_name(format::ROW_FILE)

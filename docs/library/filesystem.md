@@ -481,7 +481,7 @@ and `restore` and `revert` refuse a recording state area, naming the
 | `front` | Recording engine. A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service. No launcher starts it |
 | `run` | Recording engine. Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
 | `serve-history` | Recording engine. The history service of a volume, for fronts on the same node |
-| `serve-git` | Serves a tree volume over git's smart HTTP as its patch source: fetches from `history.git`, pushes into `inbox.git` ([patches](../patches.md#serving-the-queue-over-git)). Takes no lock |
+| `serve-git` | Serves a tree volume over git's smart HTTP as its patch source: fetches list the root, the queue's row and the inbox under the volume's prefix, as any remote does; pushes go into `inbox.git` ([patches](../patches.md#serving-the-queue-over-git)). Takes no lock |
 | `record` | Recording engine. Records the given paths of a backing tree directly, with no mount, through the same recorder. A path in the fsync class records its whole group atomically |
 | `flush` | Recording engine. Commits every recorded change now |
 | `push` | Recording engine. Pushes once to every remote (or those named with `--remote`). With a daemon running, asks it over the control socket |
@@ -544,7 +544,11 @@ Details worth knowing before you script them:
   a patch, `InboxRepo::read_patch` ([engine](engine.md)), over the push's
   quarantined objects, and the queue's row with `patch_store::read_built`:
   it admits or refuses the whole push, writes no ref of its own and never
-  writes `history.git`.
+  writes `history.git`. Each fetch request is served from a scratch
+  repository under `<state>/serve-git/` holding only the refs of
+  `inbox::producer_refs` ([engine](engine.md)), read at that request, its
+  objects `inbox.git`'s and `history.git`'s through alternates; it is
+  removed when the request ends.
 - `lfs fetch` takes no state-area lock, holds the cache lock shared, and exits
   1 unless every object is cached afterwards. `lfs prune` takes the cache lock
   exclusive and exits 75 while a queue run or a fetch holds it.
