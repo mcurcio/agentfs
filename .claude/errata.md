@@ -2885,3 +2885,82 @@ S3b stopped before any code: the page's file list cannot hold `impl PatchStore f
   page to drop those words, and `crates/agentfs-engine/src/lib.rs` if its doc names the slice.
 - **Process, for the orchestrator:** as S1b's entry says, S1b, S3b and F53 share a compile closure and the page
   says to run them in their own worktrees; this run started S3b in the shared checkout.
+
+## 2026-12-05, M6 F53 (m6-slices.md §F53): the model's checker must change too, and `check.rs` is not in the slice's files
+
+F53 stopped after its code was proven in a private worktree. Nothing landed. The work is on `wip/m6-F53`, owned files
+only, so it lacks the `check.rs` change quoted below.
+
+- **The rule:** "a sync keeps the fork's own file (its own bytes) until its rename lands". The acceptance asks that
+  "the nested generator without `own_name` passes the regression tier" and that "the conformance replay
+  (`cargo nextest run -p agentfs-conformance`) agree[s]". Owned in the model: `src/referee/**`, `src/world.rs`,
+  `src/world/**`, `tests/interleavings.rs` and `tests/regression-seeds.txt`.
+- **What was built and passes:** the nested generator without `own_name`, and without the "only the root makes the
+  index" steering (MODEL.md gives the same reason for it: finding 53). `World::crossing_sync` drops the `shown` test
+  from its R17.4 keep, so the fork keeps its own file even where the upstream made the same name. A file the fork
+  never had, which the lock rule's clause would show, stays hidden while a kept file holds its path; without that,
+  seed 46 fails `d1_entries`. The scenario `f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands` (in
+  `tests/interleavings.rs`, because `tests/scenarios.rs` is not owned either) passes on the model and replays on the
+  library. The mutation probe fails it: putting the `shown` test back gives `no_silent_loss: line c1.2 of g left T1`.
+  **The library needs no change.** Its referee already keeps the fork's file there.
+- **Where the page's rule is wrong.** The page keeps the fork's file "until its rename lands". The library keeps it
+  until **every** version of it is decided. In a `.git` the file is kept whole (R17.1): an undecided save is a
+  point, and `agentfs_referee::sync` keeps the point's name (R16.2 `kept_groups`). Seeds 21 and 62 of the nested
+  generator hit this. At 62 the fork's lock rename loses to the root's ref (R11.2), the fork then rewrites the ref
+  in place (`n10`), and the sync comes before that save lands. Under the page's rule the model hides the fork's
+  file and shows the root's `n12`. The library shows the fork's `n10`. The replay on the library mismatches at
+  call 58. The library is right by R17.1 ("a sync keeps the fork's undecided version") and by the owner's "a fork
+  sees its own commit". With the page's rule the model also passed all 64 seeds, so only the replay finds it.
+- **The model's half, and why the owned files cannot hold it:** `World::crossing_sync` keeps the file while any of
+  its records (name or line) is undecided, not only its name. The model's checker in `crates/agentfs-model/src/check.rs`
+  has its own copy of that test (`sync_crosses`). It must change the same way, and `syncs_deliver` must count the
+  file as keeping its name, or it reports `left i[i] at i, which T0 already took`. With both changes, nested seeds
+  1 to 64 pass on the model and all 64 replay on the library: 0 mismatched. The `check.rs` change, as tested:
+
+  ```diff
+  @@ fn sync_crosses
+  -        || (unborn(&u)
+  -            && !unborn(&o)
+  -            && !o
+  -                .path()
+  -                .is_some_and(|x| PATHS.iter().any(|f| w.file(up, f).path() == Some(x)))
+  -            && !w.is_ancestor(&w.origin_of(ours, p, &o.name.id), up)))
+  +        || keeps_its_own(w, up, ours, p))
+  +}
+  +
+  +/// Finding 53 (R17.1, R17.4): file `p` the upstream at `up` never had, which
+  +/// the fork at `ours` made where it never crosses and moved, holding a version
+  +/// the upstream has not decided: a sync keeps it as the fork holds it, at its
+  +/// own name, the upstream's file there hidden while they clash.
+  +fn keeps_its_own(w: &World, up: &str, ours: &str, p: &str) -> bool {
+  +    let (u, o) = (w.file(up, p), w.file(ours, p));
+  +    let unborn = |c: &Content| c.name.id == p && !c.name.live();
+  +    unborn(&u)
+  +        && !unborn(&o)
+  +        && o.records()
+  +            .any(|r| !w.is_ancestor(&w.origin_of(ours, p, &r.id), up))
+   }
+  @@ fn syncs_deliver, after the `kept` set is first collected
+  +            // excuse: R17.4 finding 53: a file the fork made at a lock keeps its own name while undecided
+  +            if let Some(b) = (result != up)
+  +                .then(|| commit_parents(w.repo(), result).first().cloned())
+  +                .flatten()
+  +            {
+  +                kept.extend(
+  +                    PATHS
+  +                        .iter()
+  +                        .copied()
+  +                        .filter(|q| keeps_its_own(w, up, &b, q)),
+  +                );
+  +            }
+  ```
+- **Smallest fix (for the re-cut):** add `crates/agentfs-model/src/check.rs` to F53's files, and
+  `crates/agentfs-model/tests/scenarios.rs` if the scenario should sit with the R17 scenarios. Restate the rule as
+  "a sync keeps the fork's own file, its own bytes at its own name, while any version of it is undecided (its rename
+  or a later save), even where the upstream made the same name; the upstream's file there is hidden from the fork
+  while they clash". `agentfs-referee` needs no change; the slice's `lib.rs`, `crossing.rs` and `names.rs` can stay
+  as they are. Still to do in the re-run: the docs (the ledger's R17.4 amendment, git-model.md §7, MODEL.md finding
+  53 and rule 17's text, docs/trees.md), the nested line of `regression-seeds.txt` (the generator moved: run
+  `ci/regression-seeds.py --only nested`), and the gates.
+- **Process:** S1b and S3b had already stopped (their entries above), so this run had the checkout alone. Its code
+  was built and tested in a private worktree with its own target directory.
