@@ -906,6 +906,13 @@ async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
     let d = Driver::start().await;
     let mut c = d.controller();
     c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap();
+    // A record still names the claim with its directory gone (a leaving
+    // that removed its cache, then stopped before its record): known by its
+    // id alone, the claim is in use here.
+    publish_record(&d.layout, HOME_HANDLE);
+    let err = c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    records::remove_published(&d.layout, HOME_HANDLE).unwrap();
     records::store_claim(
         &d.layout,
         HOME_HANDLE,

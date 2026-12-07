@@ -1520,3 +1520,41 @@ async fn a_leaving_cut_short_mid_removal_finishes_it() {
     assert!(!n.layout.volume_dir("v").exists());
     assert!(records::load_published(&n.layout).0.is_empty());
 }
+
+/// A leaving whose cache cannot be removed (here a `state.settled` already
+/// beside the state area, so the rename that comes first fails) keeps its
+/// record and its whole state area: nothing is half removed, and the
+/// record still names the cache for the next plugin start. The record goes
+/// only after the cache.
+#[tokio::test(start_paused = true)]
+async fn a_cache_not_removed_keeps_its_leaving_record_and_state() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: "v".into(),
+            volume: "v".into(),
+            tree: TreeRef::Root,
+            target: a.clone(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
+            leaving: true,
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(n.layout.state("v").join("history.git")).unwrap();
+    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/history.git")).unwrap();
+    n.sup.reconcile().await;
+    n.fake.until("eof host v", 1).await;
+    settle().await;
+    let records = records::load_published(&n.layout).0;
+    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
+    assert!(
+        n.layout.state("v").join("history.git").exists(),
+        "the state area is kept whole"
+    );
+}

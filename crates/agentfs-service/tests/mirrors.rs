@@ -1663,6 +1663,12 @@ fn the_homes_unsettled_age_runs_from_the_first_unsettled_attempt() {
         watch.unsettled_for() >= first + Duration::from_millis(50),
         "it grows"
     );
+    staged.save("a2.txt", b"refused again\n");
+    assert!(!agentfs_replication::settles(&staged.outcome()));
+    assert!(
+        watch.unsettled_for() >= first + Duration::from_millis(50),
+        "a second unsettled attempt keeps counting from the first"
+    );
     std::fs::write(home.join("open"), b"").unwrap();
     staged.save("b.txt", b"lands\n");
     assert!(agentfs_replication::settles(&staged.outcome()));
