@@ -4,7 +4,9 @@
 //! `open` recovers the tree actor and keeps it, served, for the other adapters.
 //! Once open, it is the Volume domain's row store and queue facts too, through
 //! the [`TreeStore`] it makes over that actor (docs/trees.md, "Volume
-//! lifecycle").
+//! lifecycle"). For a remote-backed volume it is the node's cache: the
+//! [`Cache`] port, a state area laid out from its home's tips
+//! (docs/remotes.md, "Homes").
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,9 +16,11 @@ use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, QueueFacts, StateArea, StoreError, VolumeStore};
+use agentfs_contracts::replication::HomeTips;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{
-    EnsureOutcome, VolumeError, VolumeEvent, VolumeId, VolumeIdentity, VolumeState,
+    Cache, CacheFacts, EnsureOutcome, VolumeError, VolumeEvent, VolumeId, VolumeIdentity,
+    VolumeState,
 };
 use agentfs_os::file_lock::{FileLock, Mode};
 
@@ -184,5 +188,31 @@ impl QueueFacts for TreeStateArea {
 
     fn failing(&self) -> Result<Vec<TreeId>, StoreError> {
         self.store().ok_or(StoreError::Stopped)?.failing()
+    }
+}
+
+/// What a stub answers until the lay-out is built.
+const LAY_OUT_NOT_BUILT: &str = "laying a cache out from its home is not built yet";
+
+/// The cache's facts once [`StateArea::open`] served it; the lay-out builds
+/// the volume a `create` would, from the home's tips instead of an empty
+/// root (`TreeActor::lay_out_with`).
+impl Cache for TreeStateArea {
+    /// The volume row's state, and the `Agentfs-Pod-Uid` and commit of its
+    /// last `VolumeStaged` step (read from the row chain's journaled steps
+    /// past the built point, else from its built commits).
+    fn facts(&self) -> Result<CacheFacts, VolumeError> {
+        let _ = self.store().ok_or(VolumeError::Stopped)?;
+        Err(VolumeError::Unreadable(LAY_OUT_NOT_BUILT.to_owned()))
+    }
+
+    fn lay_out(
+        &mut self,
+        _identity: &VolumeIdentity,
+        _tips: &HomeTips,
+        _objects: &Path,
+        _at: &PodContext,
+    ) -> Result<VolumeIdentity, VolumeError> {
+        Err(VolumeError::HomeUnfit(LAY_OUT_NOT_BUILT.to_owned()))
     }
 }

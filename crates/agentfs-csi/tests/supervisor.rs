@@ -583,6 +583,7 @@ async fn unpublish_without_a_host_detaches_the_target() {
             read_only: false,
             pod: PodContext::default(),
             label: ClientLabel::parse("csi-x").unwrap(),
+            leaving: false,
         },
     )
     .unwrap();
@@ -614,6 +615,7 @@ async fn reconcile_drops_a_record_whose_target_is_gone() {
                 read_only: false,
                 pod: PodContext::default(),
                 label: ClientLabel::parse(&format!("csi-{}", target_key(target))).unwrap(),
+                leaving: false,
             },
         )
         .unwrap();
@@ -663,6 +665,7 @@ async fn ensure_runs_init_and_installs_the_rules() {
     let params = agentfs_csi::params::VolumeParams {
         profile: "p".into(),
         name: VolumeName::parse("apps.data.pvc-1").unwrap(),
+        home: None,
     };
     n.sup.ensure("pvc-1", &params).await.unwrap();
     let spec = n.fake.world.lock().unwrap().specs[0].clone();
@@ -1090,6 +1093,7 @@ async fn a_host_of_another_protocol_is_refused_and_not_retried() {
             read_only: false,
             pod: PodContext::default(),
             label: ClientLabel::parse("csi-x").unwrap(),
+            leaving: false,
         },
     )
     .unwrap();
@@ -1151,6 +1155,7 @@ async fn a_busy_restart_waits_for_the_lease() {
             read_only: false,
             pod: PodContext::default(),
             label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
+            leaving: false,
         },
     )
     .unwrap();

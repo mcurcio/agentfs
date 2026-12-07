@@ -10,6 +10,10 @@
 //!     csi.retained.json           the record once DeleteVolume kept the volume
 //!                                 (a fork claim's directory holds only its
 //!                                 csi.json: its fork is in its source's state)
+//!     state.fetch/                a remote-backed volume's home tips, fetched
+//!                                 at depth 1 for a lay-out, removed after it
+//!                                 (the whole directory is the node's cache,
+//!                                 removed once its home holds every change)
 //! <node-state>/                   --node-state: on the node, survives plugin restarts
 //!   published/<handle>.json       the claim's published target
 //! <profiles>/<profile>.config|.exclude|.attributes
@@ -52,6 +56,12 @@ impl Layout {
     /// The volume's tree state area, `<base>/<handle>/state`.
     pub fn state(&self, handle: &str) -> PathBuf {
         self.volume_dir(handle).join("state")
+    }
+
+    /// Where a remote-backed volume's start fetches its home's tips,
+    /// `<base>/<handle>/state.fetch`.
+    pub fn fetched(&self, handle: &str) -> PathBuf {
+        self.volume_dir(handle).join("state.fetch")
     }
 
     /// The claim record; the claim exists while it does.

@@ -499,3 +499,40 @@ fn nothing_is_attempted_before_an_offer() {
     assert_eq!(m.remote().as_str(), "origin");
     assert!(fake.pushes().is_empty());
 }
+
+/// Settled counts saves: a pushed attempt with every divergence saved
+/// settles; a refusal, an unsaved divergence, a holder, a failure or a
+/// cancel does not.
+#[test]
+fn settled_counts_saves() {
+    let diverged = |saved: bool| Divergence {
+        at: root_ref(),
+        found: commit(2),
+        saved_as: saved.then(|| prefix().diverged(CarriedRef::Root, commit(2))),
+    };
+    let pushed = |diverged: Vec<Divergence>, refused: Vec<(RemoteRef, String)>| Outcome::Pushed {
+        root_held: false,
+        diverged,
+        refused,
+    };
+    assert!(settles(&pushed(vec![], vec![])));
+    assert!(settles(&pushed(vec![diverged(true)], vec![])));
+    assert!(!settles(&pushed(vec![diverged(false)], vec![])));
+    assert!(!settles(&pushed(vec![], vec![(root_ref(), "hook".into())])));
+    assert!(!settles(&Outcome::HeldBy {
+        holder: volume_id(9)
+    }));
+    assert!(!settles(&Outcome::Cancelled));
+    assert!(!settles(&Outcome::Failed {
+        kind: PushFailureKind::Unreachable,
+        message: String::new(),
+        retry_in: Duration::ZERO,
+    }));
+    // A mirror is settled through a point only by an attempt at or past it.
+    let (mut m, _fake) = mirror(None);
+    assert!(!m.settled(BuiltPoint(1)));
+    m.offer(&carried(2, 1), Woke::Built);
+    assert!(m.settled(BuiltPoint(1)));
+    assert!(m.settled(BuiltPoint(2)));
+    assert!(!m.settled(BuiltPoint(3)));
+}

@@ -20,7 +20,9 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agentfs_contracts::name::VolumeName;
+use agentfs_contracts::name::{RemoteName, VolumeName};
+use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::volume::VolumeId;
 use rustix::process::{Pid, Signal};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -283,6 +285,82 @@ pub fn host_spec(
     }
 }
 
+/// `init_spec` for a remote-backed volume (`homeRemote`): the same
+/// arguments and `--home <remote>`, so `agentfs init` makes the volume on
+/// its home and prints `home created <id>` or `home adopted <id>`; the
+/// caller removes `<base>/<h>` after it.
+pub fn home_init_spec(
+    layout: &Layout,
+    handle: &str,
+    params: &VolumeParams,
+    home: &RemoteName,
+    plugin: &PluginIdentity,
+) -> ProcessSpec {
+    let mut spec = init_spec(layout, handle, params, plugin);
+    spec.args.extend([os("--home"), os(home.as_str())]);
+    spec
+}
+
+/// What a remote-backed volume's host is started for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeHostStart {
+    /// A workload pod's view: `--staged-for <namespace>/<pod>/<uid>`.
+    StagedFor(PodContext),
+    /// A `leaving` record's push to its end: `--leaving`.
+    Leaving,
+}
+
+/// A remote-backed volume's host: what its start needs beside the state
+/// area, from its claim record and the profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeHost {
+    pub home: RemoteName,
+    pub id: VolumeId,
+    /// `<profiles>/<profile>.config`, which a laid-out cache includes.
+    pub include: PathBuf,
+    pub start: HomeHostStart,
+}
+
+/// `host_spec` for a remote-backed volume: the same arguments and `--home
+/// <remote> --volume-id <id> --include <profile>.config`, then
+/// `--staged-for <namespace>/<pod>/<uid>` (each part empty when the CO sent
+/// none) or `--leaving`.
+pub fn home_host_spec(
+    layout: &Layout,
+    volume: &str,
+    name: &VolumeName,
+    plugin: &PluginIdentity,
+    home: &HomeHost,
+) -> ProcessSpec {
+    let mut spec = host_spec(layout, volume, name, plugin);
+    spec.args.extend([
+        os("--home"),
+        os(home.home.as_str()),
+        os("--volume-id"),
+        os(home.id.0.hyphenated().to_string()),
+        os("--include"),
+        home.include.clone().into_os_string(),
+    ]);
+    match &home.start {
+        HomeHostStart::StagedFor(pod) => {
+            let part = |label: &Option<agentfs_contracts::name::Label>| {
+                label.as_ref().map_or("", |l| l.as_str()).to_owned()
+            };
+            spec.args.extend([
+                os("--staged-for"),
+                os(format!(
+                    "{}/{}/{}",
+                    part(&pod.namespace),
+                    part(&pod.pod),
+                    part(&pod.pod_uid)
+                )),
+            ]);
+        }
+        HomeHostStart::Leaving => spec.args.push(os("--leaving")),
+    }
+    spec
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::AsyncWriteExt as _;
@@ -317,6 +395,7 @@ mod tests {
         let params = VolumeParams {
             profile: "example".into(),
             name: VolumeName::parse("apps.data.pvc-1").unwrap(),
+            home: None,
         };
         let spec = init_spec(&layout(), "pvc-1", &params, &plugin());
         assert_eq!(spec.label, "init pvc-1");
@@ -341,6 +420,50 @@ mod tests {
             "--state /b/pvc-1/state host --launcher csi --volume apps.data.pvc-1 --namespace \
              agentfs-csi --pod agentfs-csi-node-x --node n1"
         );
+    }
+
+    /// A remote-backed volume's children: `--home`, and the host's id,
+    /// include and pod (or `--leaving`).
+    #[test]
+    fn home_arguments() {
+        let name = VolumeName::parse("apps.data.pvc-1").unwrap();
+        let params = VolumeParams {
+            profile: "example".into(),
+            name: name.clone(),
+            home: None,
+        };
+        let home = RemoteName::parse("server").unwrap();
+        let init = home_init_spec(&layout(), "pvc-1", &params, &home, &plugin());
+        assert!(
+            strings(&init)
+                .join(" ")
+                .ends_with("--node n1 --home server")
+        );
+        let label = |t| Some(agentfs_contracts::name::Label::parse(t).unwrap());
+        let mut host = HomeHost {
+            home,
+            id: VolumeId(uuid::Uuid::from_u128(1)),
+            include: "/p/example.config".into(),
+            start: HomeHostStart::StagedFor(PodContext {
+                namespace: label("apps"),
+                pod: label("w-0"),
+                pod_uid: label("u-1"),
+                node: label("n1"),
+            }),
+        };
+        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host);
+        assert!(spec.control);
+        assert!(
+            strings(&spec).join(" ").ends_with(
+                "--node n1 --home server --volume-id 00000000-0000-0000-0000-000000000001 \
+                 --include /p/example.config --staged-for apps/w-0/u-1"
+            ),
+            "{:?}",
+            strings(&spec)
+        );
+        host.start = HomeHostStart::Leaving;
+        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host);
+        assert_eq!(strings(&spec).last().map(String::as_str), Some("--leaving"));
     }
 
     #[test]

@@ -384,6 +384,119 @@ pub trait Remote {
     fn owner_of(&mut self, at: &RemoteRef, tip: CommitId) -> Result<TipOwner, RemoteError>;
 }
 
+/// The counters a laid-out cache's journal continues past: the highest each
+/// carries on a home's tips (docs/remotes.md, "Homes"). Read from the tips
+/// alone, at depth 1: `events` from each tip's `Agentfs-Event`, `opens` from
+/// the root tip's `Agentfs-Open`, `forks` from the `rows/trees/fork/<n>`
+/// names, `clients` from the clients rows' ordinals. A journal record, an
+/// open, a fork and a client are each numbered by the step that made them,
+/// so one floor of record numbers covers all four; each is kept apart so a
+/// counter that stops sharing the steps keeps its own floor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Floors {
+    pub events: u64,
+    pub opens: u64,
+    pub forks: u64,
+    pub clients: u64,
+}
+
+impl Floors {
+    /// The first record number a laid-out journal may hand out: one past
+    /// the highest floor.
+    pub fn next_record(&self) -> u64 {
+        self.events
+            .max(self.opens)
+            .max(self.forks)
+            .max(self.clients)
+            .saturating_add(1)
+    }
+}
+
+/// What a home holds of one volume's prefix, read at depth 1: each carried
+/// ref's tip, the owner its root names, and the found values of the root's
+/// saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeTips {
+    /// `root`'s tip.
+    pub root: CommitId,
+    /// The volume whose commit the root tip is, by its
+    /// [`crate::volume::VOLUME_ID_TRAILER`].
+    pub owner: TipOwner,
+    /// `rows/volume`'s tip: the line's holder is whoever last moved it.
+    pub volume_row: Option<CommitId>,
+    /// Every carried ref under the prefix and its tip, root and rows
+    /// included, as the home listed them.
+    pub carried: Vec<(RemoteRef, CommitId)>,
+    /// The `<found>` of each `diverged/root/<found>`: a value another writer
+    /// put at root, over which a holder saved its own.
+    pub root_saved_over: Vec<CommitId>,
+    pub floors: Floors,
+}
+
+/// What a home shows of a volume's prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeSeen {
+    /// No ref under the prefix: the home is lost or misconfigured. A start
+    /// never creates.
+    NoPrefix,
+    Tips(HomeTips),
+}
+
+/// What [`Home::create`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Created {
+    /// Every carried ref was created, in one atomic push: the volume is new
+    /// on the home, with this id.
+    New(VolumeId),
+    /// The prefix was there already, its root this volume name's (a retried
+    /// CreateVolume, on any node): its id is the volume's, and nothing was
+    /// sent.
+    Adopted(VolumeId),
+}
+
+/// Why [`Home::create`] made nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CreateError {
+    /// The home's `git receive-pack` does not advertise `atomic`: it cannot
+    /// be a home (`receive.advertiseAtomic` false, or a server without it).
+    #[error("the remote does not advertise atomic pushes, so it cannot be a volume's home")]
+    NoAtomic,
+    /// The prefix holds refs whose root is no tree volume's (no
+    /// `Agentfs-Volume-Id`): nothing was sent.
+    #[error("the volume's prefix on the home holds refs no tree volume wrote")]
+    Unmarked,
+    #[error(transparent)]
+    Remote(#[from] RemoteError),
+}
+
+/// A remote-backed volume's home, as Replication reaches it over the
+/// transport (docs/remotes.md, "Homes"). Its [`Remote::push`] is one atomic
+/// push: every update sent with the value the home listed in the same
+/// attempt as its expected old value, and the home applies all of them or
+/// none (`git push --atomic`); a [`PushReport::Sent`] is all applied or all
+/// [`Applied::Refused`].
+pub trait Home: Remote {
+    /// The volume made on the home: when the prefix holds nothing, every
+    /// ref of `carried` created in one atomic push, each expected absent;
+    /// when the prefix's root is a tree volume's, that volume adopted with
+    /// nothing sent.
+    ///
+    /// # Errors
+    ///
+    /// [`CreateError`]: no atomic push, refs no volume wrote, or no result
+    /// reached.
+    fn create(&mut self, carried: &Carried, id: VolumeId) -> Result<Created, CreateError>;
+
+    /// Every carried ref under the prefix listed and fetched at depth 1
+    /// into the bare repository `into` (made when absent): each tip's
+    /// commit, tree and blobs, the tips named in its `shallow` file.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: no result reached, or cancelled.
+    fn fetch_tips(&mut self, into: &Path) -> Result<HomeSeen, RemoteError>;
+}
+
 /// The refs a mirror carries to every remote, as built at one point: read
 /// from the built event's values, never from the store's refs (the notes
 /// refs, which are not built values, from the store).

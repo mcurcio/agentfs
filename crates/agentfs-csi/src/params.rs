@@ -12,6 +12,7 @@
 //! | `volumeName` | the agentfs volume name, a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}`; default [`DEFAULT_TEMPLATE`] (with the provisioner's `--extra-create-metadata`), else the PV name. In a static PV's attributes, a literal name |
 //! | `onDelete` | `retain` only: DeleteVolume keeps the volume |
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
+//! | `homeRemote` | a remote-backed volume ([`HomeParams`]): the remote of the profile that is its home; its claims are ReadWriteOncePod only. The volume context carries it back with the volume's id, `volumeId` |
 //!
 //! `startFrom`, `workloadMounts` and `onDelete: delete` are refused: they
 //! are not built on tree volumes. Keys under `csi.storage.k8s.io/` (the
@@ -25,9 +26,10 @@
 
 use std::collections::HashMap;
 
-use agentfs_contracts::name::{Label, VolumeName};
+use agentfs_contracts::name::{Label, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::trees::{ForkSettings, Landing};
+use agentfs_contracts::volume::VolumeId;
 
 /// The provisioner's metadata keys (`--extra-create-metadata`).
 pub const PVC_NAME: &str = "csi.storage.k8s.io/pvc/name";
@@ -40,6 +42,17 @@ pub const POD_NAMESPACE: &str = "csi.storage.k8s.io/pod.namespace";
 pub const POD_UID: &str = "csi.storage.k8s.io/pod.uid";
 /// Set by the kubelet for inline (ephemeral) volumes, which are refused.
 pub const EPHEMERAL: &str = "csi.storage.k8s.io/ephemeral";
+
+/// The class parameter, and volume context key, naming a remote-backed
+/// volume's home.
+pub const HOME_REMOTE: &str = "homeRemote";
+/// The volume context key carrying a remote-backed volume's id.
+pub const VOLUME_ID: &str = "volumeId";
+
+/// What a remote-backed claim of an access mode other than ReadWriteOncePod
+/// is told.
+pub const HOME_NEEDS_RWOP: &str = "a remote-backed volume (homeRemote) is used by one pod at a \
+    time: its claims must be ReadWriteOncePod";
 
 /// The prefix of keys the CO adds on its own.
 const CO_PREFIX: &str = "csi.storage.k8s.io/";
@@ -76,10 +89,22 @@ pub enum ParamError {
          ending with a letter or digit, at most 63 characters"
     )]
     BadProfile(String),
-    #[error("unknown StorageClass parameter {0:?} (known: profile, volumeName, onDelete, fork)")]
+    #[error(
+        "unknown StorageClass parameter {0:?} (known: profile, volumeName, onDelete, fork, homeRemote)"
+    )]
     UnknownKey(String),
-    #[error("unknown volume attribute {0:?} (known: profile, volumeName (or volume), onDelete)")]
+    #[error(
+        "unknown volume attribute {0:?} (known: profile, volumeName (or volume), onDelete, homeRemote, volumeId)"
+    )]
     UnknownAttribute(String),
+    #[error("homeRemote {0:?} is not a valid remote name")]
+    BadHomeRemote(String),
+    #[error("volumeId {0:?} is not a volume id (a hyphenated UUID)")]
+    BadVolumeId(String),
+    /// A static PV's attributes with `homeRemote` and no `volumeId`, or the
+    /// other way round.
+    #[error("homeRemote and volumeId go together: a remote-backed volume is named by both")]
+    HomeWithoutId,
     #[error("the volume attributes name two volumes, {a:?} and {b:?} (volume and volumeName)")]
     ConflictingNames { a: String, b: String },
     #[error(
@@ -134,6 +159,18 @@ pub enum ParamError {
 pub struct VolumeParams {
     pub profile: String,
     pub name: VolumeName,
+    /// A remote-backed volume's home; none for a node-homed one.
+    pub home: Option<HomeParams>,
+}
+
+/// A remote-backed volume's home (`homeRemote`, docs/csi.md): the remote of
+/// the profile its history lives on, and its id once CreateVolume made it
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeParams {
+    pub remote: RemoteName,
+    /// None in a class's parameters; the volume context always carries it.
+    pub id: Option<VolumeId>,
 }
 
 /// `onDelete`: only `retain` is built.
@@ -154,6 +191,7 @@ impl VolumeParams {
     ) -> Result<Self, ParamError> {
         let mut profile = None;
         let mut template = None;
+        let mut home = None;
         // Refusals in a fixed order, so a class with several gets the same
         // answer every time.
         let mut keys: Vec<&String> = parameters.keys().collect();
@@ -166,6 +204,7 @@ impl VolumeParams {
                 "onDelete" => on_delete(value)?,
                 "startFrom" => return Err(ParamError::StartFromNotBuilt),
                 "workloadMounts" => return Err(ParamError::WorkloadMountsNotBuilt),
+                HOME_REMOTE => home = Some(remote_name(value)?),
                 "fork" if value == "false" => {}
                 "fork" if value == "true" => return Err(ParamError::ForkClass),
                 "fork" => return Err(ParamError::BadFork(value.clone())),
@@ -179,7 +218,12 @@ impl VolumeParams {
         let profile = profile.ok_or(ParamError::MissingProfile)?;
         validate_profile(&profile)?;
         let name = unique_volume_name(pv_name, template, parameters)?;
-        Ok(Self { profile, name })
+        let home = home.map(|remote| HomeParams { remote, id: None });
+        Ok(Self {
+            profile,
+            name,
+            home,
+        })
     }
 
     /// From a static PV's `volumeAttributes`: `profile` (required),
@@ -193,6 +237,8 @@ impl VolumeParams {
     ) -> Result<Self, ParamError> {
         let mut profile = None;
         let mut names: Vec<&str> = Vec::new();
+        let mut remote = None;
+        let mut id = None;
         let mut keys: Vec<&String> = attributes.keys().collect();
         keys.sort();
         for key in keys {
@@ -201,6 +247,8 @@ impl VolumeParams {
                 "profile" => profile = Some(value.clone()),
                 "volume" | "volumeName" => names.push(value),
                 "onDelete" => on_delete(value)?,
+                HOME_REMOTE => remote = Some(remote_name(value)?),
+                VOLUME_ID => id = Some(volume_id(value)?),
                 k if CO_CONTEXT_PREFIXES.iter().any(|p| k.starts_with(p)) => {}
                 other => return Err(ParamError::UnknownAttribute(other.to_owned())),
             }
@@ -222,17 +270,37 @@ impl VolumeParams {
             template: "volumeName".into(),
             value: name.to_owned(),
         })?;
-        Ok(Self { profile, name })
+        let home = match (remote, id) {
+            (None, None) => None,
+            (Some(remote), Some(id)) => Some(HomeParams {
+                remote,
+                id: Some(id),
+            }),
+            _ => return Err(ParamError::HomeWithoutId),
+        };
+        Ok(Self {
+            profile,
+            name,
+            home,
+        })
     }
 
     /// The volume context CreateVolume returns, which every node call
-    /// carries back: `profile` and `volume`. It reads back with
+    /// carries back: `profile` and `volume`, and a remote-backed volume's
+    /// `homeRemote` and `volumeId`. It reads back with
     /// [`VolumeParams::from_static`].
     pub fn to_context(&self) -> HashMap<String, String> {
-        HashMap::from([
+        let mut context = HashMap::from([
             ("profile".to_owned(), self.profile.clone()),
             ("volume".to_owned(), self.name.as_str().to_owned()),
-        ])
+        ]);
+        if let Some(home) = &self.home {
+            context.insert(HOME_REMOTE.to_owned(), home.remote.as_str().to_owned());
+            if let Some(id) = home.id {
+                context.insert(VOLUME_ID.to_owned(), id.0.hyphenated().to_string());
+            }
+        }
+        context
     }
 }
 
@@ -274,7 +342,9 @@ impl ForkClass {
                 },
                 "remotes" => return Err(ParamError::UnlinkedNotBuilt),
                 k @ ("profile" | "volumeName" | "onDelete" | "startFrom" | "branch"
-                | "workloadMounts") => return Err(ParamError::NotForkKey(k.to_owned())),
+                | "workloadMounts" | HOME_REMOTE) => {
+                    return Err(ParamError::NotForkKey(k.to_owned()));
+                }
                 k if k.starts_with(CO_PREFIX) => {}
                 other => return Err(ParamError::UnknownForkKey(other.to_owned())),
             }
@@ -283,6 +353,18 @@ impl ForkClass {
             settings: ForkSettings { landing },
         })
     }
+}
+
+/// A `homeRemote` value: a remote name.
+fn remote_name(value: &str) -> Result<RemoteName, ParamError> {
+    RemoteName::parse(value).map_err(|_| ParamError::BadHomeRemote(value.to_owned()))
+}
+
+/// A `volumeId` value: a hyphenated UUID.
+fn volume_id(value: &str) -> Result<VolumeId, ParamError> {
+    uuid::Uuid::try_parse(value)
+        .map(VolumeId)
+        .map_err(|_| ParamError::BadVolumeId(value.to_owned()))
 }
 
 /// Whether the StorageClass is a fork class (`fork: "true"`).
@@ -438,7 +520,8 @@ mod tests {
             p,
             VolumeParams {
                 profile: "p".into(),
-                name: name("apps.data.pvc-1")
+                name: name("apps.data.pvc-1"),
+                home: None,
             }
         );
         // Without the metadata the PV name is the volume name.
@@ -495,7 +578,7 @@ mod tests {
         assert_eq!(
             refused(&[("branch", "main")]),
             "unknown StorageClass parameter \"branch\" (known: profile, volumeName, onDelete, \
-             fork)"
+             fork, homeRemote)"
         );
         assert_eq!(
             refused(&[("link", "linked")]),
@@ -693,5 +776,52 @@ mod tests {
         assert!(!is_ephemeral(&ctx));
         assert!(is_ephemeral(&map(&[(EPHEMERAL, "true")])));
         assert!(!is_ephemeral(&map(&[(EPHEMERAL, "false")])));
+    }
+
+    /// `homeRemote` makes a remote-backed class; its volume context carries
+    /// the home and the id back, and a static PV needs both. A fork class
+    /// takes its source's.
+    #[test]
+    fn a_home_remote_and_its_id() {
+        let p = VolumeParams::from_create(
+            "pvc-1",
+            &with_meta(&[("profile", "p"), (HOME_REMOTE, "server")]),
+        )
+        .unwrap();
+        let home = p.home.clone().unwrap();
+        assert_eq!(home.remote.as_str(), "server");
+        assert_eq!(home.id, None);
+        assert_eq!(
+            VolumeParams::from_create("pvc-1", &map(&[("profile", "p"), (HOME_REMOTE, "a b")])),
+            Err(ParamError::BadHomeRemote("a b".into()))
+        );
+        let id = VolumeId(uuid::Uuid::from_u128(7));
+        let made = VolumeParams {
+            home: Some(HomeParams {
+                id: Some(id),
+                ..home
+            }),
+            ..p
+        };
+        let context = made.to_context();
+        assert_eq!(context[HOME_REMOTE], "server");
+        assert_eq!(context[VOLUME_ID], "00000000-0000-0000-0000-000000000007");
+        assert_eq!(VolumeParams::from_static("pvc-1", &context), Ok(made));
+        let mut no_id = context.clone();
+        no_id.remove(VOLUME_ID);
+        assert_eq!(
+            VolumeParams::from_static("pvc-1", &no_id),
+            Err(ParamError::HomeWithoutId)
+        );
+        let mut bad = context;
+        bad.insert(VOLUME_ID.into(), "x".into());
+        assert_eq!(
+            VolumeParams::from_static("pvc-1", &bad),
+            Err(ParamError::BadVolumeId("x".into()))
+        );
+        assert_eq!(
+            ForkClass::from_create(&map(&[("fork", "true"), (HOME_REMOTE, "server")])),
+            Err(ParamError::NotForkKey(HOME_REMOTE.into()))
+        );
     }
 }

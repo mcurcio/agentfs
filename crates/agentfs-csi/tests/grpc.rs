@@ -370,7 +370,10 @@ async fn create_volume_refuses_what_it_does_not_support() {
     cases.push((
         "unknown parameter",
         create_req("v", &[("profile", "p"), ("x", "y")]),
-        Some("unknown StorageClass parameter \"x\" (known: profile, volumeName, onDelete, fork)"),
+        Some(
+            "unknown StorageClass parameter \"x\" (known: profile, volumeName, onDelete, fork, \
+             homeRemote)",
+        ),
     ));
     cases.push((
         "a name without {pvName}",

@@ -3,11 +3,14 @@
 //! [`ServiceError::Volume`] with `VolumeError::Busy`, from every call, as
 //! every call opens through the engine's state area.
 
+use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
+use agentfs_contracts::replication::CreateError;
 use agentfs_contracts::trees::TreeError;
-use agentfs_contracts::volume::VolumeError;
+use agentfs_contracts::volume::{StartBlocked, StartDecision, VolumeError};
 use agentfs_engine::inbox::InboxError;
 use agentfs_engine::operator_settings::SettingsError;
+use agentfs_transport::home::HomeBindError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -39,4 +42,23 @@ pub enum ServiceError {
     /// [`crate::Domains::stage`] could not start the take worker's thread.
     #[error("starting the take worker's thread: {0}")]
     TakeThread(#[source] std::io::Error),
+    /// A remote-backed volume's home is no remote the operator settings
+    /// mirror (absent, or left out).
+    #[error("the home {0} is no remote the volume's settings mirror")]
+    NoHome(RemoteName),
+    /// The home cannot be bound (an SSH home, no `git` program, ...).
+    #[error(transparent)]
+    HomeBind(#[from] HomeBindError),
+    /// [`crate::init_on_home`]: the volume not made on its home.
+    #[error("making the volume on its home: {0}")]
+    HomeCreate(#[from] CreateError),
+    /// [`crate::Domains::start_from_home`] waits: nothing served or written.
+    #[error("the start waits: {0:?}")]
+    StartWaits(StartBlocked),
+    /// A start decision a later slice builds.
+    #[error("the start decided {0:?}, which is not built")]
+    StartNotBuilt(StartDecision),
+    /// A part of remote-backed volumes not built yet.
+    #[error("remote-backed volumes: {0} is not built yet")]
+    HomeNotBuilt(&'static str),
 }

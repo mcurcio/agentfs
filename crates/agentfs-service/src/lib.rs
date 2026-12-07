@@ -11,13 +11,17 @@
 //! capabilities. It wires domains to adapters; the domains decide. From M6,
 //! integrators' changes: a restore at the root's head, a revert or a patch
 //! as a keyed fork made at its base ([`Integrated`]), and the patch queue's
-//! run ([`QueueRun`]).
+//! run ([`QueueRun`]). A remote-backed volume is made on its home
+//! ([`init_on_home`]), started from its node's cache or its home's tips
+//! ([`Domains::start_from_home`]) and stopped once its home holds every
+//! recorded change ([`Domains::stop_settled`]).
 //!
 //! See docs/library/service.md.
 
 mod domains;
 mod error;
 mod events;
+mod home;
 mod integrate;
 mod launch;
 mod mirrors;
@@ -28,6 +32,7 @@ mod takes;
 
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
+pub use self::home::{HomeStart, home_spec, init_on_home};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
 pub use self::launch::{Launcher, end_fork, init};
 pub use self::mirrors::{CredentialUnderView, MirrorStatus, credentials_under};

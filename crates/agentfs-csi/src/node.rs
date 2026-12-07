@@ -107,6 +107,9 @@ impl NodeService {
         if let Some(record) = records::load_claim(layout, handle)? {
             return match record.claim {
                 ClaimKind::Volume { .. } => Ok((handle.to_owned(), TreeRef::Root)),
+                ClaimKind::Remote { .. } => Err(Error::FailedPrecondition(
+                    crate::controller::HOME_NOT_BUILT.into(),
+                )),
                 // A fork claim's view: its fork, on its source volume's host.
                 ClaimKind::Fork { source } => {
                     let key = ForkKey::parse(handle).map_err(|e| Error::Internal(e.to_string()))?;
@@ -123,6 +126,11 @@ impl NodeService {
         };
         let params = VolumeParams::from_static(handle, volume_context)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        if params.home.is_some() {
+            return Err(Error::FailedPrecondition(
+                crate::controller::HOME_NOT_BUILT.into(),
+            ));
+        }
         if identity.name != params.name {
             return Err(Error::AlreadyExists(format!(
                 "volume {handle} holds agentfs volume {}, not {}",

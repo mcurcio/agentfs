@@ -51,6 +51,13 @@ const EXIT_USAGE: u8 = 2;
 /// once it has exited.
 const EXIT_LEFT_OPEN: u8 = 3;
 
+/// Exit status of a remote-backed volume's start that waits
+/// (`ServiceError::StartWaits`: its home unreachable, lost, another
+/// volume's or diverged): nothing served or written; the launcher asks
+/// again (EX_UNAVAILABLE).
+#[expect(dead_code, reason = "slice 1's start from a home answers it")]
+pub const EXIT_HOME_WAITS: u8 = 69;
+
 /// What `host --launcher integrator` says: that launcher is agentfs's own.
 const RESERVED: &str = "--launcher integrator is reserved: it is the launcher of agentfs's own \
      restores, reverts and patches; give the host another launcher id";
@@ -72,6 +79,34 @@ pub struct HostArgs {
     /// views open (exit 3) makes no last push.
     #[arg(long, default_value = "5s", value_parser = agentfs_contracts::units::duration_arg)]
     pub push_grace: std::time::Duration,
+    /// A remote-backed volume: the remote of its settings (`--include`)
+    /// that is its home. The state area is then the node's cache: served
+    /// when it is staged for `--staged-for`'s pod, else laid out from the
+    /// home's tips; a stop pushes until the home holds every recorded
+    /// change, with no deadline.
+    #[arg(long, value_name = "REMOTE", requires = "volume_id")]
+    pub home: Option<String>,
+    /// With `--home`: the volume's id, as its claim carries it.
+    #[arg(long, value_name = "UUID", requires = "home")]
+    pub volume_id: Option<String>,
+    /// With `--home`: an operator settings file a laid-out cache includes
+    /// (an absolute path); repeatable, as `init --include`.
+    #[arg(long = "include", value_name = "FILE", requires = "home")]
+    pub includes: Vec<PathBuf>,
+    /// With `--home`: the workload pod the volume is staged for,
+    /// `NAMESPACE/POD/UID`; its `VolumeStaged` carries it.
+    #[arg(
+        long,
+        value_name = "NAMESPACE/POD/UID",
+        requires = "home",
+        conflicts_with = "leaving"
+    )]
+    pub staged_for: Option<String>,
+    /// With `--home`: a cache whose planned stop has not settled, served
+    /// with no view only to push until the home holds every recorded
+    /// change.
+    #[arg(long, requires = "home")]
+    pub leaving: bool,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -122,6 +157,13 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
         );
         return Ok(ExitCode::from(EXIT_USAGE));
     };
+    if let Some(home) = &args.home {
+        eprintln!(
+            "error: --home {home}: remote-backed volumes are not built yet \
+             (docs/target-architecture/future/remote-backed-volumes.md)"
+        );
+        return Ok(ExitCode::FAILURE);
+    }
     let at = context(&args.pod)?;
     let launcher = LauncherId::parse(&args.launcher).context("reading --launcher")?;
     let volume = match found(state)? {

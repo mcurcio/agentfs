@@ -939,6 +939,7 @@ impl Supervisor {
             read_only: view.read_only,
             pod: view.pod.clone(),
             label,
+            leaving: false,
         };
         match client.call(Request::Open(view_request(&record))).await {
             Ok(Reply::Opened { stacked, .. }) => {

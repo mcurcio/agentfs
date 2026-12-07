@@ -38,6 +38,7 @@ use tonic::{Request, Response, Status};
 use crate::csi::v1::controller_server::Controller;
 use crate::csi::v1::controller_service_capability::{self, rpc};
 use crate::csi::v1::validate_volume_capabilities_response::Confirmed;
+use crate::csi::v1::volume_capability::access_mode::Mode;
 use crate::csi::v1::volume_content_source;
 use crate::csi::v1::{
     ControllerGetCapabilitiesRequest, ControllerGetCapabilitiesResponse,
@@ -160,6 +161,14 @@ fn check_accessible(req: &CreateVolumeRequest, node_id: &str) -> Result<(), Erro
     )))
 }
 
+/// What a fork claim of a remote-backed source is told: a fork claim pins
+/// its pod to its source's node, and a live fork view would hold the
+/// source's planned stop.
+pub const FORK_OF_REMOTE: &str = "forks of remote-backed volumes are not built";
+
+/// What a remote-backed class's CreateVolume answers until its slice lands.
+pub const HOME_NOT_BUILT: &str = "remote-backed volumes (homeRemote) are not built yet";
+
 /// What a fork class without a `dataSource` is told.
 pub const FORK_NEEDS_SOURCE: &str = "a fork class needs a dataSource claim";
 
@@ -213,6 +222,9 @@ impl ControllerService {
         let invalid = |e: ParamError| Error::InvalidArgument(e.to_string());
         let params = VolumeParams::from_create(handle, &req.parameters).map_err(invalid)?;
         let capacity_bytes = capacity(req)?;
+        if params.home.is_some() {
+            return self.create_on_home(req, &params, capacity_bytes).await;
+        }
         volume::profile_config(layout, &params.profile)?;
         check_accessible(req, node_id)?;
         let claim = ClaimKind::Volume {
@@ -252,6 +264,30 @@ impl ControllerService {
         Ok(response(capacity_bytes))
     }
 
+    /// CreateVolume of a remote-backed class (`homeRemote`): only
+    /// ReadWriteOncePod (`FAILED_PRECONDITION`, [`crate::params::HOME_NEEDS_RWOP`]);
+    /// `agentfs init --home` on this node (the volume made, or adopted, on
+    /// its home, whose prefix is the create's record), its state removed;
+    /// answered with the volume's id in the context and no topology. An
+    /// unreachable home, or one that does not advertise `atomic`, is
+    /// `FAILED_PRECONDITION`.
+    async fn create_on_home(
+        &self,
+        req: &CreateVolumeRequest,
+        params: &VolumeParams,
+        capacity_bytes: i64,
+    ) -> Result<CreateVolumeResponse, Error> {
+        for cap in &req.volume_capabilities {
+            if volume::check_capability(cap)? != Mode::SingleNodeSingleWriter {
+                return Err(Error::FailedPrecondition(
+                    crate::params::HOME_NEEDS_RWOP.into(),
+                ));
+            }
+        }
+        let _ = (params, capacity_bytes);
+        Err(Error::FailedPrecondition(HOME_NOT_BUILT.into()))
+    }
+
     /// CreateVolume of a fork class with the source claim `source`: a keyed
     /// fork of the source's tree under the claim's handle, made on the
     /// source volume's host.
@@ -282,6 +318,9 @@ impl ControllerService {
         let (volume, upstream) = match source_record.claim {
             ClaimKind::Volume { .. } => (source.to_owned(), TreeRef::Root),
             ClaimKind::Fork { source: dir } => (dir, TreeRef::Fork(fork_key(source)?)),
+            ClaimKind::Remote { .. } => {
+                return Err(Error::InvalidArgument(FORK_OF_REMOTE.into()));
+            }
         };
         let key = fork_key(handle)?;
         let claim = ClaimKind::Fork {
@@ -356,6 +395,14 @@ impl ControllerService {
                     _ => {}
                 }
                 eprintln!("ended fork of claim {handle} in volume {source}");
+                Ok(())
+            }
+            // Kept on its home: nothing on a node is the volume.
+            ClaimKind::Remote { home, .. } => {
+                if let Some(published) = self.supervisor.in_use(handle).await {
+                    return Err(in_use(handle, &published));
+                }
+                eprintln!("kept volume {handle} on {home}");
                 Ok(())
             }
             ClaimKind::Volume { .. } => {

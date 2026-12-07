@@ -198,6 +198,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `lib.rs` | Crate root: the Volume domain's overview |
 | `ensure.rs` | `ensure`'s one decision from what the state area holds |
 | `release.rs` | The release verdict, pure: every blocker, and the `Cleared` proof only `decide` builds |
+| `start.rs` | A remote-backed volume's start, pure: `decide_start` from the node's cache and, when it asks (`AskHome`), the home's tips (`HomeRead`) |
 | `service.rs` | The Volume domain over its ports: ensure, stage, unstage and the Stop drain |
 
 ### `agentfs-clients`
@@ -226,7 +227,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: the Replication domain's overview |
-| `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for, an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, and the stop's last attempt |
+| `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for, an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, the stop's last attempt, and whether an outcome settles a home (`settles`, `Mirror::settled`) |
 
 ### `agentfs-transport`
 
@@ -234,6 +235,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: the module list and the process's git setup for remotes (`init`: libgit2's, then the SSH transport's registration, once) |
 | `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer, each connection authenticated by `remote_auth.rs` through the remote's proxy; on a local remote, the stale ref locks under a volume's prefix removed (`clear_stale_locks`); `check`, the one verdict on whether a configured remote can be bound (no secret in its URL, then `connection.rs`) |
+| `home.rs` | `HomeRemote`, the `Home` port over the `git` program: each push one `git push --atomic` with every ref leased at the value listed in the same attempt after its claim holds, the create with every ref expected absent (`NoAtomic` for a home that does not advertise it), the tips fetched at depth 1; SSH homes refused (`HomeBindError`) |
 | `connection.rs` | The transport's rules for one remote, their one home: an SSH remote's known_hosts, key or agent and no password or token, and no SSH key on any other remote (`ConnectionError`), checked for both engines |
 | `remote_auth.rs` | Credentials and host-key checks for one remote, shared by the recording engine's push and patch fetch and by `GitRemote`, and the scope that hands an SSH remote to the transport |
 | `git_remote/fetch.rs` | A tree volume's inbox fetched (`GitRemote::fetch_inbox`): the refs under a volume's prefix's `inbox/` into its inbox repository, each updated patch named (`FetchedInbox`): the remote's refs listed first (a name that is no patch number is never fetched), the objects downloaded, then every ref set in one transaction, on its own thread within the timeout, so a failed fetch leaves every local ref as it was |
@@ -400,6 +402,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `integrate.rs` | An integrator's change written and judged: a keyed fork made at its base, its Apply step by the integrator's client (one left by a kill rebound), the root's takes run on the caller's thread until none can land now (`take_until_quiet`, `TakeFailing`), its outcome read from history (`Integrated`), and what a kill left finished from the keys alone (`finish_integrations`) |
 | `recover.rs` | Restore and revert on a stopped volume: a commit resolved, a restore's plan written at the root's head (`Restored`), a revert integrated on its keyed fork (`revert_key`) |
 | `patches.rs` | The queue at mount: the inbox fetched, each patch decided by `agentfs-patches`'s run, taken through `integrate`, and its verdict on the row (`QueueRun`); `queue_status`, the row and counts read with no lock |
+| `home.rs` | A remote-backed volume composed: `init_on_home` (the volume made, or adopted, on its home), `Domains::start_from_home` (Volume's `decide_start` asked of the cache and the home's tips, then the cache served or laid out), `Domains::stop_settled` (the stop's push until the home settles, no deadline), `home_spec` and `HomeStart` |
 
 ### `agentfs`
 

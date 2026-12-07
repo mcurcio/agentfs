@@ -1,5 +1,5 @@
-//! The Volume domain over its ports: `ensure` (slice S1), `stage`, `unstage`
-//! and the Stop drain (slice S6; docs/trees.md, "Volume lifecycle"). Its
+//! The Volume domain over its ports: `ensure` (slice S1), `stage` (and
+//! `stage_for` a workload pod), `unstage` and the Stop drain (slice S6; docs/trees.md, "Volume lifecycle"). Its
 //! invariants' labels (VO1 to VO6) are docs/library/domains.md's.
 
 use agentfs_contracts::audit::Principal;
@@ -162,11 +162,21 @@ where
 
     /// A crash while staged leaves it staged: nothing is written.
     fn stage(&mut self, at: &PodContext, by: &LaunchCap) -> Result<VolumeState, VolumeError> {
+        self.stage_for(at, at, by)
+    }
+
+    /// The launcher's row steps carry `pod` from here on.
+    fn stage_for(
+        &mut self,
+        at: &PodContext,
+        pod: &PodContext,
+        by: &LaunchCap,
+    ) -> Result<VolumeState, VolumeError> {
         if by.may() != LaunchScope::Root {
             return Err(VolumeError::NotPermitted);
         }
         self.area.open(at)?;
-        self.served_at = at.clone();
+        self.served_at = pod.clone();
         match self.state()? {
             VolumeState::Staged => Ok(VolumeState::Staged),
             VolumeState::Released(_) | VolumeState::Draining(_) => self.record(
@@ -537,6 +547,42 @@ mod tests {
         volume.stage(&pod, &root).unwrap();
         volume.unstage(&root).unwrap();
         assert_eq!(volume.area.ats, [Some(pod.clone()), Some(pod), None]);
+    }
+
+    /// `stage_for` a workload pod: the launcher's steps carry the pod, not
+    /// the history service's context.
+    #[test]
+    fn a_stage_for_a_pod_carries_the_pods_context() {
+        let mut volume = service(Area::default());
+        let root = cap(LaunchScope::Root);
+        let label = |text| Some(agentfs_contracts::name::Label::parse(text).unwrap());
+        let service_at = PodContext {
+            pod: label("plugin"),
+            ..PodContext::default()
+        };
+        let workload = PodContext {
+            pod: label("w-0"),
+            pod_uid: label("u-1"),
+            ..PodContext::default()
+        };
+        volume.ensure(spec("t"), &service_at, &root).unwrap();
+        assert_eq!(
+            volume.stage_for(&service_at, &workload, &root),
+            Ok(VolumeState::Staged)
+        );
+        volume.unstage(&root).unwrap();
+        assert_eq!(
+            volume.area.ats,
+            [Some(workload.clone()), Some(workload), None]
+        );
+        assert_eq!(
+            service(Area::default()).stage_for(
+                &service_at,
+                &PodContext::default(),
+                &cap(LaunchScope::ForksItCreates)
+            ),
+            Err(VolumeError::NotPermitted)
+        );
     }
 
     /// docs/trees.md, "Volume lifecycle": `stage` during a Stop drain cancels it, `Staged` again

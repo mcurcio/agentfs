@@ -15,8 +15,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use agentfs_contracts::host::TreeRef;
-use agentfs_contracts::name::{ClientLabel, VolumeName};
+use agentfs_contracts::name::{ClientLabel, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::volume::VolumeId;
 
 use crate::error::Error;
 use crate::layout::Layout;
@@ -33,6 +34,16 @@ pub enum ClaimKind {
     /// A fork in `source`'s volume under the key `<handle>` (the fork-claim
     /// slice builds it).
     Fork { source: String },
+    /// A remote-backed volume's cache in `<base>/<handle>/state`, written by
+    /// NodePublish before its host starts and removed with the directory
+    /// once the home holds every change the cache recorded: the claim
+    /// itself lives on its home, never on a node.
+    Remote {
+        name: VolumeName,
+        profile: String,
+        home: RemoteName,
+        id: VolumeId,
+    },
 }
 
 /// `<base>/<handle>/csi.json`.
@@ -59,6 +70,13 @@ pub struct PublishedRecord {
     pub read_only: bool,
     pub pod: PodContext,
     pub label: ClientLabel,
+    /// A remote-backed volume's planned stop has begun: its view is closed
+    /// and its host pushes until the home holds every recorded change. Every
+    /// NodeUnpublish of the claim answers `ABORTED` until then, and a
+    /// restarted plugin starts a host with no view to finish the push; then
+    /// the record and the cache are removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaving: bool,
 }
 
 /// Reads a record; `None` if there is none.
@@ -100,7 +118,9 @@ pub fn load_volume_claim(
         None => load::<ClaimRecord>(&layout.retained_json(volume))?,
     };
     Ok(match record.map(|r| r.claim) {
-        Some(ClaimKind::Volume { name, profile }) => Some((name, profile)),
+        Some(ClaimKind::Volume { name, profile } | ClaimKind::Remote { name, profile, .. }) => {
+            Some((name, profile))
+        }
         Some(ClaimKind::Fork { .. }) | None => None,
     })
 }
@@ -257,6 +277,7 @@ mod tests {
                 node: Some(Label::parse("n1").unwrap()),
             },
             label: ClientLabel::parse("csi-0123456789abcdef").unwrap(),
+            leaving: false,
         };
         let b = record("b", TreeRef::Fork(ForkKey::parse("b").unwrap()));
         let a = record("a", TreeRef::Root);

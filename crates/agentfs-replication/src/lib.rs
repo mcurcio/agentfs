@@ -10,4 +10,4 @@ extern crate alloc;
 
 mod mirror;
 
-pub use mirror::{Mirror, Offered, Wait, Woke};
+pub use mirror::{Mirror, Offered, Wait, Woke, settles};

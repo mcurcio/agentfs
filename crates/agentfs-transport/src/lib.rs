@@ -3,7 +3,8 @@
 //! keys bound to each remote, and the fast-forward claim judged in each
 //! push's own connection. [`git_remote::GitRemote`] implements Replication's
 //! `Remote` port (`agentfs_contracts::replication::Remote`) for the tree
-//! engine's mirrors; the recording engine (`agentfs-core`) pushes, fetches
+//! engine's mirrors, and [`home::HomeRemote`] its `Home` port for a
+//! remote-backed volume's home, through the `git` program's atomic push; the recording engine (`agentfs-core`) pushes, fetches
 //! and authenticates through the same code until it is deleted.
 //!
 //! [`connection::check`] holds the rules one remote's URL, credential files
@@ -14,6 +15,7 @@ pub mod connection;
 pub mod credentials;
 pub mod failure;
 pub mod git_remote;
+pub mod home;
 pub mod known_hosts;
 pub mod proxy;
 pub mod remote_auth;

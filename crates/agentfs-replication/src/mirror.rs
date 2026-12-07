@@ -373,6 +373,14 @@ impl<R: Remote> Mirror<R> {
         Ok(holders.first().map(|(_, holder)| *holder))
     }
 
+    /// Whether the remote is settled through `through`: the last attempt
+    /// carried a built point at or past it and [`settles`].
+    pub fn settled(&self, through: BuiltPoint) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|last| last.at >= through && settles(&last.outcome))
+    }
+
     /// The last attempt's result; none before the first.
     pub fn last(&self) -> Option<&PushSettled> {
         self.last.as_ref()
@@ -386,6 +394,19 @@ impl<R: Remote> Mirror<R> {
     /// The remote this mirror publishes to.
     pub fn remote(&self) -> &RemoteName {
         &self.remote_name
+    }
+}
+
+/// Whether an attempt's outcome leaves the remote holding every carried
+/// ref's value, at its own name or as its diverged save (docs/remotes.md,
+/// "Homes"): pushed, nothing refused, and every divergence saved. A ref that
+/// stays diverged never holds a stop; a holder, a failure or a cancel does.
+pub fn settles(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Pushed {
+            diverged, refused, ..
+        } => refused.is_empty() && diverged.iter().all(|d| d.saved_as.is_some()),
+        Outcome::HeldBy { .. } | Outcome::Failed { .. } | Outcome::Cancelled => false,
     }
 }
 

@@ -173,6 +173,14 @@ pub struct InitArgs {
     /// only when the volume is created.
     #[arg(long, env = "AGENTFS_OWNER", value_name = "UID:GID")]
     pub owner: Option<FileOwner>,
+    /// Make a remote-backed volume on this remote of the included settings,
+    /// its home: created here, its Root commit and rows pushed in one atomic
+    /// push, every ref expected absent; a prefix there of a volume of the
+    /// same name is adopted. Prints `home created <id>` or `home adopted
+    /// <id>`. The state area is the caller's to remove: the home is the
+    /// create's record.
+    #[arg(long, value_name = "REMOTE")]
+    pub home: Option<String>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -370,6 +378,12 @@ struct ForkView {
 ///
 /// A failed recovery or write.
 pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
+    if let Some(home) = &args.home {
+        eprintln!(
+            "error: --home {home}: remote-backed volumes are not built yet (nothing was written)"
+        );
+        return Ok(ExitCode::FAILURE);
+    }
     let at = context(&args.pod)?;
     for include in &args.includes {
         if !include.is_absolute() {
