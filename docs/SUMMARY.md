@@ -100,4 +100,5 @@
   - [Checkpoints and patch notices](target-architecture/future/integrator-hooks.md)
   - [Recording without a mount](target-architecture/future/recording-without-a-mount.md)
   - [State on NFS](target-architecture/future/state-on-nfs.md)
+  - [Remote-backed volumes](target-architecture/future/remote-backed-volumes.md)
   - [Crate split](target-architecture/future/crate-split.md)
