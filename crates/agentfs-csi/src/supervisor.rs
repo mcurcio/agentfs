@@ -47,13 +47,17 @@
 //!   closes the view, keeps the record as `leaving` and answers `ABORTED`;
 //!   the leaving, a task of its own, stops the host (started with
 //!   `--leaving` when none runs), which pushes until the home holds every
-//!   recorded change and exits 0, then removes the record and the volume
-//!   directory. A host that stops short is started again after a backoff.
+//!   recorded change and exits 0, then removes the volume directory (its
+//!   state area renamed `state.settled` first, so a crash mid-removal never
+//!   leaves a half cache to serve) and then the record. A host that stops
+//!   short is started again after a backoff.
 //! - **Reconcile**, at plugin start, drops the records whose target is
 //!   gone (a remote-backed claim's is marked leaving instead: its cache may
 //!   hold what its home lacks), starts a host per volume that still has
-//!   views, resumes every leaving, and names the recording-format volumes
-//!   it never serves.
+//!   views, resumes every leaving, settles each remote-backed cache no
+//!   record names (it leaves as a planned stop does; a volume directory
+//!   with no state area is removed), and names the recording-format
+//!   volumes it never serves.
 //!
 //! Locks, each named for what it orders:
 //!
@@ -179,6 +183,8 @@ pub struct ReconcileReport {
     pub views: usize,
     /// Records dropped: their target was gone, or the host refused them.
     pub dropped: usize,
+    /// Remote-backed caches no record named, left to leave.
+    pub orphans: usize,
     /// Names under the published directory that are no readable record.
     pub unreadable: Vec<String>,
 }
@@ -734,7 +740,8 @@ impl Supervisor {
     /// carry. A volume of its own has the profile's rules installed; a
     /// remote-backed volume's cache gets them through its host, which
     /// starts staged for the pod of its record (else `pod`, whose open is
-    /// in flight), or to finish its leaving.
+    /// in flight), or to finish its leaving (a leaving record's, or an
+    /// orphan cache's that no record names).
     fn host_of_claim(
         &self,
         volume: &str,
@@ -756,6 +763,9 @@ impl Supervisor {
                 HomeHostStart::StagedFor(record.pod.clone())
             } else if let Some(pod) = pod {
                 HomeHostStart::StagedFor(pod.clone())
+            } else if self.is_leaving(volume) {
+                // An orphan cache's leaving: no record names it.
+                HomeHostStart::Leaving
             } else {
                 return Err(Error::FailedPrecondition(format!(
                     "remote-backed volume {volume} is staged for no pod on this node"
@@ -1026,6 +1036,10 @@ impl Supervisor {
                 view.read_only
             )));
         }
+        if self.is_leaving(&view.volume) {
+            // An orphan cache leaves first: the open lays it out anew.
+            return Err(still_leaving(handle));
+        }
         let result = self.open(view).await;
         if result.is_err() {
             let _start = self.lock_start(&view.volume).await;
@@ -1260,6 +1274,14 @@ impl Supervisor {
         ))
     }
 
+    /// Whether `volume`'s leaving runs.
+    fn is_leaving(&self, volume: &str) -> bool {
+        self.leaving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(volume)
+    }
+
     /// Starts `volume`'s leaving unless it runs: [`Supervisor::finish_leaving`] as a
     /// task of its own.
     fn start_leaving(self: &Arc<Self>, volume: &str) {
@@ -1275,8 +1297,9 @@ impl Supervisor {
 
     /// A remote-backed volume's leaving: its host (started with
     /// `--leaving` when none runs) stopped, which pushes until the home
-    /// holds every recorded change and exits 0; then its record and its
-    /// cache, the whole volume directory, are removed. A host that exits
+    /// holds every recorded change and exits 0; then its cache, the whole
+    /// volume directory ([`remove_settled`]), and then its record (none for
+    /// an orphan cache) are removed. A host that exits
     /// otherwise is started again after a backoff. The start lock is not
     /// held while the host pushes.
     async fn finish_leaving(self: Arc<Self>, volume: String) {
@@ -1317,14 +1340,10 @@ impl Supervisor {
             if exit == Exit::Code(0) {
                 let _start = self.lock_start(&volume).await;
                 let dir = self.layout().volume_dir(&volume);
-                let removed = records::remove_published(self.layout(), &volume).and_then(|()| {
-                    match fs::remove_dir_all(&dir) {
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                            Err(Error::io(format!("removing {}", dir.display()), e))
-                        }
-                        _ => Ok(()),
-                    }
-                });
+                // The cache first, then the record: a crash between them
+                // leaves a leaving record with no cache, which ends at once.
+                let removed = remove_settled(self.layout(), &volume)
+                    .and_then(|()| records::remove_published(self.layout(), &volume));
                 match removed {
                     Ok(()) => eprintln!(
                         "volume {volume} left this node: its home holds every recorded change, \
@@ -1480,6 +1499,7 @@ impl Supervisor {
             unreadable,
             ..ReconcileReport::default()
         };
+        let named: BTreeSet<String> = found.iter().map(|r| r.volume.clone()).collect();
         let mut volumes = BTreeSet::new();
         for record in found {
             if record.leaving {
@@ -1537,6 +1557,32 @@ impl Supervisor {
                 eprintln!("{e}");
             }
             report.dropped += 1;
+        }
+        for volume in unnamed_remote_volumes(&layout, &named) {
+            let _start = self.lock_start(&volume).await;
+            if exists(&layout.state(&volume)) {
+                // A cache no record names: a crash between a leaving's
+                // record and its cache, or an open that failed after its
+                // lay-out. It may hold what its home lacks, so it leaves
+                // as a planned stop does.
+                eprintln!(
+                    "volume {volume}: its cache on this node is named by no record; it leaves: \
+                     its host pushes until its home holds every recorded change"
+                );
+                drop(_start);
+                self.start_leaving(&volume);
+                report.orphans += 1;
+                continue;
+            }
+            // Nothing recorded here: its claim record is written again by
+            // the next publish.
+            match remove_settled(&layout, &volume) {
+                Ok(()) => eprintln!(
+                    "volume {volume}: removed its directory {}: it holds no cache",
+                    layout.volume_dir(&volume).display()
+                ),
+                Err(e) => eprintln!("volume {volume}: {e}"),
+            }
         }
         for volume in volumes {
             let _start = self.lock_start(&volume).await;
@@ -1636,6 +1682,64 @@ fn remove_target(target: &Path) -> Result<(), Error> {
         }
         _ => Ok(()),
     }
+}
+
+/// Where a settled cache's state area is moved before its volume directory
+/// is removed: `<base>/<handle>/state.settled`.
+fn settled(layout: &Layout, volume: &str) -> PathBuf {
+    layout.volume_dir(volume).join("state.settled")
+}
+
+/// A settled remote-backed volume's directory removed: its state area
+/// renamed `state.settled` (durably: the directory synced), so a crash
+/// mid-removal leaves no state area a host could serve, then the whole
+/// directory. A missing one is fine.
+fn remove_settled(layout: &Layout, volume: &str) -> Result<(), Error> {
+    let dir = layout.volume_dir(volume);
+    let state = layout.state(volume);
+    let io = |what: &Path| {
+        let what = what.display().to_string();
+        move |e| Error::io(format!("removing {what}"), e)
+    };
+    match fs::rename(&state, settled(layout, volume)) {
+        Ok(()) => fs::File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io(&dir))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(&state)(e)),
+    }
+    match fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io(&dir)(e)),
+        _ => Ok(()),
+    }
+}
+
+/// The remote-backed volumes under the base path no published record
+/// names: their handles, from their claim records.
+fn unnamed_remote_volumes(layout: &Layout, named: &BTreeSet<String>) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(&layout.base) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Some(handle) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if validate_handle(&handle).is_err() || named.contains(&handle) {
+            continue;
+        }
+        if matches!(
+            records::load_claim(layout, &handle),
+            Ok(Some(ClaimRecord {
+                claim: ClaimKind::Remote { .. },
+                ..
+            }))
+        ) {
+            out.push(handle);
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The volume directories under the base path whose state area holds

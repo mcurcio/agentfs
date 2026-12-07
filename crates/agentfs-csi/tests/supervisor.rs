@@ -1449,3 +1449,74 @@ async fn a_host_whose_start_waits_is_unavailable() {
     );
     assert!(records::load_published(&n.layout).0.is_empty());
 }
+
+/// A remote-backed cache no published record names (a crash between a
+/// leaving's record and its cache, or an open that failed after its host
+/// laid the cache out) leaves at plugin start as a planned stop does: its
+/// host started with `--leaving`, a publish answered ABORTED meanwhile, and
+/// the volume directory removed once it exits 0. A remote-backed volume
+/// directory with no cache is removed at once.
+#[tokio::test(start_paused = true)]
+async fn reconcile_settles_a_cache_no_record_names() {
+    let n = Node::new();
+    n.remote("v");
+    n.remote("w");
+    fs::create_dir_all(n.layout.state("v")).unwrap();
+    n.fake.world.lock().unwrap().eof_exit = None;
+    let report = n.sup.reconcile().await;
+    assert_eq!((report.orphans, report.hosts), (1, 0), "{report:?}");
+    assert!(
+        !n.layout.volume_dir("w").exists(),
+        "a claim with no cache holds nothing to push"
+    );
+    n.fake.until("eof host v", 1).await;
+    let spec = n.spec(0);
+    assert_eq!(
+        spec.args
+            .last()
+            .map(|a| a.to_string_lossy().into_owned())
+            .as_deref(),
+        Some("--leaving")
+    );
+    assert!(arg_after(&spec, "--staged-for").is_none());
+    let a = n.target("a");
+    let published = n.sup.publish(n.view("v", "v", &a)).await;
+    assert!(matches!(published, Err(Error::Aborted(_))), "{published:?}");
+    assert!(n.layout.state("v").exists(), "kept until it settles");
+    n.fake.exit(0, Exit::Code(0));
+    settle().await;
+    assert!(!n.layout.volume_dir("v").exists());
+    assert!(records::load_published(&n.layout).0.is_empty());
+    assert_eq!(n.fake.hosts(), 1);
+}
+
+/// A leaving removes its cache before its record, the state area renamed
+/// first: a plugin that died mid-removal finds a leaving record and a
+/// `state.settled`, starts no host and finishes the removal.
+#[tokio::test(start_paused = true)]
+async fn a_leaving_cut_short_mid_removal_finishes_it() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: "v".into(),
+            volume: "v".into(),
+            tree: TreeRef::Root,
+            target: a.clone(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
+            leaving: true,
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/objects")).unwrap();
+    n.sup.reconcile().await;
+    settle().await;
+    assert_eq!(n.fake.hosts(), 0, "a settled cache is never served");
+    assert!(!n.layout.volume_dir("v").exists());
+    assert!(records::load_published(&n.layout).0.is_empty());
+}
