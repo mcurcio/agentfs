@@ -16,8 +16,13 @@
 //!   on its home (`agentfs init --home`, which adopts a prefix holding a
 //!   volume of the same name), keeps nothing on the node, and answers the
 //!   volume's id in the context (`volumeId`) and no topology: any node lays
-//!   it out. Only ReadWriteOncePod; an unreachable home, or one that does
-//!   not advertise `atomic`, is `FAILED_PRECONDITION`.
+//!   it out. Its CSI volume id is `<pv>.home-<remote>` ([`home_volume_id`]),
+//!   so every node knows a remote-backed volume by its id alone. Only
+//!   ReadWriteOncePod; an unreachable home, or one that does not advertise
+//!   `atomic`, is `FAILED_PRECONDITION`.
+//! - A fork class whose source is a remote-backed volume is refused on
+//!   every node ([`FORK_OF_REMOTE`]): by its id, else by the source's claim
+//!   record.
 //! - DeleteVolume refuses a volume in use on this node (any claim's view
 //!   on its host, a fork claim's included), drains the volume through its
 //!   host (Volume releases it) and keeps the directory, renaming
@@ -25,6 +30,9 @@
 //!   fork claim's DeleteVolume ends its fork by key and removes its
 //!   directory. A recording-format volume is never served or deleted:
 //!   `FAILED_PRECONDITION`, naming the directory and the moving runbook.
+//!   DeleteVolume of a remote-backed volume removes nothing, on any node:
+//!   its prefix stays on its home, and it logs `kept volume <id> on
+//!   <remote>`. It refuses only while the claim is published on this node.
 //! - ControllerPublish and ControllerUnpublish are `UNIMPLEMENTED`: there
 //!   is no attach step (`attachRequired: false`); the PV's node affinity
 //!   keeps a volume's pods on its node.
@@ -35,7 +43,7 @@ use std::fs;
 use std::sync::Arc;
 
 use agentfs_contracts::host::TreeRef;
-use agentfs_contracts::name::ForkKey;
+use agentfs_contracts::name::{ForkKey, RemoteName};
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_engine::state_area::TreeStateArea;
 use tokio::sync::Mutex;
@@ -172,6 +180,29 @@ fn check_accessible(req: &CreateVolumeRequest, node_id: &str) -> Result<(), Erro
 /// source's planned stop.
 pub const FORK_OF_REMOTE: &str = "forks of remote-backed volumes are not built";
 
+/// What a remote-backed volume's CSI id carries between its PV name and its
+/// home: `<pv>.home-<remote>`.
+pub const HOME_ID_MARK: &str = ".home-";
+
+/// The longest CSI volume id the spec allows, in bytes.
+const MAX_VOLUME_ID: usize = 128;
+
+/// A remote-backed volume's CSI id: `<pv>.home-<remote>`. Every node knows
+/// such a volume by its id alone ([`home_of_volume_id`]): DeleteVolume and
+/// a fork class's source carry only the id.
+pub fn home_volume_id(pv: &str, home: &RemoteName) -> String {
+    format!("{pv}{HOME_ID_MARK}{}", home.as_str())
+}
+
+/// The home a remote-backed volume's CSI id names; none for any other id.
+pub fn home_of_volume_id(id: &str) -> Option<RemoteName> {
+    let (pv, home) = id.split_once(HOME_ID_MARK)?;
+    if pv.is_empty() {
+        return None;
+    }
+    RemoteName::parse(home).ok()
+}
+
 /// What a fork class without a `dataSource` is told.
 pub const FORK_NEEDS_SOURCE: &str = "a fork class needs a dataSource claim";
 
@@ -292,6 +323,13 @@ impl ControllerService {
                 "create_on_home of a node-homed class".into(),
             ));
         };
+        let volume_id = home_volume_id(&req.name, &home.remote);
+        if volume_id.len() > MAX_VOLUME_ID {
+            return Err(Error::InvalidArgument(format!(
+                "the volume id {volume_id} (the PV name, then {HOME_ID_MARK}<homeRemote>) is \
+                 longer than CSI's {MAX_VOLUME_ID} bytes: name the home with a shorter remote"
+            )));
+        }
         let id = self
             .supervisor
             .create_on_home(&req.name, params, &home.remote)
@@ -302,8 +340,7 @@ impl ControllerService {
             id: Some(id),
         });
         eprintln!(
-            "created volume {} on its home {} (agentfs volume {}, id {}, profile {})",
-            req.name,
+            "created volume {volume_id} on its home {} (agentfs volume {}, id {}, profile {})",
             home.remote,
             params.name,
             id.0.hyphenated(),
@@ -312,7 +349,7 @@ impl ControllerService {
         Ok(CreateVolumeResponse {
             volume: Some(Volume {
                 capacity_bytes,
-                volume_id: req.name.clone(),
+                volume_id,
                 volume_context: made.to_context(),
                 content_source: None,
                 // No topology: any node can lay the volume out from its home.
@@ -335,8 +372,13 @@ impl ControllerService {
         let invalid = |e: ParamError| Error::InvalidArgument(e.to_string());
         let class = ForkClass::from_create(&req.parameters).map_err(invalid)?;
         let capacity_bytes = capacity(req)?;
-        check_accessible(req, node_id)?;
         validate_handle(source).map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        // A remote-backed source, known by its id on every node: its claim
+        // record is only on the node that holds its cache.
+        if home_of_volume_id(source).is_some() {
+            return Err(Error::InvalidArgument(FORK_OF_REMOTE.into()));
+        }
+        check_accessible(req, node_id)?;
         if inspect(layout, source)? == Found::Other {
             return Err(recording_format(layout, source));
         }
@@ -399,6 +441,9 @@ impl ControllerService {
             // Not one of ours, so already gone.
             return Ok(());
         }
+        if let Some(home) = home_of_volume_id(handle) {
+            return self.keep_on_home(handle, &home).await;
+        }
         // The state first: a recording driver's csi.json is no claim record.
         let found = inspect(layout, handle)?;
         if found == Found::Other {
@@ -430,14 +475,8 @@ impl ControllerService {
                 eprintln!("ended fork of claim {handle} in volume {source}");
                 Ok(())
             }
-            // Kept on its home: nothing on a node is the volume.
-            ClaimKind::Remote { home, .. } => {
-                if let Some(published) = self.supervisor.in_use(handle).await {
-                    return Err(in_use(handle, &published));
-                }
-                eprintln!("kept volume {handle} on {home}");
-                Ok(())
-            }
+            // A static PV's remote-backed volume, its id unmarked.
+            ClaimKind::Remote { home, .. } => self.keep_on_home(handle, &home).await,
             ClaimKind::Volume { .. } => {
                 if let Some(published) = self.supervisor.in_use(handle).await {
                     return Err(in_use(handle, &published));
@@ -459,6 +498,23 @@ impl ControllerService {
                 Ok(())
             }
         }
+    }
+}
+
+impl ControllerService {
+    /// DeleteVolume of a remote-backed volume, on any node: nothing removed,
+    /// its prefix kept on its home. Refused while the claim is published on
+    /// this node; a cache no record names is left for the plugin's start to
+    /// settle.
+    async fn keep_on_home(&self, handle: &str, home: &RemoteName) -> Result<(), Error> {
+        if let Some(published) = self.supervisor.in_use(handle).await {
+            return Err(in_use(handle, &published));
+        }
+        eprintln!(
+            "kept volume {handle} on {home}: a deleted claim's remote-backed volume stays on its \
+             home, under its prefix; nothing on this node is removed"
+        );
+        Ok(())
     }
 }
 
@@ -517,7 +573,8 @@ pub(crate) fn validate(
     let handle = req.volume_id.as_str();
     let not_found = || Error::NotFound(format!("volume {handle} does not exist"));
     validate_handle(handle).map_err(|_| not_found())?;
-    if records::load_claim(layout, handle)?.is_none() {
+    // A remote-backed volume is on its home, not on a node.
+    if home_of_volume_id(handle).is_none() && records::load_claim(layout, handle)?.is_none() {
         return Err(not_found());
     }
     Ok(match volume::check_capabilities(&req.volume_capabilities) {
@@ -625,6 +682,18 @@ mod tests {
                 preferred: Vec::new(),
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_remote_backed_volumes_id_names_its_home() {
+        let home = RemoteName::parse("origin").unwrap();
+        let id = home_volume_id("pvc-0b1c", &home);
+        assert_eq!(id, "pvc-0b1c.home-origin");
+        assert!(validate_handle(&id).is_ok(), "a directory name");
+        assert_eq!(home_of_volume_id(&id), Some(home));
+        for other in ["pvc-0b1c", ".home-origin", "pvc.home-", "pvc.home-a..b"] {
+            assert_eq!(home_of_volume_id(other), None, "{other}");
         }
     }
 
