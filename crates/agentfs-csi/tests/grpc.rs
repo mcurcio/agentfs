@@ -853,6 +853,27 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     d.stop().await;
 }
 
+/// A name that holds `.home-` would read as a remote-backed id
+/// (`<pv>.home-<remote>`) on every node: CreateVolume refuses it on every
+/// class, INVALID_ARGUMENT, and creates nothing.
+#[tokio::test]
+async fn a_name_shaped_like_a_remote_backed_id_is_refused() {
+    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let mut c = d.controller();
+    for params in [
+        &[("profile", "p")][..],
+        &[("profile", "p"), ("homeRemote", "server")][..],
+    ] {
+        let mut r = create_req("x.home-a", params);
+        r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+        let err = c.create_volume(r).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{params:?}: {err:?}");
+        assert!(err.message().contains(".home-"), "{err:?}");
+        assert!(!d.layout.volume_dir("x.home-a").exists());
+    }
+    d.stop().await;
+}
+
 /// A remote-backed volume's id, `<pv>.home-<remote>`.
 const HOME_HANDLE: &str = "pvc-1.home-server";
 

@@ -1521,8 +1521,53 @@ async fn a_leaving_cut_short_mid_removal_finishes_it() {
     assert!(records::load_published(&n.layout).0.is_empty());
 }
 
-/// A leaving whose cache cannot be removed (here a `state.settled` already
-/// beside the state area, so the rename that comes first fails) keeps its
+/// A leaving whose cache is beside a `state.settled` left by a removal cut
+/// short after the claim record went (not empty: `remove_dir_all` stopped
+/// partway) removes that remnant, which is settled by construction, then
+/// its cache and record: the leaving ends.
+#[tokio::test(start_paused = true)]
+async fn a_settled_remnant_never_holds_a_leaving() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: "v".into(),
+            volume: "v".into(),
+            tree: TreeRef::Root,
+            target: a.clone(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
+            leaving: true,
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(n.layout.state("v").join("history.git")).unwrap();
+    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/history.git")).unwrap();
+    n.sup.reconcile().await;
+    n.fake.until("eof host v", 1).await;
+    settle().await;
+    assert!(records::load_published(&n.layout).0.is_empty());
+    assert!(!n.layout.volume_dir("v").exists());
+}
+
+/// A volume directory holding only a `state.settled` remnant (a removal cut
+/// short after its claim record went) is removed at the plugin's start.
+#[tokio::test(start_paused = true)]
+async fn a_lone_settled_remnant_is_removed_at_reconcile() {
+    let n = Node::new();
+    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/objects")).unwrap();
+    n.sup.reconcile().await;
+    settle().await;
+    assert_eq!(n.fake.hosts(), 0);
+    assert!(!n.layout.volume_dir("v").exists());
+}
+
+/// A leaving whose cache cannot be removed (here a file `state.settled`
+/// beside the state area, so the removal that comes first fails) keeps its
 /// record and its whole state area: nothing is half removed, and the
 /// record still names the cache for the next plugin start. The record goes
 /// only after the cache.
@@ -1547,7 +1592,7 @@ async fn a_cache_not_removed_keeps_its_leaving_record_and_state() {
     )
     .unwrap();
     fs::create_dir_all(n.layout.state("v").join("history.git")).unwrap();
-    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/history.git")).unwrap();
+    fs::write(n.layout.volume_dir("v").join("state.settled"), b"").unwrap();
     n.sup.reconcile().await;
     n.fake.until("eof host v", 1).await;
     settle().await;

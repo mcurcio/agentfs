@@ -230,6 +230,14 @@ impl ControllerService {
         required(&req.name, "the volume name")?;
         let handle = req.name.as_str();
         validate_handle(handle).map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        // Every node reads a remote-backed volume from its id alone, so no
+        // name may hold the mark that id carries.
+        if handle.contains(HOME_ID_MARK) {
+            return Err(Error::InvalidArgument(format!(
+                "the volume name {handle} holds {HOME_ID_MARK}, which marks a remote-backed \
+                 volume's id: name the claim's PV without it"
+            )));
+        }
         volume::check_capabilities(&req.volume_capabilities)?;
         let fork_class = is_fork_class(&req.parameters);
         let source = match req.volume_content_source.as_ref().map(|s| &s.r#type) {
@@ -573,7 +581,10 @@ pub(crate) fn validate(
     let handle = req.volume_id.as_str();
     let not_found = || Error::NotFound(format!("volume {handle} does not exist"));
     validate_handle(handle).map_err(|_| not_found())?;
-    // A remote-backed volume is on its home, not on a node.
+    // A remote-backed volume is on its home, not on a node: the answer for
+    // a marked id is optimistic, since no node holds a record of it and
+    // the home is not asked (CreateVolume never makes a node-homed id with
+    // the mark).
     if home_of_volume_id(handle).is_none() && records::load_claim(layout, handle)?.is_none() {
         return Err(not_found());
     }

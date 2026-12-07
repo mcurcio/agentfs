@@ -1701,7 +1701,14 @@ fn remove_settled(layout: &Layout, volume: &str) -> Result<(), Error> {
         let what = what.display().to_string();
         move |e| Error::io(format!("removing {what}"), e)
     };
-    match fs::rename(&state, settled(layout, volume)) {
+    // A remnant of a removal cut short after its claim record went: settled
+    // by construction, and in the rename's way.
+    let remnant = settled(layout, volume);
+    match fs::remove_dir_all(&remnant) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io(&remnant)(e)),
+        _ => {}
+    }
+    match fs::rename(&state, remnant) {
         Ok(()) => fs::File::open(&dir)
             .and_then(|d| d.sync_all())
             .map_err(io(&dir))?,
@@ -1715,7 +1722,8 @@ fn remove_settled(layout: &Layout, volume: &str) -> Result<(), Error> {
 }
 
 /// The remote-backed volumes under the base path no published record
-/// names: their handles, from their claim records.
+/// names: their handles, from their claim records, and the directories a
+/// removal cut short left with only a `state.settled`.
 fn unnamed_remote_volumes(layout: &Layout, named: &BTreeSet<String>) -> Vec<String> {
     let Ok(entries) = fs::read_dir(&layout.base) else {
         return Vec::new();
@@ -1728,14 +1736,17 @@ fn unnamed_remote_volumes(layout: &Layout, named: &BTreeSet<String>) -> Vec<Stri
         if validate_handle(&handle).is_err() || named.contains(&handle) {
             continue;
         }
-        if matches!(
-            records::load_claim(layout, &handle),
+        match records::load_claim(layout, &handle) {
             Ok(Some(ClaimRecord {
                 claim: ClaimKind::Remote { .. },
                 ..
-            }))
-        ) {
-            out.push(handle);
+            })) => out.push(handle),
+            // A removal cut short after its claim record went: only its
+            // `state.settled` is left, which no host serves.
+            Ok(None) if exists(&settled(layout, &handle)) && !exists(&layout.state(&handle)) => {
+                out.push(handle);
+            }
+            _ => {}
         }
     }
     out.sort();
