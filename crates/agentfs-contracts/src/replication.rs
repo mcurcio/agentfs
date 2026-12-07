@@ -151,6 +151,17 @@ impl Prefix {
         RemoteRef(format!("{under}diverged/{}/{found}", of.path()))
     }
 
+    /// Where a collision ref goes when an attempt diverges whole (another
+    /// start moved the volume row to `found`):
+    /// `refs/agentfs/<volume>/v<MAJOR>/diverged/collisions/<tree>/<loser>/<found>`.
+    /// Never a carried ref, so no lay-out takes it as the line's.
+    pub fn diverged_collision(&self, tree: TreeId, loser: CommitId, found: CommitId) -> RemoteRef {
+        RemoteRef(format!(
+            "{}diverged/collisions/{tree}/{loser}/{found}",
+            self.refs()
+        ))
+    }
+
     /// `refs/agentfs/<volume>/v<MAJOR>/inbox/<n>`: where patch `n` is
     /// queued, on a remote and in the volume's `inbox.git` alike
     /// (docs/patches.md). Never deleted; `patch submit --replace` and `--skip` move it,
@@ -613,11 +624,14 @@ impl RetrySchedule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Divergence {
     pub at: RemoteRef,
-    /// What the remote holds there; it is left as it is.
+    /// What the remote holds there; it is left as it is. In an attempt
+    /// that diverged whole, a ref whose own claim held has the volume row's
+    /// found value here: the start that holds the line.
     pub found: CommitId,
-    /// Where this volume's value went instead ([`Prefix::diverged`]); none
-    /// for the published branch and create-only refs, which are only
-    /// reported.
+    /// Where this volume's value went instead ([`Prefix::diverged`], or
+    /// [`Prefix::diverged_collision`] in an attempt that diverged whole);
+    /// none for the published branch and, otherwise, create-only refs,
+    /// which are only reported.
     pub saved_as: Option<RemoteRef>,
 }
 
@@ -754,6 +768,15 @@ mod tests {
         assert_eq!(
             p.collision(TreeId::Fork(7), commit(1)).as_str(),
             format!("refs/agentfs/vol-a/{v}/collisions/fork/7/{}", commit(1))
+        );
+        assert_eq!(
+            p.diverged_collision(TreeId::Fork(7), commit(1), commit(2))
+                .as_str(),
+            format!(
+                "refs/agentfs/vol-a/{v}/diverged/collisions/fork/7/{}/{}",
+                commit(1),
+                commit(2)
+            )
         );
         assert_eq!(
             RemoteRef::published(&PublishedName::parse("main").unwrap()).as_str(),

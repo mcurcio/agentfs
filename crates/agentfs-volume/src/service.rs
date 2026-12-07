@@ -118,6 +118,36 @@ where
             Err(_) => Ok(state),
         }
     }
+
+    /// A remote-backed volume's start that takes the line (docs/remotes.md,
+    /// "Homes"; `PushTailThenServe`, `LayOut`, `SaveTailThenLayOut`): as
+    /// `stage_for`, but `VolumeStaged` is recorded whatever the row holds.
+    /// A row laid out from a home whose last holder died is `Staged` for
+    /// that holder's pod, and every start for another pod moves the volume
+    /// row: that move is what fences the old holder's attempts. A start that
+    /// serves its own cache for the same pod (`ServeCache`) uses `stage_for`,
+    /// which writes nothing while staged.
+    ///
+    /// # Errors
+    ///
+    /// As `stage`.
+    pub fn stage_anew(
+        &mut self,
+        at: &PodContext,
+        pod: &PodContext,
+        by: &LaunchCap,
+    ) -> Result<VolumeState, VolumeError> {
+        if by.may() != LaunchScope::Root {
+            return Err(VolumeError::NotPermitted);
+        }
+        self.area.open(at)?;
+        self.served_at = pod.clone();
+        self.record(
+            VolumeState::Staged,
+            VolumeEvent::VolumeStaged,
+            &Principal::Launcher(by.launcher().clone()),
+        )
+    }
 }
 
 impl<A, C, E> Volume for VolumeService<A, C, E>
@@ -583,6 +613,40 @@ mod tests {
             ),
             Err(VolumeError::NotPermitted)
         );
+    }
+
+    /// `stage_anew`: a start that takes a remote-backed volume's line moves
+    /// the row even while it is staged (laid out from a holder that died
+    /// staged), its step carrying the new pod; a fork launcher may not.
+    #[test]
+    fn a_start_that_takes_the_line_records_its_stage_while_staged() {
+        let mut volume = staged();
+        let root = cap(LaunchScope::Root);
+        let pod = PodContext {
+            pod_uid: Some(agentfs_contracts::name::Label::parse("u-2").unwrap()),
+            ..PodContext::default()
+        };
+        assert_eq!(
+            volume.stage_anew(&PodContext::default(), &pod, &root),
+            Ok(VolumeState::Staged)
+        );
+        assert_eq!(
+            volume.area.steps,
+            [
+                (VolumeState::Staged, VolumeEvent::VolumeStaged),
+                (VolumeState::Staged, VolumeEvent::VolumeStaged)
+            ]
+        );
+        assert_eq!(volume.area.ats.last(), Some(&Some(pod.clone())));
+        assert_eq!(
+            volume.stage_anew(
+                &PodContext::default(),
+                &pod,
+                &cap(LaunchScope::ForksItCreates)
+            ),
+            Err(VolumeError::NotPermitted)
+        );
+        assert_eq!(volume.area.steps.len(), 2);
     }
 
     /// docs/trees.md, "Volume lifecycle": `stage` during a Stop drain cancels it, `Staged` again

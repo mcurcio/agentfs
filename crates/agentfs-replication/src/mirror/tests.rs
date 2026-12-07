@@ -158,12 +158,14 @@ fn the_first_push_carries_every_ref_and_the_published_branch() {
 }
 
 #[test]
-fn only_a_moved_root_or_collision_makes_an_attempt_due() {
+fn only_a_moved_root_collision_or_volume_row_makes_an_attempt_due() {
     let (mut m, fake) = mirror(None);
     assert!(m.offer(&carried(1, 1), Woke::Built).is_some());
-    // Rows only: seen, not attempted.
+    // Rows only, the volume row unmoved: seen, not attempted.
     let mut rows_only = carried(2, 1);
-    rows_only.rows = vec![(RowRef::Volume, commit(200))];
+    rows_only
+        .rows
+        .push((RowRef::Clients(TreeId::Root), commit(200)));
     assert!(m.offer(&rows_only, Woke::Built).is_none());
     assert_eq!(m.seen(), Some(BuiltPoint(2)));
     assert_eq!(fake.pushes().len(), 1);
@@ -175,6 +177,12 @@ fn only_a_moved_root_or_collision_makes_an_attempt_due() {
     // The root: due, and carries the rows the skipped point moved.
     assert!(m.offer(&carried(4, 2), Woke::Built).is_some());
     assert_eq!(fake.pushes().len(), 3);
+    // The volume row alone (a stage): due, so a start's `VolumeStaged`
+    // reaches the remote before any save.
+    let mut staged = carried(5, 2);
+    staged.rows = vec![(RowRef::Volume, commit(201))];
+    assert!(m.offer(&staged, Woke::Built).is_some());
+    assert_eq!(fake.pushes().len(), 4);
 }
 
 #[test]
@@ -557,4 +565,98 @@ fn a_settling_stop_attempts_until_settled() {
     assert!(m.settled(BuiltPoint(1)));
     assert!(m.settle(&carried(1, 1)).is_none(), "settled: nothing to do");
     assert_eq!(fake.pushes().len(), 3);
+}
+
+/// A stopped volume row diverges the whole attempt: another start holds
+/// the line, so the second push sends every carried ref and collision only
+/// as its save named after the row's found value, never the published
+/// branch, and nothing at its own name. The attempt settles, and the next
+/// attempt, with the row still held, moves the same saves forward.
+#[test]
+fn a_stopped_volume_row_diverges_the_whole_attempt() {
+    let (mut m, fake) = mirror(Some("main"));
+    let published = RemoteRef::published(&PublishedName::parse("main").unwrap());
+    let row = prefix().carried(CarriedRef::Row(RowRef::Volume));
+    let line = commit(60);
+    let mut c = carried(1, 1);
+    c.rows.push((RowRef::Clients(TreeId::Root), commit(120)));
+    c.collisions = vec![(TreeId::Root, commit(9))];
+    c.verify = Some(commit(7));
+    // Ours: the line's holder is this volume, on another node.
+    fake.0.borrow_mut().owners = vec![(line, TipOwner::Volume(volume_id(1)))];
+    // Only the row stopped: the root would fast-forward, and must not.
+    fake.answer(Ok(PushReport::Stopped(vec![(row.clone(), line)])));
+    let offered = m.offer(&c, Woke::Built).unwrap();
+    let Outcome::Pushed {
+        root_held,
+        diverged,
+        refused,
+    } = &offered.settled.outcome
+    else {
+        panic!("{:?}", offered.settled.outcome);
+    };
+    assert!(!root_held);
+    assert!(refused.is_empty());
+    let second = &fake.pushes()[1];
+    let names: Vec<&str> = second.iter().map(|p| p.name.as_str()).collect();
+    let saves = [
+        prefix().diverged(CarriedRef::Root, line),
+        prefix().diverged(CarriedRef::Row(RowRef::Volume), line),
+        prefix().diverged(CarriedRef::Row(RowRef::Clients(TreeId::Root)), line),
+        prefix().diverged(CarriedRef::Verify, line),
+        prefix().diverged_collision(TreeId::Root, commit(9), line),
+    ];
+    assert_eq!(
+        names,
+        saves.iter().map(RemoteRef::as_str).collect::<Vec<_>>(),
+        "only saves, every one named after the line's holder"
+    );
+    assert!(!names.contains(&published.as_str()));
+    assert_eq!(second[0].new, commit(1), "the root's save holds our root");
+    assert_eq!(second[4].rule, Rule::CreateOnly);
+    assert_eq!(diverged.len(), 5);
+    assert!(diverged.iter().all(|d| d.saved_as.is_some()));
+    assert_eq!(diverged[0].at, root_ref());
+    assert_eq!(diverged[0].found, line, "the root's claim held: the line");
+    assert!(settles(&offered.settled.outcome), "saves settle");
+    assert!(m.settled(BuiltPoint(1)));
+    // The next attempt: the row still held, the root moved on.
+    fake.answer(Ok(PushReport::Stopped(vec![
+        (row, line),
+        (root_ref(), commit(70)),
+    ])));
+    let next = m.offer(&carried(2, 2), Woke::Built).unwrap();
+    let Outcome::Pushed { diverged, .. } = &next.settled.outcome else {
+        panic!("{:?}", next.settled.outcome);
+    };
+    assert_eq!(diverged[0].found, commit(70), "a stopped ref's own value");
+    let third = &fake.pushes()[3];
+    assert_eq!(third[0].name, prefix().diverged(CarriedRef::Root, line));
+    assert_eq!(third[0].new, commit(2), "the same save, moved forward");
+    assert_eq!(fake.pushes().len(), 4, "one fenced start, one set of saves");
+}
+
+/// In an attempt that diverged whole, a save that itself diverged is only
+/// reported, and the rest go in a third push.
+#[test]
+fn a_fenced_save_that_diverged_is_left() {
+    let (mut m, fake) = mirror(None);
+    let row = prefix().carried(CarriedRef::Row(RowRef::Volume));
+    let line = commit(60);
+    let root_save = prefix().diverged(CarriedRef::Root, line);
+    fake.answer(Ok(PushReport::Stopped(vec![(row, line)])));
+    fake.answer(Ok(PushReport::Stopped(vec![(root_save, commit(80))])));
+    let offered = m.offer(&carried(1, 1), Woke::Built).unwrap();
+    let Outcome::Pushed { diverged, .. } = &offered.settled.outcome else {
+        panic!("{:?}", offered.settled.outcome);
+    };
+    assert_eq!(diverged[0].saved_as, None, "left as it is");
+    assert!(diverged[1].saved_as.is_some());
+    let pushes = fake.pushes();
+    let third: Vec<&RemoteRef> = pushes[2].iter().map(|p| &p.name).collect();
+    assert_eq!(
+        third,
+        [&prefix().diverged(CarriedRef::Row(RowRef::Volume), line)]
+    );
+    assert!(!settles(&offered.settled.outcome));
 }

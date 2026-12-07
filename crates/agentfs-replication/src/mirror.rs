@@ -14,7 +14,7 @@ use agentfs_contracts::name::{PublishedName, RemoteName};
 use agentfs_contracts::replication::{
     Applied, BuiltPoint, Carried, CarriedRef, CommitId, Divergence, Outcome, Prefix,
     PushFailureKind, PushReport, PushSettled, RefPush, Remote, RemoteError, RemoteRef,
-    RetrySchedule, Rule, TipOwner,
+    RetrySchedule, RowRef, Rule, TipOwner,
 };
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 
@@ -108,9 +108,12 @@ impl<R: Remote> Mirror<R> {
     /// `carried` offered: one attempt if due, else none (the point is seen
     /// either way). Due: the first offer; after a failed attempt, only when
     /// `woke` is [`Woke::Retry`]; after a cancelled one, always; else when
-    /// the carried root or collision refs differ from the last attempt's
-    /// (rows and notes go with the next attempt: git-model §4, "a move of
-    /// the root or a recorded collision makes a push due").
+    /// the carried root, collision refs or volume row differ from the last
+    /// attempt's (other rows and notes go with the next attempt: git-model
+    /// §4, "a move of the root or a recorded collision makes a push due").
+    /// The volume row moves only at a stage, a drain and a release, and a
+    /// stage on another node is what fences the line's last holder, so it
+    /// goes at once (docs/remotes.md, "Homes").
     ///
     /// An attempt is at most three pushes; the owner reads follow the first.
     /// The first sends the root to the prefix's root and, where set, to the
@@ -118,7 +121,10 @@ impl<R: Remote> Mirror<R> {
     /// every collision ref (`CreateOnly`). `Sent` ends it as `Pushed`.
     /// `Stopped`: the owner of each stopped ref's found commit under the
     /// prefix is read (memoized); another volume's ends it as `HeldBy` (the
-    /// root's holder first) with nothing sent. Otherwise a second push sends
+    /// root's holder first) with nothing sent. A stopped volume row diverges
+    /// the whole attempt: the second push sends every carried ref only as
+    /// its save, named after the volume row's found value (another start
+    /// holds the line; [`Mirror::fenced`]). Otherwise a second push sends
     /// the rest, each stopped fast-forward ref of the prefix saved under
     /// [`Prefix::diverged`], the stopped published branch and collision refs
     /// only reported. A save that itself diverged (the second push
@@ -136,7 +142,9 @@ impl<R: Remote> Mirror<R> {
                 Outcome::Failed { .. } => woke == Woke::Retry,
                 Outcome::Cancelled => true,
                 Outcome::Pushed { .. } | Outcome::HeldBy { .. } => {
-                    attempted.root != carried.root || attempted.collisions != carried.collisions
+                    attempted.root != carried.root
+                        || attempted.collisions != carried.collisions
+                        || volume_row(attempted) != volume_row(carried)
                 }
             },
         };
@@ -246,31 +254,15 @@ impl<R: Remote> Mirror<R> {
         if let Some(holder) = self.holder(&stopped, published.as_ref())? {
             return Ok(Outcome::HeldBy { holder });
         }
-        let mut second = Vec::new();
-        let mut diverged = Vec::new();
-        for push in pushes {
-            let Some((_, found)) = stopped.iter().find(|(at, _)| *at == push.name) else {
-                second.push(push);
-                continue;
-            };
-            let of = carried_refs
-                .iter()
-                .map(|(of, _)| *of)
-                .find(|of| self.prefix.carried(*of) == push.name);
-            let saved_as = of.map(|of| self.prefix.diverged(of, *found));
-            if let Some(save) = &saved_as {
-                second.push(RefPush {
-                    name: save.clone(),
-                    new: push.new,
-                    rule: Rule::FastForward,
-                });
-            }
-            diverged.push(Divergence {
-                at: push.name,
-                found: *found,
-                saved_as,
-            });
-        }
+        let volume_row = self.prefix.carried(CarriedRef::Row(RowRef::Volume));
+        let fenced = stopped
+            .iter()
+            .find(|(at, _)| *at == volume_row)
+            .map(|(_, found)| *found);
+        let (mut second, mut diverged) = match fenced {
+            Some(line) => self.fenced(carried, &carried_refs, &stopped, line),
+            None => self.saves(pushes, &carried_refs, &stopped),
+        };
         // A save that itself diverged is only reported: its value stays
         // unsent and the rest go in a third push. A stop of any other ref,
         // or of the third push, is a ref that moved between the pushes.
@@ -297,6 +289,99 @@ impl<R: Remote> Mirror<R> {
             PushReport::Sent(sent) => Ok(self.pushed(&sent, diverged)),
             PushReport::Stopped(moved) => Err(Self::moved(&moved)),
         }
+    }
+
+    /// The second push of an attempt whose volume row another start moved
+    /// to `line` (docs/remotes.md, "Homes"): the whole attempt diverges.
+    /// Every carried ref is sent only as its save `diverged/<ref>/<line>`,
+    /// each collision as `diverged/collisions/<tree>/<loser>/<line>`, and
+    /// the published branch not at all: nothing of this volume's line lands
+    /// on the holder's, and one fenced start costs one set of saves (the
+    /// volume row moves only at starts), not a new set per attempt. Each
+    /// ref is reported, its `found` the remote's value where the first push
+    /// stopped it, else `line`.
+    fn fenced(
+        &self,
+        carried: &Carried,
+        carried_refs: &[(CarriedRef, CommitId)],
+        stopped: &[(RemoteRef, CommitId)],
+        line: CommitId,
+    ) -> (Vec<RefPush>, Vec<Divergence>) {
+        let found_at = |at: &RemoteRef| {
+            stopped
+                .iter()
+                .find(|(name, _)| name == at)
+                .map_or(line, |(_, found)| *found)
+        };
+        let mut second = Vec::new();
+        let mut diverged = Vec::new();
+        for (of, new) in carried_refs {
+            let at = self.prefix.carried(*of);
+            let save = self.prefix.diverged(*of, line);
+            second.push(RefPush {
+                name: save.clone(),
+                new: *new,
+                rule: Rule::FastForward,
+            });
+            diverged.push(Divergence {
+                found: found_at(&at),
+                at,
+                saved_as: Some(save),
+            });
+        }
+        for (tree, loser) in &carried.collisions {
+            let at = self.prefix.collision(*tree, *loser);
+            let save = self.prefix.diverged_collision(*tree, *loser, line);
+            second.push(RefPush {
+                name: save.clone(),
+                new: *loser,
+                rule: Rule::CreateOnly,
+            });
+            diverged.push(Divergence {
+                found: found_at(&at),
+                at,
+                saved_as: Some(save),
+            });
+        }
+        (second, diverged)
+    }
+
+    /// The second push of an attempt whose first stopped on refs other than
+    /// the volume row: the rest as they are, each stopped fast-forward ref
+    /// of the prefix as its save, the stopped published branch and
+    /// collision refs only reported.
+    fn saves(
+        &self,
+        pushes: Vec<RefPush>,
+        carried_refs: &[(CarriedRef, CommitId)],
+        stopped: &[(RemoteRef, CommitId)],
+    ) -> (Vec<RefPush>, Vec<Divergence>) {
+        let mut second = Vec::new();
+        let mut diverged = Vec::new();
+        for push in pushes {
+            let Some((_, found)) = stopped.iter().find(|(at, _)| *at == push.name) else {
+                second.push(push);
+                continue;
+            };
+            let of = carried_refs
+                .iter()
+                .map(|(of, _)| *of)
+                .find(|of| self.prefix.carried(*of) == push.name);
+            let saved_as = of.map(|of| self.prefix.diverged(of, *found));
+            if let Some(save) = &saved_as {
+                second.push(RefPush {
+                    name: save.clone(),
+                    new: push.new,
+                    rule: Rule::FastForward,
+                });
+            }
+            diverged.push(Divergence {
+                at: push.name,
+                found: *found,
+                saved_as,
+            });
+        }
+        (second, diverged)
     }
 
     /// The failure of an attempt whose later push found `moved` refs moved
@@ -404,6 +489,15 @@ impl<R: Remote> Mirror<R> {
     pub fn remote(&self) -> &RemoteName {
         &self.remote_name
     }
+}
+
+/// `carried`'s volume row tip, if it carries one.
+fn volume_row(carried: &Carried) -> Option<CommitId> {
+    carried
+        .rows
+        .iter()
+        .find(|(row, _)| *row == RowRef::Volume)
+        .map(|(_, tip)| *tip)
 }
 
 /// Whether an attempt's outcome leaves the remote holding every carried
