@@ -4,7 +4,8 @@
 //! requests and the journal's checkpoints, `agentfs.history.unverified`, and
 //! the failed takes (`agentfs.takes.failing`, `agentfs.takes.failed`), and
 //! the landings that dropped a fork's save (`agentfs.takes.collided`), and
-//! the patch queue (`agentfs.patch.queue_depth`, `.held`, `.blocked`).
+//! the patch queue (`agentfs.patch.queue_depth`, `.held`, `.blocked`), and
+//! a remote-backed volume's unsettled home (`agentfs.home.unsettled_age`).
 //! docs/telemetry.md lists them. Telemetry that is off is the API's no-op
 //! meter, which drops every callback: no caller branches.
 
@@ -29,6 +30,7 @@ mod names {
     pub const PATCH_QUEUE_DEPTH: &str = "agentfs.patch.queue_depth";
     pub const PATCH_HELD: &str = "agentfs.patch.held";
     pub const PATCH_BLOCKED: &str = "agentfs.patch.blocked";
+    pub const HOME_UNSETTLED_AGE: &str = "agentfs.home.unsettled_age";
     pub const LOCK_HOLD: &str = "agentfs.lock.hold";
     pub const LOCK_HOLDS: &str = "agentfs.lock.holds";
     pub const LOCK_HOLD_LONGEST: &str = "agentfs.lock.hold.longest";
@@ -311,6 +313,28 @@ pub fn observe_collisions(
                         ],
                     );
                 }
+            }
+        })
+        .build();
+}
+
+/// Registers `agentfs.home.unsettled_age` (gauge, unit `s`) on `meter`: for
+/// a remote-backed volume, the seconds since its home stopped holding every
+/// change the volume recorded (docs/remotes.md, "Homes"), 0 while it holds
+/// them, read from `age` at each collection while it lives, with attribute
+/// `remote` (`home`, the home's remote name). Always observed, zero
+/// included. Call once per served remote-backed volume.
+pub fn observe_home(meter: &Meter, home: &str, age: Weak<dyn Fn() -> f64 + Send + Sync>) {
+    let home = home.to_owned();
+    meter
+        .f64_observable_gauge(names::HOME_UNSETTLED_AGE)
+        .with_unit("s")
+        .with_description(
+            "Seconds since a remote-backed volume's home stopped holding every recorded change",
+        )
+        .with_callback(move |observer| {
+            if let Some(age) = age.upgrade() {
+                observer.observe(age(), &[KeyValue::new("remote", home.clone())]);
             }
         })
         .build();

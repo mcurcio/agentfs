@@ -9,11 +9,14 @@
 # - a promoted resource attribute (agentfs.volume) becomes a label;
 # - AgentfsNotBuilt goes pending or firing for a volume whose operator
 #   settings name a remote (capability alarms: its pushes run, its
-#   failures are only logged).
+#   failures are only logged);
+# - a remote-backed volume's host whose home refuses its pushes exports
+#   agentfs_home_unsettled_age_seconds, labelled with its home, above zero
+#   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test).
 #
 # Needs PROMETHEUS (the prometheus binary, ci/install-prometheus.sh), curl,
-# jq, /dev/fuse and fusermount3. Runs as any user: the mount is
-# --no-allow-other.
+# jq, python3, git, /dev/fuse and fusermount3. Runs as any user: the mount
+# is --no-allow-other.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -80,6 +83,51 @@ on_exit 'kill "$MOUNT" "$PROM_PID" 2>/dev/null || true'
 wait_for 30 grep '^mounted volume alerts' "$MOUNT_LOG" || { cat "$MOUNT_LOG"; fail "the mount never served"; }
 assert_contains "$(cat "$MOUNT_LOG")" "not built: remote.origin.url (alarms): " "the mount logs the remote as mirrored, its failures only logged"
 
+step "a remote-backed volume whose home refuses its pushes"
+# Made on a local home, then served by `agentfs host` (as the CSI driver
+# starts it: its standard input a socket the launcher holds) from a cache
+# laid out there, after a pre-receive hook began refusing every push. Its
+# launcher then ends the control channel, as a planned move does: the stop
+# pushes the release's records until the home holds them, which it never
+# does here, and the host keeps exporting its metrics meanwhile.
+HOME_GIT=$WORK/home.git
+git init -q --bare "$HOME_GIT"
+printf '[remote "home"]\n\turl = %s\n' "$HOME_GIT" >"$WORK/home.conf"
+made=$("$AGENTFS_BIN" --state "$WORK/made" init --volume homed --include "$WORK/home.conf" --home home)
+HOME_ID=$(awk '$1 == "home" && $2 == "created" { print $3 }' <<<"$made")
+[ -n "$HOME_ID" ] || fail "init --home printed no id: $made"
+rm -rf "$WORK/made"
+printf '#!/bin/sh\necho "refused for the alerts test" >&2\nexit 1\n' >"$HOME_GIT/hooks/pre-receive"
+chmod +x "$HOME_GIT/hooks/pre-receive"
+HOST_LOG=$WORK/host.log
+HOST_PID_FILE=$WORK/host.pid
+python3 - "$HOST_PID_FILE" "$AGENTFS_BIN" --state "$WORK/cache" host --launcher csi --volume homed \
+  --home home --volume-id "$HOME_ID" --include "$WORK/home.conf" --staged-for alerts/p/uid-1 \
+  2>"$HOST_LOG" <<'PY' &
+import socket, subprocess, sys
+ours, theirs = socket.socketpair()
+host = subprocess.Popen(sys.argv[2:], stdin=theirs, stdout=subprocess.DEVNULL)
+theirs.close()
+with open(sys.argv[1], "w") as f:
+    f.write(str(host.pid))
+reader = ours.makefile("rb")
+reader.readline()  # the hello: the host serves
+ours.shutdown(socket.SHUT_WR)  # the launcher's stop
+while reader.readline():
+    pass
+sys.exit(host.wait())
+PY
+HOLDER=$!
+on_exit 'kill "$(cat "$HOST_PID_FILE" 2>/dev/null)" "$HOLDER" "$MOUNT" "$PROM_PID" 2>/dev/null || true'
+wait_for 30 grep -F 'tree PushNotSettled: home:' "$HOST_LOG" || { cat "$HOST_LOG"; fail "the stop never met the refusing home"; }
+pass "the stop pushes again and again to the refusing home"
+wait_for 30 has_series 'agentfs_home_unsettled_age_seconds{agentfs_volume="homed",remote="home"} > 0' || {
+  query 'agentfs_home_unsettled_age_seconds'
+  cat "$HOST_LOG"
+  fail "agentfs_home_unsettled_age_seconds did not rise for the refused home"
+}
+pass "agentfs_home_unsettled_age_seconds rises while the home lacks the volume's changes"
+
 step "every metric the rules name is in Prometheus"
 # agentfs_volume is a label (the promoted agentfs.volume), checked below.
 NAMES=$(grep -o 'agentfs_[a-z_]*' "$RULES" | grep -v -x agentfs_volume | sort -u)
@@ -110,5 +158,10 @@ pass "AgentfsNotBuilt"
 
 kill -TERM "$MOUNT"
 wait "$MOUNT" || { cat "$MOUNT_LOG"; fail "the mount did not exit cleanly"; }
+# The home takes pushes again: the stop's next attempt (its retry is a
+# minute) settles, and the host ends cleanly.
+rm "$HOME_GIT/hooks/pre-receive"
+wait_for 150 sh -c "! kill -0 $HOLDER 2>/dev/null" || { cat "$HOST_LOG"; fail "the host did not end once its home took the pushes"; }
+wait "$HOLDER" || { cat "$HOST_LOG"; fail "the host did not end cleanly once its home took the pushes"; }
 on_exit 'kill "$PROM_PID" 2>/dev/null || true'
 pass "the mount drained"

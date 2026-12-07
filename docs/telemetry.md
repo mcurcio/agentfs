@@ -49,8 +49,8 @@ agentfs run
 agentfs exports these signals through the OpenTelemetry API only. The
 recording engine's go through `agentfs_core::telemetry`; the tree volumes'
 figures (`agentfs.not_built`, the latency figures, the journal's
-checkpoints, `agentfs.history.unverified`, the failed takes and the
-collided landings) through
+checkpoints, `agentfs.history.unverified`, the failed takes, the
+collided landings and a remote-backed volume's unsettled home) through
 `agentfs_engine::telemetry`, on the binary's meter. The binary picks the
 SDK and the exporter.
 
@@ -85,6 +85,7 @@ SDK and the exporter.
 | `agentfs.history.unverified` | gauge, by `verdict` | A tree volume's saves history flagged because the builder's replay did not match the save's record: `unresolved` (no verdict yet, or a verdict note that does not parse) and `mismatch_confirmed` (a later release's check still differs), both always observed, zero included; read from history at each start ([trees](trees.md#when-history-cannot-check-a-save)). Alert `AgentfsHistoryUnverified` |
 | `agentfs.takes.failing` | gauge (`{tree}`) | A tree volume's trees with a queue entry whose last take failed and that is still queued: every later change of that tree waits behind it, and the volume's stop leaves its entries queued. Always observed, zero included ([trees](trees.md#takes)). Alert `AgentfsTakeFailing` |
 | `agentfs.takes.failed` | counter (`{take}`) | A tree volume's takes whose decision or land failed since it opened, each attempt counted. Always observed, zero included ([trees](trees.md#takes)) |
+| `agentfs.home.unsettled_age` | gauge (seconds), per remote (the home) | A remote-backed volume's home ([remotes](remotes.md#homes)): seconds since the home stopped holding every change the volume recorded, counted from the read of the values whose push first left it unsettled (failed, refused by the home, the root held by another volume, a ref diverged and not saved), 0 once an attempt settles it. Observed for each remote-backed volume served, zero included, through its stop's push too: a planned move waits on it. Alert `AgentfsHomeUnsettled` |
 | `agentfs.takes.collided` | counter (`{take}`), by `volume` and `tree` | A tree volume's landings that dropped a fork's save since it opened, by the tree each landed in: the fork's commit is kept under `refs/collisions/<tree>/<loser>` and named in the landing's `Agentfs-Collisions` trailer; a database group's whole transaction is one. Each also writes `tree Collision` to stderr. A point appears with the first such landing in that tree ([trees](trees.md#collisions)) |
 | `agentfs.history_service.fronts` | gauge | Fronts connected to this history service |
 | `agentfs.history_service.superseded` | counter | Front writes the history service skipped because a newer state of the path was already journaled (freeze stamps) |
@@ -380,7 +381,12 @@ configured operator setting whose capability tree volumes do not build
 in full yet, labelled by `capability` (`alarms` for each mirrored remote,
 until tree volumes' push alarms are built); it links
 [Operator settings](trees.md#operator-settings). The `alerts` workflow
-causes it from a real tree mount whose settings name a remote. The other
+causes it from a real tree mount whose settings name a remote.
+`AgentfsHomeUnsettled` is for remote-backed volumes: it is critical once
+`agentfs_home_unsettled_age_seconds` has been over 15 minutes for 5
+minutes, and links [stuck-pushes.md](runbooks/stuck-pushes.md#homes); the
+workflow checks its metric from a real `agentfs host` whose home refuses
+its stop's push, and promtool's unit tests its threshold. The other
 rules but `AgentfsTelemetryExportFailing` are on the recording engine's
 metrics, which no launcher emits any more; promtool's unit tests check
 them.

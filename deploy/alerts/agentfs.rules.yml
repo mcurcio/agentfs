@@ -133,6 +133,21 @@ groups:
             {{ $labels.remote }}. agentfs saved its own head under a diverged
             ref and stopped pushing there; nothing was overwritten.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/divergence.md
+      - alert: AgentfsHomeUnsettled
+        expr: agentfs_home_unsettled_age_seconds > 900
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "home {{ $labels.remote }} has lacked recorded changes of a remote-backed volume for over 15 minutes ({{ $labels.instance }})"
+          description: >-
+            The home {{ $labels.remote }} has not held every change the
+            volume recorded for {{ $value | humanizeDuration }}. Those changes
+            are only in the node's cache: the node's death loses them, and a
+            drain of the node waits until the home holds them. The host's log
+            says why (tree PushFailed, PushRefused, PushHeldBy or
+            PushNotSettled lines).
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
       - alert: AgentfsRemoteMisconfigured
         expr: agentfs_remote_misconfigured > 0
         labels:

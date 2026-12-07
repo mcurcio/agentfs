@@ -13,7 +13,11 @@
 //! remote-backed volume's home is one of them, pushed with the transport's
 //! `HomeRemote` (one atomic push per push); its stop may settle it: the last
 //! attempt repeated on the mirror's schedule, with no deadline, until the
-//! home holds every record built (docs/remotes.md, "Homes").
+//! home holds every record built (docs/remotes.md, "Homes"). The home's
+//! mirror keeps when the home stopped holding every recorded change: from
+//! the read of the built values whose attempt first left it unsettled
+//! (`agentfs_replication::settles`) until an attempt settles it, which
+//! [`HomeWatch`] answers for the `agentfs.home.unsettled_age` gauge.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -83,6 +87,9 @@ struct State {
     settled: bool,
     /// The thread has ended.
     done: bool,
+    /// The home's mirror: since when the home has not held every recorded
+    /// change (none while it holds them).
+    unsettled_since: Option<Instant>,
 }
 
 struct Shared {
@@ -98,6 +105,33 @@ impl Shared {
     fn update(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.lock());
         self.changed.notify_all();
+    }
+}
+
+/// A remote-backed volume's home as its mirror last left it: what the
+/// `agentfs.home.unsettled_age` gauge reads, from any thread, without the
+/// mirror's offers waiting on it.
+#[derive(Clone)]
+pub struct HomeWatch {
+    remote: RemoteName,
+    shared: Arc<Shared>,
+}
+
+impl HomeWatch {
+    /// The home's remote name.
+    pub fn remote(&self) -> &RemoteName {
+        &self.remote
+    }
+
+    /// How long the home has not held every recorded change: from the read
+    /// of the built values whose attempt first left it unsettled (failed,
+    /// refused, held by another volume, a ref diverged and not saved, or
+    /// cancelled) until an attempt settles it; zero while it holds them.
+    pub fn unsettled_for(&self) -> Duration {
+        self.shared
+            .lock()
+            .unsettled_since
+            .map_or(Duration::ZERO, |since| since.elapsed())
     }
 }
 
@@ -167,6 +201,7 @@ impl Mirrors {
                     shared: Arc::clone(&shared),
                     prefix,
                     retry,
+                    home: true,
                 };
                 let thread = std::thread::Builder::new()
                     .name(format!("tree-mirror-{}", spec.name))
@@ -207,6 +242,7 @@ impl Mirrors {
                         shared,
                         prefix,
                         retry,
+                        home: false,
                     }
                     .run();
                 }
@@ -390,6 +426,17 @@ impl Mirrors {
         self.statuses()
     }
 
+    /// The home's watch, for a remote-backed volume.
+    pub(crate) fn home_watch(&self) -> Option<HomeWatch> {
+        self.running
+            .iter()
+            .find(|running| running.home)
+            .map(|running| HomeWatch {
+                remote: running.remote.clone(),
+                shared: Arc::clone(&running.shared),
+            })
+    }
+
     /// Whether the stop settled the home: true with no home, or when its
     /// last attempt left it settled through the stop's point.
     pub(crate) fn home_settled(&self) -> bool {
@@ -570,6 +617,9 @@ struct Driver<R> {
     prefix: Prefix,
     /// The schedule a failed read of the built values is retried on.
     retry: RetrySchedule,
+    /// The volume's home: when it stopped holding every recorded change is
+    /// kept ([`HomeWatch`]).
+    home: bool,
 }
 
 impl<R: Remote> Driver<R> {
@@ -607,10 +657,12 @@ impl<R: Remote> Driver<R> {
                 }
             };
             read_failures = 0;
+            let read_at = Instant::now();
             if !self.begin() {
                 break;
             }
             let offered = self.mirror.offer(&carried, woke);
+            self.track(offered.as_ref(), read_at);
             self.end(offered.as_ref());
             next = match self.mirror.wait() {
                 Wait::Built { after } => self.source.next(after).map(|c| (c, Woke::Built)),
@@ -669,6 +721,7 @@ impl<R: Remote> Driver<R> {
             (carried, state.settle)
         };
         let mut failures = 0u32;
+        let read_at = Instant::now();
         loop {
             self.stop.begin_attempt();
             let offered = if settle {
@@ -677,6 +730,7 @@ impl<R: Remote> Driver<R> {
                 self.mirror.finish(&carried)
             };
             let outcome = offered.as_ref().map(|o| o.settled.outcome.clone());
+            self.track(offered.as_ref(), read_at);
             self.end(offered.as_ref());
             let settled = settle && self.mirror.settled(carried.at);
             self.shared.update(|state| {
@@ -696,6 +750,25 @@ impl<R: Remote> Driver<R> {
             std::thread::sleep(delay);
             self.shared.update(|state| state.attempting = true);
         }
+    }
+
+    /// The home's mirror keeps whether an attempt left the home holding
+    /// every carried ref's value: an attempt that settles clears when it
+    /// stopped; one that does not marks it at `read_at`, the read of the
+    /// values it carried, unless an earlier one marked it already. No
+    /// attempt (none due) changes nothing.
+    fn track(&self, offered: Option<&Offered>, read_at: Instant) {
+        let Some(offered) = offered.filter(|_| self.home) else {
+            return;
+        };
+        let settled = agentfs_replication::settles(&offered.settled.outcome);
+        self.shared.update(|state| {
+            if settled {
+                state.unsettled_since = None;
+            } else if state.unsettled_since.is_none() {
+                state.unsettled_since = Some(read_at);
+            }
+        });
     }
 
     /// The stderr line of one changed result (M5 replaces these with
@@ -744,6 +817,13 @@ impl Domains {
     /// zero remotes.
     pub fn mirrors(&self) -> Vec<MirrorStatus> {
         self.mirrors.statuses()
+    }
+
+    /// A remote-backed volume's home as its mirror leaves it, readable from
+    /// any thread for as long as the caller keeps it (the
+    /// `agentfs.home.unsettled_age` gauge); none for a node-homed volume.
+    pub fn home_watch(&self) -> Option<HomeWatch> {
+        self.mirrors.home_watch()
     }
 
     /// Waits until history has built every record appended before the call

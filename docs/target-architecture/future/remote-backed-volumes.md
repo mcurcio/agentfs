@@ -1,9 +1,10 @@
 # Remote-backed volumes
 
-**Slice 1 built; slices 2 and 3 proposed.** This page proposes CSI volumes whose durable home is a git remote, so
-that a volume follows its pod to any node under normal Kubernetes procedures. Slice 1, a planned move, is built and
-described in [CSI](../../csi.md#15-remote-backed-volumes) and [remotes](../../remotes.md#homes); what remains here
-is the design of slices 2 and 3. The commit that lands the last of its slices deletes this page and moves the
+**Slices 1 and 3 built; slice 2 proposed.** This page proposes CSI volumes whose durable home is a git remote, so
+that a volume follows its pod to any node under normal Kubernetes procedures. Slice 1, a planned move, and slice 3,
+delete and alarms, are built and described in [CSI](../../csi.md#15-remote-backed-volumes),
+[remotes](../../remotes.md#homes), [telemetry](../../telemetry.md#metrics) and
+[stuck-pushes](../../runbooks/stuck-pushes.md#homes); what remains here is the design of slice 2. The commit that lands the last of its slices deletes this page and moves the
 behaviour into the library and operator docs. Rust sketches show surfaces only.
 
 The owner's guidance is in `OWNER-GUIDANCE.md` ("Kubernetes and storage", 2026-12-06 and 2026-12-07). One of those
@@ -14,8 +15,8 @@ this page is a design choice.
 
 A node-homed CSI volume lives on the disk of the node that created it, and the PV's node affinity keeps its pods
 there ([CSI](../../csi.md#11-where-volumes-live)). A remote-backed volume moves with its pod through a planned
-move (slice 1). A node's death, a cache staged for another pod, settling orphan caches, the no-op DeleteVolume's
-alarms and the unsettled gauge are not built: such a start refuses with the decision it would take.
+move (slice 1). A node's death, a cache staged for another pod and settling orphan caches are not built: such a
+start refuses with the decision it would take.
 
 ## 1. What it is
 
@@ -151,7 +152,7 @@ Each lands green. Slices 2 and 3 touch disjoint files, so they can run at the sa
 |---|---|---|---|
 | 1. Tracer: a planned move (**built**; its proof is `ci/e2e-csi-home.sh`, a job of its own in f8, not `ci/e2e-csi-move.sh`) | `homeRemote`; create on the home; the atomic push; depth-1 lay-out with floors; the `ServeCache`, `LayOut` and `Wait` starts; the `leaving` record; cache removal | `agentfs-contracts` (`volume.rs`, `replication.rs`), `agentfs-volume`, `agentfs-replication`, `agentfs-transport`, `agentfs-engine` (lay-out at a commit), `agentfs-service`, `agentfs-cli`, `agentfs-csi`, `deploy/csi`, the chart, `ci/e2e-csi-move.sh`, `csi.md`, `remotes.md`, `trees.md`, `guarantees.md`, `moving.md` | the f8 job: files and a SQLite database written; worker 1 drained; P2 on worker 2 reads them and `integrity_check` passes; root on the git server is one line whose saves carry both nodes; worker 1's directory gone; `kill -9` of the host serves the same pod's cache |
 | 2. Node death | `PushTailThenServe`, `SaveTailThenLayOut`, the whole-attempt rule, settling orphan caches at plugin start | `agentfs-volume` (`decide_start`), `agentfs-replication` (`judge`), `agentfs-csi` (`supervisor.rs`), a new `ci/e2e-csi-node-death.sh`, `divergence.md` | kind: stop worker 1's kubelet while P1 writes; taint it out of service; P2 serves on worker 2; worker 1's pushes land only as saves; worker 1 restarted: its tail saved, its cache removed |
-| 3. Delete and alarms | DeleteVolume's no-op; an unsettled-age gauge and `AgentfsHomeUnsettled` | `agentfs-csi` (`controller.rs`), `agentfs-service` telemetry, `deploy/alerts`, `telemetry.md`, `stuck-pushes.md` | the alerts workflow; kind: a claim deleted, its prefix still on the server |
+| 3. Delete and alarms (**built**; the volume's CSI id `<pv>.home-<remote>` lets every node refuse a fork and keep a deleted volume by its id alone) | DeleteVolume's no-op; an unsettled-age gauge and `AgentfsHomeUnsettled` | `agentfs-csi` (`controller.rs`), `agentfs-service` telemetry, `deploy/alerts`, `telemetry.md`, `stuck-pushes.md` | the alerts workflow; kind: a claim deleted, its prefix still on the server |
 
 ## 8. Costs and what is untested
 

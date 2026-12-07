@@ -1368,6 +1368,86 @@ fn a_settling_stop_waits_for_a_refusing_home() {
     );
 }
 
+/// A refusing pre-receive hook on `home`, open once the marker `open` exists.
+fn refuse_until_open(home: &Path) {
+    let hook = home.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntest -e '{}'\n", home.join("open").display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// The home's watch (the `agentfs.home.unsettled_age` gauge's reading): zero
+/// while the home holds every recorded change; from the attempt that left it
+/// unsettled, a growing age that a later attempt that lands clears; and,
+/// through a settling stop, kept while the home refuses and cleared once the
+/// stop settles it. A node-homed volume has none.
+#[test]
+fn the_homes_unsettled_age_runs_from_the_first_unsettled_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let (_volume, mut staged) = on_home(dir.path(), &home);
+    let watch = staged.domains.home_watch().expect("a remote-backed volume");
+    assert_eq!(watch.remote().as_str(), "home");
+    assert!(agentfs_replication::settles(&staged.outcome()));
+    assert_eq!(watch.unsettled_for(), Duration::ZERO, "the stage settled");
+    refuse_until_open(&home);
+    let before = Instant::now();
+    staged.save("a.txt", b"refused\n");
+    assert!(!agentfs_replication::settles(&staged.outcome()));
+    let first = watch.unsettled_for();
+    assert!(
+        first > Duration::ZERO,
+        "the refused attempt left it unsettled"
+    );
+    assert!(
+        first <= before.elapsed(),
+        "{first:?} counts from the save's read"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        watch.unsettled_for() >= first + Duration::from_millis(50),
+        "it grows"
+    );
+    std::fs::write(home.join("open"), b"").unwrap();
+    staged.save("b.txt", b"lands\n");
+    assert!(agentfs_replication::settles(&staged.outcome()));
+    assert_eq!(
+        watch.unsettled_for(),
+        Duration::ZERO,
+        "an attempt that lands clears it"
+    );
+    // The stop's push: refused, then let through.
+    std::fs::remove_file(home.join("open")).unwrap();
+    staged.unstage();
+    let opener = {
+        let (home, watch) = (home.clone(), watch.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while watch.unsettled_for() < Duration::from_millis(200) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the stop never left the home unsettled"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::fs::write(home.join("open"), b"").unwrap();
+        })
+    };
+    staged
+        .domains
+        .stop_settled(Duration::from_millis(100))
+        .unwrap();
+    opener.join().unwrap();
+    assert_eq!(watch.unsettled_for(), Duration::ZERO, "the stop settled it");
+    let plain = tempfile::tempdir().unwrap();
+    let node = Volume::create(plain.path(), "plain", "p", "");
+    assert!(node.stage(QUICK).domains.home_watch().is_none());
+}
+
 /// A home whose root another volume holds: the stop's attempts end
 /// `HeldBy`, which is not settled, so the stop goes on until the root is
 /// the volume's again.

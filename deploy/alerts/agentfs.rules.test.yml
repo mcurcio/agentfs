@@ -3,7 +3,7 @@
 #   promtool test rules deploy/alerts/agentfs.rules.test.yml
 #
 # Series are as Prometheus stores agentfs's OTLP metrics; `_` is no sample,
-# so `_x5 1x30` is a counter that first appears at its first count. Four
+# so `_x5 1x30` is a counter that first appears at its first count. Five
 # alerts are checked with their annotations (the templates); the rest
 # through the ALERTS series, labels only.
 rule_files:
@@ -142,6 +142,31 @@ tests:
       - expr: ALERTS
         eval_time: 250m
         exp_samples: []
+
+  # A remote-backed volume's home: unsettled for over 15 minutes, held 5
+  # minutes, is critical; a home that settles (its age back to 0) resolves
+  # it, and a settled home never raises it.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_home_unsettled_age_seconds{job="agentfs",instance="node-a",agentfs_volume="v",remote="origin"}'
+        values: '0+60x30 0x30'
+      - series: 'agentfs_home_unsettled_age_seconds{job="agentfs",instance="node-a",agentfs_volume="w",remote="origin"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AgentfsHomeUnsettled
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: AgentfsHomeUnsettled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: origin}
+            exp_annotations:
+              summary: "home origin has lacked recorded changes of a remote-backed volume for over 15 minutes (node-a)"
+              description: "The home origin has not held every change the volume recorded for 21m 0s. Those changes are only in the node's cache: the node's death loses them, and a drain of the node waits until the home holds them. The host's log says why (tree PushFailed, PushRefused, PushHeldBy or PushNotSettled lines)."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
+      - eval_time: 32m
+        alertname: AgentfsHomeUnsettled
+        exp_alerts: []
 
   # The push backlog: an hour old warns, six hours is critical; the age is 0
   # when nothing is unpushed.

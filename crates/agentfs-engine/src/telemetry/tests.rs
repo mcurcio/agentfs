@@ -153,6 +153,27 @@ fn failed_takes_are_observed_zero_included() {
     assert_eq!(metrics.sum(names::TAKES_FAILED, &[]), Some(3));
 }
 
+/// The home's unsettled age is observed at every collection with its
+/// remote, zero included, read from the age as it is then; none once the
+/// volume's reader is gone.
+#[test]
+fn the_homes_unsettled_age_is_observed_zero_included() {
+    let metrics = MetricReader::new();
+    let age = Arc::new(std::sync::Mutex::new(0.0_f64));
+    let read = Arc::clone(&age);
+    let gauge: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(move || *read.lock().unwrap());
+    observe_home(&metrics.meter(scope()), "origin", Arc::downgrade(&gauge));
+    let at = [("remote", "origin")];
+    assert_eq!(metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at), Some(0.0));
+    *age.lock().unwrap() = 42.5;
+    assert_eq!(
+        metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at),
+        Some(42.5)
+    );
+    drop(gauge);
+    assert_eq!(metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at), None);
+}
+
 /// The three patch gauges are observed at every collection, zeros
 /// included, read from the counts as they are then.
 #[test]

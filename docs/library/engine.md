@@ -26,7 +26,7 @@ module; [trees](../trees.md) says what a tree view does and promises.
 | The domains' rows over a tree volume | `store`, `tree_actor` | `TreeStore` (the `VolumeStore`, `ForkStore`, `ClientStore` and `QueueFacts` ports), `Chain`, `RowDomain`, `RowWrite`, `RowEvent` |
 | Line identity across saves | `agentfs_lines`, a leaf the library crate does not re-export: depend on `agentfs-lines` by name | `LineMap` (runs of lines, never bytes), `LineMap::align` (git's histogram diff over two `Image`s, read a line at a time), `LineMap::align_bytes_with`, `histogram_with` and `histogram_files_with` (the diff's `git` child started by the spawner passed: the tree engine passes `TreeGit::start`, a holder of the lease counted by `agentfs_git::git_cli`), `LineMap::append`, `LineMap::expand` (line by line, for the landing rules), `pieces` (where a merged file's lines are in its sources): the line-map library, generic over the caller's numbered version (`Id`). The tree engine reaches it through its lines store (`agentfs_forms::keep::Lines`, [forms](forms.md#the-stores)) and the store's ports, never directly |
 | The landing rules the engine's takes carry out | `agentfs_referee`, which the library crate does not re-export: the engine is its one user ([page](referee.md)) | `land`, `sync`, `undecided` through the `Landed` port, `touches`, the queue's `eligible` and `cut`, and the values they read (`EventNumber`, `LineVersion`, `MergeFileIdentity`, `NameHistory`) |
-| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, `observe_takes`, `observe_collisions`, `observe_patches`, on a `Meter` the caller makes ([telemetry](#telemetry)) |
+| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, `observe_takes`, `observe_collisions`, `observe_patches`, `observe_home`, on a `Meter` the caller makes ([telemetry](#telemetry)) |
 
 ## Git-backed tree views
 
@@ -788,6 +788,7 @@ the binary's `mount` and `host` included. The signal names are in
 | `observe_takes(&meter, counts)` | Once per served volume | `agentfs.takes.failing`, `agentfs.takes.failed` |
 | `observe_patches(&meter, counts)` | Once per served volume | `agentfs.patch.queue_depth`, `agentfs.patch.held`, `agentfs.patch.blocked` (0 or 1), from a `QueueCounts` (`QueueRun::counts`) |
 | `observe_collisions(&meter, volume, counts)` | Once per served volume | `agentfs.takes.collided`, by `volume` (the name passed) and `tree` |
+| `observe_home(&meter, home, age)` | Once per served remote-backed volume | `agentfs.home.unsettled_age` in seconds, by `remote` (the home's name), from the service's `HomeWatch::unsettled_for` |
 
 Each `counts` is a `Weak` of a function the caller keeps alive as long as
 the instruments should read it; each collection calls it and reads nothing

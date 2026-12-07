@@ -7,7 +7,8 @@ with the next successful push. How it works: [remotes](../remotes.md), alarms an
 
 Tree volumes (the sidecar, the Docker examples, `agentfs mount` and the
 CSI driver) have their own section: [A tree volume's
-remotes](#a-tree-volumes-remotes), at the end. Every other section is for
+remotes](#a-tree-volumes-remotes), and a remote-backed volume's home has
+the last one, [Homes](#homes). Every other section is for
 the recording engine, on recording state areas, which no launcher runs any
 more ([moving.md](moving.md) moves the CSI volumes an older driver made);
 its "Under CSI" steps apply to no volume today.
@@ -242,3 +243,112 @@ stays.
 find <remote>/refs/heads -name '*.lock'; ls <remote>/packed-refs.lock
 rm <the lock the error names>
 ```
+
+## Homes
+
+A remote-backed volume ([csi](../csi.md#15-remote-backed-volumes)) keeps
+its history on one remote, its **home**
+([remotes](../remotes.md#homes)); the node holds only a cache. A home that
+does not take the volume's pushes leaves recorded changes on that node
+alone, and holds every planned move of the volume: the old pod stays
+`Terminating` until the home holds everything.
+
+### Symptoms
+
+- Alert `AgentfsHomeUnsettled`: `agentfs.home.unsettled_age{remote}` (the
+  Prometheus series `agentfs_home_unsettled_age_seconds`) has been over 15
+  minutes for 5 minutes. It counts from the read of the values whose push
+  first left the home unsettled, and is 0 while the home holds every
+  change ([telemetry](../telemetry.md#metrics)).
+- The node plugin's log (`kubectl -n agentfs-csi logs <node plugin pod> -c
+  agentfs-csi`) relays the volume's host lines, `[host <id>]`:
+
+  | Line | Means |
+  |---|---|
+  | `tree PushFailed: <home>: <kind>: ...` | No result: by kind, as in [Diagnose by kind](#diagnose-by-kind) |
+  | `tree PushRefused: <home>: <ref>: [remote rejected] ...` | The home refused the push, and with it every ref of the attempt (one atomic push): a hook, a protected ref, a quota |
+  | `tree PushHeldBy: <home>: ...` | Another volume's root is under the prefix: [divergence.md](divergence.md#tree-volumes) |
+  | `tree PushNotSettled: <home>: the home does not hold every recorded change yet; the stop pushes again in <delay>` | A stop is pushing: the pod is leaving the node and waits for the home |
+  | `final push: <home>: failed: ... does not advertise atomic pushes; nothing was sent` (or `tree PushFailed` with that message) | The home stopped advertising `atomic` (`receive.advertiseAtomic`): a home must ([remotes](../remotes.md#homes)) |
+
+- A pod that stays `Terminating`, its node plugin answering NodeUnpublish
+  `Aborted`: `volume <id> is leaving this node: its host pushes until its
+  home holds every recorded change; ...`. `<id>` is the PV's
+  `spec.csi.volumeHandle`, `<pv>.home-<remote>`.
+
+### The leaving record
+
+A planned move (a drain, a deleted pod, a rollout) closes the view and
+keeps the claim's published record on the node, `leaving`:
+
+```sh
+# in the node plugin pod of the pod's node
+cat /var/lib/agentfs-csi/node/published/<id>.json   # "leaving": true
+ls /var/lib/agentfs-csi/volumes/<id>                 # csi.json, state: the cache
+```
+
+While the record is there, every NodeUnpublish answers `Aborted` and a task
+of the plugin runs the volume's host with no view, which pushes to the home
+until it holds every recorded change, with no deadline. A host that stops
+short is started again with `--leaving` after a backoff, and a restarted
+plugin resumes every leaving record the same way. Once the host exits 0,
+the record and the cache go (`volume <id> left this node: ...`) and the
+next NodeUnpublish answers OK.
+
+### Fix the home
+
+Nearly always the fix is the home's: make it reachable, give the credential
+back its write access, lift the hook or rule that refuses
+`refs/agentfs/<volume>/v0/*`, turn `atomic` back on. Credentials files are
+read again at the next attempt. The stop pushes again on its schedule (1, 2,
+4, 8, then every 15 minutes); the drain goes on by itself once a push lands.
+Compare what the home holds with the cache:
+
+```sh
+git ls-remote "$HOME_URL" "refs/agentfs/<volume>/v0/*"
+# in the node plugin pod
+git --git-dir /var/lib/agentfs-csi/volumes/<id>/state/history.git log --oneline root
+```
+
+### Force a stuck leaving to end, and accept the loss
+
+Only when the home cannot take the push in time and the node must go. The
+changes the home lacks are then not in the volume's history: the next pod
+starts from what the home holds. They stay in the cache you set aside, for
+reading by hand.
+
+1. Note what will be lost: the commits of the cache's `root` and
+   `refs/agentfs/*` that the home's refs (above) do not hold.
+2. On the node (a node shell, for example `kubectl debug node/<node> -it
+   --image=busybox` and `chroot /host`), move the cache out of the
+   driver's directory, on the same filesystem:
+
+   ```sh
+   mv /var/lib/agentfs-csi/volumes/<id> /var/lib/agentfs-csi/abandoned-<id>
+   ```
+
+   No start or plugin ever reads it there.
+3. In the node plugin pod's `agentfs-csi` container, kill the volume's host:
+
+   ```sh
+   for p in /proc/[0-9]*; do
+     tr '\0' ' ' <"$p/cmdline" 2>/dev/null |
+       grep -q -- "--state /var/lib/agentfs-csi/volumes/<id>/state host" && echo "${p#/proc/}"
+   done
+   kill -9 <pid>
+   ```
+
+4. The plugin logs `volume <id>: its host stopped before its home held every
+   recorded change (killed by SIGKILL); started again in 1s`, then, finding
+   no cache, ends the leaving: the record goes and it logs `volume <id> left
+   this node: ...`. That line says the home holds every recorded change; here
+   it holds every change but those set aside in step 2. The next
+   NodeUnpublish answers OK and the pod ends; its replacement lays a cache
+   out at the home's tips.
+5. Read what was lost from `/var/lib/agentfs-csi/abandoned-<id>/state/history.git`
+   with git ([recovery-and-undo.md](recovery-and-undo.md)), then remove the
+   directory.
+
+Deleting the PVC does not end a leaving: a claim in use is not deleted until
+its pod has gone, and DeleteVolume of a remote-backed volume removes nothing,
+on any node: its prefix stays on the home.
