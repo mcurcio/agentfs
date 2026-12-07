@@ -536,6 +536,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - Draining a node leaves its agentfs pods `Pending` until its plugin returns.
   A fork claim's pod needs affinity to its source's pod (§14).
 - No capacity enforcement, snapshots or expansion.
+- Not built: a volume whose state lives on a disk attached where its pod
+  lands. A volume moves only through its home (§15).
 - A volume whose clients another launcher attached (an operator's
   `agentfs mount` of the volume that crashed, launcher `cli`) cannot be
   released by the driver: its host's drain ends only launcher `csi`'s
@@ -610,16 +612,26 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   the host killed and its cache served again, staged once, a fork claim of
   it refused on the worker that holds nothing of it, and the claim deleted:
   its PV gone, no worker holding its directory, its prefix still on the
-  server).
+  server); `ci/e2e-csi-node-death.sh` (a remote-backed volume's node death:
+  one worker's kubelet stopped while its pod writes, the node tainted
+  `out-of-service`, the pod laid out and served on the other worker, the
+  stopped worker's pushes landing only as saves named after the new line,
+  and that worker back: its tail saved, its cache removed).
 - **Remote-backed volumes, below kind:** the supervisor's tests (a `leaving`
   unpublish answered `Aborted` until a host exits 0, a host that stops short
   started again with `--leaving`, a plugin restart resuming a leaving or
   letting a view whose target is gone leave, exit 69 answered `UNAVAILABLE`,
-  the create in a scratch state area); the gRPC tests (any mode but
+  the create in a scratch state area, a cache no record names leaving at
+  plugin start, a leaving cut short mid-removal finished); the gRPC tests (any mode but
   ReadWriteOncePod refused, the id in the context and no topology, a fork
   of a remote-backed claim refused); the service's settling stop against a
-  home that refuses pushes, and one whose root another volume holds
-  (`crates/agentfs-service/tests/mirrors.rs`); `agentfs host --home` against a local bare
+  home that refuses pushes, and one whose root another volume holds, a dead
+  node's pushes landing only as saves and its next start saving its tail and
+  laying out again, a rebooted node pushing its tail then serving, a cache
+  laid out and never staged laid out again
+  (`crates/agentfs-service/tests/mirrors.rs`); the start's decisions and
+  Replication's whole-attempt fence (`agentfs-volume`'s `start` and
+  `agentfs-replication`'s `mirror` unit tests); `agentfs host --home` against a local bare
   home (`crates/agentfs-cli/tests/launcher_host.rs`: created then adopted, a
   cache laid out on one node and another, a killed host serving its cache
   staged once, an empty home waiting with nothing written); the atomic push
@@ -807,6 +819,25 @@ every recorded change, and `AgentfsHomeUnsettled` fires past 15 minutes;
 [stuck-pushes.md](runbooks/stuck-pushes.md#homes) has the procedure,
 including forcing a stuck leaving to end.
 
-A home that is down holds
-every drain of its volumes.
+**Where the home runs.** A home that is down holds every drain of its
+volumes: the drain waits until it serves again, or until an operator forces
+the leaving to end and accepts the loss
+([stuck-pushes.md](runbooks/stuck-pushes.md#force-a-stuck-leaving-to-end-and-accept-the-loss)).
+The chart's git server, as a home, needs network storage: never node-local
+and never an agentfs volume, so that a drain of its node reschedules it and
+the stops waiting on it settle once it serves again. A volume's patch
+inbox is fetched again from its patch remote at each start: name the home
+as the patch remote, so the queue follows the volume.
+
+**Costs.** The home's push runs the `git` program and the mirrors' run
+libgit2: libgit2 never asks for the `atomic` capability
+([architecture](architecture.md#technology-choices)). A start's time is the
+fetch of the tips' trees, about the volume's size; it is not measured.
+
+**Not tested:** homes on GitHub, GitLab or Gitea (their `atomic` is
+documented, not run); the no-op DeleteVolume called by every node's
+provisioner (read in external-provisioner's source; on kind the one
+provisioner that answers is tested). A node's death is tested on kind with
+the node's kubelet stopped and its containers running, not with a powered
+off node.
 

@@ -65,7 +65,6 @@ Smaller slices, one page each:
 | The integrator's checkpoint and the patch queue's notices | [Checkpoints and patch notices](future/integrator-hooks.md) |
 | Recording, committing and pushing with no mount | [Recording without a mount](future/recording-without-a-mount.md) |
 | A state area on NFS | [State on NFS](future/state-on-nfs.md) |
-| CSI volumes whose home is a git remote, so a volume follows its pod to any node | [Remote-backed volumes](future/remote-backed-volumes.md) |
 
 ## How to read a page
 

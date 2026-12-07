@@ -206,6 +206,7 @@ from what the remote answers, so a repair is seen at the next attempt.
 | `tree PushHeldBy: <remote>: refs/agentfs/<volume>/v0/root holds volume <uuid>'s history; nothing is pushed there` | The prefix holds another volume's commits: two volumes with one name on this remote, or this volume was re-created after its state was lost |
 | `tree PushFenced: <home>: refs/agentfs/<volume>/v0/rows/volume holds <line>: another start holds the volume's line; every ref is saved as refs/agentfs/<volume>/v0/diverged/<ref>/<line>` | A remote-backed volume's cache pushes after another node started the volume ([A dead node's tail](#a-dead-nodes-tail)) |
 | `tree CacheTailSaved: <volume>: the home <home> holds the cache's tail through <point> (<n> ref(s) saved under diverged/); ...` | A node back from its death saved its tail at its next start, then laid its cache out again |
+| `tree StartWaits: Diverged: nothing was served or written` | A remote-backed volume's start found the home's root saved over by its line: a late push of a dead node moved it ([A home's root a late push moved](#a-homes-root-a-late-push-moved)) |
 
 Recording, saves and the other remotes carry on. Each line is printed
 once, when it starts, and `tree PushSettled` follows once the remote holds
@@ -322,6 +323,40 @@ is lost from history, as [csi](../csi.md#15-remote-backed-volumes) says.
 Covered by the service's tests (`a_dead_nodes_pushes_land_only_as_saves`
 in `crates/agentfs-service/tests/mirrors.rs`) and by CI on kind
 (`ci/e2e-csi-node-death.sh`, a job of f8).
+
+### A home's root a late push moved
+
+A push the dead node negotiated before the new line's `VolumeStaged` landed
+can still land after it, root included (the node was declared dead while it
+still ran, against Kubernetes' rule). The line's next attempt then finds the
+home's root off its history and saves its own root as
+`diverged/root/<found>` (`tree PushDiverged`); the pod keeps recording and
+serving. The next start of the volume, on any node, waits with nothing
+written (`tree StartWaits: Diverged`, NodePublish `Unavailable`) until an
+operator puts the root back on one line.
+
+To keep the live line, set the late root aside under `overwritten/` and
+delete the root while it still holds it, in one atomic push; then create
+the root again at the line's save, expected absent:
+
+```sh
+FOUND=<found>                                      # from the PushDiverged line
+# After Inspect's fetch: the line's own root, as it saved it.
+OURS=$(git --git-dir "$SCRATCH" rev-parse "refs/theirs/diverged/root/$FOUND")
+git --git-dir "$SCRATCH" push -q --atomic "$URL" \
+  "$FOUND:refs/agentfs/$VOL/v0/overwritten/$FOUND" \
+  --force-with-lease="refs/agentfs/$VOL/v0/root:$FOUND" ":refs/agentfs/$VOL/v0/root"
+git --git-dir "$SCRATCH" push -q "$URL" \
+  --force-with-lease="refs/agentfs/$VOL/v0/root:" "$OURS:refs/agentfs/$VOL/v0/root"
+```
+
+A start between the two pushes finds no root and waits. The line's next
+attempt fast-forwards the root from there, and the next start lays out at
+it. Once `tree PushSettled` is printed, delete the save
+`diverged/root/<found>`, leased on what it holds, as above. The late root's
+own changes are in `overwritten/<found>`: read them as
+[A dead node's tail](#a-dead-nodes-tail) does, with
+`refs/theirs/overwritten/$FOUND` after a fetch in place of the save.
 
 ### Held by another volume
 
