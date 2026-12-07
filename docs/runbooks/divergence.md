@@ -204,6 +204,8 @@ from what the remote answers, so a repair is seen at the next attempt.
 | `tree PushDiverged: <remote>: refs/agentfs/<volume>/v0/<ref> holds <found>; saved as refs/agentfs/<volume>/v0/diverged/<ref>/<found>` | Another writer moved one of the prefix's refs (`root`, a `rows/...` chain) or notes refs to `<found>`, a commit of no other volume. This volume's value is saved under `diverged/`, and later attempts move the save forward with it |
 | `tree PushDiverged: <remote>: refs/heads/<name> holds <found>; left as it is` | The published branch holds other history: someone pushed to it, a pull request was merged into it on a forge, or the name was another history's already. The prefix's root is unaffected |
 | `tree PushHeldBy: <remote>: refs/agentfs/<volume>/v0/root holds volume <uuid>'s history; nothing is pushed there` | The prefix holds another volume's commits: two volumes with one name on this remote, or this volume was re-created after its state was lost |
+| `tree PushFenced: <home>: refs/agentfs/<volume>/v0/rows/volume holds <line>: another start holds the volume's line; every ref is saved as refs/agentfs/<volume>/v0/diverged/<ref>/<line>` | A remote-backed volume's cache pushes after another node started the volume ([A dead node's tail](#a-dead-nodes-tail)) |
+| `tree CacheTailSaved: <volume>: the home <home> holds the cache's tail through <point> (<n> ref(s) saved under diverged/); ...` | A node back from its death saved its tail at its next start, then laid its cache out again |
 
 Recording, saves and the other remotes carry on. Each line is printed
 once, when it starts, and `tree PushSettled` follows once the remote holds
@@ -273,6 +275,53 @@ prefix's `root`; set another `agentfsRootBranch` (the next start publishes
 there, and the old branch stays); or have the branch's owner, with the
 host's own tools, put it back on the root's line, after which the next
 attempt fast-forwards it.
+
+### A dead node's tail
+
+A remote-backed volume's home holds one line: the volume row
+(`rows/volume`) names the start that holds it. A node declared dead
+(`node.kubernetes.io/out-of-service`, or the pod force-deleted) loses the
+line to the node the pod moved to, whose lay-out records the `VolumeStaged`
+`<line>` ([csi](../csi.md#15-remote-backed-volumes)). Whatever the dead node
+recorded after its last settled push is its tail. When it pushes again (its
+host never stopped, or its next start or its leaving), the home has moved
+its volume row, so the whole attempt is fenced: every ref it carries is
+created or fast-forwarded only as a save named after `<line>`, and the root,
+the rows and the published branch stay the line's.
+
+| The dead node's ref | Its save |
+|---|---|
+| `root`, a `rows/<row>` chain, a notes ref | `diverged/<ref>/<line>` |
+| a collision ref `collisions/<tree>/<loser>` | `diverged/collisions/<tree>/<loser>/<line>`, created only |
+| the published branch | not pushed |
+
+The tail's last `rows/volume` value is a `VolumeReleased` (the leaving's)
+or the dead pod's `VolumeStaged`; its root save holds every change the dead
+pod made. Nothing needs doing for the volume to keep working: the line goes
+on, and the node's cache is removed once the save holds the tail. To take
+the dead pod's changes, read them and copy what is wanted through the live
+pod's mount:
+
+```sh
+LINE=<line>                                        # from the PushFenced line
+git --git-dir "$SCRATCH" fetch -q "$URL" "+$P/*:refs/theirs/*"
+# The dead pod's changes, after the last commit the line shares:
+git --git-dir "$SCRATCH" log --format='%h %ad %s' \
+  "refs/theirs/root..refs/theirs/diverged/root/$LINE"
+git --git-dir "$SCRATCH" diff \
+  "$(git --git-dir "$SCRATCH" merge-base refs/theirs/root "refs/theirs/diverged/root/$LINE")" \
+  "refs/theirs/diverged/root/$LINE"
+```
+
+Keep the saves as the record of what the dead pod did; delete them, leased
+on what they hold, only when that record is not wanted. Several saves with
+one `<line>` are one tail; a later death adds saves named after its own
+line. A cache that never pushed its tail and whose node does not come back
+is lost from history, as [csi](../csi.md#15-remote-backed-volumes) says.
+
+Covered by the service's tests (`a_dead_nodes_pushes_land_only_as_saves`
+in `crates/agentfs-service/tests/mirrors.rs`) and by CI on kind
+(`ci/e2e-csi-node-death.sh`, a job of f8).
 
 ### Held by another volume
 

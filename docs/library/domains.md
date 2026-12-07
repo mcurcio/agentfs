@@ -133,7 +133,7 @@ decision is the mirror's. What it does on a remote is in
 |---|---|
 | `Mirror::new(remote, published, volume, retry, port)` | A mirror of the volume (`VolumeIdentity`: its name and UUID) on `remote`, its root also published as `published` (`agentfsRootBranch`), failures retried on `retry` (`RetrySchedule::DEFAULT`: 60 s doubling to 15 min) |
 | `wait()` | What the driver waits for next: `Wait::Built { after }`, a built point past the last offered, or `Wait::Retry { at_most }` after a failure |
-| `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root or collision refs changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
+| `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root, the collision refs or the volume row changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
 | `finish(&carried)` | The stop's last attempt, never retried; none when the last attempt carried the same values and either pushed with nothing diverged or refused, or found the prefix held by another volume |
 | `settle(&carried)` | A settling stop's attempt: one attempt unless `settled(carried.at)`. Unlike `finish`, a last `HeldBy` is attempted again, because it does not settle |
 | `settled(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
@@ -158,10 +158,23 @@ for no cache; `home` is `HomeRead::NotAsked`, `Unreachable` or
 `Seen(&HomeSeen)`. It answers `StartStep::AskHome` (fetch the tips and ask
 again) or `StartStep::Decided(StartDecision)`: `ServeCache` (the cache
 staged for this pod, or a leaving start), `LayOut { at }` (no cache),
-`PushTailThenServe` and `SaveTailThenLayOut` (a cache of another pod; not
-built), or `Wait(StartBlocked)`: `Unreachable`, `Lost`, `OtherVolume`,
-`Diverged` or `NoCache`. `Volume::stage_for(at, pod, by)` stages for a
-workload pod: its `VolumeStaged` names the pod.
+`PushTailThenServe` (a cache of another pod, and the home's volume row is
+the cache's own `VolumeStaged`), `SaveTailThenLayOut` (a cache of another
+pod, and another start holds the row), or `Wait(StartBlocked)`:
+`Unreachable`, `Lost`, `OtherVolume`, `Diverged` or `NoCache`.
+`Volume::stage_for(at, pod, by)` stages for a workload pod: its
+`VolumeStaged` names the pod, and a volume already staged records nothing.
+`Volume::stage_anew(at, pod, by)` always records a `VolumeStaged`, so a start
+that takes the volume's line (a lay-out, or a new pod on the cache's own
+line) moves the volume row even over a row staged for a pod that died.
+
+A mirror's attempt that finds the home's `rows/volume` stopped (not on its
+history) is fenced: another start holds the line. Every carried ref is then
+sent only as a save named after the row's value (`diverged/<ref>/<line>`,
+collisions as `Prefix::diverged_collision(tree, loser, line)`, created
+only), and the published branch is not sent; each `Divergence` names that
+value as its `found`. Saves settle, so a fenced stop settles once they hold
+the tail ([remotes](../remotes.md#a-diverged-ref)).
 
 The shared kernel's values say where every ref goes. `Prefix::of(&name)`
 gives `refs/agentfs/<volume>/v<MAJOR>/` and the notes prefix: `carried`,

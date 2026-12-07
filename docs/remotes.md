@@ -222,6 +222,16 @@ another writer: a divergence. What the remote holds there is left as it is.
   only **reported**, left as they are.
 - Every attempt tries the original ref first, so once an operator moves it
   back onto the volume's history, the next due attempt pushes there again.
+- **A stopped volume row fences the whole attempt.** When the ref that
+  stopped is `rows/volume`, another start holds the volume's line (a
+  remote-backed volume laid out on another node,
+  [csi](csi.md#15-remote-backed-volumes)), and the value it holds, `<line>`,
+  names every save: each ref the attempt carries goes only to
+  `diverged/<ref>/<line>`, a collision ref to
+  `diverged/collisions/<tree>/<loser>/<line>` (created only), and the
+  published branch nowhere. One line, `tree PushFenced: <remote>:
+  <prefix>rows/volume holds <line>: ...`, stands for the whole attempt
+  ([runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail)).
 
 Each is a line `tree PushDiverged: <remote>: <ref> holds <found>; saved as
 <save>` (or `; left as it is`). Resolve it with
@@ -330,6 +340,7 @@ attempt, and one for each stale lock it handles at its start:
 |---|---|
 | `tree PushFailed: <remote>: <kind>: <message>; retry in <delay>` | No result; `kind` is `unreachable`, `auth`, `untrusted_host`, `refused`, `local` or `non_fast_forward` (as for the [recording engine](#when-a-push-is-rejected)) |
 | `tree PushDiverged: <remote>: <ref> holds <found>; saved as <save>` | Another writer moved `<ref>` ([A diverged ref](#a-diverged-ref)); `; left as it is` for one only reported |
+| `tree PushFenced: <remote>: <prefix>rows/volume holds <line>: another start holds the volume's line; every ref is saved as <prefix>diverged/<ref>/<line>` | [A stopped volume row](#a-diverged-ref) fenced the attempt; its saves have no line of their own |
 | `tree PushRefused: <remote>: <ref>: <message>` | The remote refused that ref: a hook, a protected branch. Only a smart HTTP or SSH server refuses: a path or `file://` remote runs no hooks ([how a push is made](#the-layout-on-a-remote)) |
 | `tree PushHeldBy: <remote>: <ref> holds volume <uuid>'s history; nothing is pushed there` | [Held by another volume](#held-by-another-volume) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again, after any of the others |

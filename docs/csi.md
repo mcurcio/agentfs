@@ -736,12 +736,18 @@ host then:
 |---|---|---|
 | staged for this pod's uid | not asked | serves the cache: a host crash or a plugin restart |
 | none | the prefix carries the id | fetches every live ref's tip at depth 1, lays the cache out at the root's tip with every counter past the highest the tips carry, records `VolumeStaged` for the pod, pushes, and serves (`tree CacheLaidOut: <volume>: at <root> of the home <remote>`) |
+| staged for another pod (a rebooted node, a new pod of the same claim) | its volume row is the cache's own `VolumeStaged`: no other node started since | records `VolumeStaged` for the new pod, and pushes it with the cache's tail in one atomic push, waited for up to 60 s (`tree CacheTailPushed`, or `tree CacheTailNotPushed` and pushed again on the mirror's schedule), then serves |
+| staged for another pod (a node back from its death) | its volume row is another start's | pushes the cache's tail, which the home takes only as saves under `diverged/` named after that start's line (`tree PushFenced`, then `tree CacheTailSaved`), removes the cache, and lays it out again as with none; a tail the home did not take waits (`tree CacheTailNotSaved`), the cache kept |
 | any | unreachable, no prefix, another volume's, or root saved as diverged | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable`, and the kubelet retries |
 
-A cache staged for another pod (a node back from its death, a rebooted
-node) is not built yet: its start refuses with the decision it would take,
-nothing written, and the kubelet retries. Database
-groups are laid out whole at their last recorded point.
+A lay-out writes `<state>.laying-out` (durably) before it starts and removes
+it once the cache is staged. A start that finds it removes the cache, which
+holds nothing the home lacks, and starts as with none (`tree
+CacheNeverStaged`). Every lay-out records its own `VolumeStaged`, even over a
+row staged for a pod that died: that row value is the new line, and a
+pod's pushes from another node land only as saves named after it
+([remotes](remotes.md#a-diverged-ref)). Database groups are laid out whole at
+their last recorded point.
 
 **A planned move.** NodeUnpublish closes the view, keeps the published record
 marked `leaving` and answers `Aborted`. Its host drains the volume, then
@@ -756,15 +762,32 @@ with `--leaving` after a backoff, and a restarted plugin resumes every
 target is removed, and a restarted plugin that finds a remote-backed view
 whose target is gone lets it leave the same way, never drops it: a cache
 is removed only once its host exits 0, and a host whose stop ended without
-the home settled exits non-zero.
+the home settled exits non-zero. The volume directory goes before the record,
+its state area renamed `state.settled` first, so a crash mid-removal leaves
+no cache a host could serve. A restarted plugin that finds a remote-backed
+cache no record names (an open that failed after its lay-out) lets it leave
+the same way, answering a publish of it `Aborted` until it is gone
+(`reconciled: ... N orphan cache(s) leaving`); a remote-backed volume
+directory with no cache is removed.
+
+**A node's death.** Kubernetes frees the claim of a node that is gone:
+taint it `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` once it
+is shut down, or force-delete the pod. The new pod's node lays its cache out
+at the last change the home holds, and its `VolumeStaged` becomes the
+volume's line. Whatever the dead node recorded after its last push is not
+on that line. If the node comes back with its host still running, every
+push it makes lands only as saves under `diverged/`, each named after the
+new line, and never moves the root or the published branch (`tree
+PushFenced` in its plugin log). When its kubelet unpublishes the old pod,
+the leaving pushes the tail the same way and removes the cache. Read and
+recover the saves with [runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail).
 
 **Deleting a claim** removes nothing: the volume stays on its home. The
 admission policy admits this driver's PVs with no node affinity when they
 carry `homeRemote` and `volumeId`, so any node's provisioner may create or
 delete them; their history is on the home.
 
-**Not built yet:** a node's death (its cache's tail pushed as diverged saves,
-caches no record names settled at plugin start), alarms for a home that does
-not settle, and forks of a remote-backed source. A home that is down holds
+**Not built yet:** alarms for a home that does not settle, and forks of a
+remote-backed source. A home that is down holds
 every drain of its volumes.
 

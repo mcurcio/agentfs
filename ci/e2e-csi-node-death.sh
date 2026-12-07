@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# End-to-end test of a remote-backed volume's node death (docs/csi.md
+# "Remote-backed volumes", docs/runbooks/divergence.md "A dead node's
+# tail") on a two-worker kind cluster, its home the runner's git server
+# (ci/git-http-server.sh). The driver comes from charts/agentfs-csi in this
+# tree with a `cihome` profile whose remote `origin` is that server. The
+# node is "dead" the way Kubernetes' rule forbids: its kubelet is stopped
+# while its containers, the pod and the node plugin, go on running and
+# reaching the home. Each line is one assertion:
+#
+#   a. P1 on A writes a counter every second; A's kubelet stopped, it still
+#      writes and A still pushes to the home's root;
+#   b. P1 frozen and its pushes settled, A tainted out of service: P2 starts
+#      on B, lays its cache out from the home and takes the volume's line
+#      (its VolumeStaged on the home's volume row), and its writes reach
+#      the root;
+#   c. P1 thawed: A's pushes land only as saves named after B's line
+#      (diverged/root/<line> holds A's newer counter), never on the root,
+#      and every save under diverged/ is named after that line;
+#   d. A's kubelet started again: the old pod's unpublish settles A's tail
+#      as saves (diverged/rows/volume/<line> ends with VolumeReleased), A's
+#      cache is removed, and P2 still serves the root unchanged by A.
+#
+# Needs docker, kind, kubectl, helm, a kind cluster $KIND_CLUSTER (default
+# agentfs-node-death) made from ci/kind/two-workers.yaml with the image
+# agentfs:ci loaded, FUSE on the host, and the git server from
+# ci/git-http-server.sh with GIT_SERVER_EXTRA_LISTEN=$(this script gateway).
+#
+#   ci/e2e-csi-node-death.sh      # ci/e2e-csi-node-death.sh diagnose after a failure
+
+. "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/tree-git-test-lib.sh"
+
+KIND_CLUSTER=${KIND_CLUSTER:-agentfs-node-death}
+NODE_A=$KIND_CLUSTER-worker
+NODE_B=$KIND_CLUSTER-worker2
+DNS=agentfs-csi
+APPS=agentfs-csi-e2e-node-death
+DRIVER=agentfs.mcurcio.github.io
+BASE=/var/lib/agentfs-csi/volumes
+PLUGIN_LABEL=app.kubernetes.io/name=agentfs-csi-node
+TAINT=node.kubernetes.io/out-of-service
+
+kd() { kubectl -n "$DNS" "$@"; }
+ka() { kubectl -n "$APPS" "$@"; }
+
+gateway() {
+  docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' |
+    tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p
+}
+
+diagnose() {
+  set +e
+  step "diagnose"
+  kubectl get nodes -o wide
+  kubectl describe node "$NODE_A" | sed -n '/Taints/,/Conditions/p'
+  kubectl get pods -A -o wide
+  kubectl get pv -o yaml
+  ka get pvc,pods -o wide
+  ka describe pods
+  ka get events --sort-by=.lastTimestamp | tail -n 60
+  kd get events --sort-by=.lastTimestamp | tail -n 40
+  for pod in $(kd get pods -o name); do
+    kd logs "$pod" -c agentfs-csi --tail=300 2>/dev/null | sed "s|^|$pod: |"
+    kd logs "$pod" -c agentfs-csi --previous --tail=60 2>/dev/null | sed "s|^|$pod (previous): |"
+  done
+  for node in "$NODE_A" "$NODE_B"; do
+    echo "---- volumes on $node"
+    docker exec "$node" sh -c "systemctl is-active kubelet; ls -la $BASE $BASE/*; ls /var/lib/agentfs-csi/node/published" 2>&1
+  done
+  echo "---- git server"
+  git --git-dir "${GIT_SERVER_REPOS:-/nonexistent}/history.git" for-each-ref 2>/dev/null
+  tail -n 60 "${GIT_SERVER_DIR:-/nonexistent}"/logs/*.log 2>/dev/null
+  return 0
+}
+
+case "${1:-}" in
+gateway) gateway; exit 0 ;;
+diagnose) diagnose; exit 0 ;;
+"") ;;
+*) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
+esac
+
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}"
+REMOTE=$GIT_SERVER_REPOS/history.git
+W=$(mktemp -d "${RUNNER_TEMP:-/tmp}/e2e-node-death.XXXXXX")
+# Whatever happens, A's kubelet runs again for the diagnosis and clean-up.
+on_exit "docker exec $NODE_A systemctl start kubelet >/dev/null 2>&1; docker exec $NODE_A sh -c 'kill -CONT \$(cat /tmp/ticker.pid 2>/dev/null) 2>/dev/null'; true"
+
+plugin_on() { # node
+  kd get pod -l "$PLUGIN_LABEL" --field-selector "spec.nodeName=$1" -o go-template \
+    --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+    sed -n 1p
+}
+plugin_log() { kd logs "$(plugin_on "$1")" -c agentfs-csi 2>/dev/null; }
+plugin_ready() { kd wait --for=condition=Ready "pod/$(plugin_on "$1")" --timeout=5s; }
+in_pod() { ka exec "$1" -- sh -c "$2"; }
+# git on the home, the runner's server.
+rgit() { git --git-dir "$REMOTE" "$@"; }
+# A file's content at a commit of the home (docs/trees.md).
+file_at() { rgit show "$1:files/$(tree_git_fanned "$2")" 2>/dev/null; } # rev path
+nodes_of() { # range: the Agentfs-Node of each commit, one per line
+  rgit log --format='%(trailers:key=Agentfs-Node,valueonly,separator=)' "$@" | sed '/^$/d' | sort -u
+}
+app_pod() { # the app's pod not being deleted, and its node
+  ka get pods -l app=death-app -o go-template \
+    --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}} {{.spec.nodeName}}{{"\n"}}{{end}}{{end}}' |
+    sed -n 1p
+}
+app_ready_on() { # node
+  local pod node
+  read -r pod node <<<"$(app_pod)"
+  [ "$node" = "$1" ] && ka wait --for=condition=Ready "pod/$pod" --timeout=5s
+}
+node_not_ready() {
+  [ "$(kubectl get node "$NODE_A" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" != True ]
+}
+node_ready() {
+  [ "$(kubectl get node "$NODE_A" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+}
+# Waits up to <seconds> for <command...> to succeed.
+until_ok() { # seconds message command...
+  local deadline=$((SECONDS + $1)) message=$2
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    [ $SECONDS -lt $deadline ] || fail "$message"
+    sleep 2
+  done
+  pass "$message"
+}
+
+step "git server, cluster and driver"
+rm -rf "$REMOTE"
+git init -q --bare "$REMOTE"
+{ echo "agentfs:$(openssl passwd -apr1 ci-csi-password)"; } >"$GIT_SERVER_HTPASSWD"
+GW=$(gateway)
+[ -n "$GW" ] || fail "no IPv4 gateway on the kind network"
+for node in "$NODE_A" "$NODE_B"; do
+  kubectl get node "$node" >/dev/null || fail "no node $node (ci/kind/two-workers.yaml)"
+done
+kubectl apply -f deploy/csi/namespace.yaml
+kubectl apply -f ci/k8s-csi/driver/git-server.yaml
+kubectl apply -f - <<EOF
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: git-server-runner
+  namespace: $DNS
+  labels:
+    kubernetes.io/service-name: git-server
+    endpointslice.kubernetes.io/managed-by: ci.agentfs
+addressType: IPv4
+ports:
+  - name: http
+    port: 8080
+    protocol: TCP
+endpoints:
+  - addresses: ["$GW"]
+EOF
+cat >"$W/cihome.config" <<'EOF'
+# CI: the home of every volume of the agentfs-home-ci class, the runner's
+# git server (git's receive-pack advertises atomic).
+[remote "origin"]
+	url = http://git-server.agentfs-csi.svc.cluster.local:8080/git/history.git
+	agentfsCredentials = /etc/agentfs-csi/credentials/ci-origin
+EOF
+cat >"$W/values.yaml" <<'EOF'
+image:
+  repository: agentfs
+  tag: ci
+credentials:
+  stringData:
+    ci-origin: |
+      username=agentfs
+      password=ci-csi-password
+storageClasses:
+  - name: agentfs-home-ci
+    parameters:
+      profile: cihome
+      homeRemote: origin
+EOF
+helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
+  -f "$W/values.yaml" \
+  --set-file profiles.cihome.config="$W/cihome.config" \
+  --wait --timeout 5m
+for node in "$NODE_A" "$NODE_B"; do
+  until_ok 180 "the node plugin on $node is Ready" plugin_ready "$node"
+done
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: $APPS
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+EOF
+
+step "(a) P1 on A writes; A's kubelet stopped, it writes and pushes on"
+kubectl cordon "$NODE_B"
+# The ticker writes its pid where the node can read it (/proc of A), so the
+# test can freeze it while A's kubelet is down.
+ka apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+spec:
+  storageClassName: agentfs-home-ci
+  accessModes: [ReadWriteOncePod]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: death-app }
+  template:
+    metadata:
+      labels: { app: death-app }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: agentfs:ci
+          imagePullPolicy: Never
+          command:
+            - sh
+            - -c
+            - |
+              trap 'exit 0' TERM
+              : agentfs-death-ticker
+              i=0
+              while :; do
+                i=$((i + 1))
+                printf '%s' "$i" > /data/.tick && mv /data/.tick /data/tick
+                sleep 1
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /data, mountPropagation: HostToContainer }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: data }
+EOF
+until_ok 300 "P1 is Ready on A" app_ready_on "$NODE_A"
+kubectl uncordon "$NODE_B"
+read -r P1 _ <<<"$(app_pod)"
+PV=$(ka get pvc data -o jsonpath='{.spec.volumeName}')
+[ -n "$PV" ] || fail "the claim is not bound"
+assert_eq "$DRIVER" "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.driver}')" "the PV names the agentfs driver"
+V=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volume}')
+P=refs/agentfs/$V/v0
+ROOT=$P/root
+echo "volume $V ($PV), first pod $P1"
+tick_on_root() { [ "$(file_at "$ROOT" tick)" -ge "$1" ] 2>/dev/null; } # at least
+until_ok 120 "A pushes P1's counter to the home's root" tick_on_root 3
+# The ticker's pid, from A's /proc (the node image need not have pgrep).
+ticker=$(docker exec "$NODE_A" sh -c 'for p in /proc/[0-9]*; do
+  tr "\0" " " <"$p/cmdline" 2>/dev/null | grep -- "agentfs-death-ticke[r]" >/dev/null && echo "${p#/proc/}"
+done; exit 0' | sed -n 1p)
+[ -n "$ticker" ] || fail "no ticker of P1 runs on A"
+docker exec "$NODE_A" sh -c "echo $ticker >/tmp/ticker.pid"
+docker exec "$NODE_A" systemctl stop kubelet
+pass "A's kubelet is stopped; P1 and A's node plugin go on running"
+until_ok 180 "A is NotReady" node_not_ready
+before=$(file_at "$ROOT" tick)
+until_ok 60 "A still pushes P1's writes with its kubelet stopped" tick_on_root $((before + 3))
+
+step "(b) P1 frozen, A out of service: P2 lays out on B and takes the line"
+docker exec "$NODE_A" kill -STOP "$ticker"
+# A pushes on each save: once P1 stops, the root stops moving.
+settled_root() {
+  local a b
+  a=$(rgit rev-parse "$ROOT")
+  sleep 10
+  b=$(rgit rev-parse "$ROOT")
+  [ "$a" = "$b" ]
+}
+until_ok 120 "A's last push settled on the home" settled_root
+R_A=$(rgit rev-parse "$ROOT")
+FROZEN=$(file_at "$ROOT" tick)
+echo "the root at A's death: $R_A (tick $FROZEN)"
+kubectl taint node "$NODE_A" "$TAINT=nodeshutdown:NoExecute"
+until_ok 300 "P2 is Ready on B" app_ready_on "$NODE_B"
+read -r P2 _ <<<"$(app_pod)"
+P2_UID=$(ka get pod "$P2" -o jsonpath='{.metadata.uid}')
+plugin_log "$NODE_B" | grep -F "tree CacheLaidOut: $V: at $R_A of the home origin" ||
+  fail "B's host never laid the cache out at the root A left"
+pass "B laid its cache out at the root A left"
+LINE=$(rgit rev-parse "$P/rows/volume")
+assert_eq "VolumeStaged|$P2_UID" \
+  "$(rgit log -1 --format='%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)' "$LINE")" \
+  "the home's volume row is P2's VolumeStaged: B holds the line ($LINE)"
+assert_eq "$FROZEN" "$(in_pod "$P2" 'cat /data/tick')" "P2 reads the counter A last pushed"
+in_pod "$P2" 'printf b > /data/b.txt'
+b_on_root() { [ "$(file_at "$ROOT" b.txt)" = b ]; }
+until_ok 180 "P2's write reaches the home's root" b_on_root
+
+step "(c) P1 thawed: A's pushes land only as saves named after B's line"
+docker exec "$NODE_A" kill -CONT "$ticker"
+SAVE=$P/diverged/root/$LINE
+tail_saved() { [ "$(file_at "$SAVE" tick)" -gt $((FROZEN + 3)) ] 2>/dev/null; }
+until_ok 180 "A's newer counter is saved at diverged/root/<line>" tail_saved
+assert_eq "$NODE_A" "$(nodes_of "$ROOT..$SAVE")" "the save's own commits are all A's"
+assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root since A's death carries only B's saves"
+rgit merge-base --is-ancestor "$SAVE" "$ROOT" && fail "the root holds A's tail"
+pass "the root never takes A's tail"
+saves=$(rgit for-each-ref --format='%(refname)' "$P/diverged/")
+echo "$saves"
+[ -n "$saves" ] || fail "nothing saved under diverged/"
+other=$(grep -v -- "/$LINE\$" <<<"$saves" || true)
+assert_eq "" "$other" "every save under diverged/ is named after B's line"
+
+step "(d) A restarted: its tail saved, its cache removed"
+kubectl taint node "$NODE_A" "$TAINT-"
+docker exec "$NODE_A" systemctl start kubelet
+until_ok 180 "A is Ready again" node_ready
+until_ok 120 "the node plugin on A is Ready" plugin_ready "$NODE_A"
+left() { plugin_log "$NODE_A" | grep -F "volume $PV left this node"; }
+until_ok 420 "A's plugin settled the old pod's leaving" left
+plugin_log "$NODE_A" | grep -F "tree PushFenced: origin: $P/rows/volume holds $LINE" ||
+  fail "A's plugin log has no PushFenced line naming B's line"
+pass "A's plugin log names the fence"
+docker exec "$NODE_A" test ! -e "$BASE/$PV" || fail "A still holds $BASE/$PV"
+pass "A holds no directory of the volume"
+assert_eq VolumeReleased "$(rgit log -1 --format=%s "$P/diverged/rows/volume/$LINE")" \
+  "A's volume row ends with its VolumeReleased, saved under B's line"
+assert_eq "$LINE" "$(rgit rev-parse "$P/rows/volume")" "the home's volume row is still B's"
+assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root still carries only B's saves since A's death"
+in_pod "$P2" 'printf c > /data/c.txt'
+c_on_root() { [ "$(file_at "$ROOT" c.txt)" = c ]; }
+until_ok 180 "P2 still pushes to the home's root" c_on_root
+
+step "e2e-csi-node-death passed"

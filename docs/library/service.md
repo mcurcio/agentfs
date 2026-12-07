@@ -268,9 +268,18 @@ caller removes `state`, because the home is the create's record.
 `home_spec(settings, home)` finds the home among the mirrored remotes.
 `Domains::start_from_home(state, launcher, settings, &HomeStart)` starts
 it: the node's cache inspected, Volume's `decide_start` asked, the home's
-tips fetched into `HomeStart::fetched` when it asks, then the cache served
-or laid out at the home's root (the engine's `Cache::lay_out`) and staged
-for the pod. `HomeStart` holds the volume's name and id, the home, the
+tips fetched into `HomeStart::fetched` when it asks, then the decision
+carried out. `ServeCache` stages the cache for the pod. `PushTailThenServe`
+stages it anew (`Volume::stage_anew`) and waits up to `TAIL_PUSH_WAIT`
+(60 s) for the home to take the tail and the new `VolumeStaged` in one
+atomic push before it serves. `SaveTailThenLayOut` settles one attempt at
+the home first, which Replication fences into saves, and keeps the cache
+(`StartWaits`) when the home did not take them; then it removes the cache
+and lays out as `LayOut` does. `LayOut` writes the marker
+`<state>.laying-out` (synced with its directory), lays the cache out at
+the home's root (the engine's `Cache::lay_out`), stages it anew for the pod
+and removes the marker; a start that finds the marker removes the cache
+first, since nothing was staged on it. `HomeStart` holds the volume's name and id, the home, the
 `StartFor`, the settings files and rule files a laid-out cache installs,
 and the fetch directory. The home's mirror pushes with the transport's
 `HomeRemote`; the other remotes stay mirrors. `stop_settled(grace)` is the
@@ -296,8 +305,10 @@ settled, and the caller keeps the cache.
 - `NoHome`, `HomeBind` and `HomeCreate`: a remote-backed volume's home is
   no mirrored remote, cannot be bound (`HomeBindError`), or refused the
   create (`CreateError`, `NoAtomic` among them).
-- `StartWaits(StartBlocked)`: the start serves and writes nothing yet;
-  `StartNotBuilt(StartDecision)`: a decision a later slice builds.
+- `StartWaits(StartBlocked)`: the start serves and writes nothing yet (a
+  tail the home did not take included).
+- `Cache`: the node's cache, or its lay-out marker, not removed or
+  written.
 - `HomeNotSettled`: `stop_settled` ended without the home holding every
   recorded change.
 
