@@ -667,6 +667,29 @@ mod tests {
         Prefix::of(&VolumeName::parse("vol-a").unwrap())
     }
 
+    /// The first record past a lay-out is one past the highest floor,
+    /// whichever counter holds it.
+    #[test]
+    fn the_next_record_is_past_every_floor() {
+        let zero = Floors::default();
+        assert_eq!(zero.next_record(), 1);
+        for (n, floors) in [
+            Floors { events: 9, ..zero },
+            Floors { opens: 9, ..zero },
+            Floors { forks: 9, ..zero },
+            Floors { clients: 9, ..zero },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let floors = Floors {
+                events: floors.events.max(3),
+                ..floors
+            };
+            assert_eq!(floors.next_record(), 10, "field {n}: {floors:?}");
+        }
+    }
+
     #[test]
     fn the_major_is_the_packages() {
         assert_eq!(MAJOR, env!("CARGO_PKG_VERSION_MAJOR"));

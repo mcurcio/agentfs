@@ -102,18 +102,14 @@ every attempt, and every start moves it.
   `receive.advertiseAtomic` is false, so the chart's git server (`git http-backend`) qualifies. Mirrors keep their
   libgit2 push.
 
-```rust
-pub enum VolumeHome { Node, Remote(RemoteName) }          // fixed at create, like the name
-pub struct VolumeSpec { pub name: VolumeName, pub home: VolumeHome, pub id: Option<VolumeId>, pub start: StartPoint }
-pub enum StartDecision { ServeCache, PushTailThenServe, SaveTailThenLayOut, LayOut { at: CommitId }, Wait(StartBlocked) }
-pub enum StartBlocked { Unreachable, Lost, OtherVolume(VolumeId), Diverged }
-pub trait Home {                                           // Replication's, over the transport
-    fn create(&mut self, carried: &Carried) -> Result<Created, PushError>;          // Created::New or ::Adopted(id)
-    fn fetch_tips(&mut self, id: VolumeId) -> Result<Option<HomeTips>, FetchError>; // depth 1, every live ref
-    fn settled(&self, through: BuiltPoint) -> Settlement;                           // saves count
-}
-pub struct HomeTips { pub root: CommitId, pub volume_row: CommitId, pub floors: Counters }
-```
+Slice 1 built these interfaces; the library pages are their home:
+[domains](../../library/domains.md#replication) (`Home`, `HomeSeen`, `Floors`, `Mirror::settle` and `settled`,
+`decide_start`, `StartFor`, `StartStep`, `Volume::stage_for`), [service](../../library/service.md#mirrors)
+(`init_on_home`, `start_from_home`, `stop_settled`), [transport](../../library/transport.md#homes) (`HomeRemote`) and
+[engine](../../library/engine.md#the-domains-store) (`Cache::lay_out`, `facts`). They differ from the first sketch:
+settlement is Replication's (`settles`, `Mirror::settled`), not the `Home` port's; `fetch_tips(into)` answers
+`HomeSeen`; a start first answers `StartStep::AskHome`; `StartFor::Leaving` starts a planned stop again; and
+`VolumeSpec` is unchanged (a home is the launcher's argument, its id the claim's).
 
 Volume's `decide_start` is pure, over the cache's row and the home's tips. Replication's `judge` gains one rule: a
 stopped volume row diverges the whole attempt.

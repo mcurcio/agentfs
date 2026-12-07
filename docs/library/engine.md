@@ -756,6 +756,15 @@ answers `Stopped`, never an empty queue.
 two delegate; before `open` the row, a write and the queues answer `Stopped`:
 never a default nobody read.
 
+`TreeStateArea` is also Volume's `Cache` for a remote-backed volume:
+`facts()` reads what an open cache holds (its id, state, and the pod and
+volume row it was staged for and at), and `lay_out(identity, tips, objects,
+at)` makes a new state area at a home's tips: the history repository
+shallow at them, each carried tip its built pointer, the root's files read
+whole, a journal whose first record is `tips.floors.next_record()`, then
+opened. `with_rules(exclude, attributes)` names the operator's rule files a
+lay-out installs before it reads each file's form.
+
 `StoreError` from a tree actor failure: `Stopped` and an unknown fsync
 outcome are `Stopped` (the reopen decides whether the step survived); a failed
 append is `NotDurable` (nothing recorded); damaged state is `Damaged`; a step

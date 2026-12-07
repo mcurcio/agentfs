@@ -135,6 +135,19 @@ in the remote. A cancelled call is `RemoteError::Cancelled`, not a failure.
 tell a cancel from a failure. The recording engine's `Service::shutdown` and
 the service's `Domains::stop_mirrors` both stop this way.
 
+## Homes
+
+`home::HomeRemote::bind(store, scratch, &spec, prefix)` binds a
+remote-backed volume's home ([remotes](../remotes.md#homes)): checked as
+any remote, then refused over SSH (`HomeBindError::SshNotBuilt`) or with no
+`git` program (`NoGit`). `store` is the volume's `history.git`, none for a
+home bound only to fetch tips. It implements `Remote` and Replication's
+`Home` through the `git` program: each push is one `git push --atomic
+--porcelain`, every ref leased at the value `git ls-remote` listed in the
+same attempt (the prefix's refs and the published branch), so a ref another
+writer moved, created or deleted lands nothing. `list()` answers the refs
+under the prefix.
+
 ## What this layer does not do
 
 - It decides nothing about when to push or what a stopped ref means: the

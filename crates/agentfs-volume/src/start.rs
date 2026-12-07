@@ -246,5 +246,30 @@ mod tests {
             decide_start(id(1), &pod("p1"), Some(&other), HomeRead::NotAsked),
             wait(StartBlocked::OtherVolume(id(3)))
         );
+        // A pod with no uid never matches a cache staged for none: the home
+        // is asked.
+        let no_uid = StartFor::Pod(PodContext::default());
+        assert_eq!(
+            decide_start(id(1), &no_uid, Some(&cache(None, None)), HomeRead::NotAsked),
+            StartStep::AskHome
+        );
+        // A home with no volume row never matches a cache staged at none:
+        // the cache's tail is saved, never pushed as the home's line.
+        let no_row = match tips(mine, commit(20), &[]) {
+            HomeSeen::Tips(tips) => HomeSeen::Tips(HomeTips {
+                volume_row: None,
+                ..tips
+            }),
+            HomeSeen::NoPrefix => unreachable!(),
+        };
+        assert_eq!(
+            decide_start(
+                id(1),
+                &pod("p2"),
+                Some(&cache(Some("p1"), None)),
+                HomeRead::Seen(&no_row)
+            ),
+            decided(StartDecision::SaveTailThenLayOut)
+        );
     }
 }
