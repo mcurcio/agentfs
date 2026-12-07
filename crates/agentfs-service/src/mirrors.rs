@@ -9,7 +9,11 @@
 //! records appended are built, each mirror not settled through them gets
 //! one last attempt within the grace, then every attempt is cancelled; a
 //! local update past its negotiation is waited for at most
-//! `LOCAL_UPDATE_CAP`, and a network attempt is left on its thread.
+//! `LOCAL_UPDATE_CAP`, and a network attempt is left on its thread. A
+//! remote-backed volume's home is one of them, pushed with the transport's
+//! `HomeRemote` (one atomic push per push); its stop may settle it: the last
+//! attempt repeated on the mirror's schedule, with no deadline, until the
+//! home holds every record built (docs/remotes.md, "Homes").
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -18,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
+use agentfs_contracts::replication::Remote;
 use agentfs_contracts::replication::{
     BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushFailureKind, PushSettled, RemoteSpec,
     RetrySchedule,
@@ -27,6 +32,7 @@ use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::tree_actor::Recording;
 use agentfs_replication::{Mirror, Offered, Wait, Woke};
 use agentfs_transport::git_remote::{GitRemote, StaleLocks};
+use agentfs_transport::home::HomeRemote;
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
 use crate::domains::Domains;
@@ -67,6 +73,9 @@ struct State {
     stopping: bool,
     /// The stop's built point, for the last attempt (none: no last attempt).
     last_attempt: Option<Carried>,
+    /// The last attempt is repeated until the remote holds its point: the
+    /// home's, at a stop that settles.
+    settle: bool,
     /// What the last attempt did: `Some(None)` when it was not needed.
     finished: Option<Option<Outcome>>,
     /// The thread has ended.
@@ -92,6 +101,8 @@ impl Shared {
 /// One remote's running mirror.
 struct Running {
     remote: RemoteName,
+    /// The volume's home.
+    home: bool,
     shared: Arc<Shared>,
     source: Arc<BuiltRefs>,
     stop: Arc<PushStop>,
@@ -108,28 +119,67 @@ pub(crate) struct Mirrors {
 }
 
 impl Mirrors {
-    /// One mirror per spec of `remotes`, each on its own thread.
+    /// One mirror per spec of `remotes`, each on its own thread; the spec
+    /// named `home`, a remote-backed volume's home, pushed with
+    /// `HomeRemote`.
     pub(crate) fn start(
         state: &Path,
         recording: &Recording,
         identity: &VolumeIdentity,
         remotes: Vec<RemoteSpec>,
         retry: RetrySchedule,
+        home: Option<&RemoteName>,
     ) -> Result<Self, ServiceError> {
         let mut mirrors = Self::default();
         let scratch = state.join("replication");
         for spec in remotes {
             let source = Arc::new(BuiltRefs::new(recording));
+            let shared = Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+            });
+            let is_home = home == Some(&spec.name);
+            if is_home {
+                let prefix = Prefix::of(&identity.name);
+                let remote =
+                    HomeRemote::bind(Some(&source.store()), &scratch, &spec, prefix.clone())?;
+                let stop = remote.stop_handle();
+                let mirror = Mirror::new(
+                    spec.name.clone(),
+                    spec.published.clone(),
+                    identity.clone(),
+                    retry,
+                    remote,
+                );
+                let driver = Driver {
+                    mirror,
+                    source: Arc::clone(&source),
+                    stop: Arc::clone(&stop),
+                    shared: Arc::clone(&shared),
+                    prefix,
+                    retry,
+                };
+                let thread = std::thread::Builder::new()
+                    .name(format!("tree-mirror-{}", spec.name))
+                    .spawn(move || driver.run())
+                    .map_err(ServiceError::MirrorThread)?;
+                mirrors.running.push(Running {
+                    remote: spec.name.clone(),
+                    home: true,
+                    shared,
+                    source,
+                    stop,
+                    thread: Some(thread),
+                });
+                mirrors.specs.push(spec);
+                continue;
+            }
             // An invariant: `OperatorSettings::remotes` mirrors only specs
             // the transport's `check` admitted, and `bind` refuses nothing
             // else.
             let remote = GitRemote::bind(&source.store(), &scratch, &spec)
                 .expect("a mirrored remote binds (OperatorSettings::remotes checked it)");
             let stop = remote.stop_handle();
-            let shared = Arc::new(Shared {
-                state: Mutex::new(State::default()),
-                changed: Condvar::new(),
-            });
             let driver = {
                 let (source, stop, shared) =
                     (Arc::clone(&source), Arc::clone(&stop), Arc::clone(&shared));
@@ -158,6 +208,7 @@ impl Mirrors {
                 .map_err(ServiceError::MirrorThread)?;
             mirrors.running.push(Running {
                 remote: spec.name.clone(),
+                home: false,
                 shared,
                 source,
                 stop,
@@ -227,12 +278,20 @@ impl Mirrors {
     /// mirror gets its last attempt within it; then every attempt is
     /// cancelled and only a local update is waited for, at most
     /// [`LOCAL_UPDATE_CAP`]. Prints a `final push:` line per remote when
-    /// `report`.
-    pub(crate) fn stop(&mut self, grace: Duration, report: bool) -> Vec<MirrorStatus> {
+    /// `report`. With `settle_home`, the home's last attempt is repeated on
+    /// its schedule until the home holds the stop's point, with no
+    /// deadline, and never cancelled.
+    pub(crate) fn stop(
+        &mut self,
+        grace: Duration,
+        report: bool,
+        settle_home: bool,
+    ) -> Vec<MirrorStatus> {
         if std::mem::replace(&mut self.stopped, true) || self.running.is_empty() {
             return self.statuses();
         }
-        let last_attempt = if grace.is_zero() {
+        let settles = |running: &Running| settle_home && running.home;
+        let last_attempt = if grace.is_zero() && !self.running.iter().any(settles) {
             None
         } else {
             self.running
@@ -241,15 +300,26 @@ impl Mirrors {
         };
         let deadline = Instant::now() + grace;
         for running in &self.running {
+            let settle = settles(running);
             running.shared.update(|state| {
                 state.stopping = true;
-                state.last_attempt = last_attempt.clone();
+                state.settle = settle;
+                state.last_attempt = if settle || !grace.is_zero() {
+                    last_attempt.clone()
+                } else {
+                    None
+                };
             });
             running.source.cancel();
         }
-        // The last attempts, within the grace.
+        // The last attempts, within the grace; the home's that settles,
+        // until it has.
         for running in &self.running {
-            wait_until(&running.shared, deadline, |state| state.done);
+            if settles(running) {
+                wait_done(&running.shared);
+            } else {
+                wait_until(&running.shared, deadline, |state| state.done);
+            }
         }
         // At the grace's end every attempt is cancelled.
         let cap = Instant::now() + LOCAL_UPDATE_CAP;
@@ -289,11 +359,12 @@ impl Mirrors {
         }
         if report {
             for (running, end) in self.running.iter().zip(ends) {
-                println!(
-                    "final push: {}: {}",
-                    running.remote,
+                let line = if settles(running) {
+                    "settled: the home holds every recorded change".to_owned()
+                } else {
                     describe(&running.shared.lock(), end, grace)
-                );
+                };
+                println!("final push: {}: {line}", running.remote);
             }
         }
         self.statuses()
@@ -389,6 +460,17 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
     }
 }
 
+/// Waits on `shared` until its thread has ended, however long that takes.
+fn wait_done(shared: &Shared) {
+    let mut state = shared.lock();
+    while !state.done {
+        state = shared
+            .changed
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
 /// Waits on `shared` until `done(state)` or `deadline`.
 fn wait_until(shared: &Shared, deadline: Instant, done: impl Fn(&State) -> bool) {
     let mut state = shared.lock();
@@ -428,8 +510,8 @@ fn report_stale_locks(remote: &RemoteName, locks: &StaleLocks) {
 }
 
 /// One mirror's thread: it waits as its mirror asks and offers.
-struct Driver {
-    mirror: Mirror<GitRemote>,
+struct Driver<R> {
+    mirror: Mirror<R>,
     source: Arc<BuiltRefs>,
     stop: Arc<PushStop>,
     shared: Arc<Shared>,
@@ -438,7 +520,7 @@ struct Driver {
     retry: RetrySchedule,
 }
 
-impl Driver {
+impl<R: Remote> Driver<R> {
     fn run(mut self) {
         // The first offer, at once: whatever is built.
         let mut next = self.source.carried().map(|carried| (carried, Woke::Built));
@@ -521,21 +603,40 @@ impl Driver {
         }
     }
 
-    /// The stop's last attempt, once the source is cancelled.
+    /// The stop's last attempt, once the source is cancelled. A home that
+    /// settles is attempted again on the mirror's schedule until it holds
+    /// the stop's point: a failed or refused attempt is retried, with no
+    /// deadline.
     fn last_attempt(&mut self) {
-        let carried = {
+        let (carried, settle) = {
             let mut state = self.shared.lock();
             let Some(carried) = state.last_attempt.take() else {
                 return;
             };
             state.attempting = true;
-            carried
+            (carried, state.settle)
         };
-        self.stop.begin_attempt();
-        let offered = self.mirror.finish(&carried);
-        let outcome = offered.as_ref().map(|o| o.settled.outcome.clone());
-        self.end(offered.as_ref());
-        self.shared.update(|state| state.finished = Some(outcome));
+        let mut failures = 0u32;
+        loop {
+            self.stop.begin_attempt();
+            let offered = self.mirror.finish(&carried);
+            let outcome = offered.as_ref().map(|o| o.settled.outcome.clone());
+            let attempted = offered.is_some();
+            self.end(offered.as_ref());
+            self.shared.update(|state| state.finished = Some(outcome));
+            if !settle || !attempted || self.mirror.settled(carried.at) {
+                return;
+            }
+            failures = failures.saturating_add(1);
+            let delay = self.retry.delay(failures);
+            eprintln!(
+                "tree PushNotSettled: {}: the home does not hold every recorded change yet; the \
+                 stop pushes again in {delay:?}",
+                self.mirror.remote()
+            );
+            std::thread::sleep(delay);
+            self.shared.update(|state| state.attempting = true);
+        }
     }
 
     /// The stderr line of one changed result (M5 replaces these with
@@ -606,7 +707,7 @@ impl Domains {
     /// call answers `mirrors()`.
     pub fn stop_mirrors(&mut self, grace: Duration) -> Vec<MirrorStatus> {
         self.takes.stop(true);
-        self.mirrors.stop(grace, true)
+        self.mirrors.stop(grace, true, false)
     }
 
     /// A mirrored remote's credential path at or under `at` (both

@@ -38,10 +38,11 @@ use agentfs_contracts::TreeId;
 use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::clients::{Access, Binding, ClientError, ClientId, ClientSet};
-use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
+use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, RemoteName, VolumeName};
 use agentfs_contracts::patches::QueueCounts;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea};
+use agentfs_contracts::replication::Created;
 use agentfs_contracts::trees::{ForkSettings, Landing, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
 use agentfs_contracts::volume::{
@@ -378,12 +379,12 @@ struct ForkView {
 ///
 /// A failed recovery or write.
 pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
-    if let Some(home) = &args.home {
-        eprintln!(
-            "error: --home {home}: remote-backed volumes are not built yet (nothing was written)"
-        );
-        return Ok(ExitCode::FAILURE);
-    }
+    let home = args
+        .home
+        .as_deref()
+        .map(RemoteName::parse)
+        .transpose()
+        .context("reading --home")?;
     let at = context(&args.pod)?;
     for include in &args.includes {
         if !include.is_absolute() {
@@ -407,6 +408,31 @@ pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
         root_owner: args.owner,
     };
     let launcher = root_launcher(minter, at)?;
+    if let Some(home) = home {
+        let created =
+            match agentfs_service::init_on_home(state, spec, &launcher, &args.includes, &home) {
+                Ok(created) => created,
+                Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(busy()),
+                Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
+                    return Ok(other_format(state));
+                }
+                Err(
+                    e @ (ServiceError::Volume(_)
+                    | ServiceError::NoHome(_)
+                    | ServiceError::HomeBind(_)
+                    | ServiceError::HomeCreate(_)),
+                ) => {
+                    eprintln!("error: {e}");
+                    return Ok(ExitCode::FAILURE);
+                }
+                Err(e) => return Err(e.into()),
+            };
+        match created {
+            Created::New(id) => println!("home created {}", id.0.hyphenated()),
+            Created::Adopted(id) => println!("home adopted {}", id.0.hyphenated()),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let ensured = match agentfs_service::init(state, spec.clone(), &launcher, &args.includes) {
         Ok(ensured) => ensured,
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(busy()),
@@ -809,7 +835,7 @@ impl Mount {
                 }
             }
         }
-        serving.finish(self.push_grace)?;
+        serving.finish(self.push_grace, false)?;
         if let Some(failed) = failed {
             bail!("serving tree views: {failed}");
         }

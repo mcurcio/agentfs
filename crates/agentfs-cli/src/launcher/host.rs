@@ -31,11 +31,16 @@ use agentfs_contracts::host::{
     Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, Resources, TreeRef,
     ViewRequest,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId};
+use agentfs_contracts::name::{ClientLabel, ForkKey, Label, LauncherId, RemoteName, VolumeName};
+use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
+use agentfs_contracts::volume::{StartFor, VolumeId, VolumeIdentity};
+use agentfs_engine::state_area::TreeStateArea;
 use agentfs_engine::telemetry;
-use anyhow::{Context as _, Result};
+use agentfs_service::HomeStart;
+use anyhow::{Context as _, Result, bail};
 
 use super::serving::{self, Driver, OpenError, Serving, Trigger};
 use super::{context, found, guard, settings};
@@ -55,7 +60,6 @@ const EXIT_LEFT_OPEN: u8 = 3;
 /// (`ServiceError::StartWaits`: its home unreachable, lost, another
 /// volume's or diverged): nothing served or written; the launcher asks
 /// again (EX_UNAVAILABLE).
-#[expect(dead_code, reason = "slice 1's start from a home answers it")]
 pub const EXIT_HOME_WAITS: u8 = 69;
 
 /// What `host --launcher integrator` says: that launcher is agentfs's own.
@@ -107,6 +111,14 @@ pub struct HostArgs {
     /// change.
     #[arg(long, requires = "home")]
     pub leaving: bool,
+    /// With `--home`: the operator's `info/exclude` a laid-out cache
+    /// installs (as the CSI driver's profile gives it).
+    #[arg(long, value_name = "FILE", requires = "home")]
+    pub exclude: Option<PathBuf>,
+    /// With `--home`: the operator's `info/attributes` a laid-out cache
+    /// installs before it reads each file's form.
+    #[arg(long, value_name = "FILE", requires = "home")]
+    pub attributes: Option<PathBuf>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -157,27 +169,57 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
         );
         return Ok(ExitCode::from(EXIT_USAGE));
     };
-    if let Some(home) = &args.home {
-        eprintln!(
-            "error: --home {home}: remote-backed volumes are not built yet \
-             (docs/target-architecture/future/remote-backed-volumes.md)"
-        );
-        return Ok(ExitCode::FAILURE);
-    }
     let at = context(&args.pod)?;
     let launcher = LauncherId::parse(&args.launcher).context("reading --launcher")?;
-    let volume = match found(state)? {
-        Ok(volume) => volume,
-        Err(code) => return Ok(code),
+    let home = match &args.home {
+        Some(_) => Some(home_start(state, &args, &at)?),
+        None => None,
+    };
+    let volume = match &home {
+        // A remote-backed volume's cache may not be laid out yet: its
+        // identity is its claim's.
+        Some(start) => VolumeIdentity {
+            name: start.name.clone(),
+            id: start.id,
+        },
+        None => match found(state)? {
+            Ok(volume) => volume,
+            Err(code) => return Ok(code),
+        },
     };
     guard(&volume.name, &args.volume)?;
-    let boot = settings::at_boot(state, &[])?;
+    if let Some(start) = &home
+        && let Ok(Found::Volume(cached)) = TreeStateArea::at(state).inspect()
+        && cached.id != start.id
+    {
+        eprintln!(
+            "error: the cache at {} is volume {}'s, not {}'s (nothing was served)",
+            state.display(),
+            cached.id.0,
+            start.id.0
+        );
+        return Ok(ExitCode::from(EXIT_HOME_WAITS));
+    }
+    let settings_at = match &home {
+        Some(start) => home_settings(state, start)?,
+        None => state.to_path_buf(),
+    };
+    let boot = settings::at_boot(&settings_at, &[])?;
     let otel = crate::otel::init(volume.name.as_str(), &Identity::of_pod(&args.pod));
     telemetry::observe_process(otel.meter(), &boot.not_built);
     let by = IntegratorCap::mint(&minter);
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);
-    let staged = match serving::stage::<Line>(state, launcher, &by, &boot.settings)? {
+    let staged = match &home {
+        Some(start) => {
+            serving::stage_from_home::<Line>(state, launcher, &by, &boot.settings, start)?
+        }
+        None => serving::stage::<Line>(state, launcher, &by, &boot.settings)?,
+    };
+    if settings_at != state {
+        let _ = std::fs::remove_dir_all(&settings_at);
+    }
+    let staged = match staged {
         Ok(staged) => staged,
         Err(code) => return Ok(code),
     };
@@ -212,7 +254,7 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
             EXIT_LEFT_OPEN
         }));
     }
-    let finished = serving.finish(args.push_grace);
+    let finished = serving.finish(args.push_grace, home.is_some());
     drop(otel);
     finished?;
     Ok(if driver.malformed {
@@ -220,6 +262,79 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// `--home`'s start: the volume's name, id and home, the pod it is staged
+/// for (`NAMESPACE/POD/UID`, on this host's node) or none when leaving, the
+/// includes and rule files a laid-out cache takes, and where the home's
+/// tips are fetched (`<state>.fetch`).
+fn home_start(state: &Path, args: &HostArgs, at: &PodContext) -> Result<HomeStart> {
+    let home =
+        RemoteName::parse(args.home.as_deref().unwrap_or_default()).context("reading --home")?;
+    let id = args
+        .volume_id
+        .as_deref()
+        .map(str::parse::<VolumeId>)
+        .transpose()
+        .context("reading --volume-id")?
+        .context("--home needs --volume-id")?;
+    let start_for = match (&args.staged_for, args.leaving) {
+        (_, true) => StartFor::Leaving,
+        (Some(pod), false) => StartFor::Pod(staged_for(pod, at)?),
+        (None, false) => bail!("--home needs --staged-for or --leaving"),
+    };
+    for path in args
+        .includes
+        .iter()
+        .chain(args.exclude.iter())
+        .chain(args.attributes.iter())
+    {
+        if !path.is_absolute() {
+            bail!("{}: give an absolute path", path.display());
+        }
+    }
+    Ok(HomeStart {
+        name: VolumeName::parse(&args.volume).context("reading --volume")?,
+        id,
+        home,
+        start_for,
+        includes: args.includes.clone(),
+        exclude: args.exclude.clone(),
+        attributes: args.attributes.clone(),
+        fetched: state.with_extension("fetch"),
+    })
+}
+
+/// `NAMESPACE/POD/UID` as the pod context of a workload on this host's node.
+fn staged_for(text: &str, at: &PodContext) -> Result<PodContext> {
+    let mut parts = text.splitn(3, '/');
+    let mut label = |what: &str| -> Result<Label> {
+        let part = parts
+            .next()
+            .with_context(|| format!("--staged-for {text}: no {what}"))?;
+        Label::parse(part).with_context(|| format!("--staged-for {text}: its {what}"))
+    };
+    Ok(PodContext {
+        namespace: Some(label("namespace")?),
+        pod: Some(label("pod")?),
+        pod_uid: Some(label("uid")?),
+        node: at.node.clone(),
+    })
+}
+
+/// Where a remote-backed volume's operator settings are read: its cache's,
+/// when there is one; else a directory beside it (`<state>.settings`) whose
+/// settings include `start`'s files, as a laid-out cache's will.
+fn home_settings(state: &Path, start: &HomeStart) -> Result<PathBuf> {
+    if matches!(TreeStateArea::at(state).inspect(), Ok(Found::Volume(_))) {
+        return Ok(state.to_path_buf());
+    }
+    let dir = state.with_extension("settings");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    agentfs_engine::operator_settings::write_includes(&dir, &start.includes)
+        .with_context(|| format!("writing the settings at {}", dir.display()))?;
+    Ok(dir)
 }
 
 /// Reads the parent's lines on a thread of its own, each a trigger of the

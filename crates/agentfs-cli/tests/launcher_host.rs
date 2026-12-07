@@ -1277,3 +1277,155 @@ fn ids_are_answered_and_a_line_without_one_is_malformed() {
     let (status, log) = host.eof();
     assert_eq!(status.code(), Some(2), "{log}");
 }
+
+/// The git program in `dir`, with no system or global config: its output.
+fn git_at(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+/// (r) A remote-backed volume (docs/remotes.md, "Homes"): `init --home`
+/// makes it on a bare repository and a retry adopts it; a host on an empty
+/// state area lays a cache out from the home and stages it for its pod; its
+/// stop settles the home; a host on another node's empty state area lays
+/// the volume out there, past the first; a host killed and started again
+/// for the same pod serves its cache, staged once; a host whose home lacks
+/// the volume waits (69), nothing written.
+#[test]
+fn a_remote_backed_volume_moves_through_its_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home.git");
+    std::fs::create_dir_all(&home).unwrap();
+    git_at(&home, &["init", "--quiet", "--bare"]);
+    let conf = dir.path().join("operator.conf");
+    std::fs::write(
+        &conf,
+        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
+    )
+    .unwrap();
+    let conf = conf.to_str().unwrap();
+    let node = |name: &str| Volume {
+        dir: tempfile::Builder::new().prefix(name).tempdir().unwrap(),
+        id: String::new(),
+    };
+    // Made on the home, by a state area the caller removes; a retry adopts.
+    let made = node("made");
+    let mut id = String::new();
+    for word in ["created", "adopted"] {
+        let _ = std::fs::remove_dir_all(made.state());
+        let out = made
+            .command()
+            .args(["init", "--volume", "t", "--include", conf, "--home", "home"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let printed = text(&out.stdout);
+        let fields: Vec<&str> = printed.split_whitespace().collect();
+        assert_eq!(fields[..2], ["home", word], "{printed}");
+        if id.is_empty() {
+            id = fields[2].to_owned();
+        }
+        assert_eq!(fields[2], id);
+    }
+    let host_args = |uid: &str| -> Vec<String> {
+        [
+            "--home",
+            "home",
+            "--volume-id",
+            &id,
+            "--include",
+            conf,
+            "--staged-for",
+            &format!("ns/p/{uid}"),
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    let rows = |home: &Path| {
+        git_at(
+            home,
+            &[
+                "log",
+                "--format=%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)",
+                "refs/agentfs/t/v0/rows/volume",
+            ],
+        )
+    };
+    // Node 1: laid out, staged for uid-1, stopped: the home holds it all.
+    let one = node("one");
+    let args = host_args("uid-1");
+    let mut host = one.host(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(host.hello().id.0.to_string(), id);
+    let (status, log) = host.eof();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(log.contains("tree CacheLaidOut: t:"), "{log}");
+    assert!(
+        rows(&home)
+            .starts_with("VolumeReleased Keep|\nVolumeDraining Stop|uid-1\nVolumeStaged|uid-1\n"),
+        "{}",
+        rows(&home)
+    );
+    // Node 2: laid out from the home again, for uid-2, killed, then started
+    // again for uid-2: its cache served, staged once.
+    let two = node("two");
+    let args = host_args("uid-2");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut host = two.host(&args);
+    host.hello();
+    assert!(
+        git_at(
+            &two.state().join("history.git"),
+            &["rev-parse", "--is-shallow-repository"]
+        )
+        .trim()
+            == "true"
+    );
+    host.kill();
+    let mut host = two.host(&args);
+    host.hello();
+    let (status, log) = host.eof();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(
+        !log.contains("tree CacheLaidOut"),
+        "the cache served: {log}"
+    );
+    let shown = rows(&home);
+    assert_eq!(shown.matches("VolumeStaged|uid-2").count(), 1, "{shown}");
+    assert!(
+        shown.starts_with("VolumeReleased Keep|\nVolumeDraining Stop|uid-2\n"),
+        "{shown}"
+    );
+    // A home that lacks the volume: the start waits, nothing written.
+    let other = dir.path().join("other.conf");
+    let empty = dir.path().join("empty.git");
+    std::fs::create_dir_all(&empty).unwrap();
+    git_at(&empty, &["init", "--quiet", "--bare"]);
+    std::fs::write(
+        &other,
+        format!("[remote \"home\"]\n\turl = {}\n", empty.display()),
+    )
+    .unwrap();
+    let three = node("three");
+    let mut args = host_args("uid-3");
+    args[5] = other.to_str().unwrap().to_owned();
+    let (_ours, theirs) = UnixStream::pair().unwrap();
+    let out = three
+        .command()
+        .args(["host", "--launcher", "csi", "--volume", "t"])
+        .args(&args)
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .output()
+        .unwrap();
+    let log = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(69), "{log}");
+    assert!(log.contains("tree StartWaits: Lost"), "{log}");
+    assert!(!three.state().exists(), "nothing written");
+}

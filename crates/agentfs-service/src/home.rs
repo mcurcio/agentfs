@@ -12,16 +12,18 @@ use std::time::Duration;
 
 use agentfs_contracts::name::{RemoteName, VolumeName};
 use agentfs_contracts::ports::{Found, StateArea as _};
-use agentfs_contracts::replication::{Created, HomeSeen, Prefix, RemoteSpec};
+use agentfs_contracts::replication::{Created, Home as _, HomeSeen, Prefix, RemoteSpec};
 use agentfs_contracts::volume::{
-    Cache as _, StartDecision, StartFor, StartStep, VolumeError, VolumeId, VolumeSpec,
+    Cache as _, StartDecision, StartFor, StartStep, VolumeError, VolumeId, VolumeIdentity,
+    VolumeSpec,
 };
-use agentfs_engine::operator_settings::OperatorSettings;
+use agentfs_engine::built_refs::BuiltRefs;
+use agentfs_engine::operator_settings::{self, OperatorSettings};
 use agentfs_engine::state_area::TreeStateArea;
 use agentfs_transport::home::HomeRemote;
 use agentfs_volume::start::{HomeRead, decide_start};
 
-use crate::domains::Domains;
+use crate::domains::{Domains, served};
 use crate::error::ServiceError;
 use crate::launch::Launcher;
 use crate::mirrors::MirrorStatus;
@@ -39,6 +41,10 @@ pub struct HomeStart {
     /// The operator settings files a laid-out cache includes, as `init`'s
     /// `--include` writes them.
     pub includes: Vec<PathBuf>,
+    /// The operator's `info/exclude` and `info/attributes` a laid-out cache
+    /// installs before it reads each file's form.
+    pub exclude: Option<PathBuf>,
+    pub attributes: Option<PathBuf>,
     /// A directory beside the state area the home's tips are fetched into
     /// (a bare repository), removed once the start is decided and done.
     pub fetched: PathBuf,
@@ -63,16 +69,17 @@ pub fn home_spec(
 }
 
 /// Volume's `ensure` as `launcher` at `state` (as [`crate::init`] makes it),
-/// then the volume made on its `home`, a remote of `settings`: its Root
-/// commit and rows pushed in one atomic push, every ref expected absent
-/// (`Home::create`). A prefix on the home whose root is a volume of the same
-/// name is adopted, its id answered and nothing sent: a retried create, on
-/// any node. The caller removes `state` after: the home is the create's
-/// record, never the node.
+/// then the volume made on its `home`, a remote of the settings `includes`
+/// give it: its Root commit and rows pushed in one atomic push, every ref
+/// expected absent (`Home::create`). A prefix on the home whose root is a
+/// volume of the same name is adopted, its id answered and nothing sent: a
+/// retried create, on any node. The caller removes `state` after: the home
+/// is the create's record, never the node.
 ///
 /// # Errors
 ///
-/// As [`crate::init`]; [`ServiceError::NoHome`], [`ServiceError::HomeBind`],
+/// As [`crate::init`]; [`ServiceError::Settings`],
+/// [`ServiceError::NoHome`], [`ServiceError::HomeBind`],
 /// [`ServiceError::HomeCreate`] (`NoAtomic` among them).
 pub fn init_on_home(
     state: &Path,
@@ -81,8 +88,27 @@ pub fn init_on_home(
     includes: &[PathBuf],
     home: &RemoteName,
 ) -> Result<Created, ServiceError> {
-    let _ = (state, spec, launcher, includes, home);
-    Err(ServiceError::HomeNotBuilt("creating a volume on its home"))
+    let name = spec.name.clone();
+    let ensured = crate::init(state, spec, launcher, includes)?;
+    let settings = OperatorSettings::read(state)?;
+    let home_spec = home_spec(&settings, home)?;
+    let mut area = launcher.area(state);
+    area.open(&launcher.at)?;
+    let recording = served(&area);
+    let source = BuiltRefs::new(&recording);
+    let carried = source
+        .built_all()
+        .map_err(|e| ServiceError::Volume(VolumeError::Unreadable(e.to_string())))?;
+    let mut remote = HomeRemote::bind(
+        Some(&source.store()),
+        &state.join("replication"),
+        &home_spec,
+        Prefix::of(&name),
+    )?;
+    let created = remote.create(&carried, ensured.id)?;
+    drop(recording);
+    drop(area);
+    Ok(created)
 }
 
 impl Domains {
@@ -92,10 +118,10 @@ impl Domains {
     /// the decision carried out. `ServeCache`: the cache staged
     /// (`stage_for` the pod; a leaving start stages as the launcher), as
     /// [`Domains::stage`] does. `LayOut`: the state area laid out at the
-    /// home's root (`Cache::lay_out`), `start.includes` written as `init`
-    /// writes them, then staged for the pod. The home's mirror pushes with
-    /// `HomeRemote`; the other remotes `settings` mirror get a mirror each,
-    /// as at [`Domains::stage`].
+    /// home's root with `start`'s rule files (`Cache::lay_out`),
+    /// `start.includes` written as `init` writes them, then staged for the
+    /// pod. The home's mirror pushes with `HomeRemote`; the other remotes
+    /// `settings` mirror get a mirror each, as at [`Domains::stage`].
     ///
     /// # Errors
     ///
@@ -111,8 +137,10 @@ impl Domains {
         start: &HomeStart,
     ) -> Result<Self, ServiceError> {
         let spec = home_spec(settings, &start.home)?;
-        let (_, _, at, upkeep, _) = launcher.into_parts();
-        let mut area = TreeStateArea::at(state).with_upkeep(upkeep);
+        let (minter, cap, at, upkeep, retry) = launcher.into_parts();
+        let mut area = TreeStateArea::at(state)
+            .with_upkeep(upkeep)
+            .with_rules(start.exclude.clone(), start.attributes.clone());
         let cache = match area.inspect()? {
             Found::Nothing => None,
             Found::Other => return Err(VolumeError::OtherFormat.into()),
@@ -127,30 +155,73 @@ impl Domains {
             cache.as_ref(),
             HomeRead::NotAsked,
         );
+        let mut seen = None;
         if step == StartStep::AskHome {
-            let mut home = HomeRemote::bind(None, &start.fetched, &spec, Prefix::of(&start.name))?;
-            let seen = agentfs_contracts::replication::Home::fetch_tips(&mut home, &start.fetched);
-            let read = match &seen {
+            let scratch = start.fetched.with_extension("scratch");
+            let mut home = HomeRemote::bind(None, &scratch, &spec, Prefix::of(&start.name))?;
+            let fetched = home.fetch_tips(&start.fetched);
+            let _ = std::fs::remove_dir_all(&scratch);
+            let read = match &fetched {
                 Ok(seen) => HomeRead::Seen(seen),
-                Err(_) => HomeRead::Unreachable,
+                Err(e) => {
+                    eprintln!("tree HomeUnreachable: {}: {e}", start.home);
+                    HomeRead::Unreachable
+                }
             };
             step = decide_start(start.id, &start.start_for, cache.as_ref(), read);
-            if let (Ok(HomeSeen::Tips(_)), StartStep::Decided(StartDecision::LayOut { .. })) =
-                (&seen, &step)
-            {
-                return Err(ServiceError::HomeNotBuilt("laying a cache out"));
-            }
+            seen = fetched.ok();
         }
-        match step {
-            StartStep::Decided(StartDecision::Wait(blocked)) => {
-                Err(ServiceError::StartWaits(blocked))
+        let pod = match &start.start_for {
+            StartFor::Pod(pod) => Some(pod.clone()),
+            StartFor::Leaving => None,
+        };
+        let decision = match step {
+            StartStep::Decided(decision) => decision,
+            // The home is asked once: a second ask is the decision's bug.
+            StartStep::AskHome => {
+                StartDecision::Wait(agentfs_contracts::volume::StartBlocked::Unreachable)
             }
-            StartStep::Decided(StartDecision::ServeCache) => {
-                Err(ServiceError::HomeNotBuilt("serving a cache"))
+        };
+        let parts = (minter, cap, at.clone(), retry);
+        let domains = match decision {
+            StartDecision::ServeCache => Self::stage_area(
+                state,
+                area,
+                parts,
+                settings,
+                Some((&start.home, pod.as_ref())),
+            ),
+            StartDecision::LayOut { .. } => {
+                let Some(HomeSeen::Tips(tips)) = &seen else {
+                    return Err(ServiceError::StartWaits(
+                        agentfs_contracts::volume::StartBlocked::Lost,
+                    ));
+                };
+                let identity = VolumeIdentity {
+                    name: start.name.clone(),
+                    id: start.id,
+                };
+                area.lay_out(&identity, tips, &start.fetched, &at)?;
+                if !start.includes.is_empty() {
+                    operator_settings::write_includes(state, &start.includes)?;
+                }
+                eprintln!(
+                    "tree CacheLaidOut: {}: at {} of the home {}",
+                    start.name, tips.root, start.home
+                );
+                Self::stage_area(
+                    state,
+                    area,
+                    parts,
+                    settings,
+                    Some((&start.home, pod.as_ref())),
+                )
             }
-            StartStep::Decided(decision) => Err(ServiceError::StartNotBuilt(decision)),
-            StartStep::AskHome => Err(ServiceError::HomeNotBuilt("asking the home")),
-        }
+            StartDecision::Wait(blocked) => Err(ServiceError::StartWaits(blocked)),
+            decision => Err(ServiceError::StartNotBuilt(decision)),
+        };
+        let _ = std::fs::remove_dir_all(&start.fetched);
+        domains
     }
 
     /// The stop's push of a remote-backed volume: the take worker stopped,
@@ -162,6 +233,7 @@ impl Domains {
     /// within `grace`, as at [`Domains::stop_mirrors`]. Prints `final push:`
     /// lines, the home's once it settles. Idempotent.
     pub fn stop_settled(&mut self, grace: Duration) -> Vec<MirrorStatus> {
-        self.stop_mirrors(grace)
+        self.takes.stop(true);
+        self.mirrors.stop(grace, true, true)
     }
 }

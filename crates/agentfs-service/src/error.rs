@@ -58,7 +58,4 @@ pub enum ServiceError {
     /// A start decision a later slice builds.
     #[error("the start decided {0:?}, which is not built")]
     StartNotBuilt(StartDecision),
-    /// A part of remote-backed volumes not built yet.
-    #[error("remote-backed volumes: {0} is not built yet")]
-    HomeNotBuilt(&'static str),
 }

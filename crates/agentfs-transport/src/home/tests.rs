@@ -404,3 +404,41 @@ fn tips_are_fetched_at_depth_one_with_their_floors() {
     assert!(fetched.find_commit(root).is_err());
     assert_eq!(fetched.refname_to_id(root_ref().as_str()).unwrap(), root2);
 }
+
+/// A shallow store, as a laid-out cache's is: a commit on its boundary
+/// fast-forwards the home, though the boundary's parents are not there.
+#[test]
+fn a_shallow_store_fast_forwards_from_its_boundary() {
+    let setup = Setup::new();
+    let (root, _) = setup.created();
+    let remote = setup.remote();
+    let on = commit(&remote, Some(root), &save("root 2", 3));
+    remote
+        .reference(root_ref().as_str(), on, true, "t")
+        .unwrap();
+    let shallow = setup.dir.path().join("shallow.git");
+    std::fs::create_dir_all(&shallow).unwrap();
+    git(&shallow, &["init", "--quiet", "--bare"]);
+    let url = format!("file://{}", setup.home_path.display());
+    let refspec = format!("{0}:{0}", root_ref().as_str());
+    git(&shallow, &["fetch", "--quiet", "--depth=1", &url, &refspec]);
+    let store = Repository::open_bare(&shallow).unwrap();
+    assert!(store.is_shallow());
+    let next = commit(&store, Some(on), &save("root 3", 4));
+    let mut home = HomeRemote::bind(
+        Some(&shallow),
+        &setup.dir.path().join("scratch"),
+        &spec(setup.home_path.to_str().unwrap()),
+        prefix(),
+    )
+    .unwrap();
+    assert_eq!(
+        home.push(&[ff(root_ref(), next)]).unwrap(),
+        PushReport::Sent(vec![(
+            root_ref(),
+            Applied::FastForwarded {
+                from: commit_id(on)
+            }
+        )])
+    );
+}

@@ -14,9 +14,10 @@ use agentfs_contracts::clients::{
     Access, AttachedLookup as _, Binding, ClientError, ClientEvent, ClientId, ClientSet, Clients,
     Consistency, Grant,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey};
+use agentfs_contracts::name::{ClientLabel, ForkKey, RemoteName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, Found, StateArea as _};
+use agentfs_contracts::replication::RetrySchedule;
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError, Trees, TreesEvent};
 use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent};
 use agentfs_engine::operator_settings::OperatorSettings;
@@ -94,7 +95,7 @@ pub struct Domains {
 impl Drop for Domains {
     fn drop(&mut self) {
         self.takes.stop(true);
-        self.mirrors.stop(Duration::ZERO, true);
+        self.mirrors.stop(Duration::ZERO, true, false);
     }
 }
 
@@ -124,15 +125,33 @@ impl Domains {
         settings: &OperatorSettings,
     ) -> Result<Self, ServiceError> {
         let (minter, cap, at, upkeep, retry) = launcher.into_parts();
+        Self::stage_area(
+            state,
+            TreeStateArea::at(state).with_upkeep(upkeep),
+            (minter, cap, at, retry),
+            settings,
+            None,
+        )
+    }
+
+    /// [`Domains::stage`] on `area`: staged as the launcher, or for `home`'s
+    /// pod (`stage_for`) when it names one, its mirror of `home` pushed
+    /// with `HomeRemote`.
+    pub(crate) fn stage_area(
+        state: &Path,
+        area: TreeStateArea,
+        (minter, cap, at, retry): (Minter, LaunchCap, PodContext, RetrySchedule),
+        settings: &OperatorSettings,
+        home: Option<(&RemoteName, Option<&PodContext>)>,
+    ) -> Result<Self, ServiceError> {
         let events = DomainEvents::default();
         let clients = ClientsSlot::new(None);
-        let mut volume = VolumeService::new(
-            TreeStateArea::at(state).with_upkeep(upkeep),
-            clients.clone(),
-            events.clone(),
-        );
+        let mut volume = VolumeService::new(area, clients.clone(), events.clone());
         let overlay_limit = settings.overlay_limit()?;
-        volume.stage(&at, &cap)?;
+        match home.and_then(|(_, pod)| pod) {
+            Some(pod) => volume.stage_for(&at, pod, &cap)?,
+            None => volume.stage(&at, &cap)?,
+        };
         let identity = match volume.area().inspect()? {
             Found::Volume(identity) => identity,
             Found::Nothing | Found::Other => return Err(VolumeError::NotCreated.into()),
@@ -145,6 +164,7 @@ impl Domains {
             &identity,
             settings.remotes().mirrored,
             retry,
+            home.map(|(name, _)| name),
         )?;
         let takes = Takes::start(&recording)?;
         let mut domains =

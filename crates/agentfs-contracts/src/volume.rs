@@ -23,6 +23,15 @@ pub const VOLUME_ID_TRAILER: &str = "Agentfs-Volume-Id";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VolumeId(pub uuid::Uuid);
 
+/// A UUID's text, as a claim's volume context carries it.
+impl std::str::FromStr for VolumeId {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, uuid::Error> {
+        uuid::Uuid::parse_str(text).map(Self)
+    }
+}
+
 /// The volume identity file's content (`volume` in the state area, beside
 /// `format`): written once at create, read before any write at every start.
 /// Every commit's `Agentfs-Volume` and `Agentfs-Volume-Id` trailers.

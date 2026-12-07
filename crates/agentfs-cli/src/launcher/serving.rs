@@ -26,7 +26,9 @@ use agentfs_contracts::volume::VolumeError;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_fuse::tree_view::{HostEvent, ViewHost};
-use agentfs_service::{CredentialUnderView, Domains, Launcher, ServiceError, TakeEvent, Unstaged};
+use agentfs_service::{
+    CredentialUnderView, Domains, HomeStart, Launcher, ServiceError, TakeEvent, Unstaged,
+};
 use anyhow::{Context as _, Result, bail};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -78,10 +80,45 @@ pub(super) fn stage<T: Send + 'static>(
     by: &IntegratorCap,
     settings: &OperatorSettings,
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
+    stage_with(state, by, settings, || {
+        Domains::stage(state, launcher, settings)
+    })
+}
+
+/// [`stage`] for a remote-backed volume: its start from the home
+/// ([`Domains::start_from_home`]) in place of the stage. A start that waits
+/// is the line `tree StartWaits: <why>` and exit 69 (EX_UNAVAILABLE), with
+/// nothing served or written.
+///
+/// # Errors
+///
+/// As [`stage`].
+pub(super) fn stage_from_home<T: Send + 'static>(
+    state: &Path,
+    launcher: Launcher,
+    by: &IntegratorCap,
+    settings: &OperatorSettings,
+    start: &HomeStart,
+) -> Result<std::result::Result<Staged<T>, ExitCode>> {
+    stage_with(state, by, settings, || {
+        Domains::start_from_home(state, launcher, settings, start)
+    })
+}
+
+fn stage_with<T: Send + 'static>(
+    state: &Path,
+    by: &IntegratorCap,
+    settings: &OperatorSettings,
+    staged: impl FnOnce() -> std::result::Result<Domains, ServiceError>,
+) -> Result<std::result::Result<Staged<T>, ExitCode>> {
     let (sender, triggers) = mpsc::channel();
     stop_on_signals(sender.clone())?;
-    let mut domains = match Domains::stage(state, launcher, settings) {
+    let mut domains = match staged() {
         Ok(domains) => domains,
+        Err(ServiceError::StartWaits(blocked)) => {
+            eprintln!("tree StartWaits: {blocked:?}: nothing was served or written");
+            return Ok(Err(ExitCode::from(super::host::EXIT_HOME_WAITS)));
+        }
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(Err(busy())),
         Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
             return Ok(Err(other_format(state)));
@@ -371,12 +408,19 @@ impl<T> Serving<T> {
     /// # Errors
     ///
     /// A worker's failure, or the actor's stop.
-    pub(super) fn finish(self, push_grace: Duration) -> Result<()> {
+    /// With `settle_home`, a remote-backed volume's stop
+    /// ([`Domains::stop_settled`]): the home pushed until it holds every
+    /// recorded change, with no deadline.
+    pub(super) fn finish(self, push_grace: Duration, settle_home: bool) -> Result<()> {
         let Serving {
             mut domains, host, ..
         } = self;
         let waited = host.wait().context("serving tree views");
-        domains.stop_mirrors(push_grace);
+        if settle_home {
+            domains.stop_settled(push_grace);
+        } else {
+            domains.stop_mirrors(push_grace);
+        }
         waited
     }
 }
