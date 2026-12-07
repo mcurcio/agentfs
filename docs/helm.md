@@ -105,8 +105,12 @@ part of the one chart, and off by default.
   (port 8080 by default).
 - **Where the history lives.** On the claim `repos-agentfs-git-server-0`,
   of `server.storage.storageClassName` (empty: the cluster default) with
-  `server.storage.size` and `server.storage.accessModes`. Any
-  StorageClass works, NFS 4.0 and iSCSI included. The claim template is
+  `server.storage.size` and `server.storage.accessModes`. As a mirror,
+  any StorageClass works, NFS 4.0 and iSCSI included. As the home of
+  remote-backed volumes it needs network storage, never node-local and never
+  an agentfs class: a drain of its node must reschedule it, and every
+  volume's drain waits until it serves again
+  ([csi](csi.md#15-remote-backed-volumes)). The claim template is
   fixed at install, since a StatefulSet's cannot change, and
   `helm uninstall` keeps the claim.
 - **Credentials, wired once.** One Secret holds `htpasswd`, which the

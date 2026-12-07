@@ -19,8 +19,9 @@ operator settings, `<state>/config` and its includes
 Each remote gets the volume's history under a prefix of its own, so several
 volumes share one repository without meeting, and, where the operator names
 one, the root's history on a branch such as `main`. A ref is only ever created
-or fast-forwarded: agentfs never forces a push and never deletes a ref on a
-remote.
+or fast-forwarded: agentfs judges that itself before it sends, never deletes
+a ref on a remote, and pushes a mirror without force. A home's push is
+leased instead ([Homes](#homes)).
 
 ### Which remotes a tree volume mirrors
 
@@ -294,12 +295,18 @@ there, and `agentfs host --home <remote>` starts from it and settles on it
 mirror:
 
 - **One atomic push per attempt.** The home runs the `git` program, `git push
-  --atomic --porcelain`, with explicit refspecs and no force: every carried
+  --atomic --porcelain`, with explicit refspecs: every carried
   ref of the volume (root, `rows/*`, `collisions/*`, the verify notes) in one
   push, with the published branch where the remote sets `agentfsRootBranch`,
   each leased with `--force-with-lease=<ref>:<value>` at the value the
-  home listed in the same attempt (absent: expected absent), after the
-  attempt's own claim on it held.
+  home listed in the same attempt (absent: expected absent). A lease lets
+  git move a ref only from that value, but it is a force for git: git itself
+  would take a move that is not a fast-forward. The fast-forward rule is
+  agentfs's own, checked on the client before the push: each ref's claim is
+  judged against the volume's history from the listed value (created or
+  fast-forwarded; a collision ref created only), and when any claim does not
+  hold the attempt sends nothing. So no push moves a ref off a value its claim
+  judged.
   The home applies all of them or none: a ref another writer moved since the
   listing refuses the whole push, and the next attempt judges it again
   ([A diverged ref](#a-diverged-ref)). libgit2, which the mirrors use, never

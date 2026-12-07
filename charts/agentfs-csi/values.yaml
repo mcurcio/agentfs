@@ -143,7 +143,10 @@ server:
     # -- The pull policy; empty leaves the Kubernetes default.
     pullPolicy: ""
   storage:
-    # -- StorageClass of the server's claim (any: NFS 4.0, iSCSI, local). Empty: the cluster default.
+    # -- StorageClass of the server's claim. Empty: the cluster default. As the
+    # home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI),
+    # never node-local and never an agentfs class, so that a drain of its node
+    # reschedules it. As a mirror only, any class works.
     storageClassName: ""
     # -- The claim's size. Fixed at install: a StatefulSet's claim template
     # cannot change.

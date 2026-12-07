@@ -165,6 +165,27 @@ design was reviewed on 2026-10-12.
 
 ### Added
 
+- **Remote-backed CSI volumes.** A class with `homeRemote: <remote>` keeps
+  each volume's history on that remote of its profile, its home, and a node
+  only a cache: the PV names no node, so the pod lands on any node and a
+  drain moves it. CreateVolume makes the volume on the home (`agentfs init
+  --home`, a retry adopting the prefix of the same name) and keeps nothing on
+  the node; the handle is `<pv>.home-<remote>`, and only ReadWriteOncePod is
+  accepted. A start serves a cache staged for its pod, or lays one out from
+  the home's tips (`agentfs host --home`), and waits (exit 69, `Unavailable`)
+  while the home cannot serve it. Every push to the home is one atomic
+  `git push --atomic`, each ref leased with `--force-with-lease` at the value
+  listed in the same attempt after agentfs's own fast-forward check; a home
+  must advertise `atomic`, and SSH homes are refused. A planned move's
+  NodeUnpublish answers `Aborted` until the home holds every recorded change,
+  with no deadline. After a node's death the new pod's `VolumeStaged` is the
+  volume's line, and the dead node's later pushes land only as saves under
+  `diverged/` (`tree PushFenced`). DeleteVolume keeps the volume on its home.
+  `agentfs.home.unsettled_age` and the example alert `AgentfsHomeUnsettled`
+  report a home left behind. Forks of remote-backed volumes, a start that
+  waits for the old pod's leaving, and homes on a disk attached where the pod
+  lands are not built (docs/csi.md, "Remote-backed volumes").
+
 - **Failed takes are visible.** A take that fails writes `tree TakeFailed`
   when it starts failing; the metrics `agentfs.takes.failing` and
   `agentfs.takes.failed` and the example alert `AgentfsTakeFailing` report it,

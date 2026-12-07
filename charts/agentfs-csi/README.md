@@ -60,7 +60,7 @@ Kubernetes: `>=1.30.0-0`
 | server.service.port | int | `8080` | The Service's port. |
 | server.storage.accessModes | list | `["ReadWriteOnce"]` | The claim's access modes; one pod uses it. |
 | server.storage.size | string | `"10Gi"` | The claim's size. Fixed at install: a StatefulSet's claim template cannot change. |
-| server.storage.storageClassName | string | `""` | StorageClass of the server's claim (any: NFS 4.0, iSCSI, local). Empty: the cluster default. |
+| server.storage.storageClassName | string | `""` | StorageClass of the server's claim. Empty: the cluster default. As the home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI), never node-local and never an agentfs class, so that a drain of its node reschedules it. As a mirror only, any class works. |
 | server.tolerations | list | `[]` | The server's tolerations. |
 | sidecars.livenessProbe.image.digest | string | `"sha256:19f2cf2f40e1987c7943945deca5f65cd4e4bf5cc0657fc78a5df131861578e8"` | livenessprobe's digest. |
 | sidecars.livenessProbe.image.repository | string | `"registry.k8s.io/sig-storage/livenessprobe"` | livenessprobe's image. |

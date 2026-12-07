@@ -178,11 +178,15 @@ mount to the host, so it is not supported.
 ### Kubernetes: the CSI driver with Helm
 
 The driver gives pods agentfs volumes as ordinary claims, with no
-privilege in the workload. Each claim is a tree volume on the disk of the
-node its first pod runs on, served to one pod by one `agentfs host` per
-volume; a fork claim gives a second pod a fork whose saves land in the
-volume. Each volume's host pushes to the remotes its profile names, and a
-deleted claim's volume is kept on its node. Create the
+privilege in the workload. Each claim is a tree volume served to one pod
+by one `agentfs host` per volume. On an ordinary class the volume lives on
+the disk of the node its first pod runs on, and a deleted claim's volume is
+kept there; a fork claim gives a second pod a fork whose saves land in the
+volume. On a **remote-backed** class (`homeRemote: <remote>`) the volume
+lives on a git remote, its home, and a node holds only a cache laid out
+from it: the pod may run on any node, and a drain moves it once the home
+holds every recorded change ([remote-backed volumes](docs/csi.md#15-remote-backed-volumes)).
+Each volume's host pushes to the remotes its profile names. Create the
 namespace and the credentials, then install the chart (the full steps
 and the values: [docs/helm.md](docs/helm.md)):
 
@@ -290,10 +294,11 @@ passes its tests, and the Helm charts as `<version>-main.<run>`.
 | On tree volumes: the patch queue at each start, `patch submit`, `patch apply` and `patch status` ([patches](docs/patches.md)) | Built, tested in CI; landing approvals and serving the queue over git are not built |
 | On tree volumes: alarms for pushes, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
 | The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes | Built, tested in CI on kind (with upstream Hermes) and csi-sanity |
-| Under the CSI driver: deleting a volume, several pods on one claim, moving a volume, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
+| Remote-backed CSI volumes (`homeRemote`): the volume on a git remote, a cache on whichever node its pod lands, a drain that waits until the home holds everything, a dead node's late pushes kept only as saves ([CSI driver](docs/csi.md#15-remote-backed-volumes)) | Built, tested in CI on kind (a move by a drain, a node's death with its kubelet stopped, a git server on the runner as the home); a start that waits for the old pod's leaving is not built (cordon the target nodes through a drain), and homes on GitHub, GitLab or Gitea are not tested |
+| Under the CSI driver: deleting a volume, several pods on one claim, moving a node-homed volume, forks of remote-backed volumes, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
 | The recording engine (`serve-history`, `front`, `run` and the one-shot commands): push to any remote, the patch queue, recovery, Git LFS, databases, forked volumes | Built, on recording state areas; no launcher runs it. A recording-format CSI volume is never served ([moving](docs/runbooks/moving.md)) |
 | Docker examples, Helm charts, example alert rules | Built and tested in CI |
-| Several nodes writing one volume | Not supported: a volume has one node ([CSI driver](docs/csi.md)) |
+| Several nodes writing one volume | Not supported: a volume has one node at a time ([CSI driver](docs/csi.md)) |
 
 The measured costs and performance budget are in [docs/performance.md](docs/performance.md).
 Designs for work that is not built are in
