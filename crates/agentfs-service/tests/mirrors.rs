@@ -1728,3 +1728,36 @@ fn a_settling_stop_waits_while_another_volume_holds_the_root() {
         "{statuses:?}"
     );
 }
+
+/// A planned move: A writes, its stop settles on the home, then B lays the
+/// cache out, ends A's client at its reconcile, writes, and each of B's
+/// attempts lands on the home's line, nothing saved.
+#[test]
+fn a_planned_move_continues_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let made = HomeVolume::make(dir.path(), &home);
+    let cache_a = dir.path().join("a/cache");
+    let cache_b = dir.path().join("b/cache");
+    std::fs::create_dir_all(cache_a.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(cache_b.parent().unwrap()).unwrap();
+    let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+    a.save("a.txt", b"from a\n");
+    assert_eq!(a.outcome(), clean());
+    a.unstage();
+    a.domains.stop_settled(Duration::from_millis(100)).unwrap();
+    drop(a);
+    let row = prefixed("vol-h", "rows/volume");
+    let released = refs(&home)[&row].clone();
+    let mut b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+    // A's stop ended its clients: B's reconcile has none of A's to end.
+    assert_eq!(b.domains.reconcile(&Default::default()), 0);
+    assert_eq!(b.outcome(), clean());
+    b.save("b.txt", b"from b\n");
+    assert_eq!(b.outcome(), clean());
+    let on_home = refs(&home);
+    assert_eq!(on_home[&row], b.built().1, "B holds the line");
+    assert_ne!(on_home[&row], released);
+    assert_eq!(on_home[&prefixed("vol-h", "root")], b.head());
+    assert!(saves(&home).is_empty(), "{:?}", saves(&home));
+}

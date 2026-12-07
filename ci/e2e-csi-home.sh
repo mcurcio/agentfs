@@ -13,7 +13,11 @@
 #   b. the pod on A writes files and a SQLite database; a drain of A waits
 #      until the home holds every recorded change: once the pod is gone,
 #      the server's root has every file and A holds no directory of the
-#      volume;
+#      volume. B is cordoned through the drain and uncordoned after it:
+#      the scheduler stops counting a pod whose phase is terminal before
+#      its volume is torn down, so without the cordon the new pod's start
+#      can read the home before the old pod's last push, and fences itself
+#      (docs/csi.md "Remote-backed volumes", a planned move);
 #   c. the pod's replacement on B reads the files, and the database passes
 #      integrity_check; its save reaches the server on one line whose
 #      saves carry both nodes (Agentfs-Node), with nothing diverged;
@@ -281,7 +285,10 @@ PY
 GDB_SUM=$(sha256sum <"$W/g.db" | cut -d' ' -f1)
 ka exec -i "$P1" -- sh -c 'cat > /data/g.db' <"$W/g.db"
 in_pod "$P1" 'mkdir -p /data/notes && printf one > /data/notes/a.txt && printf two > /data/b.txt'
-# No wait for a push: the drain itself waits.
+# No wait for a push: the drain itself waits. B is cordoned until the
+# first pod is gone: a pod whose phase is terminal no longer holds its
+# ReadWriteOncePod claim at the scheduler, while its volume still leaves A.
+kubectl cordon "$NODE_B"
 kubectl drain "$NODE_A" --ignore-daemonsets --delete-emptydir-data \
   --pod-selector=app=home-app --timeout=600s
 home_file_is notes/a.txt one || fail "the first pod is gone, and the home's root has no notes/a.txt"
@@ -291,6 +298,7 @@ docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HA
 pass "A holds no directory of the volume"
 plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node" ||
   fail "A's plugin never logged that the volume left"
+kubectl uncordon "$NODE_B"
 
 step "(c) the pod on B reads it all; its save reaches the home on one line"
 until_ok 300 "the app's pod is Ready on B" app_ready_on "$NODE_B"

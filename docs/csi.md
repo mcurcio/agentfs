@@ -777,8 +777,20 @@ pushes until the home holds every recorded change, `VolumeReleased`
 included, with no deadline, and exits 0; then the record and the whole
 volume directory are removed (`volume <pv> left this node: ...`), and the
 next NodeUnpublish answers OK. Until then the old pod stays `Terminating`,
-and ReadWriteOncePod keeps the new pod off the claim: a drain ends only
-once the home holds everything. A host that stops short is started again
+and a drain ends only once the home holds everything. ReadWriteOncePod does
+not hold the new pod back that long: the scheduler stops counting a pod
+once its phase is `Succeeded` or `Failed`, which the kubelet sets before it
+unpublishes the pod's volumes. A new pod on another node can then start
+before the old one's leaving has pushed, lay its cache out from what the
+home held then, and lose the race for the line: the old host's last push
+moves the volume row, and every push of the new pod lands only as saves
+under `diverged/` (`tree PushFenced` in its plugin log). Nothing is lost,
+but the new pod's changes are off the line until an operator recovers them
+from the saves, as a dead node's tail
+([runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail)).
+Not built: a start that waits for the old pod's leaving. Until it is, cordon
+the target nodes through a drain and uncordon them once the old pod is gone,
+as `ci/e2e-csi-home.sh` does. A host that stops short is started again
 with `--leaving` after a backoff, and a restarted plugin resumes every
 `leaving` record the same way. The record is marked `leaving` before the
 target is removed, and a restarted plugin that finds a remote-backed view
