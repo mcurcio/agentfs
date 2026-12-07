@@ -146,7 +146,10 @@ home bound only to fetch tips. It implements `Remote` and Replication's
 --porcelain`, every ref leased at the value `git ls-remote` listed in the
 same attempt (the prefix's refs and the published branch), so a ref another
 writer moved, created or deleted lands nothing. `list()` answers the refs
-under the prefix.
+under the prefix. A create that finds the prefix made adopts it with nothing
+sent, once a dry run of an atomic push (`git push --atomic --dry-run`, which
+writes nothing) shows the home still advertises `atomic`: one that stopped
+is `CreateError::NoAtomic`, as on a first create.
 
 ## What this layer does not do
 
