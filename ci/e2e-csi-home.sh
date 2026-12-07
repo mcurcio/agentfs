@@ -7,8 +7,9 @@
 # whose SQLite databases are database groups. Each line is one assertion:
 #
 #   a. CreateVolume makes the volume on its home: the PV names the driver,
-#      carries the volume's id and pins no node; the server holds the
-#      volume's prefix; the pod on A sees an agentfs mount;
+#      carries the volume's id and pins no node, and its handle is
+#      `<pv>.home-origin`; the server holds the volume's prefix; the pod on A
+#      sees an agentfs mount;
 #   b. the pod on A writes files and a SQLite database; a drain of A waits
 #      until the home holds every recorded change: once the pod is gone,
 #      the server's root has every file and A holds no directory of the
@@ -18,7 +19,12 @@
 #      saves carry both nodes (Agentfs-Node), with nothing diverged;
 #   d. the host on B killed with SIGKILL is started again on B's cache: the
 #      pod still reads and writes, the cache is not laid out again, and the
-#      home's volume row names one VolumeStaged for the pod.
+#      home's volume row names one VolumeStaged for the pod;
+#   e. a fork claim of the volume, provisioned on A, which holds nothing of
+#      it, is refused: forks of remote-backed volumes are not built;
+#   f. the claim deleted: once its pod has left, the PV goes, no node holds
+#      a directory of the volume, a plugin logs that it kept the volume on
+#      its home, and the server still holds the volume's prefix.
 #
 # Needs docker, kind, kubectl, helm, a kind cluster $KIND_CLUSTER (default
 # agentfs-home) made from ci/kind/two-workers.yaml with the image agentfs:ci
@@ -170,6 +176,9 @@ storageClasses:
     parameters:
       profile: cihome
       homeRemote: origin
+  - name: agentfs-home-fork-ci
+    parameters:
+      fork: "true"
 EOF
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
@@ -248,13 +257,16 @@ assert_eq origin "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttribute
 ID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volumeId}')
 [ -n "$ID" ] || fail "the PV carries no volumeId"
 V=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volume}')
-echo "volume $V ($PV), id $ID, first pod $P1"
+# The CSI volume id: every node knows a remote-backed volume by it.
+HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
+assert_eq "$PV.home-origin" "$HANDLE" "the PV's handle names its home"
+echo "volume $V ($PV, handle $HANDLE), id $ID, first pod $P1"
 ROOT=refs/agentfs/$V/v0/root
 rgit rev-parse -q --verify "$ROOT" >/dev/null || fail "the home holds no $ROOT"
 pass "the home holds the volume's prefix"
 mount_line=$(in_pod "$P1" 'awk '\''$2 == "/data" { print $1, $3 }'\'' /proc/mounts')
 assert_contains "$mount_line" agentfs "the pod sees an agentfs mount at /data ($mount_line)"
-docker exec "$NODE_A" test -f "$BASE/$PV/csi.json" || fail "no cache of the volume on A"
+docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no cache of the volume on A"
 pass "A holds the volume's cache"
 
 step "(b) a drain of A waits until the home holds every recorded change"
@@ -275,9 +287,9 @@ kubectl drain "$NODE_A" --ignore-daemonsets --delete-emptydir-data \
 home_file_is notes/a.txt one || fail "the first pod is gone, and the home's root has no notes/a.txt"
 home_file_is b.txt two || fail "the first pod is gone, and the home's root has no b.txt"
 pass "once the first pod is gone, the home's root has every file it wrote"
-docker exec "$NODE_A" test ! -e "$BASE/$PV" || fail "A still holds $BASE/$PV"
+docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
 pass "A holds no directory of the volume"
-plugin_log "$NODE_A" | grep -F "volume $PV left this node" ||
+plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node" ||
   fail "A's plugin never logged that the volume left"
 
 step "(c) the pod on B reads it all; its save reaches the home on one line"
@@ -310,10 +322,10 @@ assert_eq 1 "$(staged)" "the home's volume row names one VolumeStaged for the po
 # The host's pid on B, from /proc (the node image need not have pgrep).
 host_pid=$(docker exec "$NODE_B" sh -c 'for p in /proc/[0-9]*; do
   tr "\0" " " <"$p/cmdline" 2>/dev/null | grep -- "--state $1 host " >/dev/null && echo "${p#/proc/}"
-done; exit 0' sh "$BASE/$PV/state" | sed -n 1p)
+done; exit 0' sh "$BASE/$HANDLE/state" | sed -n 1p)
 [ -n "$host_pid" ] || fail "no host of the volume runs on B"
 docker exec "$NODE_B" kill -9 "$host_pid"
-restarted() { plugin_log "$NODE_B" | grep -F "[host $PV] exited: killed by SIGKILL"; }
+restarted() { plugin_log "$NODE_B" | grep -F "[host $HANDLE] exited: killed by SIGKILL"; }
 until_ok 60 "B's plugin saw its host killed" restarted
 until_ok 120 "the pod on B reads notes/a.txt through the restarted host" \
   eval "[ \"\$(in_pod $P2 'cat /data/notes/a.txt')\" = one ]"
@@ -322,5 +334,79 @@ until_ok 180 "the home's root has d.txt from the restarted host" home_file_is d.
 assert_eq 1 "$(plugin_log "$NODE_B" | grep -c -F "tree CacheLaidOut: $V: at ")" \
   "the restarted host served B's cache: not laid out again"
 assert_eq 1 "$(staged)" "the home's volume row still names one VolumeStaged for the pod"
+
+step "(e) a fork claim of the volume is refused on a node that holds nothing of it"
+# A was drained in (b): it takes the fork claim's pod, and B, which holds
+# the cache, takes nothing new.
+kubectl uncordon "$NODE_A"
+kubectl cordon "$NODE_B"
+ka apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fork
+spec:
+  storageClassName: agentfs-home-fork-ci
+  dataSource: { kind: PersistentVolumeClaim, name: data }
+  accessModes: [ReadWriteOncePod]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fork-user
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: agentfs:ci
+      imagePullPolicy: Never
+      command: [sh, -c, "sleep 3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: fork, mountPath: /fork }
+  volumes:
+    - name: fork
+      persistentVolumeClaim: { claimName: fork }
+EOF
+fork_refused() {
+  ka get events --field-selector involvedObject.name=fork,reason=ProvisioningFailed \
+    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' |
+    grep -F "forks of remote-backed volumes are not built"
+}
+until_ok 180 "the fork claim is refused: forks of remote-backed volumes are not built" fork_refused
+assert_eq "$NODE_A" "$(ka get pvc fork -o jsonpath='{.metadata.annotations.volume\.kubernetes\.io/selected-node}')" \
+  "the fork claim was provisioned on A, which holds nothing of the volume"
+docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A holds $BASE/$HANDLE"
+assert_eq Pending "$(ka get pvc fork -o jsonpath='{.status.phase}')" "the fork claim stays Pending"
+ka delete pod fork-user --wait=true --timeout=60s
+ka delete pvc fork --wait=true --timeout=60s
+kubectl uncordon "$NODE_B"
+
+step "(f) the claim deleted: the volume stays on its home"
+ka delete deployment app --wait=true --timeout=60s
+gone() { [ -z "$(ka get pods -l app=home-app -o name)" ]; }
+until_ok 300 "the app's pod has left (its home holds every recorded change)" gone
+ka delete pvc data --wait=true --timeout=120s
+pv_gone() { ! kubectl get pv "$PV" >/dev/null 2>&1; }
+until_ok 180 "the PV is deleted (DeleteVolume answered OK)" pv_gone
+kept() { for node in "$NODE_A" "$NODE_B"; do plugin_log "$node"; done | grep -F "kept volume $HANDLE on origin"; }
+until_ok 30 "a node plugin kept the volume on its home" kept
+for node in "$NODE_A" "$NODE_B"; do
+  docker exec "$node" test ! -e "$BASE/$HANDLE" || fail "$node still holds $BASE/$HANDLE"
+done
+pass "no node holds a directory of the volume"
+rgit rev-parse -q --verify "$ROOT" >/dev/null || fail "the home lost $ROOT"
+rgit rev-parse -q --verify "refs/agentfs/$V/v0/rows/volume" >/dev/null ||
+  fail "the home lost the volume row"
+home_file_is d.txt four || fail "the home's root lost d.txt"
+pass "the server still holds the volume's prefix, its last file included"
 
 step "e2e-csi-home passed"

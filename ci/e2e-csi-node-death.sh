@@ -263,6 +263,10 @@ PV=$(ka get pvc data -o jsonpath='{.spec.volumeName}')
 [ -n "$PV" ] || fail "the claim is not bound"
 assert_eq "$DRIVER" "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.driver}')" "the PV names the agentfs driver"
 V=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volume}')
+# The CSI volume id, `<pv>.home-origin`: the node's directory of the volume.
+HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
+assert_eq "$PV.home-origin" "$HANDLE" "the PV's handle names its home"
+docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no cache of the volume on A"
 P=refs/agentfs/$V/v0
 ROOT=$P/root
 echo "volume $V ($PV), first pod $P1"
@@ -330,12 +334,12 @@ kubectl taint node "$NODE_A" "$TAINT-"
 docker exec "$NODE_A" systemctl start kubelet
 until_ok 180 "A is Ready again" node_ready
 until_ok 120 "the node plugin on A is Ready" plugin_ready "$NODE_A"
-left() { plugin_log "$NODE_A" | grep -F "volume $PV left this node"; }
+left() { plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node"; }
 until_ok 420 "A's plugin settled the old pod's leaving" left
 plugin_log "$NODE_A" | grep -F "tree PushFenced: origin: $P/rows/volume holds $LINE" ||
   fail "A's plugin log has no PushFenced line naming B's line"
 pass "A's plugin log names the fence"
-docker exec "$NODE_A" test ! -e "$BASE/$PV" || fail "A still holds $BASE/$PV"
+docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
 pass "A holds no directory of the volume"
 assert_eq VolumeReleased "$(rgit log -1 --format=%s "$P/diverged/rows/volume/$LINE")" \
   "A's volume row ends with its VolumeReleased, saved under B's line"

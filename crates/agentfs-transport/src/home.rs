@@ -11,7 +11,10 @@
 //! value the claim judged on the volume's history, so no push moves a ref off
 //! it. The create is the same push with every ref expected absent, and a
 //! home whose receive-pack does not advertise `atomic` refuses it
-//! (`CreateError::NoAtomic`). The tips are fetched at depth 1 (`git fetch
+//! (`CreateError::NoAtomic`). A create that finds the prefix made (a retry,
+//! on any node) sends nothing and adopts it, once a dry run of an atomic
+//! push (`git push --atomic --dry-run`, which writes nothing) shows the home
+//! still advertises `atomic`. The tips are fetched at depth 1 (`git fetch
 //! --depth=1`) into a bare repository the caller names.
 //!
 //! The program runs as `agentfs_git::git_cli::command` runs it (its own
@@ -384,6 +387,42 @@ impl HomeRemote {
         Err(self.stderr_failure(&out))
     }
 
+    /// Whether the home advertises `atomic`: a dry run of an atomic push of
+    /// `tip` to a ref under the prefix the volume never writes, which reads
+    /// the home's capabilities and writes nothing.
+    fn advertises_atomic(&self, tip: CommitId) -> Result<bool, RemoteError> {
+        if self.stop.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| self.local("a home bound without the volume's store cannot push"))?;
+        let probe = format!("{tip}:{}atomic-probe", self.prefix.refs());
+        let url = self.spec.push_url.clone();
+        let out = self.run(
+            &store,
+            &[
+                "push",
+                "--atomic",
+                "--dry-run",
+                "--porcelain",
+                "--no-verify",
+                "--",
+                &url,
+                &probe,
+            ],
+        )?;
+        if String::from_utf8_lossy(&out.stderr).contains(NO_ATOMIC) {
+            return Ok(false);
+        }
+        if out.status.success() {
+            Ok(true)
+        } else {
+            Err(self.stderr_failure(&out))
+        }
+    }
+
     /// `tip`'s owner, fetched alone at depth 1 into the scratch repository.
     fn fetch_owner(&self, at: &RemoteRef, tip: Oid) -> Result<TipOwner, RemoteError> {
         let _ = std::fs::remove_dir_all(&self.scratch);
@@ -575,7 +614,13 @@ impl Home for HomeRemote {
                 .keys()
                 .all(|name| published.as_ref().is_some_and(|b| b.as_str() == name))
         };
-        if unmade(&listed) {
+        if !unmade(&listed) {
+            // A retry that finds the prefix sends nothing: the home is asked
+            // whether it still takes atomic pushes, as a create would.
+            if !self.advertises_atomic(carried.root)? {
+                return Err(CreateError::NoAtomic);
+            }
+        } else {
             match self.atomic_push(&pushes, &listed)? {
                 Pushed::Applied(_) => return Ok(Created::New(id)),
                 Pushed::NoAtomic => return Err(CreateError::NoAtomic),

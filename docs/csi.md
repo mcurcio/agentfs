@@ -317,7 +317,7 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 | Call | Does | Fails with |
 |---|---|---|
 | CreateVolume | Validates the parameters and capabilities; runs `agentfs --state <base>/<pv>/state init --volume <name> --include <profiles>/<profile>.config` (Volume's ensure: it creates the tree volume or finds it under the same name), installs `<profile>.exclude` and `.attributes` as `state/history.git/info/{exclude,attributes}`, writes `csi.json`, and answers this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14) | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory) |
-| DeleteVolume | A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
+| DeleteVolume | A remote-backed volume (§15): removes nothing on any node and logs `kept volume <id> on <remote>: ...`. A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
 | ControllerPublish, ControllerUnpublish | Not offered (`Unimplemented`): there is no attach step (`attachRequired: false`) | |
 | NodeStage, NodeUnstage | Not offered (`Unimplemented`): the plugin does not advertise `STAGE_UNSTAGE_VOLUME`, and NodePublish opens the view | |
 | NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<pv>.json` | `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
@@ -607,7 +607,10 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   that ends only once the home holds them and the worker's directory is
   gone, the pod on the other worker reading them and the database passing
   `integrity_check`, the home's root one line whose saves carry both nodes,
-  and the host killed and its cache served again, staged once).
+  the host killed and its cache served again, staged once, a fork claim of
+  it refused on the worker that holds nothing of it, and the claim deleted:
+  its PV gone, no worker holding its directory, its prefix still on the
+  server).
 - **Remote-backed volumes, below kind:** the supervisor's tests (a `leaving`
   unpublish answered `Aborted` until a host exits 0, a host that stops short
   started again with `--leaving`, a plugin restart resuming a leaving or
@@ -721,11 +724,18 @@ mirrors.
 state area under the node state, which it removes after: the volume's Root
 commit and rows reach the home in one atomic push, every ref expected
 absent. The node keeps nothing. A retry on any node finds the prefix of the
-same name and adopts it. It answers the volume's id in the context
-(`volumeId`, beside `homeRemote`) and no topology. Only ReadWriteOncePod is
+same name and adopts it, once the home shows it still advertises `atomic`.
+It answers the volume's id in the context (`volumeId`, beside `homeRemote`)
+and no topology. The PV's handle, its CSI volume id, is
+`<pv>.home-<remote>`: every node knows a remote-backed volume from it alone,
+which DeleteVolume and a fork class's source carry. Only ReadWriteOncePod is
 accepted; an unreachable home, an SSH home and one that does not advertise
 `atomic` are `FailedPrecondition`. A fork class of a remote-backed source is
-refused (`forks of remote-backed volumes are not built`).
+refused on every node, `InvalidArgument` (`forks of remote-backed volumes
+are not built`): a fork claim pins its pod to its source's node, and a live
+fork view would hold the source's planned stop. A static PV of a
+remote-backed volume should take a handle of the same form, so that every
+node knows it.
 
 **Start.** NodePublish writes the claim's `csi.json` (kind `remote`, with the
 home and id) and starts the host with `--home`, staged for the pod
@@ -782,12 +792,21 @@ PushFenced` in its plugin log). When its kubelet unpublishes the old pod,
 the leaving pushes the tail the same way and removes the cache. Read and
 recover the saves with [runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail).
 
-**Deleting a claim** removes nothing: the volume stays on its home. The
-admission policy admits this driver's PVs with no node affinity when they
-carry `homeRemote` and `volumeId`, so any node's provisioner may create or
-delete them; their history is on the home.
+**Deleting a claim** removes nothing: the volume stays on its home, under
+its prefix. Every node's provisioner may call DeleteVolume for a PV with no
+node affinity, and every node answers OK, logs `kept volume <id> on
+<remote>: ...` and removes nothing; only a node where the claim is still
+published refuses it (`FailedPrecondition`). A cache no published record
+names is left to the plugin's next start, which settles it. Remove a prefix from the home by hand when its
+history is no longer wanted. The admission policy admits this driver's PVs
+with no node affinity when they carry `homeRemote` and `volumeId`, so any
+node's provisioner may create or delete them; their history is on the home.
 
-**Not built yet:** alarms for a home that does not settle, and forks of a
-remote-backed source. A home that is down holds
+**Alarms.** `agentfs.home.unsettled_age` is how long the home has not held
+every recorded change, and `AgentfsHomeUnsettled` fires past 15 minutes;
+[stuck-pushes.md](runbooks/stuck-pushes.md#homes) has the procedure,
+including forcing a stuck leaving to end.
+
+A home that is down holds
 every drain of its volumes.
 

@@ -226,6 +226,46 @@ fn create_refuses_a_home_without_atomic_pushes() {
     assert_eq!(setup.on_home(&root_ref()), None);
 }
 
+/// A retried create that finds the prefix adopts it only while the home
+/// still advertises `atomic`: one that stopped is `NoAtomic`, the prefix
+/// untouched and no probe ref written.
+#[test]
+fn an_adopting_create_refuses_a_home_without_atomic_pushes() {
+    let setup = Setup::new();
+    let (root, _) = setup.created();
+    let carried = Carried {
+        at: BuiltPoint(1),
+        root: commit_id(root),
+        collisions: vec![],
+        rows: vec![],
+        verify: None,
+        evidence: None,
+    };
+    assert_eq!(
+        setup.home().create(&carried, volume_id()),
+        Ok(Created::Adopted(volume_id()))
+    );
+    git(
+        &setup.home_path,
+        &["config", "receive.advertiseAtomic", "false"],
+    );
+    assert_eq!(
+        setup.home().create(&carried, volume_id()),
+        Err(CreateError::NoAtomic)
+    );
+    assert_eq!(setup.on_home(&root_ref()), Some(root));
+    let names: Vec<String> = setup
+        .remote()
+        .references()
+        .unwrap()
+        .map(|r| r.unwrap().name().unwrap().to_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.ends_with("atomic-probe")),
+        "a dry run writes nothing: {names:?}"
+    );
+}
+
 #[test]
 fn a_push_moves_every_ref_at_once() {
     let setup = Setup::new();

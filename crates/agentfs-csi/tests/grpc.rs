@@ -799,7 +799,8 @@ const HOME_ID: &str = "0123abcd-0000-4000-8000-000000000001";
 /// CreateVolume of a remote-backed class: any access mode but
 /// ReadWriteOncePod is FAILED_PRECONDITION and starts nothing; an RWOP
 /// claim answers the volume's id in its context and no topology (any node
-/// can lay it out from its home), leaving nothing on the node.
+/// can lay it out from its home), leaving nothing on the node. Its CSI id
+/// is `<pv>.home-<remote>`; one longer than CSI's 128 bytes is refused.
 #[tokio::test]
 async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
@@ -830,7 +831,7 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let made = c.create_volume(r).await.unwrap().into_inner();
     let volume = made.volume.unwrap();
-    assert_eq!(volume.volume_id, "h");
+    assert_eq!(volume.volume_id, "h.home-server");
     assert!(volume.accessible_topology.is_empty(), "{volume:?}");
     assert_eq!(
         volume.volume_context.get("volumeId").map(String::as_str),
@@ -844,6 +845,102 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
         !d.layout.volume_dir("h").exists(),
         "nothing is left on the node"
     );
+    let mut r = create_req(&"p".repeat(120), &params);
+    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+    let err = c.create_volume(r).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("128 bytes"), "{err:?}");
+    d.stop().await;
+}
+
+/// A remote-backed volume's id, `<pv>.home-<remote>`.
+const HOME_HANDLE: &str = "pvc-1.home-server";
+
+/// A fork class whose source is a remote-backed volume is refused on a node
+/// that holds nothing of it (no claim record, no cache): INVALID_ARGUMENT
+/// naming forks of remote-backed volumes, never "not on node", and nothing
+/// made.
+#[tokio::test]
+async fn a_fork_of_a_remote_backed_volume_is_refused_on_every_node() {
+    let d = Driver::start().await;
+    let err = d
+        .controller()
+        .create_volume(fork_req("f", HOME_HANDLE))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert_eq!(err.message(), agentfs_csi::controller::FORK_OF_REMOTE);
+    assert!(!d.layout.volume_dir("f").exists(), "nothing was made");
+    d.stop().await;
+}
+
+/// The record of a view of `handle` published on this node.
+fn publish_record(layout: &Layout, handle: &str) {
+    use agentfs_contracts::host::TreeRef;
+    use agentfs_contracts::name::ClientLabel;
+    use agentfs_contracts::pod::PodContext;
+    records::store_published(
+        layout,
+        &records::PublishedRecord {
+            v: RECORD_VERSION,
+            handle: handle.into(),
+            volume: handle.into(),
+            tree: TreeRef::Root,
+            target: layout.node_state.join("target"),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse("csi-0123456789abcdef").unwrap(),
+            leaving: false,
+        },
+    )
+    .unwrap();
+}
+
+/// DeleteVolume of a remote-backed volume removes nothing, on any node: on
+/// one that never held it, and on one that holds a cache no view uses (left
+/// for the plugin's start to settle), it answers OK and leaves the cache.
+/// Only a claim published on this node refuses it. ValidateVolumeCapabilities
+/// knows it by its id on any node.
+#[tokio::test]
+async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
+    let d = Driver::start().await;
+    let mut c = d.controller();
+    c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap();
+    records::store_claim(
+        &d.layout,
+        HOME_HANDLE,
+        &ClaimRecord {
+            v: RECORD_VERSION,
+            capacity_bytes: 0,
+            claim: ClaimKind::Remote {
+                name: VolumeName::parse("pvc-1").unwrap(),
+                profile: "p".into(),
+                home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
+                id: HOME_ID.parse().unwrap(),
+            },
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(d.layout.state(HOME_HANDLE)).unwrap();
+    c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap();
+    assert!(
+        d.layout.csi_json(HOME_HANDLE).exists() && d.layout.state(HOME_HANDLE).exists(),
+        "the cache is left as it was"
+    );
+    publish_record(&d.layout, HOME_HANDLE);
+    let err = c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert!(err.message().contains("is in use on this node"), "{err:?}");
+    let confirmed = c
+        .validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
+            volume_id: "pvc-2.home-server".into(),
+            volume_capabilities: vec![mount_cap(Mode::SingleNodeSingleWriter)],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(confirmed.confirmed.is_some(), "{confirmed:?}");
     d.stop().await;
 }
 

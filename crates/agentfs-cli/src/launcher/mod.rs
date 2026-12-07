@@ -76,10 +76,12 @@ const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 /// The volume's gauges, registered on `meter`: its flagged saves
 /// (`agentfs.history.unverified`), its failed takes
 /// (`agentfs.takes.failing`, `agentfs.takes.failed`), its landings that
-/// dropped a fork's save (`agentfs.takes.collided`) and its patch queue as
+/// dropped a fork's save (`agentfs.takes.collided`), its patch queue as
 /// the boot's run left it (`agentfs.patch.queue_depth`, `agentfs.patch.held`,
-/// `agentfs.patch.blocked`). They read the staged volume's counts while the
-/// returned handles live, never the actor's lock.
+/// `agentfs.patch.blocked`) and, for a remote-backed volume, how long its
+/// home has not held every recorded change (`agentfs.home.unsettled_age`,
+/// read through the stop's push too). They read the staged volume's counts
+/// while the returned handles live, never the actor's lock.
 ///
 /// # Errors
 ///
@@ -106,11 +108,18 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
     telemetry::observe_collisions(meter, &volume, std::sync::Arc::downgrade(&collided));
     let patches: PatchesGauge = std::sync::Arc::new(move || patches);
     telemetry::observe_patches(meter, std::sync::Arc::downgrade(&patches));
+    let home = domains.home_watch().map(|watch| {
+        let remote = watch.remote().as_str().to_owned();
+        let age: HomeGauge = std::sync::Arc::new(move || watch.unsettled_for().as_secs_f64());
+        telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&age));
+        age
+    });
     Ok(VolumeGauges {
         _unverified: unverified,
         _takes: takes,
         _collided: collided,
         _patches: patches,
+        _home: home,
     })
 }
 
@@ -120,7 +129,11 @@ struct VolumeGauges {
     _takes: TakesGauge,
     _collided: CollisionsGauge,
     _patches: PatchesGauge,
+    _home: Option<HomeGauge>,
 }
+
+/// What keeps `agentfs.home.unsettled_age` read.
+type HomeGauge = std::sync::Arc<dyn Fn() -> f64 + Send + Sync>;
 
 /// What keeps `agentfs.history.unverified` read.
 type UnverifiedGauge = std::sync::Arc<dyn Fn() -> tree_actor::UnverifiedCounts + Send + Sync>;

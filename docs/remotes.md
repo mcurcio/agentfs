@@ -310,7 +310,9 @@ mirror:
   the id its first try made, so a prefix is the volume of that name,
   whichever id it holds. Give each volume a name of its own on a home (the
   class's `{pvName}`). A prefix whose root no volume wrote refuses the
-  create.
+  create. An adopting create still asks the home whether it advertises
+  `atomic`, with a dry run that writes nothing, and refuses one that does
+  not.
 - **A home must advertise `atomic`.** `git receive-pack` does unless
   `receive.advertiseAtomic` is false; a home that does not is refused at
   create, and one that stops advertising it fails every push. SSH homes are
@@ -328,6 +330,13 @@ mirror:
   stop's values were read) prints `final push: <home>: not settled: ...`
   and exits non-zero, so the cache is kept and the CSI driver stops it
   again. `--push-grace` bounds only the mirrors.
+- **The unsettled age.** `agentfs.home.unsettled_age{remote}` is the
+  seconds since the home stopped holding every change the volume recorded,
+  0 while it holds them, through the stop's push too
+  ([telemetry](telemetry.md#metrics)); alert `AgentfsHomeUnsettled` and
+  [runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#homes). A change only
+  in rows (a client's attach, a stage) is pushed with the next move of the
+  root or at the stop, so it does not count until an attempt carries it.
 
 ### The log lines
 
