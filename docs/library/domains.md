@@ -160,8 +160,11 @@ again) or `StartStep::Decided(StartDecision)`: `ServeCache` (the cache
 staged for this pod, or a leaving start), `LayOut { at }` (no cache),
 `PushTailThenServe` (a cache of another pod, and the home's volume row is
 the cache's own `VolumeStaged`), `SaveTailThenLayOut` (a cache of another
-pod, and another start holds the row), or `Wait(StartBlocked)`:
-`Unreachable`, `Lost`, `OtherVolume`, `Diverged` or `NoCache`.
+pod whose own `VolumeStaged` is not the home's row: another start holds
+it, or it is still on the cache's history), or `Wait(StartBlocked)`:
+`Unreachable`, `Lost`, `OtherVolume`, `Diverged` or `NoCache`; the service
+answers `Fenced` for a start whose own `VolumeStaged` another start
+fenced at the home.
 `Volume::stage_for(at, pod, by)` stages for a workload pod: its
 `VolumeStaged` names the pod, and a volume already staged records nothing.
 `Volume::stage_anew(at, pod, by)` always records a `VolumeStaged`, so a start

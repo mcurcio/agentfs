@@ -320,7 +320,7 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 | DeleteVolume | A remote-backed volume (§15), known by its handle on every node: removes nothing on any node and logs `kept volume <id> on <remote>: ...`. A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
 | ControllerPublish, ControllerUnpublish | Not offered (`Unimplemented`): there is no attach step (`attachRequired: false`) | |
 | NodeStage, NodeUnstage | Not offered (`Unimplemented`): the plugin does not advertise `STAGE_UNSTAGE_VOLUME`, and NodePublish opens the view | |
-| NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<pv>.json`. A remote-backed claim: writes its `csi.json` (kind `remote`) and starts the host with `--home <remote> --staged-for <namespace>/<pod>/<uid>`, which serves its cache or lays one out from the home first (§15) | `Unavailable` (a remote-backed host that waits: `tree StartWaits`, exit 69, for an unreachable home, a missing or foreign prefix or a root saved as diverged; the kubelet retries), `Aborted` (a remote-backed cache still leaving this node), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
+| NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<pv>.json`. A remote-backed claim: writes its `csi.json` (kind `remote`) and starts the host with `--home <remote> --staged-for <namespace>/<pod>/<uid>`, which serves its cache or lays one out from the home first (§15) | `Unavailable` (a remote-backed host that waits: `tree StartWaits`, exit 69, for an unreachable home, a missing or foreign prefix, a root saved as diverged, or a start whose `VolumeStaged` another start fenced; the kubelet retries), `Aborted` (a remote-backed cache still leaving this node), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
 | NodeUnpublish | Asks the host to close the view (or detaches the target when no host runs), removes the record and the target directory, and stops the host once the volume is idle (no view recorded and no open in flight). Unknown targets are a success. A remote-backed claim leaves the node: the record is marked `leaving`, the host drains and pushes until the home holds every recorded change, and only after its exit 0 are the volume directory and the record removed; until then each call answers `Aborted`, and the next one after answers OK (§15) | `Aborted` (another publish or unpublish of the claim is still running on this node, such as a close that waits for a held file; a remote-backed claim whose leaving has not settled on its home) |
 | ValidateVolumeCapabilities | Confirms single-node mount capabilities; a multi-node mode is not confirmed, with the same message | `NotFound` for an unknown volume |
 | NodeGetInfo | The node id and its topology (`topology.agentfs.mcurcio.github.io/node`), which the kubelet puts on the node as a label | |
@@ -761,8 +761,19 @@ host then:
 | staged for this pod's uid | not asked | serves the cache: a host crash or a plugin restart |
 | none | the prefix carries the id | fetches every live ref's tip at depth 1, lays the cache out at the root's tip with every counter past the highest the tips carry, records `VolumeStaged` for the pod, pushes, and serves (`tree CacheLaidOut: <volume>: at <root> of the home <remote>`) |
 | staged for another pod (a rebooted node, a new pod of the same claim) | its volume row is the cache's own `VolumeStaged`: no other node started since | records `VolumeStaged` for the new pod, and pushes it with the cache's tail in one atomic push, waited for up to 60 s (`tree CacheTailPushed`, or `tree CacheTailNotPushed` and pushed again on the mirror's schedule), then serves |
-| staged for another pod (a node back from its death) | its volume row is another start's | pushes the cache's tail, which the home takes only as saves under `diverged/` named after that start's line (`tree PushFenced`, then `tree CacheTailSaved`), removes the cache, and lays it out again as with none; a tail the home did not take waits (`tree CacheTailNotSaved`), the cache kept |
+| staged for another pod, or its last row event a release or a stage never built (a node back from its death, a host that stopped short) | its volume row is not the cache's own `VolumeStaged` | pushes the cache's tail: where another start holds the line, the home takes it only as saves under `diverged/` named after that start's line (`tree PushFenced`); where the row is still on the cache's own history, it lands on the line itself (`tree CacheTailSaved` either way). Then it reads the home again, removes the cache, and lays it out as with none at what the home holds after the save; a tail the home did not take waits (`tree CacheTailNotSaved`), the cache kept |
 | any | unreachable, no prefix, another volume's, or root saved as diverged | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable`, and the kubelet retries |
+
+A start that records its own `VolumeStaged` (a lay-out, or a tail pushed
+with it) waits up to 60 s for the home's first attempt before it serves. If
+that attempt is fenced, another start moved the volume row after this one
+read the home: the cache, never served, is removed (a tail it carried is
+in the saves first) and the start waits (`tree StartFenced`, then `tree
+StartWaits: Fenced`); the kubelet's retry lays out at what the home holds
+then. A first attempt the home refused, or that did not end within 60 s,
+does not hold the start back: the pod is served and the mirror pushes again
+on its schedule, and an attempt fenced later counts in
+`agentfs.home.unsettled_age` (Alarms, below).
 
 A lay-out writes `<state>.laying-out` (durably) before it starts and removes
 it once the cache is staged. A start that finds it removes the cache, which
@@ -785,10 +796,16 @@ once its phase is `Succeeded` or `Failed`, which the kubelet sets before it
 unpublishes the pod's volumes. A new pod on another node can then start
 before the old one's leaving has pushed, lay its cache out from what the
 home held then, and lose the race for the line: the old host's last push
-moves the volume row, and every push of the new pod lands only as saves
-under `diverged/` (`tree PushFenced` in its plugin log). Nothing is lost,
-but the new pod's changes are off the line until an operator recovers them
-from the saves, as a dead node's tail
+moves the volume row first. Then the new pod's start is fenced at its
+first push, removes its cache and waits (`tree StartFenced`), and the
+kubelet's retry lays out at the old pod's last change: nothing of either
+pod is off the line. The other order is not caught: when the new pod's
+`VolumeStaged` lands first, the old host's last push is fenced, and the
+changes it carried land only as saves under `diverged/` named after the
+new pod's line (`tree PushFenced` in the old node's plugin log). The leaving
+still ends (the saves hold every change), the new pod serves without
+them, and they stay off the line until an operator recovers them from the
+saves, as a dead node's tail
 ([runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail)).
 Not built: a start that waits for the old pod's leaving. Until it is, cordon
 the target nodes through a drain and uncordon them once the old pod is gone,
@@ -828,8 +845,9 @@ history is no longer wanted. The admission policy admits this driver's PVs
 with no node affinity when they carry `homeRemote` and `volumeId`, so any
 node's provisioner may create or delete them; their history is on the home.
 
-**Alarms.** `agentfs.home.unsettled_age` is how long the home has not held
-every recorded change, and `AgentfsHomeUnsettled` fires past 15 minutes;
+**Alarms.** `agentfs.home.unsettled_age` is how long the home's line has
+not held every recorded change, an attempt fenced by another start's
+volume row included, and `AgentfsHomeUnsettled` fires past 15 minutes;
 [stuck-pushes.md](runbooks/stuck-pushes.md#homes) has the procedure,
 including forcing a stuck leaving to end.
 

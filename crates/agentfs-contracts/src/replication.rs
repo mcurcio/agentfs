@@ -248,6 +248,12 @@ impl RemoteRef {
         Self(format!("refs/heads/{name}"))
     }
 
+    /// Whether this is a published branch: every other ref a volume writes
+    /// is under its [`Prefix`], never under `refs/heads/`.
+    pub fn is_published(&self) -> bool {
+        self.0.starts_with("refs/heads/")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

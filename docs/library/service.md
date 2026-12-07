@@ -85,7 +85,7 @@ thread. Its calls:
 | `mirrors()` | Each mirror's last built point offered, last result and, until a read succeeds, why its last read of the built values failed (`MirrorStatus`), in remote name order; empty for zero remotes. A failed read is a `tree PushFailed: <remote>: local: ...` line, retried on the mirror's schedule; only the stop ends a mirror |
 | `settle_mirrors(at_most)` | Waits until every record appended before the call is built, with zero remotes too, then until each mirror has been offered that point, or failed to read it, and is not mid-attempt, or `at_most` passes; answers `mirrors()`. `at_most` bounds the mirrors' wait, not the build's. A save still pending at the call is not waited for: `Recording::settle` waits for those too ([reading history](#reading-history-and-landing-forks)) |
 | `stop_mirrors(grace)` | The stop's last push (below); answers `mirrors()` |
-| `home_watch()` | A remote-backed volume's `HomeWatch`, none for any other: `remote()` and `unsettled_for()`, how long the home has not held every recorded change (from the read of the values whose attempt first left it unsettled, until an attempt settles it; zero while it holds them), readable from any thread through the stop's push too. The binary's `agentfs.home.unsettled_age` gauge reads it |
+| `home_watch()` | A remote-backed volume's `HomeWatch`, none for any other: `remote()` and `unsettled_for()`, how long the home's line has not held every recorded change (from the read of the values whose attempt first left it unsettled, an attempt fenced by another start's volume row included, until an attempt settles it, or from the read of the values an attempt still in flight carries; zero while it holds them and no attempt runs; a new host starts at zero), readable from any thread through the stop's push too. The binary's `agentfs.home.unsettled_age` gauge reads it |
 | `credentials_under(at)` | A mirrored remote's credential file at or under the mount point `at`, both resolved (`CredentialUnderView`: the remote, the key and the path), if any |
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
 | `take_until_quiet()` | The root's and the forks' takes, on this thread, until none can land now ([below](#restores-and-reverts)) |
@@ -274,9 +274,15 @@ carried out. `ServeCache` stages the cache for the pod. `PushTailThenServe`
 stages it anew (`Volume::stage_anew`) and waits up to `TAIL_PUSH_WAIT`
 (60 s) for the home to take the tail and the new `VolumeStaged` in one
 atomic push before it serves. `SaveTailThenLayOut` settles one attempt at
-the home first, which Replication fences into saves, and keeps the cache
-(`StartWaits`) when the home did not take them; then it removes the cache
-and lays out as `LayOut` does. `LayOut` writes the marker
+the home first (Replication fences it into saves where another start holds
+the row; a row still on the cache's history takes it on the line), and
+keeps the cache (`StartWaits`) when the home did not take it; then it reads
+the home again, removes the cache and lays out as `LayOut` does, at what
+the home holds after the save. Every start that stages anew waits up to
+`TAIL_PUSH_WAIT` for the home's first attempt: fenced (another start moved
+the volume row after this one read it), it removes the cache, never served,
+with the lay-out marker still there, and answers
+`StartWaits(StartBlocked::Fenced)`. `LayOut` writes the marker
 `<state>.laying-out` (synced with its directory), lays the cache out at
 the home's root (the engine's `Cache::lay_out`), stages it anew for the pod
 and removes the marker; a start that finds the marker removes the cache

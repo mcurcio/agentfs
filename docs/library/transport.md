@@ -145,7 +145,10 @@ home bound only to fetch tips. It implements `Remote` and Replication's
 `Home` through the `git` program: each push is one `git push --atomic
 --porcelain`, every ref leased at the value `git ls-remote` listed in the
 same attempt (the prefix's refs and the published branch), so a ref another
-writer moved, created or deleted lands nothing. `list()` answers the refs
+writer moved, created or deleted lands nothing. A push the home refuses
+(`[remote rejected]`) is listed again: a lease that no longer holds (a ref
+another push moved between this push's listing and its update) stops it
+as one judged before the push would, else every ref is refused. `list()` answers the refs
 under the prefix. A create that finds the prefix made adopts it with nothing
 sent, once a dry run of an atomic push (`git push --atomic --dry-run`, which
 writes nothing) shows the home still advertises `atomic`: one that stopped

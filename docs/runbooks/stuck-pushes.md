@@ -258,8 +258,11 @@ alone, and holds every planned move of the volume: the old pod stays
 - Alert `AgentfsHomeUnsettled`: `agentfs.home.unsettled_age{remote}` (the
   Prometheus series `agentfs_home_unsettled_age_seconds`) has been over 15
   minutes for 5 minutes. It counts from the read of the values whose push
-  first left the home unsettled, and is 0 while the home holds every
-  change ([telemetry](../telemetry.md#metrics)).
+  first left the home unsettled, or that a push still in flight carries,
+  and is 0 while the home's line holds every change
+  ([telemetry](../telemetry.md#metrics)). A volume whose pushes are fenced
+  (`tree PushFenced`: another start holds its line) counts too: see
+  [divergence.md](divergence.md#a-dead-nodes-tail).
 - The node plugin's log (`kubectl -n agentfs-csi logs <node plugin pod> -c
   agentfs-csi`) relays the volume's host lines, `[host <id>]`:
 

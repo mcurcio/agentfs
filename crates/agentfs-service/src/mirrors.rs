@@ -28,8 +28,8 @@ use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::replication::Remote;
 use agentfs_contracts::replication::{
-    BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushFailureKind, PushSettled, RemoteSpec,
-    RetrySchedule, RowRef,
+    BuiltPoint, Carried, CarriedRef, CommitId, Outcome, Prefix, PushFailureKind, PushSettled,
+    RemoteSpec, RetrySchedule, RowRef,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
@@ -90,6 +90,9 @@ struct State {
     /// The home's mirror: since when the home has not held every recorded
     /// change (none while it holds them).
     unsettled_since: Option<Instant>,
+    /// The home's mirror: the read of the values its attempt in flight
+    /// carries (none between attempts), so a hung attempt is counted too.
+    attempt_from: Option<Instant>,
 }
 
 struct Shared {
@@ -125,12 +128,16 @@ impl HomeWatch {
 
     /// How long the home has not held every recorded change: from the read
     /// of the built values whose attempt first left it unsettled (failed,
-    /// refused, held by another volume, a ref diverged and not saved, or
-    /// cancelled) until an attempt settles it; zero while it holds them.
+    /// refused, held by another volume, a ref diverged and not saved,
+    /// fenced by another start's volume row, or cancelled) until an attempt
+    /// settles it, or from the read of the values an attempt still in
+    /// flight carries; zero while the home holds them and no attempt runs.
     pub fn unsettled_for(&self) -> Duration {
-        self.shared
-            .lock()
-            .unsettled_since
+        let state = self.shared.lock();
+        [state.unsettled_since, state.attempt_from]
+            .into_iter()
+            .flatten()
+            .min()
             .map_or(Duration::ZERO, |since| since.elapsed())
     }
 }
@@ -658,7 +665,7 @@ impl<R: Remote> Driver<R> {
             };
             read_failures = 0;
             let read_at = Instant::now();
-            if !self.begin() {
+            if !self.begin(read_at) {
                 break;
             }
             let offered = self.mirror.offer(&carried, woke);
@@ -677,14 +684,18 @@ impl<R: Remote> Driver<R> {
         self.shared.update(|state| state.done = true);
     }
 
-    /// Marks an offer begun, unless the stop has begun.
-    fn begin(&self) -> bool {
+    /// Marks an offer of the values read at `read_at` begun, unless the
+    /// stop has begun.
+    fn begin(&self, read_at: Instant) -> bool {
         let mut state = self.shared.lock();
         if state.stopping {
             return false;
         }
         state.attempting = true;
         state.unread = None;
+        if self.home {
+            state.attempt_from = Some(read_at);
+        }
         drop(state);
         self.stop.begin_attempt();
         true
@@ -697,6 +708,7 @@ impl<R: Remote> Driver<R> {
         let last = self.mirror.last().cloned();
         self.shared.update(|state| {
             state.attempting = false;
+            state.attempt_from = None;
             state.seen = seen;
             state.last = last;
         });
@@ -724,6 +736,10 @@ impl<R: Remote> Driver<R> {
         let read_at = Instant::now();
         loop {
             self.stop.begin_attempt();
+            if self.home {
+                self.shared
+                    .update(|state| state.attempt_from = Some(read_at));
+            }
             let offered = if settle {
                 self.mirror.settle(&carried)
             } else {
@@ -753,15 +769,18 @@ impl<R: Remote> Driver<R> {
     }
 
     /// The home's mirror keeps whether an attempt left the home holding
-    /// every carried ref's value: an attempt that settles clears when it
-    /// stopped; one that does not marks it at `read_at`, the read of the
-    /// values it carried, unless an earlier one marked it already. No
-    /// attempt (none due) changes nothing.
+    /// every carried ref's value on the volume's line: an attempt that
+    /// settles, not fenced, clears when it stopped; one that does not marks
+    /// it at `read_at`, the read of the values it carried, unless an earlier
+    /// one marked it already. A fenced attempt settles a stop (its saves
+    /// hold every value) but leaves the line without them, so it counts
+    /// here. No attempt (none due) changes nothing.
     fn track(&self, offered: Option<&Offered>, read_at: Instant) {
         let Some(offered) = offered.filter(|_| self.home) else {
             return;
         };
-        let settled = agentfs_replication::settles(&offered.settled.outcome);
+        let outcome = &offered.settled.outcome;
+        let settled = agentfs_replication::settles(outcome) && self.fenced_by(outcome).is_none();
         self.shared.update(|state| {
             if settled {
                 state.unsettled_since = None;
@@ -769,6 +788,12 @@ impl<R: Remote> Driver<R> {
                 state.unsettled_since = Some(read_at);
             }
         });
+    }
+
+    /// The volume row another start holds, when `outcome` was fenced by
+    /// it: the whole attempt went to saves named after that row.
+    fn fenced_by(&self, outcome: &Outcome) -> Option<CommitId> {
+        fenced_by(&self.prefix, outcome)
     }
 
     /// The stderr line of one changed result (M5 replaces these with
@@ -782,7 +807,7 @@ impl<R: Remote> Driver<R> {
                 // The volume row moved by another start: the whole attempt
                 // went to saves named after its value (one line for all).
                 let row = self.prefix.carried(CarriedRef::Row(RowRef::Volume));
-                let fenced = diverged.iter().find(|d| d.at == row).map(|d| d.found);
+                let fenced = self.fenced_by(&settled.outcome);
                 if let Some(line) = fenced {
                     eprintln!(
                         "tree PushFenced: {remote}: {} holds {line}: another start holds the \
@@ -825,6 +850,17 @@ impl<R: Remote> Driver<R> {
             Outcome::Cancelled => {}
         }
     }
+}
+
+/// The volume row another start holds, when `outcome` was fenced by it
+/// (docs/remotes.md, "Homes"): the attempt's divergence at `prefix`'s
+/// volume row, whose found value names the saves.
+pub(crate) fn fenced_by(prefix: &Prefix, outcome: &Outcome) -> Option<CommitId> {
+    let Outcome::Pushed { diverged, .. } = outcome else {
+        return None;
+    };
+    let row = prefix.carried(CarriedRef::Row(RowRef::Volume));
+    diverged.iter().find(|d| d.at == row).map(|d| d.found)
 }
 
 impl Domains {

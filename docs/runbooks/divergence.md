@@ -205,7 +205,8 @@ from what the remote answers, so a repair is seen at the next attempt.
 | `tree PushDiverged: <remote>: refs/heads/<name> holds <found>; left as it is` | The published branch holds other history: someone pushed to it, a pull request was merged into it on a forge, or the name was another history's already. The prefix's root is unaffected |
 | `tree PushHeldBy: <remote>: refs/agentfs/<volume>/v0/root holds volume <uuid>'s history; nothing is pushed there` | The prefix holds another volume's commits: two volumes with one name on this remote, or this volume was re-created after its state was lost |
 | `tree PushFenced: <home>: refs/agentfs/<volume>/v0/rows/volume holds <line>: another start holds the volume's line; every ref is saved as refs/agentfs/<volume>/v0/diverged/<ref>/<line>` | A remote-backed volume's cache pushes after another node started the volume ([A dead node's tail](#a-dead-nodes-tail)) |
-| `tree CacheTailSaved: <volume>: the home <home> holds the cache's tail through <point> (<n> ref(s) saved under diverged/); ...` | A node back from its death saved its tail at its next start, then laid its cache out again |
+| `tree CacheTailSaved: <volume>: the home <home> holds the cache's tail through <point> (<n> ref(s) saved under diverged/); ...` | A cache started for a new pod whose own `VolumeStaged` was not the home's line (a node back from its death, a host that stopped short) saved its tail, then laid its cache out again at what the home held after the save. `0 ref(s)` means the tail landed on the line itself |
+| `tree StartFenced: <volume>: the home <home>'s volume row moved to <line> after this start read it; ...` | Two starts raced (a planned move's new pod before the old one's last push): this one lost, removed its cache, never served, and waits for the kubelet's retry (`tree StartWaits: Fenced`). Nothing needs doing |
 | `tree StartWaits: Diverged: nothing was served or written` | A remote-backed volume's start found the home's root saved over by its line: a late push of a dead node moved it ([A home's root a late push moved](#a-homes-root-a-late-push-moved)) |
 
 Recording, saves and the other remotes carry on. Each line is printed
@@ -320,9 +321,19 @@ one `<line>` are one tail; a later death adds saves named after its own
 line. A cache that never pushed its tail and whose node does not come back
 is lost from history, as [csi](../csi.md#15-remote-backed-volumes) says.
 
-Covered by the service's tests (`a_dead_nodes_pushes_land_only_as_saves`
-in `crates/agentfs-service/tests/mirrors.rs`) and by CI on kind
-(`ci/e2e-csi-node-death.sh`, a job of f8).
+A pod whose pushes are fenced raises `AgentfsHomeUnsettled` while it
+runs. Its saves still settle its stop, so its leaving ends, and the next
+start lays out at the line without its changes: recover them from the
+saves as above.
+
+The fence of a host that keeps running is covered by the service's tests
+(`a_dead_nodes_pushes_land_only_as_saves` in
+`crates/agentfs-service/tests/mirrors.rs`) and by CI on kind
+(`ci/e2e-csi-node-death.sh`, a job of f8, whose node keeps its plugin and
+host running and only loses its kubelet). The start's decisions after a
+host or plugin restart (`CacheTailSaved`, `CacheTailPushed`,
+`StartFenced`, `CacheNeverStaged`) and the plugin's settling of orphan
+caches are covered by the service's and the supervisor's tests only.
 
 ### A home's root a late push moved
 

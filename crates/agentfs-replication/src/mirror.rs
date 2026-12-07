@@ -502,13 +502,19 @@ fn volume_row(carried: &Carried) -> Option<CommitId> {
 
 /// Whether an attempt's outcome leaves the remote holding every carried
 /// ref's value, at its own name or as its diverged save (docs/remotes.md,
-/// "Homes"): pushed, nothing refused, and every divergence saved. A ref that
-/// stays diverged never holds a stop; a holder, a failure or a cancel does.
+/// "Settled"): pushed, nothing refused, and every divergence saved but the
+/// published branch's, which never counts. An unsaved divergence of a
+/// carried or collision ref, a holder, a failure or a cancel holds a stop.
 pub fn settles(outcome: &Outcome) -> bool {
     match outcome {
         Outcome::Pushed {
             diverged, refused, ..
-        } => refused.is_empty() && diverged.iter().all(|d| d.saved_as.is_some()),
+        } => {
+            refused.is_empty()
+                && diverged
+                    .iter()
+                    .all(|d| d.saved_as.is_some() || d.at.is_published())
+        }
         Outcome::HeldBy { .. } | Outcome::Failed { .. } | Outcome::Cancelled => false,
     }
 }

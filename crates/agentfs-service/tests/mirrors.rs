@@ -1279,7 +1279,13 @@ impl HomeVolume {
     /// `vol-h` made on `home` (a bare repository), its include and
     /// settings under `root`.
     fn make(root: &Path, home: &Path) -> Self {
-        let (id, include, settings) = made_on_home(root, home);
+        Self::make_with(root, home, "")
+    }
+
+    /// As [`HomeVolume::make`], the home's remote section given `extra`
+    /// lines too.
+    fn make_with(root: &Path, home: &Path, extra: &str) -> Self {
+        let (id, include, settings) = made_on_home(root, home, extra);
         Self {
             id,
             include,
@@ -1324,14 +1330,14 @@ impl HomeVolume {
 }
 
 /// `vol-h` made on `home`: its id, its include and the settings it gives.
-fn made_on_home(root: &Path, home: &Path) -> (VolumeId, PathBuf, OperatorSettings) {
+fn made_on_home(root: &Path, home: &Path, extra: &str) -> (VolumeId, PathBuf, OperatorSettings) {
     use agentfs_contracts::name::RemoteName;
     use agentfs_contracts::replication::Created;
     use agentfs_service::init_on_home;
     let include = root.join("home.conf");
     std::fs::write(
         &include,
-        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
+        format!("[remote \"home\"]\n\turl = {}\n{extra}", home.display()),
     )
     .unwrap();
     let name = RemoteName::parse("home").unwrap();
@@ -1760,4 +1766,237 @@ fn a_planned_move_continues_the_line() {
     assert_ne!(on_home[&row], released);
     assert_eq!(on_home[&prefixed("vol-h", "root")], b.head());
     assert!(saves(&home).is_empty(), "{:?}", saves(&home));
+}
+
+/// A cache whose last row event never reached the home (its release
+/// refused) holds a tail the home lacks, and the home's volume row, the
+/// cache's own `VolumeStaged`, is on the cache's history. A start for a new
+/// pod saves the tail, which lands on the line itself, so the new cache is
+/// laid out at the home as it is after the save: the tail is in it, and its
+/// own `VolumeStaged` takes the line, nothing saved or fenced.
+#[test]
+fn a_tail_saved_onto_the_line_is_in_the_new_cache() {
+    let Some(stderr) = in_child("a_tail_saved_onto_the_line_is_in_the_new_cache") else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let made = HomeVolume::make(dir.path(), &home);
+        let cache = dir.path().join("cache");
+        let mut a = HomeVolume::staged(made.start(&cache, "uid-1").unwrap());
+        a.save("a.txt", b"one\n");
+        assert_eq!(a.outcome(), clean());
+        let closed = closable(&home);
+        std::fs::write(&closed, b"").unwrap();
+        a.save("tail.txt", b"tail\n");
+        a.unstage();
+        assert!(!agentfs_replication::settles(&a.outcome()));
+        drop(a);
+        std::fs::remove_file(&closed).unwrap();
+        let again = HomeVolume::staged(made.start(&cache, "uid-2").unwrap());
+        let (head, row) = again.built();
+        assert_eq!(
+            file_at(&cache.join("history.git"), &head, "tail.txt"),
+            "tail",
+            "the new cache holds the saved tail"
+        );
+        assert_eq!(again.outcome(), clean());
+        let on_home = refs(&home);
+        assert_eq!(on_home[&prefixed("vol-h", "rows/volume")], row);
+        assert_eq!(on_home[&prefixed("vol-h", "root")], again.head());
+        assert!(saves(&home).is_empty(), "{:?}", saves(&home));
+        drop(again);
+        return;
+    };
+    assert!(stderr.contains("tree CacheTailSaved: vol-h: "), "{stderr}");
+    assert!(!stderr.contains("tree PushFenced"), "{stderr}");
+}
+
+/// A pre-receive hook on `home` that, once, while `home/race` exists,
+/// moves `vol-h`'s root and volume row to `root` and `row` (another start
+/// that won the line between this start's read and its push) and refuses
+/// the push it runs for.
+fn race_on_next_push(home: &Path, root: &str, row: &str) {
+    let hook = home.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let race = home.join("race");
+    let quarantine = "env -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY \
+                      -u GIT_ALTERNATE_OBJECT_DIRECTORIES";
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nif [ -e '{race}' ]; then\n  rm '{race}'\n  {quarantine} git update-ref \
+             {root_ref} {root}\n  {quarantine} git update-ref {row_ref} {row}\n  exit 1\nfi\n",
+            race = race.display(),
+            root_ref = prefixed("vol-h", "root"),
+            row_ref = prefixed("vol-h", "rows/volume"),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(&race, b"").unwrap();
+}
+
+/// The planned move's race (docs/csi.md, "A planned move"): B reads the
+/// home while A still holds the line, then A's release moves the volume row
+/// before B's `VolumeStaged` lands. B's start is fenced: it removes its
+/// cache, never served, and waits (`StartBlocked::Fenced`); asked again, it
+/// lays out at A's last root and takes the line, nothing of B's off it.
+#[test]
+fn a_start_that_loses_the_line_waits_and_lays_out_again() {
+    use agentfs_contracts::volume::StartBlocked;
+    let Some(stderr) = in_child("a_start_that_loses_the_line_waits_and_lays_out_again") else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let made = HomeVolume::make(dir.path(), &home);
+        let cache_a = dir.path().join("a/cache");
+        let cache_b = dir.path().join("b/cache");
+        std::fs::create_dir_all(cache_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cache_b.parent().unwrap()).unwrap();
+        let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+        a.save("a.txt", b"from a\n");
+        assert_eq!(a.outcome(), clean());
+        let root = prefixed("vol-h", "root");
+        let row = prefixed("vol-h", "rows/volume");
+        let held = refs(&home);
+        a.save("last.txt", b"a's last\n");
+        a.unstage();
+        a.domains.stop_settled(Duration::from_millis(100)).unwrap();
+        drop(a);
+        let released = refs(&home);
+        // B reads the home as it was before A's last push.
+        git(&home, &["update-ref", &root, &held[&root]]);
+        git(&home, &["update-ref", &row, &held[&row]]);
+        race_on_next_push(&home, &released[&root], &released[&row]);
+        match made.start(&cache_b, "uid-2") {
+            Err(agentfs_service::ServiceError::StartWaits(StartBlocked::Fenced)) => {}
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a start whose VolumeStaged was fenced served"),
+        }
+        assert!(!cache_b.exists(), "the fenced cache is removed");
+        assert!(!cache_b.with_extension("laying-out").exists());
+        assert_eq!(
+            refs(&home)[&row],
+            released[&row],
+            "the line stays A's release"
+        );
+        let b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+        assert_eq!(b.outcome(), clean());
+        let (head, b_row) = b.built();
+        assert_eq!(
+            file_at(&cache_b.join("history.git"), &head, "last.txt"),
+            "a's last"
+        );
+        let on_home = refs(&home);
+        assert_eq!(on_home[&row], b_row, "B holds the line");
+        assert_eq!(on_home[&root], b.head());
+        drop(b);
+        return;
+    };
+    assert!(stderr.contains("tree StartFenced: vol-h: "), "{stderr}");
+}
+
+/// A fenced attempt settles a stop (every value is saved) but leaves the
+/// home's line without the volume's changes: the home's watch counts it as
+/// unsettled, so `AgentfsHomeUnsettled` fires for a zombie node.
+#[test]
+fn a_fenced_attempt_leaves_the_home_unsettled() {
+    let Some(_stderr) = in_child("a_fenced_attempt_leaves_the_home_unsettled") else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let made = HomeVolume::make(dir.path(), &home);
+        let cache_a = dir.path().join("a/cache");
+        let cache_b = dir.path().join("b/cache");
+        std::fs::create_dir_all(cache_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cache_b.parent().unwrap()).unwrap();
+        let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+        let watch = a.domains.home_watch().unwrap();
+        a.save("a.txt", b"from a\n");
+        assert_eq!(a.outcome(), clean());
+        assert_eq!(watch.unsettled_for(), Duration::ZERO);
+        let b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+        a.save("tail.txt", b"a's tail\n");
+        let outcome = a.outcome();
+        assert!(agentfs_replication::settles(&outcome), "{outcome:?}");
+        assert!(
+            watch.unsettled_for() > Duration::ZERO,
+            "a fenced attempt is not on the line"
+        );
+        drop(a);
+        drop(b);
+        return;
+    };
+}
+
+/// A home whose remote sets `agentfsRootBranch`: a published branch someone
+/// else moved never holds the home back (docs/remotes.md, "Settled"); the
+/// home's watch reads zero and a settling stop ends.
+#[test]
+fn a_moved_published_branch_never_holds_a_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let made = HomeVolume::make_with(dir.path(), &home, "\tagentfsRootBranch = main\n");
+    let cache = dir.path().join("cache");
+    let mut staged = HomeVolume::staged(made.start(&cache, "uid-1").unwrap());
+    let watch = staged.domains.home_watch().unwrap();
+    staged.save("a.txt", b"1\n");
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(refs(&home)["refs/heads/main"], staged.head());
+    let theirs = outside_commit(&home, "a merged pull request");
+    git(&home, &["update-ref", "refs/heads/main", &theirs]);
+    staged.save("a.txt", b"2\n");
+    match staged.outcome() {
+        Outcome::Pushed {
+            root_held: true,
+            diverged,
+            refused,
+        } => {
+            assert!(refused.is_empty(), "{refused:?}");
+            assert_eq!(diverged.len(), 1, "{diverged:?}");
+            assert_eq!(diverged[0].at.as_str(), "refs/heads/main");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(watch.unsettled_for(), Duration::ZERO);
+    staged.unstage();
+    let started = Instant::now();
+    staged
+        .domains
+        .stop_settled(Duration::from_millis(100))
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(refs(&home)["refs/heads/main"], theirs);
+}
+
+/// An attempt that hangs (here a hook that waits for a marker) is counted
+/// by the home's watch from the read of the values it carries, not only
+/// once it fails: the gauge is never blind while the home lacks them.
+#[test]
+fn a_hung_attempt_counts_as_unsettled() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let (_volume, mut staged) = on_home(dir.path(), &home);
+    let watch = staged.domains.home_watch().unwrap();
+    assert_eq!(staged.outcome(), clean());
+    let hook = home.join("hooks/pre-receive");
+    let open = home.join("open");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+            open.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    staged.save("a.txt", b"hangs\n");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while watch.unsettled_for() < Duration::from_millis(300) {
+        assert!(
+            Instant::now() < deadline,
+            "the hung attempt was never counted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(&open, b"").unwrap();
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(watch.unsettled_for(), Duration::ZERO);
 }

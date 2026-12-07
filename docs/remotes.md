@@ -308,7 +308,8 @@ mirror:
   hold the attempt sends nothing. So no push moves a ref off a value its claim
   judged.
   The home applies all of them or none: a ref another writer moved since the
-  listing refuses the whole push, and the next attempt judges it again
+  listing refuses the whole push, which is listed again and judged in the
+  same attempt (a stopped volume row fences it), and the next attempt judges it again
   ([A diverged ref](#a-diverged-ref)). libgit2, which the mirrors use, never
   asks for `atomic` ([architecture](architecture.md#technology-choices)).
 - **The create** pushes the Root commit and rows with every ref expected

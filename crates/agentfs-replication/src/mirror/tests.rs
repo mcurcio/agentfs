@@ -362,6 +362,10 @@ fn a_moved_ref_is_saved_and_the_published_branch_only_reported() {
     assert_eq!(second[0].new, commit(1));
     assert!(!names.contains(&&root_ref()));
     assert!(!names.contains(&&published));
+    // The published branch never counts (docs/remotes.md, "Settled"): the
+    // remote holds every carried ref, so the attempt settles.
+    assert!(settles(&offered.settled.outcome));
+    assert!(m.settled(BuiltPoint(1)));
     // Divergence does not back off.
     assert_eq!(
         m.wait(),

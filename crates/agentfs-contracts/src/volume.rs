@@ -112,6 +112,10 @@ pub enum StartBlocked {
     Diverged,
     /// A leaving start found no cache: there is nothing to push.
     NoCache,
+    /// Another start moved the home's volume row after this start read it,
+    /// and this start's `VolumeStaged` was fenced: its cache, never served,
+    /// was removed, and the start is asked again.
+    Fenced,
 }
 
 /// One step of the start decision: the home is asked only when the cache

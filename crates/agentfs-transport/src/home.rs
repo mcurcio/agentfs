@@ -526,18 +526,28 @@ impl Remote for HomeRemote {
                     })
                     .collect(),
             )),
-            Pushed::Refused(why) => Ok(PushReport::Sent(
-                pushes
-                    .iter()
-                    .map(|push| {
-                        let reason = why
-                            .get(push.name.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| "the home refused the push".to_owned());
-                        (push.name.clone(), Applied::Refused(reason))
-                    })
-                    .collect(),
-            )),
+            // A refusal may be a lease lost at the home itself (another
+            // push moved a ref between this push's advertisement and its
+            // update, "failed to update ref"): the refs listed again, a
+            // lease that no longer holds stops the push as before it.
+            Pushed::Refused(why) => {
+                let stopped = self.judge(pushes, &self.listed()?)?;
+                if !stopped.is_empty() {
+                    return Ok(PushReport::Stopped(stopped));
+                }
+                Ok(PushReport::Sent(
+                    pushes
+                        .iter()
+                        .map(|push| {
+                            let reason = why
+                                .get(push.name.as_str())
+                                .cloned()
+                                .unwrap_or_else(|| "the home refused the push".to_owned());
+                            (push.name.clone(), Applied::Refused(reason))
+                        })
+                        .collect(),
+                ))
+            }
             Pushed::Moved => {
                 let stopped = self.judge(pushes, &self.listed()?)?;
                 if stopped.is_empty() {
