@@ -310,7 +310,7 @@ assert_eq 1 "$(staged)" "the home's volume row names one VolumeStaged for the po
 # The host's pid on B, from /proc (the node image need not have pgrep).
 host_pid=$(docker exec "$NODE_B" sh -c 'for p in /proc/[0-9]*; do
   tr "\0" " " <"$p/cmdline" 2>/dev/null | grep -- "--state $1 host " >/dev/null && echo "${p#/proc/}"
-done' sh "$BASE/$PV/state" | sed -n 1p)
+done; exit 0' sh "$BASE/$PV/state" | sed -n 1p)
 [ -n "$host_pid" ] || fail "no host of the volume runs on B"
 docker exec "$NODE_B" kill -9 "$host_pid"
 restarted() { plugin_log "$NODE_B" | grep -F "[host $PV] exited: killed by SIGKILL"; }
