@@ -275,6 +275,41 @@ push and prints no `final push:` line. A stop takes at most the last build, plus
 `--push-grace`, plus 10 s; a pod's `terminationGracePeriodSeconds` should
 exceed it.
 
+### Homes
+
+A remote-backed volume ([csi](csi.md#15-remote-backed-volumes)) has one
+remote that is its **home**: `agentfs init --home <remote>` makes the volume
+there, and `agentfs host --home <remote>` starts from it and settles on it
+([configuration](configuration.md#commands)). The home is pushed to unlike a
+mirror:
+
+- **One atomic push per attempt.** The home runs the `git` program, `git push
+  --atomic --porcelain`, with explicit refspecs and no force: every carried
+  ref of the volume (root, `rows/*`, `collisions/*`, the verify notes) in one
+  push, each leased with `--force-with-lease=<ref>:<value>` at the value the
+  home listed in the same attempt, after the attempt's own claim on it held.
+  The home applies all of them or none: a ref another writer moved since the
+  listing refuses the whole push, and the next attempt judges it again
+  ([A diverged ref](#a-diverged-ref)). libgit2, which the mirrors use, never
+  asks for `atomic` ([architecture](architecture.md#technology-choices)).
+- **The create** pushes the Root commit and rows with every ref expected
+  absent. A prefix that already holds a volume of the same name is adopted
+  (`home adopted <id>`) and nothing is sent; one holding another volume's
+  root refuses the create.
+- **A home must advertise `atomic`.** `git receive-pack` does unless
+  `receive.advertiseAtomic` is false; a home that does not is refused at
+  create, and one that stops advertising it fails every push. SSH homes are
+  refused. HTTP(S) and local homes take the remote's credentials file (sent
+  as basic auth to the push URL only) and `http.proxy` as the mirrors do.
+- **The start fetches the tips** of every live ref under the prefix at depth
+  1, so a cache is a shallow repository whose history begins at those tips.
+  Counters the journal hands out continue past the highest the tips carry.
+- **The stop settles.** A host stopped with no view pushes to its home until
+  the home holds every recorded change, with no deadline, printing `tree
+  PushNotSettled: <home>: ...` before each retry, then `final push: <home>:
+  settled: the home holds every recorded change`. `--push-grace` bounds only
+  the mirrors.
+
 ### The log lines
 
 Until alarms are built for tree volumes, each mirror prints a stderr line

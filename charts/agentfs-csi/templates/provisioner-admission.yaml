@@ -1,6 +1,7 @@
 # What RBAC cannot scope (docs/csi.md): the node plugin's account, csi-provisioner on every node, may
 # create, change and delete only this driver's PVs pinned to its own node
-# (the node its pod-bound token names), and update only this driver's
+# (the node its pod-bound token names) or remote-backed volumes' PVs, which
+# no node holds, and update only this driver's
 # claims. Without it one compromised node could delete any PV in the
 # cluster.
 apiVersion: admissionregistration.k8s.io/v1
@@ -46,11 +47,15 @@ spec:
         pv.spec.nodeAffinity.required.nodeSelectorTerms.all(t,
         has(t.matchExpressions) && t.matchExpressions.exists(e,
         e.key == 'topology.agentfs.mcurcio.github.io/node' && e.operator == 'In' &&
-        e.values == [variables.node])))
+        e.values == [variables.node])) ||
+        !has(pv.spec.nodeAffinity) && has(pv.spec.csi.volumeAttributes) &&
+        'homeRemote' in pv.spec.csi.volumeAttributes &&
+        'volumeId' in pv.spec.csi.volumeAttributes)
       message: >-
         the node plugin's account may only create, change or delete PVs pinned
-        to its own node (topology.agentfs.mcurcio.github.io/node), with a token
-        bound to a pod on that node
+        to its own node (topology.agentfs.mcurcio.github.io/node), or a
+        remote-backed volume's PV (homeRemote and volumeId, no node affinity),
+        with a token bound to a pod on that node
     - expression: >-
         request.resource.resource != 'persistentvolumeclaims' ||
         (has(oldObject.metadata.annotations) &&

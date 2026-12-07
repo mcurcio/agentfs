@@ -269,6 +269,13 @@ pod can fill it for every volume on that node.
 
 ## Tree views
 
+**Remote-backed volumes.** A change is durable on the node as below, and
+durable beyond the node once the volume's home holds it. A planned move (a
+drain, a deleted pod) ends only once the home holds every recorded change,
+so it loses none of them. A move loses what history never holds: the
+untracked area, file times and inode numbers. A node's death loses what the
+home did not hold yet ([csi](csi.md#15-remote-backed-volumes)).
+
 The [tree views](trees.md) have their own limits, which that page lists. A tree
 view records every call in its journal before the call returns, so a returned call
 survives a crash of agentfs. A `close(2)` promises that and no more: it returns

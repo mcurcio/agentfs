@@ -3,7 +3,8 @@
 `agentfs-csi` gives Kubernetes workloads agentfs volumes as ordinary
 PersistentVolumeClaims: a pod mounts a claim, and every change it makes is
 recorded as git history by a process it cannot see or configure. Every volume
-is a tree volume ([trees](trees.md)) on the disk of one node. The code's API is
+is a tree volume ([trees](trees.md)) on the disk of one node, or, on a
+remote-backed class, on a git remote that any node lays it out from (§15). The code's API is
 in [library/kubernetes](library/kubernetes.md); this page is the operator's
 guide and reference.
 
@@ -21,6 +22,7 @@ guide and reference.
 - [12. Limitations](#12-limitations)
 - [13. How it is tested](#13-how-it-is-tested)
 - [14. Forks](#14-forks)
+- [15. Remote-backed volumes](#15-remote-backed-volumes)
 
 ## 1. What it is
 
@@ -31,7 +33,7 @@ There are two ways to run agentfs on Kubernetes:
 | Who runs agentfs | a privileged native sidecar in every workload pod | the driver's node plugin, in its own namespace |
 | Workload pods | privileged (`Bidirectional` propagation); their namespace must allow `privileged` | unprivileged; their namespace can enforce `restricted` |
 | Pods per volume | one | one per claim; a fork claim gives a second pod its own fork of the volume (§14) |
-| Where the files live | the pod's volume | a tree volume on the disk of the node that created the claim, for good |
+| Where the files live | the pod's volume | a tree volume on the disk of the node that created the claim, for good; a remote-backed volume on its home, a git remote, and a cache on the pod's node (§15) |
 | Settings | a ConfigMap in the workload's namespace | profiles chosen by StorageClass, in the driver's namespace only |
 | Crash recovery | the sidecar's restart | automatic: the plugin restarts a crashed volume host |
 
@@ -48,8 +50,9 @@ approvals and LFS. A profile's remotes, push settings and patch settings are
 accepted, and each volume host logs what it does not build at every start as
 `not built: <key> (<capability>): ...` and counts them in the
 `agentfs.not_built` gauge (§9). Deleting a volume, several pods on one
-volume, moving a volume and forks of forks are refused with an error that
-says they are not built (§5, §7, §14).
+volume, moving a node-homed volume (`startFrom`) and forks of forks are
+refused with an error that says they are not built (§5, §7, §14). A
+remote-backed volume moves with its pod (§15).
 
 ## 2. Architecture
 
@@ -209,6 +212,7 @@ A StorageClass's `parameters`:
 | `volumeName` | the agentfs volume name (the views' mount source, the volume in every commit's trailers), a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}` | `{pvcNamespace}.{pvcName}.{pvName}` (the provisioner runs with `--extra-create-metadata`), else the PV name |
 | `onDelete` | `retain` only: DeleteVolume keeps the volume's directory. `delete` is refused: `onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, because no remote is sure to hold all of its history` | `retain` |
 | `fork` | `"true"` makes a fork class (§14) | `"false"` |
+| `homeRemote` | a remote of the profile, the volume's home: a remote-backed class (§15) | none: a node-homed volume |
 
 Refused as not built, each with `InvalidArgument` naming it:
 
@@ -237,6 +241,7 @@ node, and whose `volumeAttributes` hold:
 | `profile` | required, as above | |
 | `volumeName` | the agentfs volume name, literally (not a template); `volume` is the same key (it is what CreateVolume returns) | the volume handle |
 | `onDelete` | as above | `retain` |
+| `homeRemote`, `volumeId` | a remote-backed volume's home and id, both or neither (CreateVolume returns them, §15) | none |
 
 Any other key, except the CO's own (`csi.storage.k8s.io/…`,
 `storage.kubernetes.io/…`), is refused (`InvalidArgument`), so a typo fails
@@ -291,8 +296,8 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 - **One node.** With `WaitForFirstConsumer` (the default), the first pod is
   scheduled first, and its node creates the volume. The PV's node affinity
   then pins every later pod of the claim to that node: draining it leaves the
-  pods `Pending` until its plugin returns. Moving a volume is not built
-  ([moving](runbooks/moving.md)).
+  pods `Pending` until its plugin returns. A node-homed volume does not move
+  ([moving](runbooks/moving.md)); a remote-backed one follows its pod (§15).
 - **fsGroup.** The CSIDriver's `fsGroupPolicy: File` lets the kubelet apply the
   pod's `fsGroup` through the mount. Use `fsGroupChangePolicy:
   OnRootMismatch`, so the walk happens once, not at every pod start (each chown
@@ -508,14 +513,16 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - **No network filesystem.** `agentfs-csi` refuses a base path on NFS (any
   version), SMB, CephFS, GlusterFS, Lustre, GPFS or AFS before it serves
   anything, naming the filesystem type.
-- **A volume never moves.** Moving a tree volume to another node is not built,
-  and a claim on a class with `startFrom` is refused. Copying a volume's files
+- **A node-homed volume never moves.** Moving it to another node is not
+  built, and a claim on a class with `startFrom` is refused. A remote-backed
+  volume lives on its home and follows its pod (§15). Copying a volume's files
   into a new claim on another node is a manual procedure, and the history does
   not continue ([moving](runbooks/moving.md)).
 
 ## 12. Limitations
 
-- One node per volume, for good; every multi-node access mode is refused.
+- One node per node-homed volume, for good; every multi-node access mode is
+  refused. Remote-backed volumes have the limits of §15.
 - One pod per claim. A second pod on the same claim is refused (`several pods
   on one volume are not built`); a fork claim serves one pod for that pod's
   life (§14). A RollingUpdate on a `ReadWriteOnce` claim stalls on the refusal:
@@ -594,7 +601,23 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   server: the volume's remote logged `(alarms)` and the volume's prefix root
   on the server, while the server itself takes a push); `ci/e2e-csi-fork-of-fork.sh`
   (a fork claim of a fork claim refused with `forks of forks are not built`,
-  while the first fork keeps landing in its source).
+  while the first fork keeps landing in its source); `ci/e2e-csi-home.sh` (a
+  remote-backed volume whose home is the runner's git server: its PV with no
+  node affinity, files and a SQLite database written on one worker, a drain
+  that ends only once the home holds them and the worker's directory is
+  gone, the pod on the other worker reading them and the database passing
+  `integrity_check`, the home's root one line whose saves carry both nodes,
+  and the host killed and its cache served again, staged once).
+- **Remote-backed volumes, below kind:** the supervisor's tests (a `leaving`
+  unpublish answered `Aborted` until a host exits 0, a host that stops short
+  started again with `--leaving`, a plugin restart resuming a leaving, the
+  create in a scratch state area); `agentfs host --home` against a local bare
+  home (`crates/agentfs-cli/tests/launcher_host.rs`: created then adopted, a
+  cache laid out on one node and another, a killed host serving its cache
+  staged once, an empty home waiting with nothing written); the atomic push
+  against a real bare repository (`agentfs-transport`'s `home` tests: a stale
+  expected value on any ref refuses the whole push, a home without `atomic`,
+  a depth-1 fetch, a push from a shallow store).
 - **Hermes** (`ci/e2e-hermes-kind.sh csi`, the hermes workflow): upstream
   Hermes on a claim of the driver with a `hermes` profile, its remote logged as
   mirrored and its patch source built, and a pod restart onto a new host that reads what
@@ -603,8 +626,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   on a network filesystem is recognised from the mount table and refused,
   naming the type.
 - **Not tested**: a base path on a real NFS export, Talos and other hardened
-  node images, node reboots, the node plugin upgrade procedure, and the moving
-  runbook as written.
+  node images, node reboots, the node plugin upgrade procedure, the moving
+  runbook as written, and homes on GitHub, GitLab or Gitea.
 
 ## 14. Forks
 
@@ -658,3 +681,81 @@ spec:
   refuses any StorageClass of this driver, a fork class too, whose reclaim
   policy is not `Delete`: with `Retain`, deleting a claim would never call
   DeleteVolume, and the fork would never end.
+
+## 15. Remote-backed volumes
+
+A class with `homeRemote: <remote>` makes **remote-backed volumes**: the
+volume's history lives on that remote of its profile, its **home**, and a
+node holds only a **cache**, a state area laid out from the home wherever the
+pod lands. The PV names no node, so the pod may be scheduled anywhere, and a
+drain moves it. `deploy/csi/example/home-storageclass.yaml` is an example.
+
+```
+   pod P1                                    pod P2, after a drain
+     │ view                                    │ view
+ ┌───▼──────────── node A ┐            ┌───────▼──────────── node B ┐
+ │ host, cache staged for │            │ host: no cache, so lay out │
+ │ P1; pushes to the home │            │ at the home's tips, stage  │
+ └──────┬─────────────────┘            └──────▲─────────────┬───────┘
+ 1 drain: push until the home  3 fetch at     │             │ 4 VolumeStaged
+   holds it all; 2 cache gone    depth 1      │             ▼   pushed
+ ┌──────────────────────────────────────────────────────────────────┐
+ │ HOME: any git remote whose receive-pack advertises `atomic`      │
+ │ refs/agentfs/<volume>/v0/{root, rows/*, collisions/*}, notes     │
+ └──────────────────────────────────────────────────────────────────┘
+```
+
+**The home.** Any remote whose `git receive-pack` advertises `atomic`, which
+git does unless `receive.advertiseAtomic` is false; the chart's git server
+qualifies. SSH homes are refused. Each push to the home is one atomic push
+of every carried ref, each leased at the value the home listed in the same
+attempt ([remotes](remotes.md#homes)); the profile's other remotes stay
+mirrors.
+
+**Create.** CreateVolume runs `agentfs init --home <remote>` in a scratch
+state area under the node state, which it removes after: the volume's Root
+commit and rows reach the home in one atomic push, every ref expected
+absent. The node keeps nothing. A retry on any node finds the prefix of the
+same name and adopts it. It answers the volume's id in the context
+(`volumeId`, beside `homeRemote`) and no topology. Only ReadWriteOncePod is
+accepted; an unreachable home, an SSH home and one that does not advertise
+`atomic` are `FailedPrecondition`. A fork class of a remote-backed source is
+refused (`forks of remote-backed volumes are not built`).
+
+**Start.** NodePublish writes the claim's `csi.json` (kind `remote`, with the
+home and id) and starts the host with `--home`, staged for the pod
+(`--staged-for <namespace>/<pod>/<uid>`), with the profile's rule files. The
+host then:
+
+| The node's cache | The home | The host |
+|---|---|---|
+| staged for this pod's uid | not asked | serves the cache: a host crash or a plugin restart |
+| none | the prefix carries the id | fetches every live ref's tip at depth 1, lays the cache out at the root's tip with every counter past the highest the tips carry, records `VolumeStaged` for the pod, pushes, and serves (`tree CacheLaidOut: <volume>: at <root> of the home <remote>`) |
+| any | unreachable, no prefix, another volume's, or root saved as diverged | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable`, and the kubelet retries |
+
+A cache staged for another pod (a node back from its death, a rebooted
+node) is not built yet: its start refuses with the decision it would take,
+nothing written, and the kubelet retries. Database
+groups are laid out whole at their last recorded point.
+
+**A planned move.** NodeUnpublish closes the view, keeps the published record
+marked `leaving` and answers `Aborted`. Its host drains the volume, then
+pushes until the home holds every recorded change, `VolumeReleased`
+included, with no deadline, and exits 0; then the record and the whole
+volume directory are removed (`volume <pv> left this node: ...`), and the
+next NodeUnpublish answers OK. Until then the old pod stays `Terminating`,
+and ReadWriteOncePod keeps the new pod off the claim: a drain ends only
+once the home holds everything. A host that stops short is started again
+with `--leaving` after a backoff, and a restarted plugin resumes every
+`leaving` record the same way.
+
+**Deleting a claim** removes nothing: the volume stays on its home. The
+admission policy admits this driver's PVs with no node affinity when they
+carry `homeRemote` and `volumeId`, so any node's provisioner may create or
+delete them; their history is on the home.
+
+**Not built yet:** a node's death (its cache's tail pushed as diverged saves,
+caches no record names settled at plugin start), alarms for a home that does
+not settle, and forks of a remote-backed source. A home that is down holds
+every drain of its volumes.
+

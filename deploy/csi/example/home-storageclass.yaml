@@ -1,0 +1,20 @@
+# A remote-backed class (docs/csi.md "Remote-backed volumes"): each claim's
+# volume lives on its home, the profile's remote `origin`, which must
+# advertise `atomic` (a git server running git's receive-pack does).
+# CreateVolume makes the volume there and answers no topology, so the PV
+# pins no node: the pod may land on any node, which lays its cache out
+# from the home. A planned move (a drain) waits until the home holds every
+# recorded change. Claims are ReadWriteOncePod only.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: agentfs-home
+provisioner: agentfs.mcurcio.github.io
+parameters:
+  profile: example
+  volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
+  homeRemote: origin
+# Only Delete (the admission policy in deploy/csi refuses anything else).
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false

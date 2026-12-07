@@ -25,15 +25,18 @@ livenessprobe. It serves all three CSI services (Identity, Controller and
 Node) on one Unix socket, with the CSI v1.13 protocol.
 
 Each claim is a tree volume on the disk of the node that made it, for good,
-served to one pod; a fork claim is a fork inside its source's volume. Every
-multi-node access mode is refused.
+served to one pod; a fork claim is a fork inside its source's volume; a
+remote-backed claim (`homeRemote`) is a volume on a git remote, its home, with
+a cache on the node its pod lands on ([CSI](../csi.md#15-remote-backed-volumes)).
+Every multi-node access mode is refused.
 
 - There is no controller Deployment, no attach step and no stage step. The
   driver advertises `VOLUME_ACCESSIBILITY_CONSTRAINTS`. NodeGetInfo and
   CreateVolume answer the node's topology,
   `topology.agentfs.mcurcio.github.io/node = <node>`, so the PV's node affinity
   keeps every pod of the claim on that node. Use `WaitForFirstConsumer` so the
-  scheduler picks the node first.
+  scheduler picks the node first. A remote-backed volume's CreateVolume
+  answers no topology, so its PV names no node.
 - `CSIDriver.attachRequired` is `false`. ControllerPublish, ControllerUnpublish,
   NodeStage and NodeUnstage answer `UNIMPLEMENTED`; the node does not advertise
   `STAGE_UNSTAGE_VOLUME`.
@@ -70,9 +73,10 @@ multi-node access mode is refused.
 
 | CSI call | What happens |
 |---|---|
+| CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote>` in a scratch state area under `<nodeState>/creating/`, reads the volume's id from its `home created <id>` or `home adopted <id>` line, and removes the scratch area. The answer carries `homeRemote` and `volumeId` in the context and no topology. ReadWriteOncePod only |
 | CreateVolume | Inspects `<base>/<pv>/state` first (a recording-format state area is `ALREADY_EXISTS`, naming the moving runbook). Then `Supervisor::ensure` runs `agentfs --state <base>/<pv>/state init --volume <name> --include <profiles>/<profile>.config` (Volume's ensure) and installs the profile's rule files, and `csi.json` is written. The request's topology must include this node (`RESOURCE_EXHAUSTED` otherwise). A fork class makes a fork claim ([CSI](../csi.md#14-forks)) |
 | NodePublish | Resolves the claim to a volume and a tree (`TreeRef::Root`, or `TreeRef::Fork(key)` for a fork claim). `Supervisor::publish` refuses a claim published at another target, starts the volume's host if none runs, sends `open` with the target, the label `csi-<target_key>`, the read-only flag and the pod's context, and writes the published record |
-| NodeUnpublish | `Supervisor::unpublish` sends `close`, removes the record and the target directory, and stops the host after its last view |
+| NodeUnpublish | `Supervisor::unpublish` sends `close`, removes the record and the target directory, and stops the host after its last view. A remote-backed claim's record is kept marked `leaving` and the call answers `ABORTED`, while a task of its own stops the host, which pushes until the home holds every recorded change and exits 0; then the record and `<base>/<pv>` are removed and the next call answers OK. A host that stops short is started again with `--leaving` |
 | DeleteVolume | A root claim: `FAILED_PRECONDITION` while the volume is published on the node; else `Supervisor::release` starts a host with no view and stops it (exit 0 is Volume's release), and `csi.json` is renamed `csi.retained.json`. A fork claim: `fork_end` by key on its source's host |
 
 The node plugin spawns the `agentfs` binary for each volume rather than
@@ -97,7 +101,10 @@ yet": the container orchestrator retries. A host's refusal maps by its kind:
 `fork_taken`, `key_unknown`, `key_ended` and `stale` to `FAILED_PRECONDITION`,
 `occupied` to `ALREADY_EXISTS`, `mount_failed` to `INTERNAL`, `draining` and
 `stopped` to `UNAVAILABLE`, `nested_not_built` and `approval_not_built` to
-`INVALID_ARGUMENT`, each with the host's message. No call does network work.
+`INVALID_ARGUMENT`, each with the host's message. No call does network work,
+except through its children: a remote-backed CreateVolume's `agentfs init
+--home` pushes to the home, and a remote-backed volume's host fetches from it
+at its start (a start that waits exits 69: `UNAVAILABLE`).
 
 ## Parameters
 
@@ -111,6 +118,7 @@ returns, `to_context`) by `from_static`:
 | `volumeName` | A template over the claim's namespace and name and the PV name. The default is `{pvcNamespace}.{pvcName}.{pvName}`. It must contain `{pvName}`, so a re-made claim is a new volume. In a static PV, a literal name (`volume` is the same key) |
 | `onDelete` | `retain` only; `delete` is `ON_DELETE_NOT_BUILT` |
 | `fork` | `"true"`: a fork class (`is_fork_class`) |
+| `homeRemote` | A remote of the profile: a remote-backed class (`HomeParams`). The context CreateVolume returns adds `volumeId`; a static PV takes both or neither |
 
 `startFrom` (`START_FROM_NOT_BUILT`) and `workloadMounts`
 (`WORKLOAD_MOUNTS_NOT_BUILT`) are refused as not built; `link` and `remotes`

@@ -179,5 +179,8 @@ server:
 # which picks the node first. A fork class (`fork: "true"`) takes only
 # `landing: automatic` (the default): its fork claims are forks of their
 # source's volume whose changes land in it. `link: unlinked`, `landing:
-# approval` and `startFrom` are refused as not built (docs/csi.md).
+# approval` and `startFrom` are refused as not built (docs/csi.md). A
+# remote-backed class (`homeRemote: <remote of the profile>`) keeps each
+# volume on that remote, its home, and its claims (ReadWriteOncePod) on any
+# node.
 storageClasses: []

@@ -279,6 +279,15 @@ kubelet's target with that pod's context; a fork claim is a keyed fork of its
 source's root on the same host, under the claim's PV name. Deleting a root
 claim drains its volume and keeps the directory.
 
+A remote-backed claim's volume lives on its home, a git remote
+([remotes](remotes.md#homes)). Its node holds a **cache**: a state area that
+`agentfs host --home` lays out from the home's tips at depth 1, a shallow
+history whose counters (events, opens, forks, clients) continue past the
+highest the tips carry, with a database group's members laid out whole at
+their last point. The cache is served again while it is staged for the same
+pod, and removed once the home holds every change it recorded
+([csi](csi.md#15-remote-backed-volumes)).
+
 ## Volume identity and trailers
 
 `init --volume NAME` gives a new volume a random id (RFC 9562 version 4) and

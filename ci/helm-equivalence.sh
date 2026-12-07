@@ -23,6 +23,8 @@ echo "== charts/agentfs-csi = deploy/csi + deploy/csi/example StorageClasses"
   cat deploy/csi/example/storageclass.yaml
   echo "---"
   cat deploy/csi/example/fork-storageclass.yaml
+  echo "---"
+  cat deploy/csi/example/home-storageclass.yaml
 } >"$out/csi-kustomize.yaml"
 helm template agentfs-csi charts/agentfs-csi --namespace agentfs-csi \
   -f ci/helm/deploy-csi-values.yaml \

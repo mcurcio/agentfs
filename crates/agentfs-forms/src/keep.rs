@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use agentfs_contracts::forms::Keep;
+use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
 use agentfs_lines::Image;
 use agentfs_referee::{EventNumber, Value};
 
@@ -249,6 +249,26 @@ impl FileValue {
     /// The store it was written with.
     pub fn keep(&self) -> Keep {
         self.kept.keep()
+    }
+
+    /// The form a file laid out from history takes (a remote-backed
+    /// volume's cache): its record's store; a member's trigger is the one
+    /// the rules place its name in (`placed`) when they place it in pieces
+    /// too, else a group of one.
+    pub fn laid_out_form(&self, placed: Option<Form>) -> Form {
+        match self.keep() {
+            Keep::Lines => Form::LINES,
+            Keep::Whole => Form::WHOLE,
+            Keep::Pieces => match placed {
+                Some(form) if form.keep == Keep::Pieces => form,
+                _ => Form {
+                    when: When::Points(Group {
+                        kind: GroupKind::One,
+                    }),
+                    keep: Keep::Pieces,
+                },
+            },
+        }
     }
 
     /// The file's length as its store's own record holds it, where the

@@ -1,5 +1,5 @@
 //! A remote-backed volume's cache laid out from its home's tips
-//! (docs/remotes.md, "Homes"): the state area a create would write, from the
+//! (docs/remotes.md): the state area a create would write, from the
 //! home's root tip instead of an empty root. The history repository holds the
 //! objects a depth-1 fetch of the tips brought, shallow at the tips; each
 //! carried ref's tip is its built pointer; the journal's checkpoint is built
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::audit::Audited;
-use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
+use agentfs_contracts::forms::Form;
 use agentfs_contracts::ports::Found;
 use agentfs_contracts::replication::{HomeTips, Prefix, RemoteRef};
 use agentfs_contracts::trees::{ForkFacts, ForkPhase};
@@ -225,7 +225,6 @@ impl TreeActor {
         let mut forms = BTreeMap::new();
         let mut groups = BTreeSet::new();
         for id in snapshot.files.keys() {
-            let keep = kept.get(id).map_or(Keep::Lines, |value| value.keep());
             let path = snapshot
                 .names
                 .get(id)
@@ -233,27 +232,18 @@ impl TreeActor {
                 .path()?
                 .ok_or(Error::Format)?
                 .to_owned();
-            let form = match keep {
-                Keep::Lines => Form::LINES,
-                Keep::Whole => Form::WHOLE,
-                Keep::Pieces => {
-                    let facts = agentfs_rules::PathFacts {
-                        parent_untracked: false,
-                    };
-                    match rule_set.place(&path, agentfs_rules::NewKind::File, facts) {
-                        agentfs_rules::Placement::Tracked(form) if form.keep == Keep::Pieces => {
-                            form
-                        }
-                        _ => Form {
-                            when: When::Points(Group {
-                                kind: GroupKind::One,
-                            }),
-                            keep: Keep::Pieces,
-                        },
-                    }
-                }
+            let facts = agentfs_rules::PathFacts {
+                parent_untracked: false,
             };
-            let kind = if keep == Keep::Pieces {
+            let placed = match rule_set.place(&path, agentfs_rules::NewKind::File, facts) {
+                agentfs_rules::Placement::Tracked(form) => Some(form),
+                _ => None,
+            };
+            let form = kept
+                .get(id)
+                .map_or(Form::LINES, |value| value.laid_out_form(placed));
+            // A member's number is a member's: its group's points.
+            let kind = if form.group().is_some() {
                 Taken::Member
             } else {
                 Taken::File

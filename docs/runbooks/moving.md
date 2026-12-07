@@ -8,7 +8,8 @@ engine. This runbook covers both moves an operator makes by hand:
 - [moving a recording-format volume onto the tree engine](#moving-a-recording-format-volume-onto-the-tree-engine):
   a claim made before the driver ran tree volumes;
 - [moving a tree volume to another node](#moving-a-tree-volume-to-another-node):
-  not built; its files can be copied, and its history does not continue.
+  not built for a node-homed volume; its files can be copied, and its history
+  does not continue. A remote-backed volume moves by itself.
 
 Throughout, `<base>` is the node plugin's `--base-path` (default
 `/var/lib/agentfs-csi/volumes`) and `$NODE_POD` the node plugin pod on the
@@ -120,9 +121,18 @@ meets the old branch ([upgrading-the-sidecar.md](upgrading-the-sidecar.md#the-ol
 
 ## Moving a tree volume to another node
 
-**Not built.** A tree volume never leaves its node, and a class with
-`startFrom` is refused (`startFrom is not built on tree volumes`).
-Draining or losing the node leaves its pods `Pending`.
+**A remote-backed volume moves with its pod.** On a class with
+`homeRemote`, a drain or a deleted pod moves the volume: the old node's host
+pushes until the home holds every recorded change, and the new node lays its
+cache out from the home ([csi](../csi.md#15-remote-backed-volumes)). Nothing
+here applies to it. A drain that does not end is a home that does not take
+the pushes: read the old node's plugin log for `tree PushNotSettled` and
+`tree PushFailed` lines ([stuck pushes](stuck-pushes.md)).
+
+**A node-homed volume does not move.** It never leaves its node, and a class
+with `startFrom` is refused (`startFrom is not built on tree volumes`).
+Draining or losing the node leaves its pods `Pending`. To move to a
+remote-backed class, copy the files into a claim of that class as below.
 
 While the node is up, copy the files out through the volume's mount into
 a new claim on the other node:

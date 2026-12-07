@@ -1,6 +1,6 @@
 # A workload on the agentfs CSI driver (docs/csi.md "Using a volume"):
-# a StorageClass, a claim and the one pod using it, and a fork class for
-# fork claims (docs/csi.md). Install the driver first (deploy/csi).
+# a StorageClass, a claim and the one pod using it, a fork class for
+# fork claims and a remote-backed class (docs/csi.md). Install the driver first (deploy/csi).
 #
 #   kubectl apply -k deploy/csi/example
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -10,5 +10,6 @@ resources:
   - namespace.yaml
   - storageclass.yaml
   - fork-storageclass.yaml
+  - home-storageclass.yaml
   - pvc.yaml
   - deployment.yaml
