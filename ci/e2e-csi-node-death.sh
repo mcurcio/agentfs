@@ -197,8 +197,8 @@ EOF
 
 step "(a) P1 on A writes; A's kubelet stopped, it writes and pushes on"
 kubectl cordon "$NODE_B"
-# The ticker writes its pid where the node can read it (/proc of A), so the
-# test can freeze it while A's kubelet is down.
+# Each pod's ticker writes its own counter, tick-<pod>; the test finds P1's
+# in A's /proc, so it can freeze it while A's kubelet is down.
 ka apply -f - <<'EOF'
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -244,7 +244,7 @@ spec:
               i=0
               while :; do
                 i=$((i + 1))
-                printf '%s' "$i" > /data/.tick && mv /data/.tick /data/tick
+                printf '%s' "$i" > "/data/.tick-$HOSTNAME" && mv "/data/.tick-$HOSTNAME" "/data/tick-$HOSTNAME"
                 sleep 1
               done
           securityContext:
@@ -270,7 +270,8 @@ docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no cache of the 
 P=refs/agentfs/$V/v0
 ROOT=$P/root
 echo "volume $V ($PV), first pod $P1"
-tick_on_root() { [ "$(file_at "$ROOT" tick)" -ge "$1" ] 2>/dev/null; } # at least
+TICK=tick-$P1
+tick_on_root() { [ "$(file_at "$ROOT" "$TICK")" -ge "$1" ] 2>/dev/null; } # at least
 until_ok 120 "A pushes P1's counter to the home's root" tick_on_root 3
 # The ticker's pid, from A's /proc (the node image need not have pgrep).
 ticker=$(docker exec "$NODE_A" sh -c 'for p in /proc/[0-9]*; do
@@ -281,7 +282,7 @@ docker exec "$NODE_A" sh -c "echo $ticker >/tmp/ticker.pid"
 docker exec "$NODE_A" systemctl stop kubelet
 pass "A's kubelet is stopped; P1 and A's node plugin go on running"
 until_ok 180 "A is NotReady" node_not_ready
-before=$(file_at "$ROOT" tick)
+before=$(file_at "$ROOT" "$TICK")
 until_ok 60 "A still pushes P1's writes with its kubelet stopped" tick_on_root $((before + 3))
 
 step "(b) P1 frozen, A out of service: P2 lays out on B and takes the line"
@@ -296,7 +297,7 @@ settled_root() {
 }
 until_ok 120 "A's last push settled on the home" settled_root
 R_A=$(rgit rev-parse "$ROOT")
-FROZEN=$(file_at "$ROOT" tick)
+FROZEN=$(file_at "$ROOT" "$TICK")
 echo "the root at A's death: $R_A (tick $FROZEN)"
 kubectl taint node "$NODE_A" "$TAINT=nodeshutdown:NoExecute"
 until_ok 300 "P2 is Ready on B" app_ready_on "$NODE_B"
@@ -309,7 +310,7 @@ LINE=$(rgit rev-parse "$P/rows/volume")
 assert_eq "VolumeStaged|$P2_UID" \
   "$(rgit log -1 --format='%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)' "$LINE")" \
   "the home's volume row is P2's VolumeStaged: B holds the line ($LINE)"
-assert_eq "$FROZEN" "$(in_pod "$P2" 'cat /data/tick')" "P2 reads the counter A last pushed"
+assert_eq "$FROZEN" "$(in_pod "$P2" "cat /data/$TICK")" "P2 reads P1's counter as A last pushed it"
 in_pod "$P2" 'printf b > /data/b.txt'
 b_on_root() { [ "$(file_at "$ROOT" b.txt)" = b ]; }
 until_ok 180 "P2's write reaches the home's root" b_on_root
@@ -317,7 +318,7 @@ until_ok 180 "P2's write reaches the home's root" b_on_root
 step "(c) P1 thawed: A's pushes land only as saves named after B's line"
 docker exec "$NODE_A" kill -CONT "$ticker"
 SAVE=$P/diverged/root/$LINE
-tail_saved() { [ "$(file_at "$SAVE" tick)" -gt $((FROZEN + 3)) ] 2>/dev/null; }
+tail_saved() { [ "$(file_at "$SAVE" "$TICK")" -gt $((FROZEN + 3)) ] 2>/dev/null; }
 until_ok 180 "A's newer counter is saved at diverged/root/<line>" tail_saved
 assert_eq "$NODE_A" "$(nodes_of "$ROOT..$SAVE")" "the save's own commits are all A's"
 assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root since A's death carries only B's saves"
