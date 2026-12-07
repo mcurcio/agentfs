@@ -569,16 +569,35 @@ fn a_moved_root_is_saved_not_overwritten() {
     assert_eq!(staged.outcome(), clean());
     assert_eq!(refs(&remote)[&root], staged.head());
     // A row moved the same way is saved apart from the root's.
-    let row = prefixed("vol-a", "rows/volume");
+    let row = prefixed("vol-a", "rows/clients/root");
     let other = outside_commit(&remote, "a row from elsewhere");
     git(&remote, &["update-ref", &row, &other]);
     staged.save("a.txt", b"5\n");
     staged.settle();
     let on_remote = refs(&remote);
-    let row_save = prefixed("vol-a", &format!("diverged/rows/volume/{other}"));
+    let row_save = prefixed("vol-a", &format!("diverged/rows/clients/root/{other}"));
     assert_eq!(on_remote[&row], other);
-    assert_eq!(on_remote[&row_save], staged.built().1);
+    assert!(on_remote.contains_key(&row_save), "{on_remote:?}");
     assert_eq!(on_remote[&root], staged.head());
+    // The volume row moved: another start holds the line, and the whole
+    // attempt goes to saves named after its value; the root stays.
+    let volume_row = prefixed("vol-a", "rows/volume");
+    let line = outside_commit(&remote, "another start's row");
+    git(&remote, &["update-ref", &volume_row, &line]);
+    let held = staged.head();
+    staged.save("a.txt", b"6\n");
+    staged.settle();
+    let on_remote = refs(&remote);
+    assert_eq!(on_remote[&volume_row], line);
+    assert_eq!(on_remote[&root], held, "nothing lands on the holder's line");
+    assert_eq!(
+        on_remote[&prefixed("vol-a", &format!("diverged/root/{line}"))],
+        staged.head()
+    );
+    assert_eq!(
+        on_remote[&prefixed("vol-a", &format!("diverged/rows/volume/{line}"))],
+        staged.built().1
+    );
 }
 
 #[test]
@@ -1229,10 +1248,86 @@ fn only_the_volumes_own_locks_are_removed() {
 /// from it on a fresh state area under `root`, staged for a pod, retried on
 /// [`QUICK`]: the volume and its staged domains.
 fn on_home(root: &Path, home: &Path) -> (Volume, Staged) {
-    use agentfs_contracts::name::{Label, RemoteName};
+    let made = HomeVolume::make(root, home);
+    let state = root.join("cache");
+    let domains = made.start(&state, "uid-1").unwrap();
+    let (_heard, took) = mpsc::channel();
+    let volume = Volume {
+        name: "vol-h".to_owned(),
+        state,
+        include: made.include.clone(),
+        id: made.id,
+    };
+    let staged = Staged {
+        domains,
+        sessions: BTreeMap::new(),
+        took,
+    };
+    (volume, staged)
+}
+
+/// A remote-backed volume `vol-h` made on a home: what each node's start
+/// of it needs.
+struct HomeVolume {
+    id: VolumeId,
+    include: PathBuf,
+    settings: OperatorSettings,
+    root: PathBuf,
+}
+
+impl HomeVolume {
+    /// `vol-h` made on `home` (a bare repository), its include and
+    /// settings under `root`.
+    fn make(root: &Path, home: &Path) -> Self {
+        let (id, include, settings) = made_on_home(root, home);
+        Self {
+            id,
+            include,
+            settings,
+            root: root.to_path_buf(),
+        }
+    }
+
+    /// The start of `vol-h` at the cache `state` for the pod `uid`, retried
+    /// on [`QUICK`].
+    fn start(&self, state: &Path, uid: &str) -> Result<Domains, agentfs_service::ServiceError> {
+        use agentfs_contracts::name::{Label, RemoteName};
+        use agentfs_contracts::volume::StartFor;
+        use agentfs_service::HomeStart;
+        let start = HomeStart {
+            name: VolumeName::parse("vol-h").unwrap(),
+            id: self.id,
+            home: RemoteName::parse("home").unwrap(),
+            start_for: StartFor::Pod(PodContext {
+                pod_uid: Some(Label::parse(uid).unwrap()),
+                node: Some(Label::parse(&format!("node-{uid}")).unwrap()),
+                ..PodContext::default()
+            }),
+            includes: vec![self.include.clone()],
+            exclude: None,
+            attributes: None,
+            fetched: state.with_extension("fetch"),
+        };
+        let _ = &self.root;
+        Domains::start_from_home(state, launcher().with_retry(QUICK), &self.settings, &start)
+    }
+
+    /// A start's domains as a [`Staged`].
+    fn staged(domains: Domains) -> Staged {
+        let (_heard, took) = mpsc::channel();
+        Staged {
+            domains,
+            sessions: BTreeMap::new(),
+            took,
+        }
+    }
+}
+
+/// `vol-h` made on `home`: its id, its include and the settings it gives.
+fn made_on_home(root: &Path, home: &Path) -> (VolumeId, PathBuf, OperatorSettings) {
+    use agentfs_contracts::name::RemoteName;
     use agentfs_contracts::replication::Created;
-    use agentfs_contracts::volume::StartFor;
-    use agentfs_service::{HomeStart, init_on_home};
+    use agentfs_service::init_on_home;
     let include = root.join("home.conf");
     std::fs::write(
         &include,
@@ -1262,35 +1357,191 @@ fn on_home(root: &Path, home: &Path) -> (Volume, Staged) {
     agentfs_engine::operator_settings::write_includes(&settings_at, std::slice::from_ref(&include))
         .unwrap();
     let settings = OperatorSettings::read(&settings_at).unwrap();
-    let state = root.join("cache");
-    let start = HomeStart {
-        name: VolumeName::parse("vol-h").unwrap(),
-        id,
-        home: name,
-        start_for: StartFor::Pod(PodContext {
-            pod_uid: Some(Label::parse("uid-1").unwrap()),
-            ..PodContext::default()
-        }),
-        includes: vec![include.clone()],
-        exclude: None,
-        attributes: None,
-        fetched: root.join("cache.fetch"),
+    (id, include, settings)
+}
+
+/// A pre-receive hook in `home` that refuses every push while `home/closed`
+/// exists; answers that marker.
+fn closable(home: &Path) -> PathBuf {
+    let hook = home.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let marker = home.join("closed");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntest ! -e '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    marker
+}
+
+/// Every ref of `repo` under `vol-h`'s `diverged/`.
+fn saves(repo: &Path) -> BTreeMap<String, String> {
+    refs(repo)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(&prefixed("vol-h", "diverged/")))
+        .collect()
+}
+
+/// Node death (docs/remotes.md, "Homes"): node A serves pod 1 and goes on
+/// recording after node B laid the volume out for pod 2. A's attempts after
+/// B's `VolumeStaged` land only as saves named after B's volume row (the
+/// whole attempt diverges); the home's root stays B's line; A's stop
+/// settles on its saves. A restarted for a new pod finds its line held:
+/// `SaveTailThenLayOut` saves its tail, removes the cache and lays it out
+/// at B's line.
+#[test]
+fn a_dead_nodes_pushes_land_only_as_saves() {
+    let Some(stderr) = in_child("a_dead_nodes_pushes_land_only_as_saves") else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let made = HomeVolume::make(dir.path(), &home);
+        let cache_a = dir.path().join("a/cache");
+        let cache_b = dir.path().join("b/cache");
+        std::fs::create_dir_all(cache_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cache_b.parent().unwrap()).unwrap();
+        let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+        a.save("a.txt", b"from a\n");
+        assert_eq!(a.outcome(), clean());
+        // A's node is gone from the cluster; B lays out at the home's line.
+        let mut b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+        b.settle();
+        let row = prefixed("vol-h", "rows/volume");
+        let root = prefixed("vol-h", "root");
+        let line = refs(&home)[&row].clone();
+        assert_eq!(line, b.built().1, "B's VolumeStaged holds the line");
+        // A, a zombie, records on: its attempt diverges whole.
+        a.save("tail.txt", b"a's tail\n");
+        match a.outcome() {
+            Outcome::Pushed {
+                root_held: false,
+                diverged,
+                refused,
+            } => {
+                assert!(refused.is_empty(), "{refused:?}");
+                assert!(
+                    diverged.iter().all(|d| d.saved_as.is_some()),
+                    "{diverged:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let on_home = refs(&home);
+        assert_eq!(on_home[&row], line, "the line stays B's");
+        assert_eq!(on_home[&root], b.head(), "the root stays B's");
+        let root_save = prefixed("vol-h", &format!("diverged/root/{line}"));
+        assert_eq!(on_home[&root_save], a.head(), "A's tail is saved");
+        assert!(
+            saves(&home).keys().all(|name| name.ends_with(&line)),
+            "every save is named after B's line: {:?}",
+            saves(&home)
+        );
+        assert_eq!(file_at(&home, &root_save, "tail.txt"), "a's tail");
+        // B goes on writing its own line.
+        b.save("b.txt", b"from b\n");
+        assert_eq!(b.outcome(), clean());
+        assert_eq!(file_at(&home, &root, "a.txt"), "from a");
+        // A's planned stop settles on its saves.
+        a.unstage();
+        a.domains.stop_settled(Duration::from_millis(100)).unwrap();
+        let after_stop = saves(&home);
+        assert_eq!(after_stop[&root_save], a.head());
+        drop(a);
+        // A back for a new pod: its line is held, so its tail is saved and
+        // the cache laid out again at B's line.
+        let again = HomeVolume::staged(made.start(&cache_a, "uid-3").unwrap());
+        assert!(!cache_a.with_extension("laying-out").exists());
+        let (head, _) = again.built();
+        assert_eq!(
+            file_at(&cache_a.join("history.git"), &head, "b.txt"),
+            "from b"
+        );
+        assert_eq!(again.outcome(), clean());
+        let on_home = refs(&home);
+        assert_eq!(on_home[&root], again.head(), "the line goes on from B's");
+        assert_eq!(saves(&home), after_stop, "nothing more was saved");
+        drop(again);
+        drop(b);
+        return;
     };
-    let domains =
-        Domains::start_from_home(&state, launcher().with_retry(QUICK), &settings, &start).unwrap();
-    let (_heard, took) = mpsc::channel();
-    let volume = Volume {
-        name: "vol-h".to_owned(),
-        state,
-        include,
-        id,
+    assert!(stderr.contains("tree PushFenced: home: "), "{stderr}");
+    assert!(stderr.contains("tree CacheTailSaved: vol-h: "), "{stderr}");
+    assert_eq!(
+        stderr.matches("tree CacheLaidOut: vol-h: ").count(),
+        3,
+        "{stderr}"
+    );
+}
+
+/// A node back after a reboot (a new pod id) whose line no other start took:
+/// `PushTailThenServe` pushes the tail the home lacks with the new
+/// `VolumeStaged`, then serves the same cache, nothing saved.
+#[test]
+fn a_rebooted_node_pushes_its_tail_then_serves() {
+    let Some(stderr) = in_child("a_rebooted_node_pushes_its_tail_then_serves") else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let made = HomeVolume::make(dir.path(), &home);
+        let cache = dir.path().join("cache");
+        let mut a = HomeVolume::staged(made.start(&cache, "uid-1").unwrap());
+        a.save("a.txt", b"one\n");
+        assert_eq!(a.outcome(), clean());
+        // The home refuses while the tail is recorded: the node dies with
+        // a tail the home lacks.
+        let closed = closable(&home);
+        std::fs::write(&closed, b"").unwrap();
+        a.save("tail.txt", b"tail\n");
+        assert!(matches!(a.outcome(), Outcome::Pushed { refused, .. } if !refused.is_empty()));
+        let tail = a.head();
+        drop(a);
+        std::fs::remove_file(&closed).unwrap();
+        let root = prefixed("vol-h", "root");
+        assert_ne!(refs(&home)[&root], tail);
+        let again = HomeVolume::staged(made.start(&cache, "uid-2").unwrap());
+        let on_home = refs(&home);
+        assert_eq!(on_home[&root], tail, "the tail is on the home's line");
+        let row = prefixed("vol-h", "rows/volume");
+        assert_eq!(on_home[&row], again.built().1);
+        let staged = git(&home, &["log", "-1", "--format=%s %B", &row]);
+        assert!(
+            staged.starts_with("VolumeStaged") && staged.contains("Agentfs-Pod-Uid: uid-2"),
+            "the home's volume row names the new pod: {staged}"
+        );
+        assert!(saves(&home).is_empty(), "{:?}", saves(&home));
+        assert_eq!(file_at(&home, &root, "tail.txt"), "tail");
+        drop(again);
+        return;
     };
-    let staged = Staged {
-        domains,
-        sessions: BTreeMap::new(),
-        took,
-    };
-    (volume, staged)
+    assert!(stderr.contains("tree CacheTailPushed: vol-h: "), "{stderr}");
+    assert_eq!(
+        stderr.matches("tree CacheLaidOut: vol-h: ").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+/// A cache laid out and never staged (its `<state>.laying-out` marker
+/// still there; here a lay-out cut short) holds nothing of its own: the
+/// next start removes it and lays out again, and a staged cache carries no
+/// marker.
+#[test]
+fn a_cache_never_staged_is_laid_out_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let made = HomeVolume::make(dir.path(), &home);
+    let cache = dir.path().join("cache");
+    let marker = cache.with_extension("laying-out");
+    // A lay-out cut short: a partial state area and the marker.
+    std::fs::create_dir_all(cache.join("history.git")).unwrap();
+    std::fs::write(cache.join("history.git/HEAD"), b"half\n").unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    let staged = HomeVolume::staged(made.start(&cache, "uid-1").unwrap());
+    assert!(!marker.exists(), "staged: the marker is gone");
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(
+        refs(&home)[&prefixed("vol-h", "rows/volume")],
+        staged.built().1
+    );
 }
 
 /// What unblocks a home a test blocked, run on another thread.

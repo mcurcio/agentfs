@@ -41,6 +41,18 @@ type ClientsOf = ClientsService<TreeStore, Sessions, Shared<Forks>, DomainEvents
 pub(crate) type ClientsSlot = Shared<Option<ClientsOf>>;
 type VolumeOf = VolumeService<TreeStateArea, ClientsSlot, DomainEvents>;
 
+/// How a remote-backed volume's start stages its cache
+/// ([`Domains::stage_area`]).
+pub(crate) struct HomeStage<'a> {
+    /// The volume's home, whose mirror pushes with `HomeRemote`.
+    pub(crate) home: &'a RemoteName,
+    /// The pod it is staged for; none: as the launcher (a leaving start).
+    pub(crate) pod: Option<&'a PodContext>,
+    /// The start takes the line: `VolumeStaged` recorded whatever the row
+    /// holds (`VolumeService::stage_anew`).
+    pub(crate) anew: bool,
+}
+
 /// The volume the state area opened, served. An invariant: `open` keeps
 /// what it recovered, so a state area that opened serves it.
 pub(crate) fn served(area: &TreeStateArea) -> Arc<Recording> {
@@ -135,23 +147,25 @@ impl Domains {
     }
 
     /// [`Domains::stage`] on `area`: staged as the launcher, or for `home`'s
-    /// pod (`stage_for`) when it names one, its mirror of `home` pushed
-    /// with `HomeRemote`.
+    /// pod when it names one (`stage_anew` for a start that takes the line,
+    /// else `stage_for`), its mirror of `home` pushed with `HomeRemote`.
     pub(crate) fn stage_area(
         state: &Path,
         area: TreeStateArea,
         (minter, cap, at, retry): (Minter, LaunchCap, PodContext, RetrySchedule),
         settings: &OperatorSettings,
-        home: Option<(&RemoteName, Option<&PodContext>)>,
+        home: Option<HomeStage<'_>>,
     ) -> Result<Self, ServiceError> {
         let events = DomainEvents::default();
         let clients = ClientsSlot::new(None);
         let mut volume = VolumeService::new(area, clients.clone(), events.clone());
         let overlay_limit = settings.overlay_limit()?;
-        match home.and_then(|(_, pod)| pod) {
-            Some(pod) => volume.stage_for(&at, pod, &cap)?,
+        match home.as_ref().and_then(|h| h.pod.map(|pod| (pod, h.anew))) {
+            Some((pod, true)) => volume.stage_anew(&at, pod, &cap)?,
+            Some((pod, false)) => volume.stage_for(&at, pod, &cap)?,
             None => volume.stage(&at, &cap)?,
         };
+        let home = home.map(|h| h.home);
         let identity = match volume.area().inspect()? {
             Found::Volume(identity) => identity,
             Found::Nothing | Found::Other => return Err(VolumeError::NotCreated.into()),
@@ -164,7 +178,7 @@ impl Domains {
             &identity,
             settings.remotes().mirrored,
             retry,
-            home.map(|(name, _)| name),
+            home,
         )?;
         let takes = Takes::start(&recording)?;
         let mut domains =

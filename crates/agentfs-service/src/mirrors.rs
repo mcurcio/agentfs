@@ -25,7 +25,7 @@ use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::replication::Remote;
 use agentfs_contracts::replication::{
     BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushFailureKind, PushSettled, RemoteSpec,
-    RetrySchedule,
+    RetrySchedule, RowRef,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
@@ -706,7 +706,22 @@ impl<R: Remote> Driver<R> {
             Outcome::Pushed {
                 diverged, refused, ..
             } => {
+                // The volume row moved by another start: the whole attempt
+                // went to saves named after its value (one line for all).
+                let row = self.prefix.carried(CarriedRef::Row(RowRef::Volume));
+                let fenced = diverged.iter().find(|d| d.at == row).map(|d| d.found);
+                if let Some(line) = fenced {
+                    eprintln!(
+                        "tree PushFenced: {remote}: {} holds {line}: another start holds the \
+                         volume's line; every ref is saved as {}diverged/<ref>/{line}",
+                        row.as_str(),
+                        self.prefix.refs()
+                    );
+                }
                 for divergence in diverged {
+                    if fenced.is_some() && divergence.saved_as.is_some() {
+                        continue;
+                    }
                     let saved = match &divergence.saved_as {
                         Some(save) => format!("saved as {}", save.as_str()),
                         None => "left as it is".to_owned(),

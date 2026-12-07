@@ -7,7 +7,7 @@ use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::replication::CreateError;
 use agentfs_contracts::trees::TreeError;
-use agentfs_contracts::volume::{StartBlocked, StartDecision, VolumeError};
+use agentfs_contracts::volume::{StartBlocked, VolumeError};
 use agentfs_engine::inbox::InboxError;
 use agentfs_engine::operator_settings::SettingsError;
 use agentfs_transport::home::HomeBindError;
@@ -55,9 +55,10 @@ pub enum ServiceError {
     /// [`crate::Domains::start_from_home`] waits: nothing served or written.
     #[error("the start waits: {0:?}")]
     StartWaits(StartBlocked),
-    /// A start decision a later slice builds.
-    #[error("the start decided {0:?}, which is not built")]
-    StartNotBuilt(StartDecision),
+    /// [`crate::Domains::start_from_home`]: a node's cache, or the lay-out
+    /// marker beside it, not removed or written.
+    #[error("the node's cache of the volume: {0}")]
+    Cache(String),
     /// [`crate::Domains::stop_settled`]: the stop ended (history stopped
     /// before its values were read) without the home holding every
     /// recorded change; the node's cache must be kept.
