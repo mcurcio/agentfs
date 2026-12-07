@@ -18,7 +18,7 @@
 #      (diverged/root/<line> holds A's newer counter), never on the root,
 #      and every save under diverged/ is named after that line;
 #   d. A's kubelet started again: the old pod's unpublish settles A's tail
-#      as saves (diverged/rows/volume/<line> ends with VolumeReleased), A's
+#      as saves (diverged/rows/volume/<line> ends with VolumeReleased Keep), A's
 #      cache is removed, and P2 still serves the root unchanged by A.
 #
 # Needs docker, kind, kubectl, helm, a kind cluster $KIND_CLUSTER (default
@@ -342,7 +342,8 @@ plugin_log "$NODE_A" | grep -F "tree PushFenced: origin: $P/rows/volume holds $L
 pass "A's plugin log names the fence"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
 pass "A holds no directory of the volume"
-assert_eq VolumeReleased "$(rgit log -1 --format=%s "$P/diverged/rows/volume/$LINE")" \
+# A stop's release keeps the volume: its subject is `VolumeReleased Keep`.
+assert_eq "VolumeReleased Keep" "$(rgit log -1 --format=%s "$P/diverged/rows/volume/$LINE")" \
   "A's volume row ends with its VolumeReleased, saved under B's line"
 assert_eq "$LINE" "$(rgit rev-parse "$P/rows/volume")" "the home's volume row is still B's"
 assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root still carries only B's saves since A's death"
