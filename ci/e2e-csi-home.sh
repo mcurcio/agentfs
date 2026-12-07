@@ -10,17 +10,22 @@
 #      carries the volume's id and pins no node, and its handle is
 #      `<pv>.home-origin`; the server holds the volume's prefix; the pod on A
 #      sees an agentfs mount;
-#   b. the pod on A writes files and a SQLite database; a drain of A waits
-#      until the home holds every recorded change: once the pod is gone,
-#      the server's root has every file and A holds no directory of the
-#      volume. B is cordoned through the drain and uncordoned after it:
-#      the scheduler stops counting a pod whose phase is terminal before
-#      its volume is torn down, so without the cordon the new pod's start
-#      can read the home before the old pod's last push, and fences itself
-#      (docs/csi.md "Remote-backed volumes", a planned move);
+#   b. the pod on A writes files and a SQLite database; a plain drain of A
+#      waits until the home holds every recorded change. The home is cut
+#      off from the cluster first (its EndpointSlice deleted): while A's
+#      leaving cannot push, the drain waits, the replacement pod is
+#      scheduled on B and waits on the attach step (a `Multi-Attach`
+#      event: the volume is still attached to A), and the home's volume
+#      row holds no release. Once the home is back, the drain ends; the
+#      server's root has every file and A holds no directory of the
+#      volume (docs/csi.md "Remote-backed volumes", a planned move);
 #   c. the pod's replacement on B reads the files, and the database passes
-#      integrity_check; its save reaches the server on one line whose
-#      saves carry both nodes (Agentfs-Node), with nothing diverged;
+#      integrity_check; the volume is attached to B alone (a
+#      VolumeAttachment: none exists without the attach step); B's start
+#      came after A's last push: its VolumeStaged descends from A's
+#      VolumeReleased on the home's volume row, and B's host was never
+#      fenced; its save reaches the server on one line whose saves carry
+#      both nodes (Agentfs-Node), with nothing diverged;
 #   d. the host on B killed with SIGKILL is started again on B's cache: the
 #      pod still reads and writes, the cache is not laid out again, and the
 #      home's volume row names one VolumeStaged for the pod;
@@ -62,6 +67,8 @@ diagnose() {
   step "diagnose"
   kubectl get nodes -o wide
   kubectl get pods -A -o wide
+  kubectl get volumeattachment -o wide
+  kubectl -n agentfs-csi logs deployment/agentfs-csi-controller --all-containers --tail=200
   kubectl get pv,storageclass -o wide
   kubectl get pv -o yaml
   ka get pvc,pods -o wide
@@ -131,18 +138,10 @@ until_ok() { # seconds message command...
   pass "$message"
 }
 
-step "git server, cluster and driver"
-rm -rf "$REMOTE"
-git init -q --bare "$REMOTE"
-{ echo "agentfs:$(openssl passwd -apr1 ci-csi-password)"; } >"$GIT_SERVER_HTPASSWD"
-GW=$(gateway)
-[ -n "$GW" ] || fail "no IPv4 gateway on the kind network"
-for node in "$NODE_A" "$NODE_B"; do
-  kubectl get node "$node" >/dev/null || fail "no node $node (ci/kind/two-workers.yaml)"
-done
-kubectl apply -f deploy/csi/namespace.yaml
-kubectl apply -f ci/k8s-csi/driver/git-server.yaml
-kubectl apply -f - <<EOF
+# The home's address in the cluster: the runner's git server, through the
+# kind network's gateway. Deleting it cuts the home off.
+home_endpoints() {
+  kubectl apply -f - <<EOF
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
 metadata:
@@ -159,6 +158,20 @@ ports:
 endpoints:
   - addresses: ["$GW"]
 EOF
+}
+
+step "git server, cluster and driver"
+rm -rf "$REMOTE"
+git init -q --bare "$REMOTE"
+{ echo "agentfs:$(openssl passwd -apr1 ci-csi-password)"; } >"$GIT_SERVER_HTPASSWD"
+GW=$(gateway)
+[ -n "$GW" ] || fail "no IPv4 gateway on the kind network"
+for node in "$NODE_A" "$NODE_B"; do
+  kubectl get node "$node" >/dev/null || fail "no node $node (ci/kind/two-workers.yaml)"
+done
+kubectl apply -f deploy/csi/namespace.yaml
+kubectl apply -f ci/k8s-csi/driver/git-server.yaml
+home_endpoints
 cat >"$W/cihome.config" <<'EOF'
 # CI: the home of every volume of the agentfs-home-ci class, the runner's
 # git server (git's receive-pack advertises atomic).
@@ -285,12 +298,40 @@ PY
 GDB_SUM=$(sha256sum <"$W/g.db" | cut -d' ' -f1)
 ka exec -i "$P1" -- sh -c 'cat > /data/g.db' <"$W/g.db"
 in_pod "$P1" 'mkdir -p /data/notes && printf one > /data/notes/a.txt && printf two > /data/b.txt'
-# No wait for a push: the drain itself waits. B is cordoned until the
-# first pod is gone: a pod whose phase is terminal no longer holds its
-# ReadWriteOncePod claim at the scheduler, while its volume still leaves A.
-kubectl cordon "$NODE_B"
+# The home cut off: A's leaving cannot push until it is back.
+kd delete endpointslice git-server-runner
+# A plain drain, nothing cordoned but A: no wait for a push, the drain
+# itself waits.
 kubectl drain "$NODE_A" --ignore-daemonsets --delete-emptydir-data \
-  --pod-selector=app=home-app --timeout=600s
+  --pod-selector=app=home-app --timeout=600s >"$W/drain.log" 2>&1 &
+DRAIN=$!
+# The first pod's phase turns terminal before its volume leaves A: the
+# scheduler then puts its replacement on B, whose attach waits for A.
+new_pod_on_b() {
+  local pod node
+  read -r pod node <<<"$(app_pod)"
+  [ "$node" = "$NODE_B" ] && [ "$pod" != "$P1" ]
+}
+until_ok 180 "the replacement pod is scheduled on B while A's leaving waits" new_pod_on_b
+read -r P2 _ <<<"$(app_pod)"
+multi_attach() {
+  ka get events --field-selector "involvedObject.name=$P2,reason=FailedAttachVolume" \
+    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' | grep -F "Multi-Attach error"
+}
+until_ok 120 "the replacement waits on the attach step: the volume is still attached to A" multi_attach
+sleep 20
+kill -0 "$DRAIN" 2>/dev/null || fail "the drain ended while the home was cut off: $(cat "$W/drain.log")"
+pass "the drain still waits while the home cannot take A's last push"
+assert_eq Pending "$(ka get pod "$P2" -o jsonpath='{.status.phase}')" "the replacement has not started"
+assert_eq "" "$(plugin_log "$NODE_B" | grep -F "[host $HANDLE]" || true)" \
+  "B has started no host of the volume"
+case "$(rgit log -1 --format=%s "refs/agentfs/$V/v0/rows/volume")" in
+VolumeReleased*) fail "the home's volume row holds a release while it is cut off" ;;
+esac
+pass "the home's volume row holds no release yet"
+home_endpoints
+wait "$DRAIN" || fail "the drain failed: $(cat "$W/drain.log")"
+pass "the drain ended once the home was back"
 home_file_is notes/a.txt one || fail "the first pod is gone, and the home's root has no notes/a.txt"
 home_file_is b.txt two || fail "the first pod is gone, and the home's root has no b.txt"
 pass "once the first pod is gone, the home's root has every file it wrote"
@@ -298,11 +339,24 @@ docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HA
 pass "A holds no directory of the volume"
 plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node" ||
   fail "A's plugin never logged that the volume left"
-kubectl uncordon "$NODE_B"
 
 step "(c) the pod on B reads it all; its save reaches the home on one line"
 until_ok 300 "the app's pod is Ready on B" app_ready_on "$NODE_B"
-read -r P2 _ <<<"$(app_pod)"
+assert_eq "$P2" "$(app_pod | cut -d' ' -f1)" "the pod on B is the replacement that waited"
+attached=$(kubectl get volumeattachment -o jsonpath="{range .items[?(@.spec.source.persistentVolumeName==\"$PV\")]}{.spec.nodeName}={.status.attached}{' '}{end}")
+assert_eq "$NODE_B=true" "$(xargs <<<"$attached")" \
+  "the volume is attached to B alone (no VolumeAttachment exists without the attach step)"
+P2_UID=$(ka get pod "$P2" -o jsonpath='{.metadata.uid}')
+ROW=refs/agentfs/$V/v0/rows/volume
+RELEASED=$(rgit log --format='%H %s' "$ROW" | awk '$2 == "VolumeReleased" { print $1; exit }')
+[ -n "$RELEASED" ] || fail "the home's volume row holds no VolumeReleased of A"
+STAGED_B=$(rgit log --format='%H|%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)' "$ROW" |
+  awk -F'|' -v uid="$P2_UID" '$2 == "VolumeStaged" && $3 == uid { print $1; exit }')
+[ -n "$STAGED_B" ] || fail "the home's volume row holds no VolumeStaged of the pod on B"
+rgit merge-base --is-ancestor "$RELEASED" "$STAGED_B" ||
+  fail "B's VolumeStaged ($STAGED_B) does not descend from A's VolumeReleased ($RELEASED)"
+pass "B's start came after A's last push: its VolumeStaged descends from A's VolumeReleased"
+assert_eq "" "$(plugin_log "$NODE_B" | grep -F "tree StartFenced" || true)" "B's start was never fenced"
 assert_eq one "$(in_pod "$P2" 'cat /data/notes/a.txt')" "the pod on B reads notes/a.txt"
 assert_eq two "$(in_pod "$P2" 'cat /data/b.txt')" "the pod on B reads b.txt"
 ka exec "$P2" -- cat /data/g.db >"$W/g-b.db"
@@ -321,7 +375,6 @@ diverged=$(rgit for-each-ref --format='%(refname)' "refs/agentfs/$V/v0/diverged/
 assert_eq "" "$diverged" "nothing diverged on the home"
 
 step "(d) B's host killed: started again on its cache, staged once"
-P2_UID=$(ka get pod "$P2" -o jsonpath='{.metadata.uid}')
 staged() {
   rgit log --format='%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)' \
     "refs/agentfs/$V/v0/rows/volume" | grep -c -x "VolumeStaged|$P2_UID"

@@ -6,8 +6,8 @@
 #   (a) deploy/csi passes server-side validation;
 #   (b) the driver registers on the node with its topology;
 #   (c) the RBAC inventory holds (`kubectl auth can-i`: the node plugin's
-#       account is csi-provisioner's, and its token reaches no other
-#       container), the class admission policy refuses a class with reclaim
+#       account is csi-provisioner's, csi-attacher's is the controller's,
+#       and neither token reaches an agentfs-csi container), the class admission policy refuses a class with reclaim
 #       policy Retain, and the provisioner policy refuses that account
 #       another driver's PV, and this driver's without a token naming the
 #       PV's node (every claim below is provisioned and deleted through it,
@@ -82,6 +82,8 @@ diagnose() {
   step "diagnose"
   kubectl get nodes -o wide
   kubectl get pods -A -o wide
+  kubectl get volumeattachment -o wide
+  kubectl -n agentfs-csi logs deployment/agentfs-csi-controller --all-containers --tail=200
   kubectl get csidriver,csinode,pv -o wide
   ka get pvc,pods -o wide
   ka describe pods
@@ -288,6 +290,11 @@ done
 kd wait --for=condition=Ready pod -l "$PLUGIN_LABEL" --timeout=300s >/dev/null ||
   fail "the node plugin never became Ready"
 pass "the node plugin is Ready"
+kd rollout status deployment/agentfs-csi-controller --timeout=300s >/dev/null ||
+  fail "the controller (csi-attacher) never became Ready"
+pass "the controller is Ready"
+assert_eq true "$(kubectl get csidriver "$DRIVER" -o jsonpath='{.spec.attachRequired}')" \
+  "the CSIDriver requires the attach step"
 deadline=$((SECONDS + 120))
 until kubectl get csinode "$NODE_NAME" -o jsonpath='{.spec.drivers[*].name}' | grep -w "$DRIVER" >/dev/null; do
   [ $SECONDS -lt $deadline ] || fail "the CSINode of $NODE_NAME never listed $DRIVER"
@@ -315,9 +322,18 @@ for check in "get secrets" "list secrets" "create pods" "get pods" "get volumeat
 done
 assert_eq yes "$(can_i agentfs-csi-node create persistentvolumes)" "csi-provisioner (the node plugin's account) creates PVs"
 assert_eq yes "$(can_i agentfs-csi-node list nodes)" "and reads the nodes' topology"
-kd get serviceaccount agentfs-csi-controller >/dev/null 2>&1 &&
-  fail "an agentfs-csi-controller account exists: there is no controller Deployment"
-pass "no controller account"
+for check in "get secrets" "create pods" "get pods" "delete persistentvolumes" "create persistentvolumes" "update persistentvolumeclaims"; do
+  # shellcheck disable=SC2086
+  assert_eq no "$(can_i agentfs-csi-attacher $check)" "csi-attacher's account cannot $check"
+done
+assert_eq yes "$(can_i agentfs-csi-attacher patch volumeattachments.storage.k8s.io)" \
+  "csi-attacher's account marks VolumeAttachments"
+assert_eq yes "$(can_i agentfs-csi-attacher update leases.coordination.k8s.io)" \
+  "csi-attacher's account holds its leader lease"
+kd exec deployment/agentfs-csi-controller -c agentfs-csi -- \
+  test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
+  fail "the controller's agentfs-csi container holds an API token"
+pass "the controller's agentfs-csi container holds no API token"
 in_plugin test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
   fail "the agentfs-csi container holds an API token"
 pass "the agentfs-csi container holds no API token"
@@ -391,6 +407,9 @@ WRITER_UID=$(ka get pod writer -o jsonpath='{.metadata.uid}')
 assert_eq "$TOPOLOGY $NODE_NAME" \
   "$(kubectl get pv "$PV" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].key} {.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')" \
   "the PV is pinned to the node that holds its volume"
+assert_eq "true $NODE_NAME" \
+  "$(kubectl get volumeattachment -o jsonpath="{range .items[?(@.spec.source.persistentVolumeName==\"$PV\")]}{.status.attached} {.spec.nodeName}{end}")" \
+  "the volume is attached to its node (a VolumeAttachment, the attach step)"
 created=$(plugin_log | grep -F "created volume $PV on node $NODE_NAME (agentfs volume " || true)
 [ -n "$created" ] || fail "the plugin never logged: created volume $PV on node $NODE_NAME"
 VOLUME=$(sed -n 's/.*(agentfs volume \([^,]*\), profile ci).*/\1/p' <<<"$created" | sed -n 1p)

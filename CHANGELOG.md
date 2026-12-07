@@ -182,9 +182,25 @@ design was reviewed on 2026-10-12.
   volume's line, and the dead node's later pushes land only as saves under
   `diverged/` (`tree PushFenced`). DeleteVolume keeps the volume on its home.
   `agentfs.home.unsettled_age` and the example alert `AgentfsHomeUnsettled`
-  report a home left behind. Forks of remote-backed volumes, a start that
-  waits for the old pod's leaving, and homes on a disk attached where the pod
-  lands are not built (docs/csi.md, "Remote-backed volumes").
+  report a home left behind. The new pod of a planned move starts only once
+  the old node's leaving has settled: the driver now has the attach step
+  (below). Forks of remote-backed volumes and homes on a disk attached where
+  the pod lands are not built (docs/csi.md, "Remote-backed volumes").
+
+- **The CSI driver's attach step.** The CSIDriver says
+  `attachRequired: true`, and a controller Deployment runs csi-attacher
+  (pinned by digest, its own account, leader election) beside
+  `agentfs-csi --controller-only`, which answers ControllerPublish and
+  ControllerUnpublish and does no work. Kubernetes attaches a ReadWriteOnce
+  or ReadWriteOncePod volume to one node at a time, and detaches it only once
+  the old node's kubelet has unpublished it, so a remote-backed volume's new
+  pod waits (`Multi-Attach error`) until the home holds every change of the
+  old one, under a plain `kubectl drain`. A node-homed volume is attached
+  only to the node its PV names. `attachRequired` is immutable: an install
+  from before this deletes the CSIDriver object
+  (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
+  `kubectl apply -k deploy/csi` or `helm upgrade` (docs/csi.md,
+  "Requirements").
 
 - **Failed takes are visible.** A take that fails writes `tree TakeFailed`
   when it starts failing; the metrics `agentfs.takes.failing` and

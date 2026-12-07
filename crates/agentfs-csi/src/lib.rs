@@ -2,12 +2,19 @@
 //!
 //! One binary, `agentfs-csi`, runs in the node plugin DaemonSet on every
 //! node, beside csi-provisioner in `--node-deployment` mode, and serves all
-//! three CSI services on a Unix socket. Every volume is a tree volume on
-//! one node's own disk:
+//! three CSI services on a Unix socket; with `--controller-only` it runs in
+//! the controller Deployment beside external-attacher and serves the attach
+//! step ([`attach`]). Every volume is a tree volume: a node-homed one on
+//! one node's own disk, for good, or a remote-backed one on its home, a git
+//! remote, with a cache on its pod's node:
 //!
 //! - the controller ([`controller`]) makes a claim's tree volume on this
-//!   node with `agentfs init` and answers this node's topology; DeleteVolume
-//!   drains the volume through its host and keeps its directory;
+//!   node with `agentfs init` and answers this node's topology, or makes a
+//!   remote-backed one on its home; DeleteVolume drains a node-homed
+//!   volume through its host and keeps its directory;
+//! - the attach step ([`attach`]) lets Kubernetes attach a volume to one
+//!   node at a time, so a remote-backed volume's new pod starts after its
+//!   old pod's leaving;
 //! - the node plugin ([`node`], [`supervisor`]) runs one `agentfs host` per
 //!   volume ([`launcher`]), drives it over its standard input
 //!   ([`host_client`]), and opens each pod's view at the kubelet's target.
@@ -22,6 +29,7 @@ pub mod params;
 pub mod records;
 
 pub use error::Error;
+pub mod attach;
 pub mod controller;
 pub mod host_client;
 pub mod identity;

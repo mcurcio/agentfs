@@ -28,6 +28,13 @@ Kubernetes: `>=1.30.0-0`
 | alerts.labels | object | `{}` | More labels on the PrometheusRule, for your Prometheus's ruleSelector (kube-prometheus-stack selects `release: <its release>`). |
 | basePath.path | string | `"/var/lib/agentfs-csi/volumes"` | Where each node keeps its volumes (`--base-path`): a hostPath directory on the node's own disk, ideally a disk of its own, since a full disk makes the kubelet evict every pod on the node. A network filesystem is refused (docs/csi.md). |
 | classAdmission.enabled | bool | `true` | Install the ValidatingAdmissionPolicy `agentfs-class`, which refuses any StorageClass of the driver whose reclaim policy is not Delete, so DeleteVolume always runs: it keeps a claim's volume on its node and ends a fork claim's fork (docs/csi.md). Off: a class with Retain loses nothing, but its PVs stay Released for ever. |
+| controller.affinity | object | `{}` | The controller's affinity. |
+| controller.nodeSelector | object | `{}` | The controller's node selector. |
+| controller.podAnnotations | object | `{}` | Annotations on the controller's pods. |
+| controller.priorityClassName | string | `""` | Its priority class; while no controller runs, no new pod of the driver's volumes starts. |
+| controller.replicas | int | `1` | Its replicas; one attacher acts at a time (leader election). |
+| controller.resources | object | `{}` | The agentfs-csi container's resources. |
+| controller.tolerations | list | `[]` | The controller's tolerations. |
 | credentials.existingSecret | string | `""` | Use this existing Secret for remote credentials instead of the chart's; create it out of band (`kubectl create secret generic`). |
 | credentials.stringData | object | `{}` | Keys of the chart's own Secret, mounted at `/etc/agentfs-csi/credentials/<key>`. Prefer `existingSecret`: values end up in the release record. |
 | image.digest | string | `""` | A digest (`sha256:...`); when set, it pins the image. |
@@ -62,6 +69,11 @@ Kubernetes: `>=1.30.0-0`
 | server.storage.size | string | `"10Gi"` | The claim's size. Fixed at install: a StatefulSet's claim template cannot change. |
 | server.storage.storageClassName | string | `""` | StorageClass of the server's claim. Empty: the cluster default. As the home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI), never node-local and never an agentfs class, so that a drain of its node reschedules it. As a mirror only, any class works. |
 | server.tolerations | list | `[]` | The server's tolerations. |
+| sidecars.attacher.extraArgs | list | `[]` | More csi-attacher flags, e.g. `--timeout=30s`. |
+| sidecars.attacher.image.digest | string | `"sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559"` | csi-attacher's digest. |
+| sidecars.attacher.image.repository | string | `"registry.k8s.io/sig-storage/csi-attacher"` | csi-attacher's image: in the controller Deployment, the attach step that orders a volume's nodes (docs/csi.md). |
+| sidecars.attacher.image.tag | string | `"v4.13.1"` | csi-attacher's tag. |
+| sidecars.attacher.resources | object | `{}` | csi-attacher's resources. |
 | sidecars.livenessProbe.image.digest | string | `"sha256:19f2cf2f40e1987c7943945deca5f65cd4e4bf5cc0657fc78a5df131861578e8"` | livenessprobe's digest. |
 | sidecars.livenessProbe.image.repository | string | `"registry.k8s.io/sig-storage/livenessprobe"` | livenessprobe's image. |
 | sidecars.livenessProbe.image.tag | string | `"v2.20.0"` | livenessprobe's tag. |

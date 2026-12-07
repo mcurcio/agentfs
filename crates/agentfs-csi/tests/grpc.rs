@@ -266,22 +266,150 @@ async fn identity() {
         [
             Rpc::CreateDeleteVolume as i32,
             Rpc::SingleNodeMultiWriter as i32,
-            Rpc::CloneVolume as i32
+            Rpc::CloneVolume as i32,
+            Rpc::PublishUnpublishVolume as i32
         ],
-        "no PUBLISH_UNPUBLISH_VOLUME: there is no attach step"
+        "PUBLISH_UNPUBLISH_VOLUME: the attach step orders a volume's nodes"
     );
-    // Everything else is UNIMPLEMENTED, ControllerPublish included.
+    // Everything else is UNIMPLEMENTED.
     let r = d
         .controller()
         .list_volumes(ListVolumesRequest::default())
         .await;
     assert_eq!(code(r), Code::Unimplemented);
-    let r = d
-        .controller()
-        .controller_publish_volume(ControllerPublishVolumeRequest::default())
-        .await;
-    assert_eq!(code(r), Code::Unimplemented);
     d.stop().await;
+}
+
+fn controller_publish_req(id: &str, node: &str) -> ControllerPublishVolumeRequest {
+    ControllerPublishVolumeRequest {
+        volume_id: id.into(),
+        node_id: node.into(),
+        volume_capability: Some(mount_cap(Mode::SingleNodeSingleWriter)),
+        ..Default::default()
+    }
+}
+
+/// ControllerPublish with the codes csi-sanity expects: a node-homed
+/// volume attaches only to the node that holds it; a remote-backed one to
+/// any node; ControllerUnpublish is always done.
+#[tokio::test]
+async fn controller_publish_attaches_a_volume_to_its_nodes() {
+    let d = Driver::start().await;
+    let mut c = d.controller();
+    d.claim("v");
+    let ok = c
+        .controller_publish_volume(controller_publish_req("v", "node-1"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ok.publish_context.is_empty());
+    let r = c
+        .controller_publish_volume(controller_publish_req("v", "node-2"))
+        .await;
+    assert_eq!(
+        code(r),
+        Code::NotFound,
+        "another node than the one that holds it"
+    );
+    let r = c
+        .controller_publish_volume(controller_publish_req("fake-vol-id-1", "fake-node"))
+        .await;
+    assert_eq!(code(r), Code::NotFound, "a volume no context names");
+    let r = c
+        .controller_publish_volume(controller_publish_req("absent", "node-1"))
+        .await;
+    assert_eq!(code(r), Code::NotFound, "a volume this node does not hold");
+    for node in ["node-1", "node-2"] {
+        c.controller_publish_volume(controller_publish_req("pv.home-origin", node))
+            .await
+            .unwrap();
+    }
+    for (what, r) in [
+        ("no volume id", controller_publish_req("", "node-1")),
+        ("no node id", controller_publish_req("v", "")),
+        (
+            "no capability",
+            ControllerPublishVolumeRequest {
+                volume_capability: None,
+                ..controller_publish_req("v", "node-1")
+            },
+        ),
+    ] {
+        let r = c.controller_publish_volume(r).await;
+        assert_eq!(code(r), Code::InvalidArgument, "{what}");
+    }
+    let r = c
+        .controller_unpublish_volume(ControllerUnpublishVolumeRequest::default())
+        .await;
+    assert_eq!(code(r), Code::InvalidArgument);
+    c.controller_unpublish_volume(ControllerUnpublishVolumeRequest {
+        volume_id: "v".into(),
+        node_id: "node-2".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    d.stop().await;
+}
+
+/// The controller Deployment's server (`--controller-only`): Identity and
+/// the attach step, no Node service, nothing else of the Controller.
+#[tokio::test]
+async fn the_controller_only_server_serves_the_attach_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("csi.sock");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let bound = server::bind(&socket).unwrap();
+    let task = tokio::spawn(async move {
+        bound
+            .serve_attach(IdentityService::new(), async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let channel = connect(&socket).await;
+    let info = IdentityClient::new(channel.clone())
+        .get_plugin_info(GetPluginInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info.name, agentfs_csi::DRIVER_NAME);
+    let mut c = ControllerClient::new(channel.clone());
+    use controller_service_capability::rpc::Type as Rpc;
+    let caps = c
+        .controller_get_capabilities(ControllerGetCapabilitiesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let rpcs: Vec<i32> = caps
+        .capabilities
+        .iter()
+        .filter_map(|c| match &c.r#type {
+            Some(controller_service_capability::Type::Rpc(r)) => Some(r.r#type),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rpcs, [Rpc::PublishUnpublishVolume as i32]);
+    // It holds no volume: a node-homed PV's own node decides.
+    let mut req = controller_publish_req("v", "node-7");
+    req.volume_context = [("profile".to_owned(), "p".to_owned())].into();
+    c.controller_publish_volume(req).await.unwrap();
+    c.controller_publish_volume(controller_publish_req("pv.home-origin", "node-7"))
+        .await
+        .unwrap();
+    let r = c
+        .controller_publish_volume(controller_publish_req("v", "node-7"))
+        .await;
+    assert_eq!(code(r), Code::NotFound, "no context names the volume");
+    let r = c.create_volume(create_req("v", &[("profile", "p")])).await;
+    assert_eq!(code(r), Code::Unimplemented);
+    let r = NodeClient::new(channel)
+        .node_get_info(NodeGetInfoRequest {})
+        .await;
+    assert_eq!(code(r), Code::Unimplemented, "no Node service");
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }
 
 #[tokio::test]
@@ -369,8 +497,10 @@ async fn create_volume_refuses_what_it_does_not_support() {
             &[("profile", "p"), ("startFrom", "origin:agentfs/x@1")],
         ),
         Some(
-            "startFrom is not built on tree volumes: a volume starts empty; moving a volume \
-             between nodes is not built (docs/runbooks/moving.md)",
+            "startFrom is not built on tree volumes: a volume starts empty; moving a node-homed \
+             volume between nodes is not built (docs/runbooks/moving.md); a remote-backed class \
+             (homeRemote) makes volumes that move with their pod (docs/csi.md, Remote-backed \
+             volumes)",
         ),
     ));
     cases.push((

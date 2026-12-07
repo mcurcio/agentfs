@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 
 use agentfs_os::listening_socket::{AsyncListener, Listener, Stopper};
 
+use crate::attach::AttachService;
 use crate::controller::ControllerService;
-use crate::csi::v1::controller_server::ControllerServer;
+use crate::csi::v1::controller_server::{Controller, ControllerServer};
 use crate::csi::v1::identity_server::IdentityServer;
 use crate::csi::v1::node_server::{Node, NodeServer};
 use crate::identity::IdentityService;
+use crate::node::NodeService;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EndpointError {
@@ -104,6 +106,29 @@ impl BoundSocket {
         node: N,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), ServerError> {
+        self.serve_services(identity, controller, Some(node), shutdown)
+            .await
+    }
+
+    /// Serves Identity and the attach step's Controller service, and no
+    /// Node service: the controller Deployment, beside external-attacher
+    /// (`agentfs-csi --controller-only`).
+    pub async fn serve_attach(
+        self,
+        identity: IdentityService,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), ServerError> {
+        self.serve_services(identity, AttachService, None::<NodeService>, shutdown)
+            .await
+    }
+
+    async fn serve_services<C: Controller, N: Node>(
+        self,
+        identity: IdentityService,
+        controller: C,
+        node: Option<N>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), ServerError> {
         let Self {
             path,
             listener,
@@ -119,7 +144,7 @@ impl BoundSocket {
         let result = tonic::transport::Server::builder()
             .add_service(IdentityServer::new(identity))
             .add_service(ControllerServer::new(controller))
-            .add_service(NodeServer::new(node))
+            .add_optional_service(node.map(NodeServer::new))
             .serve_with_incoming_shutdown(listener, shutdown)
             .await;
         let _ = fs::remove_file(&path);

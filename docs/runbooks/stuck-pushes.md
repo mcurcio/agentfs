@@ -295,8 +295,11 @@ of the plugin runs the volume's host with no view, which pushes to the home
 until it holds every recorded change, with no deadline. A host that stops
 short is started again with `--leaving` after a backoff, and a restarted
 plugin resumes every leaving record the same way. Once the host exits 0,
-the record and the cache go (`volume <id> left this node: ...`) and the
-next NodeUnpublish answers OK.
+the cache and then the record go (`volume <id> left this node: ...`) and the
+next NodeUnpublish answers OK. Until then the volume stays attached to the
+node (`kubectl get volumeattachment`), and the claim's new pod waits in
+`ContainerCreating` with a `Multi-Attach error` event: Kubernetes attaches
+it elsewhere only once this node has unpublished it.
 
 ### Fix the home
 

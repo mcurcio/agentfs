@@ -16,6 +16,8 @@ resources:
   - provisioner-admission.yaml
   - credentials.yaml
   - node.yaml
+  # The attach step: csi-attacher and `agentfs-csi --controller-only`.
+  - controller.yaml
   # Every class of the driver must have reclaim policy Delete (docs/csi.md).
   - class-admission.yaml
 
@@ -45,6 +47,9 @@ images:
   - name: registry.k8s.io/sig-storage/csi-node-driver-registrar
     newTag: v2.18.0
     digest: sha256:b7fefd08651f00ac4df1a196ed4c621c2451fbb899297fe9fad9e36c667af0c0
+  - name: registry.k8s.io/sig-storage/csi-attacher
+    newTag: v4.13.1
+    digest: sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559
   - name: registry.k8s.io/sig-storage/livenessprobe
     newTag: v2.20.0
     digest: sha256:19f2cf2f40e1987c7943945deca5f65cd4e4bf5cc0657fc78a5df131861578e8

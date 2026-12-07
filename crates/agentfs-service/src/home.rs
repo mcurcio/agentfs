@@ -494,7 +494,8 @@ impl Domains {
         // marker still there, and is asked again.
         if let Some(line) = domains.line_lost(start) {
             eprintln!(
-                "tree StartFenced: {}: the home {}'s volume row moved to {line} after this                  start read it; the cache, never served, is removed and the start is asked again",
+                "tree StartFenced: {}: the home {}'s volume row moved to {line} after this \
+                 start read it; the cache, never served, is removed and the start is asked again",
                 start.name, start.home
             );
             drop(domains);
@@ -539,7 +540,9 @@ impl Domains {
         match (&last, fenced) {
             (Some(last), Some(line)) if agentfs_replication::settles(&last.outcome) => {
                 eprintln!(
-                    "tree StartFenced: {}: the home {}'s volume row moved to {line} after this                      start read it; the cache's tail is saved under diverged/, the cache is                      removed and the start is asked again",
+                    "tree StartFenced: {}: the home {}'s volume row moved to {line} after this \
+                     start read it; the cache's tail is saved under diverged/, the cache is \
+                     removed and the start is asked again",
                     start.name, start.home
                 );
                 drop(self);

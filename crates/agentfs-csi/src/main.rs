@@ -4,7 +4,9 @@
 //! csi-provisioner (`--node-deployment`) and node-driver-registrar, and
 //! serves the Identity, Controller and Node services. Its base path must
 //! be on the node's own disk: a network filesystem is refused before
-//! anything is served.
+//! anything is served. With `--controller-only` it runs in the controller
+//! Deployment beside external-attacher and serves only Identity and the
+//! attach step (`agentfs_csi::attach`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,9 +33,16 @@ struct Cli {
     /// The CSI socket.
     #[arg(long, env = "CSI_ENDPOINT", default_value = "unix:///csi/csi.sock")]
     endpoint: String,
-    /// This node's name: `spec.nodeName`.
-    #[arg(long, env = "NODE_NAME")]
+    /// This node's name: `spec.nodeName`. Required, except with
+    /// `--controller-only`.
+    #[arg(long, env = "NODE_NAME", default_value = "")]
     node_id: String,
+    /// Serve only the Identity service and the attach step
+    /// (ControllerPublish, ControllerUnpublish), holding no volume: the
+    /// controller Deployment, beside external-attacher. Every other flag
+    /// but `--endpoint` is unused.
+    #[arg(long)]
+    controller_only: bool,
     /// Where this node's volumes live: a directory on the node's own disk
     /// (a network filesystem is refused).
     #[arg(long, default_value = "/var/lib/agentfs-csi/volumes")]
@@ -84,6 +93,18 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let socket = server::parse_endpoint(&cli.endpoint).map_err(|e| e.to_string())?;
+    if cli.controller_only {
+        eprintln!(
+            "agentfs-csi {} serving the attach step on {} (the controller; it holds no volume)",
+            env!("CARGO_PKG_VERSION"),
+            socket.display()
+        );
+        let bound = server::bind(&socket).map_err(|e| e.to_string())?;
+        return bound
+            .serve_attach(IdentityService::new(), shutdown_signal())
+            .await
+            .map_err(|e| e.to_string());
+    }
     std::fs::read_dir(&cli.profiles_dir).map_err(|e| {
         format!(
             "the profiles directory {} is unreadable: {e} (mount the agentfs-csi-profiles \

@@ -57,3 +57,72 @@ roleRef:
   kind: ClusterRole
   name: agentfs-csi-provisioner
   apiGroup: rbac.authorization.k8s.io
+---
+# csi-attacher, in the controller Deployment: the attach step. Its own
+# account, used by that sidecar alone: it marks this driver's
+# VolumeAttachments attached or detached, and keeps a finalizer on each
+# attached volume's PV. external-attacher's standard rules.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentfs-csi-attacher
+  namespace: agentfs-csi
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentfs-csi-attacher
+rules:
+  # The attached volume's PV: its finalizer.
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch, patch]
+  # The node's CSI node id.
+  - apiGroups: [storage.k8s.io]
+    resources: [csinodes]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments/status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentfs-csi-attacher
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-attacher
+    namespace: agentfs-csi
+roleRef:
+  kind: ClusterRole
+  name: agentfs-csi-attacher
+  apiGroup: rbac.authorization.k8s.io
+---
+# The attacher's leader election.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-attacher
+  namespace: agentfs-csi
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, watch, list, delete, update, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-attacher
+  namespace: agentfs-csi
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-attacher
+    namespace: agentfs-csi
+roleRef:
+  kind: Role
+  name: agentfs-csi-attacher
+  apiGroup: rbac.authorization.k8s.io

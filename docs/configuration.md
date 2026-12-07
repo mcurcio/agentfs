@@ -1334,7 +1334,8 @@ any other.
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--endpoint ADDR` | `CSI_ENDPOINT` | `unix:///csi/csi.sock` | the CSI socket (`unix://`, `unix:` or an absolute path) |
-| `--node-id NAME` | `NODE_NAME` | required | this node's name (`spec.nodeName`), its topology (`topology.agentfs.mcurcio.github.io/node`) |
+| `--node-id NAME` | `NODE_NAME` | required, except with `--controller-only` | this node's name (`spec.nodeName`), its topology (`topology.agentfs.mcurcio.github.io/node`) |
+| `--controller-only` | | off | serve only the Identity service and the attach step (ControllerPublish, ControllerUnpublish), holding no volume: the chart's controller Deployment, beside external-attacher ([csi](csi.md#7-what-each-csi-call-does)); every other flag but `--endpoint` is unused |
 | `--base-path DIR` | | `/var/lib/agentfs-csi/volumes` | where this node's volumes live (`<base>/<pv>/state`, `csi.json`): a directory on the node's own disk, ideally a disk of its own (a full disk makes the kubelet evict every pod on the node). A network filesystem (NFS, SMB, CephFS, GlusterFS, Lustre, GPFS, AFS) is refused before anything is served, naming its type |
 | `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<pv>.json`); must survive plugin restarts |
 | `--profiles-dir DIR` | | `/etc/agentfs-csi/profiles` | the profiles |

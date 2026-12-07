@@ -122,12 +122,24 @@ meets the old branch ([upgrading-the-sidecar.md](upgrading-the-sidecar.md#the-ol
 ## Moving a tree volume to another node
 
 **A remote-backed volume moves with its pod.** On a class with
-`homeRemote`, a drain or a deleted pod moves the volume: the old node's host
-pushes until the home holds every recorded change, and the new node lays its
-cache out from the home ([csi](../csi.md#15-remote-backed-volumes)). Nothing
-here applies to it. A drain that does not end is a home that does not take
-the pushes: read the old node's plugin log for `tree PushNotSettled` and
-`tree PushFailed` lines ([stuck pushes](stuck-pushes.md)).
+`homeRemote`, a plain `kubectl drain` or a deleted pod moves the volume, with
+nothing cordoned: the old node's host pushes until the home holds every
+recorded change, and only then does Kubernetes attach the volume to the new
+node, which lays its cache out from the home
+([csi](../csi.md#15-remote-backed-volumes)). Nothing here applies to it.
+
+- **The new pod waits in `ContainerCreating`** with a `FailedAttachVolume`
+  event, `Multi-Attach error for volume ...`, while the old node's leaving
+  pushes. That is the move waiting for the home, not a fault:
+  `kubectl get volumeattachment` shows the volume still attached to the old
+  node until its pod is gone.
+- **A drain that does not end** is a home that does not take the pushes:
+  read the old node's plugin log for `tree PushNotSettled` and
+  `tree PushFailed` lines ([stuck pushes](stuck-pushes.md)). The new pod
+  waits with it.
+- **No controller** (`agentfs-csi-controller` not Ready): no volume of the
+  driver is attached, so every new pod of the driver's volumes waits in
+  `ContainerCreating`; running pods go on. Read its `csi-attacher` log.
 
 **A lay-out cut short** needs nothing: a cache laid out but never staged is
 removed at the next start, which lays it out again (`tree CacheNeverStaged`

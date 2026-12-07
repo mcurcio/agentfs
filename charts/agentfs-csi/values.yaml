@@ -40,6 +40,19 @@ sidecars:
       digest: sha256:b7fefd08651f00ac4df1a196ed4c621c2451fbb899297fe9fad9e36c667af0c0
     # -- node-driver-registrar's resources.
     resources: {}
+  attacher:
+    image:
+      # -- csi-attacher's image: in the controller Deployment, the attach
+      # step that orders a volume's nodes (docs/csi.md).
+      repository: registry.k8s.io/sig-storage/csi-attacher
+      # -- csi-attacher's tag.
+      tag: v4.13.1
+      # -- csi-attacher's digest.
+      digest: sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559
+    # -- More csi-attacher flags, e.g. `--timeout=30s`.
+    extraArgs: []
+    # -- csi-attacher's resources.
+    resources: {}
   livenessProbe:
     image:
       # -- livenessprobe's image.
@@ -92,6 +105,26 @@ node:
   tolerations:
     - operator: Exists
   # -- The node plugin's affinity.
+  affinity: {}
+
+# The controller Deployment: csi-attacher beside agentfs-csi in its
+# controller-only mode, unprivileged, holding no volume. Kubernetes
+# attaches a volume to one node at a time through it (docs/csi.md).
+controller:
+  # -- Its replicas; one attacher acts at a time (leader election).
+  replicas: 1
+  # -- Its priority class; while no controller runs, no new pod of the
+  # driver's volumes starts.
+  priorityClassName: ""
+  # -- The agentfs-csi container's resources.
+  resources: {}
+  # -- Annotations on the controller's pods.
+  podAnnotations: {}
+  # -- The controller's node selector.
+  nodeSelector: {}
+  # -- The controller's tolerations.
+  tolerations: []
+  # -- The controller's affinity.
   affinity: {}
 
 # -- Profiles: every setting of a volume, by name (docs/csi.md

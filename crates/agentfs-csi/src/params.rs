@@ -15,7 +15,8 @@
 //! | `homeRemote` | a remote-backed volume ([`HomeParams`]): the remote of the profile that is its home; its claims are ReadWriteOncePod only. The volume context carries it back with the volume's id, `volumeId` |
 //!
 //! `startFrom`, `workloadMounts` and `onDelete: delete` are refused: they
-//! are not built on tree volumes. Keys under `csi.storage.k8s.io/` (the
+//! are not built on tree volumes. A node-homed volume never moves
+//! between nodes; a remote-backed one (`homeRemote`) moves with its pod. Keys under `csi.storage.k8s.io/` (the
 //! provisioner's metadata) are read for the template and otherwise
 //! ignored; any other key is refused.
 //!
@@ -73,7 +74,9 @@ pub const ON_DELETE_NOT_BUILT: &str = "onDelete: delete is not built on tree vol
     claim's volume is kept, because no remote is sure to hold all of its history";
 /// What `startFrom` is told.
 pub const START_FROM_NOT_BUILT: &str = "startFrom is not built on tree volumes: a volume starts \
-    empty; moving a volume between nodes is not built (docs/runbooks/moving.md)";
+    empty; moving a node-homed volume between nodes is not built (docs/runbooks/moving.md); a \
+    remote-backed class (homeRemote) makes volumes that move with their pod (docs/csi.md, \
+    Remote-backed volumes)";
 /// What `link: unlinked` and `remotes` are told.
 pub const UNLINKED_NOT_BUILT: &str = "unlinked forks are not built";
 /// What `workloadMounts` is told.
@@ -567,8 +570,11 @@ mod tests {
         );
         assert_eq!(
             refused(&[("startFrom", "origin:agentfs/v@x")]),
-            "startFrom is not built on tree volumes: a volume starts empty; moving a volume \
-             between nodes is not built (docs/runbooks/moving.md)"
+            START_FROM_NOT_BUILT
+        );
+        assert!(
+            START_FROM_NOT_BUILT.contains("moving a node-homed volume between nodes is not built")
+                && START_FROM_NOT_BUILT.contains("homeRemote")
         );
         assert_eq!(
             refused(&[("workloadMounts", "/workspace")]),

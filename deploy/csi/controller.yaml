@@ -1,0 +1,76 @@
+# The controller: external-attacher beside `agentfs-csi --controller-only`
+# (docs/csi.md "Architecture"). The CSIDriver says attachRequired: true, so
+# Kubernetes attaches each volume to its pod's node before the kubelet
+# publishes it, one node at a time, and detaches it only once the old
+# node's kubelet has unpublished it. A remote-backed volume's new pod
+# therefore starts after its old pod's leaving has pushed everything to
+# the home. ControllerPublish does no work; this pod holds no volume and
+# runs unprivileged.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentfs-csi-controller
+  namespace: agentfs-csi
+  labels:
+    app.kubernetes.io/name: agentfs-csi-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentfs-csi-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentfs-csi-controller
+    spec:
+      serviceAccountName: agentfs-csi-attacher
+      # Only csi-attacher talks to the API server: the token is mounted
+      # into it alone (the `api-token` volume), never into agentfs-csi.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: agentfs-csi
+          image: ghcr.io/mcurcio/agentfs
+          command: [agentfs-csi]
+          args:
+            - --controller-only
+            - --endpoint=unix:///csi/csi.sock
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - { name: socket-dir, mountPath: /csi }
+        - name: csi-attacher
+          image: registry.k8s.io/sig-storage/csi-attacher
+          args:
+            - --csi-address=/csi/csi.sock
+            # One attacher acts at a time; a second replica, or a rollout,
+            # waits for the lease.
+            - --leader-election
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - { name: socket-dir, mountPath: /csi }
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+      volumes:
+        - name: socket-dir
+          emptyDir: {}
+        # The token of csi-attacher (never mounted into agentfs-csi).
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{ key: ca.crt, path: ca.crt }]
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef: { fieldPath: metadata.namespace }

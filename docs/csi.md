@@ -36,6 +36,7 @@ There are two ways to run agentfs on Kubernetes:
 | Where the files live | the pod's volume | a tree volume on the disk of the node that created the claim, for good; a remote-backed volume on its home, a git remote, and a cache on the pod's node (§15) |
 | Settings | a ConfigMap in the workload's namespace | profiles chosen by StorageClass, in the driver's namespace only |
 | Crash recovery | the sidecar's restart | automatic: the plugin restarts a crashed volume host |
+| Moving a pod | not built | a remote-backed volume's pod moves under a plain drain: Kubernetes attaches the volume to the new node only once the old node has unpublished it, which waits until the home holds every recorded change (§15) |
 
 Both run the same engine, the tree views. The image is the same
 (`ghcr.io/mcurcio/agentfs`): it ships `agentfs`, `agentfs-csi` and `tini`.
@@ -57,6 +58,11 @@ remote-backed volume moves with its pod (§15).
 ## 2. Architecture
 
 ```
+ controller Deployment (one pod, unprivileged)
+ ┌──────────────────────────────────────────────────────────────────────┐
+ │ csi-attacher (leader election)   agentfs-csi --controller-only        │
+ │                                  Identity and the attach step         │
+ └──────────────────────────────────────────────────────────────────────┘
  node DaemonSet (every node)
  ┌──────────────────────────────────────────────────────────────────────┐
  │ csi-provisioner (--node-deployment)  node-driver-registrar            │
@@ -68,9 +74,8 @@ remote-backed volume moves with its pod (§15).
  └──────────────────────────────────────────────────────────────────────┘
 ```
 
-There is no controller Deployment, no attach step and no stage step. **Every
-node plugin** serves all three CSI services, beside its own csi-provisioner in
-`--node-deployment` mode:
+There is no stage step. **Every node plugin** serves all three CSI services,
+beside its own csi-provisioner in `--node-deployment` mode:
 
 - **csi-provisioner** provisions the claims whose pods the scheduler put on its
   node (`WaitForFirstConsumer`), and deletes the PVs of its node's volumes. It
@@ -79,6 +84,15 @@ node plugin** serves all three CSI services, beside its own csi-provisioner in
   node's base path, and answers this node's topology
   (`topology.agentfs.mcurcio.github.io/node`): the PV's node affinity keeps
   every later pod of the claim on this node.
+- **The attach step.** The CSIDriver says `attachRequired: true`, so
+  Kubernetes attaches every volume to its pod's node (a VolumeAttachment)
+  before the kubelet calls NodePublish, and the controller Deployment's
+  csi-attacher answers it with ControllerPublish, which does no work (§7).
+  A ReadWriteOnce or ReadWriteOncePod volume is attached to one node at a
+  time, and detached from the old node only once that node's kubelet has
+  unpublished it: this orders a remote-backed volume's planned move (§15).
+  The controller holds no volume and no privilege; while no controller
+  runs, no new pod of the driver's volumes starts, and running ones go on.
 - **The volume host.** For each volume in use on its node, the plugin runs one
   child process:
 
@@ -122,6 +136,9 @@ hostPath on each node), one directory per claim, named after the PV:
   csi.retained.json   the record once DeleteVolume kept the volume
 <base>/<fork-pv>/
   csi.json            a fork claim: its fork lives in its source's volume
+<base>/<pv>.home-<remote>/
+  state/              a remote-backed volume's cache, laid out from its home (§15)
+  csi.json            its claim record (kind remote)
 ```
 
 Under `--node-state` (default `/var/lib/agentfs-csi/node`, a hostPath that
@@ -146,8 +163,13 @@ The profiles are read from `--profiles-dir` (default
 - **A privileged namespace for the driver** (`agentfs-csi`, Pod Security
   `privileged`). Workloads need no privilege.
 - The CSI sidecars from `registry.k8s.io/sig-storage`, pinned by digest in
-  `deploy/csi/kustomization.yaml`: csi-provisioner, csi-node-driver-registrar
-  and livenessprobe.
+  `deploy/csi/kustomization.yaml`: csi-provisioner, csi-node-driver-registrar,
+  livenessprobe and csi-attacher.
+- **Upgrading from a driver without the attach step.** The CSIDriver's
+  `attachRequired` is immutable: delete the CSIDriver object
+  (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
+  `kubectl apply -k deploy/csi` or `helm upgrade`. Volumes in use stay
+  mounted; Kubernetes attaches them on their nodes once the controller runs.
 
 ## 4. Install
 
@@ -318,7 +340,8 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 |---|---|---|
 | CreateVolume | Validates the parameters and capabilities; runs `agentfs --state <base>/<pv>/state init --volume <name> --include <profiles>/<profile>.config` (Volume's ensure: it creates the tree volume or finds it under the same name), installs `<profile>.exclude` and `.attributes` as `state/history.git/info/{exclude,attributes}`, writes `csi.json`, and answers this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14). A remote-backed class (`homeRemote`, §15): runs `agentfs init --home <remote>` in a scratch state area it removes after, so the volume is made (or a prefix of the same name adopted) on the home and the node keeps nothing; answers the handle `<pv>.home-<remote>`, the context `homeRemote` and `volumeId`, and no topology | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot; a fork class whose source is remote-backed: `forks of remote-backed volumes are not built`), `FailedPrecondition` (a remote-backed claim other than ReadWriteOncePod; a home that is unreachable, over SSH or does not advertise `atomic`), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory) |
 | DeleteVolume | A remote-backed volume (§15), known by its handle on every node: removes nothing on any node and logs `kept volume <id> on <remote>: ...`. A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
-| ControllerPublish, ControllerUnpublish | Not offered (`Unimplemented`): there is no attach step (`attachRequired: false`) | |
+| ControllerPublish | The attach step (`attachRequired: true`), answered by the controller Deployment (`agentfs-csi --controller-only`, beside csi-attacher). No work and no publish context: a remote-backed volume is attached to any node, a node-homed volume or fork claim to the node its PV names. A node plugin (csi-sanity calls it there) attaches a volume on its own disk only to itself. Kubernetes attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time | `InvalidArgument` (no volume id, node id or capability; a multi-node mode), `NotFound` (a volume no context names; on a node plugin, a volume it holds asked for another node, or one it does not hold asked for itself) |
+| ControllerUnpublish | Always done: attaching did nothing. Kubernetes calls it only once the old node's kubelet has unpublished the volume, or when it detaches by force from a node that is out of service or unready for six minutes | `InvalidArgument` (no volume id) |
 | NodeStage, NodeUnstage | Not offered (`Unimplemented`): the plugin does not advertise `STAGE_UNSTAGE_VOLUME`, and NodePublish opens the view | |
 | NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<pv>.json`. A remote-backed claim: writes its `csi.json` (kind `remote`) and starts the host with `--home <remote> --staged-for <namespace>/<pod>/<uid>`, which serves its cache or lays one out from the home first (§15) | `Unavailable` (a remote-backed host that waits: `tree StartWaits`, exit 69, for an unreachable home, a missing or foreign prefix, a root saved as diverged, or a start whose `VolumeStaged` another start fenced; the kubelet retries), `Aborted` (a remote-backed cache still leaving this node), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
 | NodeUnpublish | Asks the host to close the view (or detaches the target when no host runs), removes the record and the target directory, and stops the host once the volume is idle (no view recorded and no open in flight). Unknown targets are a success. A remote-backed claim leaves the node: the record is marked `leaving`, the host drains and pushes until the home holds every recorded change, and only after its exit 0 are the volume directory and the record removed; until then each call answers `Aborted`, and the next one after answers OK (§15) | `Aborted` (another publish or unpublish of the claim is still running on this node, such as a close that waits for a held file; a remote-backed claim whose leaving has not settled on its home) |
@@ -456,10 +479,20 @@ snapshots through the API.
 | | | storageclasses | get, list, watch | read the parameters |
 | | | events | list, watch, create, update, patch | report provisioning |
 | | | csinodes, nodes | get, list, watch | `WaitForFirstConsumer` and per-node topology |
+| `agentfs-csi-attacher` (csi-attacher in the controller Deployment) | ClusterRole `agentfs-csi-attacher` | volumeattachments | get, list, watch, patch | mark this driver's VolumeAttachments attached or detached |
+| | | volumeattachments/status | patch | the same, on their status |
+| | | persistentvolumes | get, list, watch, patch | keep a finalizer on each attached volume's PV |
+| | | csinodes | get, list, watch | the node's CSI node id |
+| | Role `agentfs-csi-attacher` (driver namespace) | leases | get, watch, list, delete, update, create | leader election |
 
 The node plugin pod sets `automountServiceAccountToken: false` and mounts a
-projected token only into csi-provisioner; the `agentfs-csi` container never
-holds one. RBAC cannot scope PVs by driver or node: the ClusterRole alone would
+projected token only into csi-provisioner; the controller pod does the same
+for csi-attacher. No `agentfs-csi` container ever holds a token. The
+attacher's account is not the node plugin's: it patches PVs of every node,
+which the admission policy below refuses the node plugin's account. RBAC
+lets it patch PVs of any driver but never create or delete one; the
+attacher patches only its own finalizer on this driver's PVs. Keep the
+controller's namespace, the driver's, to cluster administrators. RBAC cannot scope PVs by driver or node: the ClusterRole alone would
 let a compromised node create, patch or delete **any** PV in the cluster,
 other drivers' included. The admission policy `agentfs-provisioner`
 (`deploy/csi/provisioner-admission.yaml`, always installed) narrows it. For
@@ -480,6 +513,7 @@ anywhere. Keep the node plugin's namespace to cluster administrators.
 |---|---|---|---|
 | `agentfs-csi` (enforce `privileged`, warn and audit `baseline`) | node plugin `agentfs-csi` | privileged, root, `hostPID` | FUSE `mount(2)`, the workloads' real pids so views know their callers' supplementary groups, `Bidirectional` propagation into `/var/lib/kubelet`, stacking a view over a stale mount (`CAP_SYS_ADMIN`), hostPath volumes, giving new files to their callers (`CAP_CHOWN`, `CAP_FOWNER`) |
 | | csi-provisioner, node-driver-registrar, livenessprobe | root, no capabilities, read-only root filesystem | reach the root-owned 0660 CSI socket |
+| | controller `agentfs-csi --controller-only`, csi-attacher | non-root (65532), no capabilities, read-only root filesystem, `RuntimeDefault` seccomp | they share a socket in an `emptyDir` and need nothing of the node |
 | workloads (e.g. `agentfs-example`, enforce `restricted`) | anything | restricted | they only mount a claim |
 
 **The control channel.** A host takes requests only on its standard input,
@@ -539,7 +573,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   A fork claim's pod needs affinity to its source's pod (§14).
 - No capacity enforcement, snapshots or expansion.
 - Not built: a volume whose state lives on a disk attached where its pod
-  lands. A volume moves only through its home (§15).
+  lands. A volume moves only through its home (§15). The attach step attaches
+  nothing: it only orders a volume's nodes.
 - A volume whose clients another launcher attached (an operator's
   `agentfs mount` of the volume that crashed, launcher `cli`) cannot be
   released by the driver: its host's drain ends only launcher `csi`'s
@@ -576,8 +611,10 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   children and FUSE views, then no agentfs mount, published record or host left
   behind, every deleted volume kept, and each host's `not built:` line.
 - **kind** (`ci/e2e-csi.sh`, the `e2e-csi` job of the image workflow, and
-  against the chart in the helm workflow): the RBAC inventory with `kubectl
-  auth can-i` and no token in the `agentfs-csi` container, the node's topology
+  against the chart in the helm workflow): the controller Ready and the
+  CSIDriver requiring attachment, the RBAC inventory with `kubectl
+  auth can-i` (the node plugin's and the attacher's accounts) and no token in
+  either `agentfs-csi` container, the writer's volume attached to its node, the node's topology
   label and the PV's node affinity, the class and provisioner admission
   policies, a restricted writer whose `/data` is a view (source
   `agentfs:<volume>`) of its volume's one host, its files in the history with
@@ -607,10 +644,16 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   (a fork claim of a fork claim refused with `forks of forks are not built`,
   while the first fork keeps landing in its source); `ci/e2e-csi-home.sh` (a
   remote-backed volume whose home is the runner's git server: its PV with no
-  node affinity, files and a SQLite database written on one worker, a drain
-  that ends only once the home holds them and the worker's directory is
-  gone, the pod on the other worker reading them and the database passing
-  `integrity_check`, the home's root one line whose saves carry both nodes,
+  node affinity, files and a SQLite database written on one worker, a plain
+  `kubectl drain` with nothing else cordoned and the home cut off: the drain
+  waits, the replacement is scheduled on the other worker and waits on the
+  attach step (`Multi-Attach error`) with no host started there, the home's
+  volume row holds no release; the home back: the drain ends once the home
+  holds everything and the worker's directory is gone, the volume attached
+  to the other worker alone, the new pod's `VolumeStaged` descending from
+  the old pod's `VolumeReleased` with no fenced start, the pod on the other
+  worker reading the files and the database passing `integrity_check`, the
+  home's root one line whose saves carry both nodes,
   the host killed and its cache served again, staged once, a fork claim of
   it refused on the worker that holds nothing of it, and the claim deleted:
   its PV gone, no worker holding its directory, its prefix still on the
@@ -618,7 +661,17 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   one worker's kubelet stopped while its pod writes, the node tainted
   `out-of-service`, the pod laid out and served on the other worker, the
   stopped worker's pushes landing only as saves named after the new line,
-  and that worker back: its tail saved, its cache removed).
+  and that worker back: its tail saved, its cache removed). The node-death
+  job stops and starts the worker's kubelet; it never restarts that worker's
+  node plugin or its host, and never powers the worker off: a host started
+  again over a dead node's cache is tested only below kind.
+- **The attach step, below kind:** `attach`'s unit tests and the gRPC tests
+  (`controller_publish_attaches_a_volume_to_its_nodes`, the controller-only
+  server), and csi-sanity's ControllerPublish cases and volume lifecycle.
+  That Kubernetes holds a second node until the first has unpublished is
+  read in its attach-detach controller's source (the multi-attach check and
+  the wait for the node's `volumesInUse`) and shown on kind by
+  `ci/e2e-csi-home.sh`.
 - **Remote-backed volumes, below kind:** the supervisor's tests (a `leaving`
   unpublish answered `Aborted` until a host exits 0, a host that stops short
   started again with `--leaving`, a plugin restart resuming a leaving or
@@ -764,6 +817,15 @@ host then:
 | staged for another pod, or its last row event a release or a stage never built (a node back from its death, a host that stopped short) | its volume row is not the cache's own `VolumeStaged` | pushes the cache's tail: where another start holds the line, the home takes it only as saves under `diverged/` named after that start's line (`tree PushFenced`); where the row is still on the cache's own history, it lands on the line itself (`tree CacheTailSaved` either way). Then it reads the home again, removes the cache, and lays it out as with none at what the home holds after the save; a tail the home did not take waits (`tree CacheTailNotSaved`), the cache kept |
 | any | unreachable, no prefix, another volume's, or root saved as diverged | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable`, and the kubelet retries |
 
+Through the driver, a node's cache for an older pod leaves before a new pod
+is served there: a rebooted node's kubelet unpublishes the old pod, whose
+leaving settles on the home and removes the cache, and a restarted plugin
+lets a cache no record names leave the same way; the new pod then lays out
+(the second row). The third and fourth rows (`PushTailThenServe` and
+`SaveTailThenLayOut`) are what `agentfs host --home` decides when it is
+started over a cache by hand, and what a host decides in the narrow case of
+a start over a cache no leaving removed.
+
 A start that records its own `VolumeStaged` (a lay-out, or a tail pushed
 with it) waits up to 60 s for the home's first attempt before it serves. If
 that attempt is fenced, another start moved the volume row after this one
@@ -787,29 +849,27 @@ their last recorded point.
 **A planned move.** NodeUnpublish closes the view, keeps the published record
 marked `leaving` and answers `Aborted`. Its host drains the volume, then
 pushes until the home holds every recorded change, `VolumeReleased`
-included, with no deadline, and exits 0; then the record and the whole
-volume directory are removed (`volume <pv> left this node: ...`), and the
-next NodeUnpublish answers OK. Until then the old pod stays `Terminating`,
-and a drain ends only once the home holds everything. ReadWriteOncePod does
-not hold the new pod back that long: the scheduler stops counting a pod
-once its phase is `Succeeded` or `Failed`, which the kubelet sets before it
-unpublishes the pod's volumes. A new pod on another node can then start
-before the old one's leaving has pushed, lay its cache out from what the
-home held then, and lose the race for the line: the old host's last push
-moves the volume row first. Then the new pod's start is fenced at its
-first push, removes its cache and waits (`tree StartFenced`), and the
-kubelet's retry lays out at the old pod's last change: nothing of either
-pod is off the line. The other order is not caught: when the new pod's
-`VolumeStaged` lands first, the old host's last push is fenced, and the
-changes it carried land only as saves under `diverged/` named after the
-new pod's line (`tree PushFenced` in the old node's plugin log). The leaving
-still ends (the saves hold every change), the new pod serves without
-them, and they stay off the line until an operator recovers them from the
-saves, as a dead node's tail
-([runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail)).
-Not built: a start that waits for the old pod's leaving. Until it is, cordon
-the target nodes through a drain and uncordon them once the old pod is gone,
-as `ci/e2e-csi-home.sh` does. A host that stops short is started again
+included, with no deadline, and exits 0; then the volume directory and then
+the record are removed (`volume <pv> left this node: ...`), and the next
+NodeUnpublish answers OK. Until then the old pod stays `Terminating`, and a
+drain ends only once the home holds everything.
+
+The new pod waits for the same moment at the attach step (§2, §7).
+Kubernetes attaches a ReadWriteOncePod volume to one node at a time, and
+detaches it from the old node only once that node's kubelet no longer
+reports it in use, which is after NodeUnpublish answered OK. The scheduler
+may place the new pod on another node earlier (it stops counting a pod
+whose phase is `Succeeded` or `Failed`, which the kubelet sets before it
+unpublishes the pod's volumes), but there the pod stays
+`ContainerCreating` with a `Multi-Attach error` event, and its node starts
+no host, until the old node's leaving has settled. Its start then lays out
+at the old pod's last change. A plain `kubectl drain`, a deleted pod or a
+rollout of a `Recreate` Deployment is enough: nothing is cordoned. The
+fences stay for the detaches Kubernetes forces (a node's death, below):
+a start whose first push finds the volume row moved removes its cache and
+waits (`tree StartFenced`), and a push behind another start's
+`VolumeStaged` lands only as saves under `diverged/` (`tree PushFenced`).
+A host that stops short is started again
 with `--leaving` after a backoff, and a restarted plugin resumes every
 `leaving` record the same way. The record is marked `leaving` before the
 target is removed, and a restarted plugin that finds a remote-backed view
@@ -825,7 +885,9 @@ directory with no cache is removed.
 
 **A node's death.** Kubernetes frees the claim of a node that is gone:
 taint it `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` once it
-is shut down, or force-delete the pod. The new pod's node lays its cache out
+is shut down, which deletes its pods and detaches their volumes at once. A
+pod force-deleted without the taint waits for the attach-detach controller
+to detach the volume by force, six minutes after the node turned unready. The new pod's node lays its cache out
 at the last change the home holds, and its `VolumeStaged` becomes the
 volume's line. Whatever the dead node recorded after its last push is not
 on that line. If the node comes back with its host still running, every

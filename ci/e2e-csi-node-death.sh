@@ -55,6 +55,8 @@ diagnose() {
   kubectl get nodes -o wide
   kubectl describe node "$NODE_A" | sed -n '/Taints/,/Conditions/p'
   kubectl get pods -A -o wide
+  kubectl get volumeattachment -o wide
+  kubectl -n agentfs-csi logs deployment/agentfs-csi-controller --all-containers --tail=200
   kubectl get pv -o yaml
   ka get pvc,pods -o wide
   ka describe pods

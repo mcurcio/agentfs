@@ -4,9 +4,12 @@ kind: CSIDriver
 metadata:
   name: agentfs.mcurcio.github.io
 spec:
-  # No attach step: a volume lives on one node's disk, and its PV's node
-  # affinity (the topology CreateVolume answers) keeps its pods there.
-  attachRequired: false
+  # The attach step (controller.yaml): Kubernetes attaches a volume to one
+  # node at a time and detaches it only once the old node's kubelet has
+  # unpublished it, so a remote-backed volume's new pod starts after its
+  # old pod's leaving has pushed everything to the home. Immutable: an
+  # install from before it deletes this object first (CHANGELOG).
+  attachRequired: true
   # NodePublish gets the pod's name, namespace, uid and service account:
   # each pod's view records its commits with that pod's context.
   podInfoOnMount: true

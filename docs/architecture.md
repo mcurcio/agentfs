@@ -534,11 +534,12 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root, the driver name and overview |
-| `main.rs` | The `agentfs-csi` command (`Cli`): one node plugin serving every service; refuses a base path on a network filesystem |
+| `main.rs` | The `agentfs-csi` command (`Cli`): one node plugin serving every service; refuses a base path on a network filesystem. With `--controller-only`, the controller Deployment's Identity and attach step |
 | `csi.rs` | The CSI v1 protocol, generated at build time |
 | `server.rs` | Serving the CSI services on a Unix socket |
 | `identity.rs` | The CSI Identity service and the topology key |
 | `controller.rs` | The Controller service on each node: CreateVolume runs `agentfs init` on this node (topology); DeleteVolume refuses a volume in use, drains it through its host and keeps it; a recording-format volume is refused |
+| `attach.rs` | The attach step: ControllerPublish's verdict (a remote-backed volume on any node, a node-homed one on its own), ControllerUnpublish, and the controller Deployment's Controller service |
 | `node.rs` | The Node service: validates calls, resolves the claim (a static PV adopted over a kept volume), hands publishes to the supervisor; this node's topology |
 | `supervisor.rs` | One `agentfs host` per volume in use: views opened at the kubelet's targets, one pod per claim, the host restarted with its views replayed when it crashes, stopped after its last view; release by the host's drain |
 | `launcher.rs` | Starting the `agentfs` children: `init`, and `host` with a socket pair as its standard input |
@@ -744,7 +745,8 @@ program where git does the job better.
 | Signals | `signal-hook`'s `iterator::Signals` on a thread of its own | SIGTERM and SIGINT become messages on a channel the command already waits on (`run`'s wake channel, `mount`'s loop): a signal is an event, never a flag a loop polls, and nothing runs in the handler. The standard crate for safe signal handling in Rust |
 | Volume ids | the `uuid` crate (version 4, random) | The standard Rust implementation of RFC 9562: parsing and the hyphenated text in `agentfs-contracts`, generation (its `v4` feature, the OS's random source) only in the state-area adapter that creates a volume |
 | CSI spec | `csi.proto` v1.13.0, vendored in `crates/agentfs-csi/proto` | Pinned by copy; updating it is a deliberate change |
-| CSI sidecars | csi-provisioner (`--node-deployment`, in the node plugin pod), csi-node-driver-registrar and livenessprobe from `registry.k8s.io/sig-storage` | Pinned by digest in `deploy/csi/kustomization.yaml` |
+| CSI sidecars | csi-provisioner (`--node-deployment`, in the node plugin pod), csi-node-driver-registrar and livenessprobe from `registry.k8s.io/sig-storage`; csi-attacher in a controller Deployment of its own, with its own account | Pinned by digest in `deploy/csi/kustomization.yaml` |
+| Ordering a remote-backed volume's nodes | Kubernetes' attach step: `attachRequired: true`, external-attacher with leader election, a ControllerPublish that does no work ([library/kubernetes](library/kubernetes.md#the-attach-step)) | The attach-detach controller already attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time, and detaches it only after the old node's kubelet has unpublished it, so the new pod waits for the old one's leaving with no agentfs code; the scheduler's ReadWriteOncePod check does not, since it drops a pod whose phase is terminal before its volumes are torn down. Forced detach (the out-of-service taint, or six minutes of an unready node) is a node's death, which the home's fence already covers. The attacher patches PV finalizers of every node, so it runs under its own account rather than the node plugin's, whose admission policy limits it to its own node's PVs |
 
 ## Crash model
 

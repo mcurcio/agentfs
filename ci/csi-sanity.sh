@@ -69,7 +69,10 @@ pass "driver listening on $SOCK (pid $DRIVER_PID)"
 step "csi-sanity"
 # --csi.testvolumeexpandsize is unset (no expansion); the capability-gated
 # tests (snapshots, expansion, stats, list, stage) skip themselves because
-# the driver does not advertise them. The clone tests ("source volume") are
+# the driver does not advertise them. ControllerPublish and
+# ControllerUnpublish run: the node plugin attaches a volume it holds to
+# its own node only, and answers NOT_FOUND for another node or a volume
+# no context names. The clone tests ("source volume") are
 # skipped: the driver clones only into a fork class (fork: "true"), which
 # the test parameters are not; crates/agentfs-csi/tests/grpc.rs and
 # ci/e2e-csi-forks.sh cover cloning. No case publishes one volume at two

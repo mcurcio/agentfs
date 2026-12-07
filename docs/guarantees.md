@@ -271,8 +271,10 @@ pod can fill it for every volume on that node.
 
 **Remote-backed volumes.** A change is durable on the node as below, and
 durable beyond the node once the volume's home holds it. A planned move (a
-drain, a deleted pod) ends only once the home holds every recorded change,
-so it loses none of them. A move loses what history never holds: the
+plain drain, a deleted pod) ends only once the home holds every recorded
+change, and the new pod starts only after that: Kubernetes attaches the
+volume to the new node only once the old node has unpublished it, so the
+move loses none of them. A move loses what history never holds: the
 untracked area, file times and inode numbers. A node's death loses what the
 home did not hold yet ([csi](csi.md#15-remote-backed-volumes)).
 

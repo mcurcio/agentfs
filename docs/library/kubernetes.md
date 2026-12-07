@@ -21,7 +21,10 @@ needs no code from this layer.
 The crate `agentfs-csi` is a library and a binary of the same name. The binary
 is the node plugin. One runs on every node, in a DaemonSet, beside
 csi-provisioner in `--node-deployment` mode, node-driver-registrar and
-livenessprobe. It serves all three CSI services (Identity, Controller and
+livenessprobe. With `--controller-only` the same binary runs in the controller
+Deployment beside external-attacher and serves only Identity and the attach
+step ([`attach`](#the-attach-step)). The node plugin serves all three CSI
+services (Identity, Controller and
 Node) on one Unix socket, with the CSI v1.13 protocol.
 
 Each claim is a tree volume on the disk of the node that made it, for good,
@@ -30,16 +33,17 @@ remote-backed claim (`homeRemote`) is a volume on a git remote, its home, with
 a cache on the node its pod lands on ([CSI](../csi.md#15-remote-backed-volumes)).
 Every multi-node access mode is refused.
 
-- There is no controller Deployment, no attach step and no stage step. The
+- There is no stage step. The
   driver advertises `VOLUME_ACCESSIBILITY_CONSTRAINTS`. NodeGetInfo and
   CreateVolume answer the node's topology,
   `topology.agentfs.mcurcio.github.io/node = <node>`, so the PV's node affinity
   keeps every pod of the claim on that node. Use `WaitForFirstConsumer` so the
   scheduler picks the node first. A remote-backed volume's CreateVolume
   answers no topology, so its PV names no node.
-- `CSIDriver.attachRequired` is `false`. ControllerPublish, ControllerUnpublish,
-  NodeStage and NodeUnstage answer `UNIMPLEMENTED`; the node does not advertise
-  `STAGE_UNSTAGE_VOLUME`.
+- `CSIDriver.attachRequired` is `true`, and the Controller service advertises
+  `PUBLISH_UNPUBLISH_VOLUME`: Kubernetes attaches each volume to one node at a
+  time ([the attach step](#the-attach-step)). NodeStage and NodeUnstage answer
+  `UNIMPLEMENTED`; the node does not advertise `STAGE_UNSTAGE_VOLUME`.
 - The driver name is `agentfs.mcurcio.github.io` (`agentfs_csi::DRIVER_NAME`).
 - It supports persistent volumes only (`volumeLifecycleModes: [Persistent]`).
   Inline ephemeral volumes are refused (`node::EPHEMERAL_REFUSED`), since their
@@ -57,6 +61,7 @@ Every multi-node access mode is refused.
 | `csi` | The vendored CSI v1.13 protocol, generated at build time |
 | `identity` | `IdentityService` and the topology key |
 | `controller` | `ControllerService`: CreateVolume and DeleteVolume on this node; the recording-format refusal |
+| `attach` | `publish` and `unpublish`, the attach step that both Controller services answer with; `AttachService`, the controller Deployment's Controller service; `Held`, the volumes a node plugin sees |
 | `node` | `NodeService`: validates a call, resolves the claim (adopting a static PV over a kept volume) and hands it to the supervisor |
 | `supervisor` | `Supervisor`: `agentfs init` per volume made, one `agentfs host` per volume in use, views opened at the kubelet's targets, one pod per claim, restarts with backoff, reconcile at start, release |
 | `host_client` | `HostClient`: the plugin's end of a host's control channel, an actor owning the stream |
@@ -66,7 +71,7 @@ Every multi-node access mode is refused.
 | `layout` | `Layout`: where the driver keeps things; `target_key`, the view's label |
 | `records` | `ClaimRecord` (`csi.json`) and `PublishedRecord` (`<nodeState>/published/<pv>.json`), written whole |
 | `volume` | Capability checks and a profile's config |
-| `server` | The CSI endpoint on a Unix socket, with graceful shutdown |
+| `server` | The CSI endpoint on a Unix socket, with graceful shutdown: `serve` (the node plugin) and `serve_attach` (the controller Deployment, no Node service) |
 | `error` | `Error`, mapped onto gRPC status codes |
 
 ## How a CSI call maps onto agentfs
@@ -75,8 +80,10 @@ Every multi-node access mode is refused.
 |---|---|
 | CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote>` in a scratch state area under `<nodeState>/creating/`, reads the volume's id from its `home created <id>` or `home adopted <id>` line, and removes the scratch area. The answer's CSI volume id is `<pv>.home-<remote>` (`controller::home_volume_id`), so every node knows the volume as remote-backed from the id alone; it carries `homeRemote` and `volumeId` in the context and no topology. ReadWriteOncePod only |
 | CreateVolume | Inspects `<base>/<pv>/state` first (a recording-format state area is `ALREADY_EXISTS`, naming the moving runbook). Then `Supervisor::ensure` runs `agentfs --state <base>/<pv>/state init --volume <name> --include <profiles>/<profile>.config` (Volume's ensure) and installs the profile's rule files, and `csi.json` is written. The request's topology must include this node (`RESOURCE_EXHAUSTED` otherwise). A fork class makes a fork claim ([CSI](../csi.md#14-forks)) |
+| ControllerPublish | `attach::publish`: no work and no publish context, only a verdict. A remote-backed volume (its id `<pv>.home-<remote>`, or `homeRemote` in its context) is attached to any node. A node plugin (`Held`) attaches a node-homed volume or a fork claim it holds (a directory under its base path) to its own node only, and answers `NOT_FOUND` for another node, or for its own node when it does not hold the volume. The controller Deployment holds nothing: it attaches a volume whose context names an agentfs volume to the node asked, which the PV's node affinity chose. A volume no context names is `NOT_FOUND` |
+| ControllerUnpublish | `attach::unpublish`: always OK once a volume id is given |
 | NodePublish | Resolves the claim to a volume and a tree (`TreeRef::Root`, or `TreeRef::Fork(key)` for a fork claim). `Supervisor::publish` refuses a claim published at another target, starts the volume's host if none runs, sends `open` with the target, the label `csi-<target_key>`, the read-only flag and the pod's context, and writes the published record |
-| NodeUnpublish | `Supervisor::unpublish` sends `close`, removes the record and the target directory, and stops the host after its last view. A remote-backed claim's record is kept marked `leaving` and the call answers `ABORTED`, while a task of its own stops the host, which pushes until the home holds every recorded change and exits 0; then `<base>/<pv>` (its state area renamed `state.settled` first) and then the record are removed and the next call answers OK. A host that stops short is started again with `--leaving`. At plugin start, `reconcile` lets a remote-backed cache no record names leave the same way (`ReconcileReport::orphans`), a publish of it answered `ABORTED` meanwhile, and removes a remote-backed volume directory with no cache |
+| NodeUnpublish | `Supervisor::unpublish` sends `close`, removes the record and the target directory, and stops the host after its last view. A remote-backed claim's record is kept marked `leaving` and the call answers `ABORTED`, while a task of its own stops the host, which pushes until the home holds every recorded change and exits 0; then `<base>/<pv>.home-<remote>`, the volume's directory named by its id (its state area renamed `state.settled` first), and then the record are removed and the next call answers OK. A host that stops short is started again with `--leaving`. At plugin start, `reconcile` lets a remote-backed cache no record names leave the same way (`ReconcileReport::orphans`), a publish of it answered `ABORTED` meanwhile, and removes a remote-backed volume directory with no cache |
 | DeleteVolume | A remote-backed volume (its id `<pv>.home-<remote>`, or its `csi.json` of kind `remote`), on any node: nothing removed, `kept volume <id> on <remote>` logged, OK; `FAILED_PRECONDITION` only while it is published on the node. A root claim: `FAILED_PRECONDITION` while the volume is published on the node; else `Supervisor::release` starts a host with no view and stops it (exit 0 is Volume's release), and `csi.json` is renamed `csi.retained.json`. A fork claim: `fork_end` by key on its source's host |
 
 The node plugin spawns the `agentfs` binary for each volume rather than
@@ -90,6 +97,26 @@ from a child's environment; `OTEL_*` ones pass through.
 `podInfoOnMount` gives NodePublish the pod's name, namespace and uid
 (`params::pod_context`), with the node's name; the host's view writes as a
 client with that context, so each save carries its pod's trailers.
+
+## The attach step
+
+`CSIDriver.attachRequired: true` makes Kubernetes' attach-detach controller
+create a VolumeAttachment for each volume and node before the kubelet calls
+NodePublish, and external-attacher in the controller Deployment answers it
+with ControllerPublish. For a ReadWriteOnce or ReadWriteOncePod volume, the
+attach-detach controller attaches no second node while the first still holds
+it (a `Multi-Attach` event on the new pod), and detaches the first only once
+that node's kubelet stops reporting the volume in use, which is after
+NodeUnpublish answered OK. A remote-backed volume's NodeUnpublish answers OK
+only once the home holds every recorded change, so the new node's NodePublish
+lays out from a home that holds it all. A node that is out of service
+(`node.kubernetes.io/out-of-service`), or unready past the attach-detach
+controller's six minutes, is detached by force.
+
+`attach::publish(held, request)` is a pure verdict over the request and, for
+a node plugin, its base path; neither call does any work. Because it is
+answered by whichever pod holds the attacher's lease, ControllerPublish never
+needs the volume's node.
 
 ## Error mapping
 

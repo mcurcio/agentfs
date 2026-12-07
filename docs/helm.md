@@ -73,14 +73,19 @@ The release notes (`helm status`) warn when the namespace enforces a Pod
 Security level other than `privileged`, and when no profile or
 StorageClass is set.
 
-There is no controller Deployment: the DaemonSet runs on every node, and
-each node's csi-provisioner (`--node-deployment`) provisions the claims
-whose pods are scheduled there, on that node's disk under
-`basePath.path` (csi.md §2, §11). Give that path a disk of its own on
+The DaemonSet runs on every node, and each node's csi-provisioner
+(`--node-deployment`) provisions the claims whose pods are scheduled there,
+on that node's disk under `basePath.path` (csi.md §2, §11). The controller
+Deployment (`controller.*`, one unprivileged pod) runs csi-attacher beside
+`agentfs-csi --controller-only`: the attach step, which attaches a volume to
+one node at a time (csi.md §2, §7). Give that path a disk of its own on
 each node: sizes are not enforced, and a full disk makes the kubelet
 evict every pod on the node.
 
-**Upgrades.** The node plugin's update strategy is `OnDelete`, as in
+**Upgrades.** A release before the attach step had `attachRequired: false`
+on its CSIDriver, which is immutable: run
+`kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
+to such a release's successor. The node plugin's update strategy is `OnDelete`, as in
 `deploy/csi`: `helm upgrade` changes the DaemonSet, and each node takes
 the new plugin when you delete its pod, one drained node at a time
 ([runbooks/csi-recovery.md](runbooks/csi-recovery.md)). Profiles reach

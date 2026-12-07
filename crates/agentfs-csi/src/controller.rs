@@ -33,9 +33,11 @@
 //!   DeleteVolume of a remote-backed volume removes nothing, on any node:
 //!   its prefix stays on its home, and it logs `kept volume <id> on
 //!   <remote>`. It refuses only while the claim is published on this node.
-//! - ControllerPublish and ControllerUnpublish are `UNIMPLEMENTED`: there
-//!   is no attach step (`attachRequired: false`); the PV's node affinity
-//!   keeps a volume's pods on its node.
+//! - ControllerPublish and ControllerUnpublish are the attach step
+//!   ([`crate::attach`]): Kubernetes attaches a volume to one node at a
+//!   time, so a remote-backed volume's new node waits for the old one's
+//!   leaving. This plugin refuses a node-homed volume it holds on another
+//!   node, and one it does not hold on its own.
 //!
 //! Calls are serialised.
 
@@ -49,14 +51,15 @@ use agentfs_engine::state_area::TreeStateArea;
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
+use crate::attach;
 use crate::csi::v1::controller_server::Controller;
-use crate::csi::v1::controller_service_capability::{self, rpc};
+use crate::csi::v1::controller_service_capability::rpc;
 use crate::csi::v1::validate_volume_capabilities_response::Confirmed;
 use crate::csi::v1::volume_capability::access_mode::Mode;
 use crate::csi::v1::volume_content_source;
 use crate::csi::v1::{
     ControllerGetCapabilitiesRequest, ControllerGetCapabilitiesResponse,
-    ControllerPublishVolumeRequest, ControllerPublishVolumeResponse, ControllerServiceCapability,
+    ControllerPublishVolumeRequest, ControllerPublishVolumeResponse,
     ControllerUnpublishVolumeRequest, ControllerUnpublishVolumeResponse, CreateVolumeRequest,
     CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse, Topology,
     ValidateVolumeCapabilitiesRequest, ValidateVolumeCapabilitiesResponse, Volume,
@@ -102,14 +105,6 @@ pub(crate) fn recording_format(layout: &Layout, handle: &str) -> Error {
          it; archive it and remove the directory by hand (docs/runbooks/moving.md)",
         layout.volume_dir(handle).display()
     ))
-}
-
-fn capability(t: rpc::Type) -> ControllerServiceCapability {
-    ControllerServiceCapability {
-        r#type: Some(controller_service_capability::Type::Rpc(
-            controller_service_capability::Rpc { r#type: t as i32 },
-        )),
-    }
 }
 
 fn required(value: &str, what: &str) -> Result<(), Error> {
@@ -628,21 +623,24 @@ impl Controller for ControllerService {
 
     async fn controller_publish_volume(
         &self,
-        _request: Request<ControllerPublishVolumeRequest>,
+        request: Request<ControllerPublishVolumeRequest>,
     ) -> Result<Response<ControllerPublishVolumeResponse>, Status> {
-        Err(Status::unimplemented(
-            "agentfs-csi has no attach step (attachRequired: false): a volume's pods run on its \
-             node",
-        ))
+        let held = attach::Held {
+            layout: &self.layout,
+            node_id: &self.node_id,
+        };
+        Ok(Response::new(attach::publish(
+            Some(held),
+            &request.into_inner(),
+        )?))
     }
 
     async fn controller_unpublish_volume(
         &self,
-        _request: Request<ControllerUnpublishVolumeRequest>,
+        request: Request<ControllerUnpublishVolumeRequest>,
     ) -> Result<Response<ControllerUnpublishVolumeResponse>, Status> {
-        Err(Status::unimplemented(
-            "agentfs-csi has no attach step (attachRequired: false)",
-        ))
+        attach::unpublish(&request.into_inner())?;
+        Ok(Response::new(ControllerUnpublishVolumeResponse {}))
     }
 
     async fn validate_volume_capabilities(
@@ -658,16 +656,11 @@ impl Controller for ControllerService {
         &self,
         _request: Request<ControllerGetCapabilitiesRequest>,
     ) -> Result<Response<ControllerGetCapabilitiesResponse>, Status> {
-        Ok(Response::new(ControllerGetCapabilitiesResponse {
-            capabilities: [
-                rpc::Type::CreateDeleteVolume,
-                rpc::Type::SingleNodeMultiWriter,
-                rpc::Type::CloneVolume,
-            ]
-            .into_iter()
-            .map(capability)
-            .collect(),
-        }))
+        Ok(Response::new(attach::capabilities(&[
+            rpc::Type::CreateDeleteVolume,
+            rpc::Type::SingleNodeMultiWriter,
+            rpc::Type::CloneVolume,
+        ])))
     }
 }
 
