@@ -164,6 +164,16 @@ impl Prefix {
         format!("{}inbox/", self.refs())
     }
 
+    /// `name` as one of this prefix's refs, when a home's listing returned
+    /// it under [`Prefix::refs`] or [`Prefix::notes`]; none for any other
+    /// name.
+    pub fn under(&self, name: &str) -> Option<RemoteRef> {
+        name.strip_prefix(&self.refs())
+            .or_else(|| name.strip_prefix(&self.notes()))
+            .filter(|rest| !rest.is_empty())
+            .map(|_| RemoteRef(name.to_owned()))
+    }
+
     /// `refs/agentfs/<volume>/v<MAJOR>/`: where the prefix's refs live.
     pub fn refs(&self) -> String {
         format!("refs/agentfs/{}/v{MAJOR}/", self.volume)

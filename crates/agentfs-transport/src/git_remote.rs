@@ -283,11 +283,11 @@ fn refspec(push: &RefPush) -> String {
     format!("{}:{}", push.new, push.name.as_str())
 }
 
-fn oid(id: CommitId) -> Oid {
+pub(crate) fn oid(id: CommitId) -> Oid {
     Oid::from_bytes(id.as_bytes()).expect("a commit id is 20 bytes")
 }
 
-fn commit_id(oid: Oid) -> CommitId {
+pub(crate) fn commit_id(oid: Oid) -> CommitId {
     let mut bytes = [0u8; 20];
     bytes.copy_from_slice(oid.as_bytes());
     CommitId::from_bytes(bytes)
@@ -301,7 +301,7 @@ fn on_history(repo: &Repository, new: Oid, old: Oid) -> bool {
 }
 
 /// Whether the remote's `old` value (`None`: absent) lets `push` through.
-fn claim_holds(repo: &Repository, push: &RefPush, old: Option<Oid>) -> bool {
+pub(crate) fn claim_holds(repo: &Repository, push: &RefPush, old: Option<Oid>) -> bool {
     let new = oid(push.new);
     match push.rule {
         Rule::CreateOnly => old.is_none_or(|old| old == new),
@@ -311,7 +311,7 @@ fn claim_holds(repo: &Repository, push: &RefPush, old: Option<Oid>) -> bool {
 
 /// The volume a commit's message names in its [`VOLUME_ID_TRAILER`]: the
 /// last such line.
-fn owner_in(message: &[u8]) -> TipOwner {
+pub(crate) fn owner_in(message: &[u8]) -> TipOwner {
     let message = String::from_utf8_lossy(message);
     message
         .lines()
