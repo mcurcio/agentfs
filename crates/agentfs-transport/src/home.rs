@@ -3,7 +3,8 @@
 //! a server for the `atomic` capability, so each push to a home runs
 //! `git push --atomic --porcelain` with explicit `<commit>:<ref>` refspecs,
 //! each ref leased at the value `git ls-remote` listed in the same attempt
-//! (`--force-with-lease=<ref>:<expected>`, empty for a ref expected absent)
+//! (`--force-with-lease=<ref>:<expected>`, empty for a ref expected absent;
+//! the listing holds the prefix's refs and the published branch)
 //! after its claim is judged against the volume's history as
 //! [`crate::claim`] judges a mirror's: the home applies every update or none,
 //! and a lease that no longer holds lands nothing. A lease is only ever a
@@ -151,7 +152,14 @@ impl HomeRemote {
             .collect())
     }
 
-    /// Every ref under the prefix and its tip, by full name.
+    /// The published branch's full name, when the remote has one.
+    fn published(&self) -> Option<RemoteRef> {
+        self.spec.published.as_ref().map(RemoteRef::published)
+    }
+
+    /// Every ref under the prefix, and the published branch, and its tip,
+    /// by full name. The branch is listed so its lease carries the value
+    /// the home holds.
     fn listed(&self) -> Result<BTreeMap<String, Oid>, RemoteError> {
         if self.stop.cancelled() {
             return Err(RemoteError::Cancelled);
@@ -159,8 +167,19 @@ impl HomeRemote {
         let dir = self.work_dir()?;
         let refs = format!("{}*", self.prefix.refs());
         let notes = format!("{}*", self.prefix.notes());
+        let published = self.published();
         let url = self.spec.push_url.clone();
-        let out = self.run(&dir, &["ls-remote", "--", &url, &refs, &notes])?;
+        let mut args = vec![
+            "ls-remote",
+            "--",
+            url.as_str(),
+            refs.as_str(),
+            notes.as_str(),
+        ];
+        if let Some(branch) = &published {
+            args.push(branch.as_str());
+        }
+        let out = self.run(&dir, &args)?;
         if !out.status.success() {
             return Err(self.stderr_failure(&out));
         }
@@ -172,7 +191,9 @@ impl HomeRemote {
             let Ok(tip) = Oid::from_str(hex) else {
                 continue;
             };
-            if self.prefix.under(name).is_some() {
+            if self.prefix.under(name).is_some()
+                || published.as_ref().is_some_and(|b| b.as_str() == name)
+            {
                 listed.insert(name.to_owned(), tip);
             }
         }
@@ -548,7 +569,13 @@ impl Home for HomeRemote {
             }
         }
         let mut listed = self.listed()?;
-        if listed.is_empty() {
+        let published = self.published();
+        let unmade = |listed: &BTreeMap<String, Oid>| {
+            listed
+                .keys()
+                .all(|name| published.as_ref().is_some_and(|b| b.as_str() == name))
+        };
+        if unmade(&listed) {
             match self.atomic_push(&pushes, &listed)? {
                 Pushed::Applied(_) => return Ok(Created::New(id)),
                 Pushed::NoAtomic => return Err(CreateError::NoAtomic),

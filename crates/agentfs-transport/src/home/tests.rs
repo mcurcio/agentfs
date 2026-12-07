@@ -442,3 +442,108 @@ fn a_shallow_store_fast_forwards_from_its_boundary() {
         )])
     );
 }
+
+/// Option A's lease, where a plain fast-forward would land: another holder
+/// moved a ref to an ancestor of our new value, backward along its history
+/// or forward along ours, or created a ref listed as absent. `git` would
+/// fast-forward each without the lease; with it, nothing lands and every
+/// ref is as the other holder left it.
+#[test]
+fn a_stale_lease_refuses_what_a_fast_forward_would_accept() {
+    let fork_ref = || prefix().carried(CarriedRef::Row(RowRef::Trees(ForkId(1))));
+    for case in ["rewound", "forward along ours", "created"] {
+        let setup = Setup::new();
+        let (root, row) = setup.created();
+        // Commits are made at a fixed time on an empty tree, so the same
+        // parent and message give the same commit in the store and the home.
+        let root1 = commit(&setup.store, Some(root), &save("root 1", 3));
+        let fork1 = commit(&setup.store, None, &save("fork 1", 4));
+        if case == "rewound" {
+            let sent = setup.home().push(&[ff(root_ref(), root1)]).unwrap();
+            assert!(matches!(sent, PushReport::Sent(_)), "{case}");
+        }
+        let home = setup.home();
+        let listed = home.listed().unwrap();
+        let remote = setup.remote();
+        match case {
+            "rewound" => {
+                remote
+                    .reference(root_ref().as_str(), root, true, "t")
+                    .unwrap();
+            }
+            "forward along ours" => {
+                let on = commit(&remote, Some(root), &save("root 1", 3));
+                assert_eq!(on, root1);
+                remote
+                    .reference(root_ref().as_str(), on, true, "t")
+                    .unwrap();
+            }
+            _ => {
+                let on = commit(&remote, None, &save("fork 1", 4));
+                assert_eq!(on, fork1);
+                remote
+                    .reference(fork_ref().as_str(), on, false, "t")
+                    .unwrap();
+            }
+        }
+        let before: Vec<Option<Oid>> = [root_ref(), row_ref(), fork_ref()]
+            .iter()
+            .map(|r| setup.on_home(r))
+            .collect();
+        let root2 = commit(&setup.store, Some(root1), &save("root 2", 5));
+        let row2 = commit(&setup.store, Some(row), &save("row 2", 6));
+        let fork2 = commit(&setup.store, Some(fork1), &save("fork 2", 7));
+        let pushed = home
+            .atomic_push(
+                &[
+                    ff(root_ref(), root2),
+                    ff(row_ref(), row2),
+                    ff(fork_ref(), fork2),
+                ],
+                &listed,
+            )
+            .unwrap();
+        assert!(matches!(pushed, Pushed::Moved), "{case}");
+        let after: Vec<Option<Oid>> = [root_ref(), row_ref(), fork_ref()]
+            .iter()
+            .map(|r| setup.on_home(r))
+            .collect();
+        assert_eq!(after, before, "{case}: nothing landed");
+    }
+}
+
+/// A home whose remote publishes the root as a branch: the branch is listed
+/// with the prefix, so its lease carries the value the home holds and every
+/// later push lands, not only the first.
+#[test]
+fn a_published_branch_is_leased_at_its_listed_value() {
+    use agentfs_contracts::name::PublishedName;
+    let setup = Setup::new();
+    let (root, _) = setup.created();
+    let branch = RemoteRef::published(&PublishedName::parse("main").unwrap());
+    let mut published = spec(setup.home_path.to_str().unwrap());
+    published.published = Some(PublishedName::parse("main").unwrap());
+    let mut home = HomeRemote::bind(
+        Some(&setup.store_path),
+        &setup.dir.path().join("scratch"),
+        &published,
+        prefix(),
+    )
+    .unwrap();
+    let mut parent = root;
+    for n in 0..3u64 {
+        let next = commit(&setup.store, Some(parent), &save("root", 10 + n));
+        let report = home
+            .push(&[ff(root_ref(), next), ff(branch.clone(), next)])
+            .unwrap();
+        assert!(
+            matches!(report, PushReport::Sent(_)),
+            "push {n}: {report:?}"
+        );
+        assert_eq!(setup.on_home(&root_ref()), Some(next), "push {n}");
+        assert_eq!(setup.on_home(&branch), Some(next), "push {n}");
+        parent = next;
+    }
+    // The branch is not under the prefix: it is not one of the volume's refs.
+    assert!(home.list().unwrap().iter().all(|(r, _)| *r != branch));
+}
