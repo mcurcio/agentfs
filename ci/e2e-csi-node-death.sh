@@ -85,7 +85,10 @@ esac
 REMOTE=$GIT_SERVER_REPOS/history.git
 W=$(mktemp -d "${RUNNER_TEMP:-/tmp}/e2e-node-death.XXXXXX")
 # Whatever happens, A's kubelet runs again for the diagnosis and clean-up.
-on_exit "docker exec $NODE_A systemctl start kubelet >/dev/null 2>&1; docker exec $NODE_A sh -c 'kill -CONT \$(cat /tmp/ticker.pid 2>/dev/null) 2>/dev/null'; true"
+# Each command is `|| true`: the trap runs under `set -e`, and by a passed
+# run's end P1's ticker is gone, so its `kill -CONT` fails, which would
+# turn the script's exit status 0 into 1.
+on_exit "docker exec $NODE_A systemctl start kubelet >/dev/null 2>&1 || true; docker exec $NODE_A sh -c 'kill -CONT \$(cat /tmp/ticker.pid 2>/dev/null) 2>/dev/null' || true"
 
 plugin_on() { # node
   kd get pod -l "$PLUGIN_LABEL" --field-selector "spec.nodeName=$1" -o go-template \
