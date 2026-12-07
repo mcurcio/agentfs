@@ -54,8 +54,11 @@ step "git init and $COMMITS commits in the view, git gc after commit $GC_AT"
   for n in $(seq 1 "$COMMITS"); do
     echo "$n" >"$view/r/file"
     git -C "$view/r" add file
-    git -C "$view/r" commit -q -m "c$n"
-    git -C "$view/r" rev-parse HEAD >>"$work/loop"
+    git -C "$view/r" commit -q -m "c$n" || exit 0
+    # Only a resolved id is written down: on the killed mount `rev-parse`
+    # fails, and without --verify it prints its argument, `HEAD`, first.
+    id=$(git -C "$view/r" rev-parse --verify -q HEAD) || exit 0
+    echo "$id" >>"$work/loop"
     [ "$n" != "$GC_AT" ] || git -C "$view/r" gc -q
     echo "$n" >"$view/progress"
   done
