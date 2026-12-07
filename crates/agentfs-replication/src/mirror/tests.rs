@@ -536,3 +536,25 @@ fn settled_counts_saves() {
     assert!(m.settled(BuiltPoint(2)));
     assert!(!m.settled(BuiltPoint(3)));
 }
+
+/// A settling stop attempts until the remote is settled through its point:
+/// a holder is attempted again, as `finish` would not, and a settled point
+/// is not.
+#[test]
+fn a_settling_stop_attempts_until_settled() {
+    let (mut m, fake) = mirror(None);
+    fake.0.borrow_mut().owners = vec![(commit(50), TipOwner::Volume(volume_id(2)))];
+    fake.answer(Ok(PushReport::Stopped(vec![(root_ref(), commit(50))])));
+    m.offer(&carried(1, 1), Woke::Built);
+    assert!(m.finish(&carried(1, 1)).is_none(), "finish skips a holder");
+    assert!(!m.settled(BuiltPoint(1)));
+    fake.answer(Ok(PushReport::Stopped(vec![(root_ref(), commit(50))])));
+    let again = m.settle(&carried(1, 1)).expect("attempted again");
+    assert!(matches!(again.settled.outcome, Outcome::HeldBy { .. }));
+    // The holder gone: the next attempt pushes and settles.
+    let pushed = m.settle(&carried(1, 1)).expect("attempted again");
+    assert!(settles(&pushed.settled.outcome), "{:?}", pushed.settled);
+    assert!(m.settled(BuiltPoint(1)));
+    assert!(m.settle(&carried(1, 1)).is_none(), "settled: nothing to do");
+    assert_eq!(fake.pushes().len(), 3);
+}

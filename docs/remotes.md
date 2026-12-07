@@ -286,16 +286,21 @@ mirror:
 - **One atomic push per attempt.** The home runs the `git` program, `git push
   --atomic --porcelain`, with explicit refspecs and no force: every carried
   ref of the volume (root, `rows/*`, `collisions/*`, the verify notes) in one
-  push, each leased with `--force-with-lease=<ref>:<value>` at the value the
-  home listed in the same attempt, after the attempt's own claim on it held.
+  push, with the published branch where the remote sets `agentfsRootBranch`,
+  each leased with `--force-with-lease=<ref>:<value>` at the value the
+  home listed in the same attempt (absent: expected absent), after the
+  attempt's own claim on it held.
   The home applies all of them or none: a ref another writer moved since the
   listing refuses the whole push, and the next attempt judges it again
   ([A diverged ref](#a-diverged-ref)). libgit2, which the mirrors use, never
   asks for `atomic` ([architecture](architecture.md#technology-choices)).
 - **The create** pushes the Root commit and rows with every ref expected
-  absent. A prefix that already holds a volume of the same name is adopted
-  (`home adopted <id>`) and nothing is sent; one holding another volume's
-  root refuses the create.
+  absent. A prefix whose root a volume wrote is adopted (`home adopted
+  <id>`, that volume's id) and nothing is sent: a retried create cannot know
+  the id its first try made, so a prefix is the volume of that name,
+  whichever id it holds. Give each volume a name of its own on a home (the
+  class's `{pvName}`). A prefix whose root no volume wrote refuses the
+  create.
 - **A home must advertise `atomic`.** `git receive-pack` does unless
   `receive.advertiseAtomic` is false; a home that does not is refused at
   create, and one that stops advertising it fails every push. SSH homes are
@@ -307,8 +312,12 @@ mirror:
 - **The stop settles.** A host stopped with no view pushes to its home until
   the home holds every recorded change, with no deadline, printing `tree
   PushNotSettled: <home>: ...` before each retry, then `final push: <home>:
-  settled: the home holds every recorded change`. `--push-grace` bounds only
-  the mirrors.
+  settled: the home holds every recorded change`. A failure, a hook's
+  refusal or another volume holding the prefix's root is retried alike. A
+  stop that ends without the home settled (history stopped before the
+  stop's values were read) prints `final push: <home>: not settled: ...`
+  and exits non-zero, so the cache is kept and the CSI driver stops it
+  again. `--push-grace` bounds only the mirrors.
 
 ### The log lines
 

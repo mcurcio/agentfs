@@ -135,7 +135,33 @@ decision is the mirror's. What it does on a remote is in
 | `wait()` | What the driver waits for next: `Wait::Built { after }`, a built point past the last offered, or `Wait::Retry { at_most }` after a failure |
 | `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root or collision refs changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
 | `finish(&carried)` | The stop's last attempt, never retried; none when the last attempt carried the same values and either pushed with nothing diverged or refused, or found the prefix held by another volume |
+| `settle(&carried)` | A settling stop's attempt: one attempt unless `settled(carried.at)`. Unlike `finish`, a last `HeldBy` is attempted again, because it does not settle |
+| `settled(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
 | `last()`, `seen()`, `remote()` | The last `PushSettled`, the last built point offered, the remote's name |
+
+A remote-backed volume's home ([remotes](../remotes.md#homes)) is a mirror
+whose port is also Replication's `Home`: `create(&carried, id)` makes the
+volume there with every ref expected absent (`Created::New`, or
+`Created::Adopted(id)` for a prefix a volume already wrote), and
+`fetch_tips(into)` fetches the carried refs at depth 1 into a bare
+repository and answers `HomeSeen::NoPrefix` or `HomeSeen::Tips(HomeTips)`:
+the root, the owner its root names, the volume row, every carried tip, the
+root values saved over, and the `Floors` a laid-out journal starts past
+(`Floors::next_record()`, one past the highest of the four).
+
+Volume decides each start of a remote-backed volume:
+`agentfs_volume::start::decide_start(id, &start_for, cache, home)` is pure.
+`start_for` is `StartFor::Pod(pod)` or `StartFor::Leaving` (a planned stop
+started again to push); `cache` is the node's `CacheFacts` (its id, state,
+the pod uid it was staged for and the volume row it was staged at), none
+for no cache; `home` is `HomeRead::NotAsked`, `Unreachable` or
+`Seen(&HomeSeen)`. It answers `StartStep::AskHome` (fetch the tips and ask
+again) or `StartStep::Decided(StartDecision)`: `ServeCache` (the cache
+staged for this pod, or a leaving start), `LayOut { at }` (no cache),
+`PushTailThenServe` and `SaveTailThenLayOut` (a cache of another pod; not
+built), or `Wait(StartBlocked)`: `Unreachable`, `Lost`, `OtherVolume`,
+`Diverged` or `NoCache`. `Volume::stage_for(at, pod, by)` stages for a
+workload pod: its `VolumeStaged` names the pod.
 
 The shared kernel's values say where every ref goes. `Prefix::of(&name)`
 gives `refs/agentfs/<volume>/v<MAJOR>/` and the notes prefix: `carried`,

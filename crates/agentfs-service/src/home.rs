@@ -231,9 +231,20 @@ impl Domains {
     /// ends only once the home holds every recorded change (the owner's
     /// requirement, 2026-12-07). The other mirrors get their last attempt
     /// within `grace`, as at [`Domains::stop_mirrors`]. Prints `final push:`
-    /// lines, the home's once it settles. Idempotent.
-    pub fn stop_settled(&mut self, grace: Duration) -> Vec<MirrorStatus> {
+    /// lines: the home's `settled` only once it is. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::HomeNotSettled`] when the stop ended without the
+    /// home settled (history stopped before the stop's values were read):
+    /// the caller keeps the cache and stops again.
+    pub fn stop_settled(&mut self, grace: Duration) -> Result<Vec<MirrorStatus>, ServiceError> {
         self.takes.stop(true);
-        self.mirrors.stop(grace, true, true)
+        let statuses = self.mirrors.stop(grace, true, true);
+        if self.mirrors.home_settled() {
+            Ok(statuses)
+        } else {
+            Err(ServiceError::HomeNotSettled)
+        }
     }
 }

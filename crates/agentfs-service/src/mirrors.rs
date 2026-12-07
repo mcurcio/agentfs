@@ -78,6 +78,9 @@ struct State {
     settle: bool,
     /// What the last attempt did: `Some(None)` when it was not needed.
     finished: Option<Option<Outcome>>,
+    /// The settling stop's home holds every record built through the
+    /// stop's point (`Mirror::settled`).
+    settled: bool,
     /// The thread has ended.
     done: bool,
 }
@@ -116,6 +119,9 @@ pub(crate) struct Mirrors {
     running: Vec<Running>,
     /// The stop ran: a second one answers the statuses.
     stopped: bool,
+    /// The schedule a settling stop retries a failed read of the built
+    /// values on.
+    retry: Option<RetrySchedule>,
 }
 
 impl Mirrors {
@@ -130,7 +136,10 @@ impl Mirrors {
         retry: RetrySchedule,
         home: Option<&RemoteName>,
     ) -> Result<Self, ServiceError> {
-        let mut mirrors = Self::default();
+        let mut mirrors = Self {
+            retry: Some(retry),
+            ..Self::default()
+        };
         let scratch = state.join("replication");
         for spec in remotes {
             let source = Arc::new(BuiltRefs::new(recording));
@@ -291,12 +300,17 @@ impl Mirrors {
             return self.statuses();
         }
         let settles = |running: &Running| settle_home && running.home;
-        let last_attempt = if grace.is_zero() && !self.running.iter().any(settles) {
+        let settling = self.running.iter().any(settles);
+        let last_attempt = if grace.is_zero() && !settling {
             None
         } else {
-            self.running
-                .first()
-                .and_then(|first| first.source.built_all().ok())
+            self.running.first().and_then(|first| {
+                if settling {
+                    built_for_settling(first, self.retry)
+                } else {
+                    first.source.built_all().ok()
+                }
+            })
         };
         let deadline = Instant::now() + grace;
         for running in &self.running {
@@ -359,15 +373,30 @@ impl Mirrors {
         }
         if report {
             for (running, end) in self.running.iter().zip(ends) {
-                let line = if settles(running) {
+                let state = running.shared.lock();
+                let line = if settles(running) && state.settled {
                     "settled: the home holds every recorded change".to_owned()
+                } else if settles(running) {
+                    format!(
+                        "not settled: the home does not hold every recorded change ({})",
+                        describe(&state, end, Duration::MAX)
+                    )
                 } else {
-                    describe(&running.shared.lock(), end, grace)
+                    describe(&state, end, grace)
                 };
                 println!("final push: {}: {line}", running.remote);
             }
         }
         self.statuses()
+    }
+
+    /// Whether the stop settled the home: true with no home, or when its
+    /// last attempt left it settled through the stop's point.
+    pub(crate) fn home_settled(&self) -> bool {
+        self.running
+            .iter()
+            .filter(|running| running.home)
+            .all(|running| running.shared.lock().settled)
     }
 
     /// The stop with no last attempt and no report, waiting only for a
@@ -410,6 +439,29 @@ pub fn credentials_under(remotes: &[RemoteSpec], at: &Path) -> Option<Credential
                 })
         })
     })
+}
+
+/// The built values for a settling stop: a failed read is retried on
+/// `retry` (default: `RetrySchedule::DEFAULT`), with no deadline, as the
+/// home's attempts are; none only once history has stopped.
+fn built_for_settling(first: &Running, retry: Option<RetrySchedule>) -> Option<Carried> {
+    let retry = retry.unwrap_or(RetrySchedule::DEFAULT);
+    let mut failures = 0u32;
+    loop {
+        match first.source.built_all() {
+            Ok(carried) => return Some(carried),
+            Err(StoreError::Stopped) => return None,
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                let delay = retry.delay(failures);
+                eprintln!(
+                    "tree PushNotSettled: the built values not read at the stop: {e}; read \
+                     again in {delay:?}"
+                );
+                std::thread::sleep(delay);
+            }
+        }
+    }
 }
 
 /// How a mirror's thread ended at the stop.
@@ -604,9 +656,9 @@ impl<R: Remote> Driver<R> {
     }
 
     /// The stop's last attempt, once the source is cancelled. A home that
-    /// settles is attempted again on the mirror's schedule until it holds
-    /// the stop's point: a failed or refused attempt is retried, with no
-    /// deadline.
+    /// settles is attempted on the mirror's schedule until it is settled
+    /// through the stop's point (`Mirror::settle`, `Mirror::settled`): a
+    /// failed, refused or held attempt is retried, with no deadline.
     fn last_attempt(&mut self) {
         let (carried, settle) = {
             let mut state = self.shared.lock();
@@ -619,12 +671,19 @@ impl<R: Remote> Driver<R> {
         let mut failures = 0u32;
         loop {
             self.stop.begin_attempt();
-            let offered = self.mirror.finish(&carried);
+            let offered = if settle {
+                self.mirror.settle(&carried)
+            } else {
+                self.mirror.finish(&carried)
+            };
             let outcome = offered.as_ref().map(|o| o.settled.outcome.clone());
-            let attempted = offered.is_some();
             self.end(offered.as_ref());
-            self.shared.update(|state| state.finished = Some(outcome));
-            if !settle || !attempted || self.mirror.settled(carried.at) {
+            let settled = settle && self.mirror.settled(carried.at);
+            self.shared.update(|state| {
+                state.finished = Some(outcome);
+                state.settled = settled;
+            });
+            if !settle || settled {
                 return;
             }
             failures = failures.saturating_add(1);

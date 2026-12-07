@@ -1224,3 +1224,170 @@ fn only_the_volumes_own_locks_are_removed() {
         assert!(lock.exists(), "{lock:?} is not this volume's");
     }
 }
+
+/// A remote-backed volume made on `home` (a bare repository) and started
+/// from it on a fresh state area under `root`, staged for a pod, retried on
+/// [`QUICK`]: the volume and its staged domains.
+fn on_home(root: &Path, home: &Path) -> (Volume, Staged) {
+    use agentfs_contracts::name::{Label, RemoteName};
+    use agentfs_contracts::replication::Created;
+    use agentfs_contracts::volume::StartFor;
+    use agentfs_service::{HomeStart, init_on_home};
+    let include = root.join("home.conf");
+    std::fs::write(
+        &include,
+        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
+    )
+    .unwrap();
+    let name = RemoteName::parse("home").unwrap();
+    let spec = VolumeSpec {
+        name: VolumeName::parse("vol-h").unwrap(),
+        start: StartPoint::Empty,
+        root_owner: None,
+    };
+    let made = root.join("made");
+    let Created::New(id) = init_on_home(
+        &made,
+        spec,
+        &launcher(),
+        std::slice::from_ref(&include),
+        &name,
+    )
+    .unwrap() else {
+        panic!("not created");
+    };
+    std::fs::remove_dir_all(&made).unwrap();
+    let settings_at = root.join("settings");
+    std::fs::create_dir_all(&settings_at).unwrap();
+    agentfs_engine::operator_settings::write_includes(&settings_at, std::slice::from_ref(&include))
+        .unwrap();
+    let settings = OperatorSettings::read(&settings_at).unwrap();
+    let state = root.join("cache");
+    let start = HomeStart {
+        name: VolumeName::parse("vol-h").unwrap(),
+        id,
+        home: name,
+        start_for: StartFor::Pod(PodContext {
+            pod_uid: Some(Label::parse("uid-1").unwrap()),
+            ..PodContext::default()
+        }),
+        includes: vec![include.clone()],
+        exclude: None,
+        attributes: None,
+        fetched: root.join("cache.fetch"),
+    };
+    let domains =
+        Domains::start_from_home(&state, launcher().with_retry(QUICK), &settings, &start).unwrap();
+    let (_heard, took) = mpsc::channel();
+    let volume = Volume {
+        name: "vol-h".to_owned(),
+        state,
+        include,
+        id,
+    };
+    let staged = Staged {
+        domains,
+        sessions: BTreeMap::new(),
+        took,
+    };
+    (volume, staged)
+}
+
+/// What unblocks a home a test blocked, run on another thread.
+type Unblock = Box<dyn FnOnce(&Path) + Send>;
+
+/// The owner's requirement (2026-12-07): a planned stop waits until the
+/// home holds everything. `block` stops the home from taking the volume's
+/// push and answers what lets the next attempt land, which runs two seconds
+/// into the stop: the stop must not return before it. Answers what the
+/// stop returned.
+fn a_settling_stop_waits(
+    block: impl FnOnce(&Path) -> Unblock,
+) -> Result<Vec<MirrorStatus>, agentfs_service::ServiceError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let (volume, mut staged) = on_home(dir.path(), &home);
+    staged.save("a.txt", b"last\n");
+    staged.unstage();
+    let unblock = block(&home);
+    let unblocked = Arc::new(AtomicBool::new(false));
+    let opener = {
+        let (home, unblocked) = (home.clone(), Arc::clone(&unblocked));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            unblocked.store(true, Ordering::SeqCst);
+            unblock(&home);
+        })
+    };
+    let started = Instant::now();
+    let result = staged.domains.stop_settled(Duration::from_millis(100));
+    assert!(
+        unblocked.load(Ordering::SeqCst),
+        "the stop returned after {:?}, while the home could not take the volume's changes: \
+         {result:?}",
+        started.elapsed()
+    );
+    opener.join().unwrap();
+    drop(staged);
+    let store = refs(&volume.store());
+    let on_home = refs(&home);
+    assert_eq!(
+        on_home[&prefixed("vol-h", "root")],
+        store["refs/heads/root"]
+    );
+    assert_eq!(
+        on_home[&prefixed("vol-h", "rows/volume")],
+        store["refs/agentfs/volume"],
+        "the release's row on the home"
+    );
+    result
+}
+
+/// A home whose hook refuses every push until a marker exists: the stop
+/// pushes again on its schedule until one lands.
+#[test]
+fn a_settling_stop_waits_for_a_refusing_home() {
+    let statuses = a_settling_stop_waits(|home| {
+        let hook = home.join("hooks/pre-receive");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let marker = home.join("open");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntest -e '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        Box::new(|home| std::fs::write(home.join("open"), b"").unwrap())
+    })
+    .unwrap();
+    assert!(
+        agentfs_replication::settles(&statuses[0].last.as_ref().unwrap().outcome),
+        "{statuses:?}"
+    );
+}
+
+/// A home whose root another volume holds: the stop's attempts end
+/// `HeldBy`, which is not settled, so the stop goes on until the root is
+/// the volume's again.
+#[test]
+fn a_settling_stop_waits_while_another_volume_holds_the_root() {
+    let statuses = a_settling_stop_waits(|home| {
+        let root = prefixed("vol-h", "root");
+        let held = git(home, &["rev-parse", &root]);
+        let other = outside_commit(
+            home,
+            "another volume's root\n\nAgentfs-Volume-Id: 00000000-0000-0000-0000-000000000009",
+        );
+        git(home, &["update-ref", &root, &other]);
+        Box::new(move |home| {
+            git(home, &["update-ref", &root, &held]);
+        })
+    })
+    .unwrap();
+    assert!(
+        agentfs_replication::settles(&statuses[0].last.as_ref().unwrap().outcome),
+        "{statuses:?}"
+    );
+}

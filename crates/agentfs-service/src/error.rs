@@ -58,4 +58,9 @@ pub enum ServiceError {
     /// A start decision a later slice builds.
     #[error("the start decided {0:?}, which is not built")]
     StartNotBuilt(StartDecision),
+    /// [`crate::Domains::stop_settled`]: the stop ended (history stopped
+    /// before its values were read) without the home holding every
+    /// recorded change; the node's cache must be kept.
+    #[error("the stop ended before the home held every recorded change; keep the cache")]
+    HomeNotSettled,
 }

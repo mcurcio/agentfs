@@ -164,6 +164,15 @@ impl<R: Remote> Mirror<R> {
         (!(same && settled)).then(|| self.attempt(carried))
     }
 
+    /// A settling stop's attempt at `carried`: one attempt unless the
+    /// remote is [`Mirror::settled`] through `carried.at`. Unlike
+    /// [`Mirror::finish`], a last `HeldBy` is attempted again: it does not
+    /// settle.
+    pub fn settle(&mut self, carried: &Carried) -> Option<Offered> {
+        self.seen = Some(carried.at);
+        (!self.settled(carried.at)).then(|| self.attempt(carried))
+    }
+
     /// One attempt at `carried`, recorded as the last.
     fn attempt(&mut self, carried: &Carried) -> Offered {
         let outcome = match self.judge(carried) {

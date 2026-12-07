@@ -417,10 +417,14 @@ impl<T> Serving<T> {
         } = self;
         let waited = host.wait().context("serving tree views");
         if settle_home {
-            domains.stop_settled(push_grace);
-        } else {
-            domains.stop_mirrors(push_grace);
+            // A stop that ended unsettled exits non-zero: the launcher keeps
+            // the cache and stops it again.
+            let settled = domains
+                .stop_settled(push_grace)
+                .context("the stop's push to the home");
+            return waited.and(settled.map(drop));
         }
+        domains.stop_mirrors(push_grace);
         waited
     }
 }

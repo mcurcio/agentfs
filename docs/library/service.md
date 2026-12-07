@@ -261,6 +261,25 @@ writer is attached or rebound), `service.integrate_applied` (after its
 Apply is recorded) and `service.patch_integrated` (after a patch's
 integration returns, before its verdict is recorded).
 
+**A remote-backed volume** ([remotes](../remotes.md#homes)).
+`init_on_home(state, spec, launcher, includes, home)` makes the volume as
+`init` does, then on its home (`Home::create`), answering `Created`; the
+caller removes `state`, because the home is the create's record.
+`home_spec(settings, home)` finds the home among the mirrored remotes.
+`Domains::start_from_home(state, launcher, settings, &HomeStart)` starts
+it: the node's cache inspected, Volume's `decide_start` asked, the home's
+tips fetched into `HomeStart::fetched` when it asks, then the cache served
+or laid out at the home's root (the engine's `Cache::lay_out`) and staged
+for the pod. `HomeStart` holds the volume's name and id, the home, the
+`StartFor`, the settings files and rule files a laid-out cache installs,
+and the fetch directory. The home's mirror pushes with the transport's
+`HomeRemote`; the other remotes stay mirrors. `stop_settled(grace)` is the
+stop: the home attempted on its schedule (`Mirror::settle`) until it is
+settled through the last point built, with no deadline, failures, refusals
+and holders alike; the other mirrors as at `stop_mirrors`. It answers
+`Err(ServiceError::HomeNotSettled)` when it ended without the home
+settled, and the caller keeps the cache.
+
 ## Errors
 
 `ServiceError` holds what the caller decides on:
@@ -274,6 +293,13 @@ integration returns, before its verdict is recorded).
 - `Fork`: `end_fork`'s refusal, such as `TreeError::KeyUnknown`.
 - `MirrorThread`: a mirror's thread could not be started.
 - `TakeThread`: the take worker's thread could not be started.
+- `NoHome`, `HomeBind` and `HomeCreate`: a remote-backed volume's home is
+  no mirrored remote, cannot be bound (`HomeBindError`), or refused the
+  create (`CreateError`, `NoAtomic` among them).
+- `StartWaits(StartBlocked)`: the start serves and writes nothing yet;
+  `StartNotBuilt(StartDecision)`: a decision a later slice builds.
+- `HomeNotSettled`: `stop_settled` ended without the home holding every
+  recorded change.
 
 `bind`, `fork` and `end_keyed` answer their domain's error. `integrate`
 and `finish_integrations` answer `IntegrateError` (`NotOnLine`,
