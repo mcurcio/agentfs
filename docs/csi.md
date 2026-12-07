@@ -610,8 +610,13 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   and the host killed and its cache served again, staged once).
 - **Remote-backed volumes, below kind:** the supervisor's tests (a `leaving`
   unpublish answered `Aborted` until a host exits 0, a host that stops short
-  started again with `--leaving`, a plugin restart resuming a leaving, the
-  create in a scratch state area); `agentfs host --home` against a local bare
+  started again with `--leaving`, a plugin restart resuming a leaving or
+  letting a view whose target is gone leave, exit 69 answered `UNAVAILABLE`,
+  the create in a scratch state area); the gRPC tests (any mode but
+  ReadWriteOncePod refused, the id in the context and no topology, a fork
+  of a remote-backed claim refused); the service's settling stop against a
+  home that refuses pushes, and one whose root another volume holds
+  (`crates/agentfs-service/tests/mirrors.rs`); `agentfs host --home` against a local bare
   home (`crates/agentfs-cli/tests/launcher_host.rs`: created then adopted, a
   cache laid out on one node and another, a killed host serving its cache
   staged once, an empty home waiting with nothing written); the atomic push
@@ -747,7 +752,11 @@ next NodeUnpublish answers OK. Until then the old pod stays `Terminating`,
 and ReadWriteOncePod keeps the new pod off the claim: a drain ends only
 once the home holds everything. A host that stops short is started again
 with `--leaving` after a backoff, and a restarted plugin resumes every
-`leaving` record the same way.
+`leaving` record the same way. The record is marked `leaving` before the
+target is removed, and a restarted plugin that finds a remote-backed view
+whose target is gone lets it leave the same way, never drops it: a cache
+is removed only once its host exits 0, and a host whose stop ended without
+the home settled exits non-zero.
 
 **Deleting a claim** removes nothing: the volume stays on its home. The
 admission policy admits this driver's PVs with no node affinity when they

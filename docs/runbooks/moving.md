@@ -129,6 +129,15 @@ here applies to it. A drain that does not end is a home that does not take
 the pushes: read the old node's plugin log for `tree PushNotSettled` and
 `tree PushFailed` lines ([stuck pushes](stuck-pushes.md)).
 
+**A lay-out cut short.** If the node plugin or the host dies after a new
+node's cache was laid out from the home but before it was staged for the pod
+(the host's log has `tree CacheLaidOut` and no publish followed), every later
+start of that pod on the node fails with `the start decided
+SaveTailThenLayOut, which is not built`. The cache holds nothing the home
+lacks: it was just laid out from it. Delete the claim's
+`<base>/<volume>/state` directory on that node (not the whole volume
+directory) and let the kubelet retry; the next start lays it out again.
+
 **A node-homed volume does not move.** It never leaves its node, and a class
 with `startFrom` is refused (`startFrom is not built on tree volumes`).
 Draining or losing the node leaves its pods `Pending`. To move to a

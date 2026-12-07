@@ -159,7 +159,8 @@ host on the node. Three locks order its calls, each named for what it orders:
   tried again), then opens every recorded view of the volume whose target is
   still there, stacked over a stale mount a crashed host left, and sends
   `reconcile`. Only then do other calls see the host. A recorded view whose
-  target is gone is dropped.
+  target is gone is dropped, unless its claim is remote-backed: then it is
+  marked `leaving` and leaves as a planned stop does.
 - **Publish** allows one pod per claim: a claim published at another target is
   `FAILED_PRECONDITION` (`several pods on one volume are not built`), at the
   same target with another read-only flag `ALREADY_EXISTS`, at the same target

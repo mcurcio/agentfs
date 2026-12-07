@@ -50,8 +50,10 @@
 //!   recorded change and exits 0, then removes the record and the volume
 //!   directory. A host that stops short is started again after a backoff.
 //! - **Reconcile**, at plugin start, drops the records whose target is
-//!   gone, starts a host per volume that still has views, resumes every
-//!   leaving, and names the recording-format volumes it never serves.
+//!   gone (a remote-backed claim's is marked leaving instead: its cache may
+//!   hold what its home lacks), starts a host per volume that still has
+//!   views, resumes every leaving, and names the recording-format volumes
+//!   it never serves.
 //!
 //! Locks, each named for what it orders:
 //!
@@ -1187,13 +1189,7 @@ impl Supervisor {
             self.start_leaving(&record.volume);
             return Err(still_leaving(handle));
         }
-        let remote = matches!(
-            records::load_claim(self.layout(), &record.volume)?,
-            Some(ClaimRecord {
-                claim: ClaimKind::Remote { .. },
-                ..
-            })
-        );
+        let remote = self.is_remote(&record.volume)?;
         let volume = record.volume.clone();
         loop {
             let tried = self.host_of(&volume);
@@ -1224,8 +1220,10 @@ impl Supervisor {
             }
             if remote {
                 // The planned stop: the record stays, leaving, until the
-                // home holds every change the cache recorded.
-                remove_target(target)?;
+                // home holds every change the cache recorded. It is marked
+                // before the target goes: a crash between the two leaves a
+                // leaving record, never a dropped one (a leaving record's
+                // target goes once the leaving ends).
                 records::store_published(
                     self.layout(),
                     &PublishedRecord {
@@ -1233,6 +1231,7 @@ impl Supervisor {
                         ..record
                     },
                 )?;
+                remove_target(target)?;
                 eprintln!(
                     "closed the view of volume {handle} at {}; its host pushes to its home \
                      until the home holds every recorded change",
@@ -1248,6 +1247,17 @@ impl Supervisor {
             self.stop_if_idle(&volume).await;
             return Ok(());
         }
+    }
+
+    /// Whether `volume`'s claim record names a remote-backed claim.
+    fn is_remote(&self, volume: &str) -> Result<bool, Error> {
+        Ok(matches!(
+            records::load_claim(self.layout(), volume)?,
+            Some(ClaimRecord {
+                claim: ClaimKind::Remote { .. },
+                ..
+            })
+        ))
     }
 
     /// Starts `volume`'s leaving unless it runs: [`Supervisor::finish_leaving`] as a
@@ -1456,7 +1466,8 @@ impl Supervisor {
         }
     }
 
-    /// At plugin start: records whose target is gone dropped, one host per
+    /// At plugin start: records whose target is gone dropped (a
+    /// remote-backed claim's marked leaving and left to leave), one host per
     /// volume that still has views, unreadable records and recording-format
     /// volumes named and left alone.
     pub async fn reconcile(self: &Arc<Self>) -> ReconcileReport {
@@ -1485,6 +1496,38 @@ impl Supervisor {
                 continue;
             }
             let _start = self.lock_start(&record.volume).await;
+            let remote = match self.is_remote(&record.volume) {
+                Ok(remote) => remote,
+                Err(e) => {
+                    // Its kind unknown: the record is kept, for a later start.
+                    eprintln!("volume {}: {e}; its view's record is kept", record.handle);
+                    continue;
+                }
+            };
+            if remote {
+                // A remote-backed claim's view whose target is gone: its
+                // cache may hold changes its home lacks, so the view
+                // leaves as a planned stop does, never dropped.
+                eprintln!(
+                    "volume {}: the view at {} is gone; it leaves: its host pushes until its \
+                     home holds every recorded change",
+                    record.handle,
+                    record.target.display()
+                );
+                let volume = record.volume.clone();
+                if let Err(e) = records::store_published(
+                    &layout,
+                    &PublishedRecord {
+                        leaving: true,
+                        ..record
+                    },
+                ) {
+                    eprintln!("{e}");
+                }
+                drop(_start);
+                self.start_leaving(&volume);
+                continue;
+            }
             eprintln!(
                 "volume {}: dropped the view at {}: its target is gone",
                 record.handle,

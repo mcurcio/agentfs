@@ -58,6 +58,9 @@ struct World {
     /// How many of the next hosts exit 75 before their hello, as a host
     /// does while another process holds the volume's lease.
     busy_starts: usize,
+    /// The next host exits with this code before its hello, as a host
+    /// whose start fails does (69: its start waits for its home).
+    start_exit: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -181,7 +184,11 @@ impl Launcher for Fake {
         let (kill, mut killed) = oneshot::channel();
         let (eof_exit, hello_v, refuse, busy) = {
             let mut world = self.world.lock().unwrap();
-            let busy = world.busy_starts > 0;
+            let busy = if world.busy_starts > 0 {
+                Some(75)
+            } else {
+                world.start_exit.take()
+            };
             world.busy_starts = world.busy_starts.saturating_sub(1);
             let refuse = if world.hosts.is_empty() {
                 None
@@ -202,10 +209,11 @@ impl Launcher for Fake {
             )
         };
         Self::event(&self.log, format!("spawn host {volume}"));
-        if busy {
-            // No hello: its stream ends, and it exits 75.
+        if let Some(code) = busy {
+            // No hello: its stream ends, and it exits 75 (busy) or the
+            // start's code.
             drop(theirs);
-            exit_tx.send(Some(Exit::Code(75))).unwrap();
+            exit_tx.send(Some(Exit::Code(code))).unwrap();
             return Ok(Spawned {
                 pid: 2,
                 exited,
@@ -1374,4 +1382,70 @@ async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
     );
     assert!(!state.exists(), "the scratch state area is removed");
     assert!(!n.layout.volume_dir("v").exists());
+}
+
+/// A plugin that died between a remote-backed view's close and its leaving
+/// mark: the record is not leaving and its target is gone. Reconcile does
+/// not drop it: the view leaves, its host started with `--leaving`, and the
+/// record and cache go only once the host exits 0.
+#[tokio::test(start_paused = true)]
+async fn reconcile_lets_a_remote_backed_view_whose_target_is_gone_leave() {
+    let n = Node::new();
+    n.remote("v");
+    let gone = n.dir.path().join("pods/gone/mount");
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: "v".into(),
+            volume: "v".into(),
+            tree: TreeRef::Root,
+            target: gone.clone(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(&gone))).unwrap(),
+            leaving: false,
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(n.layout.state("v")).unwrap();
+    n.fake.world.lock().unwrap().eof_exit = None;
+    let report = n.sup.reconcile().await;
+    assert_eq!(report.dropped, 0, "a remote-backed view is never dropped");
+    n.fake.until("eof host v", 1).await;
+    assert_eq!(
+        n.spec(0)
+            .args
+            .last()
+            .map(|a| a.to_string_lossy().into_owned())
+            .as_deref(),
+        Some("--leaving")
+    );
+    let (records, _) = records::load_published(&n.layout);
+    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
+    assert!(
+        n.layout.state("v").exists(),
+        "the cache is kept until it settles"
+    );
+    n.fake.exit(0, Exit::Code(0));
+    settle().await;
+    assert!(records::load_published(&n.layout).0.is_empty());
+    assert!(!n.layout.volume_dir("v").exists());
+}
+
+/// A remote-backed volume's host that exits 69 (its start waits: the home
+/// unreachable, lost or diverged) is answered UNAVAILABLE, so the kubelet
+/// retries.
+#[tokio::test(start_paused = true)]
+async fn a_host_whose_start_waits_is_unavailable() {
+    let n = Node::new();
+    n.remote("v");
+    n.fake.world.lock().unwrap().start_exit = Some(69);
+    let a = n.target("a");
+    let published = n.sup.publish(n.view("v", "v", &a)).await;
+    assert!(
+        matches!(&published, Err(Error::Unavailable(m)) if m.contains("waits for its home")),
+        "{published:?}"
+    );
+    assert!(records::load_published(&n.layout).0.is_empty());
 }

@@ -45,6 +45,12 @@ struct Driver {
 
 impl Driver {
     async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    /// The driver whose `agentfs` is `script` (a shell script written in
+    /// its directory), else `/bin/false`.
+    async fn start_with(script: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout {
             base: dir.path().join("base"),
@@ -55,10 +61,18 @@ impl Driver {
         fs::write(layout.profiles.join("p.config"), "").unwrap();
         let socket = dir.path().join("csi.sock");
         let (stop, stopped) = oneshot::channel::<()>();
-        // These tests never get as far as a child that must succeed.
-        let launcher = Arc::new(AgentfsLauncher {
-            bin: "/bin/false".into(),
-        });
+        // Most tests never get as far as a child that must succeed.
+        let bin = match script {
+            Some(script) => {
+                let bin = dir.path().join("agentfs");
+                fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                    .unwrap();
+                bin
+            }
+            None => "/bin/false".into(),
+        };
+        let launcher = Arc::new(AgentfsLauncher { bin });
         let supervisor = Supervisor::new(
             NodeConfig::new("node-1", layout.clone()),
             launcher,
@@ -777,4 +791,89 @@ async fn a_bound_socket_takes_a_connect_before_anything_serves_it() {
     let socket = dir.path().join("csi.sock");
     let _bound = server::bind(&socket).unwrap();
     UnixStream::connect(&socket).await.unwrap();
+}
+
+/// The id the fake `agentfs init --home` prints.
+const HOME_ID: &str = "0123abcd-0000-4000-8000-000000000001";
+
+/// CreateVolume of a remote-backed class: any access mode but
+/// ReadWriteOncePod is FAILED_PRECONDITION and starts nothing; an RWOP
+/// claim answers the volume's id in its context and no topology (any node
+/// can lay it out from its home), leaving nothing on the node.
+#[tokio::test]
+async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
+    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let mut c = d.controller();
+    let params = [("profile", "p"), ("homeRemote", "server")];
+    for mode in [
+        Mode::SingleNodeWriter,
+        Mode::SingleNodeMultiWriter,
+        Mode::SingleNodeReaderOnly,
+        Mode::MultiNodeMultiWriter,
+    ] {
+        let mut r = create_req("h", &params);
+        r.volume_capabilities = vec![mount_cap(mode)];
+        let err = c.create_volume(r).await.unwrap_err();
+        assert!(
+            matches!(err.code(), Code::FailedPrecondition | Code::InvalidArgument),
+            "{mode:?}: {err:?}"
+        );
+        if err.code() == Code::FailedPrecondition {
+            assert_eq!(
+                err.message(),
+                agentfs_csi::params::HOME_NEEDS_RWOP,
+                "{mode:?}"
+            );
+        }
+    }
+    let mut r = create_req("h", &params);
+    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+    let made = c.create_volume(r).await.unwrap().into_inner();
+    let volume = made.volume.unwrap();
+    assert_eq!(volume.volume_id, "h");
+    assert!(volume.accessible_topology.is_empty(), "{volume:?}");
+    assert_eq!(
+        volume.volume_context.get("volumeId").map(String::as_str),
+        Some(HOME_ID)
+    );
+    assert_eq!(
+        volume.volume_context.get("homeRemote").map(String::as_str),
+        Some("server")
+    );
+    assert!(
+        !d.layout.volume_dir("h").exists(),
+        "nothing is left on the node"
+    );
+    d.stop().await;
+}
+
+/// A fork class whose source is a remote-backed claim is refused:
+/// INVALID_ARGUMENT, nothing made.
+#[tokio::test]
+async fn a_fork_of_a_remote_backed_claim_is_refused() {
+    let d = Driver::start().await;
+    records::store_claim(
+        &d.layout,
+        "src",
+        &ClaimRecord {
+            v: RECORD_VERSION,
+            capacity_bytes: 1 << 30,
+            claim: ClaimKind::Remote {
+                name: VolumeName::parse("src").unwrap(),
+                profile: "p".into(),
+                home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
+                id: HOME_ID.parse().unwrap(),
+            },
+        },
+    )
+    .unwrap();
+    let err = d
+        .controller()
+        .create_volume(fork_req("f", "src"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert_eq!(err.message(), agentfs_csi::controller::FORK_OF_REMOTE);
+    assert!(!d.layout.volume_dir("f").exists(), "nothing was made");
+    d.stop().await;
 }
