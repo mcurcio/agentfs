@@ -29,7 +29,7 @@ use agentfs_contracts::name::ForkKey;
 use crate::controller::{inspect, recording_format};
 use crate::error::Error;
 use crate::layout::validate_handle;
-use crate::params::{VolumeParams, is_ephemeral, pod_context};
+use crate::params::{HOME_REMOTE, HomeParams, VolumeParams, is_ephemeral, pod_context};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
 use crate::supervisor::{Supervisor, ViewSpec};
 use crate::volume::check_capability;
@@ -91,8 +91,11 @@ fn node_capability(t: rpc::Type) -> NodeServiceCapability {
 
 impl NodeService {
     /// The view NodePublish opens: the claim's own volume, or a fork
-    /// claim's fork in its source's, from its `csi.json`, or a static PV over a kept volume, adopted (its
-    /// `csi.json` written) only over a tree volume of the asked name.
+    /// claim's fork in its source's, from its `csi.json`; a remote-backed
+    /// volume's root (its `homeRemote` and `volumeId` in the context), its
+    /// `csi.json` written so its host lays the cache out; or a static PV
+    /// over a kept volume, adopted (its `csi.json` written) only over a tree
+    /// volume of the asked name.
     async fn resolve(
         &self,
         handle: &str,
@@ -107,15 +110,44 @@ impl NodeService {
         if let Some(record) = records::load_claim(layout, handle)? {
             return match record.claim {
                 ClaimKind::Volume { .. } => Ok((handle.to_owned(), TreeRef::Root)),
-                ClaimKind::Remote { .. } => Err(Error::FailedPrecondition(
-                    crate::controller::HOME_NOT_BUILT.into(),
-                )),
+                // A remote-backed volume's cache, served or laid out by its host.
+                ClaimKind::Remote { .. } => Ok((handle.to_owned(), TreeRef::Root)),
                 // A fork claim's view: its fork, on its source volume's host.
                 ClaimKind::Fork { source } => {
                     let key = ForkKey::parse(handle).map_err(|e| Error::Internal(e.to_string()))?;
                     Ok((source, TreeRef::Fork(key)))
                 }
             };
+        }
+        let params = || {
+            VolumeParams::from_static(handle, volume_context)
+                .map_err(|e| Error::InvalidArgument(e.to_string()))
+        };
+        if volume_context.contains_key(HOME_REMOTE)
+            && let params = params()?
+            && let Some(HomeParams {
+                remote,
+                id: Some(id),
+            }) = &params.home
+        {
+            // A remote-backed volume: its claim record names its home, and
+            // its host lays the cache out (or serves the one left here).
+            crate::volume::profile_config(layout, &params.profile)?;
+            records::store_claim(
+                layout,
+                handle,
+                &ClaimRecord {
+                    v: RECORD_VERSION,
+                    capacity_bytes: 0,
+                    claim: ClaimKind::Remote {
+                        name: params.name.clone(),
+                        profile: params.profile.clone(),
+                        home: remote.clone(),
+                        id: *id,
+                    },
+                },
+            )?;
+            return Ok((handle.to_owned(), TreeRef::Root));
         }
         let Found::Volume(identity) = found else {
             return Err(Error::NotFound(format!(
@@ -124,13 +156,7 @@ impl NodeService {
                 layout.base.display()
             )));
         };
-        let params = VolumeParams::from_static(handle, volume_context)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        if params.home.is_some() {
-            return Err(Error::FailedPrecondition(
-                crate::controller::HOME_NOT_BUILT.into(),
-            ));
-        }
+        let params = params()?;
         if identity.name != params.name {
             return Err(Error::AlreadyExists(format!(
                 "volume {handle} holds agentfs volume {}, not {}",

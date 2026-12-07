@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex};
 use agentfs_contracts::host::{
     Envelope, HOST_PROTOCOL, Refusal, RefusalKind, Reply, Request, TreeRef,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey, Label, VolumeName};
+use agentfs_contracts::name::{ClientLabel, ForkKey, Label, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::{ForkSettings, Landing};
+use agentfs_contracts::volume::VolumeId;
 use agentfs_csi::error::Error;
-use agentfs_csi::launcher::{Exit, Launcher, ProcessSpec, Spawned};
+use agentfs_csi::launcher::{Exit, Launcher, ProcessSpec, RecentLog, Spawned, push_line};
 use agentfs_csi::layout::{Layout, target_key};
 use agentfs_csi::mounter::Mounter;
 use agentfs_csi::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
@@ -29,6 +30,9 @@ use agentfs_os::file_lock::{FileLock, Mode};
 use rustix::process::Signal;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+
+/// The id the fake `agentfs init --home` prints.
+const HOME_ID: &str = "0123abcd-0000-4000-8000-000000000001";
 
 /// One fake host.
 struct FakeHost {
@@ -158,11 +162,15 @@ impl Launcher for Fake {
             // `agentfs init`: the volume made.
             fs::create_dir_all(state.join("history.git")).unwrap();
             Self::event(&self.log, spec.label.clone());
+            let recent_log: RecentLog = Arc::default();
+            if arg_after(&spec, "--home").is_some() {
+                push_line(&recent_log, format!("home created {HOME_ID}"));
+            }
             exit_tx.send(Some(Exit::Code(0))).unwrap();
             return Ok(Spawned {
                 pid: 1,
                 exited,
-                recent_log: Arc::default(),
+                recent_log,
                 control: None,
             });
         }
@@ -376,6 +384,29 @@ impl Node {
             },
         )
         .unwrap();
+    }
+
+    /// A remote-backed claim `v`, as NodePublish records it.
+    fn remote(&self, v: &str) {
+        records::store_claim(
+            &self.layout,
+            v,
+            &ClaimRecord {
+                v: RECORD_VERSION,
+                capacity_bytes: 0,
+                claim: ClaimKind::Remote {
+                    name: VolumeName::parse(&format!("n-{v}")).unwrap(),
+                    profile: "p".into(),
+                    home: RemoteName::parse("server").unwrap(),
+                    id: HOME_ID.parse().unwrap(),
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    fn spec(&self, i: usize) -> ProcessSpec {
+        self.fake.world.lock().unwrap().specs[i].clone()
     }
 
     /// A kubelet target that exists.
@@ -1183,4 +1214,164 @@ async fn a_busy_restart_waits_for_the_lease() {
         [format!("open {}", a.display()), "reconcile".to_owned()]
     );
     n.sup.shutdown().await;
+}
+
+/// A remote-backed volume's host starts staged for the pod with its home,
+/// id and the profile's files (no rules installed by the plugin). Its
+/// unpublish closes the view and answers ABORTED while the host pushes to
+/// its home: a host that stops short is started again with `--leaving`, and
+/// once one exits 0 the record and the whole cache are gone and the
+/// unpublish answers OK.
+#[tokio::test(start_paused = true)]
+async fn a_remote_backed_volume_leaves_once_its_home_holds_everything() {
+    let n = Node::new();
+    n.remote("v");
+    n.fake.world.lock().unwrap().eof_exit = None;
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let spec = n.spec(0);
+    assert_eq!(arg_after(&spec, "--home").as_deref(), Some("server"));
+    assert_eq!(arg_after(&spec, "--volume-id").as_deref(), Some(HOME_ID));
+    assert_eq!(arg_after(&spec, "--staged-for").as_deref(), Some("/p-0/"));
+    let exclude = n.layout.profiles.join("p.exclude");
+    assert_eq!(
+        arg_after(&spec, "--exclude").map(PathBuf::from),
+        Some(exclude)
+    );
+    assert!(arg_after(&spec, "--attributes").is_none());
+    assert!(
+        !n.layout.state("v").exists(),
+        "the plugin installs no rules in a cache"
+    );
+    // The cache the host laid out.
+    fs::create_dir_all(n.layout.state("v")).unwrap();
+
+    let aborted = |r: Result<(), Error>| matches!(r, Err(Error::Aborted(_)));
+    assert!(aborted(n.sup.unpublish("v", &a).await));
+    assert!(!a.exists(), "the target goes with the view");
+    let (records, _) = records::load_published(&n.layout);
+    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
+    assert!(aborted(n.sup.unpublish("v", &a).await));
+    assert!(aborted(n.sup.publish(n.view("v", "v", &a)).await));
+
+    // The host stops short of its home: started again, leaving.
+    n.fake.until("eof host v", 1).await;
+    n.fake.exit(0, Exit::Code(1));
+    n.fake.until("spawn host v", 2).await;
+    let spec = n.spec(1);
+    assert_eq!(
+        spec.args
+            .last()
+            .map(|a| a.to_string_lossy().into_owned())
+            .as_deref(),
+        Some("--leaving")
+    );
+    assert!(arg_after(&spec, "--staged-for").is_none());
+    assert!(
+        !n.fake.requests(1).iter().any(|r| open_at(r).is_some()),
+        "a leaving host opens no view"
+    );
+    n.fake.until("eof host v", 2).await;
+    assert!(aborted(n.sup.unpublish("v", &a).await));
+    n.fake.exit(1, Exit::Code(0));
+    settle().await;
+    assert!(records::load_published(&n.layout).0.is_empty());
+    assert!(
+        !n.layout.volume_dir("v").exists(),
+        "the cache and its claim record are removed"
+    );
+    n.sup.unpublish("v", &a).await.unwrap();
+    assert_eq!(n.fake.hosts(), 2);
+}
+
+/// A restarted plugin finishes a leaving: a host with no view, `--leaving`,
+/// whose exit 0 removes the record and the cache.
+#[tokio::test(start_paused = true)]
+async fn reconcile_finishes_a_leaving() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: "v".into(),
+            volume: "v".into(),
+            tree: TreeRef::Root,
+            target: a.clone(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
+            leaving: true,
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(n.layout.state("v")).unwrap();
+    let report = n.sup.reconcile().await;
+    assert_eq!((report.hosts, report.dropped), (0, 0));
+    n.fake.until("eof host v", 1).await;
+    settle().await;
+    assert_eq!(
+        n.spec(0)
+            .args
+            .last()
+            .map(|a| a.to_string_lossy().into_owned())
+            .as_deref(),
+        Some("--leaving")
+    );
+    assert!(records::load_published(&n.layout).0.is_empty());
+    assert!(!n.layout.volume_dir("v").exists());
+
+    // A leaving with no cache had nothing to push: no host, all removed.
+    let n = Node::new();
+    n.remote("v");
+    let mut record = records::load_published(&n.layout).0;
+    assert!(record.is_empty());
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: "v".into(),
+            volume: "v".into(),
+            tree: TreeRef::Root,
+            target: a.clone(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
+            leaving: true,
+        },
+    )
+    .unwrap();
+    n.sup.reconcile().await;
+    settle().await;
+    record = records::load_published(&n.layout).0;
+    assert!(record.is_empty(), "{record:?}");
+    assert_eq!(n.fake.hosts(), 0);
+    assert!(!n.layout.volume_dir("v").exists());
+}
+
+/// CreateVolume of a remote-backed class runs `agentfs init --home` in a
+/// scratch state area, answers the id it prints, and leaves nothing on the
+/// node.
+#[tokio::test(start_paused = true)]
+async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
+    let n = Node::new();
+    let params = agentfs_csi::params::VolumeParams {
+        profile: "p".into(),
+        name: VolumeName::parse("n-v").unwrap(),
+        home: None,
+    };
+    let home = RemoteName::parse("server").unwrap();
+    let id = n.sup.create_on_home("v", &params, &home).await.unwrap();
+    assert_eq!(id, HOME_ID.parse::<VolumeId>().unwrap());
+    let spec = n.spec(0);
+    assert_eq!(arg_after(&spec, "--home").as_deref(), Some("server"));
+    let state = PathBuf::from(arg_after(&spec, "--state").unwrap());
+    assert!(
+        state.starts_with(&n.layout.node_state),
+        "{}",
+        state.display()
+    );
+    assert!(!state.exists(), "the scratch state area is removed");
+    assert!(!n.layout.volume_dir("v").exists());
 }

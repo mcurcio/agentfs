@@ -12,6 +12,12 @@
 //!   the source volume's host on this node. It writes only `csi.json`
 //!   (`ClaimKind::Fork`). A fork of a fork claim and `landing: approval`
 //!   are refused by Trees (`INVALID_ARGUMENT`).
+//! - CreateVolume of a remote-backed class (`homeRemote`) makes the volume
+//!   on its home (`agentfs init --home`, which adopts a prefix holding a
+//!   volume of the same name), keeps nothing on the node, and answers the
+//!   volume's id in the context (`volumeId`) and no topology: any node lays
+//!   it out. Only ReadWriteOncePod; an unreachable home, or one that does
+//!   not advertise `atomic`, is `FAILED_PRECONDITION`.
 //! - DeleteVolume refuses a volume in use on this node (any claim's view
 //!   on its host, a fork claim's included), drains the volume through its
 //!   host (Volume releases it) and keeps the directory, renaming
@@ -50,7 +56,7 @@ use crate::csi::v1::{
 use crate::error::Error;
 use crate::identity::TOPOLOGY_KEY;
 use crate::layout::{Layout, validate_handle};
-use crate::params::{ForkClass, ParamError, VolumeParams, is_fork_class};
+use crate::params::{ForkClass, HomeParams, ParamError, VolumeParams, is_fork_class};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
 use crate::supervisor::Supervisor;
 use crate::volume;
@@ -165,9 +171,6 @@ fn check_accessible(req: &CreateVolumeRequest, node_id: &str) -> Result<(), Erro
 /// its pod to its source's node, and a live fork view would hold the
 /// source's planned stop.
 pub const FORK_OF_REMOTE: &str = "forks of remote-backed volumes are not built";
-
-/// What a remote-backed class's CreateVolume answers until its slice lands.
-pub const HOME_NOT_BUILT: &str = "remote-backed volumes (homeRemote) are not built yet";
 
 /// What a fork class without a `dataSource` is told.
 pub const FORK_NEEDS_SOURCE: &str = "a fork class needs a dataSource claim";
@@ -284,8 +287,38 @@ impl ControllerService {
                 ));
             }
         }
-        let _ = (params, capacity_bytes);
-        Err(Error::FailedPrecondition(HOME_NOT_BUILT.into()))
+        let Some(home) = &params.home else {
+            return Err(Error::Internal(
+                "create_on_home of a node-homed class".into(),
+            ));
+        };
+        let id = self
+            .supervisor
+            .create_on_home(&req.name, params, &home.remote)
+            .await?;
+        let mut made = params.clone();
+        made.home = Some(HomeParams {
+            remote: home.remote.clone(),
+            id: Some(id),
+        });
+        eprintln!(
+            "created volume {} on its home {} (agentfs volume {}, id {}, profile {})",
+            req.name,
+            home.remote,
+            params.name,
+            id.0.hyphenated(),
+            params.profile
+        );
+        Ok(CreateVolumeResponse {
+            volume: Some(Volume {
+                capacity_bytes,
+                volume_id: req.name.clone(),
+                volume_context: made.to_context(),
+                content_source: None,
+                // No topology: any node can lay the volume out from its home.
+                accessible_topology: Vec::new(),
+            }),
+        })
     }
 
     /// CreateVolume of a fork class with the source claim `source`: a keyed

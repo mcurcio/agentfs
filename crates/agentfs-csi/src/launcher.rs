@@ -318,13 +318,18 @@ pub struct HomeHost {
     pub id: VolumeId,
     /// `<profiles>/<profile>.config`, which a laid-out cache includes.
     pub include: PathBuf,
+    /// The profile's `exclude` and `attributes`, when it has them: the
+    /// rules a laid-out cache is written with.
+    pub exclude: Option<PathBuf>,
+    pub attributes: Option<PathBuf>,
     pub start: HomeHostStart,
 }
 
 /// `host_spec` for a remote-backed volume: the same arguments and `--home
-/// <remote> --volume-id <id> --include <profile>.config`, then
-/// `--staged-for <namespace>/<pod>/<uid>` (each part empty when the CO sent
-/// none) or `--leaving`.
+/// <remote> --volume-id <id> --include <profile>.config`, the profile's
+/// `--exclude` and `--attributes` it has, then `--staged-for
+/// <namespace>/<pod>/<uid>` (each part empty when the CO sent none) or
+/// `--leaving`.
 pub fn home_host_spec(
     layout: &Layout,
     volume: &str,
@@ -341,6 +346,14 @@ pub fn home_host_spec(
         os("--include"),
         home.include.clone().into_os_string(),
     ]);
+    for (flag, file) in [
+        ("--exclude", &home.exclude),
+        ("--attributes", &home.attributes),
+    ] {
+        if let Some(file) = file {
+            spec.args.extend([os(flag), file.clone().into_os_string()]);
+        }
+    }
     match &home.start {
         HomeHostStart::StagedFor(pod) => {
             let part = |label: &Option<agentfs_contracts::name::Label>| {
@@ -444,6 +457,8 @@ mod tests {
             home,
             id: VolumeId(uuid::Uuid::from_u128(1)),
             include: "/p/example.config".into(),
+            exclude: None,
+            attributes: Some("/p/example.attributes".into()),
             start: HomeHostStart::StagedFor(PodContext {
                 namespace: label("apps"),
                 pod: label("w-0"),
@@ -456,7 +471,8 @@ mod tests {
         assert!(
             strings(&spec).join(" ").ends_with(
                 "--node n1 --home server --volume-id 00000000-0000-0000-0000-000000000001 \
-                 --include /p/example.config --staged-for apps/w-0/u-1"
+                 --include /p/example.config --attributes /p/example.attributes --staged-for \
+                 apps/w-0/u-1"
             ),
             "{:?}",
             strings(&spec)

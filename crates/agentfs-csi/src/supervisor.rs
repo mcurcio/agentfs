@@ -39,9 +39,19 @@
 //!   and ended by key on the source volume's host, started for the call
 //!   when none runs and stopped after it when the volume is idle. A fork
 //!   claim's view is published on that same host.
+//! - **A remote-backed volume** (docs/csi.md, docs/remotes.md) is made
+//!   on its home by `agentfs init --home` in a scratch state area under the
+//!   node state. Its cache's host is started with `--home`, staged for the
+//!   pod of its record (or of the open in flight) and with the profile's
+//!   rule files, which the plugin never installs in a cache. Its unpublish
+//!   closes the view, keeps the record as `leaving` and answers `ABORTED`;
+//!   the leaving, a task of its own, stops the host (started with
+//!   `--leaving` when none runs), which pushes until the home holds every
+//!   recorded change and exits 0, then removes the record and the volume
+//!   directory. A host that stops short is started again after a backoff.
 //! - **Reconcile**, at plugin start, drops the records whose target is
-//!   gone, starts a host per volume that still has views, and names the
-//!   recording-format volumes it never serves.
+//!   gone, starts a host per volume that still has views, resumes every
+//!   leaving, and names the recording-format volumes it never serves.
 //!
 //! Locks, each named for what it orders:
 //!
@@ -74,22 +84,25 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agentfs_contracts::host::{Refusal, RefusalKind, Reply, Request, TreeRef, ViewRequest};
-use agentfs_contracts::name::{ClientLabel, ForkKey};
+use agentfs_contracts::name::{ClientLabel, ForkKey, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::ForkSettings;
+use agentfs_contracts::volume::VolumeId;
 use agentfs_engine::operator_settings::{RuleFiles, install_rules};
 use agentfs_engine::state_area::TreeStateArea;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
 
 use crate::error::Error;
 use crate::host_client::{HostClient, HostGone, StartError};
-use crate::launcher::{self, Exit, Launcher, PluginIdentity, RecentLog, Spawned};
+use crate::launcher::{
+    self, Exit, HomeHost, HomeHostStart, Launcher, PluginIdentity, RecentLog, Spawned,
+};
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
 use crate::params::VolumeParams;
-use crate::records::{self, PublishedRecord, RECORD_VERSION};
+use crate::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
 use crate::volume;
 
 /// Restart delays: `initial`, doubling up to `max`, back to `initial`
@@ -248,6 +261,9 @@ pub struct Supervisor {
     /// Each volume's start lock.
     starts: Locks,
     using: Mutex<Using>,
+    /// The remote-backed volumes whose leaving runs: their planned stop,
+    /// pushing until the home holds every recorded change.
+    leaving: Mutex<BTreeSet<String>>,
     generation: AtomicU64,
     shutting_down: AtomicBool,
 }
@@ -356,6 +372,7 @@ impl Supervisor {
             claims: Mutex::new(HashMap::new()),
             starts: Mutex::new(HashMap::new()),
             using: Mutex::new(HashMap::new()),
+            leaving: Mutex::new(BTreeSet::new()),
             generation: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
         })
@@ -525,6 +542,66 @@ impl Supervisor {
         self.install_rules(handle, &params.profile)
     }
 
+    /// `agentfs init --home` for a remote-backed volume: made, or adopted,
+    /// on its home, in a scratch state area under the node state that is
+    /// removed after (a cache of the volume on this node is never touched).
+    /// Its id, from the `home created <id>` or `home adopted <id>` line. An
+    /// unreachable home, or one that does not advertise `atomic`, is
+    /// `FAILED_PRECONDITION`.
+    pub async fn create_on_home(
+        &self,
+        handle: &str,
+        params: &VolumeParams,
+        home: &RemoteName,
+    ) -> Result<VolumeId, Error> {
+        let _start = self.lock_start(handle).await;
+        let layout = self.layout();
+        volume::profile_config(layout, &params.profile)?;
+        let scratch = Layout {
+            base: layout.node_state.join("creating"),
+            ..layout.clone()
+        };
+        let dir = scratch.volume_dir(handle);
+        let remove = || match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(Error::io(format!("removing {}", dir.display()), e))
+            }
+            _ => Ok(()),
+        };
+        remove()?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
+        let spec = launcher::home_init_spec(&scratch, handle, params, home, &self.cfg.plugin);
+        let spawned = self
+            .launcher
+            .spawn(spec)
+            .map_err(|e| Error::io("starting agentfs init", e));
+        let made = match spawned {
+            Ok(Spawned {
+                mut exited,
+                recent_log,
+                ..
+            }) => match wait_exit(&mut exited).await {
+                Exit::Code(0) => home_made(&launcher::recent(&recent_log)).ok_or_else(|| {
+                    Error::Internal(format!(
+                        "agentfs init of volume {handle} on {home} named no volume id:\n{}",
+                        launcher::recent(&recent_log)
+                    ))
+                }),
+                exit => Err(Error::FailedPrecondition(format!(
+                    "agentfs init of volume {handle} on its home {home} failed ({exit}):\n{}",
+                    launcher::recent(&recent_log)
+                ))),
+            },
+            Err(e) => Err(e),
+        };
+        remove()?;
+        made
+    }
+
     /// The profile's rule files into the volume's state area; an absent one
     /// removes the installed copy.
     fn install_rules(&self, volume: &str, profile: &str) -> Result<(), Error> {
@@ -562,17 +639,9 @@ impl Supervisor {
         volume: &str,
         replay: bool,
         backoff: Option<Duration>,
+        pod: Option<&PodContext>,
     ) -> Result<Started, NotStarted> {
-        let layout = self.layout().clone();
-        let Some((name, profile)) = records::load_volume_claim(&layout, volume)? else {
-            return Err(Error::NotFound(format!(
-                "no claim of volume {volume} under {}",
-                layout.base.display()
-            ))
-            .into());
-        };
-        self.install_rules(volume, &profile)?;
-        let spec = launcher::host_spec(&layout, volume, &name, &self.cfg.plugin);
+        let (spec, name) = self.host_of_claim(volume, pod)?;
         let Spawned {
             mut exited,
             recent_log,
@@ -611,6 +680,11 @@ impl Supervisor {
                         )),
                         next: Next::Lease,
                     },
+                    Exit::Code(69) => Error::Unavailable(format!(
+                        "the host of volume {volume} waits for its home: nothing was served or \
+                         written; the kubelet tries again:\n{log}"
+                    ))
+                    .into(),
                     Exit::Code(1 | 2) => Error::FailedPrecondition(format!(
                         "the host of volume {volume} refused to start ({exit}):\n{log}"
                     ))
@@ -652,6 +726,61 @@ impl Supervisor {
         );
         self.watch(volume.to_owned(), generation, exited);
         Ok(Started { views, dropped })
+    }
+
+    /// The host to start for `volume` and the volume name its hello must
+    /// carry. A volume of its own has the profile's rules installed; a
+    /// remote-backed volume's cache gets them through its host, which
+    /// starts staged for the pod of its record (else `pod`, whose open is
+    /// in flight), or to finish its leaving.
+    fn host_of_claim(
+        &self,
+        volume: &str,
+        pod: Option<&PodContext>,
+    ) -> Result<(launcher::ProcessSpec, VolumeName), Error> {
+        let layout = self.layout();
+        if let Some(record) = records::load_claim(layout, volume)?
+            && let ClaimKind::Remote {
+                name,
+                profile,
+                home,
+                id,
+            } = record.claim
+        {
+            let records = self.records_of(volume);
+            let start = if records.iter().any(|r| r.leaving) {
+                HomeHostStart::Leaving
+            } else if let Some(record) = records.first() {
+                HomeHostStart::StagedFor(record.pod.clone())
+            } else if let Some(pod) = pod {
+                HomeHostStart::StagedFor(pod.clone())
+            } else {
+                return Err(Error::FailedPrecondition(format!(
+                    "remote-backed volume {volume} is staged for no pod on this node"
+                )));
+            };
+            let host = HomeHost {
+                home,
+                id,
+                include: volume::profile_config(layout, &profile)?,
+                exclude: optional(layout.profile_file(&profile, "exclude")),
+                attributes: optional(layout.profile_file(&profile, "attributes")),
+                start,
+            };
+            let spec = launcher::home_host_spec(layout, volume, &name, &self.cfg.plugin, &host);
+            return Ok((spec, name));
+        }
+        let Some((name, profile)) = records::load_volume_claim(layout, volume)? else {
+            return Err(Error::NotFound(format!(
+                "no claim of volume {volume} under {}",
+                layout.base.display()
+            )));
+        };
+        self.install_rules(volume, &profile)?;
+        Ok((
+            launcher::host_spec(layout, volume, &name, &self.cfg.plugin),
+            name,
+        ))
     }
 
     /// A new host's first calls: (`replay`) the recorded views, then the
@@ -700,6 +829,10 @@ impl Supervisor {
         let mut views = 0;
         let mut dropped = 0;
         for record in self.records_of(volume) {
+            if record.leaving {
+                // Its view is closed: its host only pushes.
+                continue;
+            }
             let why = if exists(&record.target) {
                 match client.call(Request::Open(view_request(&record))).await {
                     Ok(Reply::Opened { .. }) => {
@@ -791,7 +924,7 @@ impl Supervisor {
             if self.shutting_down() || self.hosts().contains_key(&volume) || idle {
                 return;
             }
-            match self.start_host(&volume, true, Some(delay)).await {
+            match self.start_host(&volume, true, Some(delay), None).await {
                 Ok(_) => {
                     self.stop_if_idle(&volume).await;
                     return;
@@ -871,6 +1004,9 @@ impl Supervisor {
             .into_iter()
             .find(|r| r.handle == handle);
         if let Some(record) = published {
+            if record.leaving {
+                return Err(still_leaving(handle));
+            }
             if record.target != view.target {
                 return Err(Error::FailedPrecondition(format!(
                     "volume {handle} is published at {} on this node: one pod per volume; \
@@ -906,7 +1042,8 @@ impl Supervisor {
             }
             let _start = self.lock_start(&view.volume).await;
             if !self.hosts().contains_key(&view.volume) {
-                self.start_host(&view.volume, true, None).await?;
+                self.start_host(&view.volume, true, None, Some(&view.pod))
+                    .await?;
             }
         }
     }
@@ -1034,7 +1171,7 @@ impl Supervisor {
     /// service without the start lock; the record's removal, any detach
     /// and the stop are under it. A host started since the close was asked
     /// (its replay reopened the view) is asked again.
-    async fn unpublish_claimed(&self, handle: &str, target: &Path) -> Result<(), Error> {
+    async fn unpublish_claimed(self: &Arc<Self>, handle: &str, target: &Path) -> Result<(), Error> {
         let found = records::load_published(self.layout())
             .0
             .into_iter()
@@ -1046,7 +1183,18 @@ impl Supervisor {
             self.detach(target).await?;
             return remove_target(target);
         };
-        let volume = record.volume;
+        if record.leaving {
+            self.start_leaving(&record.volume);
+            return Err(still_leaving(handle));
+        }
+        let remote = matches!(
+            records::load_claim(self.layout(), &record.volume)?,
+            Some(ClaimRecord {
+                claim: ClaimKind::Remote { .. },
+                ..
+            })
+        );
+        let volume = record.volume.clone();
         loop {
             let tried = self.host_of(&volume);
             let closed = match &tried {
@@ -1074,12 +1222,121 @@ impl Supervisor {
             if !closed {
                 self.detach(target).await?;
             }
+            if remote {
+                // The planned stop: the record stays, leaving, until the
+                // home holds every change the cache recorded.
+                remove_target(target)?;
+                records::store_published(
+                    self.layout(),
+                    &PublishedRecord {
+                        leaving: true,
+                        ..record
+                    },
+                )?;
+                eprintln!(
+                    "closed the view of volume {handle} at {}; its host pushes to its home \
+                     until the home holds every recorded change",
+                    target.display()
+                );
+                drop(_start);
+                self.start_leaving(&volume);
+                return Err(still_leaving(handle));
+            }
             records::remove_published(self.layout(), handle)?;
             remove_target(target)?;
             eprintln!("unpublished volume {handle} at {}", target.display());
             self.stop_if_idle(&volume).await;
             return Ok(());
         }
+    }
+
+    /// Starts `volume`'s leaving unless it runs: [`Supervisor::finish_leaving`] as a
+    /// task of its own.
+    fn start_leaving(self: &Arc<Self>, volume: &str) {
+        let first = self
+            .leaving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(volume.to_owned());
+        if first {
+            tokio::spawn(Arc::clone(self).finish_leaving(volume.to_owned()));
+        }
+    }
+
+    /// A remote-backed volume's leaving: its host (started with
+    /// `--leaving` when none runs) stopped, which pushes until the home
+    /// holds every recorded change and exits 0; then its record and its
+    /// cache, the whole volume directory, are removed. A host that exits
+    /// otherwise is started again after a backoff. The start lock is not
+    /// held while the host pushes.
+    async fn finish_leaving(self: Arc<Self>, volume: String) {
+        let mut delay = self.cfg.backoff.initial;
+        loop {
+            let host = {
+                let _start = self.lock_start(&volume).await;
+                if self.shutting_down() {
+                    break;
+                }
+                let running = self.hosts().contains_key(&volume);
+                if !running && !exists(&self.layout().state(&volume)) {
+                    // No cache: nothing was recorded here to push.
+                    None
+                } else if !running
+                    && let Err(not) = self.start_host(&volume, false, None, None).await
+                {
+                    eprintln!(
+                        "volume {volume}: starting its host to finish its push: {}{}",
+                        not.error,
+                        not.next.then(delay)
+                    );
+                    if not.next == Next::Never {
+                        break;
+                    }
+                    drop(_start);
+                    tokio::time::sleep(delay).await;
+                    delay = next_backoff(Some(delay), Duration::ZERO, &self.cfg.backoff);
+                    continue;
+                } else {
+                    self.hosts().remove(&volume)
+                }
+            };
+            let (exit, log) = match host {
+                Some(host) => Self::stop(host).await,
+                None => (Exit::Code(0), RecentLog::default()),
+            };
+            if exit == Exit::Code(0) {
+                let _start = self.lock_start(&volume).await;
+                let dir = self.layout().volume_dir(&volume);
+                let removed = records::remove_published(self.layout(), &volume).and_then(|()| {
+                    match fs::remove_dir_all(&dir) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                            Err(Error::io(format!("removing {}", dir.display()), e))
+                        }
+                        _ => Ok(()),
+                    }
+                });
+                match removed {
+                    Ok(()) => eprintln!(
+                        "volume {volume} left this node: its home holds every recorded change, \
+                         and its cache {} is removed",
+                        dir.display()
+                    ),
+                    Err(e) => eprintln!("volume {volume} left this node, but {e}"),
+                }
+                break;
+            }
+            eprintln!(
+                "volume {volume}: its host stopped before its home held every recorded change \
+                 ({exit}); started again in {delay:?}:\n{}",
+                launcher::recent(&log)
+            );
+            tokio::time::sleep(delay).await;
+            delay = next_backoff(Some(delay), Duration::ZERO, &self.cfg.backoff);
+        }
+        self.leaving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&volume);
     }
 
     /// The first published record using `volume`, if any.
@@ -1108,7 +1365,7 @@ impl Supervisor {
         let _start = self.lock_start(volume).await;
         let client = match self.host_of(volume) {
             Some((client, _)) => Ok(client),
-            None => match self.start_host(volume, true, None).await {
+            None => match self.start_host(volume, true, None, None).await {
                 Ok(_) => self
                     .host_of(volume)
                     .map(|(client, _)| client)
@@ -1186,7 +1443,7 @@ impl Supervisor {
                 "volume {volume} is in use on this node"
             )));
         }
-        self.start_host(volume, false, None).await?;
+        self.start_host(volume, false, None, None).await?;
         match self.stop_host(volume).await {
             Some((Exit::Code(0), _)) => Ok(()),
             Some((exit, log)) => Err(Error::Unavailable(format!(
@@ -1214,6 +1471,15 @@ impl Supervisor {
         };
         let mut volumes = BTreeSet::new();
         for record in found {
+            if record.leaving {
+                eprintln!(
+                    "volume {}: its leaving goes on: its host pushes until its home holds every \
+                     recorded change",
+                    record.volume
+                );
+                self.start_leaving(&record.volume);
+                continue;
+            }
             if exists(&record.target) {
                 volumes.insert(record.volume);
                 continue;
@@ -1234,7 +1500,7 @@ impl Supervisor {
             if self.hosts().contains_key(&volume) {
                 continue;
             }
-            match self.start_host(&volume, true, None).await {
+            match self.start_host(&volume, true, None, None).await {
                 Ok(started) => {
                     report.hosts += 1;
                     report.views += started.views;
@@ -1297,6 +1563,26 @@ fn view_request(record: &PublishedRecord) -> ViewRequest {
         read_only: record.read_only,
         pod: record.pod.clone(),
     }
+}
+
+/// What a call on a remote-backed claim whose leaving runs is told.
+fn still_leaving(handle: &str) -> Error {
+    Error::Aborted(format!(
+        "volume {handle} is leaving this node: its host pushes until its home holds every \
+         recorded change; then its cache is removed and the unpublish answers OK"
+    ))
+}
+
+/// The volume id in `agentfs init --home`'s output: its `home created
+/// <id>` or `home adopted <id>` line.
+fn home_made(output: &str) -> Option<VolumeId> {
+    output.lines().find_map(|line| {
+        let line = line.trim();
+        let id = line
+            .strip_prefix("home created ")
+            .or_else(|| line.strip_prefix("home adopted "))?;
+        id.trim().parse().ok()
+    })
 }
 
 /// Removes the target directory; a missing one is fine.
