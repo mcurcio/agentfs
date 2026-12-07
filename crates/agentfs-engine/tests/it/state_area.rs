@@ -577,3 +577,46 @@ fn a_failed_builder_does_not_hold_the_drain() {
         b"landing\n"
     );
 }
+
+/// A remote-backed volume's cache facts (docs/remotes.md, "Homes"): the
+/// pod its last `VolumeStaged` was for, from the journal before it is
+/// built, and that step's commit once built; a later stop clears both.
+#[test]
+fn a_caches_facts_name_the_pod_it_was_staged_for() {
+    use agentfs_contracts::name::Label;
+    use agentfs_contracts::volume::Cache as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("state");
+    let service = PodContext::default();
+    let pod = PodContext {
+        pod_uid: Some(Label::parse("uid-1").unwrap()),
+        ..PodContext::default()
+    };
+    volume(&root)
+        .ensure(spec("t"), &service, &root_cap())
+        .unwrap();
+    let mut volume = volume(&root);
+    assert_eq!(
+        volume.stage_for(&service, &pod, &root_cap()),
+        Ok(VolumeState::Staged)
+    );
+    let facts = volume.area().facts().unwrap();
+    assert_eq!(facts.state, VolumeState::Staged);
+    assert_eq!(facts.staged_for, pod.pod_uid);
+    volume.area().recording().unwrap().settle().unwrap();
+    let tip = git(&root, &["rev-parse", "refs/agentfs/volume"]);
+    assert_eq!(
+        volume
+            .area()
+            .facts()
+            .unwrap()
+            .staged_at
+            .map(|c| c.to_string()),
+        Some(tip.trim().to_owned()),
+        "the built VolumeStaged"
+    );
+    volume.unstage(&root_cap()).unwrap();
+    let facts = volume.area().facts().unwrap();
+    assert_eq!((facts.staged_for, facts.staged_at), (None, None));
+}

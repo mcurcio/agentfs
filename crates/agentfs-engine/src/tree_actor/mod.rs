@@ -18,6 +18,7 @@ mod due;
 mod groups;
 mod history;
 mod journal;
+mod lay_out;
 mod meta;
 mod pointers;
 mod points;
@@ -283,6 +284,10 @@ pub enum Error {
     /// volume refuses to open, before anything is written.
     #[error("operator rules: {0}")]
     Rules(#[from] agentfs_rules::RulesError),
+    /// A home's tips a cache cannot be laid out from (docs/remotes.md,
+    /// "Homes"): nothing is served.
+    #[error("the home's tips cannot be laid out: {0}")]
+    HomeUnfit(String),
 }
 
 /// Why a record was not appended: the journal's append, apart from every
@@ -586,6 +591,24 @@ pub(crate) fn inspect(root: &Path) -> io::Result<Found> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Found::Other),
         Err(e) => Err(e),
     }
+}
+
+/// The volume row's built tip in the state area `root` and that commit's
+/// event (its kind and pod context), read with libgit2 and no lock; `None`
+/// before the row is built.
+///
+/// # Errors
+///
+/// A failed read of the store; [`Error::Format`] for a pod value that does
+/// not parse.
+pub(crate) fn built_volume_event(root: &Path) -> Result<Option<(Oid, String, PodContext)>> {
+    let store = root.join("history.git");
+    let Some(tip) = refs::built_tip(&store, &refs::row_chain(rows::Chain::Volume))? else {
+        return Ok(None);
+    };
+    let repo = git2::Repository::open_bare(&store)?;
+    let commit = repo.find_commit(tip)?;
+    Ok(history::message::row_event(commit.message_bytes())?.map(|(kind, at)| (tip, kind, at)))
 }
 
 /// Whether `root` carries this format's marker, whatever its identity file
@@ -1130,6 +1153,10 @@ impl TreeActor {
         for (name, tip) in built.under(refs::ROWS) {
             let chain = refs::chain_of_row(&name).ok_or(Error::Format)?;
             rows.insert(chain, history::format::read_row(repo, tip)?);
+            if let Some((kind, at)) = history::message::row_event(&repo.read_commit(tip)?.message)?
+            {
+                rows.insert_event(chain, rows::LastEvent { kind, at });
+            }
         }
         let sync = sync_marker();
         let mut sources = BTreeMap::new();
@@ -1739,6 +1766,15 @@ impl TreeActor {
     /// answers while the builder lags or fails. `None`: no row yet.
     pub fn row(&self, chain: Chain) -> Option<String> {
         self.rows.get(chain)
+    }
+
+    /// A chain's last event, from the actor's saved rows: its kind
+    /// (`VolumeStaged`, ...) and the pod context it carried. `None` before
+    /// any.
+    pub fn last_event(&self, chain: Chain) -> Option<(String, PodContext)> {
+        self.rows
+            .event(chain)
+            .map(|event| (event.kind.clone(), event.at.clone()))
     }
 
     /// Every chain of `domain` with its row, in chain order.

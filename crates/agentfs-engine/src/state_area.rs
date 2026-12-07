@@ -16,7 +16,7 @@ use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, QueueFacts, StateArea, StoreError, VolumeStore};
-use agentfs_contracts::replication::HomeTips;
+use agentfs_contracts::replication::{CommitId, HomeTips};
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{
     Cache, CacheFacts, EnsureOutcome, VolumeError, VolumeEvent, VolumeId, VolumeIdentity,
@@ -24,6 +24,7 @@ use agentfs_contracts::volume::{
 };
 use agentfs_os::file_lock::{FileLock, Mode};
 
+use crate::operator_settings::RuleFiles;
 use crate::store::{TreeStore, io_kind};
 use crate::tree_actor::{self, Recording, Upkeep};
 
@@ -34,6 +35,9 @@ pub struct TreeStateArea {
     upkeep: Upkeep,
     /// The volume `open` recovered, and the store over it.
     served: Option<(Arc<Recording>, TreeStore)>,
+    /// The rule files a lay-out installs: `info/exclude` and
+    /// `info/attributes`, as `OperatorSettings::install_rules` takes them.
+    rules: (Option<PathBuf>, Option<PathBuf>),
 }
 
 impl TreeStateArea {
@@ -43,7 +47,16 @@ impl TreeStateArea {
             root: root.to_owned(),
             upkeep: Upkeep::default(),
             served: None,
+            rules: (None, None),
         }
+    }
+
+    /// The rule files [`Cache::lay_out`] installs before it reads each
+    /// file's form: the operator's `info/exclude` and `info/attributes`.
+    #[must_use]
+    pub fn with_rules(mut self, exclude: Option<PathBuf>, attributes: Option<PathBuf>) -> Self {
+        self.rules = (exclude, attributes);
+        self
     }
 
     /// The upkeep `create` and `open` pass on.
@@ -136,7 +149,17 @@ impl StateArea for TreeStateArea {
         }
     }
 
+    /// Once served, answers the served volume's identity again: a
+    /// remote-backed volume's start opens its cache to read its facts
+    /// before the Volume domain stages it.
     fn open(&mut self, at: &PodContext) -> Result<VolumeIdentity, VolumeError> {
+        if let Some((recording, _)) = &self.served {
+            return Ok(recording
+                .actor()
+                .map_err(|e| volume_error(&self.root, &e))?
+                .identity()
+                .clone());
+        }
         let recording = Recording::open_with(&self.root, at, self.upkeep.clone())
             .map_err(|e| volume_error(&self.root, &e))?;
 
@@ -191,28 +214,66 @@ impl QueueFacts for TreeStateArea {
     }
 }
 
-/// What a stub answers until the lay-out is built.
-const LAY_OUT_NOT_BUILT: &str = "laying a cache out from its home is not built yet";
+/// The kind of the volume row's step a stage writes.
+const VOLUME_STAGED: &str = "VolumeStaged";
 
 /// The cache's facts once [`StateArea::open`] served it; the lay-out builds
 /// the volume a `create` would, from the home's tips instead of an empty
-/// root (`TreeActor::lay_out_with`).
+/// root (`TreeActor::lay_out`), then opens it.
 impl Cache for TreeStateArea {
-    /// The volume row's state, and the `Agentfs-Pod-Uid` and commit of its
-    /// last `VolumeStaged` step (read from the row chain's journaled steps
-    /// past the built point, else from its built commits).
+    /// The volume row's state; the `Agentfs-Pod-Uid` of its last event when
+    /// that is a `VolumeStaged`, from the actor's saved rows; and the volume
+    /// row's built tip when that commit is the same `VolumeStaged`.
     fn facts(&self) -> Result<CacheFacts, VolumeError> {
-        let _ = self.store().ok_or(VolumeError::Stopped)?;
-        Err(VolumeError::Unreadable(LAY_OUT_NOT_BUILT.to_owned()))
+        let (recording, store) = self.served.as_ref().ok_or(VolumeError::Stopped)?;
+        let row = store
+            .load()
+            .map_err(|e| VolumeError::Unreadable(format!("{e:?}")))?
+            .ok_or_else(|| VolumeError::Unreadable("the volume has no row".to_owned()))?;
+        let actor = recording
+            .actor()
+            .map_err(|e| volume_error(&self.root, &e))?;
+        let id = actor.identity().id;
+        let staged_for = actor
+            .last_event(crate::tree_actor::Chain::Volume)
+            .filter(|(kind, _)| kind == VOLUME_STAGED)
+            .and_then(|(_, at)| at.pod_uid);
+        drop(actor);
+        let staged_at = tree_actor::built_volume_event(&self.root)
+            .map_err(|e| VolumeError::Unreadable(e.to_string()))?
+            .filter(|(_, kind, at)| {
+                kind == VOLUME_STAGED && staged_for.is_some() && at.pod_uid == staged_for
+            })
+            .map(|(tip, _, _)| {
+                let mut bytes = [0u8; 20];
+                bytes.copy_from_slice(tip.as_bytes());
+                CommitId::from_bytes(bytes)
+            });
+        Ok(CacheFacts {
+            id,
+            state: row.value,
+            staged_for,
+            staged_at,
+        })
     }
 
     fn lay_out(
         &mut self,
-        _identity: &VolumeIdentity,
-        _tips: &HomeTips,
-        _objects: &Path,
-        _at: &PodContext,
+        identity: &VolumeIdentity,
+        tips: &HomeTips,
+        objects: &Path,
+        at: &PodContext,
     ) -> Result<VolumeIdentity, VolumeError> {
-        Err(VolumeError::HomeUnfit(LAY_OUT_NOT_BUILT.to_owned()))
+        let rules = RuleFiles {
+            exclude: self.rules.0.as_deref(),
+            attributes: self.rules.1.as_deref(),
+        };
+        match Recording::lay_out(&self.root, identity, tips, objects, rules) {
+            Ok(()) => {}
+            Err(tree_actor::Error::Exists) => return Err(VolumeError::OtherFormat),
+            Err(tree_actor::Error::HomeUnfit(why)) => return Err(VolumeError::HomeUnfit(why)),
+            Err(e) => return Err(volume_error(&self.root, &e)),
+        }
+        self.open(at)
     }
 }

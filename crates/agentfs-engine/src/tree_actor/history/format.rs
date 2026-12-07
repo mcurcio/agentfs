@@ -519,6 +519,16 @@ pub(in crate::tree_actor) fn read_commit_snapshot(
     Ok(read_snapshot(repo, commit, None)?.0)
 }
 
+/// [`read_commit_snapshot`], with the value of each file whose store keeps a
+/// record beside its landing value (whole, pieces), by identity: what a
+/// lay-out reads each file's form from.
+pub(in crate::tree_actor) fn read_commit_kept(
+    repo: &TreeGit,
+    commit: Oid,
+) -> Result<(agentfs_referee::Snapshot, Records)> {
+    read_snapshot(repo, commit, None)
+}
+
 /// The snapshot a commit holds; the Root commit's is empty. Each file's object
 /// is the one `objects` gives its identity, a file it lacks [`Error::Format`];
 /// with none, its identity's number.
