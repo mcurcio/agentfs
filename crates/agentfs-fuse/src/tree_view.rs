@@ -3717,6 +3717,41 @@ mod tests {
         assert!(area.join("t.db").exists() && !area.join("s.db").exists());
     }
 
+    /// A backing file's number that an unlink freed before the view
+    /// forgot its name, given by the area's filesystem to a new file at
+    /// another name, is a new inode: one inode is never two files. The
+    /// unlinked file's inode keeps its name until the view forgets it, and
+    /// that forget leaves the new file's inode. A hard link's second name
+    /// is the same inode.
+    #[test]
+    fn a_reused_file_number_is_a_new_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sessions = Sessions::new(groups_volume(tmp.path()));
+        let view = view(writing(&mut sessions, "client"));
+        let area = view.session.untracked_area().unwrap().path().to_owned();
+        std::fs::create_dir(area.join("a")).unwrap();
+        std::fs::create_dir(area.join("b")).unwrap();
+        std::fs::write(area.join("a/x.log"), b"x").unwrap();
+        let old = view.untracked.lookup("a/x.log").unwrap().unwrap().ino;
+        std::fs::hard_link(area.join("a/x.log"), area.join("b/l.log")).unwrap();
+        let linked = view.untracked.lookup("b/l.log").unwrap().unwrap().ino;
+        assert_eq!(linked, old, "a hard link's second name is its inode");
+        std::fs::remove_file(area.join("b/l.log")).unwrap();
+        view.untracked.forget("b/l.log");
+        let st = rustix::fs::stat(area.join("a/x.log")).unwrap();
+        // The engine's unlink, its forget not yet run; the area's next
+        // file has the number it freed.
+        std::fs::remove_file(area.join("a/x.log")).unwrap();
+        std::fs::write(area.join("b/y.log"), b"y").unwrap();
+        let new = view.untracked.attr("b/y.log", &st).ino;
+        assert_ne!(new, old, "a reused number is a new inode");
+        assert_eq!(view.untracked.path(old), Ok("a/x.log".to_owned()));
+        view.untracked.forget("a/x.log");
+        assert_eq!(view.untracked.path(old), Err(Errno::ENOENT));
+        assert_eq!(view.untracked.path(new), Ok("b/y.log".to_owned()));
+        assert_eq!(view.untracked.attr("b/y.log", &st).ino, new);
+    }
+
     /// Set in [`member_kill_worker`]'s process: the volume's state area.
     const MEMBER_WORKER: &str = "AGENTFS_TREE_VIEW_MEMBER_WORKER";
 

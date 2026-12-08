@@ -921,7 +921,11 @@ call to one half in `tree_view`, with the untracked half in
 - **Inodes.** A tracked entry's inode is its node number + 2; an untracked
   entry's is `1 << 62 | n`, `n` from the view's table keyed by the backing
   file, with the paths it is known by (more than one after a hard link), kept
-  through renames, links and unlinks. The ranges never meet: a tracked number
+  through renames, links and unlinks. A backing file is its known inode only
+  while one of those paths still leads to it: a number the area's filesystem
+  freed at an unlink and gave to a new file before the view forgot the old
+  name (another group's call on another thread) is a new inode, so one inode
+  is never two files. The ranges never meet: a tracked number
   whose inode would fall in `[1 << 62, 1 << 63)` answers `EOVERFLOW`.
 - **Names.** `lookup` finds the tracked entry first, then the area's. A new
   name (`create`, a regular file's `mknod`, `mkdir`, `symlink`) goes to the

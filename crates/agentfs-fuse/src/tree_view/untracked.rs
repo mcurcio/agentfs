@@ -130,12 +130,31 @@ impl Untracked {
     }
 
     /// The inode of the entry at `path` with status `st`; its path is
-    /// remembered.
+    /// remembered. A backing file's inode is its known one only while a
+    /// known path still names that file (`path` itself, or a hard link's
+    /// other name): the area's filesystem gives a freed number to its next
+    /// file, and an unlink is forgotten only after it returns, so meanwhile
+    /// a new file at another name, made on another thread (another group's
+    /// worker), has the unlinked file's number. Giving it the old inode
+    /// would give the kernel one inode for two files while it still holds
+    /// the first; that create fails `ENOENT` though its file is made. Such
+    /// a file gets a new inode; the old one keeps its paths until they are
+    /// forgotten.
     fn ino(&self, path: &str, st: &Stat) -> INodeNo {
         let file = file_of(st);
         let mut inodes = self.inodes();
-        let n = match inodes.by_file.get(&file) {
-            Some(n) => *n,
+        let known = inodes.by_file.get(&file).copied().filter(|n| {
+            inodes.entries.get(n).is_some_and(|(_, paths)| {
+                paths.contains(path)
+                    || paths.iter().any(|known| {
+                        self.area
+                            .stat(known)
+                            .is_ok_and(|found| found.is_some_and(|st| file_of(&st) == file))
+                    })
+            })
+        });
+        let n = match known {
+            Some(n) => n,
             None => {
                 inodes.next += 1;
                 let n = inodes.next;
@@ -153,7 +172,7 @@ impl Untracked {
     }
 
     /// The attributes of the entry at `path` with status `st`.
-    fn attr(&self, path: &str, st: &Stat) -> FileAttr {
+    pub(super) fn attr(&self, path: &str, st: &Stat) -> FileAttr {
         attr_of(self.ino(path, st), st)
     }
 
@@ -624,7 +643,10 @@ impl Untracked {
         }
         for (n, file) in gone {
             inodes.entries.remove(&n);
-            inodes.by_file.remove(&file);
+            // The file's number may be a newer file's inode by now.
+            if inodes.by_file.get(&file) == Some(&n) {
+                inodes.by_file.remove(&file);
+            }
         }
     }
 }

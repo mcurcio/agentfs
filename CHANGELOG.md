@@ -12,6 +12,16 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A database's first create could fail `ENOENT` with its file made.** A
+  tree view numbered an untracked file or a group member by its backing
+  file, and forgot an unlinked name only after the unlink returned. A file
+  made meanwhile at another name, by another group's call on another thread,
+  could get the number the unlink freed and so the unlinked file's inode,
+  which the kernel still held. Its create failed `ENOENT` though the file was
+  made, and SQLite then opened the database, its `-wal` or its `-shm`
+  read-only (`attempt to write a readonly database`). A reused number whose
+  known names no longer lead to it is now a new inode.
+
 - **A killed push no longer stops a local remote's pushes for good.** A
   tree volume's process killed inside libgit2's ref update on a path or
   `file://` remote left `<ref>.lock`, and every later push of that ref was

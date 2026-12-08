@@ -219,7 +219,12 @@ wal 1 2>"$RECEIPTS/wal.1.err" &
 w2=$!
 off 1 2>"$RECEIPTS/off.1.err" &
 w3=$!
-wait_for 300 kill_moment || fail "the loads stalled at $(logged 1) rows"
+# A load ends only through a failed call, so one that ends before the kill
+# never reaches the moment: said at once, with what each load said.
+loads_running() { kill -0 "$w1" && kill -0 "$w2" && kill -0 "$w3"; }
+moment_or_end() { kill_moment || ! loads_running; }
+wait_for 300 moment_or_end || fail "the loads stalled at $(logged 1) rows: $(cat "$RECEIPTS"/*.1.err)"
+loads_running 2>/dev/null || fail "a load ended before the kill, at $(logged 1) rows: $(cat "$RECEIPTS"/*.1.err)"
 docker kill -s KILL "$NAME" >/dev/null
 docker wait "$NAME" >/dev/null || true
 for w in "$w1" "$w2" "$w3"; do
