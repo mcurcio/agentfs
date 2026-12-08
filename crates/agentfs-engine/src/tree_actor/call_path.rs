@@ -598,7 +598,8 @@ impl Recording {
     }
 
     /// Writes a volume's state area laid out at a home's line, as
-    /// `TreeActor::lay_out` does: nothing is served; open it after.
+    /// `TreeActor::lay_out` does: nothing is served; open it after. Answers
+    /// the forks left on the home.
     ///
     /// # Errors
     ///
@@ -609,7 +610,7 @@ impl Recording {
         line: &agentfs_contracts::replication::LineSnapshot,
         objects: &Path,
         rules: crate::operator_settings::RuleFiles<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<TreeId>, Error> {
         TreeActor::lay_out(root, identity, line, objects, rules)
     }
 

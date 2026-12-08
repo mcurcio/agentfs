@@ -134,6 +134,47 @@ spec:
               says why (tree PushFailed, PushRefused, PushHeldBy or
               PushNotSettled lines).
             runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
+        - alert: AgentfsHomeFencedSaves
+          expr: |
+            increase(agentfs_home_fenced_saves_total[10m]) > 0
+              or (agentfs_home_fenced_saves_total > 0 unless agentfs_home_fenced_saves_total offset 10m)
+          labels:
+            severity: critical
+          annotations:
+            summary: "a remote-backed volume's changes reached home {{ $labels.remote }} only under fenced/ ({{ $labels.instance }})"
+            description: >-
+              Another start holds the volume's line on home {{ $labels.remote }}
+              (a forced move: a node's death, or a drain or a reboot whose node
+              was down past six minutes), so changes this host recorded and the
+              line lacks were saved under the volume's fenced/ refs, not on its
+              line. Nothing was overwritten; read them and copy what is wanted
+              through the live pod's mount.
+            runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/divergence.md#a-dead-nodes-tail
+        - alert: AgentfsHomeStopRefused
+          expr: |
+            increase(agentfs_home_stops_refused_total[10m]) > 0
+              or (agentfs_home_stops_refused_total > 0 unless agentfs_home_stops_refused_total offset 10m)
+          labels:
+            severity: warning
+          annotations:
+            summary: "a remote-backed volume's planned stop was refused ({{ $labels.reason }}) ({{ $labels.instance }})"
+            description: >-
+              A planned stop of a volume homed on {{ $labels.remote }} was
+              refused and its cache kept ({{ $labels.reason }}: forks_live is a
+              fork not dropped, unsettled a stop that ended without the home
+              settled). The pod's move waits; the node plugin stops it again.
+            runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
+        - alert: AgentfsHomeForksLeft
+          expr: agentfs_home_forks_left > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "forks of a remote-backed volume were left on home {{ $labels.remote }} ({{ $labels.instance }})"
+            description: >-
+              The cache's lay-out left {{ $value }} fork(s) whose rows on the
+              home were not dropped (a holder moved off without its stop):
+              their changes not landed in the root are not in the volume.
+            runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling
         - alert: AgentfsRemoteMisconfigured
           expr: agentfs_remote_misconfigured > 0
           labels:

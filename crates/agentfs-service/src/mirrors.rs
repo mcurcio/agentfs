@@ -82,9 +82,10 @@ struct State {
     settle: bool,
     /// What the last attempt did: `Some(None)` when it was not needed.
     finished: Option<Option<Outcome>>,
-    /// The settling stop's home holds every record built through the
-    /// stop's point (`Mirror::settled`).
-    settled: bool,
+    /// The settling stop may end: its home's line holds every record built
+    /// through the stop's point, released, or, fenced, every value it lacks
+    /// is saved under `fenced/` (`Replica::stop_may_end`).
+    stop_ended: bool,
     /// The thread has ended.
     done: bool,
     /// The home's mirror: since when the home has not held every recorded
@@ -93,6 +94,30 @@ struct State {
     /// The home's mirror: the read of the values its attempt in flight
     /// carries (none between attempts), so a hung attempt is counted too.
     attempt_from: Option<Instant>,
+    /// The home's mirror: its attempts that saved values under `fenced/`.
+    fenced_saves: u64,
+    /// The home's mirror: settling stops refused, by why.
+    stops_refused: StopsRefused,
+    /// The home's mirror: forks whose rows the lay-out left on the home.
+    forks_left: u64,
+}
+
+/// A remote-backed volume's settling stops that ended refused, by why
+/// (the `agentfs.home.stops_refused` counter).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StopsRefused {
+    /// Forks not dropped kept the line held (`ServiceError::ForksLive`).
+    pub forks_live: u64,
+    /// The stop ended without the home settled
+    /// (`ServiceError::HomeNotSettled`).
+    pub unsettled: u64,
+}
+
+/// Why a settling stop was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopRefusal {
+    ForksLive,
+    Unsettled,
 }
 
 struct Shared {
@@ -139,6 +164,28 @@ impl HomeWatch {
             .flatten()
             .min()
             .map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// How many of the home's attempts saved values only under `fenced/`
+    /// since the volume was served: another start holds the line, and what
+    /// this host recorded is not on it (the `agentfs.home.fenced_saves`
+    /// counter).
+    pub fn fenced_saves(&self) -> u64 {
+        self.shared.lock().fenced_saves
+    }
+
+    /// The settling stops this host refused, by why (the
+    /// `agentfs.home.stops_refused` counter): the cache is kept and the
+    /// stop runs again.
+    pub fn stops_refused(&self) -> StopsRefused {
+        self.shared.lock().stops_refused
+    }
+
+    /// How many forks' rows the lay-out of this host's cache left on the
+    /// home, not dropped (`tree ForkLeftOnHome`; the `agentfs.home.forks_left`
+    /// gauge): their changes not landed in the root are only on the home.
+    pub fn forks_left(&self) -> u64 {
+        self.shared.lock().forks_left
     }
 }
 
@@ -429,11 +476,11 @@ impl Mirrors {
             for (running, end) in self.running.iter().zip(ends) {
                 let state = running.shared.lock();
                 let fenced = matches!(state.finished, Some(Some(Outcome::Fenced { .. })));
-                let line = if settles(running) && state.settled && fenced {
+                let line = if settles(running) && state.stop_ended && fenced {
                     "fenced: another start holds the line; every recorded change it lacks is \
                      saved under fenced/"
                         .to_owned()
-                } else if settles(running) && state.settled {
+                } else if settles(running) && state.stop_ended {
                     "settled: the home holds every recorded change".to_owned()
                 } else if settles(running) {
                     format!(
@@ -487,13 +534,45 @@ impl Mirrors {
         }
     }
 
-    /// Whether the stop settled the home: true with no home, or when its
-    /// last attempt left it settled through the stop's point.
-    pub(crate) fn home_settled(&self) -> bool {
+    /// A settling stop refused, counted on the home's watch.
+    pub(crate) fn refused(&self, why: StopRefusal) {
+        for running in self.running.iter().filter(|running| running.home) {
+            running.shared.update(|state| match why {
+                StopRefusal::ForksLive => state.stops_refused.forks_live += 1,
+                StopRefusal::Unsettled => state.stops_refused.unsettled += 1,
+            });
+        }
+    }
+
+    /// The forks the lay-out left on the home, kept on the home's watch.
+    pub(crate) fn left_on_home(&self, forks: u64) {
+        for running in self.running.iter().filter(|running| running.home) {
+            running.shared.update(|state| state.forks_left = forks);
+        }
+    }
+
+    /// Whether a settling stop may end: true with no home, or when its last
+    /// attempt released the line through the stop's point, or, fenced,
+    /// saved every value the line lacks.
+    pub(crate) fn home_stop_ended(&self) -> bool {
         self.running
             .iter()
             .filter(|running| running.home)
-            .all(|running| running.shared.lock().settled)
+            .all(|running| running.shared.lock().stop_ended)
+    }
+
+    /// The stop with no last attempt and no report, then every mirror's
+    /// thread joined, however long the attempt it had in flight takes (each
+    /// call to a remote is bounded, and a cancelled attempt starts no new
+    /// one): what removes a cache, never served, waits for, so no attempt
+    /// writes under the state area once it is removed.
+    pub(crate) fn stop_and_join(&mut self) {
+        self.stop(Duration::ZERO, false, false);
+        for running in &mut self.running {
+            if let Some(thread) = running.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     /// The stop with no last attempt and no report, waiting only for a
@@ -540,10 +619,15 @@ pub fn credentials_under(remotes: &[RemoteSpec], at: &Path) -> Option<Credential
 
 /// The built values for a settling stop: a failed read is retried on
 /// `retry` (default: `RetrySchedule::DEFAULT`), with no deadline, as the
-/// home's attempts are; none only once history has stopped.
+/// home's attempts are; none only once history has stopped (or the
+/// failpoint `service.settle_history_stopped` says it has), and the stop
+/// then ends with the home not settled.
 fn built_for_settling(first: &Running, retry: Option<RetrySchedule>) -> Option<Carried> {
     let retry = retry.unwrap_or(RetrySchedule::DEFAULT);
     let mut failures = 0u32;
+    if agentfs_failpoints::hit("service.settle_history_stopped").is_err() {
+        return None;
+    }
     loop {
         match first.source.built_all() {
             Ok(carried) => return Some(carried),
@@ -775,7 +859,7 @@ impl<M: Replica> Driver<M> {
 
     /// The stop's last attempt, once the source is cancelled. A home that
     /// settles is attempted on the mirror's schedule until it is settled
-    /// through the stop's point (`Mirror::settle`, `Mirror::settled`): a
+    /// through the stop's point (`Mirror::settle`, `Mirror::stop_may_end`): a
     /// failed, refused or held attempt is retried, with no deadline.
     fn last_attempt(&mut self) {
         let (carried, settle) = {
@@ -802,12 +886,12 @@ impl<M: Replica> Driver<M> {
             let outcome = offered.as_ref().map(|o| o.settled.outcome.clone());
             self.track(offered.as_ref(), read_at);
             self.end(offered.as_ref());
-            let settled = settle && self.mirror.settled(carried.at);
+            let ended = settle && self.mirror.stop_may_end(carried.at);
             self.shared.update(|state| {
                 state.finished = Some(outcome);
-                state.settled = settled;
+                state.stop_ended = ended;
             });
-            if !settle || settled {
+            if !settle || ended {
                 return;
             }
             failures = failures.saturating_add(1);
@@ -834,7 +918,12 @@ impl<M: Replica> Driver<M> {
             return;
         };
         let settled = agentfs_replication::settles(&offered.settled.outcome);
+        let fenced =
+            matches!(&offered.settled.outcome, Outcome::Fenced { saved, .. } if !saved.is_empty());
         self.shared.update(|state| {
+            if fenced {
+                state.fenced_saves += 1;
+            }
             if settled {
                 state.unsettled_since = None;
             } else if state.unsettled_since.is_none() {

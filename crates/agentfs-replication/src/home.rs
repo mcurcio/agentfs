@@ -89,16 +89,18 @@ impl<H: Home> HomeMirror<H> {
 
     /// A planned stop's attempt at `carried`, once it may end: one attempt
     /// that releases the line with every value, unless the stop is
-    /// [`HomeMirror::settled`] through `carried.at` already.
+    /// [`HomeMirror::stop_may_end`] through `carried.at` already.
     pub fn settle(&mut self, carried: &Carried) -> Option<Offered> {
         self.book.seen = Some(carried.at);
-        (!self.settled(carried.at)).then(|| self.attempt(carried, true))
+        (!self.stop_may_end(carried.at)).then(|| self.attempt(carried, true))
     }
 
-    /// Whether a planned stop may end through `through`: the last attempt,
-    /// at or past it, released the line with every value, or (fenced) saved
-    /// every value the line lacks under `fenced/<hold>/`.
-    pub fn settled(&self, through: BuiltPoint) -> bool {
+    /// Whether a planned stop may end through `through` (docs/remotes.md,
+    /// "Settled"): the last attempt, at or past it, released the line with
+    /// every value (settled), or, fenced, saved every value the line lacks
+    /// under `fenced/<hold>/` (not settled: [`settles`](crate::settles)
+    /// answers false, and the unsettled age keeps counting).
+    pub fn stop_may_end(&self, through: BuiltPoint) -> bool {
         self.book.settled_by(through, |outcome| {
             matches!(
                 outcome,

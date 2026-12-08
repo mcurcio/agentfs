@@ -287,7 +287,8 @@ released the line. A node declared dead (`node.kubernetes.io/out-of-service`,
 or the pod force-deleted, whose volume Kubernetes then detaches by force
 once the node is not Ready and six minutes have passed since the pod left),
 or a planned move held past those six minutes whose node then turns
-unready, loses the line to the pod that took it, `<uid>`
+unready (a reboot without a drain, where the kubelet runs graceful node
+shutdown, is one), loses the line to the pod that took it, `<uid>`
 ([csi](../csi.md#15-remote-backed-volumes)). Whatever the dead pod, `<hold>`,
 recorded after its last push that landed is its tail. When it pushes again
 (its host never stopped, or its leaving), `holder` names another pod, so the
@@ -331,8 +332,12 @@ git update-ref -d "refs/agentfs/$VOL/v0/fenced/$HOLD/root" <value it holds>
 A cache that never pushed its tail and whose node does not come back is
 lost from history, as [csi](../csi.md#15-remote-backed-volumes) says.
 
-A pod whose pushes are fenced raises `AgentfsHomeUnsettled` while it
-runs: it is never settled. Its saves end its stop, so its leaving ends, and
+Each fenced attempt that saves values counts on
+`agentfs.home.fenced_saves{remote}` (the Prometheus series
+`agentfs_home_fenced_saves_total`), and alert `AgentfsHomeFencedSaves` fires
+at its first count: the host flushes it at its exit, so a leaving that saves
+a tail and ends within seconds raises it too. A pod whose pushes are fenced
+also raises `AgentfsHomeUnsettled` while it runs: it is never settled. Its saves end its stop, so its leaving ends, and
 the next start lays out at the line without its changes: recover them from
 the saves as above.
 

@@ -309,7 +309,7 @@ fn every_held_attempt_leases_line_at_its_snapshot() {
     assert!(matches!(outcome(&third), Outcome::Held { .. }));
     assert_eq!(fake.with(|s| s.fetches), 1);
     assert_eq!(fake.with(|s| s.lines[2].1), commit(77));
-    assert!(!m.settled(BuiltPoint(3)), "only a release ends a stop");
+    assert!(!m.stop_may_end(BuiltPoint(3)), "only a release ends a stop");
     assert!(settles(outcome(&third)));
 }
 
@@ -342,7 +342,7 @@ fn another_hold_fences_and_saves_only_what_the_line_lacks() {
     assert_eq!(saves[1].rule, Rule::CreateOnly);
     assert!(!settles(outcome(&offered)), "a fenced writer is unsettled");
     assert!(
-        m.settled(BuiltPoint(1)),
+        m.stop_may_end(BuiltPoint(1)),
         "its stop may end: its tail is saved"
     );
     // A tail the line already holds saves nothing.
@@ -485,13 +485,13 @@ fn a_lost_lease_reads_the_home_again() {
 fn the_stop_releases_the_line_leased_at_its_hold() {
     let (mut m, fake) = held_by_me(None);
     m.offer(&carried(1, 2, 102), Woke::Built);
-    assert!(!m.settled(BuiltPoint(1)));
+    assert!(!m.stop_may_end(BuiltPoint(1)));
     let released = m.settle(&carried(2, 2, 103)).expect("attempted");
     assert!(matches!(
         released.settled.outcome,
         Outcome::Held { released: true, .. }
     ));
-    assert!(m.settled(BuiltPoint(2)));
+    assert!(m.stop_may_end(BuiltPoint(2)));
     let (_, _, release) = fake.with(|s| s.lines[1].clone());
     let (record, leased) = release.expect("a release");
     assert_eq!(leased, commit(90), "leased at the holder read");
@@ -515,7 +515,7 @@ fn the_stop_releases_the_line_leased_at_its_hold() {
         Outcome::Held { released: true, .. }
     ));
     assert_eq!(fake.with(|s| (s.lines.len(), s.saves.len())), (2, 0));
-    assert!(again.settled(BuiltPoint(2)));
+    assert!(again.stop_may_end(BuiltPoint(2)));
 }
 
 /// Another volume's prefix holds nothing of this volume's; a home with no

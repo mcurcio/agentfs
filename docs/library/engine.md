@@ -765,7 +765,8 @@ object of `objects` copied into the history repository, which holds the
 line's whole history (no `shallow` file), each carried tip its built
 pointer, the root's files read whole, a journal whose first record is
 `line.floors.next_record()`, every directory it writes synced, then
-opened. `with_rules(exclude, attributes)` names the operator's rule files a
+opened; it answers a `LaidOut`, the identity and the forks whose rows on
+the line were not dropped and were left out (`forks_left`). `with_rules(exclude, attributes)` names the operator's rule files a
 lay-out installs before it reads each file's form.
 
 `StoreError` from a tree actor failure: `Stopped` and an unknown fsync
@@ -791,7 +792,7 @@ the binary's `mount` and `host` included. The signal names are in
 | `observe_takes(&meter, counts)` | Once per served volume | `agentfs.takes.failing`, `agentfs.takes.failed` |
 | `observe_patches(&meter, counts)` | Once per served volume | `agentfs.patch.queue_depth`, `agentfs.patch.held`, `agentfs.patch.blocked` (0 or 1), from a `QueueCounts` (`QueueRun::counts`) |
 | `observe_collisions(&meter, volume, counts)` | Once per served volume | `agentfs.takes.collided`, by `volume` (the name passed) and `tree` |
-| `observe_home(&meter, home, age)` | Once per served remote-backed volume | `agentfs.home.unsettled_age` in seconds, by `remote` (the home's name), from the service's `HomeWatch::unsettled_for` |
+| `observe_home(&meter, home, read)` | Once per served remote-backed volume | From one `HomeReadings` read at each collection, by `remote` (the home's name): `agentfs.home.unsettled_age` in seconds, the counters `agentfs.home.fenced_saves` and `agentfs.home.stops_refused` (by `reason`, `forks_live` or `unsettled`), and the gauge `agentfs.home.forks_left`; the binary fills them from the service's `HomeWatch` |
 
 Each `counts` is a `Weak` of a function the caller keeps alive as long as
 the instruments should read it; each collection calls it and reads nothing

@@ -358,6 +358,64 @@ fn lease(path: &Path) -> std::io::Result<FileLock> {
     FileLock::wait(FileLock::open(path)?, Mode::Exclusive)
 }
 
+/// A remote-backed host whose stop finds a fork not dropped (forks do not
+/// move with their volume) exits non-zero, the line still held, so the
+/// launcher keeps the cache; a leaving host started on that cache exits
+/// non-zero again while the fork lives.
+#[test]
+fn a_remote_backed_stop_with_a_live_fork_exits_non_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home.git");
+    std::fs::create_dir_all(&home).unwrap();
+    git_at(&home, &["init", "--quiet", "--bare"]);
+    let conf = dir.path().join("operator.conf");
+    std::fs::write(
+        &conf,
+        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
+    )
+    .unwrap();
+    let conf = conf.to_str().unwrap();
+    let id = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9";
+    let made = Volume {
+        dir: tempfile::tempdir().unwrap(),
+        id: String::new(),
+    };
+    let out = made
+        .command()
+        .args(["init", "--volume", "t", "--include", conf, "--home", "home"])
+        .args(["--volume-id", id])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let node = Volume {
+        dir: tempfile::tempdir().unwrap(),
+        id: String::new(),
+    };
+    let common = ["--home", "home", "--volume-id", id, "--include", conf];
+    let mut host = node.host(&[&common[..], &["--staged-for", "ns/p/uid-1"]].concat());
+    host.hello();
+    forked(&host.ask(&fork_create(TreeRef::Root, "k", Landing::Automatic)));
+    let (status, log) = host.eof();
+    assert_ne!(status.code(), Some(0), "{log}");
+    assert!(log.contains("tree ForksLive: "), "{log}");
+    let holder = git_at(
+        &home,
+        &[
+            "log",
+            "-1",
+            "--format=%(trailers:key=Agentfs-Holder-State,valueonly)",
+            "refs/agentfs/t/v0/holder",
+        ],
+    );
+    assert_eq!(holder.trim(), "held", "the line is not released");
+    let mut leaving = node.host(&[&common[..], &["--leaving"]].concat());
+    leaving.hello();
+    let (status, log) = leaving.eof();
+    assert_ne!(status.code(), Some(0), "{log}");
+    assert!(log.contains("tree ForksLive: "), "{log}");
+    assert!(node.state().exists(), "the cache is kept");
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }

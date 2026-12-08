@@ -235,7 +235,12 @@ Each is a line `tree PushDiverged: <remote>: <ref> holds <found>; saved as
 A remote is **settled** through a built point when its prefix's root holds
 the root built there; a home, when its `line` holds every carried value
 built there ([Homes](#homes)). The published branch never counts, so a branch a
-forge protects or a pull request moved never holds a remote back. A
+forge protects or a pull request moved never holds a remote back. A home's
+planned stop **may end** when the home is settled through the stop's point
+with the line released, or, for a writer another start fenced, once every
+value the line lacks is saved under `fenced/` (`Replica::stop_may_end`). A
+fenced writer is never settled: `agentfs.home.unsettled_age` counts it
+(`agentfs_replication::settles`), while its leaving ends and exits 0. A
 volume's release does not wait for its remotes: the stop gives them one last
 push (next), and records that miss it reach a remote at a later start.
 
@@ -387,7 +392,11 @@ The home is pushed to unlike a mirror:
   recorded, 0 while it holds them, through the stop's push too; a fenced
   writer is never settled ([telemetry](telemetry.md#metrics)); alert
   `AgentfsHomeUnsettled` and
-  [runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#homes).
+  [runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#homes). Beside it,
+  `agentfs.home.fenced_saves` counts attempts saved only under `fenced/`,
+  `agentfs.home.stops_refused{reason}` planned stops refused, and
+  `agentfs.home.forks_left` the forks the lay-out left on the home; a host
+  flushes them at its exit.
 
 ### The log lines
 

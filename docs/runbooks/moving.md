@@ -144,6 +144,13 @@ node, which lays its cache out from the home
   `fenced/<its pod uid>/` ([divergence](divergence.md#a-dead-nodes-tail)). Keep the
   node Ready until the drain ends, or run kube-controller-manager with
   `--disable-force-detach-on-timeout` ([csi](../csi.md#15-remote-backed-volumes)).
+- **Reboot a node only after a drain.** Where the kubelet runs graceful
+  node shutdown, a reboot without a drain terminates the pod and starts the
+  move, but the leaving stops with the node. A node back within six minutes
+  goes on with the leaving; one down longer has the volume detached by
+  force, a forced move as above (`AgentfsHomeFencedSaves` fires once the old
+  node's tail lands under `fenced/`). A drain's leaving runs while the node
+  is Ready, so `kubectl drain` first, then reboot.
 - **No controller** (`agentfs-csi-controller` not Ready): no volume of the
   driver is attached, so every new pod of the driver's volumes waits in
   `ContainerCreating`; running pods go on. Read its `csi-attacher` log.
@@ -156,6 +163,78 @@ saves its tail under `fenced/<its pod uid>/`
 ([divergence](divergence.md#a-dead-nodes-tail)). A start whose stage push did
 not land removes its cache, never served, and waits (`tree StageNotLanded`);
 the kubelet's retry lays out again.
+
+### A remote-backed volume under a new claim
+
+A claim deleted and created again under the same name gets a new PV, so a
+new, empty volume; the old volume's history stays on its home under its
+prefix, and no PV names it any more (DeleteVolume removes nothing from a
+home). To bind the old volume to a claim again, write a static PV for it.
+This procedure is not tested on kind.
+
+1. Find the prefix on the home. The class's default `volumeName` is
+   `<namespace>.<claim>.<pv>`:
+
+   ```sh
+   git ls-remote "$HOME_URL" 'refs/agentfs/<namespace>.<claim>.*/v0/root'
+   ```
+
+   The volume's name is the part between `refs/agentfs/` and `/v0/root`;
+   its last part, `<pv>`, is the old PV's name.
+2. Read the volume's id from its root:
+
+   ```sh
+   git --git-dir "$SCRATCH" fetch -q "$HOME_URL" "refs/agentfs/$VOL/v0/root"
+   git --git-dir "$SCRATCH" log -1 --format='%(trailers:key=Agentfs-Volume-Id,valueonly)' FETCH_HEAD
+   ```
+
+3. Make sure no node serves it (`kubectl get volumeattachment` names no
+   `<pv>.home-<remote>`), then create the PV, bound to the new claim, and
+   the claim, which names the PV:
+
+   ```yaml
+   apiVersion: v1
+   kind: PersistentVolume
+   metadata:
+     name: <pv>
+   spec:
+     capacity: { storage: 1Gi }
+     accessModes: [ReadWriteOncePod]
+     persistentVolumeReclaimPolicy: Delete
+     storageClassName: ""
+     claimRef: { namespace: <namespace>, name: <claim> }
+     nodeAffinity:
+       required:
+         nodeSelectorTerms:
+           - matchExpressions:
+               - key: topology.agentfs.mcurcio.github.io/plugin
+                 operator: In
+                 values: ["true"]
+     csi:
+       driver: agentfs.mcurcio.github.io
+       volumeHandle: <pv>.home-<remote>
+       volumeAttributes:
+         profile: <the class's profile>
+         volumeName: <namespace>.<claim>.<pv>
+         homeRemote: <remote>
+         volumeId: <the id from step 2>
+   ---
+   apiVersion: v1
+   kind: PersistentVolumeClaim
+   metadata: { namespace: <namespace>, name: <claim> }
+   spec:
+     accessModes: [ReadWriteOncePod]
+     storageClassName: ""
+     volumeName: <pv>
+     resources: { requests: { storage: 1Gi } }
+   ```
+
+   The handle must be `<pv>.home-<remote>`, as every node knows a
+   remote-backed volume from it ([csi](../csi.md#15-remote-backed-volumes)).
+   The first pod takes the line and lays the volume out with its whole
+   history. Deleting this claim again removes nothing from the home.
+
+### A node-homed volume
 
 **A node-homed volume does not move.** It never leaves its node, and a class
 with `startFrom` is refused (`startFrom is not built on tree volumes`).

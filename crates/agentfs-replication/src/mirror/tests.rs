@@ -365,7 +365,7 @@ fn a_moved_ref_is_saved_and_the_published_branch_only_reported() {
     // The published branch never counts (docs/remotes.md, "Settled"): the
     // remote holds every carried ref, so the attempt settles.
     assert!(settles(&offered.settled.outcome));
-    assert!(m.settled(BuiltPoint(1)));
+    assert!(m.stop_may_end(BuiltPoint(1)));
     // Divergence does not back off.
     assert_eq!(
         m.wait(),
@@ -542,11 +542,11 @@ fn settled_counts_saves() {
     }));
     // A mirror is settled through a point only by an attempt at or past it.
     let (mut m, _fake) = mirror(None);
-    assert!(!m.settled(BuiltPoint(1)));
+    assert!(!m.stop_may_end(BuiltPoint(1)));
     m.offer(&carried(2, 1), Woke::Built);
-    assert!(m.settled(BuiltPoint(1)));
-    assert!(m.settled(BuiltPoint(2)));
-    assert!(!m.settled(BuiltPoint(3)));
+    assert!(m.stop_may_end(BuiltPoint(1)));
+    assert!(m.stop_may_end(BuiltPoint(2)));
+    assert!(!m.stop_may_end(BuiltPoint(3)));
 }
 
 /// A settling stop attempts until the remote is settled through its point:
@@ -559,14 +559,14 @@ fn a_settling_stop_attempts_until_settled() {
     fake.answer(Ok(PushReport::Stopped(vec![(root_ref(), commit(50))])));
     m.offer(&carried(1, 1), Woke::Built);
     assert!(m.finish(&carried(1, 1)).is_none(), "finish skips a holder");
-    assert!(!m.settled(BuiltPoint(1)));
+    assert!(!m.stop_may_end(BuiltPoint(1)));
     fake.answer(Ok(PushReport::Stopped(vec![(root_ref(), commit(50))])));
     let again = m.settle(&carried(1, 1)).expect("attempted again");
     assert!(matches!(again.settled.outcome, Outcome::HeldBy { .. }));
     // The holder gone: the next attempt pushes and settles.
     let pushed = m.settle(&carried(1, 1)).expect("attempted again");
     assert!(settles(&pushed.settled.outcome), "{:?}", pushed.settled);
-    assert!(m.settled(BuiltPoint(1)));
+    assert!(m.stop_may_end(BuiltPoint(1)));
     assert!(m.settle(&carried(1, 1)).is_none(), "settled: nothing to do");
     assert_eq!(fake.pushes().len(), 3);
 }

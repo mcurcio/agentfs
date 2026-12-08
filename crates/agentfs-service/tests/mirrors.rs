@@ -5,6 +5,8 @@
 
 #[path = "support/git_http.rs"]
 mod git_http;
+#[path = "support/patch.rs"]
+mod patch_support;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1310,16 +1312,7 @@ impl HomeVolume {
     /// The start of `vol-h` at the cache `state` for the pod `uid`, retried
     /// on [`QUICK`].
     fn start(&self, state: &Path, uid: &str) -> Result<Domains, agentfs_service::ServiceError> {
-        use agentfs_contracts::name::Label;
-        use agentfs_contracts::volume::StartFor;
-        self.start_for(
-            state,
-            StartFor::Pod(PodContext {
-                pod_uid: Some(Label::parse(uid).unwrap()),
-                node: Some(Label::parse(&format!("node-{uid}")).unwrap()),
-                ..PodContext::default()
-            }),
-        )
+        self.start_for(state, pod_start(uid))
     }
 
     /// The start of `vol-h` at the cache `state` as a leaving: a planned
@@ -1333,6 +1326,16 @@ impl HomeVolume {
         state: &Path,
         start_for: agentfs_contracts::volume::StartFor,
     ) -> Result<Domains, agentfs_service::ServiceError> {
+        self.start_including(state, start_for, vec![self.include.clone()])
+    }
+
+    /// As [`HomeVolume::start_for`], a laid-out cache given `includes`.
+    fn start_including(
+        &self,
+        state: &Path,
+        start_for: agentfs_contracts::volume::StartFor,
+        includes: Vec<PathBuf>,
+    ) -> Result<Domains, agentfs_service::ServiceError> {
         use agentfs_contracts::name::RemoteName;
         use agentfs_service::HomeStart;
         let start = HomeStart {
@@ -1340,7 +1343,7 @@ impl HomeVolume {
             id: self.id,
             home: RemoteName::parse("home").unwrap(),
             start_for,
-            includes: vec![self.include.clone()],
+            includes,
             exclude: None,
             attributes: None,
             fetched: state.with_extension("fetch"),
@@ -1358,6 +1361,16 @@ impl HomeVolume {
             took,
         }
     }
+}
+
+/// A start for the pod `uid` on the node `node-<uid>`.
+fn pod_start(uid: &str) -> agentfs_contracts::volume::StartFor {
+    use agentfs_contracts::name::Label;
+    agentfs_contracts::volume::StartFor::Pod(PodContext {
+        pod_uid: Some(Label::parse(uid).unwrap()),
+        node: Some(Label::parse(&format!("node-{uid}")).unwrap()),
+        ..PodContext::default()
+    })
 }
 
 /// `vol-h` made on `home`: its id, its include and the settings it gives.
@@ -1528,6 +1541,7 @@ fn a_live_writer_yields_to_a_take() {
             watch.unsettled_for() > Duration::ZERO,
             "a fenced attempt is not on the line"
         );
+        assert!(watch.fenced_saves() >= 1, "the fenced save is counted");
         let on_home = refs(&home);
         assert_eq!(on_home[&root], b_root, "the root stays B's");
         assert_eq!(on_line(&home, "root"), Some(b_root));
@@ -2131,6 +2145,7 @@ fn a_settling_stop_refuses_while_a_fork_lives() {
     let dir = tempfile::tempdir().unwrap();
     let home = bare(&dir.path().join("home.git"));
     let (_volume, mut staged) = on_home(dir.path(), &home);
+    let watch = staged.domains.home_watch().unwrap();
     let key = ForkKey::parse("k").unwrap();
     staged
         .domains
@@ -2148,8 +2163,319 @@ fn a_settling_stop_refuses_while_a_fork_lives() {
         matches!(&refused, Err(agentfs_service::ServiceError::ForksLive(forks)) if forks.len() == 1),
         "{refused:?}"
     );
+    assert_eq!(
+        watch.stops_refused(),
+        agentfs_service::StopsRefused {
+            forks_live: 1,
+            unsettled: 0
+        }
+    );
     drop(staged);
     // The line is not released: the volume's next start comes back to the
     // cache that holds the fork.
     assert_eq!(holder_of(&home), holder("uid-1", "held"));
+}
+
+/// A mirror of a remote-backed volume (here `origin`, beside its home) that
+/// lagged behind the home while A served it catches up from B's cache after
+/// a planned move: B's cache holds the volume's full history (the owner,
+/// 2026-12-08, "Q2. Full history"), so the pack from the mirror's old tip to
+/// B's head is built from it. `url` is `mirror`'s.
+fn a_lagging_mirror_catches_up_after_a_move(dir: &Path, mirror: &Path, url: &str) {
+    let home = bare(&dir.join("home.git"));
+    let made = HomeVolume::make_with(dir, &home, &origin(url, None));
+    let (cache_a, cache_b) = two_caches(dir);
+    let status = |staged: &Staged, remote: &str| {
+        staged
+            .settle()
+            .into_iter()
+            .find(|status| status.remote.as_str() == remote)
+            .and_then(|status| status.last)
+            .map(|last| last.outcome)
+    };
+    let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+    a.save("a.txt", b"one\n");
+    assert_eq!(status(&a, "origin"), Some(clean()));
+    let lagged = refs(mirror)[&prefixed("vol-h", "root")].clone();
+    assert_eq!(lagged, a.head());
+    // The mirror is gone for the rest of A's tenure (a local remote runs
+    // no hooks to refuse with).
+    let away = mirror.with_extension("away");
+    std::fs::rename(mirror, &away).unwrap();
+    a.save("a.txt", b"two\n");
+    a.save("a.txt", b"three\n");
+    assert!(held(&status(&a, "home").unwrap()));
+    a.unstage();
+    a.domains.stop_settled(Duration::from_millis(100)).unwrap();
+    drop(a);
+    std::fs::rename(&away, mirror).unwrap();
+    assert_eq!(refs(mirror)[&prefixed("vol-h", "root")], lagged);
+    let mut b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+    b.save("b.txt", b"from b\n");
+    assert!(held(&status(&b, "home").unwrap()));
+    assert_eq!(status(&b, "origin"), Some(clean()));
+    let root = prefixed("vol-h", "root");
+    assert_eq!(refs(mirror)[&root], b.head(), "the mirror reached B's head");
+    assert_eq!(file_at(mirror, &root, "a.txt"), "three");
+    assert_eq!(file_at(mirror, &root, "b.txt"), "from b");
+    git(mirror, &["fsck", "--connectivity-only"]);
+}
+
+#[test]
+fn a_lagging_mirror_catches_up_after_a_move_on_a_local_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = bare(&dir.path().join("mirror.git"));
+    a_lagging_mirror_catches_up_after_a_move(dir.path(), &mirror, mirror.to_str().unwrap());
+}
+
+#[test]
+fn a_lagging_mirror_catches_up_after_a_move_over_smart_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = bare(&dir.path().join("served").join("mirror.git"));
+    let server = GitHttp::serve(&dir.path().join("served"));
+    let volumes = dir.path().join("vols");
+    std::fs::create_dir_all(&volumes).unwrap();
+    a_lagging_mirror_catches_up_after_a_move(&volumes, &mirror, &server.url("mirror.git"));
+}
+
+/// A post-receive hook in `home` that, once, rewrites the `holder` a take
+/// for `from` wrote so that it names `to`: another start's take landing
+/// right after this one, before its stage push.
+fn overtake(home: &Path, from: &str, to: &str) {
+    let hook = home.join("hooks/post-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let holder = prefixed("vol-h", "holder");
+    let once = home.join("overtaken");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nwhile read old new name; do\n  [ \"$name\" = '{holder}' ] || continue\n  \
+             [ -e '{once}' ] && continue\n  git cat-file commit \"$new\" | grep -q \
+             'Agentfs-Holder-Pod: {from}$' || continue\n  touch '{once}'\n  c=$(git cat-file \
+             commit \"$new\" | sed 's/Agentfs-Holder-Pod: {from}$/Agentfs-Holder-Pod: {to}/' | \
+             git hash-object -t commit -w --stdin)\n  git update-ref \"$name\" \"$c\" \
+             \"$new\"\ndone\nexit 0\n",
+            once = once.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// A start whose take another start overtook before its stage push (the
+/// home's `holder` names pod 3 by then): its stage lands nothing on the
+/// line, the cache it laid out is removed, never served, and it waits as
+/// fenced; the holder stays pod 3's.
+#[test]
+fn an_overtaken_take_lands_nothing_on_the_line_and_keeps_no_cache() {
+    use agentfs_contracts::volume::StartBlocked;
+    let Some(stderr) = in_child("an_overtaken_take_lands_nothing_on_the_line_and_keeps_no_cache")
+    else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let made = HomeVolume::make(dir.path(), &home);
+        let (cache_a, cache_b) = two_caches(dir.path());
+        let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+        a.save("a.txt", b"from a\n");
+        a.unstage();
+        a.domains.stop_settled(Duration::from_millis(100)).unwrap();
+        drop(a);
+        let line = refs(&home)[&prefixed("vol-h", "line")].clone();
+        overtake(&home, "uid-2", "uid-3");
+        match made.start(&cache_b, "uid-2") {
+            Err(agentfs_service::ServiceError::StartWaits(StartBlocked::Fenced)) => {}
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("an overtaken start served"),
+        }
+        assert!(home.join("overtaken").exists(), "the hook never ran");
+        assert!(
+            !cache_b.exists(),
+            "the cache, never served, is removed: {:?}",
+            walkdir(&cache_b)
+        );
+        assert!(!cache_b.with_extension("laying-out").exists());
+        assert_eq!(holder_of(&home), holder("uid-3", "held"));
+        let on_home = refs(&home);
+        assert_eq!(on_home[&prefixed("vol-h", "line")], line, "the line is A's");
+        assert!(
+            saves(&home)
+                .keys()
+                .all(|name| name.starts_with(&prefixed("vol-h", "fenced/uid-2/"))),
+            "{:?}",
+            saves(&home)
+        );
+        return;
+    };
+    assert!(stderr.contains("tree StageNotLanded: vol-h: "), "{stderr}");
+}
+
+/// A lay-out that fails after the line was taken and the cache written
+/// (here its includes, which must be absolute) leaves the lay-out marker
+/// beside the cache. The next start removes that cache, never served, and
+/// lays out again without taking the line again: `holder` still names it.
+#[test]
+fn a_failed_lay_out_is_marked_and_laid_out_again_without_a_second_take() {
+    let Some(stderr) =
+        in_child("a_failed_lay_out_is_marked_and_laid_out_again_without_a_second_take")
+    else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let made = HomeVolume::make(dir.path(), &home);
+        let cache = dir.path().join("cache");
+        let marker = cache.with_extension("laying-out");
+        let failed = made.start_including(
+            &cache,
+            pod_start("uid-1"),
+            vec![PathBuf::from("relative.conf")],
+        );
+        assert!(failed.is_err(), "a relative include was written");
+        assert!(marker.exists(), "the lay-out was not marked");
+        assert!(
+            cache.join("history.git").exists(),
+            "the lay-out wrote the cache"
+        );
+        assert_eq!(holder_of(&home), holder("uid-1", "held"));
+        let staged = HomeVolume::staged(made.start(&cache, "uid-1").unwrap());
+        assert!(!marker.exists());
+        assert!(held(&staged.outcome()));
+        assert_eq!(on_line(&home, "rows/volume"), Some(staged.built().1));
+        return;
+    };
+    assert!(
+        stderr.contains("tree CacheNeverStaged: vol-h: "),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("tree LineTaken: vol-h: ").count(),
+        1,
+        "one take: {stderr}"
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test is its own composition root"
+)]
+fn integrator() -> agentfs_contracts::caps::IntegratorCap {
+    agentfs_contracts::caps::IntegratorCap::mint(&Minter::new())
+}
+
+/// The patch queue after a move (docs/patches.md): a patch whose parent is
+/// a root commit A recorded before the move, older than B's lay-out, lands
+/// on B's cache, which holds the volume's full history.
+#[test]
+fn a_patch_on_an_older_base_lands_after_a_move() {
+    use agentfs_contracts::patches::{PatchAccept, PatchNumber, Verdict};
+    use agentfs_contracts::replication::{CommitId, Prefix};
+    use agentfs_engine::inbox::InboxRepo;
+    use agentfs_engine::operator_settings::PatchSettings;
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let made = HomeVolume::make(dir.path(), &home);
+    let (cache_a, cache_b) = two_caches(dir.path());
+    let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+    a.save("a.txt", b"one\n");
+    let base: CommitId = a.head().parse().unwrap();
+    a.save("a.txt", b"two\n");
+    a.unstage();
+    a.domains.stop_settled(Duration::from_millis(100)).unwrap();
+    drop(a);
+    let mut b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+    let prefix = Prefix::of(&VolumeName::parse("vol-h").unwrap());
+    let inbox = InboxRepo::ensure(&cache_b, &prefix)
+        .unwrap()
+        .path()
+        .to_path_buf();
+    let one = PatchNumber::new(1).unwrap();
+    let tip = patch_support::patch(&inbox, base, &[("p.txt", b"patched\n")], "iac's change");
+    patch_support::queue(&inbox, &prefix, one, tip);
+    let settings = PatchSettings {
+        remote: None,
+        fetch_timeout: None,
+        accept: PatchAccept::CleanMerge,
+    };
+    let run = b
+        .domains
+        .run_patches(&integrator(), &cache_b, &settings)
+        .unwrap();
+    assert!(
+        matches!(run.verdicts.as_slice(), [(n, Verdict::Landed { .. })] if *n == one),
+        "{run:?}"
+    );
+    let head = b.head();
+    let history = cache_b.join("history.git");
+    assert_eq!(file_at(&history, &head, "p.txt"), "patched");
+    assert_eq!(file_at(&history, &head, "a.txt"), "two");
+    assert!(held(&b.outcome()));
+    drop(b);
+}
+
+/// A settling stop that ended without the home settled (here history
+/// stopped before the stop's values were read: the failpoint
+/// `service.settle_history_stopped`) is refused `HomeNotSettled`, never
+/// answered settled: the launcher keeps the cache and stops it again. The
+/// line stays held, never released.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_stop_that_ends_unsettled_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let (_volume, mut staged) = on_home(dir.path(), &home);
+    let watch = staged.domains.home_watch().unwrap();
+    staged.save("a.txt", b"last\n");
+    staged.unstage();
+    let guard = agentfs_failpoints::configure("service.settle_history_stopped=error").unwrap();
+    let refused = staged.domains.stop_settled(Duration::from_millis(100));
+    drop(guard);
+    assert!(
+        matches!(refused, Err(agentfs_service::ServiceError::HomeNotSettled)),
+        "{refused:?}"
+    );
+    assert_eq!(watch.stops_refused().unsettled, 1);
+    drop(staged);
+    assert_eq!(holder_of(&home), holder("uid-1", "held"));
+}
+
+/// A forced move off a cache that held a live fork: the fork's row is on
+/// the home, not dropped, so B's lay-out leaves it out (forks do not move)
+/// and B's home watch counts it (the `agentfs.home.forks_left` gauge).
+#[test]
+fn a_fork_left_on_the_home_is_counted_at_the_lay_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let made = HomeVolume::make(dir.path(), &home);
+    let (cache_a, cache_b) = two_caches(dir.path());
+    let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+    let fork = a
+        .domains
+        .fork(
+            TreeId::Root,
+            Some(ForkKey::parse("k").unwrap()),
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+        )
+        .unwrap();
+    a.save_in(fork, "f.txt", b"on the fork\n");
+    a.save("a.txt", b"from a\n");
+    assert!(held(&a.outcome()));
+    // A's node dies: no stop, the line still A's.
+    drop(a);
+    let b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+    let watch = b.domains.home_watch().unwrap();
+    assert_eq!(watch.forks_left(), 1);
+    assert_eq!(watch.fenced_saves(), 0);
+    drop(b);
+}
+
+/// Every path under `dir`, for a failure's message.
+fn walkdir(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            out.push(entry.path());
+            out.extend(walkdir(&entry.path()));
+        }
+    }
+    out
 }

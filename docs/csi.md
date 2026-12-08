@@ -274,7 +274,9 @@ value `classAdmission.enabled`) refuses any other.
 
 The name must contain `{pvName}`, which the provisioner never reuses, so every
 claim is a volume of its own: a claim deleted and created again is a new
-volume, and the old one stays kept on its node.
+volume, and the old one stays kept on its node (a remote-backed one on its
+home: [moving](runbooks/moving.md#a-remote-backed-volume-under-a-new-claim)
+binds it to a new claim).
 
 **Static PVs.** A kept volume on a node can be mounted again through a PV
 whose `csi.volumeHandle` is the directory's name, with node affinity to that
@@ -423,7 +425,14 @@ of DeleteVolume succeeds.
   DaemonSet uses `updateStrategy: OnDelete`: roll it node by node
   ([runbook](runbooks/csi-recovery.md)).
 - **The node reboots**: the kubelet publishes the volumes of the pods it
-  restarts; the records left from before the reboot are reconciled.
+  restarts; the records left from before the reboot are reconciled. A
+  remote-backed volume (§15) whose node reboots without a drain is
+  different where the kubelet runs graceful node shutdown: the shutdown
+  terminates the pod, which starts the volume's planned move, and its
+  leaving stops with the node, so the volume stays attached there. A node
+  back within six minutes resumes the leaving and the move goes on; one down
+  longer has the volume detached by force, a forced move (§15, "How long a
+  planned move may wait"). Drain a node before rebooting it.
 - **The node is lost**: a node-homed volume stays on its disk and its pods
   cannot run elsewhere. Moving a node-homed volume is not built: copy what
   you need out of a mount while you can ([moving](runbooks/moving.md)). A
@@ -546,6 +555,19 @@ or create a PV for any home volume id it can name. The policy keeps that to
 PVs shaped as remote-backed, so it reaches no node-homed volume or fork
 claim: a node's own records win over a remote-backed handle or context
 (§15). Keep the node plugin's namespace to cluster administrators.
+
+**The chart's git server as a home.** "History is never rewritten" rests on
+each agentfs host's own checks on a home: every value it pushes must be on
+the line's history (the fast-forward judge), and every push is leased at
+what the host last read. The server enforces only `receive.denyDeletes`; it
+cannot set `receive.denyNonFastForwards`, because `holder` and `line` move
+by leased updates that are not fast-forwards. Every node, and every agentfs
+install pointed at it, shares the one `agentfs` user of its `htpasswd`,
+over plain HTTP inside the cluster, and the chart ships no NetworkPolicy.
+So anyone who holds that credential, or reaches the Service from a pod that
+can read it, can rewrite or replace any volume's refs. Keep the Secret to
+the driver's namespace, and add a NetworkPolicy that admits only the node
+plugin's pods to the server if other workloads share the cluster.
 
 **Pod Security inventory.**
 
@@ -706,8 +728,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   not force; `ci/e2e-csi-node-death.sh` (a remote-backed volume's node death:
   one worker's kubelet stopped while its pod writes, the node tainted
   `out-of-service`, the pod laid out and served on the other worker, the
-  stopped worker's pushes landing only as saves named after the new line,
-  and that worker back: its tail saved, its cache removed). The node-death
+  stopped worker's pushes landing only as saves under `fenced/<its pod
+  uid>/`, and that worker back: its tail saved, its cache removed). The node-death
   job stops and starts the worker's kubelet; it never restarts that worker's
   node plugin or its host, and never powers the worker off: a host started
   again over a dead node's cache is tested only below kind.
@@ -728,20 +750,26 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   topology, a home that publishes a branch refused, a fork of a
   remote-backed claim refused, a claim record winning over a remote-backed
   handle or context, a second PV of one volume refused on its node; a
-  refused replay leaving without holding the plugin's other calls); the service's settling stop against a
-  home that refuses pushes, and one whose root another volume holds, a dead
-  node's pushes landing only as saves and its next start saving its tail and
-  laying out again, a rebooted node pushing its tail then serving, a cache
-  laid out and never staged laid out again, a live writer yielding to a
-  take, a start served only once its stage lands, a stop settled only once
-  released, a leaving restarted after its release writing nothing, a
-  restore and a revert reaching before a move
+  refused replay leaving without holding the plugin's other calls); the
+  service's settling stop against a home that refuses pushes, and one whose
+  root was moved under the holder, a stop that ends unsettled refused
+  (a failpoint), a live writer yielding to a take and its fenced saves
+  counted, a refused fenced save keeping the cache, a crashed cache's
+  leaving pushing its tail before the next pod lays out, a cache laid out
+  and never staged laid out again, a lay-out that failed laid out again
+  without a second take, a take another start overtook before its stage
+  serving nothing, a start served only once its stage lands, a stop settled
+  only once released, a leaving restarted after its release writing
+  nothing, a stop refused while a fork lives, a fork row left on the home
+  counted, a restore, a revert and a patch reaching before a move, and a
+  lagging mirror catching up after a move over a local path and smart HTTP
   (`crates/agentfs-service/tests/mirrors.rs`); the start's decisions and
   the home's judge (`agentfs-volume`'s `start` and `agentfs-replication`'s
   `home` unit tests); `agentfs host --home` against a local bare
   home (`crates/agentfs-cli/tests/launcher_host.rs`: created then adopted, a
   cache laid out on one node and another, a killed host serving its cache
-  staged once, an empty home waiting with nothing written); the atomic push
+  staged once, an empty home waiting with nothing written, a stop and a
+  leaving with a live fork exiting non-zero); the atomic push
   against a real bare repository (`agentfs-transport`'s `home` tests: a stale
   expected value on any ref refuses the whole push, a take or a line push at
   a stale lease lands nothing, a home without `atomic`, the line fetched
@@ -972,10 +1000,16 @@ that does not take the pushes) becomes a forced move if the old node turns
 unready while it waits: the new node takes the line and lays out at what
 the home holds, and the old node's tail lands later only as saves under
 `fenced/<hold>/`
-([divergence](runbooks/divergence.md#a-dead-nodes-tail)). A cluster that
+([divergence](runbooks/divergence.md#a-dead-nodes-tail)). A reboot without
+a drain is such a move where the kubelet runs graceful node shutdown: the
+shutdown terminates the pod, the leaving stops with the node, and a node
+down past six minutes has the volume detached by force (§8). So drain a
+node before any reboot: a drain's leaving runs while the node is Ready,
+and the drain ends only once the home holds everything. A cluster that
 wants the order kept whatever happens runs kube-controller-manager with
 `--disable-force-detach-on-timeout`; then only the out-of-service taint
-forces a detach.
+forces a detach. Every forced move that leaves a tail is alarmed once the
+tail is pushed (`AgentfsHomeFencedSaves`, below).
 
 **A node's death.** Kubernetes frees the claim of a node that is gone:
 taint it `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` once it
@@ -990,7 +1024,13 @@ back with its host still running, every push it makes saves only what the
 line lacks, under `fenced/<hold>/`, and never moves the line, the root or
 the published branch, nor reaches a mirror (`tree PushFenced` in its plugin
 log). When its kubelet unpublishes the old pod, the leaving saves the tail
-the same way and removes the cache. Read and
+the same way and removes the cache. A mirror of the profile that the dead
+node reached before its home may hold part of that tail: the new node's
+pushes there find the mirror's root off its line and save under
+`diverged/` on the mirror, as on any mirror
+([remotes](remotes.md#a-diverged-ref)); this case is not tested. A mirror
+that only lagged catches up from the new cache, which holds the whole
+history. Read and
 recover the saves with [runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail).
 
 **Deleting a claim** removes nothing: the volume stays on its home, under
@@ -1005,10 +1045,19 @@ whose handle is `<pv>.home-<homeRemote>` and that carry a `volumeId`, with
 no node affinity but the plugin's key, so any node's provisioner may create
 or delete them; their history is on the home (§10).
 
-**Alarms.** `agentfs.home.unsettled_age` is how long the home's line has
-not held every recorded change, a fenced writer included, and `AgentfsHomeUnsettled` fires past 15 minutes;
-[stuck-pushes.md](runbooks/stuck-pushes.md#homes) has the procedure,
-including forcing a stuck leaving to end.
+**Alarms.** Each host of a remote-backed volume exports its home's
+figures ([telemetry](telemetry.md#metrics)), flushed at its exit, so a
+leaving's figures reach the collector too:
+
+| Metric | Alert | Means |
+|---|---|---|
+| `agentfs.home.unsettled_age` | `AgentfsHomeUnsettled`, past 15 minutes | the home's line has not held every recorded change, a fenced writer included: [stuck-pushes.md](runbooks/stuck-pushes.md#homes), including forcing a stuck leaving to end |
+| `agentfs.home.fenced_saves` | `AgentfsHomeFencedSaves`, at its first count | a forced move: this host's changes reached the home only under `fenced/<hold>/`, not on the line: [divergence.md](runbooks/divergence.md#a-dead-nodes-tail) |
+| `agentfs.home.stops_refused{reason}` | `AgentfsHomeStopRefused`, at its first count | a planned stop was refused and the cache kept: `forks_live`, a fork not dropped ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)); `unsettled`, the stop ended without the home settled |
+| `agentfs.home.forks_left` | `AgentfsHomeForksLeft` | the lay-out left forks' rows on the home: their unlanded changes are not in the cache ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)) |
+
+The node plugin itself exports no metrics: a leaving that keeps failing
+alarms through its hosts' figures, each run's flushed at its exit.
 
 **Where the home runs.** A home that is down holds every drain of its
 volumes: the drain waits until it serves again, or until an operator forces

@@ -85,7 +85,7 @@ thread. Its calls:
 | `mirrors()` | Each mirror's last built point offered, last result and, until a read succeeds, why its last read of the built values failed (`MirrorStatus`), in remote name order; empty for zero remotes. A failed read is a `tree PushFailed: <remote>: local: ...` line, retried on the mirror's schedule; only the stop ends a mirror |
 | `settle_mirrors(at_most)` | Waits until every record appended before the call is built, with zero remotes too, then until each mirror has been offered that point, or failed to read it, and is not mid-attempt, or `at_most` passes; answers `mirrors()`. `at_most` bounds the mirrors' wait, not the build's. A save still pending at the call is not waited for: `Recording::settle` waits for those too ([reading history](#reading-history-and-landing-forks)) |
 | `stop_mirrors(grace)` | The stop's last push (below); answers `mirrors()` |
-| `home_watch()` | A remote-backed volume's `HomeWatch`, none for any other: `remote()` and `unsettled_for()`, how long the home's line has not held every recorded change (from the read of the values whose attempt first left it unsettled, a fenced writer included, until an attempt settles it, or from the read of the values an attempt still in flight carries; zero while it holds them and no attempt runs; a new host starts at zero), readable from any thread through the stop's push too. The binary's `agentfs.home.unsettled_age` gauge reads it |
+| `home_watch()` | A remote-backed volume's `HomeWatch`, none for any other: `remote()` and `unsettled_for()`, how long the home's line has not held every recorded change (from the read of the values whose attempt first left it unsettled, a fenced writer included, until an attempt settles it, or from the read of the values an attempt still in flight carries; zero while it holds them and no attempt runs; a new host starts at zero), readable from any thread through the stop's push too; `fenced_saves()`, the home's attempts that saved values only under `fenced/`; `stops_refused()`, a `StopsRefused` of the settling stops refused (`forks_live`, `unsettled`); `forks_left()`, the forks whose rows this host's lay-out left on the home (`LaidOut::forks_left`). The binary's `agentfs.home.*` figures read it |
 | `credentials_under(at)` | A mirrored remote's credential file at or under the mount point `at`, both resolved (`CredentialUnderView`: the remote, the key and the path), if any |
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
 | `take_until_quiet()` | The root's and the forks' takes, on this thread, until none can land now ([below](#restores-and-reverts)) |
@@ -259,8 +259,10 @@ same names; without them an `https://` or SSH remote is left out at boot.
 `AGENTFS_TAKE_GATE` ([configuration](../configuration.md)), and turns on the
 service's failpoints `service.integrate_attached` (after an integration's
 writer is attached or rebound), `service.integrate_applied` (after its
-Apply is recorded) and `service.patch_integrated` (after a patch's
-integration returns, before its verdict is recorded).
+Apply is recorded), `service.patch_integrated` (after a patch's
+integration returns, before its verdict is recorded) and
+`service.settle_history_stopped` (a remote-backed volume's settling stop
+reads no values, as when history stopped under it, so it ends unsettled).
 
 **A remote-backed volume** ([remotes](../remotes.md#homes)).
 `init_on_home(state, spec, launcher, includes, home)` makes the volume as

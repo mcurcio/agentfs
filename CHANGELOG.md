@@ -192,9 +192,17 @@ design was reviewed on 2026-10-12.
   read: replace every node plugin pod (the chart uses `OnDelete`) before
   moving a remote-backed volume.
   `agentfs.home.unsettled_age` and the example alert `AgentfsHomeUnsettled`
-  report a home left behind. The new pod of a planned move starts only once
-  the old node's leaving has settled: the driver now has the attach step
-  (below). Forks of remote-backed volumes and homes on a disk attached where
+  report a home left behind; `agentfs.home.fenced_saves`
+  (`AgentfsHomeFencedSaves`) a forced move's tail saved under `fenced/`,
+  `agentfs.home.stops_refused` (`AgentfsHomeStopRefused`, by `reason`) a
+  planned stop refused for a live fork or an unsettled home, and
+  `agentfs.home.forks_left` (`AgentfsHomeForksLeft`) forks a lay-out left on
+  the home; a host flushes them at its exit. A lagging mirror of a
+  remote-backed volume catches up from the new node's cache after a move, a
+  patch on a base older than the move lands, and a stop that ended without
+  the home settled exits non-zero (service tests). The new pod of a
+  planned move starts only once the old node's leaving has settled: the
+  driver now has the attach step (below). Forks of remote-backed volumes and homes on a disk attached where
   the pod lands are not built (docs/csi.md, "Remote-backed volumes").
 
 - **The CSI driver's attach step.** The CSIDriver says

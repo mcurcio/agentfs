@@ -78,10 +78,11 @@ const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 /// (`agentfs.takes.failing`, `agentfs.takes.failed`), its landings that
 /// dropped a fork's save (`agentfs.takes.collided`), its patch queue as
 /// the boot's run left it (`agentfs.patch.queue_depth`, `agentfs.patch.held`,
-/// `agentfs.patch.blocked`) and, for a remote-backed volume, how long its
-/// home has not held every recorded change (`agentfs.home.unsettled_age`,
-/// read through the stop's push too). They read the staged volume's counts
-/// while the returned handles live, never the actor's lock.
+/// `agentfs.patch.blocked`) and, for a remote-backed volume, its home's
+/// figures (`agentfs.home.unsettled_age`, `.fenced_saves`,
+/// `.stops_refused`, `.forks_left`, read through the stop's push too).
+/// They read the staged volume's counts while the returned handles live,
+/// never the actor's lock.
 ///
 /// # Errors
 ///
@@ -110,9 +111,18 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
     telemetry::observe_patches(meter, std::sync::Arc::downgrade(&patches));
     let home = domains.home_watch().map(|watch| {
         let remote = watch.remote().as_str().to_owned();
-        let age: HomeGauge = std::sync::Arc::new(move || watch.unsettled_for().as_secs_f64());
-        telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&age));
-        age
+        let read: HomeGauge = std::sync::Arc::new(move || {
+            let refused = watch.stops_refused();
+            telemetry::HomeReadings {
+                unsettled_age: watch.unsettled_for().as_secs_f64(),
+                fenced_saves: watch.fenced_saves(),
+                stops_refused_forks_live: refused.forks_live,
+                stops_refused_unsettled: refused.unsettled,
+                forks_left: watch.forks_left(),
+            }
+        });
+        telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&read));
+        read
     });
     Ok(VolumeGauges {
         _unverified: unverified,
@@ -132,8 +142,8 @@ struct VolumeGauges {
     _home: Option<HomeGauge>,
 }
 
-/// What keeps `agentfs.home.unsettled_age` read.
-type HomeGauge = std::sync::Arc<dyn Fn() -> f64 + Send + Sync>;
+/// What keeps the home's figures (`agentfs.home.*`) read.
+type HomeGauge = std::sync::Arc<dyn Fn() -> telemetry::HomeReadings + Send + Sync>;
 
 /// What keeps `agentfs.history.unverified` read.
 type UnverifiedGauge = std::sync::Arc<dyn Fn() -> tree_actor::UnverifiedCounts + Send + Sync>;

@@ -15,8 +15,8 @@ agentfs-clients = { version = "0.1.0", path = "../agentfs-clients" }
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
 # An integrator's change's failpoints (`service.integrate_attached`,
-# `service.integrate_applied`, `service.patch_integrated`); a no-op without
-# `failpoints`.
+# `service.integrate_applied`, `service.patch_integrated`) and a settling
+# stop's (`service.settle_history_stopped`); a no-op without `failpoints`.
 agentfs-failpoints = { version = "0.1.0", path = "../agentfs-failpoints" }
 # The Patches domain: the queue's order and verdicts at a run.
 agentfs-patches = { version = "0.1.0", path = "../agentfs-patches" }

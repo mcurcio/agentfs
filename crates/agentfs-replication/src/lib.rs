@@ -31,7 +31,7 @@ pub trait Replica {
     /// A settling stop's attempt, unless settled through `carried.at`.
     fn settle(&mut self, carried: &Carried) -> Option<Offered>;
     /// Whether a settling stop may end through `through`.
-    fn settled(&self, through: BuiltPoint) -> bool;
+    fn stop_may_end(&self, through: BuiltPoint) -> bool;
     /// The last attempt's result; none before the first.
     fn last(&self) -> Option<&PushSettled>;
     /// The last built point offered.
@@ -55,8 +55,8 @@ macro_rules! replica {
             fn settle(&mut self, carried: &Carried) -> Option<Offered> {
                 $mirror::settle(self, carried)
             }
-            fn settled(&self, through: BuiltPoint) -> bool {
-                $mirror::settled(self, through)
+            fn stop_may_end(&self, through: BuiltPoint) -> bool {
+                $mirror::stop_may_end(self, through)
             }
             fn last(&self) -> Option<&PushSettled> {
                 $mirror::last(self)

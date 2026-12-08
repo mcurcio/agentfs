@@ -263,6 +263,16 @@ alone, and holds every planned move of the volume: the old pod stays
   ([telemetry](../telemetry.md#metrics)). A volume whose pushes are fenced
   (`tree PushFenced`: `holder` names another pod) counts too: see
   [divergence.md](divergence.md#a-dead-nodes-tail).
+- Alert `AgentfsHomeStopRefused`: `agentfs.home.stops_refused{remote,
+  reason}` (`agentfs_home_stops_refused_total`) counted a planned stop
+  refused, the cache kept: `reason="forks_live"` is a fork not dropped
+  ([A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling)),
+  `reason="unsettled"` a stop that ended without the home settled (its
+  history stopped under it; the plugin starts it again). Each leaving
+  host flushes it at its exit.
+- Alert `AgentfsHomeForksLeft`: `agentfs.home.forks_left{remote}` is above
+  zero: the serving host's lay-out left forks' rows on the home
+  (`tree ForkLeftOnHome`, below).
 - The node plugin's log (`kubectl -n agentfs-csi logs <node plugin pod> -c
   agentfs-csi`) relays the volume's host lines, `[host <id>]`:
 
@@ -364,7 +374,13 @@ left a fork's row on the home that is not dropped. The next lay-out leaves
 that row out and prints `tree ForkLeftOnHome: <volume>: the home's row of
 fork/<n> is Open, not dropped ...`: the volume starts, and the fork's
 changes that never landed in the root are not on the home. The row stays on
-the home and its number is never reused.
+the home and its number is never reused. The serving host counts such forks
+on `agentfs.home.forks_left`, so `AgentfsHomeForksLeft` fires for as long as
+it serves; a later host that serves its own cache counts none. If the dead
+node comes back, its leaving is refused while the fork lives
+(`AgentfsHomeStopRefused`, `reason="forks_live"`), so the fork's changes stay
+in its cache: end the fork as above, and the leaving saves what landed under
+`fenced/<hold>/` ([divergence](divergence.md#a-dead-nodes-tail)).
 
 ### Force a stuck leaving to end, and accept the loss
 

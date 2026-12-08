@@ -19,7 +19,7 @@ use agentfs_contracts::ports::{Found, QueueFacts, StateArea, StoreError, VolumeS
 use agentfs_contracts::replication::LineSnapshot;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{
-    Cache, CacheFacts, EnsureOutcome, VolumeError, VolumeEvent, VolumeId, VolumeIdentity,
+    Cache, CacheFacts, EnsureOutcome, LaidOut, VolumeError, VolumeEvent, VolumeId, VolumeIdentity,
     VolumeState,
 };
 use agentfs_os::file_lock::{FileLock, Mode};
@@ -265,17 +265,20 @@ impl Cache for TreeStateArea {
         line: &LineSnapshot,
         objects: &Path,
         at: &PodContext,
-    ) -> Result<VolumeIdentity, VolumeError> {
+    ) -> Result<LaidOut, VolumeError> {
         let rules = RuleFiles {
             exclude: self.rules.0.as_deref(),
             attributes: self.rules.1.as_deref(),
         };
-        match Recording::lay_out(&self.root, identity, line, objects, rules) {
-            Ok(()) => {}
+        let forks_left = match Recording::lay_out(&self.root, identity, line, objects, rules) {
+            Ok(left) => left,
             Err(tree_actor::Error::Exists) => return Err(VolumeError::OtherFormat),
             Err(tree_actor::Error::HomeUnfit(why)) => return Err(VolumeError::HomeUnfit(why)),
             Err(e) => return Err(volume_error(&self.root, &e)),
-        }
-        self.open(at)
+        };
+        Ok(LaidOut {
+            identity: self.open(at)?,
+            forks_left,
+        })
     }
 }

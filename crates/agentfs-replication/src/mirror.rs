@@ -121,12 +121,12 @@ impl<R: Remote> Mirror<R> {
     }
 
     /// A settling stop's attempt at `carried`: one attempt unless the
-    /// remote is [`Mirror::settled`] through `carried.at`. Unlike
+    /// remote is [`Mirror::stop_may_end`] through `carried.at`. Unlike
     /// [`Mirror::finish`], a last `HeldBy` is attempted again: it does not
     /// settle.
     pub fn settle(&mut self, carried: &Carried) -> Option<Offered> {
         self.book.seen = Some(carried.at);
-        (!self.settled(carried.at)).then(|| self.attempt(carried))
+        (!self.stop_may_end(carried.at)).then(|| self.attempt(carried))
     }
 
     /// One attempt at `carried`, recorded as the last.
@@ -306,9 +306,10 @@ impl<R: Remote> Mirror<R> {
         Ok(holders.first().map(|(_, holder)| *holder))
     }
 
-    /// Whether the remote is settled through `through`: the last attempt
-    /// carried a built point at or past it and [`settles`].
-    pub fn settled(&self, through: BuiltPoint) -> bool {
+    /// Whether a settling stop may end through `through`: the remote is
+    /// settled through it, the last attempt having carried a built point at
+    /// or past it and [`settles`].
+    pub fn stop_may_end(&self, through: BuiltPoint) -> bool {
         self.book.settled_by(through, settles)
     }
 

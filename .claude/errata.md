@@ -3164,3 +3164,22 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   HTTP; `a_take_then_crash_lays_out_without_taking_again` (failpoint) and
   `a_patch_on_an_older_base_lands_after_a_move`; `a_leaving_names_its_hold_from_its_cache` as its own test (covered
   by the engine's `a_caches_hold_is_its_last_stage` and the leaving tests).
+
+## 2026-12-08, PR 54 Q1/Q2 leftovers: where the close-out departs from q1q2-design.md
+
+- **Alarms from the hosts, not the node plugin.** The design put `agentfs_csi_leaving_age_seconds` and
+  `agentfs_csi_fenced_saves_total` in the node plugin, which exports no metrics. Built instead, on each
+  `agentfs host` of a remote-backed volume, flushed at its exit: `agentfs.home.fenced_saves`,
+  `agentfs.home.stops_refused{reason}` (`forks_live`, `unsettled`) and `agentfs.home.forks_left`, with
+  `AgentfsHomeFencedSaves`, `AgentfsHomeStopRefused` (counter rules that match a first sample) and
+  `AgentfsHomeForksLeft`. A leaving's age is not exported. `agentfs.home.fenced_tails` (from a listing) is
+  not built: the counter covers a fenced tail when it lands.
+- **Mirrors are still offered the local built point** (design: only the home's snapshot). With full
+  history a lagging mirror catches up after a move (`a_lagging_mirror_catches_up_after_a_move_*`); a mirror
+  that led the home before a forced move diverges and saves under `diverged/` (documented, not tested).
+- **Bug found by the overtaken-take test:** a stage that did not land dropped its domains with the home's
+  mirror still in a fenced attempt, which re-created `<state>/replication/home.git` after the cache was
+  removed (7 of 12 runs), so the next start would find a state area of another format. The not-landed path
+  now stops and joins the mirrors before the removal (`Mirrors::stop_and_join`).
+- **`Replica::settled` renamed `stop_may_end`** (tests-8): a fenced home's stop may end without the home
+  being settled.

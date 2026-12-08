@@ -325,7 +325,9 @@ pub trait Cache {
     /// new node number and with times now; a journal whose first record is
     /// `line.floors.next_record()`. Then `format`, as `create` writes it
     /// last. Opened, as `StateArea::open` does, with `at`. A cut-short lay-out
-    /// is cleared as a cut-short create is.
+    /// is cleared as a cut-short create is. A fork whose row on the line is
+    /// not dropped is left out, with its clients row, and named in
+    /// [`LaidOut::forks_left`].
     ///
     /// # Errors
     ///
@@ -337,7 +339,18 @@ pub trait Cache {
         line: &LineSnapshot,
         objects: &std::path::Path,
         at: &PodContext,
-    ) -> Result<VolumeIdentity, VolumeError>;
+    ) -> Result<LaidOut, VolumeError>;
+}
+
+/// A cache laid out from its home's line ([`Cache::lay_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaidOut {
+    /// The volume's identity, as opened.
+    pub identity: VolumeIdentity,
+    /// The forks whose rows on the line were not dropped, left out of the
+    /// cache (forks do not move with their volume): their changes not
+    /// landed in the root are only on the home.
+    pub forks_left: Vec<TreeId>,
 }
 
 /// Published by Volume, each once its row is durable.

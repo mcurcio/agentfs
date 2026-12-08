@@ -115,7 +115,7 @@ impl TreeActor {
     /// from the objects of the bare repository `objects`, with the rule files `rules`
     /// installed: the marker, `volume`, the repository, the journal, then
     /// `format`, each fsynced, as a create writes them. Serves nothing: the
-    /// caller opens it.
+    /// caller opens it. Answers the forks whose rows were left on the home.
     ///
     /// # Errors
     ///
@@ -129,7 +129,7 @@ impl TreeActor {
         line: &LineSnapshot,
         objects: &Path,
         rules: RuleFiles<'_>,
-    ) -> Result<()> {
+    ) -> Result<Vec<TreeId>> {
         agentfs_git::init();
         if !root.exists() {
             fs::DirBuilder::new()
@@ -314,6 +314,6 @@ impl TreeActor {
         fs::remove_file(&marker)?;
         sync_dir(&root)?;
         drop(lock);
-        Ok(())
+        Ok(left.into_iter().map(|(tree, _)| tree).collect())
     }
 }

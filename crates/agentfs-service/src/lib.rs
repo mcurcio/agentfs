@@ -35,7 +35,9 @@ pub use self::error::ServiceError;
 pub use self::home::{HomeStart, beside, home_spec, init_on_home};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
 pub use self::launch::{Launcher, end_fork, init};
-pub use self::mirrors::{CredentialUnderView, HomeWatch, MirrorStatus, credentials_under};
+pub use self::mirrors::{
+    CredentialUnderView, HomeWatch, MirrorStatus, StopsRefused, credentials_under,
+};
 pub use self::patches::{Fetch, QueueRun, queue_status};
 pub use self::recover::{RecoverError, Restored, revert_key};
 pub use self::takes::{TakeEvent, TakeObserver};

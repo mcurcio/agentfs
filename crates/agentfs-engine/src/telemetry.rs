@@ -5,7 +5,8 @@
 //! the failed takes (`agentfs.takes.failing`, `agentfs.takes.failed`), and
 //! the landings that dropped a fork's save (`agentfs.takes.collided`), and
 //! the patch queue (`agentfs.patch.queue_depth`, `.held`, `.blocked`), and
-//! a remote-backed volume's unsettled home (`agentfs.home.unsettled_age`).
+//! a remote-backed volume's home (`agentfs.home.unsettled_age`,
+//! `.fenced_saves`, `.stops_refused`, `.forks_left`).
 //! docs/telemetry.md lists them. Telemetry that is off is the API's no-op
 //! meter, which drops every callback: no caller branches.
 
@@ -31,6 +32,9 @@ mod names {
     pub const PATCH_HELD: &str = "agentfs.patch.held";
     pub const PATCH_BLOCKED: &str = "agentfs.patch.blocked";
     pub const HOME_UNSETTLED_AGE: &str = "agentfs.home.unsettled_age";
+    pub const HOME_FENCED_SAVES: &str = "agentfs.home.fenced_saves";
+    pub const HOME_STOPS_REFUSED: &str = "agentfs.home.stops_refused";
+    pub const HOME_FORKS_LEFT: &str = "agentfs.home.forks_left";
     pub const LOCK_HOLD: &str = "agentfs.lock.hold";
     pub const LOCK_HOLDS: &str = "agentfs.lock.holds";
     pub const LOCK_HOLD_LONGEST: &str = "agentfs.lock.hold.longest";
@@ -318,14 +322,48 @@ pub fn observe_collisions(
         .build();
 }
 
-/// Registers `agentfs.home.unsettled_age` (gauge, unit `s`) on `meter`: for
-/// a remote-backed volume, the seconds since its home stopped holding every
-/// change the volume recorded (docs/remotes.md, "Homes"), 0 while it holds
-/// them, read from `age` at each collection while it lives, with attribute
-/// `remote` (`home`, the home's remote name). Always observed, zero
-/// included. Call once per served remote-backed volume.
-pub fn observe_home(meter: &Meter, home: &str, age: Weak<dyn Fn() -> f64 + Send + Sync>) {
-    let home = home.to_owned();
+/// A remote-backed volume's home as one host reads it, for
+/// [`observe_home`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HomeReadings {
+    /// Seconds since the home stopped holding every recorded change; 0
+    /// while it holds them.
+    pub unsettled_age: f64,
+    /// The home's attempts that saved values only under `fenced/`.
+    pub fenced_saves: u64,
+    /// Settling stops refused because forks were not dropped.
+    pub stops_refused_forks_live: u64,
+    /// Settling stops that ended without the home settled.
+    pub stops_refused_unsettled: u64,
+    /// Forks whose rows the cache's lay-out left on the home.
+    pub forks_left: u64,
+}
+
+/// Registers a remote-backed volume's home figures on `meter`, read from
+/// `read` at each collection while it lives, each with attribute `remote`
+/// (`home`, the home's remote name), always observed, zero included (docs/remotes.md, "Homes"):
+///
+/// - `agentfs.home.unsettled_age` (gauge, unit `s`): the seconds since its
+///   home stopped holding every change the volume recorded;
+/// - `agentfs.home.fenced_saves` (counter, unit `{attempt}`): the home's
+///   attempts that landed values only under `fenced/`, because another
+///   start holds the line;
+/// - `agentfs.home.stops_refused` (counter, unit `{stop}`), by `reason`
+///   (`forks_live`, `unsettled`): settling stops refused, the cache kept;
+/// - `agentfs.home.forks_left` (gauge, unit `{fork}`): the forks whose rows
+///   the cache's lay-out left on the home.
+///
+/// Call once per served remote-backed volume.
+pub fn observe_home(meter: &Meter, home: &str, read: Weak<dyn Fn() -> HomeReadings + Send + Sync>) {
+    let attrs = [KeyValue::new("remote", home.to_owned())];
+    let readings = move || read.upgrade().map(|read| read());
+    let (age, fenced, refused, left) = (
+        readings.clone(),
+        readings.clone(),
+        readings.clone(),
+        readings,
+    );
+    let at = attrs.clone();
     meter
         .f64_observable_gauge(names::HOME_UNSETTLED_AGE)
         .with_unit("s")
@@ -333,8 +371,49 @@ pub fn observe_home(meter: &Meter, home: &str, age: Weak<dyn Fn() -> f64 + Send 
             "Seconds since a remote-backed volume's home stopped holding every recorded change",
         )
         .with_callback(move |observer| {
-            if let Some(age) = age.upgrade() {
-                observer.observe(age(), &[KeyValue::new("remote", home.clone())]);
+            if let Some(now) = age() {
+                observer.observe(now.unsettled_age, &at);
+            }
+        })
+        .build();
+    let at = attrs.clone();
+    meter
+        .u64_observable_counter(names::HOME_FENCED_SAVES)
+        .with_unit("{attempt}")
+        .with_description(
+            "A remote-backed volume's home attempts that saved values only under fenced/",
+        )
+        .with_callback(move |observer| {
+            if let Some(now) = fenced() {
+                observer.observe(now.fenced_saves, &at);
+            }
+        })
+        .build();
+    let at = attrs.clone();
+    meter
+        .u64_observable_counter(names::HOME_STOPS_REFUSED)
+        .with_unit("{stop}")
+        .with_description("A remote-backed volume's settling stops refused, the cache kept")
+        .with_callback(move |observer| {
+            if let Some(now) = refused() {
+                for (reason, count) in [
+                    ("forks_live", now.stops_refused_forks_live),
+                    ("unsettled", now.stops_refused_unsettled),
+                ] {
+                    let mut with = at.to_vec();
+                    with.push(KeyValue::new("reason", reason));
+                    observer.observe(count, &with);
+                }
+            }
+        })
+        .build();
+    meter
+        .u64_observable_gauge(names::HOME_FORKS_LEFT)
+        .with_unit("{fork}")
+        .with_description("Forks whose rows a remote-backed volume's lay-out left on its home")
+        .with_callback(move |observer| {
+            if let Some(now) = left() {
+                observer.observe(now.forks_left, &attrs);
             }
         })
         .build();

@@ -2291,7 +2291,8 @@ fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
     let mut area = TreeStateArea::at(&cache).with_rules(None, Some(rules));
     assert_eq!(
         area.lay_out(&identity(), &tips, &fetched, &PodContext::default())
-            .unwrap(),
+            .unwrap()
+            .identity,
         identity()
     );
     let history = cache.join("history.git");
@@ -2450,7 +2451,8 @@ fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
     let mut area = TreeStateArea::at(&cache);
     assert_eq!(
         area.lay_out(&identity(), &tips, &fetched, &PodContext::default())
-            .unwrap(),
+            .unwrap()
+            .identity,
         identity()
     );
     let local = git_in(

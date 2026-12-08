@@ -46,7 +46,7 @@ use agentfs_volume::start::{HomeRead, decide_start, hold_of};
 use crate::domains::{Domains, HomeStage, served};
 use crate::error::ServiceError;
 use crate::launch::Launcher;
-use crate::mirrors::MirrorStatus;
+use crate::mirrors::{MirrorStatus, StopRefusal};
 
 /// One start of a remote-backed volume, as its launcher asks for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,6 +487,11 @@ impl Domains {
                     // its own and takes nothing again.
                     let why = outcome.map_or_else(|| "not attempted".to_owned(), describe);
                     let blocked = stage_blocked(outcome);
+                    // An attempt still in flight (a fenced one fetches into
+                    // the cache's `replication/`) ends before the removal,
+                    // so nothing is written under the state area after it.
+                    let mut staged = staged;
+                    staged.mirrors.stop_and_join();
                     drop(staged);
                     remove_cache(state)?;
                     unmark(state)?;
@@ -526,7 +531,7 @@ impl Domains {
             name: start.name.clone(),
             id: start.id,
         };
-        area.lay_out(&identity, line, objects, &parts.2)?;
+        let laid = area.lay_out(&identity, line, objects, &parts.2)?;
         if !start.includes.is_empty() {
             operator_settings::write_includes(state, &start.includes)?;
         }
@@ -538,7 +543,11 @@ impl Domains {
             line: Some(line.clone()),
             resume: None,
         };
-        Self::stage_area(state, area, parts, settings, Some(stage))
+        let staged = Self::stage_area(state, area, parts, settings, Some(stage))?;
+        staged
+            .mirrors
+            .left_on_home(u64::try_from(laid.forks_left.len()).unwrap_or(u64::MAX));
+        Ok(staged)
     }
 
     /// The stop's push of a remote-backed volume: the take worker stopped,
@@ -576,14 +585,16 @@ impl Domains {
             .collect();
         if !live.is_empty() {
             self.mirrors.stop(grace, true, false);
+            self.mirrors.refused(StopRefusal::ForksLive);
             let refused = ServiceError::ForksLive(live);
             eprintln!("tree ForksLive: {refused}");
             return Err(refused);
         }
         let statuses = self.mirrors.stop(grace, true, true);
-        if self.mirrors.home_settled() {
+        if self.mirrors.home_stop_ended() {
             Ok(statuses)
         } else {
+            self.mirrors.refused(StopRefusal::Unsettled);
             Err(ServiceError::HomeNotSettled)
         }
     }

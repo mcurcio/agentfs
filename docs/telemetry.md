@@ -86,6 +86,9 @@ SDK and the exporter.
 | `agentfs.takes.failing` | gauge (`{tree}`) | A tree volume's trees with a queue entry whose last take failed and that is still queued: every later change of that tree waits behind it, and the volume's stop leaves its entries queued. Always observed, zero included ([trees](trees.md#takes)). Alert `AgentfsTakeFailing` |
 | `agentfs.takes.failed` | counter (`{take}`) | A tree volume's takes whose decision or land failed since it opened, each attempt counted. Always observed, zero included ([trees](trees.md#takes)) |
 | `agentfs.home.unsettled_age` | gauge (seconds), per remote (the home) | A remote-backed volume's home ([remotes](remotes.md#homes)): seconds since the home's line stopped holding every change the volume recorded, counted from the read of the values whose push first left it unsettled (failed, refused by the home, another volume's prefix, a carried ref off the line, fenced because `holder` names another pod), or from the read of the values a push still in flight carries, so a hung push counts; 0 once an attempt's values are on the line. A host starts at 0; a change to the root, the collisions or the volume row makes an attempt due, and a change only in other rows counts once an attempt carries it. Observed for each remote-backed volume served, zero included, through its stop's push too: a planned move waits on it. Alert `AgentfsHomeUnsettled` |
+| `agentfs.home.fenced_saves` | counter, per remote (the home) | A remote-backed volume's home attempts that saved values only under `fenced/<hold>/`: another start holds the volume's line, so what this host recorded and the line lacks is not on it ([remotes](remotes.md#homes)). Observed for each remote-backed volume served, zero included, and flushed at the host's exit, so a leaving that saves a tail and ends raises it too. Alert `AgentfsHomeFencedSaves` |
+| `agentfs.home.stops_refused` | counter, per remote and `reason` (`forks_live`, `unsettled`) | A remote-backed volume's planned stops that were refused, the cache kept and the stop run again: a fork not dropped, or a stop that ended without the home settled. Flushed at the host's exit. Alert `AgentfsHomeStopRefused` |
+| `agentfs.home.forks_left` | gauge, per remote | Forks whose rows on the home were not dropped and that this host's lay-out left out of its cache (`tree ForkLeftOnHome`): their changes not landed in the root are only on the home. 0 for a cache the host did not lay out. Alert `AgentfsHomeForksLeft` |
 | `agentfs.takes.collided` | counter (`{take}`), by `volume` and `tree` | A tree volume's landings that dropped a fork's save since it opened, by the tree each landed in: the fork's commit is kept under `refs/collisions/<tree>/<loser>` and named in the landing's `Agentfs-Collisions` trailer; a database group's whole transaction is one. Each also writes `tree Collision` to stderr. A point appears with the first such landing in that tree ([trees](trees.md#collisions)) |
 | `agentfs.history_service.fronts` | gauge | Fronts connected to this history service |
 | `agentfs.history_service.superseded` | counter | Front writes the history service skipped because a newer state of the path was already journaled (freeze stamps) |
@@ -386,7 +389,16 @@ causes it from a real tree mount whose settings name a remote.
 `agentfs_home_unsettled_age_seconds` has been over 15 minutes for 5
 minutes, and links [stuck-pushes.md](runbooks/stuck-pushes.md#homes); the
 workflow checks its metric from a real `agentfs host` whose home refuses
-its stop's push, and promtool's unit tests its threshold. The other
+its stop's push, and promtool's unit tests its threshold. So are
+`AgentfsHomeFencedSaves` (critical, at the first count of
+`agentfs_home_fenced_saves_total`; links
+[divergence.md](runbooks/divergence.md#a-dead-nodes-tail)),
+`AgentfsHomeStopRefused` (warning, at the first count of
+`agentfs_home_stops_refused_total`) and `AgentfsHomeForksLeft` (warning,
+while `agentfs_home_forks_left` is above zero), both linking
+[stuck-pushes.md](runbooks/stuck-pushes.md#homes): the workflow checks
+that the same host exports their metrics, and promtool's unit tests check
+when they fire. The other
 rules but `AgentfsTelemetryExportFailing` are on the recording engine's
 metrics, which no launcher emits any more; promtool's unit tests check
 them.
