@@ -703,6 +703,52 @@ fn an_overtaken_stage_saves_nothing() {
     );
 }
 
+/// A stage's line holds nothing of its own until the stage is on it: an
+/// attempt at the lay-out's own values (its stage not built yet) is `Held`
+/// with nothing sent, yet the line held none of this hold's values, so the
+/// volume's other mirrors are sent nothing. A stage refused stays so; once
+/// the stage lands, the line holds through it, and an unchanged attempt
+/// after that counts.
+#[test]
+fn a_stage_holds_nothing_on_the_line_until_it_lands() {
+    let (mut m, fake) = held_by_me(Some(line(50, 1, 101)));
+    let laid_out = m.offer(&carried(1, 1, 101), Woke::Built);
+    assert!(matches!(outcome(&laid_out), Outcome::Held { .. }));
+    assert!(fake.with(|s| s.lines.is_empty()), "nothing sent");
+    assert_eq!(m.line_held(), None, "the stage is not on the line");
+    fake.with(|s| {
+        s.line_answers
+            .push_back(Ok(LinePushed::Refused("[up to date]".to_owned())));
+    });
+    let refused = m.offer(&carried(2, 1, 102), Woke::Built);
+    assert!(matches!(outcome(&refused), Outcome::Failed { .. }));
+    assert_eq!(m.line_held(), None, "a refused stage holds nothing");
+    let landed = m.offer(&carried(3, 1, 102), Woke::Retry);
+    assert!(matches!(outcome(&landed), Outcome::Held { .. }));
+    assert_eq!(m.line_held(), Some(BuiltPoint(3)));
+    // A later point carrying the same values is no attempt, yet the line
+    // holds it.
+    assert!(m.offer(&carried(4, 1, 102), Woke::Built).is_none());
+    assert_eq!(m.line_held(), Some(BuiltPoint(4)));
+    assert!(m.finish(&carried(5, 1, 102)).is_none());
+    assert_eq!(m.line_held(), Some(BuiltPoint(5)));
+    // A served hold's unchanged attempt holds its values.
+    let (mut m, _fake) = held_by_me(None);
+    assert!(matches!(
+        outcome(&m.offer(&carried(4, 1, 101), Woke::Built)),
+        Outcome::Held { .. }
+    ));
+    assert_eq!(m.line_held(), Some(BuiltPoint(4)));
+    // A stage not yet on the line holds nothing at a later point either.
+    let (mut m, _fake) = held_by_me(Some(line(50, 1, 101)));
+    assert!(matches!(
+        outcome(&m.offer(&carried(1, 1, 101), Woke::Built)),
+        Outcome::Held { .. }
+    ));
+    assert!(m.offer(&carried(2, 1, 101), Woke::Built).is_none());
+    assert_eq!(m.line_held(), None);
+}
+
 /// A published branch the home refuses, or a push of it that reaches no
 /// result, is reported in `Held`, never a failed attempt: the line holds
 /// every value.

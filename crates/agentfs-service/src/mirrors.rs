@@ -157,9 +157,11 @@ impl HeldBack {
 
 /// What a remote-backed volume's home lets its other mirrors send
 /// (docs/remotes.md, "Homes"): the values built through the last point the
-/// home's line held, and nothing once an attempt found this hold fenced. A
-/// mirror so trails the home: a stage the home never took, or a tail
-/// another start's take fenced, reaches no mirror.
+/// home's line held as this hold's (`HomeMirror::line_held`, which counts
+/// nothing before the start's stage is on the line), and nothing once an
+/// attempt found this hold fenced. A mirror so trails the home: a stage the
+/// home never took, or a tail another start's take fenced, reaches no
+/// mirror.
 struct HomeGate {
     state: Mutex<GateState>,
     changed: Condvar,
@@ -167,8 +169,7 @@ struct HomeGate {
 
 #[derive(Default)]
 struct GateState {
-    /// The last built point the home's line held (its mirror's last offer,
-    /// its last attempt `Held`).
+    /// The last built point the home's line held as this hold's.
     through: Option<BuiltPoint>,
     /// An attempt of the home's mirror found this hold fenced.
     closed: bool,
@@ -199,14 +200,14 @@ impl HomeGate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The home's mirror was last offered `seen`, its last attempt `last`.
-    fn saw(&self, seen: Option<BuiltPoint>, last: Option<&Outcome>) {
+    /// The home's line held this hold's values through `held`
+    /// (`HomeMirror::line_held`); its mirror's last attempt was `last`.
+    fn saw(&self, held: Option<BuiltPoint>, last: Option<&Outcome>) {
         let mut state = self.lock();
-        match last {
-            Some(Outcome::Fenced { .. }) => state.closed = true,
-            Some(Outcome::Held { .. }) => state.through = state.through.max(seen),
-            _ => {}
+        if matches!(last, Some(Outcome::Fenced { .. })) {
+            state.closed = true;
         }
+        state.through = state.through.max(held);
         drop(state);
         self.changed.notify_all();
     }
@@ -1054,7 +1055,7 @@ impl<M: Replica> Driver<M> {
         self.stop.end_attempt();
         if let Some(Role::Opens(gate)) = &self.gate {
             gate.saw(
-                self.mirror.seen(),
+                self.mirror.line_held(),
                 self.mirror.last().map(|last| &last.outcome),
             );
         }

@@ -2547,6 +2547,38 @@ fn a_fenced_or_never_served_cache_reaches_no_mirror() {
     );
 }
 
+/// A start's stage reaches no mirror before the home took it, even when the
+/// home's mirror first reads only the lay-out's values (the builder has not
+/// built the stage yet): that attempt is `Held` with nothing sent, but the
+/// line holds nothing of this start's, so the mirrors wait. The home then
+/// refuses the stage; the mirror never hears of the cache.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_stage_offered_before_it_is_built_reaches_no_mirror() {
+    use agentfs_contracts::volume::StartBlocked;
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let mirror = bare(&dir.path().join("mirror.git"));
+    let made = HomeVolume::make_with(dir.path(), &home, &origin(mirror.to_str().unwrap(), None));
+    let closed = closable_under(&home, &prefixed("vol-h", "line"));
+    std::fs::write(&closed, b"").unwrap();
+    // Every build batch of this start waits, so the mirrors' first read
+    // of the built values is the lay-out's, before its stage.
+    let guard = agentfs_failpoints::configure("tree.build_before_batch=sleep(1000)@*").unwrap();
+    let started = made.start(&dir.path().join("cache"), "uid-1");
+    drop(guard);
+    match started {
+        Err(agentfs_service::ServiceError::StartWaits(StartBlocked::Unreachable)) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("a start whose stage never landed served"),
+    }
+    assert_eq!(
+        refs(&mirror),
+        BTreeMap::new(),
+        "a stage the home never took reaches no mirror"
+    );
+}
+
 /// Every path under `dir`, for a failure's message.
 fn walkdir(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();

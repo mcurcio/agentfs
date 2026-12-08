@@ -36,12 +36,20 @@ pub trait Replica {
     fn last(&self) -> Option<&PushSettled>;
     /// The last built point offered.
     fn seen(&self) -> Option<BuiltPoint>;
+    /// A home's: the last built point its line held as this hold's
+    /// ([`HomeMirror::line_held`]); none for a mirror, which has no line.
+    fn line_held(&self) -> Option<BuiltPoint>;
     /// The remote's name.
     fn remote(&self) -> &RemoteName;
 }
 
+/// A mirror's [`Replica::line_held`]: it has no line.
+fn no_line<T>(_: &T) -> Option<BuiltPoint> {
+    None
+}
+
 macro_rules! replica {
-    ($mirror:ident, $port:ident) => {
+    ($mirror:ident, $port:ident, $line_held:path) => {
         impl<R: $port> Replica for $mirror<R> {
             fn wait(&self) -> Wait {
                 $mirror::wait(self)
@@ -64,6 +72,9 @@ macro_rules! replica {
             fn seen(&self) -> Option<BuiltPoint> {
                 $mirror::seen(self)
             }
+            fn line_held(&self) -> Option<BuiltPoint> {
+                $line_held(self)
+            }
             fn remote(&self) -> &RemoteName {
                 $mirror::remote(self)
             }
@@ -71,5 +82,5 @@ macro_rules! replica {
     };
 }
 
-replica!(Mirror, Remote);
-replica!(HomeMirror, Home);
+replica!(Mirror, Remote, no_line);
+replica!(HomeMirror, Home, HomeMirror::line_held);

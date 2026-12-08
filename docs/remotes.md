@@ -345,9 +345,11 @@ The home is pushed to unlike a mirror:
   writer's mirrors are sent nothing more (next). It goes on serving its pod
   until its kubelet stops it.
 - **The other mirrors trail the home.** A remote-backed volume's other
-  remotes are sent only values the home's line held: each attempt waits
-  until an attempt of the home's mirror was `Held` at or past its built
-  point, and once one finds the hold fenced the mirrors are sent nothing
+  remotes are sent only values the home's line held as this start's: each
+  attempt waits until an attempt of the home's mirror was `Held` at or past
+  its built point with the start's stage on the line (an attempt at a
+  lay-out's own values, before its stage is built, holds nothing of the
+  start's), and once one finds the hold fenced the mirrors are sent nothing
   more (`tree MirrorHeldBack: <remote>: held back: ...`). A stage the home
   never took, or a tail another start fenced, so reaches no mirror. The
   cost: while the home is unreachable the mirrors wait with it, and at a

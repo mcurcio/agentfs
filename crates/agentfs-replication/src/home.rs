@@ -43,6 +43,9 @@ pub struct HomeMirror<H> {
     /// on the line: a stage that finds another holder saves nothing, since
     /// its cache was never served.
     staging: bool,
+    /// The last built point an attempt found the line holding, once this
+    /// hold's stage is on it ([`HomeMirror::line_held`]).
+    line_held: Option<BuiltPoint>,
 }
 
 impl<H: Home> HomeMirror<H> {
@@ -70,6 +73,7 @@ impl<H: Home> HomeMirror<H> {
             book: Book::new(remote_name, retry).every_value(),
             staging: snapshot.is_some(),
             snapshot,
+            line_held: None,
         }
     }
 
@@ -80,17 +84,32 @@ impl<H: Home> HomeMirror<H> {
 
     /// `carried` offered: one attempt if due (as a mirror's), else none.
     pub fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered> {
-        self.book
-            .due(carried, woke)
-            .then(|| self.attempt(carried, false))
+        let due = self.book.due(carried, woke);
+        self.attempt_if(due, carried)
     }
 
     /// A stop's last attempt that does not release the line: one attempt
     /// unless the last carried the same values and held them.
     pub fn finish(&mut self, carried: &Carried) -> Option<Offered> {
-        self.book
-            .finish_due(carried)
-            .then(|| self.attempt(carried, false))
+        let due = self.book.finish_due(carried);
+        self.attempt_if(due, carried)
+    }
+
+    /// One attempt at `carried` when `due`. When not, `carried` holds the
+    /// values of the last attempt (a home's book is due at any change):
+    /// held by it, the line holds them at `carried.at` too.
+    fn attempt_if(&mut self, due: bool, carried: &Carried) -> Option<Offered> {
+        if due {
+            return Some(self.attempt(carried, false));
+        }
+        let held = matches!(
+            self.book.last.as_ref().map(|last| &last.outcome),
+            Some(Outcome::Held { .. })
+        );
+        if held && !self.staging {
+            self.line_held = self.line_held.max(Some(carried.at));
+        }
+        None
     }
 
     /// A planned stop's attempt at `carried`, once it may end: one attempt
@@ -125,6 +144,18 @@ impl<H: Home> HomeMirror<H> {
         self.book.seen
     }
 
+    /// The last built point whose values this hold's line held: the
+    /// latest attempt `Held` at or past it once this start's stage is on
+    /// the line, or a later offer of the values that attempt carried (no
+    /// attempt due). None before. A stage not yet on the line holds nothing of
+    /// its own, even when the line already holds every value it carried (a
+    /// lay-out offered before its stage was built): the home has not taken
+    /// this start, so its cache is not yet served. What a remote-backed
+    /// volume's other mirrors may be sent (docs/remotes.md, "Homes").
+    pub fn line_held(&self) -> Option<BuiltPoint> {
+        self.line_held
+    }
+
     /// The home's remote name.
     pub fn remote(&self) -> &RemoteName {
         &self.book.remote
@@ -142,6 +173,9 @@ impl<H: Home> HomeMirror<H> {
 
     fn attempt(&mut self, carried: &Carried, release: bool) -> Offered {
         let judged = self.judge(carried, release);
+        if !self.staging && matches!(judged, Ok(Outcome::Held { .. })) {
+            self.line_held = self.line_held.max(Some(carried.at));
+        }
         self.book.record(carried, judged)
     }
 

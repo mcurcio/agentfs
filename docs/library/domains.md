@@ -171,7 +171,12 @@ diverged, refused or not reached, only reported). A home's attempt is due
 at any carried value's change. A lost lease reads the home again, at most
 three times, then fails. `settle` releases the line; `stop_may_end(through)` holds once an attempt
 at or past `through` was `Held { released: true }` or `Fenced`. `settles`
-counts `Held` alone.
+counts `Held` alone. `line_held()` (`Replica::line_held`; none for a
+mirror) is the last built point an attempt found the line holding once
+this hold's stage is on it, or a later point carrying the values it held
+(no attempt due): an attempt at a lay-out's own values, `Held` with nothing
+sent before the stage is built, counts nothing. The volume's
+other mirrors are sent only values at or before it.
 
 Volume decides each start of a remote-backed volume:
 `agentfs_volume::start::decide_start(id, &start_for, cache, home)` is pure.
