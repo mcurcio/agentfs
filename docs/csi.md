@@ -649,7 +649,7 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   node affinity, files and a SQLite database written on one worker, a plain
   `kubectl drain` with nothing else cordoned and the home cut off: the drain
   waits, the replacement is scheduled on the other worker and waits on the
-  attach step (`Multi-Attach error`) with no host started there, the home's
+  attach step (a `FailedAttachVolume` event) with no host started there, the home's
   volume row holds no release; the home back: the drain ends once the home
   holds everything and the worker's directory is gone, the volume attached
   to the other worker alone, the new pod's `VolumeStaged` descending from
@@ -863,7 +863,7 @@ reports it in use, which is after NodeUnpublish answered OK. The scheduler
 may place the new pod on another node earlier (it stops counting a pod
 whose phase is `Succeeded` or `Failed`, which the kubelet sets before it
 unpublishes the pod's volumes), but there the pod stays
-`ContainerCreating` with a `Multi-Attach error` event, and its node starts
+`ContainerCreating` with a `FailedAttachVolume` event, and its node starts
 no host, until the old node's leaving has settled. Its start then lays out
 at the old pod's last change. A plain `kubectl drain`, a deleted pod or a
 rollout of a `Recreate` Deployment is enough: nothing is cordoned. The

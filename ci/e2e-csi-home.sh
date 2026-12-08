@@ -14,7 +14,7 @@
 #      waits until the home holds every recorded change. The home is cut
 #      off from the cluster first (its EndpointSlice deleted): while A's
 #      leaving cannot push, the drain waits, the replacement pod is
-#      scheduled on B and waits on the attach step (a `Multi-Attach`
+#      scheduled on B and waits on the attach step (a FailedAttachVolume
 #      event: the volume is still attached to A), and the home's volume
 #      row holds no release. Once the home is back, the drain ends; the
 #      server's root has every file and A holds no directory of the
@@ -316,7 +316,7 @@ until_ok 180 "the replacement pod is scheduled on B while A's leaving waits" new
 read -r P2 _ <<<"$(app_pod)"
 multi_attach() {
   ka get events --field-selector "involvedObject.name=$P2,reason=FailedAttachVolume" \
-    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' | grep -F "Multi-Attach error"
+    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' | grep -E "Multi-Attach error|already exclusively attached"
 }
 until_ok 120 "the replacement waits on the attach step: the volume is still attached to A" multi_attach
 sleep 20

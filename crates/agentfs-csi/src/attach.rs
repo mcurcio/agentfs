@@ -5,7 +5,7 @@
 //! and detaches it only once that node's kubelet reports it unmounted. A
 //! ReadWriteOnce or ReadWriteOncePod volume is attached to one node at a
 //! time: the attach-detach controller refuses a second node (a
-//! `Multi-Attach` event) until the first is detached. For a remote-backed
+//! `FailedAttachVolume` event) until the first is detached. For a remote-backed
 //! volume that is the planned move's order: the old node's NodeUnpublish
 //! answers only once the home holds every recorded change, so the new
 //! node's NodePublish lays out from a home that has it all.

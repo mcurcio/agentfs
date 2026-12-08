@@ -298,7 +298,7 @@ plugin resumes every leaving record the same way. Once the host exits 0,
 the cache and then the record go (`volume <id> left this node: ...`) and the
 next NodeUnpublish answers OK. Until then the volume stays attached to the
 node (`kubectl get volumeattachment`), and the claim's new pod waits in
-`ContainerCreating` with a `Multi-Attach error` event: Kubernetes attaches
+`ContainerCreating` with a `FailedAttachVolume` event: Kubernetes attaches
 it elsewhere only once this node has unpublished it.
 
 ### Fix the home

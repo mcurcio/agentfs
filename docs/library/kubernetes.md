@@ -105,7 +105,7 @@ create a VolumeAttachment for each volume and node before the kubelet calls
 NodePublish, and external-attacher in the controller Deployment answers it
 with ControllerPublish. For a ReadWriteOnce or ReadWriteOncePod volume, the
 attach-detach controller attaches no second node while the first still holds
-it (a `Multi-Attach` event on the new pod), and detaches the first only once
+it (a `FailedAttachVolume` event on the new pod), and detaches the first only once
 that node's kubelet stops reporting the volume in use, which is after
 NodeUnpublish answered OK. A remote-backed volume's NodeUnpublish answers OK
 only once the home holds every recorded change, so the new node's NodePublish

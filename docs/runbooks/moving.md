@@ -129,8 +129,8 @@ node, which lays its cache out from the home
 ([csi](../csi.md#15-remote-backed-volumes)). Nothing here applies to it.
 
 - **The new pod waits in `ContainerCreating`** with a `FailedAttachVolume`
-  event, `Multi-Attach error for volume ...`, while the old node's leaving
-  pushes. That is the move waiting for the home, not a fault:
+  event (`Multi-Attach error for volume ...`, or `Waiting for detach for
+  volume ...` once the old pod is gone) while the old node's leaving pushes. That is the move waiting for the home, not a fault:
   `kubectl get volumeattachment` shows the volume still attached to the old
   node until its pod is gone.
 - **A drain that does not end** is a home that does not take the pushes:
