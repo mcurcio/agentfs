@@ -60,6 +60,7 @@ fn volume_with(root: &Path, events: Events) -> VolumeService<TreeStateArea, NoCl
 
 fn spec(name: &str) -> VolumeSpec {
     VolumeSpec {
+        id: None,
         name: VolumeName::parse(name).unwrap(),
         start: StartPoint::Empty,
         root_owner: None,

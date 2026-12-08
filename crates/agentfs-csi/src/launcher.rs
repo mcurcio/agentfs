@@ -285,10 +285,22 @@ pub fn host_spec(
     }
 }
 
+/// The namespace of [`home_volume_uuid`]'s name-based ids.
+const HOME_ID_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0xb38a_eb39_4619_4967_b88c_267b_b384_f02b);
+
+/// The volume id a remote-backed volume's create gives it: a name-based
+/// UUID (version 5) of its CSI volume id, so a CreateVolume retried on any
+/// node makes, and adopts, the same volume, and a prefix on the home made
+/// by another id is refused rather than adopted.
+pub fn home_volume_uuid(handle: &str) -> VolumeId {
+    VolumeId(uuid::Uuid::new_v5(&HOME_ID_NAMESPACE, handle.as_bytes()))
+}
+
 /// `init_spec` for a remote-backed volume (`homeRemote`): the same
-/// arguments and `--home <remote>`, so `agentfs init` makes the volume on
-/// its home and prints `home created <id>` or `home adopted <id>`; the
-/// caller removes `<base>/<h>` after it.
+/// arguments and `--home <remote> --volume-id <id>` ([`home_volume_uuid`]),
+/// so `agentfs init` makes the volume on its home and prints `home created
+/// <id>` or `home adopted <id>`; the caller removes `<base>/<h>` after it.
 pub fn home_init_spec(
     layout: &Layout,
     handle: &str,
@@ -297,7 +309,12 @@ pub fn home_init_spec(
     plugin: &PluginIdentity,
 ) -> ProcessSpec {
     let mut spec = init_spec(layout, handle, params, plugin);
-    spec.args.extend([os("--home"), os(home.as_str())]);
+    spec.args.extend([
+        os("--home"),
+        os(home.as_str()),
+        os("--volume-id"),
+        os(home_volume_uuid(handle).0.hyphenated().to_string()),
+    ]);
     spec
 }
 
@@ -447,11 +464,15 @@ mod tests {
         };
         let home = RemoteName::parse("server").unwrap();
         let init = home_init_spec(&layout(), "pvc-1", &params, &home, &plugin());
-        assert!(
-            strings(&init)
-                .join(" ")
-                .ends_with("--node n1 --home server")
-        );
+        let id = home_volume_uuid("pvc-1");
+        assert!(strings(&init).join(" ").ends_with(&format!(
+            "--node n1 --home server --volume-id {}",
+            id.0.hyphenated()
+        )));
+        // The same request names the same id; another, another.
+        assert_eq!(home_volume_uuid("pvc-1"), id);
+        assert_ne!(home_volume_uuid("pvc-2"), id);
+        assert_eq!(id.0.get_version_num(), 5);
         let label = |t| Some(agentfs_contracts::name::Label::parse(t).unwrap());
         let mut host = HomeHost {
             home,

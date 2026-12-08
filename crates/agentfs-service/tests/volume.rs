@@ -32,6 +32,7 @@ fn launcher() -> Launcher {
 
 fn spec() -> VolumeSpec {
     VolumeSpec {
+        id: None,
         name: VolumeName::parse("notes").unwrap(),
         start: StartPoint::Empty,
         root_owner: None,

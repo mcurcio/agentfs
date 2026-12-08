@@ -11,10 +11,11 @@
 //! value the claim judged on the volume's history, so no push moves a ref off
 //! it. The create is the same push with every ref expected absent, and a
 //! home whose receive-pack does not advertise `atomic` refuses it
-//! (`CreateError::NoAtomic`). A create that finds the prefix made (a retry,
-//! on any node) sends nothing and adopts it, once a dry run of an atomic
-//! push (`git push --atomic --dry-run`, which writes nothing) shows the home
-//! still advertises `atomic`. The tips are fetched at depth 1 (`git fetch
+//! (`CreateError::NoAtomic`). A create that finds the prefix made by the
+//! same volume id (a retry, on any node) sends nothing and adopts it; one
+//! made by another id is refused (`CreateError::OtherVolume`). It adopts
+//! only once a dry run of an atomic push (`git push --atomic --dry-run`,
+//! which writes nothing) shows the home still advertises `atomic`. The tips are fetched at depth 1 (`git fetch
 //! --depth=1`) into a bare repository the caller names.
 //!
 //! The program runs as `agentfs_git::git_cli::command` runs it (its own
@@ -25,13 +26,15 @@
 //! protocols only. SSH homes are not built: [`HomeRemote::bind`] refuses
 //! them ([`HomeBindError::SshNotBuilt`]). Its errors are classified from the
 //! program's messages. A stop refuses a push before its child starts; a
-//! started child is never killed, so a shutdown waits for it
-//! ([`PushStop::enter`] marks it updating).
+//! started child is not killed by the stop, so a shutdown waits for it, at
+//! most until its deadline ([`PushStop::enter`] marks it updating).
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentfs_contracts::replication::{
     Applied, Carried, CarriedRef, CommitId, CreateError, Created, Floors, Home, HomeSeen, HomeTips,
@@ -85,6 +88,30 @@ pub struct HomeRemote {
     spec: RemoteSpec,
     prefix: Prefix,
     stop: Arc<PushStop>,
+    bounds: Bounds,
+}
+
+/// How long the home's `git` program may take: no byte for
+/// [`Bounds::stall`] over HTTP fails it (`http.lowSpeedTime`), and any
+/// call still running at [`Bounds::deadline`] is killed. Either is a failed
+/// attempt (`Unreachable`), which the mirror retries on its schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// No byte for this long fails an HTTP transfer: libgit2's I/O timeout
+    /// (`agentfs_git::SERVER_IO_TIMEOUT_MS`).
+    pub stall: Duration,
+    /// Any one call of the program is killed after this long.
+    pub deadline: Duration,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        let io = Duration::from_millis(agentfs_git::SERVER_IO_TIMEOUT_MS.unsigned_abs().into());
+        Self {
+            stall: io,
+            deadline: io * 2,
+        }
+    }
 }
 
 /// One atomic push's result, as the program reported it.
@@ -129,7 +156,15 @@ impl HomeRemote {
             spec: spec.clone(),
             prefix,
             stop: Arc::new(PushStop::default()),
+            bounds: Bounds::default(),
         })
+    }
+
+    /// This home with `bounds` in place of [`Bounds::default`].
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: Bounds) -> Self {
+        self.bounds = bounds;
+        self
     }
 
     /// The remote this binds.
@@ -233,6 +268,15 @@ impl HomeRemote {
         let mut cmd = agentfs_git::git_cli::command(&self.git, git_dir);
         let url = self.spec.push_url.as_str();
         let mut config: Vec<(String, String)> = vec![
+            // The credential is for the push URL's host: a redirect would
+            // move every later request, header and all, to another host.
+            ("http.followRedirects".into(), "false".into()),
+            // A home that accepts and stalls fails as libgit2's remotes do.
+            ("http.lowSpeedLimit".into(), "1".into()),
+            (
+                "http.lowSpeedTime".into(),
+                self.bounds.stall.as_secs().max(1).to_string(),
+            ),
             ("protocol.allow".into(), "never".into()),
             ("protocol.file.allow".into(), "always".into()),
             ("protocol.http.allow".into(), "always".into()),
@@ -260,8 +304,67 @@ impl HomeRemote {
                 .env(format!("GIT_CONFIG_VALUE_{i}"), value);
         }
         cmd.args(args);
-        cmd.output()
-            .map_err(|e| self.local(&format!("running git: {e}")))
+        self.bounded(cmd)
+    }
+
+    /// `cmd` run to its end, killed when it outlives the home's deadline
+    /// ([`Bounds::deadline`]): a killed child is a failed attempt
+    /// (`Unreachable`), retried on the mirror's schedule.
+    fn bounded(&self, mut cmd: Command) -> Result<Output, RemoteError> {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| self.local(&format!("running git: {e}")))?;
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut buf);
+                }
+                buf
+            })
+        };
+        let stdout = read(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        );
+        let stderr = read(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        );
+        let until = Instant::now() + self.bounds.deadline;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // The readers are left: a helper the program started
+                    // may hold its pipes until its own stall limit ends it.
+                    return Err(self.failed(
+                        PushFailureKind::Unreachable,
+                        &format!(
+                            "the home did not answer within {}s; the git program was killed",
+                            self.bounds.deadline.as_secs()
+                        ),
+                    ));
+                }
+                Err(e) => return Err(self.local(&format!("waiting for git: {e}"))),
+            }
+        };
+        let joined = |reader: std::thread::JoinHandle<Vec<u8>>| reader.join().unwrap_or_default();
+        Ok(Output {
+            status,
+            stdout: joined(stdout),
+            stderr: joined(stderr),
+        })
     }
 
     /// `message` as a failure of `kind`, scrubbed of the URL's userinfo.
@@ -347,7 +450,8 @@ impl HomeRemote {
                 .map(|push| format!("{}:{}", push.new, push.name.as_str())),
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        // The child is never killed: from here a shutdown waits for it.
+        // The stop never kills the child: from here a shutdown waits for it,
+        // at most until its deadline.
         if self.stop.enter(true).is_err() {
             return Err(RemoteError::Cancelled);
         }
@@ -649,7 +753,8 @@ impl Home for HomeRemote {
             return Err(CreateError::Unmarked);
         };
         match self.owner_of(&root, commit_id(tip))? {
-            TipOwner::Volume(owner) => Ok(Created::Adopted(owner)),
+            TipOwner::Volume(owner) if owner == id => Ok(Created::Adopted(owner)),
+            TipOwner::Volume(found) => Err(CreateError::OtherVolume { found }),
             TipOwner::Unmarked => Err(CreateError::Unmarked),
         }
     }

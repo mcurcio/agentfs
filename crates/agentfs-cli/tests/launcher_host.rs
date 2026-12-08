@@ -1293,7 +1293,8 @@ fn git_at(dir: &Path, args: &[&str]) -> String {
 }
 
 /// (r) A remote-backed volume (docs/remotes.md, "Homes"): `init --home`
-/// makes it on a bare repository and a retry adopts it; a host on an empty
+/// makes it on a bare repository with its id, a retry with that id adopts
+/// it and one with another id is refused; a host on an empty
 /// state area lays a cache out from the home and stages it for its pod; its
 /// stop settles the home; a host on another node's empty state area lays
 /// the volume out there, past the first; a host killed and started again
@@ -1316,25 +1317,33 @@ fn a_remote_backed_volume_moves_through_its_home() {
         dir: tempfile::Builder::new().prefix(name).tempdir().unwrap(),
         id: String::new(),
     };
-    // Made on the home, by a state area the caller removes; a retry adopts.
+    // Made on the home with its id, by a state area the caller removes; a
+    // retry with the same id adopts, and a create with another is refused.
     let made = node("made");
-    let mut id = String::new();
-    for word in ["created", "adopted"] {
+    let id = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9".to_owned();
+    let init = |volume_id: &str| {
         let _ = std::fs::remove_dir_all(made.state());
-        let out = made
-            .command()
+        made.command()
             .args(["init", "--volume", "t", "--include", conf, "--home", "home"])
+            .args(["--volume-id", volume_id])
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    for word in ["created", "adopted"] {
+        let out = init(&id);
         assert!(out.status.success(), "{}", text(&out.stderr));
         let printed = text(&out.stdout);
         let fields: Vec<&str> = printed.split_whitespace().collect();
         assert_eq!(fields[..2], ["home", word], "{printed}");
-        if id.is_empty() {
-            id = fields[2].to_owned();
-        }
         assert_eq!(fields[2], id);
     }
+    let other = init("9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a");
+    assert_eq!(other.status.code(), Some(1), "{}", text(&other.stderr));
+    assert!(
+        text(&other.stderr).contains("belongs to another volume"),
+        "{}",
+        text(&other.stderr)
+    );
     let host_args = |uid: &str| -> Vec<String> {
         [
             "--home",

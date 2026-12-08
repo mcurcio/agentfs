@@ -492,6 +492,13 @@ pub enum CreateError {
     /// `Agentfs-Volume-Id`): nothing was sent.
     #[error("the volume's prefix on the home holds refs no tree volume wrote")]
     Unmarked,
+    /// The prefix's root names another volume id: another volume took the
+    /// name on this home. Nothing was sent and nothing adopted.
+    #[error(
+        "the volume's prefix on the home belongs to another volume (id {}); nothing was adopted",
+        found.0.hyphenated()
+    )]
+    OtherVolume { found: VolumeId },
     #[error(transparent)]
     Remote(#[from] RemoteError),
 }
@@ -505,13 +512,13 @@ pub enum CreateError {
 pub trait Home: Remote {
     /// The volume made on the home: when the prefix holds nothing, every
     /// ref of `carried` created in one atomic push, each expected absent;
-    /// when the prefix's root is a tree volume's, that volume adopted with
-    /// nothing sent.
+    /// when the prefix's root names `id`, that volume adopted with nothing
+    /// sent.
     ///
     /// # Errors
     ///
-    /// [`CreateError`]: no atomic push, refs no volume wrote, or no result
-    /// reached.
+    /// [`CreateError`]: no atomic push, refs no volume wrote, a root naming
+    /// another volume id, or no result reached.
     fn create(&mut self, carried: &Carried, id: VolumeId) -> Result<Created, CreateError>;
 
     /// Every carried ref under the prefix listed and fetched at depth 1

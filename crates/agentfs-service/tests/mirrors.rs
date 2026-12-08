@@ -118,6 +118,7 @@ impl Volume {
         let include = root.join(format!("{dir}.conf"));
         std::fs::write(&include, settings).unwrap();
         let spec = VolumeSpec {
+            id: None,
             name: VolumeName::parse(name).unwrap(),
             start: StartPoint::Empty,
             root_owner: None,
@@ -1342,6 +1343,7 @@ fn made_on_home(root: &Path, home: &Path, extra: &str) -> (VolumeId, PathBuf, Op
     .unwrap();
     let name = RemoteName::parse("home").unwrap();
     let spec = VolumeSpec {
+        id: None,
         name: VolumeName::parse("vol-h").unwrap(),
         start: StartPoint::Empty,
         root_owner: None,

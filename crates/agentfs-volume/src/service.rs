@@ -172,7 +172,8 @@ where
             }),
             EnsureStep::Refuse(refused) => Err(refused),
             EnsureStep::Create => {
-                let (identity, outcome) = self.area.create(&spec.name, spec.root_owner, at)?;
+                let (identity, outcome) =
+                    self.area.create(&spec.name, spec.id, spec.root_owner, at)?;
                 // Another launcher may have created it since `inspect`: judge
                 // what it made by the same rule.
                 match outcome {
@@ -289,6 +290,7 @@ mod tests {
         fn create(
             &mut self,
             name: &VolumeName,
+            id: Option<VolumeId>,
             root_owner: Option<FileOwner>,
             _: &PodContext,
         ) -> Result<(VolumeIdentity, EnsureOutcome), VolumeError> {
@@ -299,7 +301,7 @@ mod tests {
             self.root_owners.push(root_owner);
             let identity = VolumeIdentity {
                 name: name.clone(),
-                id: VolumeId(uuid::Uuid::from_u128(u128::from(self.creates))),
+                id: id.unwrap_or(VolumeId(uuid::Uuid::from_u128(u128::from(self.creates)))),
             };
             self.held = Some(identity.clone());
             Ok((identity, EnsureOutcome::Created))
@@ -382,6 +384,7 @@ mod tests {
 
     fn spec(name: &str) -> VolumeSpec {
         VolumeSpec {
+            id: None,
             name: VolumeName::parse(name).unwrap(),
             start: StartPoint::Empty,
             root_owner: None,

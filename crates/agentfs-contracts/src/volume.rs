@@ -127,11 +127,15 @@ pub enum StartStep {
     Decided(StartDecision),
 }
 
-/// What a launcher asks for, built from its configuration. No id: `ensure`
-/// assigns it.
+/// What a launcher asks for, built from its configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeSpec {
     pub name: VolumeName,
+    /// The id `ensure` gives the volume when it creates it; `None` is a
+    /// fresh random id. A remote-backed volume's create names one derived
+    /// from its request, so a retry on any node makes the same volume.
+    /// Never compared with a found volume's id.
+    pub id: Option<VolumeId>,
     pub start: StartPoint,
     /// The root directory's owner when `ensure` creates the volume; `None`
     /// is the creating process's effective uid and gid. Never compared and

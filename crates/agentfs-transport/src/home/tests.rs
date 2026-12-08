@@ -154,7 +154,7 @@ fn create_makes_every_ref_then_a_retry_adopts() {
     assert_eq!(setup.on_home(&root_ref()), Some(root));
     assert_eq!(setup.on_home(&row_ref()), Some(row));
     // A retried create, from another node's cache with other commits, sends
-    // nothing and adopts the volume the root names.
+    // nothing and adopts the volume the root names: the same id.
     let other = Setup::new();
     let foreign = commit(&other.store, None, "another cache");
     let mut home = HomeRemote::bind(
@@ -173,9 +173,30 @@ fn create_makes_every_ref_then_a_retry_adopts() {
         evidence: None,
     };
     assert_eq!(
-        home.create(&carried, VolumeId(uuid::Uuid::from_u128(9)))
-            .unwrap(),
+        home.create(&carried, volume_id()).unwrap(),
         Created::Adopted(volume_id())
+    );
+    assert_eq!(setup.on_home(&root_ref()), Some(root));
+}
+
+/// A create that finds the prefix made by another volume (another id)
+/// refuses, sends nothing and adopts nothing.
+#[test]
+fn create_refuses_a_prefix_another_volume_made() {
+    let setup = Setup::new();
+    let (root, _) = setup.created();
+    let other = VolumeId(uuid::Uuid::from_u128(9));
+    let carried = Carried {
+        at: BuiltPoint(1),
+        root: commit_id(root),
+        collisions: vec![],
+        rows: vec![],
+        verify: None,
+        evidence: None,
+    };
+    assert_eq!(
+        setup.home().create(&carried, other),
+        Err(CreateError::OtherVolume { found: volume_id() })
     );
     assert_eq!(setup.on_home(&root_ref()), Some(root));
 }
@@ -586,4 +607,225 @@ fn a_published_branch_is_leased_at_its_listed_value() {
     }
     // The branch is not under the prefix: it is not one of the volume's refs.
     assert!(home.list().unwrap().iter().all(|(r, _)| *r != branch));
+}
+
+/// An SSH home is refused at bind, whether its URL is `ssh://` or scp-like.
+#[test]
+fn an_ssh_home_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for url in [
+        "ssh://git@example.invalid/r.git",
+        "git@example.invalid:r.git",
+    ] {
+        let mut ssh = spec(url);
+        ssh.files.ssh_agent = Some(dir.path().join("agent.sock"));
+        ssh.files.known_hosts = Some(dir.path().join("known_hosts"));
+        let refused = HomeRemote::bind(None, dir.path(), &ssh, prefix());
+        // Without the `ssh` feature every SSH remote is refused at its
+        // check; with it, the check passes and the home refuses it.
+        #[cfg(feature = "ssh")]
+        let homes_refuse = matches!(
+            refused,
+            Err(HomeBindError::SshNotBuilt { ref remote }) if remote == "home"
+        );
+        #[cfg(not(feature = "ssh"))]
+        let homes_refuse = matches!(refused, Err(HomeBindError::Bind(_)));
+        assert!(homes_refuse, "{url}: {:?}", refused.err());
+    }
+}
+
+/// A home that stopped advertising `atomic` after its create: the push is
+/// an error, nothing is sent, so the attempt never counts as settled.
+#[test]
+fn a_push_to_a_home_that_lost_atomic_is_an_error_and_sends_nothing() {
+    let setup = Setup::new();
+    let (root, row) = setup.created();
+    git(
+        &setup.home_path,
+        &["config", "receive.advertiseAtomic", "false"],
+    );
+    let root2 = commit(&setup.store, Some(root), &save("root 2", 3));
+    let row2 = commit(&setup.store, Some(row), &save("row 2", 4));
+    let pushed = setup
+        .home()
+        .push(&[ff(root_ref(), root2), ff(row_ref(), row2)]);
+    assert!(
+        matches!(
+            pushed,
+            Err(RemoteError::Failed {
+                kind: PushFailureKind::Refused,
+                ..
+            })
+        ),
+        "{pushed:?}"
+    );
+    assert_eq!(setup.on_home(&root_ref()), Some(root));
+    assert_eq!(setup.on_home(&row_ref()), Some(row));
+}
+
+/// One HTTP request read off `stream`: its head (request line and headers)
+/// and its body, by `Content-Length`.
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).unwrap_or(0) == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&buf).into_owned();
+    let length = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    let _ = stream.read_exact(&mut body);
+    head
+}
+
+/// A server on its own thread answering each connection with `answer`
+/// (given the request's head); every request head is kept.
+fn serve(
+    answer: impl Fn(&str) -> Vec<u8> + Send + 'static,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let head = read_request(&mut stream);
+            kept.lock().unwrap().push(head.clone());
+            let _ = stream.write_all(&answer(&head));
+        }
+    });
+    (port, seen)
+}
+
+/// A redirecting home: the credential is never sent to the host the
+/// redirect names, and the call fails.
+#[test]
+fn a_redirect_never_carries_the_credential_to_another_host() {
+    let (other, seen_by_other) = serve(|head| {
+        let body: &[u8] = if head.starts_with("GET") {
+            b"001e# service=git-upload-pack\n0000000eversion 2\n000cls-refs\n000afetch\n0000"
+        } else {
+            b"0000"
+        };
+        let kind = if head.starts_with("GET") {
+            "advertisement"
+        } else {
+            "result"
+        };
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-{kind}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    });
+    let (home, _) = serve(move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/r.git/info/refs?service=git-upload-pack\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = dir.path().join("credentials");
+    std::fs::write(&credentials, "username=u\npassword=secret\n").unwrap();
+    let mut home_spec = spec(&format!("http://127.0.0.1:{home}/r.git"));
+    home_spec.files.credentials = Some(credentials);
+    let mut remote = HomeRemote::bind(None, &dir.path().join("scratch"), &home_spec, prefix())
+        .unwrap()
+        .with_bounds(Bounds {
+            stall: Duration::from_secs(5),
+            deadline: Duration::from_secs(20),
+        });
+    let listed = remote.list();
+    let leaked: Vec<String> = seen_by_other
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|head| head.to_ascii_lowercase().contains("authorization:"))
+        .cloned()
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "the credential reached another host: {leaked:?}"
+    );
+    assert!(
+        matches!(
+            listed,
+            Err(RemoteError::Failed {
+                kind: PushFailureKind::Unreachable,
+                ..
+            })
+        ),
+        "{listed:?}"
+    );
+}
+
+/// A home that accepts and never answers: the call fails within its bounds
+/// instead of hanging, and a later call is free to try again.
+#[test]
+fn a_stalled_home_fails_within_its_bounds() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            // Read nothing, answer nothing: hold each connection open.
+            held.push(stream);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    for bounds in [
+        // The stall limit ends it.
+        Bounds {
+            stall: Duration::from_secs(1),
+            deadline: Duration::from_secs(60),
+        },
+        // The deadline kills it.
+        Bounds {
+            stall: Duration::from_secs(600),
+            deadline: Duration::from_secs(2),
+        },
+    ] {
+        let mut remote = HomeRemote::bind(
+            None,
+            &dir.path().join("scratch"),
+            &spec(&format!("http://127.0.0.1:{port}/r.git")),
+            prefix(),
+        )
+        .unwrap()
+        .with_bounds(bounds);
+        let started = std::time::Instant::now();
+        let listed = remote.list();
+        assert!(
+            matches!(
+                listed,
+                Err(RemoteError::Failed {
+                    kind: PushFailureKind::Unreachable,
+                    ..
+                })
+            ),
+            "{bounds:?}: {listed:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{bounds:?}: took {:?}",
+            started.elapsed()
+        );
+    }
 }

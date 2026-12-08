@@ -39,7 +39,9 @@
 //!   leaving. This plugin refuses a node-homed volume it holds on another
 //!   node, and one it does not hold on its own.
 //!
-//! Calls are serialised.
+//! Calls are serialised, but for a remote-backed create, which writes only
+//! its own scratch state area under its handle's start lock and may wait on
+//! its home.
 
 use std::fs;
 use std::sync::Arc;
@@ -607,6 +609,14 @@ impl Controller for ControllerService {
         request: Request<CreateVolumeRequest>,
     ) -> Result<Response<CreateVolumeResponse>, Status> {
         let req = request.into_inner();
+        // A remote-backed create writes only its own scratch state area,
+        // under its handle's start lock, and may wait on its home: it never
+        // holds the other calls up.
+        if !is_fork_class(&req.parameters)
+            && req.parameters.contains_key(crate::params::HOME_REMOTE)
+        {
+            return Ok(Response::new(self.create_volume(&req).await?));
+        }
         let _serial = self.serial.lock().await;
         Ok(Response::new(self.create_volume(&req).await?))
     }

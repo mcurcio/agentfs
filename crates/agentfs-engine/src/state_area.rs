@@ -126,12 +126,13 @@ impl StateArea for TreeStateArea {
     fn create(
         &mut self,
         name: &VolumeName,
+        id: Option<VolumeId>,
         root_owner: Option<FileOwner>,
         at: &PodContext,
     ) -> Result<(VolumeIdentity, EnsureOutcome), VolumeError> {
         let identity = VolumeIdentity {
             name: name.clone(),
-            id: VolumeId(uuid::Uuid::new_v4()),
+            id: id.unwrap_or_else(|| VolumeId(uuid::Uuid::new_v4())),
         };
         match Recording::create_with(&self.root, &identity, root_owner, at, self.upkeep.clone()) {
             Ok(recording) => {

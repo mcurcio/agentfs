@@ -46,7 +46,7 @@ use agentfs_contracts::replication::Created;
 use agentfs_contracts::trees::{ForkSettings, Landing, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
 use agentfs_contracts::volume::{
-    EnsureOutcome, StartPoint, VolumeError, VolumeIdentity, VolumeSpec,
+    EnsureOutcome, StartPoint, VolumeError, VolumeId, VolumeIdentity, VolumeSpec,
 };
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::state_area::TreeStateArea;
@@ -195,6 +195,12 @@ pub struct InitArgs {
     /// create's record.
     #[arg(long, value_name = "REMOTE")]
     pub home: Option<String>,
+    /// The id a created volume is given, in place of a fresh random one;
+    /// with `--home`, a prefix whose root names another id is refused, so a
+    /// create retried with the same id adopts what the first made. Applies
+    /// only when the volume is created.
+    #[arg(long, value_name = "UUID")]
+    pub volume_id: Option<String>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -399,6 +405,12 @@ pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
         .transpose()
         .context("reading --home")?;
     let at = context(&args.pod)?;
+    let id = args
+        .volume_id
+        .as_deref()
+        .map(str::parse::<VolumeId>)
+        .transpose()
+        .context("reading --volume-id")?;
     for include in &args.includes {
         if !include.is_absolute() {
             eprintln!(
@@ -416,6 +428,7 @@ pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
         }
     }
     let spec = VolumeSpec {
+        id,
         name: VolumeName::parse(&args.volume)?,
         start: StartPoint::Empty,
         root_owner: args.owner,
@@ -461,6 +474,9 @@ pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
         EnsureOutcome::Found => {
             if args.owner.is_some() {
                 eprintln!("found: --owner applies only when the volume is created");
+            }
+            if args.volume_id.is_some() {
+                eprintln!("found: --volume-id applies only when the volume is created");
             }
             "found"
         }

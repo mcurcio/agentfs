@@ -313,19 +313,25 @@ mirror:
   ([A diverged ref](#a-diverged-ref)). libgit2, which the mirrors use, never
   asks for `atomic` ([architecture](architecture.md#technology-choices)).
 - **The create** pushes the Root commit and rows with every ref expected
-  absent. A prefix whose root a volume wrote is adopted (`home adopted
-  <id>`, that volume's id) and nothing is sent: a retried create cannot know
-  the id its first try made, so a prefix is the volume of that name,
-  whichever id it holds. Give each volume a name of its own on a home (the
-  class's `{pvName}`). A prefix whose root no volume wrote refuses the
-  create. An adopting create still asks the home whether it advertises
+  absent. A prefix whose root names the create's own volume id is adopted
+  (`home adopted <id>`) and nothing is sent: `init --volume-id` fixes the
+  id, and the CSI driver derives it from the CreateVolume request, so a
+  retry on any node adopts what its first try made. A prefix whose root
+  names another id is another volume's, and the create is refused with
+  nothing sent; so is a prefix whose root no volume wrote. Give each volume
+  a name of its own on a home (the class's `{pvName}`). An adopting create still asks the home whether it advertises
   `atomic`, with a dry run that writes nothing, and refuses one that does
   not.
 - **A home must advertise `atomic`.** `git receive-pack` does unless
   `receive.advertiseAtomic` is false; a home that does not is refused at
   create, and one that stops advertising it fails every push. SSH homes are
   refused. HTTP(S) and local homes take the remote's credentials file (sent
-  as basic auth to the push URL only) and `http.proxy` as the mirrors do.
+  as basic auth to the push URL only: a home that redirects is refused, as
+  unreachable, because the redirect would carry the header to the host it
+  names) and `http.proxy` as the mirrors do. Each call to a home is bounded
+  as a mirror's is: an HTTP transfer that moves no byte for five minutes
+  fails, and a call still running after ten is killed; either is a failed
+  attempt, retried on the mirror's schedule.
 - **The start fetches the tips** of every live ref under the prefix at depth
   1, so a cache is a shallow repository whose history begins at those tips.
   Counters the journal hands out continue past the highest the tips carry.
