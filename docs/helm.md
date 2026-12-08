@@ -156,18 +156,25 @@ chart, and off by default.
   node plugin at CreateVolume ([csi](csi.md#15-remote-backed-volumes)). An
   admission policy lets the node plugin create only Secrets of that name,
   and the server only its two objects.
+- **Network.** `server.networkPolicy.enabled` (on by default) adds a
+  NetworkPolicy that admits connections to the server's pod only from the
+  chart's node plugin pods, on its HTTPS port. It holds only on a CNI that
+  enforces NetworkPolicy ([csi](csi.md#10-security)).
 - **Another cluster** names this server with `homeServer.url` (its
   `extraNames` must cover the name) and copies the CA ConfigMap. Its install
   login comes from `agentfs-csi server-admin install add <name>` on this
   server ([runbook](runbooks/home-server.md#adding-an-install)), stored as the
-  Secret `agentfs-git-server-install` in its namespace.
+  Secret `agentfs-git-server-install` in its namespace. Its nodes reach the
+  server only once they are in `server.networkPolicy.extraPeers` here, as an
+  `ipBlock` of the addresses they arrive from or a `namespaceSelector` and
+  `podSelector`.
 
 Node plugins already running when `homeServer` is first set reach the server
 only after their pod is deleted (`OnDelete`, above).
 
 What it does not do: there is one replica and no fencing. If its node is lost
 and its claim is on that node's disk, every volume homed on it stops until the
-node returns. It has no NetworkPolicy, and no login for patch producers: a
+node returns. It has no login for patch producers: a
 volume homed on it takes patches from another remote. Pull requests and the
 like come from adding another remote, such as GitHub, to the profile.
 
@@ -347,8 +354,11 @@ on every push and pull request:
   moves; a deleted claim's volume is attached again by
   [home-server.md](runbooks/home-server.md)'s blocks as written; a rotated
   login and a new certificate are taken; admission refuses a class without
-  its secret parameters and any other Secret from the node plugin; and a
-  second install (`install add`) reaches nothing of the first's.
+  its secret parameters and any other Secret from the node plugin; a
+  second install (`install add`) reaches nothing of the first's; and, under
+  the NetworkPolicy kindnet enforces, a pod outside the chart cannot
+  connect to the server until its namespace is in
+  `server.networkPolicy.extraPeers`.
 - **git server image**, in the image workflow: the image is built, then
   takes a push and refuses a wrong password in its `serve` mode, run as
   uid 33 with a read-only root filesystem.

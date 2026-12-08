@@ -37,7 +37,11 @@
 #      the node plugin's account may create no Secret but a home's;
 #   k. a second install (`install add`): its login creates only under its
 #      own name, and its volume's login reaches nothing of the first's;
-#      `install rotate` refuses its old login and serves the new one.
+#      `install rotate` refuses its old login and serves the new one;
+#   l. the NetworkPolicy: on by default, admitting the node plugin alone
+#      (every step above runs through it); a pod outside the
+#      chart cannot connect to the server until it is one of
+#      server.networkPolicy.extraPeers. kindnet, kind's CNI, enforces it.
 #
 # Needs docker, kind, kubectl, helm, curl and git, a kind cluster
 # $KIND_CLUSTER (default agentfs-server) made from ci/kind/cluster.yaml
@@ -289,6 +293,20 @@ for p in "csi.storage.k8s.io/provisioner-secret-name: agentfs-git-server-install
 done
 pass "the class agentfs-server-home carries the install login and each volume's"
 
+policy=$(render --show-only templates/server.yaml | awk '/^kind: NetworkPolicy$/,/^---$/')
+assert_eq "agentfs-csi-node" "$(sed -n 's/^ *app.kubernetes.io\/name: //p' <<<"$policy" | grep -v "^$SERVER$")" \
+  "the server's NetworkPolicy admits the node plugin alone"
+grep -q "port: 8443 }" <<<"$policy" || fail "the server's NetworkPolicy does not name the server's port"
+pass "on the server's port"
+no_policy=$(render --show-only templates/server.yaml --set server.networkPolicy.enabled=false)
+if grep -q "^kind: NetworkPolicy$" <<<"$no_policy"; then
+  fail "server.networkPolicy.enabled=false still renders the NetworkPolicy"
+fi
+pass "server.networkPolicy.enabled=false renders none"
+extra=$(render --show-only templates/server.yaml --set-json 'server.networkPolicy.extraPeers=[{"ipBlock":{"cidr":"192.0.2.0/24"}}]')
+grep -q "cidr: 192.0.2.0/24" <<<"$extra" || fail "server.networkPolicy.extraPeers are not admitted"
+pass "server.networkPolicy.extraPeers are admitted"
+
 step "(b) install, and TLS"
 kubectl apply -f deploy/csi/namespace.yaml
 helm install agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --wait --timeout 5m
@@ -479,8 +497,40 @@ assert_eq 401 "${said%% *}" "a rotated install login refuses the old one"
 said=$(ensure "$ROT_LOGIN" east probe 6f1c2a3b-4d5e-4f60-8172-839405162738)
 assert_eq 200 "${said%% *}" "and serves the new one"
 
+step "(l) the NetworkPolicy"
+ka apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 5
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    runAsGroup: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: probe
+      image: agentfs:ci
+      imagePullPolicy: IfNotPresent
+      command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 1; done"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+EOF
+ka wait --for=condition=Ready pod/probe --timeout=120s >/dev/null || fail "the probe pod never became Ready"
+# A TCP connection from the probe pod to the server's Service.
+reach() { ka exec probe -- timeout 5 bash -c "echo >/dev/tcp/$HOST/8443"; }
+refused "a pod outside the chart cannot connect to the server" reach
+peers="[{\"namespaceSelector\":{\"matchLabels\":{\"kubernetes.io/metadata.name\":\"$APPS\"}}}]"
+helm upgrade agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --wait --timeout 5m \
+  --set-json "server.networkPolicy.extraPeers=$peers"
+until_ok 60 "its namespace one of server.networkPolicy.extraPeers, the pod connects" reach
+
 step "clean up"
-ka delete pod two-writer --wait=true
+ka delete pod probe two-writer --wait=true
 ka delete pvc two again three --wait=true
 kubectl delete pv "$PV1" --wait=true
 echo "kept: $PV2 $PV3 on the server"

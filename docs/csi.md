@@ -606,9 +606,17 @@ what RBAC cannot scope: `agentfs-home-class` (a class on the server names
 the two logins exactly), `agentfs-home-secrets` (the node plugin creates only
 an Opaque `agentfs-home-<pv>` naming its repository), and the PV rule in
 `agentfs-provisioner` (such a PV's `nodePublishSecretRef` is
-`agentfs-home-<pv>` of its own name). The chart ships no NetworkPolicy: the
-logins are the boundary. Keep the driver's namespace to cluster
-administrators, since its Secrets hold every login.
+`agentfs-home-<pv>` of its own name). A NetworkPolicy,
+`server.networkPolicy` (on by default), admits connections to the server's
+pod only from the chart's node plugin pods, the only pods that reach it,
+on its HTTPS port. It holds only where the cluster's CNI enforces
+NetworkPolicy (Calico, Cilium and kind's kindnet among others; on
+one that does not, the logins are the only boundary). Another cluster or
+install that keeps its volumes on this server reaches it only once its
+nodes or pods are added as `server.networkPolicy.extraPeers`
+([home-server.md](runbooks/home-server.md#adding-an-install)). Keep the
+driver's namespace to cluster administrators, since its Secrets hold every
+login.
 
 **Pod Security inventory.**
 

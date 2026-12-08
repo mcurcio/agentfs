@@ -188,7 +188,11 @@ its own install name. Its logins reach nothing of this install's.
    `install add` made.
 2. Reach the server from the other cluster (the chart's Service is
    `ClusterIP`: expose it as your network allows) under a name in
-   `server.tls.extraNames`.
+   `server.tls.extraNames`, and admit the other cluster's traffic here in
+   `server.networkPolicy.extraPeers`: an `ipBlock` of the addresses its
+   connections arrive from at the server's pod (after any NAT of the way
+   you exposed it), or a `namespaceSelector` and `podSelector` of what
+   forwards them.
 3. In the other cluster's driver namespace, create the Secret
    `agentfs-git-server-install` with keys `username` (`<name>`) and
    `password`, and the ConfigMap `agentfs-git-server-ca` with key `ca.crt`,

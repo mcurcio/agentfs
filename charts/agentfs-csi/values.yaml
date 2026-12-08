@@ -236,6 +236,15 @@ server:
   service:
     # -- The Service's port (HTTPS).
     port: 8443
+  networkPolicy:
+    # -- A NetworkPolicy admitting traffic to the server's pod only from this
+    # chart's node plugin pods (the only ones that reach it), on its HTTPS
+    # port. It holds only on a CNI that enforces NetworkPolicy.
+    enabled: true
+    # -- More peers admitted to the server's HTTPS port, each a
+    # NetworkPolicyPeer (`ipBlock`, `namespaceSelector`, `podSelector`): the
+    # nodes or pods of another cluster or install that reach this server.
+    extraPeers: []
   # -- The server container's resources.
   resources: {}
   # -- The server's node selector.

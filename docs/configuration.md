@@ -1301,7 +1301,10 @@ become its `info/exclude` and `info/attributes`. Credentials files are
 under `/etc/agentfs-csi/credentials/` in the driver's pods. The chart's
 git server (the `server.*` values: `enabled`, `install`, `image`,
 `storage`, `tls.existingSecret`, `tls.certManager.issuerRef`,
-`tls.extraNames`, `service.port` and the pod's scheduling; and
+`tls.extraNames`, `service.port`, `networkPolicy.enabled` (on by
+default; it holds only on a CNI that enforces NetworkPolicy),
+`networkPolicy.extraPeers` (another cluster's or install's nodes or
+pods, which must be added there) and the pod's scheduling; and
 `homeServer.url` and `homeServer.caConfigMap`, listed in the [chart's
 README](../charts/agentfs-csi/README.md)) is the home of a class with
 `homeRemote: agentfs-server`, a name no profile may use for a remote
