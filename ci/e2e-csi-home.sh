@@ -26,9 +26,11 @@
 #      integrity_check; the volume is attached to B alone (a
 #      VolumeAttachment: none exists without the attach step); B's start
 #      came after A's last push: its VolumeStaged descends from A's
-#      VolumeReleased on the home's volume row, and B's host was never
-#      fenced; its save reaches the server on one line whose saves carry
-#      both nodes (Agentfs-Node), with nothing diverged;
+#      VolumeReleased on the home's volume row, the home's holder names B's
+#      pod, taken after A's pod released it, B's stage landed at once and
+#      its cache holds the whole history (no shallow file); its save
+#      reaches the server on one line whose saves carry both nodes
+#      (Agentfs-Node), with nothing diverged or fenced;
 #   d. the host on B killed with SIGKILL is started again on B's cache: the
 #      pod still reads and writes, the cache is not laid out again, and the
 #      home's volume row names one VolumeStaged for the pod;
@@ -269,6 +271,7 @@ EOF
 until_ok 300 "the app's pod is Ready on A" app_ready_on "$NODE_A"
 kubectl uncordon "$NODE_B"
 read -r P1 _ <<<"$(app_pod)"
+P1_UID=$(ka get pod "$P1" -o jsonpath='{.metadata.uid}')
 PV=$(ka get pvc data -o jsonpath='{.spec.volumeName}')
 [ -n "$PV" ] || fail "the claim is not bound"
 assert_eq "$DRIVER" "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.driver}')" "the PV names the agentfs driver"
@@ -370,7 +373,14 @@ STAGED_B=$(rgit log --format='%H|%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,sep
 rgit merge-base --is-ancestor "$RELEASED" "$STAGED_B" ||
   fail "B's VolumeStaged ($STAGED_B) does not descend from A's VolumeReleased ($RELEASED)"
 pass "B's start came after A's last push: its VolumeStaged descends from A's VolumeReleased"
-assert_eq "" "$(plugin_log "$NODE_B" | grep -F "tree StartFenced" || true)" "B's start was never fenced"
+assert_eq "" "$(plugin_log "$NODE_B" | grep -F "tree StageNotLanded" || true)" "B's stage landed at once"
+holder() { rgit log -1 --format=%B "refs/agentfs/$V/v0/holder" | sed -n "s/^$1: //p"; }
+assert_eq "$P2_UID held" "$(holder Agentfs-Holder-Pod) $(holder Agentfs-Holder-State)" \
+  "the home's holder names the pod on B, held"
+assert_eq "$P1_UID released" "$(holder Agentfs-Holder-From)" "B took the line after A's pod released it"
+docker exec "$NODE_B" test ! -e "$BASE/$HANDLE/state/history.git/shallow" ||
+  fail "B's cache is shallow"
+pass "B's cache holds the volume's whole history"
 assert_eq one "$(in_pod "$P2" 'cat /data/notes/a.txt')" "the pod on B reads notes/a.txt"
 assert_eq two "$(in_pod "$P2" 'cat /data/b.txt')" "the pod on B reads b.txt"
 ka exec "$P2" -- cat /data/g.db >"$W/g-b.db"
@@ -385,8 +395,8 @@ echo "nodes on the home's root: $(tr '\n' ' ' <<<"$nodes")"
 grep -qx "$NODE_A" <<<"$nodes" || fail "no save on the home's root carries Agentfs-Node: $NODE_A"
 grep -qx "$NODE_B" <<<"$nodes" || fail "no save on the home's root carries Agentfs-Node: $NODE_B"
 pass "the home's root is one line whose saves carry both nodes"
-diverged=$(rgit for-each-ref --format='%(refname)' "refs/agentfs/$V/v0/diverged/")
-assert_eq "" "$diverged" "nothing diverged on the home"
+diverged=$(rgit for-each-ref --format='%(refname)' "refs/agentfs/$V/v0/diverged/" "refs/agentfs/$V/v0/fenced/")
+assert_eq "" "$diverged" "nothing diverged or fenced on the home"
 
 step "(d) B's host killed: started again on its cache, staged once"
 staged() {

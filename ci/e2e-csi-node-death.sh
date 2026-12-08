@@ -11,14 +11,14 @@
 #   a. P1 on A writes a counter every second; A's kubelet stopped, it still
 #      writes and A still pushes to the home's root;
 #   b. P1 frozen and its pushes settled, A tainted out of service: P2 starts
-#      on B, lays its cache out from the home and takes the volume's line
-#      (its VolumeStaged on the home's volume row), and its writes reach
-#      the root;
-#   c. P1 thawed: A's pushes land only as saves named after B's line
-#      (diverged/root/<line> holds A's newer counter), never on the root,
-#      and every save under diverged/ is named after that line;
-#   d. A's kubelet started again: the old pod's unpublish settles A's tail
-#      as saves (diverged/rows/volume/<line> ends with VolumeReleased Keep), A's
+#      on B, takes the line from P1 (the home's holder names P2, held, taken
+#      from P1, held), lays its cache out from the home's line (its
+#      VolumeStaged on the home's volume row), and its writes reach the root;
+#   c. P1 thawed: A's pushes land only as saves under its own hold
+#      (fenced/<P1's uid>/root holds A's newer counter), never on the root
+#      or the line, and every save under fenced/ is P1's;
+#   d. A's kubelet started again: the old pod's unpublish saves A's tail
+#      (fenced/<P1's uid>/rows/volume ends with VolumeReleased Keep), A's
 #      cache is removed, and P2 still serves the root unchanged by A.
 #
 # Needs docker, kind, kubectl, helm, a kind cluster $KIND_CLUSTER (default
@@ -264,6 +264,7 @@ EOF
 until_ok 300 "P1 is Ready on A" app_ready_on "$NODE_A"
 kubectl uncordon "$NODE_B"
 read -r P1 _ <<<"$(app_pod)"
+P1_UID=$(ka get pod "$P1" -o jsonpath='{.metadata.uid}')
 PV=$(ka get pvc data -o jsonpath='{.spec.volumeName}')
 [ -n "$PV" ] || fail "the claim is not bound"
 assert_eq "$DRIVER" "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.driver}')" "the PV names the agentfs driver"
@@ -311,6 +312,10 @@ P2_UID=$(ka get pod "$P2" -o jsonpath='{.metadata.uid}')
 plugin_log "$NODE_B" | grep -F "tree CacheLaidOut: $V: at $R_A of the home origin" ||
   fail "B's host never laid the cache out at the root A left"
 pass "B laid its cache out at the root A left"
+holder() { rgit log -1 --format=%B "$P/holder" | sed -n "s/^$1: //p"; }
+assert_eq "$P2_UID held" "$(holder Agentfs-Holder-Pod) $(holder Agentfs-Holder-State)" \
+  "the home's holder names P2, held"
+assert_eq "$P1_UID held" "$(holder Agentfs-Holder-From)" "P2 took the line from P1, held: a forced move"
 LINE=$(rgit rev-parse "$P/rows/volume")
 assert_eq "VolumeStaged|$P2_UID" \
   "$(rgit log -1 --format='%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)' "$LINE")" \
@@ -320,20 +325,22 @@ in_pod "$P2" 'printf b > /data/b.txt'
 b_on_root() { [ "$(file_at "$ROOT" b.txt)" = b ]; }
 until_ok 180 "P2's write reaches the home's root" b_on_root
 
-step "(c) P1 thawed: A's pushes land only as saves named after B's line"
+step "(c) P1 thawed: A's pushes land only as saves under P1's hold"
 docker exec "$NODE_A" kill -CONT "$ticker"
-SAVE=$P/diverged/root/$LINE
+SAVE=$P/fenced/$P1_UID/root
 tail_saved() { [ "$(file_at "$SAVE" "$TICK")" -gt $((FROZEN + 3)) ] 2>/dev/null; }
-until_ok 180 "A's newer counter is saved at diverged/root/<line>" tail_saved
+until_ok 180 "A's newer counter is saved at fenced/<P1's uid>/root" tail_saved
 assert_eq "$NODE_A" "$(nodes_of "$ROOT..$SAVE")" "the save's own commits are all A's"
 assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root since A's death carries only B's saves"
 rgit merge-base --is-ancestor "$SAVE" "$ROOT" && fail "the root holds A's tail"
 pass "the root never takes A's tail"
-saves=$(rgit for-each-ref --format='%(refname)' "$P/diverged/")
+line_root() { rgit log -1 --format=%B "$P/line" | sed -n "s|^Agentfs-Line-Ref: $ROOT ||p"; }
+assert_eq "$(rgit rev-parse "$ROOT")" "$(line_root)" "the home's line names the root B pushed"
+saves=$(rgit for-each-ref --format='%(refname)' "$P/fenced/")
 echo "$saves"
-[ -n "$saves" ] || fail "nothing saved under diverged/"
-other=$(grep -v -- "/$LINE\$" <<<"$saves" || true)
-assert_eq "" "$other" "every save under diverged/ is named after B's line"
+[ -n "$saves" ] || fail "nothing saved under fenced/"
+other=$(grep -v -- "^$P/fenced/$P1_UID/" <<<"$saves" || true)
+assert_eq "" "$other" "every save under fenced/ is P1's"
 
 step "(d) A restarted: its tail saved, its cache removed"
 kubectl taint node "$NODE_A" "$TAINT-"
@@ -342,14 +349,16 @@ until_ok 180 "A is Ready again" node_ready
 until_ok 120 "the node plugin on A is Ready" plugin_ready "$NODE_A"
 left() { plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node"; }
 until_ok 420 "A's plugin settled the old pod's leaving" left
-plugin_log "$NODE_A" | grep -F "tree PushFenced: origin: $P/rows/volume holds $LINE" ||
-  fail "A's plugin log has no PushFenced line naming B's line"
+plugin_log "$NODE_A" | grep -F "tree PushFenced: origin: $P/holder names pod $P2_UID" ||
+  fail "A's plugin log has no PushFenced line naming P2's hold"
 pass "A's plugin log names the fence"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
 pass "A holds no directory of the volume"
 # A stop's release keeps the volume: its subject is `VolumeReleased Keep`.
-assert_eq "VolumeReleased Keep" "$(rgit log -1 --format=%s "$P/diverged/rows/volume/$LINE")" \
-  "A's volume row ends with its VolumeReleased, saved under B's line"
+assert_eq "VolumeReleased Keep" "$(rgit log -1 --format=%s "$P/fenced/$P1_UID/rows/volume")" \
+  "A's volume row ends with its VolumeReleased, saved under P1's hold"
+assert_eq "$P2_UID held" "$(holder Agentfs-Holder-Pod) $(holder Agentfs-Holder-State)" \
+  "the home's holder still names P2"
 assert_eq "$LINE" "$(rgit rev-parse "$P/rows/volume")" "the home's volume row is still B's"
 assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root still carries only B's saves since A's death"
 in_pod "$P2" 'printf c > /data/c.txt'

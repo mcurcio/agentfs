@@ -86,7 +86,7 @@ assert_contains "$(cat "$MOUNT_LOG")" "not built: remote.origin.url (alarms): " 
 step "a remote-backed volume whose home refuses its pushes"
 # Made on a local home, then served by `agentfs host` (as the CSI driver
 # starts it: its standard input a socket the launcher holds) from a cache
-# laid out there, after a pre-receive hook began refusing every push. Its
+# laid out there; once it serves, a pre-receive hook refuses every push. Its
 # launcher then ends the control channel, as a planned move does: the stop
 # pushes the release's records until the home holds them, which it never
 # does here, and the host keeps exporting its metrics meanwhile.
@@ -97,21 +97,27 @@ made=$("$AGENTFS_BIN" --state "$WORK/made" init --volume homed --include "$WORK/
 HOME_ID=$(awk '$1 == "home" && $2 == "created" { print $3 }' <<<"$made")
 [ -n "$HOME_ID" ] || fail "init --home printed no id: $made"
 rm -rf "$WORK/made"
-printf '#!/bin/sh\necho "refused for the alerts test" >&2\nexit 1\n' >"$HOME_GIT/hooks/pre-receive"
+# The home refuses every push once the host serves: a start serves only
+# once its stage lands on the home's line, so the hook is closed after the
+# hello.
+CLOSED=$WORK/home-closed
+printf '#!/bin/sh\n[ -e "%s" ] || exit 0\necho "refused for the alerts test" >&2\nexit 1\n' "$CLOSED" \
+  >"$HOME_GIT/hooks/pre-receive"
 chmod +x "$HOME_GIT/hooks/pre-receive"
 HOST_LOG=$WORK/host.log
 HOST_PID_FILE=$WORK/host.pid
-python3 - "$HOST_PID_FILE" "$AGENTFS_BIN" --state "$WORK/cache" host --launcher csi --volume homed \
+python3 - "$HOST_PID_FILE" "$CLOSED" "$AGENTFS_BIN" --state "$WORK/cache" host --launcher csi --volume homed \
   --home home --volume-id "$HOME_ID" --include "$WORK/home.conf" --staged-for alerts/p/uid-1 \
   2>"$HOST_LOG" <<'PY' &
 import socket, subprocess, sys
 ours, theirs = socket.socketpair()
-host = subprocess.Popen(sys.argv[2:], stdin=theirs, stdout=subprocess.DEVNULL)
+host = subprocess.Popen(sys.argv[3:], stdin=theirs, stdout=subprocess.DEVNULL)
 theirs.close()
 with open(sys.argv[1], "w") as f:
     f.write(str(host.pid))
 reader = ours.makefile("rb")
 reader.readline()  # the hello: the host serves
+open(sys.argv[2], "w").close()  # the home refuses from here
 ours.shutdown(socket.SHUT_WR)  # the launcher's stop
 while reader.readline():
     pass
