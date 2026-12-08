@@ -15,8 +15,8 @@
 #                      GIT_SERVER_TLS_WATCH=true nginx reloads when the
 #                      mounted Secret there changes. Never as root.
 #
-# Users: $GIT_SERVER_HTPASSWD names an htpasswd file, which nginx reads as
-# it changes (the CSI chart mounts its Secret's `htpasswd` key there).
+# Users of `serve`: $GIT_SERVER_HTPASSWD names an htpasswd file, which nginx
+# reads at each request, so a mounted Secret's changes take effect.
 # Without it, the agentfs credentials file /run/secrets/origin
 # (`username=` and `password=` lines, the file agentfs pushes with) is
 # hashed into one at start (the Docker examples).
