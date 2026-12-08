@@ -3,7 +3,8 @@
 # cluster's default StorageClass with the chart's own random password, and
 # a profile naming it as a remote with the credentials the chart wires.
 # Each volume's host pushes its prefix there (refs/agentfs/<volume>/v0/),
-# which the job checks.
+# which the job checks, and a second class makes it a remote-backed
+# volume's home.
 #
 # Not named *-values.yaml: chart-testing would take it for `ct install` in
 # the helm workflow too, where the server image is not loaded.
@@ -31,3 +32,8 @@ storageClasses:
   - name: agentfs-server
     parameters:
       profile: server
+  # The same server as a remote-backed volume's home (ci/e2e-chart-server.sh, g).
+  - name: agentfs-server-home
+    parameters:
+      profile: server
+      homeRemote: server

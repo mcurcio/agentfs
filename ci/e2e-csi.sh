@@ -4,14 +4,17 @@
 # and ci/k8s-csi/apps, and checks, from real pods:
 #
 #   (a) deploy/csi passes server-side validation;
-#   (b) the driver registers on the node with its topology;
+#   (b) the driver registers on the node with its topology (its node's
+#       key and the plugin's);
 #   (c) the RBAC inventory holds (`kubectl auth can-i`: the node plugin's
 #       account is csi-provisioner's, csi-attacher's is the controller's,
 #       and neither token reaches an agentfs-csi container), the class admission policy refuses a class with reclaim
 #       policy Retain, and the provisioner policy refuses that account
-#       another driver's PV, and this driver's without a token naming the
-#       PV's node (every claim below is provisioned and deleted through it,
-#       with the real token);
+#       another driver's PV, this driver's without a token naming the
+#       PV's node, and, with a token bound to the node plugin's pod, a PV
+#       that claims to be remote-backed without a handle <pv>.home-<remote>
+#       and a volumeId (every claim below is provisioned and deleted
+#       through it, with the real token);
 #   (d) one restricted writer (uid 10000, primary group 3000, fsGroup 3001)
 #       on a RWO claim, its PV pinned to the node by the driver's topology;
 #       one `agentfs host` runs the volume, and the writer's /data is a view
@@ -313,14 +316,18 @@ pass "CSINode $NODE_NAME lists $DRIVER"
 assert_eq "$NODE_NAME" "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.drivers[?(@.name==\"$DRIVER\")].nodeID}")" \
   "the node id is the node's name"
 TOPOLOGY=topology.agentfs.mcurcio.github.io/node
-assert_eq "$TOPOLOGY" "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.drivers[?(@.name==\"$DRIVER\")].topologyKeys[0]}")" \
-  "the driver's topology key"
+PLUGIN_TOPOLOGY=topology.agentfs.mcurcio.github.io/plugin
+assert_eq "$TOPOLOGY $PLUGIN_TOPOLOGY" \
+  "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.drivers[?(@.name==\"$DRIVER\")].topologyKeys[*]}" | tr ' ' '\n' | sort | xargs)" \
+  "the driver's topology keys: the node's and the plugin's"
 deadline=$((SECONDS + 60))
 until [ "$(kubectl get node "$NODE_NAME" -o go-template="{{index .metadata.labels \"$TOPOLOGY\"}}")" = "$NODE_NAME" ]; do
   [ $SECONDS -lt $deadline ] || fail "the node never got the label $TOPOLOGY=$NODE_NAME"
   sleep 1
 done
 pass "the node is labelled $TOPOLOGY=$NODE_NAME"
+assert_eq true "$(kubectl get node "$NODE_NAME" -o go-template="{{index .metadata.labels \"$PLUGIN_TOPOLOGY\"}}")" \
+  "the node is labelled $PLUGIN_TOPOLOGY=true, which a remote-backed PV selects"
 
 step "(c) the RBAC inventory"
 for check in "get secrets" "list secrets" "create pods" "get pods" "patch volumeattachments.storage.k8s.io" "update leases.coordination.k8s.io"; do
@@ -406,6 +413,71 @@ assert_contains "$denied" "agentfs-provisioner" "another driver's PV is denied t
 assert_contains "$denied" "PVs of the agentfs driver" "named as another driver's"
 out=$(pv_as_node "$DRIVER") && fail "a PV created with a token naming no node was admitted: $out"
 assert_contains "$out" "pinned to its own node" "this driver's PV needs a token bound to a pod on its node"
+# A remote-backed PV pins no node, so the policy checks that it is one: a
+# handle <pv>.home-<homeRemote> and a volumeId. As the node plugin's
+# account with a token bound to its pod (one that names the node), a
+# server-side dry run.
+PLUGIN_POD=$(plugin_pod)
+NODE_TOKEN=$(kd create token agentfs-csi-node --duration 10m --bound-object-kind Pod \
+  --bound-object-name "$PLUGIN_POD" --bound-object-uid "$(kd get pod "$PLUGIN_POD" -o jsonpath='{.metadata.uid}')")
+NODE_KUBECONFIG=$(mktemp)
+kubectl config view --raw --minify -o go-template='apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: {{(index .clusters 0).cluster.server}}
+    certificate-authority-data: {{index (index .clusters 0).cluster "certificate-authority-data"}}
+users:
+- name: u
+  user: {}
+contexts:
+- name: c
+  context: { cluster: c, user: u }
+current-context: c
+' >"$NODE_KUBECONFIG"
+remote_pv_as_node() { # handle homeRemote volumeId [affinity key, which must be "true"]
+  local affinity=
+  [ -z "${4:-}" ] || affinity="  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: $4, operator: In, values: [\"true\"] }"
+  kubectl --kubeconfig "$NODE_KUBECONFIG" --token "$NODE_TOKEN" create --dry-run=server -f - 2>&1 <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: agentfs-ci-remote
+spec:
+  capacity: { storage: 1Gi }
+  accessModes: [ReadWriteOncePod]
+  persistentVolumeReclaimPolicy: Delete
+  storageClassName: ""
+$affinity
+  csi:
+    driver: $DRIVER
+    volumeHandle: "$1"
+    volumeAttributes: { homeRemote: "$2", volumeId: "$3" }
+EOF
+}
+ID=0123abcd-0000-4000-8000-000000000001
+out=$(remote_pv_as_node "pv-x.home-server" server "$ID") ||
+  fail "a remote-backed PV was denied to the node plugin's token: $out"
+pass "a remote-backed PV (pv-x.home-server, a volumeId) is admitted with the node plugin's token"
+out=$(remote_pv_as_node "pv-x.home-server" server "$ID" "$PLUGIN_TOPOLOGY") ||
+  fail "a remote-backed PV that selects $PLUGIN_TOPOLOGY was denied: $out"
+pass "a remote-backed PV that selects $PLUGIN_TOPOLOGY is admitted"
+for bad in "pv-x|server|$ID|a node-homed handle" \
+  "pv-x.home-other|server|$ID|another remote's handle" \
+  ".home-server|server|$ID|a handle with no PV name" \
+  "pv-x.home-server|server|not-a-uuid|a volumeId that is no UUID" \
+  "pv-x.home-server||$ID|an empty homeRemote"; do
+  IFS='|' read -r handle remote id what <<<"$bad"
+  out=$(remote_pv_as_node "$handle" "$remote" "$id") &&
+    fail "$what was admitted as a remote-backed PV: $out"
+  assert_contains "$out" "agentfs-provisioner" "$what is denied as a remote-backed PV"
+done
+rm -f "$NODE_KUBECONFIG"
 
 step "(d) one restricted writer on a claim"
 kubectl apply -k ci/k8s-csi/apps

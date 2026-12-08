@@ -7,7 +7,8 @@
 # own node: the DaemonSet does not mount the token, and projects it into
 # that sidecar alone, never into agentfs-csi. RBAC cannot scope PVs by
 # driver or node: provisioner-admission.yaml narrows these rights to this
-# driver's PVs on the token's own node.
+# driver's PVs on the token's own node and remote-backed volumes' PVs,
+# which every node's provisioner may create and delete.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

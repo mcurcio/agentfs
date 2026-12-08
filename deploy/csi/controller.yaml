@@ -11,7 +11,9 @@
 # a time (leader election), and a disruption budget that lets a drain
 # evict one of them at a time: draining the leader's node hands the lease
 # to the other replica instead of leaving no attacher until a new pod
-# starts. A budget never blocks a drain, so nodes still drain as usual.
+# starts. The budget holds a drain while the other replica is not Ready:
+# where only one node can run the controller, its replacement never gets
+# Ready, so evict it by hand or set controller.replicas: 1.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

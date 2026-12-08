@@ -337,8 +337,9 @@ on every push and pull request:
   root at the volume's root commit, a push from the runner with the
   chart's password succeeds, the repository
   has `core.fsync committed`, a wrong password
-  is refused, the repository survives deleting the server pod, and
-  `helm upgrade` keeps the password.
+  is refused, the repository survives deleting the server pod,
+  `helm upgrade` keeps the password, and a remote-backed claim homed on
+  the server (class `agentfs-server-home`) leaves its pod's write on it.
 - **git server image**, in the image workflow: the image is built, then
   takes a push and refuses a wrong password, run as the chart runs it.
 

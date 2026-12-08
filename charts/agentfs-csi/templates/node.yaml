@@ -111,8 +111,10 @@ spec:
             - --csi-address=/csi/csi.sock
             # PVC name and namespace for the volume name.
             - --extra-create-metadata
-            # One provisioner per node: it creates and deletes only the
-            # volumes of its own node (NODE_NAME).
+            # One provisioner per node: it creates and deletes the volumes
+            # of its own node (NODE_NAME), and every node's provisioner
+            # creates and deletes remote-backed volumes' PVs, which are
+            # cluster-wide (docs/csi.md "Security").
             - --node-deployment
             # DeleteVolume starts the volume's host and drains it.
             - --timeout=300s

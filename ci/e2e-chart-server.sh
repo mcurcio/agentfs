@@ -23,7 +23,11 @@
 #   d. a wrong password is refused, and the server logs the mismatch;
 #   e. the server pod is deleted and comes back with the runner's pushed
 #      ref and the volume's prefix root intact (its claim);
-#   f. `helm upgrade` keeps the password (the chart's lookup).
+#   f. `helm upgrade` keeps the password (the chart's lookup);
+#   g. the server as a home: a remote-backed claim (class
+#      agentfs-server-home, homeRemote server) is made on it, a pod writes
+#      a file, and after the pod's deletion settles (`volume <pv> left this
+#      node`) the server's refs/agentfs/<volume>/v0/root holds the file.
 #
 # Needs docker, kind, kubectl, helm and git, a kind cluster $KIND_CLUSTER
 # (default agentfs-server) made from ci/kind/cluster.yaml with the images
@@ -311,7 +315,75 @@ assert_eq "$before" "$(token)" "the token is unchanged after helm upgrade"
 git ls-remote "$(url "$PASSWORD")" >/dev/null || fail "the password no longer works after helm upgrade"
 pass "the password still works after helm upgrade"
 
+step "(g) a remote-backed volume whose home is the chart's server"
+port_forward
+ka apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: home
+spec:
+  storageClassName: agentfs-server-home
+  accessModes: [ReadWriteOncePod]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: home-writer
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 5
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    runAsGroup: 10000
+    fsGroup: 10000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: writer
+      image: agentfs:ci
+      imagePullPolicy: IfNotPresent
+      command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 1; done"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: home, mountPath: /data, mountPropagation: HostToContainer }
+  volumes:
+    - name: home
+      persistentVolumeClaim: { claimName: home }
+EOF
+ka wait --for=condition=Ready pod/home-writer --timeout=300s >/dev/null || fail "the remote-backed writer never became Ready"
+HPV=$(ka get pvc home -o jsonpath='{.spec.volumeName}')
+[ -n "$HPV" ] || fail "the remote-backed claim is not bound"
+assert_eq "$HPV.home-server" "$(kubectl get pv "$HPV" -o jsonpath='{.spec.csi.volumeHandle}')" \
+  "the PV's handle is <pv>.home-server"
+HVOL=$(kubectl get pv "$HPV" -o jsonpath='{.spec.csi.volumeAttributes.volume}')
+[ -n "$HVOL" ] || fail "the remote-backed PV names no volume"
+[ -n "$(kubectl get pv "$HPV" -o jsonpath='{.spec.csi.volumeAttributes.volumeId}')" ] ||
+  fail "the remote-backed PV carries no volumeId"
+HROOT=refs/agentfs/$HVOL/v0/root
+[ -n "$(remote_ref "$HROOT")" ] || fail "the chart's server holds no $HROOT after the create"
+pass "CreateVolume made the volume on the chart's server ($HROOT)"
+ka exec home-writer -- sh -c 'printf homed > /data/homed.txt'
+# The pod's deletion is a planned move: its leaving settles on the home
+# before the cache goes, so the server then holds the write.
+ka delete pod home-writer --wait=true
+left() {
+  local said # captured first: grep -q closing a pipe would fail it (pipefail)
+  said=$(plugin_log 2>/dev/null)
+  grep -qF "volume $HPV.home-server left this node" <<<"$said"
+}
+until_ok 180 "the plugin logs: volume $HPV.home-server left this node" left
+git init -q --bare "$WORK/home.git"
+git --git-dir "$WORK/home.git" fetch -q "$(url "$PASSWORD")" "$HROOT:refs/home" ||
+  fail "fetching $HROOT from the chart's server failed"
+assert_eq homed "$(git --git-dir "$WORK/home.git" show "refs/home:files/$(tree_git_fanned homed.txt)")" \
+  "the chart's server, as the home, holds the pod's write after its leaving"
+
 step "clean up"
 ka delete pod writer --wait=true
-ka delete pvc data --wait=true
+ka delete pvc data home --wait=true
 pass "the chart's git server works"

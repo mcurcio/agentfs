@@ -4,7 +4,8 @@
 # its token is projected into that sidecar only; the attacher's account
 # (below) is used by csi-attacher alone. RBAC cannot scope PVs by
 # driver or node: provisioner-admission.yaml narrows these rights to this
-# driver's PVs on the token's own node.
+# driver's PVs on the token's own node and remote-backed volumes' PVs,
+# which every node's provisioner may create and delete.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
