@@ -310,7 +310,8 @@ fn clean() -> Outcome {
 }
 
 /// This test run again in a child process, its stderr captured: `None` in
-/// the child, which runs the scenario.
+/// the child, which runs the scenario. The child must run exactly that one
+/// test: a name that runs nothing (a rename, a typo) fails.
 fn in_child(name: &str) -> Option<String> {
     const CHILD: &str = "AGENTFS_MIRRORS_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(name) {
@@ -323,7 +324,20 @@ fn in_child(name: &str) -> Option<String> {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "the child ran no test named {name}:\n{stdout}"
+    );
     Some(stderr)
+}
+
+/// A child run under a name no test has fails, instead of passing having
+/// run nothing.
+#[test]
+#[should_panic(expected = "the child ran no test named")]
+fn a_child_run_of_no_test_fails() {
+    in_child("no_test_has_this_name");
 }
 
 fn two_volumes_share_one_remote(remote: &Path, url: &str) {
@@ -2001,4 +2015,38 @@ fn a_hung_attempt_counts_as_unsettled() {
     std::fs::write(&open, b"").unwrap();
     assert_eq!(staged.outcome(), clean());
     assert_eq!(watch.unsettled_for(), Duration::ZERO);
+}
+
+/// A remote-backed stop never settles with a fork that is not dropped
+/// (forks do not move with their volume): it pushes what it has, then
+/// refuses, naming the fork, so the cache and the fork's changes are kept.
+/// Once the fork is ended (and dropped), the stop settles.
+#[test]
+fn a_settling_stop_refuses_while_a_fork_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = bare(&dir.path().join("home.git"));
+    let (_volume, mut staged) = on_home(dir.path(), &home);
+    let key = ForkKey::parse("k").unwrap();
+    staged
+        .domains
+        .fork(
+            TreeId::Root,
+            Some(key.clone()),
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+        )
+        .unwrap();
+    staged.unstage();
+    let refused = staged.domains.stop_settled(Duration::from_millis(100));
+    assert!(
+        matches!(&refused, Err(agentfs_service::ServiceError::ForksLive(forks)) if forks.len() == 1),
+        "{refused:?}"
+    );
+    staged.domains.end_keyed(&key).unwrap();
+    staged.domains.settle();
+    staged
+        .domains
+        .stop_settled(Duration::from_millis(100))
+        .unwrap();
 }

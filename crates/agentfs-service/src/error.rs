@@ -3,10 +3,11 @@
 //! [`ServiceError::Volume`] with `VolumeError::Busy`, from every call, as
 //! every call opens through the engine's state area.
 
+use agentfs_contracts::TreeId;
 use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::replication::CreateError;
-use agentfs_contracts::trees::TreeError;
+use agentfs_contracts::trees::{ForkPhase, TreeError};
 use agentfs_contracts::volume::{StartBlocked, VolumeError};
 use agentfs_engine::inbox::InboxError;
 use agentfs_engine::operator_settings::SettingsError;
@@ -64,4 +65,14 @@ pub enum ServiceError {
     /// recorded change; the node's cache must be kept.
     #[error("the stop ended before the home held every recorded change; keep the cache")]
     HomeNotSettled,
+    /// [`crate::Domains::stop_settled`]: forks that are not dropped (each
+    /// tree and phase). A fork does not move with its volume, so the stop
+    /// does not settle while one lives: the cache must be kept.
+    #[error(
+        "{} not dropped ({}): a fork does not move with its volume; end it (agentfs fork end) \
+         and stop again; keep the cache",
+        if .0.len() == 1 { "a fork is" } else { "forks are" },
+        .0.iter().map(|(tree, phase)| format!("{tree} {phase:?}")).collect::<Vec<_>>().join(", ")
+    )]
+    ForksLive(Vec<(TreeId, ForkPhase)>),
 }

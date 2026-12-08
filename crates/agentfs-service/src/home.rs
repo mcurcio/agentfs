@@ -19,12 +19,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentfs_contracts::TreeId;
 use agentfs_contracts::name::{RemoteName, VolumeName};
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::replication::{
     Created, Home as _, HomeSeen, HomeTips, Outcome, Prefix, PushSettled, RemoteError, RemoteSpec,
     RetrySchedule,
 };
+use agentfs_contracts::trees::ForkPhase;
 use agentfs_contracts::volume::{
     Cache as _, StartBlocked, StartDecision, StartFor, StartStep, VolumeError, VolumeId,
     VolumeIdentity, VolumeSpec,
@@ -87,9 +89,18 @@ pub fn home_spec(
 /// never answers.
 pub const TAIL_PUSH_WAIT: Duration = Duration::from_secs(60);
 
+/// `<path>.<suffix>`: a path beside `path`, its whole file name kept, so
+/// two state areas whose names share a stem (`v.1`, `v.2`) never share one.
+pub fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 /// The lay-out marker beside `state`: `<state>.laying-out`.
 fn laying_out(state: &Path) -> PathBuf {
-    state.with_extension("laying-out")
+    beside(state, "laying-out")
 }
 
 /// The lay-out marker written, and its directory synced: from here a start
@@ -145,7 +156,7 @@ fn fetch_home(
     spec: &RemoteSpec,
     start: &HomeStart,
 ) -> Result<Result<HomeSeen, RemoteError>, ServiceError> {
-    let scratch = start.fetched.with_extension("scratch");
+    let scratch = beside(&start.fetched, "scratch");
     let mut home = HomeRemote::bind(None, &scratch, spec, Prefix::of(&start.name))?;
     let fetched = home.fetch_tips(&start.fetched);
     let _ = std::fs::remove_dir_all(&scratch);
@@ -576,18 +587,55 @@ impl Domains {
     /// within `grace`, as at [`Domains::stop_mirrors`]. Prints `final push:`
     /// lines: the home's `settled` only once it is. Idempotent.
     ///
+    /// A fork that is not dropped once the take worker has stopped keeps the
+    /// stop from settling: forks do not move with their volume, so the
+    /// cache, which holds the fork's changes, must stay. The stop still
+    /// pushes what it has, then prints `tree ForksLive:` and refuses.
+    ///
     /// # Errors
     ///
+    /// [`ServiceError::ForksLive`] for forks not dropped;
     /// [`ServiceError::HomeNotSettled`] when the stop ended without the
     /// home settled (history stopped before the stop's values were read):
-    /// the caller keeps the cache and stops again.
+    /// either way the caller keeps the cache and stops again.
     pub fn stop_settled(&mut self, grace: Duration) -> Result<Vec<MirrorStatus>, ServiceError> {
         self.takes.stop(true);
+        let live: Vec<(TreeId, ForkPhase)> = self
+            .trees
+            .get_mut()
+            .all()
+            .filter(|facts| facts.phase != ForkPhase::Dropped)
+            .map(|facts| (TreeId::from(facts.fork), facts.phase))
+            .collect();
         let statuses = self.mirrors.stop(grace, true, true);
+        if !live.is_empty() {
+            let refused = ServiceError::ForksLive(live);
+            eprintln!("tree ForksLive: {refused}");
+            return Err(refused);
+        }
         if self.mirrors.home_settled() {
             Ok(statuses)
         } else {
             Err(ServiceError::HomeNotSettled)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two state areas whose names share a stem keep paths of their own: a
+    /// marker beside one never names the other's.
+    #[test]
+    fn paths_beside_a_state_area_keep_its_whole_name() {
+        let one = Path::new("/n/vol.1");
+        let two = Path::new("/n/vol.2");
+        assert_ne!(laying_out(one), laying_out(two));
+        assert_eq!(laying_out(one), Path::new("/n/vol.1.laying-out"));
+        assert_eq!(
+            beside(Path::new("/n/state"), "fetch"),
+            Path::new("/n/state.fetch")
+        );
     }
 }

@@ -273,6 +273,9 @@ alone, and holds every planned move of the volume: the old pod stays
   | `tree PushHeldBy: <home>: ...` | Another volume's root is under the prefix: [divergence.md](divergence.md#tree-volumes) |
   | `tree PushNotSettled: <home>: the home does not hold every recorded change yet; the stop pushes again in <delay>` | A stop is pushing: the pod is leaving the node and waits for the home |
   | `final push: <home>: failed: ... does not advertise atomic pushes; nothing was sent` (or `tree PushFailed` with that message) | The home stopped advertising `atomic` (`receive.advertiseAtomic`): a home must ([remotes](../remotes.md#homes)) |
+  | `error: the home's record cannot be laid out: ...` (a start's host exits 1; the pod's `FailedMount` says the start failed) | The home's prefix holds no root, or a tip's objects are missing: compare `git ls-remote "$HOME_URL" "refs/agentfs/<volume>/v0/*"` with the volume's last known refs, and restore the prefix from a cache or backup ([divergence](divergence.md#tree-volumes)) |
+  | `tree ForksLive: a fork is not dropped (fork/<n> Open): ...` | The stop pushed what it had but does not settle while a fork lives: [A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling) |
+  | `tree PushFailed: <home>: unreachable: the home did not answer within 600s; the git program was killed` | The home accepted the connection and stalled: each call to a home is killed at its deadline and retried on the schedule |
 
 - A pod that stays `Terminating`, its node plugin answering NodeUnpublish
   `Aborted`: `volume <id> is leaving this node: its host pushes until its
@@ -325,6 +328,38 @@ git ls-remote "$HOME_URL" "refs/agentfs/<volume>/v0/*"
 # in the node plugin pod
 git --git-dir /var/lib/agentfs-csi/volumes/<id>/state/history.git log --oneline root
 ```
+
+### A fork that keeps a stop from settling
+
+A fork does not move with its volume: its changes not yet landed in the root
+live only in the cache. So a remote-backed stop with a fork that is not
+dropped (a keyed fork never ended, or a patch's fork whose landing keeps
+failing) pushes what it has, prints `tree ForksLive: ... not dropped
+(fork/<n> <phase>)`, and exits non-zero; the leaving record and the cache
+stay, and the plugin starts the stop again after its backoff. Nothing is
+lost, but the move waits.
+
+1. Read the fork's key and phase in the cache:
+   `git --git-dir /var/lib/agentfs-csi/volumes/<id>/state/history.git
+   log -1 --format=%B refs/agentfs/trees/fork/<n>` (in the node plugin pod).
+2. An `Open` keyed fork: end it, so it lands what it can and drops. Run
+   `agentfs --state /var/lib/agentfs-csi/volumes/<id>/state fork end
+   --fork-key <key>` in the plugin's `agentfs-csi` container between the
+   leaving host's attempts (it exits after each, and the plugin starts it
+   again after a backoff); exit 75 means the host holds the state area, so
+   run it again. The next leaving start settles.
+3. A patch's fork that cannot land: see
+   [patch-queue.md](patch-queue.md); once it is held or dropped, the stop
+   settles.
+4. To give up the fork's changes instead, force the leaving as below: they
+   stay in the cache you set aside.
+
+A volume whose holder was moved off without its stop (a dead node) may have
+left a fork's row on the home that is not dropped. The next lay-out leaves
+that row out and prints `tree ForkLeftOnHome: <volume>: the home's row of
+fork/<n> is Open, not dropped ...`: the volume starts, and the fork's
+changes that never landed in the root are not on the home. The row stays on
+the home and its number is never reused.
 
 ### Force a stuck leaving to end, and accept the loss
 

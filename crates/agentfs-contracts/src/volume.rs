@@ -280,9 +280,10 @@ pub enum VolumeError {
     /// is reopened.
     #[error("the volume has stopped; reopen it")]
     Stopped,
-    /// A cache could not be laid out from its home's record (a fork the
-    /// record names whose branch the home does not carry, a tip's objects
-    /// missing): nothing was served, and the partial state area is removed.
+    /// A cache could not be laid out from its home's record (no root among
+    /// the tips, a tip's objects missing): nothing was served, and the
+    /// partial state area is removed. A fork row that is not dropped is
+    /// not one: the lay-out leaves it out (`tree ForkLeftOnHome`).
     #[error("the home's record cannot be laid out: {0}")]
     HomeUnfit(String),
 }

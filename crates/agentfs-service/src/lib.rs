@@ -32,7 +32,7 @@ mod takes;
 
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
-pub use self::home::{HomeStart, TAIL_PUSH_WAIT, home_spec, init_on_home};
+pub use self::home::{HomeStart, TAIL_PUSH_WAIT, beside, home_spec, init_on_home};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
 pub use self::launch::{Launcher, end_fork, init};
 pub use self::mirrors::{CredentialUnderView, HomeWatch, MirrorStatus, credentials_under};

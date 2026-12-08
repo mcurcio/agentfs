@@ -630,6 +630,11 @@ fn in_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) -> Option<String> {
     std::io::Seek::rewind(&mut output).unwrap();
     std::io::Read::read_to_string(&mut output, &mut text).unwrap();
     assert!(status.success(), "{text}");
+    // Exactly that one test ran: a name that runs nothing fails.
+    assert!(
+        text.contains("test result: ok. 1 passed;"),
+        "the child ran no test named {name}:\n{text}"
+    );
     Some(text)
 }
 

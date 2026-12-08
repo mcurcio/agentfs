@@ -2350,3 +2350,130 @@ fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
     let v = recording.actor().unwrap();
     assert_eq!(v.read(ROOT, "a.txt").unwrap(), b"one\ntwo\nthree\n");
 }
+
+/// A home whose tips carry the row of a fork that is not dropped (its holder
+/// was moved off without a stop): the cache is laid out without that row, so
+/// the volume starts; forks do not move with their volume.
+#[test]
+fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
+    use agentfs_contracts::ports::StateArea as _;
+    use agentfs_contracts::replication::{CommitId, Floors, HomeTips, Prefix, TipOwner};
+    use agentfs_contracts::trees::{ForkSettings, Landing, Trees};
+    use agentfs_contracts::volume::Cache as _;
+    use agentfs_engine::state_area::TreeStateArea;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    volume(&src);
+    let built = {
+        let run = open_on(&src, |forks| {
+            forks
+                .create(
+                    ROOT,
+                    None,
+                    ForkSettings {
+                        landing: Landing::Automatic,
+                    },
+                    &cap(),
+                    &PodContext::default(),
+                )
+                .unwrap()
+                .into()
+        });
+        run.recording.settle().unwrap().get()
+    };
+    let prefix = Prefix::of(&identity().name);
+    let home = tmp.path().join("home.git");
+    fs::create_dir_all(&home).unwrap();
+    git_in(&home, &["init", "--quiet", "--bare"]);
+    let refs = prefix.refs();
+    git_in(
+        &src.join("history.git"),
+        &[
+            "push",
+            "--quiet",
+            home.to_str().unwrap(),
+            &format!("refs/heads/root:{refs}root"),
+            &format!("refs/agentfs/*:{refs}rows/*"),
+        ],
+    );
+    let fetched = tmp.path().join("fetch.git");
+    fs::create_dir_all(&fetched).unwrap();
+    git_in(&fetched, &["init", "--quiet", "--bare"]);
+    git_in(
+        &fetched,
+        &[
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            &format!("file://{}", home.display()),
+            &format!("{refs}*:{refs}*"),
+        ],
+    );
+    let listed = git_in(
+        &fetched,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let carried: Vec<_> = listed
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (
+                prefix.under(name).unwrap(),
+                oid.parse::<CommitId>().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        carried
+            .iter()
+            .any(|(name, _)| name.as_str().contains("/rows/trees/fork/")),
+        "the fork's row is on the home: {listed}"
+    );
+    let root = carried
+        .iter()
+        .find(|(name, _)| name.as_str().ends_with("/root"))
+        .unwrap()
+        .1;
+    let tips = HomeTips {
+        root,
+        owner: TipOwner::Volume(identity().id),
+        volume_row: None,
+        carried,
+        root_saved_over: vec![],
+        floors: Floors {
+            events: built,
+            forks: 1,
+            ..Floors::default()
+        },
+    };
+    let cache = tmp.path().join("cache");
+    let mut area = TreeStateArea::at(&cache);
+    assert_eq!(
+        area.lay_out(&identity(), &tips, &fetched, &PodContext::default())
+            .unwrap(),
+        identity()
+    );
+    let local = git_in(
+        &cache.join("history.git"),
+        &["for-each-ref", "--format=%(refname)", "refs/agentfs/trees/"],
+    );
+    assert!(local.trim().is_empty(), "no fork row laid out: {local}");
+    // Its Trees restore with no fork, and a new fork takes a number past
+    // the one the home keeps.
+    let recording = area.recording().unwrap();
+    let mut forks =
+        TreesService::restore(TreeStore::new(Arc::clone(&recording)), Events::default()).unwrap();
+    let fork = forks
+        .create(
+            ROOT,
+            None,
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+            &cap(),
+            &PodContext::default(),
+        )
+        .unwrap();
+    assert_ne!(TreeId::from(fork).to_string(), "fork/1");
+}

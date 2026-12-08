@@ -123,8 +123,8 @@ impl TreeActor {
     /// # Errors
     ///
     /// [`Error::Exists`] for any other directory, [`Error::LeaseHeld`];
-    /// [`Error::HomeUnfit`] for tips a fork's live row is among (forks do not
-    /// move) or that lack the root; [`Error::TooLarge`] past the numbers'
+    /// [`Error::HomeUnfit`] for tips that lack the root (a fork row that is
+    /// not dropped is left out, `tree ForkLeftOnHome`: forks do not move); [`Error::TooLarge`] past the numbers'
     /// fields; any failed read or write.
     pub(crate) fn lay_out(
         root: &Path,
@@ -181,17 +181,34 @@ impl TreeActor {
                 pointers.insert(name, oid);
             }
         }
+        // A fork does not move with its volume: a row of one not dropped is
+        // what a holder moved off without its stop left (its unlanded
+        // changes were never on the home). The cache is laid out without
+        // it and without its clients row; the home keeps both, and the
+        // fork's number stays taken (the floors).
+        let mut left = Vec::new();
         for (name, tip) in &pointers {
             if let Some(super::rows::Chain::Trees(fork)) = refs::chain_of_row(name) {
                 let row: Audited<ForkFacts> =
                     serde_json::from_str(&format::read_row(&repo, *tip)?)?;
                 if row.value.phase != ForkPhase::Dropped {
-                    return Err(Error::HomeUnfit(format!(
-                        "fork {} is not dropped: a fork does not move with its volume",
-                        TreeId::from(fork)
-                    )));
+                    left.push((TreeId::from(fork), row.value.phase));
                 }
             }
+        }
+        for (tree, phase) in &left {
+            pointers.retain(|name, _| {
+                !matches!(
+                    refs::chain_of_row(name),
+                    Some(super::rows::Chain::Trees(fork)) if TreeId::from(fork) == *tree
+                ) && refs::chain_of_row(name) != Some(super::rows::Chain::Clients(*tree))
+            });
+            eprintln!(
+                "tree ForkLeftOnHome: {}: the home's row of {tree} is {phase:?}, not dropped \
+                 (its holder was moved off without its stop); laid out without it, and its \
+                 changes not landed in the root are not on the home",
+                identity.name
+            );
         }
         let head = *pointers
             .get(&refs::branch(TreeId::Root))

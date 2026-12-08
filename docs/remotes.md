@@ -344,6 +344,13 @@ mirror:
   stop's values were read) prints `final push: <home>: not settled: ...`
   and exits non-zero, so the cache is kept and the CSI driver stops it
   again. `--push-grace` bounds only the mirrors.
+- **Forks do not move.** A stop with a fork that is not dropped pushes what
+  it has, prints `tree ForksLive: ...` and exits non-zero without settling,
+  so the cache, which alone holds the fork's unlanded changes, is kept
+  ([runbook](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)).
+  A lay-out from tips that carry a fork row not dropped (left by a holder
+  moved off without its stop) leaves that row out, `tree ForkLeftOnHome`,
+  and the volume starts.
 - **The unsettled age.** `agentfs.home.unsettled_age{remote}` is the
   seconds since the home stopped holding every change the volume recorded,
   0 while it holds them, through the stop's push too

@@ -621,3 +621,79 @@ fn a_caches_facts_name_the_pod_it_was_staged_for() {
     let facts = volume.area().facts().unwrap();
     assert_eq!((facts.staged_for, facts.staged_at), (None, None));
 }
+
+/// The cache facts read only a `VolumeStaged`, and only its own pod's: a
+/// built `VolumeStaged` of an earlier pod is never the staged commit of a
+/// later one, and a later step of another kind (a drain held by a queued
+/// landing, which carries the pod too) names no pod staged for.
+#[test]
+fn a_caches_facts_read_only_the_last_stage_of_its_pod() {
+    use agentfs_contracts::TreeId;
+    use agentfs_contracts::name::Label;
+    use agentfs_contracts::ports::ForkStore;
+    use agentfs_contracts::trees::{ForkSettings, Landing};
+    use agentfs_contracts::volume::Cache as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("state");
+    let service = PodContext::default();
+    let pod = |uid: &str| PodContext {
+        pod_uid: Some(Label::parse(uid).unwrap()),
+        ..PodContext::default()
+    };
+    volume(&root)
+        .ensure(spec("t"), &service, &root_cap())
+        .unwrap();
+    let mut volume = volume(&root);
+    assert_eq!(
+        volume.stage_for(&service, &pod("uid-2"), &root_cap()),
+        Ok(VolumeState::Staged)
+    );
+    let recording = volume.area().recording().unwrap();
+    recording.settle().unwrap();
+    let staged_2 = git(&root, &["rev-parse", "refs/agentfs/volume"])
+        .trim()
+        .to_owned();
+    // A new pod's start on the same cache: its stage, not built yet, is
+    // not the earlier pod's built one.
+    assert_eq!(
+        volume.stage_anew(&service, &pod("uid-1"), &root_cap()),
+        Ok(VolumeState::Staged)
+    );
+    let facts = volume.area().facts().unwrap();
+    assert_eq!(facts.staged_for, pod("uid-1").pod_uid);
+    assert_ne!(
+        facts.staged_at.map(|c| c.to_string()),
+        Some(staged_2),
+        "another pod's built stage"
+    );
+    // A landing queued holds the drain: its step is the row's last, and
+    // carries the pod, but is no stage.
+    let mut store = TreeStore::new(Arc::clone(&recording));
+    let fork = ForkStore::create(
+        &mut store,
+        TreeId::Root,
+        None,
+        ForkSettings {
+            landing: Landing::Automatic,
+        },
+        &LauncherId::parse("cli").unwrap(),
+        &service,
+    )
+    .unwrap()
+    .value
+    .fork;
+    {
+        let mut actor = recording.actor().unwrap();
+        let h = actor
+            .write_open(fork.into(), "f", &trees::writer("w"), Some(ATTRS))
+            .unwrap();
+        actor.write(h, 0, b"landing\n", false).unwrap();
+        actor.close(h).unwrap();
+    }
+    let state = volume.unstage(&root_cap()).unwrap();
+    assert!(matches!(state, VolumeState::Draining(_)), "{state:?}");
+    let facts = volume.area().facts().unwrap();
+    assert_eq!(facts.staged_for, None, "{facts:?}");
+    assert_eq!(facts.staged_at, None, "{facts:?}");
+}

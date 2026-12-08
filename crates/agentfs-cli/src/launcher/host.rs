@@ -301,7 +301,7 @@ fn home_start(state: &Path, args: &HostArgs, at: &PodContext) -> Result<HomeStar
         includes: args.includes.clone(),
         exclude: args.exclude.clone(),
         attributes: args.attributes.clone(),
-        fetched: state.with_extension("fetch"),
+        fetched: agentfs_service::beside(state, "fetch"),
     })
 }
 
@@ -329,7 +329,7 @@ fn home_settings(state: &Path, start: &HomeStart) -> Result<PathBuf> {
     if matches!(TreeStateArea::at(state).inspect(), Ok(Found::Volume(_))) {
         return Ok(state.to_path_buf());
     }
-    let dir = state.with_extension("settings");
+    let dir = agentfs_service::beside(state, "settings");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     agentfs_engine::operator_settings::write_includes(&dir, &start.includes)

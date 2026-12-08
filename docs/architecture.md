@@ -403,7 +403,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `integrate.rs` | An integrator's change written and judged: a keyed fork made at its base, its Apply step by the integrator's client (one left by a kill rebound), the root's takes run on the caller's thread until none can land now (`take_until_quiet`, `TakeFailing`), its outcome read from history (`Integrated`), and what a kill left finished from the keys alone (`finish_integrations`) |
 | `recover.rs` | Restore and revert on a stopped volume: a commit resolved, a restore's plan written at the root's head (`Restored`), a revert integrated on its keyed fork (`revert_key`) |
 | `patches.rs` | The queue at mount: the inbox fetched, each patch decided by `agentfs-patches`'s run, taken through `integrate`, and its verdict on the row (`QueueRun`); `queue_status`, the row and counts read with no lock |
-| `home.rs` | A remote-backed volume composed: `init_on_home` (the volume made, or adopted, on its home), `Domains::start_from_home` (Volume's `decide_start` asked of the cache and the home's tips, then the cache served or laid out), `Domains::stop_settled` (the stop's push until the home settles, no deadline), `home_spec` and `HomeStart` |
+| `home.rs` | A remote-backed volume composed: `init_on_home` (the volume made, or adopted, on its home), `Domains::start_from_home` (Volume's `decide_start` asked of the cache and the home's tips, then the cache served or laid out), `Domains::stop_settled` (the stop's push until the home settles, no deadline), `home_spec`, `HomeStart` and `beside` (a path beside a state area, its whole name kept) |
 
 ### `agentfs`
 
