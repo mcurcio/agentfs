@@ -191,7 +191,10 @@ design was reviewed on 2026-10-12.
   `attachRequired: true`, and a controller Deployment runs csi-attacher
   (pinned by digest, its own account, leader election) beside
   `agentfs-csi --controller-only`, which answers ControllerPublish and
-  ControllerUnpublish and does no work. Kubernetes attaches a ReadWriteOnce
+  ControllerUnpublish and does no work. It runs two replicas that prefer
+  different nodes, at priority `system-cluster-critical`, with livenessprobe
+  on its socket and a PodDisruptionBudget of `maxUnavailable: 1`, so a
+  drain of the leader's node leaves the other replica to take the lease. Kubernetes attaches a ReadWriteOnce
   or ReadWriteOncePod volume to one node at a time, and detaches it only once
   the old node's kubelet has unpublished it, so a remote-backed volume's new
   pod waits (a `FailedAttachVolume` event) until the home holds every change of the
@@ -202,7 +205,8 @@ design was reviewed on 2026-10-12.
   from before this deletes the CSIDriver object
   (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
   `kubectl apply -k deploy/csi` or `helm upgrade` (docs/csi.md,
-  "Requirements").
+  "Requirements"); volumes in use stay mounted and are attached once the
+  controller runs, which is Kubernetes' behaviour, not tested here.
 
 - **Failed takes are visible.** A take that fails writes `tree TakeFailed`
   when it starts failing; the metrics `agentfs.takes.failing` and

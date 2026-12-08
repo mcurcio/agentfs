@@ -301,6 +301,16 @@ node (`kubectl get volumeattachment`), and the claim's new pod waits in
 `ContainerCreating` with a `FailedAttachVolume` event: Kubernetes attaches
 it elsewhere only once this node has unpublished it.
 
+While the node stays Ready, Kubernetes never detaches the volume by force,
+however long the leaving takes. If the node turns unready (a reboot, a
+kubelet stopped) more than six minutes after the pod left, the attach-detach
+controller detaches it by force: the new pod lays out at what the home
+holds, and this node's tail lands later only as saves under `diverged/`
+([divergence](divergence.md#a-dead-nodes-tail)). So keep a node with a
+leaving record Ready until the home is fixed; a cluster that wants the
+order kept whatever happens runs kube-controller-manager with
+`--disable-force-detach-on-timeout` ([csi](../csi.md#15-remote-backed-volumes)).
+
 ### Fix the home
 
 Nearly always the fix is the home's: make it reachable, give the credential

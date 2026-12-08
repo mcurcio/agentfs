@@ -109,9 +109,14 @@ it (a `FailedAttachVolume` event on the new pod), and detaches the first only on
 that node's kubelet stops reporting the volume in use, which is after
 NodeUnpublish answered OK. A remote-backed volume's NodeUnpublish answers OK
 only once the home holds every recorded change, so the new node's NodePublish
-lays out from a home that holds it all. A node that is out of service
-(`node.kubernetes.io/out-of-service`), or unready past the attach-detach
-controller's six minutes, is detached by force.
+lays out from a home that holds it all. The attach-detach controller
+detaches by force only at once from a node tainted
+`node.kubernetes.io/out-of-service`, or from a node that is not Ready once
+six minutes have passed since the detach was asked for (the old pod left);
+a Ready node is never detached by force, so a planned move waits for the
+home however long it takes, unless its node turns unready after those six
+minutes. kube-controller-manager's `--disable-force-detach-on-timeout`
+turns the second case off ([csi](../csi.md#15-remote-backed-volumes)).
 
 `attach::publish(held, request)` is a pure verdict over the request and, for
 a node plugin, its base path; neither call does any work. Because it is

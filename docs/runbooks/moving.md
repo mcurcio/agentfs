@@ -136,7 +136,14 @@ node, which lays its cache out from the home
 - **A drain that does not end** is a home that does not take the pushes:
   read the old node's plugin log for `tree PushNotSettled` and
   `tree PushFailed` lines ([stuck pushes](stuck-pushes.md)). The new pod
-  waits with it.
+  waits with it. Kubernetes never detaches a volume by force from a Ready
+  node, so the wait has no deadline; but if the old node turns unready
+  more than six minutes after its pod left, the volume is detached by force
+  and the move becomes a forced one: the new pod lays out at what the home
+  holds, and the old node's tail lands later only as saves under
+  `diverged/` ([divergence](divergence.md#a-dead-nodes-tail)). Keep the
+  node Ready until the drain ends, or run kube-controller-manager with
+  `--disable-force-detach-on-timeout` ([csi](../csi.md#15-remote-backed-volumes)).
 - **No controller** (`agentfs-csi-controller` not Ready): no volume of the
   driver is attached, so every new pod of the driver's volumes waits in
   `ContainerCreating`; running pods go on. Read its `csi-attacher` log.

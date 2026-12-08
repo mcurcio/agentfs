@@ -55,7 +55,7 @@ sidecars:
     resources: {}
   livenessProbe:
     image:
-      # -- livenessprobe's image.
+      # -- livenessprobe's image, in the node plugin and the controller.
       repository: registry.k8s.io/sig-storage/livenessprobe
       # -- livenessprobe's tag.
       tag: v2.20.0
@@ -111,11 +111,13 @@ node:
 # controller-only mode, unprivileged, holding no volume. Kubernetes
 # attaches a volume to one node at a time through it (docs/csi.md).
 controller:
-  # -- Its replicas; one attacher acts at a time (leader election).
-  replicas: 1
+  # -- Its replicas; one attacher acts at a time (leader election), and a
+  # disruption budget lets a drain evict one at a time, so a drain of the
+  # leader's node hands the lease to another replica.
+  replicas: 2
   # -- Its priority class; while no controller runs, no new pod of the
   # driver's volumes starts.
-  priorityClassName: ""
+  priorityClassName: system-cluster-critical
   # -- The agentfs-csi container's resources.
   resources: {}
   # -- Annotations on the controller's pods.
@@ -124,8 +126,17 @@ controller:
   nodeSelector: {}
   # -- The controller's tolerations.
   tolerations: []
-  # -- The controller's affinity.
-  affinity: {}
+  # -- The controller's affinity: by default its replicas prefer
+  # different nodes, so a drain of one node leaves an attacher running.
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: agentfs-csi-controller
 
 # -- Profiles: every setting of a volume, by name (docs/csi.md
 # "Profiles and credentials"). Each is `{config, exclude, attributes}`:

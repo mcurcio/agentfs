@@ -76,16 +76,23 @@ StorageClass is set.
 The DaemonSet runs on every node, and each node's csi-provisioner
 (`--node-deployment`) provisions the claims whose pods are scheduled there,
 on that node's disk under `basePath.path` (csi.md §2, §11). The controller
-Deployment (`controller.*`, one unprivileged pod) runs csi-attacher beside
+Deployment (`controller.*`, unprivileged) runs csi-attacher and livenessprobe beside
 `agentfs-csi --controller-only`: the attach step, which attaches a volume to
-one node at a time (csi.md §2, §7). Give that path a disk of its own on
+one node at a time (csi.md §2, §7). By default it runs two replicas
+(`controller.replicas`) that prefer different nodes (`controller.affinity`),
+at priority `system-cluster-critical` (`controller.priorityClassName`), with
+one attacher acting at a time and a PodDisruptionBudget of
+`maxUnavailable: 1`, so a drain of the leader's node leaves the other
+replica to take the lease. Give that path a disk of its own on
 each node: sizes are not enforced, and a full disk makes the kubelet
 evict every pod on the node.
 
 **Upgrades.** A release before the attach step had `attachRequired: false`
 on its CSIDriver, which is immutable: run
 `kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
-to such a release's successor. The node plugin's update strategy is `OnDelete`, as in
+to such a release's successor. Volumes in use stay mounted, and Kubernetes
+attaches them on their nodes once the controller runs: that is Kubernetes'
+behaviour for a driver that starts to attach, not tested here (csi.md §3). The node plugin's update strategy is `OnDelete`, as in
 `deploy/csi`: `helm upgrade` changes the DaemonSet, and each node takes
 the new plugin when you delete its pod, one drained node at a time
 ([runbooks/csi-recovery.md](runbooks/csi-recovery.md)). Profiles reach

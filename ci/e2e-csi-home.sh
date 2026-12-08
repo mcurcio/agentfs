@@ -11,7 +11,9 @@
 #      `<pv>.home-origin`; the server holds the volume's prefix; the pod on A
 #      sees an agentfs mount;
 #   b. the pod on A writes files and a SQLite database; a plain drain of A
-#      waits until the home holds every recorded change. The home is cut
+#      (every pod on it evicted, a controller pod there included, which the
+#      controller's disruption budget allows one at a time) waits until the
+#      home holds every recorded change. The home is cut
 #      off from the cluster first (its EndpointSlice deleted): while A's
 #      leaving cannot push, the drain waits, the replacement pod is
 #      scheduled on B and waits on the attach step (a FailedAttachVolume
@@ -300,10 +302,17 @@ ka exec -i "$P1" -- sh -c 'cat > /data/g.db' <"$W/g.db"
 in_pod "$P1" 'mkdir -p /data/notes && printf one > /data/notes/a.txt && printf two > /data/b.txt'
 # The home cut off: A's leaving cannot push until it is back.
 kd delete endpointslice git-server-runner
-# A plain drain, nothing cordoned but A: no wait for a push, the drain
-# itself waits.
+# A plain drain of the whole node, nothing cordoned but A: no wait for a
+# push, the drain itself waits. It evicts every pod on A, a controller pod
+# (csi-attacher) there included: the other replica, on B by the
+# controller's anti-affinity, holds or takes the attacher's lease.
+CONTROLLER_LABEL=app.kubernetes.io/name=agentfs-csi-controller
+controllers_on() { # node
+  kd get pod -l "$CONTROLLER_LABEL" --field-selector "spec.nodeName=$1" -o name | wc -l
+}
+echo "controller pods on A before the drain: $(controllers_on "$NODE_A")"
 kubectl drain "$NODE_A" --ignore-daemonsets --delete-emptydir-data \
-  --pod-selector=app=home-app --timeout=600s >"$W/drain.log" 2>&1 &
+  --timeout=600s >"$W/drain.log" 2>&1 &
 DRAIN=$!
 # The first pod's phase turns terminal before its volume leaves A: the
 # scheduler then puts its replacement on B, whose attach waits for A.
@@ -332,6 +341,7 @@ pass "the home's volume row holds no release yet"
 home_endpoints
 wait "$DRAIN" || fail "the drain failed: $(cat "$W/drain.log")"
 pass "the drain ended once the home was back"
+assert_eq 0 "$(controllers_on "$NODE_A")" "the drain left no controller pod on A"
 home_file_is notes/a.txt one || fail "the first pod is gone, and the home's root has no notes/a.txt"
 home_file_is b.txt two || fail "the first pod is gone, and the home's root has no b.txt"
 pass "once the first pod is gone, the home's root has every file it wrote"

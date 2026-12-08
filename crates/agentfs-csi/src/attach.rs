@@ -66,6 +66,8 @@ enum Context {
 }
 
 fn context(handle: &str, attributes: &HashMap<String, String>) -> Context {
+    // A static PV of a remote-backed volume, its handle unmarked, is known
+    // by its context alone: NodePublish judges the rest of it.
     if attributes.contains_key(HOME_REMOTE) {
         return Context::Remote;
     }
@@ -74,7 +76,6 @@ fn context(handle: &str, attributes: &HashMap<String, String>) -> Context {
         return Context::OnNode;
     }
     match VolumeParams::from_static(handle, attributes) {
-        Ok(p) if p.home.is_some() => Context::Remote,
         Ok(_) => Context::OnNode,
         Err(_) => Context::Unknown,
     }
@@ -294,13 +295,38 @@ mod tests {
                 "ok"
             );
         }
-        // A static PV of one, its id unmarked: known by its context.
+    }
+
+    #[test]
+    fn a_static_remote_backed_pv_attaches_to_any_node() {
+        // Its handle unmarked (no `.home-<remote>`), so only its volume
+        // context says it is remote-backed.
         let ctx = [
             ("profile", "p"),
             ("homeRemote", "origin"),
             ("volumeId", "0b1c2d3e-0000-4000-8000-000000000000"),
         ];
-        assert_eq!(code(publish(Some(held), &request("pv", "b", &ctx))), "ok");
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(dir.path().into());
+        let on_a = Held {
+            layout: &layout,
+            node_id: "a",
+        };
+        // The same handle without its context is no agentfs volume.
+        assert_eq!(code(publish(None, &request("pv", "b", &[]))), "not found");
+        for node in ["a", "b"] {
+            // The controller Deployment, and a node plugin with no cache.
+            assert_eq!(code(publish(None, &request("pv", node, &ctx))), "ok");
+            assert_eq!(code(publish(Some(on_a), &request("pv", node, &ctx))), "ok");
+        }
+        // A plugin holding its cache does not keep it on its own node: the
+        // cache leaves, and the next node lays the volume out from its home.
+        std::fs::create_dir_all(layout.volume_dir("pv")).unwrap();
+        assert_eq!(code(publish(Some(on_a), &request("pv", "b", &ctx))), "ok");
+        // Known by `homeRemote` alone: a context NodePublish will refuse
+        // (no `volumeId`) is still attached, so the refusal names its cause.
+        let partial = [("profile", "p"), ("homeRemote", "origin")];
+        assert_eq!(code(publish(None, &request("pv", "b", &partial))), "ok");
     }
 
     #[test]

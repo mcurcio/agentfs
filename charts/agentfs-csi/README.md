@@ -28,11 +28,11 @@ Kubernetes: `>=1.30.0-0`
 | alerts.labels | object | `{}` | More labels on the PrometheusRule, for your Prometheus's ruleSelector (kube-prometheus-stack selects `release: <its release>`). |
 | basePath.path | string | `"/var/lib/agentfs-csi/volumes"` | Where each node keeps its volumes (`--base-path`): a hostPath directory on the node's own disk, ideally a disk of its own, since a full disk makes the kubelet evict every pod on the node. A network filesystem is refused (docs/csi.md). |
 | classAdmission.enabled | bool | `true` | Install the ValidatingAdmissionPolicy `agentfs-class`, which refuses any StorageClass of the driver whose reclaim policy is not Delete, so DeleteVolume always runs: it keeps a claim's volume on its node and ends a fork claim's fork (docs/csi.md). Off: a class with Retain loses nothing, but its PVs stay Released for ever. |
-| controller.affinity | object | `{}` | The controller's affinity. |
+| controller.affinity | object | `{"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"podAffinityTerm":{"labelSelector":{"matchLabels":{"app.kubernetes.io/name":"agentfs-csi-controller"}},"topologyKey":"kubernetes.io/hostname"},"weight":100}]}}` | The controller's affinity: by default its replicas prefer different nodes, so a drain of one node leaves an attacher running. |
 | controller.nodeSelector | object | `{}` | The controller's node selector. |
 | controller.podAnnotations | object | `{}` | Annotations on the controller's pods. |
-| controller.priorityClassName | string | `""` | Its priority class; while no controller runs, no new pod of the driver's volumes starts. |
-| controller.replicas | int | `1` | Its replicas; one attacher acts at a time (leader election). |
+| controller.priorityClassName | string | `"system-cluster-critical"` | Its priority class; while no controller runs, no new pod of the driver's volumes starts. |
+| controller.replicas | int | `2` | Its replicas; one attacher acts at a time (leader election), and a disruption budget lets a drain evict one at a time, so a drain of the leader's node hands the lease to another replica. |
 | controller.resources | object | `{}` | The agentfs-csi container's resources. |
 | controller.tolerations | list | `[]` | The controller's tolerations. |
 | credentials.existingSecret | string | `""` | Use this existing Secret for remote credentials instead of the chart's; create it out of band (`kubectl create secret generic`). |
@@ -75,7 +75,7 @@ Kubernetes: `>=1.30.0-0`
 | sidecars.attacher.image.tag | string | `"v4.13.1"` | csi-attacher's tag. |
 | sidecars.attacher.resources | object | `{}` | csi-attacher's resources. |
 | sidecars.livenessProbe.image.digest | string | `"sha256:19f2cf2f40e1987c7943945deca5f65cd4e4bf5cc0657fc78a5df131861578e8"` | livenessprobe's digest. |
-| sidecars.livenessProbe.image.repository | string | `"registry.k8s.io/sig-storage/livenessprobe"` | livenessprobe's image. |
+| sidecars.livenessProbe.image.repository | string | `"registry.k8s.io/sig-storage/livenessprobe"` | livenessprobe's image, in the node plugin and the controller. |
 | sidecars.livenessProbe.image.tag | string | `"v2.20.0"` | livenessprobe's tag. |
 | sidecars.livenessProbe.resources | object | `{}` | livenessprobe's resources. |
 | sidecars.nodeDriverRegistrar.image.digest | string | `"sha256:b7fefd08651f00ac4df1a196ed4c621c2451fbb899297fe9fad9e36c667af0c0"` | node-driver-registrar's digest. |

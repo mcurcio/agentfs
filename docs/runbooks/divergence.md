@@ -282,10 +282,12 @@ attempt fast-forwards it.
 
 A remote-backed volume's home holds one line: the volume row
 (`rows/volume`) names the start that holds it. A planned move never loses
-it: Kubernetes attaches the volume to the new node only once the old node's
-leaving has settled on the home. A node declared dead
-(`node.kubernetes.io/out-of-service`, or the pod force-deleted, whose volume
-Kubernetes then detaches by force six minutes after the node turned unready)
+it while its node stays Ready: Kubernetes attaches the volume to the new
+node only once the old node's leaving has settled on the home. A node
+declared dead (`node.kubernetes.io/out-of-service`, or the pod
+force-deleted, whose volume Kubernetes then detaches by force once the node
+is not Ready and six minutes have passed since the pod left), or a planned
+move held past those six minutes whose node then turns unready,
 loses the line to the node the pod moved to, whose lay-out records the `VolumeStaged`
 `<line>` ([csi](../csi.md#15-remote-backed-volumes)). Whatever the dead node
 recorded after its last settled push is its tail. When it pushes again (its

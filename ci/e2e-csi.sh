@@ -293,6 +293,15 @@ pass "the node plugin is Ready"
 kd rollout status deployment/agentfs-csi-controller --timeout=300s >/dev/null ||
   fail "the controller (csi-attacher) never became Ready"
 pass "the controller is Ready"
+# Each controller pod's livenessprobe answers from the CSI Probe call on
+# the controller's socket (the API server's proxy reaches the pod's port).
+for pod in $(kd get pod -l app.kubernetes.io/name=agentfs-csi-controller \
+  -o jsonpath='{.items[*].metadata.name}'); do
+  assert_eq ok "$(kubectl get --raw "/api/v1/namespaces/$DNS/pods/$pod:9808/proxy/healthz")" \
+    "controller pod $pod's livenessprobe answers"
+done
+assert_eq 1 "$(kd get pdb agentfs-csi-controller -o jsonpath='{.spec.maxUnavailable}')" \
+  "the controller's disruption budget lets a drain evict one pod at a time"
 assert_eq true "$(kubectl get csidriver "$DRIVER" -o jsonpath='{.spec.attachRequired}')" \
   "the CSIDriver requires the attach step"
 deadline=$((SECONDS + 120))
