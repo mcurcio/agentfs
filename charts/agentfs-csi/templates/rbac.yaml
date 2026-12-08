@@ -1,7 +1,8 @@
 # The driver's whole RBAC inventory (docs/csi.md
-# "Security"). No rule grants secrets, pods or snapshots. The node
-# plugin's account is used by csi-provisioner (`--node-deployment`) alone:
-# its token is projected into that sidecar only; the attacher's account
+# "Security"). No rule grants pods or snapshots, and secrets only for the
+# chart's git server (below, and server.yaml). The node plugin's account is
+# used by csi-provisioner (`--node-deployment`), and by agentfs-csi only
+# when it reaches the chart's git server; the attacher's account
 # (below) is used by csi-attacher alone. RBAC cannot scope PVs by
 # driver or node: provisioner-admission.yaml narrows these rights to this
 # driver's PVs on the token's own node and remote-backed volumes' PVs,
@@ -141,3 +142,43 @@ roleRef:
   kind: Role
   name: agentfs-csi-attacher
   apiGroup: rbac.authorization.k8s.io
+{{- if include "agentfs-csi.homeServerUrl" . }}
+---
+# The chart's git server as a home (homeServer): csi-provisioner reads the
+# install login (the class's provisioner secret) for CreateVolume and
+# DeleteVolume, and agentfs-csi creates each volume's login Secret
+# `agentfs-home-<pv>`. Create only: no Secret is read, changed or deleted
+# by name pattern, and agentfs-home-secrets (home-admission.yaml) admits
+# only an Opaque `agentfs-home-*` with its repository annotation.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-home
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [agentfs-git-server-install]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-home
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: agentfs-csi-home
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

@@ -370,12 +370,30 @@
         }
       }
     },
+    "homeServer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^(https://.+)?$"
+        },
+        "caConfigMap": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
     "server": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "install": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
         },
         "image": {
           "type": "object",
@@ -431,12 +449,41 @@
             }
           }
         },
-        "credentials": {
+        "tls": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "existingSecret": {
               "type": "string"
+            },
+            "certManager": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "issuerRef": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "group": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "extraNames": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           }
         },

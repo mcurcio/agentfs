@@ -28,7 +28,8 @@
 //! The program runs as `agentfs_git::git_cli::command` runs it (its own
 //! environment, no system or global config), with the remote's credentials
 //! for the push URL's host only, as an `http.<url>.extraHeader` handed in
-//! `GIT_CONFIG_*` variables (never on the command line), its proxy as
+//! `GIT_CONFIG_*` variables (never on the command line), its CA file
+//! (`agentfsCAInfo`) as `http.<url>.sslCAInfo` the same way, its proxy as
 //! `http.proxy`, `GIT_TERMINAL_PROMPT=0` and the `file` and `https`/`http`
 //! protocols only. SSH homes are not built: [`HomeRemote::bind`] refuses
 //! them ([`HomeBindError::SshNotBuilt`]). Its errors are classified from the
@@ -318,6 +319,22 @@ impl HomeRemote {
     /// credentials, proxy and protocols handed in `GIT_CONFIG_*` variables.
     fn run(&self, git_dir: &Path, args: &[&str]) -> Result<Output, RemoteError> {
         let mut cmd = agentfs_git::git_cli::command(&self.git, git_dir);
+        let config = self.git_config()?;
+        cmd.env("GIT_CONFIG_COUNT", config.len().to_string());
+        for (i, (key, value)) in config.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+        }
+        cmd.args(args);
+        self.bounded(cmd)
+    }
+
+    /// The settings every call hands the program in `GIT_CONFIG_*`
+    /// variables: no redirects, the stall bound, the protocols, the
+    /// credential as an `http.<url>.extraHeader`, the CA file
+    /// (`agentfsCAInfo`) as `http.<url>.sslCAInfo`, read by git at each
+    /// connection, and the proxy.
+    fn git_config(&self) -> Result<Vec<(String, String)>, RemoteError> {
         let url = self.spec.push_url.as_str();
         let mut config: Vec<(String, String)> = vec![
             // The credential is for the push URL's host: a redirect would
@@ -345,18 +362,15 @@ impl HomeRemote {
                 format!("Authorization: Basic {basic}"),
             ));
         }
+        if let Some(ca) = &self.spec.files.ca_info {
+            config.push((format!("http.{url}.sslCAInfo"), ca.display().to_string()));
+        }
         if let Some(spec) = &self.spec.proxy
             && proxy::git_uses_proxy(url)
         {
             config.push(("http.proxy".into(), spec.url.clone()));
         }
-        cmd.env("GIT_CONFIG_COUNT", config.len().to_string());
-        for (i, (key, value)) in config.iter().enumerate() {
-            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
-        }
-        cmd.args(args);
-        self.bounded(cmd)
+        Ok(config)
     }
 
     /// `cmd` run to its end, killed when it writes nothing for the home's

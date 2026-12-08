@@ -41,6 +41,24 @@ tokio-stream = { version = "0.1.19", features = ["net"] }
 # A remote-backed volume's id in its volume context (`volumeId`), and the
 # name-based (version 5) id its create gives it.
 uuid = { version = "1", default-features = false, features = ["std", "v5"] }
+# The chart's git server as a home (`server_home`, docs/csi.md): each
+# volume's login derived by HMAC-SHA256 from the server's key, its nginx
+# line hashed as {SSHA}, both base64; the admin service over HTTP on a Unix
+# socket (hyper), and HTTPS to the server and the Kubernetes API (reqwest
+# on rustls with ring: pure Rust plus ring's C, no OpenSSL, no aws-lc); the
+# setup's certificate (rcgen on ring) and audit times (chrono).
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+hmac = "0.13"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.15", features = ["std"] }
+sha1 = "0.11"
 
 [build-dependencies]
 # Compiles the vendored csi.proto without protoc.

@@ -798,6 +798,35 @@ fn a_published_branch_is_leased_at_its_listed_value() {
     assert!(home.list().unwrap().iter().all(|(r, _)| *r != branch));
 }
 
+/// A home's `agentfsCAInfo` reaches git as `http.<url>.sslCAInfo` in the
+/// `GIT_CONFIG_*` variables, never on the command line, so git reads the
+/// file at each connection and a rotated CA needs no restart. (An `http://`
+/// URL, so the test binds without the `https` feature; the key is the same.)
+#[test]
+fn the_remotes_ca_reaches_git_in_env() {
+    let url = "http://git.example.invalid/git/i/vol.git";
+    let mut with_ca = spec(url);
+    with_ca.files.ca_info = Some(PathBuf::from("/etc/ca/ca.crt"));
+    let dir = tempfile::tempdir().unwrap();
+    let home = HomeRemote::bind(None, dir.path(), &with_ca, prefix()).unwrap();
+    let config = home.git_config().unwrap();
+    assert!(
+        config
+            .iter()
+            .any(|(k, v)| k == &format!("http.{url}.sslCAInfo") && v == "/etc/ca/ca.crt"),
+        "{config:?}"
+    );
+    let without = HomeRemote::bind(None, dir.path(), &spec(url), prefix()).unwrap();
+    assert!(
+        !without
+            .git_config()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k.ends_with("sslCAInfo")),
+        "no CA file, no sslCAInfo"
+    );
+}
+
 /// An SSH home is refused at bind, whether its URL is `ssh://` or scp-like.
 #[test]
 fn an_ssh_home_is_refused() {

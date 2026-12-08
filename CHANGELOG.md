@@ -30,6 +30,23 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **The chart's git server homes each volume in a repository of its own,
+  over HTTPS, with a login of its own** (the owner, 2026-12-08). A class with
+  `homeRemote: agentfs-server` keeps each volume in `<install>/<volume>.git`
+  on the server `homeServer.url` names (the chart's own by default). Its
+  login, made by the server at CreateVolume and written by the node plugin to
+  the Secret `agentfs-home-<pv>`, reaches that repository alone, and the
+  server's hook takes only the volume's prefix. The server serves HTTPS only,
+  with a certificate it makes at run time (or `server.tls.existingSecret`, or
+  cert-manager), and its CA in the ConfigMap `agentfs-git-server-ca`; nothing
+  is made by Helm's `lookup`. `server.install` names the install in every
+  name on the server, so two installs share one server apart. Such a PV's
+  name must hold a UUID. New: `agentfs-csi server-setup` and `server-admin`,
+  the flags `--server-url` and `--server-ca`, and the remote key
+  `agentfsCAInfo`. Removed, with no upgrade path: the one shared
+  `history.git`, `server.credentials` and the `agentfs-server` credentials
+  key; delete server-homed claims before upgrading
+  (docs/runbooks/home-server.md).
 - **A tree volume's stop does not wait for a take that keeps failing.** The
   release no longer waits on a tree whose queue take is failing (a failed
   builder's included): the volume is released with that tree's entries still

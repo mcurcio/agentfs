@@ -100,73 +100,75 @@ the running pods without a restart (csi.md §4).
 
 ### The git server
 
-`server.enabled=true` runs the chart's minimal git server, a remote for
-the profiles inside the cluster. It is a minimal git remote, an optional
-part of the one chart, and off by default.
+`server.enabled=true` runs the chart's minimal git server, the home of the
+remote-backed volumes whose class says `homeRemote: agentfs-server`
+([csi](csi.md#15-remote-backed-volumes)). It is an optional part of the one
+chart, and off by default.
 
-- **What runs.** One pod of the StatefulSet `agentfs-git-server`, the
-  image `ghcr.io/mcurcio/agentfs-git-server`
-  ([`examples/docker/git-server`](../examples/docker/git-server): nginx,
-  basic auth and `git http-backend`), as uid 33 with a read-only root
-  filesystem. An init container creates the bare repository
-  `history.git` once, and at every start sets `core.fsync committed`:
-  git's default leaves loose objects (how a small push arrives) unsynced
-  while it syncs the ref, so an unclean shutdown of the server's node
-  could leave a branch naming objects that are gone. It also sets
-  `receive.denyDeletes`, so no push deletes a ref: a remote-backed volume's
-  `holder`, `line` and `fenced/` saves are deleted only on the server
-  ([divergence](runbooks/divergence.md#a-dead-nodes-tail)). The Service serves it at
-  `http://agentfs-git-server.<namespace>.svc:<server.service.port>/git/history.git`
-  (port 8080 by default).
+- **What runs.** One pod of the StatefulSet `agentfs-git-server` with three
+  containers, all with a read-only root filesystem:
+  - `setup`, an init container of the agentfs image (`agentfs-csi
+    server-setup`), the only one holding the pod's Kubernetes token. It makes
+    the admin key once, the default certificate when no other is given, and
+    publishes the server's CA in the ConfigMap `agentfs-git-server-ca` and the
+    install login in the Secret `agentfs-git-server-install`.
+  - `git-server`, the image `ghcr.io/mcurcio/agentfs-git-server`
+    ([`examples/docker/git-server`](../examples/docker/git-server), mode
+    `serve-homes`): nginx on HTTPS port 8443 and `git http-backend`, as uid 33.
+    Each repository `/git/<install>/<volume>.git` takes only its own login.
+    Its system git config sets `core.fsync committed`, `core.sharedRepository
+    group` and `receive.denyDeletes`, and its update hook takes only the
+    volume's own prefix, `refs/agentfs/<volume>/v0/`, refuses `inbox/*`, and
+    takes only fast-forwards of the volume's root and rows.
+  - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
+    65532: it creates repositories and hands out their logins, on a unix
+    socket that nginx serves at `/admin/v1/ensure` to the install login.
+  The Service serves it at
+  `https://agentfs-git-server.<namespace>.svc:<server.service.port>` (port
+  8443 by default). It does not answer plain HTTP.
 - **Where the history lives.** On the claim `repos-agentfs-git-server-0`,
   of `server.storage.storageClassName` (empty: the cluster default) with
-  `server.storage.size` and `server.storage.accessModes`. As a mirror,
-  any StorageClass works, NFS 4.0 and iSCSI included. As the home of
-  remote-backed volumes it needs network storage, never node-local and never
-  an agentfs class: a drain of its node must reschedule it, and every
-  volume's drain waits until it serves again
-  ([csi](csi.md#15-remote-backed-volumes)). The claim template is
-  fixed at install, since a StatefulSet's cannot change, and
-  `helm uninstall` keeps the claim.
-- **Credentials, wired once.** One Secret holds `htpasswd`, which the
-  server reads, and `token`, an agentfs credentials file (`username=`
-  and `password=` lines) that the node plugin mounts as
-  `/etc/agentfs-csi/credentials/agentfs-server`. With
-  `server.credentials.existingSecret` empty, the chart makes the Secret
-  `agentfs-git-server` with user `agentfs` and a random password, and
-  keeps it on upgrade (`lookup`; `helm template` and `--dry-run` show a
-  fresh one each time). To bring your own, put the same password in both
-  keys:
+  `server.storage.size` and `server.storage.accessModes`. It needs network
+  storage (NFS 4.0, iSCSI), never node-local and never an agentfs class: a
+  drain of its node must reschedule it, and every volume's drain waits until
+  it serves again ([csi](csi.md#15-remote-backed-volumes)). The claim template
+  is fixed at install, since a StatefulSet's cannot change, and `helm
+  uninstall` keeps the claim, its repositories, logins and admin key.
+- **TLS**, from one of three sources:
+  - the default: `setup` makes a CA, signs the server's certificate for the
+    Service's names and `server.tls.extraNames`, and drops the CA's key. It
+    makes a new one only when the names change.
+  - `server.tls.existingSecret`: a Secret with `tls.crt` and `tls.key`,
+    reloaded by nginx when it changes. The nodes then trust the ConfigMap
+    `homeServer.caConfigMap`, which you create with the issuing CA as `ca.crt`.
+  - `server.tls.certManager.issuerRef`: the chart adds a cert-manager
+    `Certificate` into the Secret `agentfs-git-server-tls`. cert-manager is
+    never required. Use a CA `Issuer`: a self-signed one changes the trust
+    anchor at every renewal. As with `existingSecret`, the CA ConfigMap is
+    yours.
+- **Logins, made at run time.** Nothing is made by Helm's `lookup`, so `helm
+  template` and GitOps render the same objects every time. The install's
+  name, `server.install` (default `local`), is in every name on the server.
+  The install login may only create repositories of its install and take the
+  login of one that holds no ref yet. Each volume's login reaches its one
+  repository and lives in the Secret `agentfs-home-<pv>`, written by the
+  node plugin at CreateVolume ([csi](csi.md#15-remote-backed-volumes)). An
+  admission policy lets the node plugin create only Secrets of that name,
+  and the server only its two objects.
+- **Another cluster** names this server with `homeServer.url` (its
+  `extraNames` must cover the name) and copies the CA ConfigMap. Its install
+  login comes from `agentfs-csi server-admin install add <name>` on this
+  server ([runbook](runbooks/home-server.md#adding-an-install)), stored as the
+  Secret `agentfs-git-server-install` in its namespace.
 
-  ```sh
-  kubectl -n agentfs-csi create secret generic my-git-server \
-    --from-literal=htpasswd="$(htpasswd -nbB agentfs "$PASSWORD")" \
-    --from-literal=token=$'username=agentfs\npassword='"$PASSWORD"
-  ```
+Node plugins already running when `homeServer` is first set reach the server
+only after their pod is deleted (`OnDelete`, above).
 
-  The credentials Secret
-  (`credentials.*`) must not have its own `agentfs-server` key.
-- **A profile naming it**, as the release notes print it (csi.md §4).
-  Each volume's host pushes its history to the server under
-  `refs/agentfs/<volume>/v0/` and logs `not built: remote.server.url
-  (alarms): ...` at every start:
-
-  ```ini
-  [remote "server"]
-      url = http://agentfs-git-server.agentfs-csi.svc:8080/git/history.git
-      agentfsCredentials = /etc/agentfs-csi/credentials/agentfs-server
-  ```
-
-  Node plugins already running when the server is first enabled see the
-  `agentfs-server` key only after their pod is deleted (`OnDelete`,
-  above).
-
-What it does not do: there is one replica and no fencing, no per-volume
-keys and no hooks, so any profile with the token
-can write any ref. It speaks plain HTTP inside the cluster, with no TLS.
-If its node is lost and its claim is on that node's disk, the remote is
-down until the node returns. Pull requests and the like come from adding
-another remote, such as GitHub, to the profile.
+What it does not do: there is one replica and no fencing. If its node is lost
+and its claim is on that node's disk, every volume homed on it stops until the
+node returns. It has no NetworkPolicy, and no login for patch producers: a
+volume homed on it takes patches from another remote. Pull requests and the
+like come from adding another remote, such as GitHub, to the profile.
 
 ## 3. Values
 
@@ -285,9 +287,9 @@ charts render the same objects:
   `deploy/alerts/prometheusrule.yaml` (in the release namespace).
 
 The git server (`server.enabled`, §2) is the chart's alone: `deploy/csi`
-has no kustomize equivalent, and the comparison renders it off, which
-leaves the node plugin's credentials volume the plain Secret of
-`deploy/csi`. A kustomize user runs the image from
+has no kustomize equivalent, and the comparison renders it off. Its
+admission policies (`home-admission.yaml`) are always on, in both. A
+kustomize user runs the image from
 [`examples/docker/git-server`](../examples/docker/git-server) with
 their own manifests.
 
@@ -334,24 +336,30 @@ on every push and pull request:
   [`charts/agentfs-csi/ci/server.yaml`](../charts/agentfs-csi/ci/server.yaml)
   (not named `*-values.yaml`, so `ct install` above does not take it),
   then `helm install` on one kind node and
-  [`ci/e2e-chart-server.sh`](../ci/e2e-chart-server.sh): a pod's write
-  is recorded and its host logs the server remote `(alarms)`, `git
-  ls-remote` through `kubectl port-forward` shows the volume's prefix
-  root at the volume's root commit, a push from the runner with the
-  chart's password succeeds, the repository
-  has `core.fsync committed`, a wrong password
-  is refused, the repository survives deleting the server pod,
-  `helm upgrade` keeps the password, and a remote-backed claim homed on
-  the server (class `agentfs-server-home`) leaves its pod's write on it.
+  [`ci/e2e-chart-server.sh`](../ci/e2e-chart-server.sh): no node plugin
+  container mounts a login and the server's token reaches its setup alone;
+  plain HTTP and the system's CAs are refused and the published CA works;
+  each claim gets a repository and a Secret whose login reaches only its
+  repository; the install login reads no repository, gets no login of a
+  born one and creates under no other install; the hook refuses a
+  non-fast-forward root, a deletion, an inbox ref and other prefixes; a pod
+  moves; a deleted claim's volume is attached again by
+  [home-server.md](runbooks/home-server.md)'s blocks as written; a rotated
+  login and a new certificate are taken; admission refuses a class without
+  its secret parameters and any other Secret from the node plugin; and a
+  second install (`install add`) reaches nothing of the first's.
 - **git server image**, in the image workflow: the image is built, then
-  takes a push and refuses a wrong password, run as the chart runs it.
+  takes a push and refuses a wrong password in its `serve` mode, run as
+  uid 33 with a read-only root filesystem.
 
 Not tested: the forks e2e (`ci/e2e-csi-forks.sh`) against the chart,
 `helm upgrade` between chart versions, the `PrometheusRule` against a
 cluster with its CRD (kind has none; only its equivalence and the alerts
 workflow's checks of the rules), the sidecar chart on a cluster
 (only its equivalence with `deploy/sidecar`, which image.yml's e2e-kind
-runs), and installing from the published OCI artifacts.
+runs), installing from the published OCI artifacts, the git server's
+cert-manager and `existingSecret` certificates on a cluster (rendered only),
+and an install in another cluster reaching the server.
 
 ## 7. Publishing
 

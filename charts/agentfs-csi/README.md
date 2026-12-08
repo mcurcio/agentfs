@@ -37,6 +37,8 @@ Kubernetes: `>=1.30.0-0`
 | controller.tolerations | list | `[]` | The controller's tolerations. |
 | credentials.existingSecret | string | `""` | Use this existing Secret for remote credentials instead of the chart's; create it out of band (`kubectl create secret generic`). |
 | credentials.stringData | object | `{}` | Keys of the chart's own Secret, mounted at `/etc/agentfs-csi/credentials/<key>`. Prefer `existingSecret`: values end up in the release record. |
+| homeServer.caConfigMap | string | `"agentfs-git-server-ca"` | The ConfigMap (key `ca.crt`) in this namespace the nodes check the server's certificate against. With the default certificate the server's setup publishes `agentfs-git-server-ca`; with `server.tls.existingSecret` or cert-manager, the operator keeps it (or trust-manager's Bundle does). |
+| homeServer.url | string | `""` | The server's URL, `https://host:port`. Empty: the chart's own server (`https://agentfs-git-server.<namespace>.svc:<server.service.port>`) when server.enabled, else none. Another install's server is named here, with its install login in the Secret `agentfs-git-server-install` and its CA in the ConfigMap `homeServer.caConfigMap` (docs/runbooks/home-server.md). |
 | image.digest | string | `""` | A digest (`sha256:...`); when set, it pins the image. |
 | image.pullPolicy | string | `""` | The pull policy; empty leaves the Kubernetes default. |
 | image.repository | string | `"ghcr.io/mcurcio/agentfs"` | The agentfs image: `agentfs-csi` and the `agentfs` it starts. |
@@ -55,19 +57,22 @@ Kubernetes: `>=1.30.0-0`
 | node.tolerations | list | `[{"operator":"Exists"}]` | The node plugin runs on every node by default. |
 | profiles | object | `{}` | Profiles: every setting of a volume, by name (docs/csi.md "Profiles and credentials"). Each is `{config, exclude, attributes}`: the git-config fragment and the optional rule files. A StorageClass picks one with the parameter `profile: <name>`. Load files with `--set-file profiles.<name>.config=<path>`. |
 | server.affinity | object | `{}` | The server's affinity. |
-| server.credentials.existingSecret | string | `""` | An existing Secret with keys `htpasswd` (read by the server) and `token` (an agentfs credentials file, `username=` and `password=` lines, mounted for profiles at /etc/agentfs-csi/credentials/agentfs-server). Empty: the chart makes one with a random password, kept across upgrades (lookup). |
-| server.enabled | bool | `false` | Run the chart's minimal git server (smart HTTP, basic auth). Off by default. |
+| server.enabled | bool | `false` | Run the chart's git server. Off by default. |
 | server.image.digest | string | `""` | A digest (`sha256:...`); when set, it pins the image. |
 | server.image.pullPolicy | string | `""` | The pull policy; empty leaves the Kubernetes default. |
 | server.image.repository | string | `"ghcr.io/mcurcio/agentfs-git-server"` | The server's image (examples/docker/git-server). |
 | server.image.tag | string | `""` | Empty: the chart's appVersion. |
+| server.install | string | `"local"` | This install's name on the server: its install login's username, a DNS label unique on the server. Every repository of this install is `<install>/<volume>.git`. |
 | server.nodeSelector | object | `{}` | The server's node selector. |
 | server.podAnnotations | object | `{}` | Annotations on the server's pod. |
 | server.resources | object | `{}` | The server container's resources. |
-| server.service.port | int | `8080` | The Service's port. |
+| server.service.port | int | `8443` | The Service's port (HTTPS). |
 | server.storage.accessModes | list | `["ReadWriteOnce"]` | The claim's access modes; one pod uses it. |
 | server.storage.size | string | `"10Gi"` | The claim's size. Fixed at install: a StatefulSet's claim template cannot change. |
-| server.storage.storageClassName | string | `""` | StorageClass of the server's claim. Empty: the cluster default. As the home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI), never node-local and never an agentfs class, so that a drain of its node reschedules it. As a mirror only, any class works. |
+| server.storage.storageClassName | string | `""` | StorageClass of the server's claim. Empty: the cluster default. As the home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI), never node-local and never an agentfs class, so that a drain of its node reschedules it. |
+| server.tls.certManager.issuerRef | object | `{}` | A cert-manager issuer (`name`, `kind`, `group`) that signs the server's certificate (a `Certificate` into the Secret `agentfs-git-server-tls`). Optional: the chart never needs cert-manager. A namespaced CA Issuer is recommended; a SelfSigned one changes the trust anchor at every renewal. |
+| server.tls.existingSecret | string | `""` | An existing Secret (`tls.crt`, `tls.key`) the server serves, reloaded when it changes. Empty: the default certificate, made by the server's setup and signed by a CA whose key is not kept. |
+| server.tls.extraNames | list | `[]` | More DNS names for the server's certificate, beside the Service's: the names another cluster reaches it by. |
 | server.tolerations | list | `[]` | The server's tolerations. |
 | sidecars.attacher.extraArgs | list | `[]` | More csi-attacher flags, e.g. `--timeout=30s`. |
 | sidecars.attacher.image.digest | string | `"sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559"` | csi-attacher's digest. |
@@ -87,4 +92,4 @@ Kubernetes: `>=1.30.0-0`
 | sidecars.provisioner.image.repository | string | `"registry.k8s.io/sig-storage/csi-provisioner"` | csi-provisioner's image: in the node plugin pod of every node (`--node-deployment`), provisioning that node's volumes. |
 | sidecars.provisioner.image.tag | string | `"v6.4.0"` | csi-provisioner's tag. |
 | sidecars.provisioner.resources | object | `{}` | csi-provisioner's resources. |
-| storageClasses | list | `[]` | StorageClasses of the driver: `[{name, parameters, reclaimPolicy, volumeBindingMode, annotations}]`. `parameters` go to the driver as written (docs/configuration.md "The CSI driver"). `reclaimPolicy` defaults to Delete (the class admission policy refuses any other; a claim's volume is kept on its node by `onDelete: retain`, the default and the only choice built); `volumeBindingMode` to WaitForFirstConsumer, which picks the node first. A fork class (`fork: "true"`) takes only `landing: automatic` (the default): its fork claims are forks of their source's volume whose changes land in it. `link: unlinked`, `landing: approval` and `startFrom` are refused as not built (docs/csi.md). A remote-backed class (`homeRemote: <remote of the profile>`) keeps each volume on that remote, its home, and its claims (ReadWriteOncePod) on any node. |
+| storageClasses | list | `[]` | StorageClasses of the driver: `[{name, parameters, reclaimPolicy, volumeBindingMode, annotations}]`. `parameters` go to the driver as written (docs/configuration.md "The CSI driver"). `reclaimPolicy` defaults to Delete (the class admission policy refuses any other; a claim's volume is kept on its node by `onDelete: retain`, the default and the only choice built); `volumeBindingMode` to WaitForFirstConsumer, which picks the node first. A fork class (`fork: "true"`) takes only `landing: automatic` (the default): its fork claims are forks of their source's volume whose changes land in it. `link: unlinked`, `landing: approval` and `startFrom` are refused as not built (docs/csi.md). A remote-backed class (`homeRemote: <remote of the profile>`) keeps each volume on that remote, its home, and its claims (ReadWriteOncePod) on any node; `homeRemote: agentfs-server` keeps it on the chart's git server (homeServer), and the chart adds the class's four secret parameters. |

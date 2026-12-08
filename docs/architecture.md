@@ -535,11 +535,11 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root, the driver name and overview |
-| `main.rs` | The `agentfs-csi` command (`Cli`): one node plugin serving every service; refuses a base path on a network filesystem. With `--controller-only`, the controller Deployment's Identity and attach step |
+| `main.rs` | The `agentfs-csi` command (`Cli`): one node plugin serving every service; refuses a base path on a network filesystem. With `--controller-only`, the controller Deployment's Identity and attach step; the subcommands `server-setup` and `server-admin` of the chart's git server |
 | `csi.rs` | The CSI v1 protocol, generated at build time |
 | `server.rs` | Serving the CSI services on a Unix socket |
 | `identity.rs` | The CSI Identity service and the topology key |
-| `controller.rs` | The Controller service on each node: CreateVolume runs `agentfs init` on this node (topology); DeleteVolume refuses a volume in use, drains it through its host and keeps it; a recording-format volume is refused |
+| `controller.rs` | The Controller service on each node: CreateVolume runs `agentfs init` on this node (topology); DeleteVolume refuses a volume in use, drains it through its host and keeps it; a recording-format volume is refused; on the chart's git server, the repository ensured and the volume's login written to its Secret before the init |
 | `attach.rs` | The attach step: ControllerPublish's verdict (a remote-backed volume on any node, a node-homed one on its own), ControllerUnpublish, and the controller Deployment's Controller service |
 | `node.rs` | The Node service: validates calls, resolves the claim (a static PV adopted over a kept volume), hands publishes to the supervisor; this node's topology |
 | `supervisor.rs` | One `agentfs host` per volume in use: views opened at the kubelet's targets, one pod per claim, the host restarted with its views replayed when it crashes, stopped after its last view; release by the host's drain |
@@ -551,6 +551,10 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `records.rs` | The driver's persisted records: the claim record (`csi.json`) and the published records |
 | `layout.rs` | Where the driver keeps things |
 | `error.rs` | Errors mapped onto gRPC status codes |
+| `server_home.rs` | The chart's git server as a home, on the driver's side: every name on the server (install, repository, Secret, ConfigMap), the logins and their HMAC derivation, the admin request and its answers, the HTTPS admin client, and the per-volume settings a host includes ([csi](csi.md#15-remote-backed-volumes)) |
+| `server_admin.rs` | `agentfs-csi server-admin`: the server's repositories and logins on its claim, and the admin requests served on a Unix socket |
+| `server_setup.rs` | `agentfs-csi server-setup`: the server pod's init step, its admin key, its default certificate, and the CA ConfigMap and install Secret it publishes |
+| `kube.rs` | A minimal in-cluster Kubernetes client over the pod's token: create, get and replace of Secrets and ConfigMaps |
 
 ## Data flow
 
@@ -745,6 +749,7 @@ program where git does the job better.
 | gRPC codegen | `protox` and `tonic-prost-build` in `build.rs` | A pure-Rust protobuf compiler: no `protoc` on build hosts or in the image |
 | Signals | `signal-hook`'s `iterator::Signals` on a thread of its own | SIGTERM and SIGINT become messages on a channel the command already waits on (`run`'s wake channel, `mount`'s loop): a signal is an event, never a flag a loop polls, and nothing runs in the handler. The standard crate for safe signal handling in Rust |
 | Volume ids | the `uuid` crate (version 4, random; version 5 for a remote-backed CSI volume) | The standard Rust implementation of RFC 9562: parsing and the hyphenated text in `agentfs-contracts`, random generation (its `v4` feature, the OS's random source) only in the state-area adapter that creates a volume. `agentfs-csi` derives a remote-backed volume's id from its handle (`v5`, a namespace of its own) and passes it to `agentfs init --volume-id`, so a create retried on any node makes the same id and adopts only its own prefix |
+| The chart's git server's logins and TLS | `hmac` and `sha2` for the logins (HMAC-SHA256 under one admin key), `rcgen` on `ring` for the default certificate, `rustls` (ring) under `reqwest` for the admin client, `hyper` for the admin service on a Unix socket, two REST calls for Kubernetes | A login derived from the key needs no store of its own and changes with the volume's id and a generation. No OpenSSL in `agentfs-csi`. A Kubernetes client crate (kube-rs) would bring far more than create, get and replace of two kinds of object. nginx keeps auth and git's smart HTTP; the admin service is the only new endpoint |
 | CSI spec | `csi.proto` v1.13.0, vendored in `crates/agentfs-csi/proto` | Pinned by copy; updating it is a deliberate change |
 | CSI sidecars | csi-provisioner (`--node-deployment`, in the node plugin pod), csi-node-driver-registrar and livenessprobe from `registry.k8s.io/sig-storage`; csi-attacher in a controller Deployment of its own, with its own account | Pinned by digest in `deploy/csi/kustomization.yaml` |
 | Ordering a remote-backed volume's nodes | Kubernetes' attach step: `attachRequired: true`, external-attacher with leader election, a ControllerPublish that does no work ([library/kubernetes](library/kubernetes.md#the-attach-step)) | The attach-detach controller already attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time, and detaches it only after the old node's kubelet has unpublished it, so the new pod waits for the old one's leaving with no agentfs code; the scheduler's ReadWriteOncePod check does not, since it drops a pod whose phase is terminal before its volumes are torn down. Forced detach (the out-of-service taint, or a node not Ready six minutes after the detach was asked for; never a Ready node) is a node's death, or a planned move held until its node turned unready, which the home's fence already covers. The attacher patches PV finalizers of every node, so it runs under its own account rather than the node plugin's, whose admission policy limits it to its own node's PVs and to PVs shaped as remote-backed (a handle `<pv>.home-<remote>` and a `volumeId`), which are cluster-wide ([CSI](csi.md#10-security)) |

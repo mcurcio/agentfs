@@ -12,7 +12,7 @@
 //! | `volumeName` | the agentfs volume name, a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}`; default [`DEFAULT_TEMPLATE`] (with the provisioner's `--extra-create-metadata`), else the PV name. In a static PV's attributes, a literal name |
 //! | `onDelete` | `retain` only: DeleteVolume keeps the volume |
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
-//! | `homeRemote` | a remote-backed volume ([`HomeParams`]): the remote of the profile that is its home; its claims are ReadWriteOncePod only. The volume context carries it back with the volume's id, `volumeId` |
+//! | `homeRemote` | a remote-backed volume ([`HomeParams`]): the remote of the profile that is its home, or `agentfs-server`, the chart's git server ([`HomeKind::Server`]); its claims are ReadWriteOncePod only. The volume context carries it back with the volume's id, `volumeId`, and on the chart's server its `install` |
 //!
 //! `startFrom`, `workloadMounts` and `onDelete: delete` are refused: they
 //! are not built on tree volumes. A node-homed volume never moves
@@ -32,6 +32,8 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::VolumeId;
 
+use crate::server_home::{InstallId, SERVER_REMOTE};
+
 /// The provisioner's metadata keys (`--extra-create-metadata`).
 pub const PVC_NAME: &str = "csi.storage.k8s.io/pvc/name";
 pub const PVC_NAMESPACE: &str = "csi.storage.k8s.io/pvc/namespace";
@@ -49,6 +51,9 @@ pub const EPHEMERAL: &str = "csi.storage.k8s.io/ephemeral";
 pub const HOME_REMOTE: &str = "homeRemote";
 /// The volume context key carrying a remote-backed volume's id.
 pub const VOLUME_ID: &str = "volumeId";
+/// The volume context key carrying the install a volume on the chart's git
+/// server was made by (`crate::server_home::InstallId`).
+pub const INSTALL: &str = "install";
 
 /// What a remote-backed claim of an access mode other than ReadWriteOncePod
 /// is told.
@@ -97,7 +102,7 @@ pub enum ParamError {
     )]
     UnknownKey(String),
     #[error(
-        "unknown volume attribute {0:?} (known: profile, volumeName (or volume), onDelete, homeRemote, volumeId)"
+        "unknown volume attribute {0:?} (known: profile, volumeName (or volume), onDelete, homeRemote, volumeId, install)"
     )]
     UnknownAttribute(String),
     #[error("homeRemote {0:?} is not a valid remote name")]
@@ -108,6 +113,17 @@ pub enum ParamError {
     /// other way round.
     #[error("homeRemote and volumeId go together: a remote-backed volume is named by both")]
     HomeWithoutId,
+    /// A static PV on the chart's git server without its `install`.
+    #[error(
+        "homeRemote agentfs-server needs install, the install that made the volume on the chart's \
+         git server (its repository is <install>/<volume>.git)"
+    )]
+    ServerWithoutInstall,
+    /// `install` on a volume whose home is no chart's git server.
+    #[error("install is the chart's git server's only (homeRemote: agentfs-server)")]
+    InstallWithoutServer,
+    #[error("install {0:?}: {1}")]
+    BadInstall(String, String),
     #[error("the volume attributes name two volumes, {a:?} and {b:?} (volume and volumeName)")]
     ConflictingNames { a: String, b: String },
     #[error(
@@ -174,6 +190,59 @@ pub struct HomeParams {
     pub remote: RemoteName,
     /// None in a class's parameters; the volume context always carries it.
     pub id: Option<VolumeId>,
+    /// On the chart's git server, the install whose repository holds the
+    /// volume: none in a class's parameters (CreateVolume takes it from
+    /// the install login), always in a server-homed volume's context.
+    pub install: Option<InstallId>,
+}
+
+/// Where a remote-backed volume's home is: the one place the reserved name
+/// is compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeKind {
+    /// `agentfs-server`: the chart's git server, one repository and one
+    /// login per volume ([`crate::server_home`]).
+    Server,
+    /// A remote of the profile: any remote, its credentials the operator's.
+    Remote,
+}
+
+impl HomeParams {
+    /// A class's home: its remote, no id and no install yet.
+    pub fn of_class(remote: RemoteName) -> Self {
+        Self {
+            remote,
+            id: None,
+            install: None,
+        }
+    }
+
+    /// Which kind of home this is.
+    pub fn kind(&self) -> HomeKind {
+        kind_of(&self.remote)
+    }
+}
+
+/// Which kind of home `remote` names.
+pub fn kind_of(remote: &RemoteName) -> HomeKind {
+    if remote.as_str() == SERVER_REMOTE {
+        HomeKind::Server
+    } else {
+        HomeKind::Remote
+    }
+}
+
+/// Whether a PV name holds a UUID (csi-provisioner names each PV
+/// `pvc-<claim UID>`): a remote-backed volume's name on its home must be
+/// unique, and the PV name is what makes it so.
+pub fn holds_uuid(pv_name: &str) -> bool {
+    let bytes = pv_name.as_bytes();
+    bytes.windows(36).any(|w| {
+        w.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    })
 }
 
 /// `onDelete`: only `retain` is built.
@@ -221,7 +290,7 @@ impl VolumeParams {
         let profile = profile.ok_or(ParamError::MissingProfile)?;
         validate_profile(&profile)?;
         let name = unique_volume_name(pv_name, template, parameters)?;
-        let home = home.map(|remote| HomeParams { remote, id: None });
+        let home = home.map(HomeParams::of_class);
         Ok(Self {
             profile,
             name,
@@ -242,6 +311,7 @@ impl VolumeParams {
         let mut names: Vec<&str> = Vec::new();
         let mut remote = None;
         let mut id = None;
+        let mut install = None;
         let mut keys: Vec<&String> = attributes.keys().collect();
         keys.sort();
         for key in keys {
@@ -252,6 +322,12 @@ impl VolumeParams {
                 "onDelete" => on_delete(value)?,
                 HOME_REMOTE => remote = Some(remote_name(value)?),
                 VOLUME_ID => id = Some(volume_id(value)?),
+                INSTALL => {
+                    install = Some(
+                        InstallId::parse(value)
+                            .map_err(|e| ParamError::BadInstall(value.clone(), e.to_string()))?,
+                    );
+                }
                 k if CO_CONTEXT_PREFIXES.iter().any(|p| k.starts_with(p)) => {}
                 other => return Err(ParamError::UnknownAttribute(other.to_owned())),
             }
@@ -278,8 +354,20 @@ impl VolumeParams {
             (Some(remote), Some(id)) => Some(HomeParams {
                 remote,
                 id: Some(id),
+                install: None,
             }),
             _ => return Err(ParamError::HomeWithoutId),
+        };
+        let home = match (home, install) {
+            (Some(mut home), Some(install)) if home.kind() == HomeKind::Server => {
+                home.install = Some(install);
+                Some(home)
+            }
+            (Some(home), None) if home.kind() == HomeKind::Server => {
+                return Err(ParamError::ServerWithoutInstall);
+            }
+            (_, Some(_)) => return Err(ParamError::InstallWithoutServer),
+            (home, None) => home,
         };
         Ok(Self {
             profile,
@@ -301,6 +389,9 @@ impl VolumeParams {
             context.insert(HOME_REMOTE.to_owned(), home.remote.as_str().to_owned());
             if let Some(id) = home.id {
                 context.insert(VOLUME_ID.to_owned(), id.0.hyphenated().to_string());
+            }
+            if let Some(install) = &home.install {
+                context.insert(INSTALL.to_owned(), install.as_str().to_owned());
             }
         }
         context
@@ -829,5 +920,62 @@ mod tests {
             ForkClass::from_create(&map(&[("fork", "true"), (HOME_REMOTE, "server")])),
             Err(ParamError::NotForkKey(HOME_REMOTE.into()))
         );
+    }
+
+    /// `agentfs-server` is the chart's git server: [`HomeKind`] says so,
+    /// once, and its context carries the install back; a static PV on it
+    /// needs the install, and no other home takes one.
+    #[test]
+    fn server_kind_is_resolved_once() {
+        let p = VolumeParams::from_create(
+            "pvc-1",
+            &with_meta(&[("profile", "p"), (HOME_REMOTE, "agentfs-server")]),
+        )
+        .unwrap();
+        let home = p.home.clone().unwrap();
+        assert_eq!(home.kind(), HomeKind::Server);
+        assert_eq!(home.install, None, "a class names no install");
+        assert_eq!(
+            HomeParams::of_class(RemoteName::parse("server").unwrap()).kind(),
+            HomeKind::Remote
+        );
+        let made = VolumeParams {
+            home: Some(HomeParams {
+                id: Some(VolumeId(uuid::Uuid::from_u128(7))),
+                install: Some(InstallId::parse("east").unwrap()),
+                ..home
+            }),
+            ..p
+        };
+        let context = made.to_context();
+        assert_eq!(context[INSTALL], "east");
+        assert_eq!(VolumeParams::from_static("pvc-1", &context), Ok(made));
+        let mut no_install = context.clone();
+        no_install.remove(INSTALL);
+        assert_eq!(
+            VolumeParams::from_static("pvc-1", &no_install),
+            Err(ParamError::ServerWithoutInstall)
+        );
+        let mut other_home = context.clone();
+        other_home.insert(HOME_REMOTE.into(), "server".into());
+        assert_eq!(
+            VolumeParams::from_static("pvc-1", &other_home),
+            Err(ParamError::InstallWithoutServer)
+        );
+        let mut bad = context;
+        bad.insert(INSTALL.into(), "East/x".into());
+        assert!(matches!(
+            VolumeParams::from_static("pvc-1", &bad),
+            Err(ParamError::BadInstall(..))
+        ));
+    }
+
+    #[test]
+    fn a_pv_name_holds_a_uuid_or_not() {
+        assert!(holds_uuid("pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"));
+        assert!(holds_uuid("0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"));
+        assert!(!holds_uuid("pvc-1"));
+        assert!(!holds_uuid("pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f"));
+        assert!(!holds_uuid("pvc-0b1c2d3e_4f50_6172_8394_a5b6c7d8e9f0"));
     }
 }

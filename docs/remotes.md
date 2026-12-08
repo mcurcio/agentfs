@@ -752,6 +752,14 @@ branches. Every volume sharing a repository can therefore write every other
 volume's refs. agentfs **detects** other writers (divergence) rather than relying
 on enforcement.
 
+**Listing.** A fetch or push lists every ref of the repository, every other
+volume's included: on a repository many volumes share, each call costs in
+proportion to all of them. The chart's git server gives each volume a
+repository of its own, `<install>/<volume>.git`, with its own login and a
+hook that takes only that volume's prefix ([csi](csi.md#15-remote-backed-volumes)),
+so there each volume lists and writes only its own refs. Other remotes carry
+the cost.
+
 ### Names
 
 Volume and remote names must match `[A-Za-z0-9][A-Za-z0-9._-]*`, without `..` and
@@ -780,6 +788,13 @@ else `x-access-token`.
   failure, not a retry loop.
 - `front` refuses a credential file under the backing tree or the mount point.
 - HTTPS needs the `https` cargo feature (OpenSSL).
+
+`remote.<name>.agentfsCAInfo` is an absolute path to a PEM file of the CAs a
+home's server certificate is checked against, in place of the system's. A
+home's `git` gets it as `http.<url>.sslCAInfo` through its environment,
+read at each call, so a rotated file is used at the next push. Only homes
+read it: a mirror (libgit2) ignores it and logs `tree CAInfoIgnored`. It
+travels with `agentfsCredentials` and is refused under the tree as they are.
 
 ### Proxies
 

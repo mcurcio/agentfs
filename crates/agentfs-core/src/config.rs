@@ -416,6 +416,7 @@ impl RemoteSettings {
                 ssh_key_passphrase: self.ssh_key_passphrase.clone(),
                 ssh_agent: self.ssh_agent.clone(),
                 known_hosts: self.known_hosts.clone(),
+                ca_info: None,
             },
             proxy: self.proxy.clone(),
         }

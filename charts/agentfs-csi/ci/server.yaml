@@ -1,10 +1,8 @@
 # charts/agentfs-csi's values for the chart server job (ci/e2e-chart-server.sh,
 # f8 workflow): the images the job built, the chart's git server on the
-# cluster's default StorageClass with the chart's own random password, and
-# a profile naming it as a remote with the credentials the chart wires.
-# Each volume's host pushes its prefix there (refs/agentfs/<volume>/v0/),
-# which the job checks, and a second class makes it a remote-backed
-# volume's home.
+# cluster's default StorageClass with its default certificate, and a class
+# whose volumes live there, each in a repository of its own with a login of
+# its own.
 #
 # Not named *-values.yaml: chart-testing would take it for `ct install` in
 # the helm workflow too, where the server image is not loaded.
@@ -21,19 +19,13 @@ server:
     size: 1Gi
 profiles:
   server:
-    # The fragment NOTES.txt prints.
     config: |
       [agentfs]
           pushInterval = 2s
-      [remote "server"]
-          url = http://agentfs-git-server.agentfs-csi.svc:8080/git/history.git
-          agentfsCredentials = /etc/agentfs-csi/credentials/agentfs-server
 storageClasses:
-  - name: agentfs-server
-    parameters:
-      profile: server
-  # The same server as a remote-backed volume's home (ci/e2e-chart-server.sh, g).
+  # The chart's server as a remote-backed volume's home (ci/e2e-chart-server.sh):
+  # the chart adds the class's four secret parameters.
   - name: agentfs-server-home
     parameters:
       profile: server
-      homeRemote: server
+      homeRemote: agentfs-server

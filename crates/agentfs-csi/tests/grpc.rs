@@ -934,6 +934,31 @@ async fn a_bound_socket_takes_a_connect_before_anything_serves_it() {
 /// The id the fake `agentfs init --home` prints.
 const HOME_ID: &str = "0123abcd-0000-4000-8000-000000000001";
 
+/// A remote-backed claim's PV name, as csi-provisioner makes it
+/// (`pvc-<claim UID>`).
+const HOME_PV: &str = "pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+
+/// A remote-backed create whose PV name holds no UUID is refused,
+/// INVALID_ARGUMENT, before anything runs: the PV name is what keeps the
+/// volume's name on its home unique.
+#[tokio::test]
+async fn a_remote_backed_create_needs_a_uuid_in_its_name() {
+    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let mut c = d.controller();
+    for home in ["server", "agentfs-server"] {
+        let mut r = create_req("h", &[("profile", "p"), ("homeRemote", home)]);
+        r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+        let err = c.create_volume(r).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{home}: {err:?}");
+        assert!(err.message().contains("UUID"), "{err:?}");
+    }
+    assert!(
+        !d.layout.node_state.join("creating").exists(),
+        "no init ran"
+    );
+    d.stop().await;
+}
+
 /// CreateVolume of a remote-backed class: any access mode but
 /// ReadWriteOncePod is FAILED_PRECONDITION and starts nothing; an RWOP
 /// claim answers the volume's id in its context and the plugin's topology
@@ -966,11 +991,11 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
             );
         }
     }
-    let mut r = create_req("h", &params);
+    let mut r = create_req(HOME_PV, &params);
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let made = c.create_volume(r).await.unwrap().into_inner();
     let volume = made.volume.unwrap();
-    assert_eq!(volume.volume_id, "h.home-server");
+    assert_eq!(volume.volume_id, format!("{HOME_PV}.home-server"));
     // Any node running the plugin, never one node.
     let segments: Vec<_> = volume
         .accessible_topology
@@ -994,10 +1019,10 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
         Some("server")
     );
     assert!(
-        !d.layout.volume_dir("h").exists(),
+        !d.layout.volume_dir(HOME_PV).exists(),
         "nothing is left on the node"
     );
-    let mut r = create_req(&"p".repeat(120), &params);
+    let mut r = create_req(&format!("{}{HOME_PV}", "p".repeat(90)), &params);
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let err = c.create_volume(r).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
@@ -1011,7 +1036,7 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
 #[tokio::test]
 async fn a_remote_backed_create_that_hangs_holds_no_other_call() {
     let d = Driver::start_with(Some("exec sleep 600")).await;
-    let mut r = create_req("h", &[("profile", "p"), ("homeRemote", "server")]);
+    let mut r = create_req(HOME_PV, &[("profile", "p"), ("homeRemote", "server")]);
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let mut c = d.controller();
     let create = tokio::spawn(async move { c.create_volume(r).await });
@@ -1047,12 +1072,12 @@ async fn a_remote_backed_class_whose_home_publishes_a_branch_is_refused() {
     )
     .unwrap();
     let mut c = d.controller();
-    let mut r = create_req("h", &[("profile", "p"), ("homeRemote", "server")]);
+    let mut r = create_req(HOME_PV, &[("profile", "p"), ("homeRemote", "server")]);
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let err = c.create_volume(r).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
     assert!(err.message().contains("agentfsRootBranch"), "{err:?}");
-    assert!(!d.layout.volume_dir("h").exists());
+    assert!(!d.layout.volume_dir(HOME_PV).exists());
     d.stop().await;
 }
 
@@ -1148,6 +1173,7 @@ async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
                 profile: "p".into(),
                 home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
                 id: HOME_ID.parse().unwrap(),
+                install: None,
             },
         },
     )
@@ -1191,6 +1217,7 @@ async fn a_fork_of_a_remote_backed_claim_is_refused() {
                 profile: "p".into(),
                 home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
                 id: HOME_ID.parse().unwrap(),
+                install: None,
             },
         },
     )
@@ -1228,6 +1255,73 @@ async fn a_claim_record_wins_over_the_remote_backed_mark() {
     assert!(
         d.layout.retained_json(handle).exists(),
         "kept as a node-homed volume"
+    );
+    d.stop().await;
+}
+
+/// NodePublish of a volume on the chart's git server stores the login the
+/// kubelet brought, from the install in the PV's context, under the node
+/// state (directory 0700, file 0600), never under the base path; with no
+/// login, or one for another repository, it is refused before anything
+/// is written.
+#[tokio::test]
+async fn publish_writes_the_login_under_node_state_0600() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = Driver::start().await;
+    let handle = format!("{HOME_PV}.home-agentfs-server");
+    let target = d.layout.base.parent().unwrap().join("pods/t/mount");
+    let context: HashMap<String, String> = [
+        ("profile", "p"),
+        ("volume", "apps.data"),
+        ("homeRemote", "agentfs-server"),
+        ("volumeId", HOME_ID),
+        ("install", "east"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let secrets = |user: &str| -> HashMap<String, String> {
+        [("username", user), ("password", "pw")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    };
+    let login = d.layout.login(&handle);
+    for (given, why) in [
+        (HashMap::new(), "nodePublishSecretRef"),
+        (secrets("west/apps.data"), "another volume's Secret"),
+        (secrets("east/other"), "another volume's Secret"),
+    ] {
+        let mut req = node_publish_req(&handle, target.to_str().unwrap());
+        req.volume_context = context.clone();
+        req.secrets = given;
+        let err = d.node().node_publish_volume(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+        assert!(err.message().contains(why), "{err:?}");
+        assert!(!login.exists(), "nothing written");
+    }
+    let mut req = node_publish_req(&handle, target.to_str().unwrap());
+    req.volume_context = context;
+    req.secrets = secrets("east/apps.data");
+    // The publish goes on to the host (`/bin/false` here); the login is
+    // stored first.
+    let _ = d.node().node_publish_volume(req).await;
+    assert_eq!(
+        fs::read_to_string(&login).unwrap(),
+        "username=east/apps.data\npassword=pw\n"
+    );
+    assert!(login.starts_with(&d.layout.node_state));
+    assert_eq!(
+        fs::metadata(&login).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(login.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
     );
     d.stop().await;
 }
@@ -1325,6 +1419,7 @@ async fn a_second_pv_of_one_remote_backed_volume_is_refused_on_its_node() {
                 profile: "p".into(),
                 home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
                 id: HOME_ID.parse().unwrap(),
+                install: None,
             },
         },
     )

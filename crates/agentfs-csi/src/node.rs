@@ -30,8 +30,9 @@ use agentfs_contracts::name::ForkKey;
 use crate::controller::{inspect, recording_format};
 use crate::error::Error;
 use crate::layout::validate_handle;
-use crate::params::{HOME_REMOTE, HomeParams, VolumeParams, is_ephemeral, pod_context};
+use crate::params::{HOME_REMOTE, HomeKind, HomeParams, VolumeParams, is_ephemeral, pod_context};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
+use crate::server_home::{Login, ServerRepository, secret_name};
 use crate::supervisor::{Supervisor, ViewSpec};
 use crate::volume::check_capability;
 
@@ -91,6 +92,60 @@ fn node_capability(t: rpc::Type) -> NodeServiceCapability {
 }
 
 impl NodeService {
+    /// On the chart's git server, the volume's login as the kubelet brought
+    /// it from the Secret the PV names (`nodePublishSecretRef`), stored
+    /// before the host starts: `FAILED_PRECONDITION` when it is missing or
+    /// names another repository.
+    fn store_server_login(
+        &self,
+        handle: &str,
+        volume_context: &HashMap<String, String>,
+        secrets: &HashMap<String, String>,
+    ) -> Result<(), Error> {
+        if !volume_context.contains_key(HOME_REMOTE) {
+            return Ok(());
+        }
+        let params = VolumeParams::from_static(handle, volume_context)
+            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        let Some(home) = params
+            .home
+            .as_ref()
+            .filter(|h| h.kind() == HomeKind::Server)
+        else {
+            return Ok(());
+        };
+        let Some(install) = &home.install else {
+            return Err(Error::InvalidArgument(
+                "a volume on the chart's git server names its install".into(),
+            ));
+        };
+        let repo = ServerRepository {
+            install: install.clone(),
+            volume: params.name.clone(),
+        };
+        let login = Login::from_secrets(secrets).ok_or_else(|| {
+            Error::FailedPrecondition(format!(
+                "volume {handle} is on the chart's git server, and NodePublish brought no login: \
+                 its PV must name the Secret {} (nodePublishSecretRef, which the class's \
+                 csi.storage.k8s.io/node-publish-secret-name sets)",
+                secret_name(
+                    handle
+                        .split(crate::controller::HOME_ID_MARK)
+                        .next()
+                        .unwrap_or(handle)
+                )
+            ))
+        })?;
+        if login.username != repo.username() {
+            return Err(Error::FailedPrecondition(format!(
+                "volume {handle}'s login is for {}, not its repository {repo}: its PV names \
+                 another volume's Secret",
+                login.username
+            )));
+        }
+        self.supervisor.store_login(handle, &login)
+    }
+
     /// The view NodePublish opens: the claim's own volume, or a fork
     /// claim's fork in its source's, from its `csi.json`; a remote-backed
     /// volume's root (its `homeRemote` and `volumeId` in the context), its
@@ -149,6 +204,7 @@ impl NodeService {
             && let Some(HomeParams {
                 remote,
                 id: Some(id),
+                install,
             }) = &params.home
         {
             // One PV per remote-backed volume: another PV of the same
@@ -179,6 +235,7 @@ impl NodeService {
                         profile: params.profile.clone(),
                         home: remote.clone(),
                         id: *id,
+                        install: install.as_ref().map(|i| i.as_str().to_owned()),
                     },
                 },
             )?;
@@ -253,6 +310,7 @@ impl Node for NodeService {
         let handle = handle(&req.volume_id)?.to_owned();
         let pod = pod_context(&req.volume_context, &self.supervisor.config().node_id)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        self.store_server_login(&handle, &req.volume_context, &req.secrets)?;
         let (volume, tree) = self.resolve(&handle, &req.volume_context).await?;
         self.supervisor
             .publish(ViewSpec {

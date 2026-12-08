@@ -43,6 +43,10 @@ pub enum ClaimKind {
         profile: String,
         home: RemoteName,
         id: VolumeId,
+        /// On the chart's git server, the install whose repository holds
+        /// the volume (`crate::server_home::ServerRepository`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        install: Option<String>,
     },
 }
 

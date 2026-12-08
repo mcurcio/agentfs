@@ -15,7 +15,7 @@ use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -301,14 +301,25 @@ pub fn home_volume_uuid(handle: &str) -> VolumeId {
 /// arguments and `--home <remote> --volume-id <id>` ([`home_volume_uuid`]),
 /// so `agentfs init` makes the volume on its home and prints `home created
 /// <id>` or `home adopted <id>`; the caller removes `<base>/<h>` after it.
+///
+/// `first`, on the chart's git server, is the volume's own settings
+/// (`crate::server_home::home_settings`), included before the profile so
+/// the profile's keys win but no profile may name the server's remote.
 pub fn home_init_spec(
     layout: &Layout,
     handle: &str,
     params: &VolumeParams,
     home: &RemoteName,
     plugin: &PluginIdentity,
+    first: Option<&Path>,
 ) -> ProcessSpec {
     let mut spec = init_spec(layout, handle, params, plugin);
+    if let Some(first) = first
+        && let Some(at) = spec.args.iter().position(|a| a == "--include")
+    {
+        spec.args
+            .splice(at..at, [os("--include"), first.as_os_str().to_os_string()]);
+    }
     spec.args.extend([
         os("--home"),
         os(home.as_str()),
@@ -333,8 +344,9 @@ pub enum HomeHostStart {
 pub struct HomeHost {
     pub home: RemoteName,
     pub id: VolumeId,
-    /// `<profiles>/<profile>.config`, which a laid-out cache includes.
-    pub include: PathBuf,
+    /// What a laid-out cache includes, in order: on the chart's git server
+    /// the volume's own settings, then `<profiles>/<profile>.config`.
+    pub includes: Vec<PathBuf>,
     /// The profile's `exclude` and `attributes`, when it has them: the
     /// rules a laid-out cache is written with.
     pub exclude: Option<PathBuf>,
@@ -343,7 +355,7 @@ pub struct HomeHost {
 }
 
 /// `host_spec` for a remote-backed volume: the same arguments and `--home
-/// <remote> --volume-id <id> --include <profile>.config`, the profile's
+/// <remote> --volume-id <id>`, an `--include` for each of its includes, the profile's
 /// `--exclude` and `--attributes` it has, then `--staged-for
 /// <namespace>/<pod>/<uid>` (each part empty when the CO sent none) or
 /// `--leaving`.
@@ -360,9 +372,11 @@ pub fn home_host_spec(
         os(home.home.as_str()),
         os("--volume-id"),
         os(home.id.0.hyphenated().to_string()),
-        os("--include"),
-        home.include.clone().into_os_string(),
     ]);
+    for include in &home.includes {
+        spec.args
+            .extend([os("--include"), include.clone().into_os_string()]);
+    }
     for (flag, file) in [
         ("--exclude", &home.exclude),
         ("--attributes", &home.attributes),
@@ -463,7 +477,7 @@ mod tests {
             home: None,
         };
         let home = RemoteName::parse("server").unwrap();
-        let init = home_init_spec(&layout(), "pvc-1", &params, &home, &plugin());
+        let init = home_init_spec(&layout(), "pvc-1", &params, &home, &plugin(), None);
         let id = home_volume_uuid("pvc-1");
         assert!(strings(&init).join(" ").ends_with(&format!(
             "--node n1 --home server --volume-id {}",
@@ -477,7 +491,7 @@ mod tests {
         let mut host = HomeHost {
             home,
             id: VolumeId(uuid::Uuid::from_u128(1)),
-            include: "/p/example.config".into(),
+            includes: vec!["/p/example.config".into()],
             exclude: None,
             attributes: Some("/p/example.attributes".into()),
             start: HomeHostStart::StagedFor(PodContext {
@@ -501,6 +515,37 @@ mod tests {
         host.start = HomeHostStart::Leaving;
         let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host);
         assert_eq!(strings(&spec).last().map(String::as_str), Some("--leaving"));
+        // On the chart's git server the volume's own settings come first,
+        // so the profile's keys win.
+        host.includes.insert(0, "/n/homes/pvc-1.config".into());
+        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host);
+        assert!(
+            strings(&spec)
+                .join(" ")
+                .contains("--include /n/homes/pvc-1.config --include /p/example.config"),
+            "{:?}",
+            strings(&spec)
+        );
+        let init = home_init_spec(
+            &layout(),
+            "pvc-1",
+            &params,
+            &home_name(),
+            &plugin(),
+            Some(Path::new("/s/home.config")),
+        );
+        let args = strings(&init).join(" ");
+        let first = args
+            .find("--include /s/home.config")
+            .expect("first include");
+        let profile = args
+            .find("--include /p/example.config")
+            .expect("profile include");
+        assert!(first < profile, "{args}");
+    }
+
+    fn home_name() -> RemoteName {
+        RemoteName::parse("agentfs-server").unwrap()
     }
 
     #[test]

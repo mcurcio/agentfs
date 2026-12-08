@@ -416,6 +416,7 @@ impl Node {
                     profile: "p".into(),
                     home: RemoteName::parse("server").unwrap(),
                     id: HOME_ID.parse().unwrap(),
+                    install: None,
                 },
             },
         )
@@ -1379,7 +1380,11 @@ async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
         home: None,
     };
     let home = RemoteName::parse("server").unwrap();
-    let id = n.sup.create_on_home("v", &params, &home).await.unwrap();
+    let id = n
+        .sup
+        .create_on_home("v", &params, &home, None)
+        .await
+        .unwrap();
     assert_eq!(id, HOME_ID.parse::<VolumeId>().unwrap());
     let spec = n.spec(0);
     assert_eq!(arg_after(&spec, "--home").as_deref(), Some("server"));

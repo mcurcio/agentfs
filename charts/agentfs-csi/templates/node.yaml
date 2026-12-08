@@ -5,6 +5,7 @@
 # volume in use; NodePublish opens a view on it at the kubelet's target.
 {{- $kubelet := .Values.kubeletDir }}
 {{- $pluginDir := printf "%s/plugins/%s" $kubelet (include "agentfs-csi.driverName" .) }}
+{{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -31,8 +32,10 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: agentfs-csi-node
-      # Only csi-provisioner talks to the API server: the token is mounted
-      # into it alone (the `api-token` volume), never into agentfs-csi.
+      # The token (the `api-token` volume) is mounted into csi-provisioner,
+      # and into agentfs-csi only when it reaches the chart's git server
+      # (homeServer), to create each volume's login Secret: create only,
+      # `agentfs-home-*` only (home-admission.yaml).
       automountServiceAccountToken: false
       {{- with .Values.node.priorityClassName }}
       priorityClassName: {{ . }}
@@ -67,6 +70,10 @@ spec:
             - --base-path={{ .Values.basePath.path }}
             - --node-state={{ .Values.node.stateDir }}
             - --profiles-dir=/etc/agentfs-csi/profiles
+            {{- with $homeServer }}
+            - --server-url={{ . }}
+            - --server-ca=/etc/agentfs-csi/server-ca/ca.crt
+            {{- end }}
             {{- with .Values.node.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -105,6 +112,10 @@ spec:
             - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
             - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
+            {{- if $homeServer }}
+            - { name: server-ca, mountPath: /etc/agentfs-csi/server-ca, readOnly: true }
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            {{- end }}
         - name: csi-provisioner
           {{- include "agentfs-csi.sidecarImage" .Values.sidecars.provisioner | nindent 10 }}
           args:
@@ -178,19 +189,15 @@ spec:
           hostPath: { path: /dev/fuse, type: CharDevice }
         - name: profiles
           configMap: { name: agentfs-csi-profiles }
-        {{- if .Values.server.enabled }}
-        # The credentials, and the chart's git server's `token` as key
-        # agentfs-server (server.yaml).
-        - name: credentials
-          projected:
-            defaultMode: 0400
-            sources:
-              - secret: { name: {{ include "agentfs-csi.credentialsSecret" . }} }
-              - secret:
-                  name: {{ include "agentfs-csi.serverSecret" . }}
-                  items: [{ key: token, path: agentfs-server }]
-        {{- else }}
         - name: credentials
           secret: { secretName: {{ include "agentfs-csi.credentialsSecret" . }}, defaultMode: 0400 }
+        {{- if $homeServer }}
+        # The git server's CA (homeServer.caConfigMap), optional: until it
+        # exists, server-homed calls are UNAVAILABLE and nothing else waits.
+        - name: server-ca
+          configMap:
+            name: {{ .Values.homeServer.caConfigMap }}
+            optional: true
+            items: [{ key: ca.crt, path: ca.crt }]
         {{- end }}
         {{- include "agentfs-csi.apiTokenVolume" . | nindent 8 }}

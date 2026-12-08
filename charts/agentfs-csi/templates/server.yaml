@@ -1,38 +1,96 @@
 {{- /*
-The chart's minimal git server (server.enabled; "The
-server", docs/helm.md "The git server"): one pod of the
-examples/docker/git-server image, its repositories on a claim of any
-StorageClass, behind the Service agentfs-git-server. Its credentials are
-wired once: one Secret holds `htpasswd` (read by the server) and `token`
-(mounted into the node plugin as credentials key agentfs-server,
-node.yaml). Ref deletions over the network are refused
-(receive.denyDeletes). No per-volume keys or hooks.
+The chart's git server (server.enabled; docs/helm.md "The git server"):
+the home of remote-backed volumes whose class says `homeRemote:
+agentfs-server`. One pod on a claim of any StorageClass, behind the Service
+agentfs-git-server, HTTPS only, with three containers:
+
+- setup (init, agentfs-csi server-setup): the pod's only Kubernetes token.
+  It makes the server's key and, by default, its certificate on the claim,
+  and publishes the CA in the ConfigMap agentfs-git-server-ca and this
+  install's login in the Secret agentfs-git-server-install. Nothing is made
+  by Helm's lookup, so a GitOps render is stable;
+- git-server (the examples/docker/git-server image, `serve-homes`): nginx
+  with TLS in front of git http-backend, each repository
+  <install>/<volume>.git checked against its own login file, and an update
+  hook keeping it to its volume's refs;
+- admin (agentfs-csi server-admin serve): makes each repository and its
+  login, on a Unix socket only nginx reaches. It holds no token, and nginx
+  cannot read its key.
 */}}
 {{- if .Values.server.enabled }}
 {{- $name := "agentfs-git-server" }}
-{{- $secret := include "agentfs-csi.serverSecret" . }}
-{{- if not .Values.server.credentials.existingSecret }}
-{{- /* A random password, kept across upgrades: the Secret as it is. */}}
-{{- $old := lookup "v1" "Secret" .Release.Namespace $secret }}
+{{- $tlsSecret := include "agentfs-csi.serverTlsSecret" . }}
+{{- $names := include "agentfs-csi.serverNames" . | fromJsonArray }}
 apiVersion: v1
-kind: Secret
+kind: ServiceAccount
 metadata:
-  name: {{ $secret }}
+  name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: {{ $name }}
     {{- include "agentfs-csi.labels" . | nindent 4 }}
-type: Opaque
-data:
-  {{- if and $old $old.data $old.data.htpasswd $old.data.token }}
-  htpasswd: {{ $old.data.htpasswd }}
-  token: {{ $old.data.token }}
-  {{- else }}
-  {{- $password := randAlphaNum 32 }}
-  htpasswd: {{ printf "%s\n" (htpasswd "agentfs" $password) | b64enc }}
-  token: {{ printf "username=agentfs\npassword=%s\n" $password | b64enc }}
-  {{- end }}
+automountServiceAccountToken: false
 ---
+# The setup's rights: create the CA's ConfigMap and the install's Secret,
+# and read and update those two only. agentfs-git-server-writes (in
+# home-admission.yaml) refuses a create of any other name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [agentfs-git-server-ca]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [agentfs-git-server-install]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ $name }}
+  apiGroup: rbac.authorization.k8s.io
+---
+{{- with .Values.server.tls.certManager.issuerRef }}
+{{- if not $.Values.server.tls.existingSecret }}
+# The server's certificate from cert-manager (server.tls.certManager): the
+# nodes trust the ConfigMap homeServer.caConfigMap, which the operator or
+# trust-manager keeps.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" $ | nindent 4 }}
+spec:
+  secretName: agentfs-git-server-tls
+  dnsNames:
+    {{- toYaml $names | nindent 4 }}
+  usages: [server auth, digital signature]
+  issuerRef:
+    {{- toYaml . | nindent 4 }}
+---
+{{- end }}
 {{- end }}
 apiVersion: v1
 kind: Service
@@ -46,7 +104,7 @@ spec:
   selector:
     app.kubernetes.io/name: {{ $name }}
   ports:
-    - { name: http, port: {{ .Values.server.service.port }}, targetPort: http }
+    - { name: https, port: {{ .Values.server.service.port }}, targetPort: https }
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -72,13 +130,16 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
+      serviceAccountName: {{ $name }}
+      # The token is projected into the setup alone (the `api-token` volume).
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 10
-      # www-data, as the image's root mode runs it, so a repository moved
-      # between the two keeps its owner.
+      # Group www-data (33) on the claim: nginx and git http-backend run as
+      # www-data, the setup and the admin service as their own user in that
+      # group, so the repositories and login files are shared and the key
+      # is not.
       securityContext:
         runAsNonRoot: true
-        runAsUser: 33
         runAsGroup: 33
         fsGroup: 33
         fsGroupChangePolicy: OnRootMismatch
@@ -100,32 +161,44 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
-        # Creates /srv/git/history.git once; an existing one is kept.
-        - name: init
-          {{- include "agentfs-csi.serverImage" . | nindent 10 }}
-          args: [init]
+        - name: setup
+          {{- include "agentfs-csi.agentfsImage" . | nindent 10 }}
+          command: [agentfs-csi]
+          args:
+            - server-setup
+            - --root=/srv/git
+            - --install={{ .Values.server.install }}
+            - --tls={{ if $tlsSecret }}external{{ else }}generated{{ end }}
+            {{- range $names }}
+            - --name={{ . }}
+            {{- end }}
           env:
-            # A home's refs are deleted only on the server.
-            - { name: GIT_SERVER_DENY_DELETES, value: "true" }
+            - name: AGENTFS_CSI_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
           {{- include "agentfs-csi.serverSecurityContext" . | nindent 10 }}
+            runAsUser: 65532
           volumeMounts:
             - { name: repos, mountPath: /srv/git }
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       containers:
         - name: git-server
           {{- include "agentfs-csi.serverImage" . | nindent 10 }}
-          args: [serve]
+          args: [serve-homes]
           env:
-            - name: GIT_SERVER_HTPASSWD
-              value: /etc/git-server/credentials/htpasswd
+            - name: GIT_SERVER_TLS_DIR
+              value: {{ if $tlsSecret }}/etc/git-server/tls{{ else }}/srv/git/tls{{ end }}
+            - name: GIT_SERVER_TLS_WATCH
+              value: {{ if $tlsSecret }}"true"{{ else }}"false"{{ end }}
           ports:
-            - { name: http, containerPort: 8080 }
+            - { name: https, containerPort: 8443 }
           readinessProbe:
-            tcpSocket: { port: http }
+            tcpSocket: { port: https }
             periodSeconds: 5
           livenessProbe:
-            tcpSocket: { port: http }
+            tcpSocket: { port: https }
             periodSeconds: 20
           {{- include "agentfs-csi.serverSecurityContext" . | nindent 10 }}
+            runAsUser: 33
           {{- with .Values.server.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -133,15 +206,39 @@ spec:
           volumeMounts:
             - { name: repos, mountPath: /srv/git }
             - { name: run, mountPath: /run/git-server }
-            - { name: credentials, mountPath: /etc/git-server/credentials, readOnly: true }
+            - { name: admin-socket, mountPath: /run/git-server/admin }
+            {{- if $tlsSecret }}
+            - { name: tls, mountPath: /etc/git-server/tls, readOnly: true }
+            {{- end }}
+        - name: admin
+          {{- include "agentfs-csi.agentfsImage" . | nindent 10 }}
+          command: [agentfs-csi]
+          args:
+            - server-admin
+            - --root=/srv/git
+            - serve
+            - --socket=/run/git-server/admin/admin.sock
+          readinessProbe:
+            exec: { command: [test, -S, /run/git-server/admin/admin.sock] }
+            periodSeconds: 5
+          {{- include "agentfs-csi.serverSecurityContext" . | nindent 10 }}
+            runAsUser: 65532
+          volumeMounts:
+            - { name: repos, mountPath: /srv/git }
+            - { name: admin-socket, mountPath: /run/git-server/admin }
       volumes:
         - name: run
           emptyDir: {}
-        - name: credentials
+        - name: admin-socket
+          emptyDir: {}
+        {{- if $tlsSecret }}
+        - name: tls
           secret:
-            secretName: {{ $secret }}
-            items: [{ key: htpasswd, path: htpasswd }]
+            secretName: {{ $tlsSecret }}
+            items: [{ key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key }]
             defaultMode: 0440
+        {{- end }}
+        {{- include "agentfs-csi.apiTokenVolume" . | nindent 8 }}
   volumeClaimTemplates:
     - metadata:
         name: repos

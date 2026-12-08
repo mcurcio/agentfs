@@ -418,6 +418,15 @@ impl Mirrors {
                 mirrors.specs.push(spec);
                 continue;
             }
+            if spec.files.ca_info.is_some() {
+                // libgit2 reads no CA file of a remote: only a home (the
+                // `git` program) does (docs/remotes.md "Homes").
+                eprintln!(
+                    "tree CAInfoIgnored: {}: agentfsCAInfo is read only by a home; this \
+                     mirror checks the server's certificate against the system's",
+                    spec.name
+                );
+            }
             // An invariant: `OperatorSettings::remotes` mirrors only specs
             // the transport's `check` admitted, and `bind` refuses nothing
             // else.

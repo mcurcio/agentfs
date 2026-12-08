@@ -187,16 +187,21 @@ committed), and drop the `git-server` service. The keys of each kind of
 remote are in
 [configuration.md](configuration.md#ssh-remotes).
 
-The same image is the CSI chart's git server ([helm.md](helm.md#the-git-server)),
-published as `ghcr.io/mcurcio/agentfs-git-server`. Its entrypoint takes
-`init` (create `/srv/git/history.git` if it is missing, then exit),
+The same image, published as `ghcr.io/mcurcio/agentfs-git-server`, is the
+CSI chart's git server ([helm.md](helm.md#the-git-server)). Its entrypoint
+takes `init` (create `/srv/git/history.git` if it is missing, then exit),
 `serve`, or nothing (both, as here). Started as root, as here, it runs
 nginx's workers and `git http-backend` as `www-data`; started as another
-user, as the chart does, it can have a read-only root filesystem, and
-needs `/srv/git` and `/run/git-server` writable. `GIT_SERVER_HTPASSWD`
-names an htpasswd file to use instead of `/run/secrets/origin`,
-`GIT_REPO` another repository name, and `GIT_SERVER_DENY_DELETES=true`
-(the chart's) refuses every ref deletion over the network.
+user it can have a read-only root filesystem, and needs `/srv/git` and
+`/run/git-server` writable. `GIT_SERVER_HTPASSWD` names an htpasswd file to
+use instead of `/run/secrets/origin`, `GIT_REPO` another repository name,
+and `GIT_SERVER_DENY_DELETES=true` refuses every ref deletion over the
+network. The chart runs a fourth mode, `serve-homes`, never as root: HTTPS
+on port 8443 with the certificate in `GIT_SERVER_TLS_DIR` (reloaded on a
+change when `GIT_SERVER_TLS_WATCH=true`), a repository per volume under
+`/srv/git/repos`, each taking only its own login from
+`/srv/git/logins/<install>/<volume>`, and the admin socket of `agentfs-csi
+server-admin`.
 
 **Settings:** `VOLUME`, `AGENTFS_IMAGE`, `WORKLOAD_IMAGE` and
 `WORKLOAD_USER` are read from the environment or an `.env` file.

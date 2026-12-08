@@ -17,7 +17,11 @@
 //!   old pod's leaving;
 //! - the node plugin ([`node`], [`supervisor`]) runs one `agentfs host` per
 //!   volume ([`launcher`]), drives it over its standard input
-//!   ([`host_client`]), and opens each pod's view at the kubelet's target.
+//!   ([`host_client`]), and opens each pod's view at the kubelet's target;
+//! - on the chart's git server ([`server_home`]), each remote-backed volume
+//!   has a repository and a login of its own: the server's admin service
+//!   ([`server_admin`]) and setup ([`server_setup`]) run in its pod, and
+//!   CreateVolume stores each login in a Secret ([`kube`]).
 
 /// The CSI driver name (CSIDriver object, StorageClass provisioner).
 pub const DRIVER_NAME: &str = "agentfs.mcurcio.github.io";
@@ -33,9 +37,13 @@ pub mod attach;
 pub mod controller;
 pub mod host_client;
 pub mod identity;
+pub mod kube;
 pub mod launcher;
 pub mod mounter;
 pub mod node;
 pub mod server;
+pub mod server_admin;
+pub mod server_home;
+pub mod server_setup;
 pub mod supervisor;
 pub mod volume;

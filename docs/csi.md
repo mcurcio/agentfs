@@ -238,11 +238,12 @@ pushes. A pod's view never holds them: a host refuses to open a view at a
 target that is, or holds, a mirrored remote's credential file.
 
 **The chart's git server.** With `server.enabled=true`, the chart runs a
-minimal git server in its namespace and mounts its password into the node
-plugin as the key `agentfs-server` ([helm.md](helm.md#the-git-server)). A
-profile may name it as a remote; each volume's host then pushes to it and
-logs `not built: remote.server.url (alarms): ...`: its failures are stderr
-lines, not yet alarms.
+minimal git server in its namespace, over HTTPS, the home of the
+remote-backed volumes of every class with `homeRemote: agentfs-server`
+([helm.md](helm.md#the-git-server), §15). Each volume has a repository and a
+login of its own there. `homeServer.url` names another install's server
+instead. A profile does not name the server: `agentfs-server` is the
+driver's reserved remote name, refused as a profile's remote or patch remote.
 
 ## 5. Parameters
 
@@ -254,7 +255,16 @@ A StorageClass's `parameters`:
 | `volumeName` | the agentfs volume name (the views' mount source, the volume in every commit's trailers), a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}` | `{pvcNamespace}.{pvcName}.{pvName}` (the provisioner runs with `--extra-create-metadata`), else the PV name |
 | `onDelete` | `retain` only: DeleteVolume keeps the volume's directory. `delete` is refused: `onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, because no remote is sure to hold all of its history` | `retain` |
 | `fork` | `"true"` makes a fork class (§14) | `"false"` |
-| `homeRemote` | a remote of the profile, the volume's home: a remote-backed class (§15) | none: a node-homed volume |
+| `homeRemote` | a remote of the profile, the volume's home: a remote-backed class (§15); `agentfs-server` is the chart's git server (§15, "The chart's git server") | none: a node-homed volume |
+
+A class with `homeRemote: agentfs-server` also carries four secret
+parameters, which the chart adds and an admission policy requires exactly:
+`csi.storage.k8s.io/provisioner-secret-name: agentfs-git-server-install`
+(the install login, for CreateVolume and DeleteVolume),
+`csi.storage.k8s.io/node-publish-secret-name: agentfs-home-${pv.name}` (the
+volume's own login, for NodePublish), each with its `-namespace` the
+driver's. csi-provisioner takes them out before the driver sees the
+parameters.
 
 Refused as not built, each with `InvalidArgument` naming it:
 
@@ -507,8 +517,9 @@ plugin pod after the upgrade, before creating remote-backed volumes.
 
 ## 10. Security
 
-**RBAC inventory** (`deploy/csi/rbac.yaml`). Nothing reads Secrets, pods or
-snapshots through the API.
+**RBAC inventory** (`deploy/csi/rbac.yaml`). Nothing reads pods or
+snapshots through the API, and Secrets only as below for the chart's git
+server.
 
 | Subject | Role | Resources | Verbs | Why |
 |---|---|---|---|---|
@@ -525,9 +536,17 @@ snapshots through the API.
 | | Role `agentfs-csi-attacher` (driver namespace) | leases | get, watch, list, delete, update, create | leader election |
 | | | events | create, patch | report the leader election |
 
+With the chart's git server as a home (`homeServer`), the node plugin's
+`agentfs-csi` also gets Role `agentfs-csi-home` in the driver namespace:
+`create` on secrets, to write each new volume's login, and `get` on the one
+Secret `agentfs-git-server-install`. The server's own account has Role
+`agentfs-git-server`: `create`, `get` and `update` on its CA ConfigMap and
+install Secret, used only by its `setup` init container.
+
 The node plugin pod sets `automountServiceAccountToken: false` and mounts a
-projected token only into csi-provisioner; the controller pod does the same
-for csi-attacher. No `agentfs-csi` container ever holds a token. The
+projected token only into csi-provisioner, and into `agentfs-csi` when
+`homeServer` is set; the controller pod does the same for csi-attacher.
+Otherwise no `agentfs-csi` container holds a token. The
 attacher's account is not the node plugin's: it patches PVs of every node,
 which the admission policy below refuses the node plugin's account. RBAC
 lets it patch PVs of any driver but never create or delete one; the
@@ -559,15 +578,33 @@ claim: a node's own records win over a remote-backed handle or context
 **The chart's git server as a home.** "History is never rewritten" rests on
 each agentfs host's own checks on a home: every value it pushes must be on
 the line's history (the fast-forward judge), and every push is leased at
-what the host last read. The server enforces only `receive.denyDeletes`; it
-cannot set `receive.denyNonFastForwards`, because `holder` and `line` move
-by leased updates that are not fast-forwards. Every node, and every agentfs
-install pointed at it, shares the one `agentfs` user of its `htpasswd`,
-over plain HTTP inside the cluster, and the chart ships no NetworkPolicy.
-So anyone who holds that credential, or reaches the Service from a pod that
-can read it, can rewrite or replace any volume's refs. Keep the Secret to
-the driver's namespace, and add a NetworkPolicy that admits only the node
-plugin's pods to the server if other workloads share the cluster.
+what the host last read. The server adds its own, for anyone who holds a
+login:
+
+| Who | Holds | Can |
+|---|---|---|
+| a volume's host | the volume's login, from `agentfs-home-<pv>`, in a file under the node state (0600) | fetch and push its one repository, `<install>/<volume>.git` |
+| the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and never stored | create a repository of its install, and take the login of one that holds no ref yet; never fetch or push |
+| the server's `setup` | the pod's token | create or update the CA ConfigMap and the install Secret, nothing else (admission policy `agentfs-git-server-writes`) |
+| the server's `admin` | the admin key, which derives every login | answer the install login on a unix socket |
+
+Each repository's update hook takes only refs under its volume's prefix,
+moves `root` and `rows/*` only forward, refuses `inbox/*`, and `receive.denyDeletes`
+refuses every deletion; `holder`, `line` and the saves under `fenced/` move
+as their writers lease them. A volume's login reaches no other repository: a
+leaked login exposes one volume. A born repository's login never crosses the
+network: the install login gets it only while the repository holds no ref.
+Logins are HMAC-SHA256 of the repository's name, the volume's id and a
+generation under the admin key, so a recreated repository or a rotated
+login gets a new one. The nodes check the server's certificate against the
+CA ConfigMap; the server does not answer plain HTTP. Admission policies hold
+what RBAC cannot scope: `agentfs-home-class` (a class on the server names
+the two logins exactly), `agentfs-home-secrets` (the node plugin creates only
+an Opaque `agentfs-home-<pv>` naming its repository), and the PV rule in
+`agentfs-provisioner` (such a PV's `nodePublishSecretRef` is
+`agentfs-home-<pv>` of its own name). The chart ships no NetworkPolicy: the
+logins are the boundary. Keep the driver's namespace to cluster
+administrators, since its Secrets hold every login.
 
 **Pod Security inventory.**
 
@@ -867,12 +904,47 @@ on any node running agentfs, and a drain moves it. `deploy/csi/example/home-stor
 
 **The home.** Any remote whose `git receive-pack` advertises `atomic`, which
 git does unless `receive.advertiseAtomic` is false; the chart's git server
-qualifies (`ci/e2e-chart-server.sh` homes a volume on it). SSH homes are refused. Two refs coordinate the nodes: `holder` names the
+qualifies (below). SSH homes are refused. Two refs coordinate the nodes: `holder` names the
 pod that holds the volume's line, and `line` is the line itself. Each push
 of the holder is one atomic push of the carried refs that changed and a new
 `line`, leased at the line it last landed ([remotes](remotes.md#homes)); the
-profile's other remotes stay mirrors. The chart's git server sets
-`receive.denyDeletes`, so a ref on it is deleted only on the server.
+profile's other remotes stay mirrors.
+
+**The chart's git server.** A class with `homeRemote: agentfs-server` homes
+each volume in a repository of its own, `<install>/<volume>.git`, on the
+server `homeServer` names (the chart's own by default), with a login of its
+own ([helm](helm.md#the-git-server)). Its PV name must hold a UUID, which
+csi-provisioner's names (`pvc-<uid>`) do; another is refused
+(`InvalidArgument`), since the name decides the volume's id. CreateVolume:
+
+1. reads the install login from `agentfs-git-server-install`, whose username
+   is the install's name;
+2. asks the server to ensure the repository (`/admin/v1/ensure`, over HTTPS
+   with the install login): a new one is made empty, with the volume's id,
+   and its login answered;
+3. writes the login into the Secret `agentfs-home-<pv>`, before any push;
+4. runs `agentfs init --home agentfs-server` with that login, as for any
+   home.
+
+A retry finds the repository still empty and gets the same login. A
+repository already born is adopted only if its root names the same id, with
+nothing written. One whose id is another volume's is refused
+(`FailedPrecondition`), as are a wrong or old install login and a path of
+another install. An unreachable server is `Unavailable`. At NodePublish the
+kubelet hands the driver the volume's Secret: the driver refuses one whose
+username is not `<install>/<volume>` of the PV's context, stores it under
+the node state (0600), and names it, with the server's URL and CA, in a
+settings file each host of the volume includes before the profile. That file
+sets `agentfs.patchRemote = none`: no producer holds a volume's login, so a
+volume homed on the server takes patches only if its profile names another
+remote as the patch remote.
+
+Deleting a claim keeps the repository, its login file and its Secret.
+**A recreated claim** gets a new PV, so a new volume: it never reaches the
+old history by itself. To attach a kept volume, follow
+[home-server.md](runbooks/home-server.md#attaching-a-kept-volume). Two
+installs may share one server: each names its repositories under its own
+install, and one's login reaches nothing of the other's.
 
 **Create.** CreateVolume runs `agentfs init --home <remote>` in a scratch
 state area under the node state, which it removes after: the volume's Root
@@ -1037,9 +1109,13 @@ only values the home's line held ([remotes](remotes.md#homes)), so none
 holds a tail the line lacks; a mirror that only lagged catches up from the
 new cache, which holds the whole history. Read and
 recover the saves with [runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail).
+The driver does not hold a dead node's volume for an operator: the tail is
+lost to the line either way, so the claim moves once Kubernetes frees it
+(the owner, 2026-12-08, in [OWNER-GUIDANCE.md](../OWNER-GUIDANCE.md)).
 
 **Deleting a claim** removes nothing: the volume stays on its home, under
-its prefix. Every node's provisioner may call DeleteVolume for a PV whose
+its prefix (on the chart's git server, its repository, login and Secret
+stay too: [home-server.md](runbooks/home-server.md#removing-a-kept-volume)). Every node's provisioner may call DeleteVolume for a PV whose
 node affinity names only the plugin's key, which every plugin node carries,
 and every node answers OK, logs `kept volume <id> on
 <remote>: ...` and removes nothing; only a node where the claim is still
@@ -1072,7 +1148,8 @@ The chart's git server, as a home, needs network storage: never node-local
 and never an agentfs volume, so that a drain of its node reschedules it and
 the stops waiting on it settle once it serves again. A volume's patch
 inbox is fetched again from its patch remote at each start: name the home
-as the patch remote, so the queue follows the volume.
+as the patch remote, so the queue follows the volume, except on the chart's
+git server, which queues no patches (above): name another remote there.
 
 **Costs.** The home's push runs the `git` program and the mirrors' run
 libgit2: libgit2 never asks for the `atomic` capability

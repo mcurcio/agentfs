@@ -83,7 +83,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -107,8 +107,10 @@ use crate::launcher::{
 };
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
-use crate::params::VolumeParams;
+use crate::params::{HomeKind, VolumeParams, kind_of};
 use crate::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
+use crate::server_admin::write_atomic;
+use crate::server_home::{Login, ServerConfig, ServerRepository, home_settings, refuse_reserved};
 use crate::volume;
 
 /// Restart delays: `initial`, doubling up to `max`, back to `initial`
@@ -147,6 +149,9 @@ pub struct NodeConfig {
     /// The plugin pod's own identity, given to its children.
     pub plugin: PluginIdentity,
     pub backoff: Backoff,
+    /// The chart's git server, when this node plugin reaches one
+    /// (`--server-url`): the home of `homeRemote: agentfs-server`.
+    pub server: Option<ServerConfig>,
 }
 
 impl NodeConfig {
@@ -157,6 +162,7 @@ impl NodeConfig {
             layout,
             plugin: PluginIdentity::default(),
             backoff: Backoff::default(),
+            server: None,
         }
     }
 }
@@ -612,15 +618,20 @@ impl Supervisor {
     /// Its id, from the `home created <id>` or `home adopted <id>` line. An
     /// unreachable home, or one that does not advertise `atomic`, is
     /// `FAILED_PRECONDITION`.
+    ///
+    /// On the chart's git server (`server`: its repository and the volume's
+    /// login), the scratch area holds the login and the volume's own
+    /// settings ([`home_settings`]), included before the profile.
     pub async fn create_on_home(
         &self,
         handle: &str,
         params: &VolumeParams,
         home: &RemoteName,
+        server: Option<(&ServerRepository, &Login)>,
     ) -> Result<VolumeId, Error> {
         let _start = self.lock_start(handle).await;
         let layout = self.layout();
-        let config = volume::profile_config(layout, &params.profile)?;
+        let config = self.check_profile(&params.profile)?;
         let published = OperatorSettings::read_file(&config)
             .map_err(|e| Error::InvalidArgument(format!("reading {}: {e}", config.display())))?
             .remotes()
@@ -650,7 +661,32 @@ impl Supervisor {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
-        let spec = launcher::home_init_spec(&scratch, handle, params, home, &self.cfg.plugin);
+        let first = match server {
+            None => None,
+            Some((repo, login)) => {
+                let server = self.server()?;
+                let ca = server.ca_present().map_err(Error::Unavailable)?;
+                let login_file = dir.join("login");
+                write_atomic(&login_file, login.credentials_file().as_bytes(), 0o600)
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+                let settings = dir.join("home.config");
+                write_atomic(
+                    &settings,
+                    home_settings(&repo.url(&server.url), &login_file, ca).as_bytes(),
+                    0o600,
+                )
+                .map_err(|e| Error::Internal(e.to_string()))?;
+                Some(settings)
+            }
+        };
+        let spec = launcher::home_init_spec(
+            &scratch,
+            handle,
+            params,
+            home,
+            &self.cfg.plugin,
+            first.as_deref(),
+        );
         let spawned = self
             .launcher
             .spawn(spec)
@@ -688,6 +724,111 @@ impl Supervisor {
         };
         remove()?;
         made
+    }
+
+    /// The chart's git server this plugin reaches; `FAILED_PRECONDITION`
+    /// when it reaches none.
+    fn server(&self) -> Result<&ServerConfig, Error> {
+        self.cfg.server.as_ref().ok_or_else(|| {
+            Error::FailedPrecondition(
+                "homeRemote agentfs-server is the chart's git server, and this node plugin \
+                 reaches none: set homeServer.url, or server.enabled (docs/helm.md)"
+                    .into(),
+            )
+        })
+    }
+
+    /// A remote-backed volume's profile config, refused when it names the
+    /// chart's git server's reserved remote or makes it its patch remote
+    /// ([`refuse_reserved`]).
+    fn check_profile(&self, profile: &str) -> Result<PathBuf, Error> {
+        let config = volume::profile_config(self.layout(), profile)?;
+        let settings = OperatorSettings::read_file(&config)
+            .map_err(|e| Error::InvalidArgument(format!("reading {}: {e}", config.display())))?;
+        let remotes = settings.remotes();
+        let names = remotes
+            .mirrored
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .chain(remotes.left_out.iter().map(|l| l.remote.as_str()));
+        let patch_remote = match settings.patches() {
+            Ok(patches) => patches.remote.map(|spec| spec.name.as_str().to_owned()),
+            Err(agentfs_engine::operator_settings::SettingsError::BadValue {
+                key, value, ..
+            }) if key == "agentfs.patchRemote" => Some(value),
+            Err(_) => None,
+        };
+        refuse_reserved(profile, names, patch_remote.as_deref()).map_err(Error::InvalidArgument)?;
+        Ok(config)
+    }
+
+    /// Stores a server-homed volume's login as NodePublish brings it, in
+    /// `<node_state>/logins/<handle>` (directory 0700, file 0600): its host
+    /// pushes with it, and a leaving or restarted plugin reads it there.
+    ///
+    /// # Errors
+    ///
+    /// `INTERNAL` when it cannot be written.
+    pub fn store_login(&self, handle: &str, login: &Login) -> Result<(), Error> {
+        let layout = self.layout();
+        let dir = layout.logins_dir();
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| Error::io(format!("setting the mode of {}", dir.display()), e))?;
+        write_atomic(
+            &layout.login(handle),
+            login.credentials_file().as_bytes(),
+            0o600,
+        )
+        .map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    /// A server-homed volume's own settings, written again at each start
+    /// from this plugin's flags: the includes its host starts with.
+    fn server_includes(
+        &self,
+        volume: &str,
+        name: &agentfs_contracts::name::VolumeName,
+        install: Option<&str>,
+    ) -> Result<PathBuf, Error> {
+        let layout = self.layout();
+        let server = self.server()?;
+        let ca = server.ca_present().map_err(Error::Unavailable)?;
+        let install = install.ok_or_else(|| {
+            Error::FailedPrecondition(format!(
+                "volume {volume}'s claim record names no install: its PV's context lacks \
+                 `install`"
+            ))
+        })?;
+        let repo = ServerRepository::parse(install, name.as_str())
+            .map_err(|e| Error::FailedPrecondition(e.to_string()))?;
+        let login = layout.login(volume);
+        if !login.is_file() {
+            return Err(Error::FailedPrecondition(format!(
+                "volume {volume}'s login {} is missing: NodePublish brings it from the Secret its \
+                 PV names (nodePublishSecretRef)",
+                login.display()
+            )));
+        }
+        let settings = layout.home_settings(volume);
+        if let Some(dir) = settings.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
+        }
+        write_atomic(
+            &settings,
+            home_settings(&repo.url(&server.url), &login, ca).as_bytes(),
+            0o600,
+        )
+        .map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(settings)
     }
 
     /// The profile's rule files into the volume's state area; an absent one
@@ -858,6 +999,7 @@ impl Supervisor {
                 profile,
                 home,
                 id,
+                install,
             } = record.claim
         {
             let records = self.records_of(volume);
@@ -878,10 +1020,15 @@ impl Supervisor {
             if layout.state(volume).join("history.git").is_dir() {
                 self.install_rules(volume, &profile)?;
             }
+            let mut includes = Vec::new();
+            if kind_of(&home) == HomeKind::Server {
+                includes.push(self.server_includes(volume, &name, install.as_deref())?);
+            }
+            includes.push(self.check_profile(&profile)?);
             let host = HomeHost {
                 home,
                 id,
-                include: volume::profile_config(layout, &profile)?,
+                includes,
                 exclude: optional(layout.profile_file(&profile, "exclude")),
                 attributes: optional(layout.profile_file(&profile, "attributes")),
                 start,

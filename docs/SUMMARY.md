@@ -48,6 +48,7 @@
 - [A crashed sidecar](runbooks/crashed-sidecar.md)
 - [Upgrading the sidecar](runbooks/upgrading-the-sidecar.md)
 - [The history service is down](runbooks/history-service-down.md)
+- [The chart's git server as a home](runbooks/home-server.md)
 - [Recovering CSI volumes](runbooks/csi-recovery.md)
 - [Moving a CSI volume](runbooks/moving.md)
 - [The start branch moved](runbooks/start-branch-moved.md)

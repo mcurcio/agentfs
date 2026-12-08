@@ -1,0 +1,132 @@
+# The chart's git server as a home (docs/csi.md "Security"): what RBAC
+# cannot scope, always on, so a class or a Secret made outside the chart is
+# held to the same rules.
+#
+# - agentfs-home-class: a class with `homeRemote: agentfs-server` names the
+#   install login for CreateVolume and DeleteVolume, and each volume's own
+#   login for NodePublish, exactly (csi-provisioner strips these keys
+#   before CreateVolume, so the driver cannot check them);
+# - agentfs-home-secrets: the node plugin's account creates only an Opaque
+#   `agentfs-home-<pv>` naming its repository;
+# - agentfs-git-server-writes: the server's setup creates only the CA's
+#   ConfigMap and the install's Secret.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentfs-home-class
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["storage.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["storageclasses"]
+  matchConditions:
+    - name: a-class-on-the-chart-git-server
+      expression: >-
+        object.provisioner == '{{ include "agentfs-csi.driverName" . }}' &&
+        has(object.parameters) && 'homeRemote' in object.parameters &&
+        object.parameters['homeRemote'] == 'agentfs-server'
+  variables:
+    - name: wanted
+      expression: >-
+        {'csi.storage.k8s.io/provisioner-secret-name': 'agentfs-git-server-install',
+        'csi.storage.k8s.io/provisioner-secret-namespace': '{{ .Release.Namespace }}',
+        'csi.storage.k8s.io/node-publish-secret-name': 'agentfs-home-${pv.name}',
+        'csi.storage.k8s.io/node-publish-secret-namespace': '{{ .Release.Namespace }}'}
+  validations:
+    - expression: >-
+        variables.wanted.all(k, k in object.parameters &&
+        object.parameters[k] == variables.wanted[k])
+      message: >-
+        a class with homeRemote agentfs-server must name the install login and
+        each volume's login exactly:
+        csi.storage.k8s.io/provisioner-secret-name agentfs-git-server-install,
+        csi.storage.k8s.io/node-publish-secret-name agentfs-home-${pv.name},
+        both in namespace {{ .Release.Namespace }} (docs/csi.md)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentfs-home-class
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  policyName: agentfs-home-class
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentfs-home-secrets
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: the-node-plugins-account
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agentfs-csi-node'
+  validations:
+    - expression: >-
+        (!has(object.type) || object.type == 'Opaque') &&
+        object.metadata.name.startsWith('agentfs-home-') &&
+        has(object.metadata.annotations) &&
+        'agentfs.mcurcio.github.io/repository' in object.metadata.annotations
+      message: >-
+        the node plugin's account may only create an Opaque Secret
+        agentfs-home-<pv> annotated with its repository
+        (agentfs.mcurcio.github.io/repository)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentfs-home-secrets
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  policyName: agentfs-home-secrets
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentfs-git-server-writes
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["secrets", "configmaps"]
+  matchConditions:
+    - name: the-git-servers-account
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agentfs-git-server'
+  validations:
+    - expression: >-
+        request.resource.resource == 'secrets' && object.metadata.name == 'agentfs-git-server-install' ||
+        request.resource.resource == 'configmaps' && object.metadata.name == 'agentfs-git-server-ca'
+      message: >-
+        the git server's setup may only create the Secret
+        agentfs-git-server-install and the ConfigMap agentfs-git-server-ca
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentfs-git-server-writes
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  policyName: agentfs-git-server-writes
+  validationActions: [Deny]

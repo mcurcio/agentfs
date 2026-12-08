@@ -7,6 +7,11 @@
 //! anything is served. With `--controller-only` it runs in the controller
 //! Deployment beside external-attacher and serves only Identity and the
 //! attach step (`agentfs_csi::attach`).
+//!
+//! In the chart's git server's pod it runs as `agentfs-csi server-setup`
+//! (the pod's init step) and `agentfs-csi server-admin serve` (the admin
+//! service); the operator runs the admin's other commands there
+//! (docs/runbooks/home-server.md).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +29,8 @@ use agentfs_csi::layout::{Layout, validate_node};
 use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
 use agentfs_csi::server;
+use agentfs_csi::server_admin::{Admin, ServerRoot};
+use agentfs_csi::server_home::{InstallId, ServerConfig, ServerRepository};
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor};
 
 /// The agentfs CSI driver.
@@ -66,6 +73,94 @@ struct Cli {
     /// The plugin pod's namespace.
     #[arg(long, env = "AGENTFS_CSI_NAMESPACE", default_value = "")]
     namespace: String,
+    /// The chart's git server (`https://host:port`): the home of
+    /// `homeRemote: agentfs-server`. Empty: this plugin reaches none.
+    #[arg(long, default_value = "")]
+    server_url: String,
+    /// The chart's git server's CA (PEM), read at each use; while it is
+    /// missing, server-homed calls are UNAVAILABLE.
+    #[arg(long, default_value = "/etc/agentfs-csi/server-ca/ca.crt")]
+    server_ca: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// The chart's git server's commands, run in its pod.
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// The server's setup, its pod's init step: the key, the default
+    /// certificate and its CA's ConfigMap, and this install's login Secret.
+    ServerSetup(SetupArgs),
+    /// The server's admin service (`serve`), and the operator's commands
+    /// on its repositories and logins.
+    ServerAdmin(AdminArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct SetupArgs {
+    /// The server's claim.
+    #[arg(long, default_value = "/srv/git")]
+    root: PathBuf,
+    /// The namespace the CA's ConfigMap and the install's Secret go in.
+    #[arg(long, env = "AGENTFS_CSI_NAMESPACE")]
+    namespace: String,
+    /// This install's name on the server (a DNS label).
+    #[arg(long)]
+    install: String,
+    /// Where the server's certificate comes from: `generated` (made here,
+    /// its CA published) or `external` (a Secret the server mounts).
+    #[arg(long, value_enum, default_value = "generated")]
+    tls: agentfs_csi::server_setup::TlsSource,
+    /// A DNS name of the default certificate; repeatable.
+    #[arg(long = "name")]
+    names: Vec<String>,
+    /// The `git` program.
+    #[arg(long, default_value = "git")]
+    git: PathBuf,
+}
+
+#[derive(Debug, clap::Args)]
+struct AdminArgs {
+    /// The server's claim.
+    #[arg(long, default_value = "/srv/git")]
+    root: PathBuf,
+    /// The `git` program.
+    #[arg(long, default_value = "git")]
+    git: PathBuf,
+    #[command(subcommand)]
+    command: AdminCommand,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum AdminCommand {
+    /// Serve the admin requests on a Unix socket, for nginx.
+    Serve {
+        #[arg(long, default_value = "/run/git-server/admin/admin.sock")]
+        socket: PathBuf,
+    },
+    /// The repositories of an install, whose volume names start with
+    /// PREFIX: each one's volume id, generation and whether it holds refs.
+    List {
+        install: String,
+        #[arg(default_value = "")]
+        prefix: String,
+    },
+    /// A repository's login (`<install>/<volume>`), its login file written
+    /// again; with --rotate, a new one, the old one refused at once.
+    Login {
+        repository: String,
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// The installs: `install add <name>` adds one and prints its login.
+    #[command(subcommand)]
+    Install(InstallCommand),
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum InstallCommand {
+    /// Add an install, refused when the name is taken; prints its login.
+    Add { name: String },
 }
 
 fn main() -> ExitCode {
@@ -92,6 +187,11 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Some(Command::ServerSetup(args)) => return server_setup(args).await,
+        Some(Command::ServerAdmin(args)) => return server_admin(args).await,
+        None => {}
+    }
     let socket = server::parse_endpoint(&cli.endpoint).map_err(|e| e.to_string())?;
     if cli.controller_only {
         eprintln!(
@@ -152,6 +252,18 @@ async fn run(cli: Cli) -> Result<(), String> {
         max: cli.backoff_max,
         ..Backoff::default()
     };
+    if !cli.server_url.is_empty() {
+        if !cli.server_url.starts_with("https://") {
+            return Err(format!(
+                "--server-url {}: the chart's git server is reached over HTTPS only",
+                cli.server_url
+            ));
+        }
+        cfg.server = Some(ServerConfig {
+            url: cli.server_url.clone(),
+            ca: cli.server_ca.clone(),
+        });
+    }
     let launcher = Arc::new(AgentfsLauncher {
         bin: cli.agentfs_bin.clone(),
     });
@@ -188,6 +300,62 @@ async fn run(cli: Cli) -> Result<(), String> {
     eprintln!("stopping the hosts");
     supervisor.shutdown().await;
     result.map_err(|e| e.to_string())
+}
+
+/// `agentfs-csi server-setup`.
+async fn server_setup(args: SetupArgs) -> Result<(), String> {
+    let install = InstallId::parse(&args.install).map_err(|e| e.to_string())?;
+    let setup = agentfs_csi::server_setup::Setup {
+        root: ServerRoot(args.root),
+        namespace: args.namespace,
+        install,
+        tls: args.tls,
+        names: args.names,
+        git: args.git,
+    };
+    let kube = agentfs_csi::kube::Kube::in_cluster().map_err(|e| e.to_string())?;
+    agentfs_csi::server_setup::run(&setup, &kube)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `agentfs-csi server-admin`.
+async fn server_admin(args: AdminArgs) -> Result<(), String> {
+    let admin = Admin::open(ServerRoot(args.root), args.git).map_err(|e| e.to_string())?;
+    match args.command {
+        AdminCommand::Serve { socket } => {
+            agentfs_csi::server_admin::serve(Arc::new(admin), &socket, shutdown_signal())
+                .await
+                .map_err(|e| e.to_string())
+        }
+        AdminCommand::List { install, prefix } => {
+            let install = InstallId::parse(&install).map_err(|e| e.to_string())?;
+            for listed in admin.list(&install, &prefix).map_err(|e| e.to_string())? {
+                println!(
+                    "{}\tvolumeId={}\tgeneration={}\t{}",
+                    listed.repo,
+                    listed.volume_id.as_deref().unwrap_or("?"),
+                    listed.generation,
+                    if listed.born { "born" } else { "unborn" }
+                );
+            }
+            Ok(())
+        }
+        AdminCommand::Login { repository, rotate } => {
+            let repo = ServerRepository::from_username(&repository).map_err(|e| e.to_string())?;
+            let login = admin
+                .login(&repo, rotate, "server-admin")
+                .map_err(|e| e.to_string())?;
+            print!("{}", login.credentials_file());
+            Ok(())
+        }
+        AdminCommand::Install(InstallCommand::Add { name }) => {
+            let name = InstallId::parse(&name).map_err(|e| e.to_string())?;
+            let login = admin.install_add(&name).map_err(|e| e.to_string())?;
+            print!("{}", login.credentials_file());
+            Ok(())
+        }
+    }
 }
 
 async fn shutdown_signal() {

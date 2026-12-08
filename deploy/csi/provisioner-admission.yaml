@@ -65,6 +65,17 @@ spec:
         <pv>.home-<homeRemote>, a volumeId, and no node affinity but
         topology.agentfs.mcurcio.github.io/plugin In [true]
     - expression: >-
+        variables.pvs.all(pv, !has(pv.spec.csi.volumeAttributes) ||
+        !('homeRemote' in pv.spec.csi.volumeAttributes) ||
+        pv.spec.csi.volumeAttributes['homeRemote'] != 'agentfs-server' ||
+        has(pv.spec.csi.nodePublishSecretRef) &&
+        pv.spec.csi.nodePublishSecretRef.name == 'agentfs-home-' + pv.metadata.name &&
+        pv.spec.csi.nodePublishSecretRef.namespace == 'agentfs-csi')
+      message: >-
+        a volume on the chart's git server (homeRemote agentfs-server) must name
+        its own login: nodePublishSecretRef agentfs-home-<pv> in namespace
+        agentfs-csi
+    - expression: >-
         request.resource.resource != 'persistentvolumeclaims' ||
         (has(oldObject.metadata.annotations) &&
         ['volume.kubernetes.io/storage-provisioner', 'volume.beta.kubernetes.io/storage-provisioner'].exists(k,

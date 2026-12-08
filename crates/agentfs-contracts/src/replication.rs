@@ -797,7 +797,7 @@ pub struct RemoteSpec {
     pub proxy: Option<ProxySpec>,
 }
 
-/// Where one remote's secrets lie, each an absolute path.
+/// Where one remote's secrets and trust anchors lie, each an absolute path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialFiles {
     /// `agentfsCredentials`.
@@ -810,6 +810,10 @@ pub struct CredentialFiles {
     pub ssh_agent: Option<PathBuf>,
     /// `agentfsKnownHosts`.
     pub known_hosts: Option<PathBuf>,
+    /// `agentfsCAInfo`: the certificates an `https` home's server
+    /// certificate is checked against, in place of the system's. Read only
+    /// by a home (the `git` program, docs/remotes.md "Homes").
+    pub ca_info: Option<PathBuf>,
 }
 
 impl CredentialFiles {
@@ -822,6 +826,7 @@ impl CredentialFiles {
             ("agentfsSshKeyPassphrase", &self.ssh_key_passphrase),
             ("agentfsSshAgent", &self.ssh_agent),
             ("agentfsKnownHosts", &self.known_hosts),
+            ("agentfsCAInfo", &self.ca_info),
         ]
         .into_iter()
         .filter_map(|(key, path)| path.as_deref().map(|path| (key, path)))

@@ -2,8 +2,9 @@
 # create, change and delete only this driver's PVs pinned to its own node
 # (the node its pod-bound token names) or remote-backed volumes' PVs (a
 # handle <pv>.home-<remote>), which no node holds, and update only this driver's
-# claims. Without it one compromised node could delete any PV in the
-# cluster.
+# claims; a PV on the chart's git server names its own login Secret,
+# agentfs-home-<pv>. Without it one compromised node could delete any PV in
+# the cluster, or point a volume at another volume's login.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -66,6 +67,17 @@ spec:
         bound to a pod on that node, or a remote-backed volume's PV: a handle
         <pv>.home-<homeRemote>, a volumeId, and no node affinity but
         topology.agentfs.mcurcio.github.io/plugin In [true]
+    - expression: >-
+        variables.pvs.all(pv, !has(pv.spec.csi.volumeAttributes) ||
+        !('homeRemote' in pv.spec.csi.volumeAttributes) ||
+        pv.spec.csi.volumeAttributes['homeRemote'] != 'agentfs-server' ||
+        has(pv.spec.csi.nodePublishSecretRef) &&
+        pv.spec.csi.nodePublishSecretRef.name == 'agentfs-home-' + pv.metadata.name &&
+        pv.spec.csi.nodePublishSecretRef.namespace == '{{ .Release.Namespace }}')
+      message: >-
+        a volume on the chart's git server (homeRemote agentfs-server) must name
+        its own login: nodePublishSecretRef agentfs-home-<pv> in namespace
+        {{ .Release.Namespace }}
     - expression: >-
         request.resource.resource != 'persistentvolumeclaims' ||
         (has(oldObject.metadata.annotations) &&

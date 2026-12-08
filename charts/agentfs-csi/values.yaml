@@ -170,13 +170,34 @@ alerts:
   # ruleSelector (kube-prometheus-stack selects `release: <its release>`).
   labels: {}
 
-# The chart's minimal git server (docs/helm.md "The git server"): one pod
-# serving /git/history.git at
-# http://agentfs-git-server.<namespace>.svc:<server.service.port>, for
-# profiles to push to. A git remote, not a forge.
+# Where the node plugins reach the chart's git server as the home of
+# remote-backed volumes (docs/csi.md "Remote-backed volumes"): a class with
+# `homeRemote: agentfs-server` makes each claim's volume a repository of its
+# own there, `<install>/<volume>.git`, with a login of its own, kept in the
+# Secret `agentfs-home-<pv>` in this namespace.
+homeServer:
+  # -- The server's URL, `https://host:port`. Empty: the chart's own server
+  # (`https://agentfs-git-server.<namespace>.svc:<server.service.port>`) when
+  # server.enabled, else none. Another install's server is named here, with
+  # its install login in the Secret `agentfs-git-server-install` and its CA
+  # in the ConfigMap `homeServer.caConfigMap` (docs/runbooks/home-server.md).
+  url: ""
+  # -- The ConfigMap (key `ca.crt`) in this namespace the nodes check the
+  # server's certificate against. With the default certificate the server's
+  # setup publishes `agentfs-git-server-ca`; with `server.tls.existingSecret`
+  # or cert-manager, the operator keeps it (or trust-manager's Bundle does).
+  caConfigMap: agentfs-git-server-ca
+
+# The chart's git server (docs/helm.md "The git server"): one pod serving
+# each remote-backed volume's repository over HTTPS, with one login per
+# volume. A home, not a forge, and never a mirror.
 server:
-  # -- Run the chart's minimal git server (smart HTTP, basic auth). Off by default.
+  # -- Run the chart's git server. Off by default.
   enabled: false
+  # -- This install's name on the server: its install login's username, a
+  # DNS label unique on the server. Every repository of this install is
+  # `<install>/<volume>.git`.
+  install: local
   image:
     # -- The server's image (examples/docker/git-server).
     repository: ghcr.io/mcurcio/agentfs-git-server
@@ -190,22 +211,31 @@ server:
     # -- StorageClass of the server's claim. Empty: the cluster default. As the
     # home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI),
     # never node-local and never an agentfs class, so that a drain of its node
-    # reschedules it. As a mirror only, any class works.
+    # reschedules it.
     storageClassName: ""
     # -- The claim's size. Fixed at install: a StatefulSet's claim template
     # cannot change.
     size: 10Gi
     # -- The claim's access modes; one pod uses it.
     accessModes: [ReadWriteOnce]
-  credentials:
-    # -- An existing Secret with keys `htpasswd` (read by the server) and `token`
-    # (an agentfs credentials file, `username=` and `password=` lines,
-    # mounted for profiles at /etc/agentfs-csi/credentials/agentfs-server).
-    # Empty: the chart makes one with a random password, kept across upgrades (lookup).
+  tls:
+    # -- An existing Secret (`tls.crt`, `tls.key`) the server serves, reloaded
+    # when it changes. Empty: the default certificate, made by the server's
+    # setup and signed by a CA whose key is not kept.
     existingSecret: ""
+    certManager:
+      # -- A cert-manager issuer (`name`, `kind`, `group`) that signs the
+      # server's certificate (a `Certificate` into the Secret
+      # `agentfs-git-server-tls`). Optional: the chart never needs
+      # cert-manager. A namespaced CA Issuer is recommended; a SelfSigned one
+      # changes the trust anchor at every renewal.
+      issuerRef: {}
+    # -- More DNS names for the server's certificate, beside the Service's:
+    # the names another cluster reaches it by.
+    extraNames: []
   service:
-    # -- The Service's port.
-    port: 8080
+    # -- The Service's port (HTTPS).
+    port: 8443
   # -- The server container's resources.
   resources: {}
   # -- The server's node selector.
@@ -229,5 +259,6 @@ server:
 # approval` and `startFrom` are refused as not built (docs/csi.md). A
 # remote-backed class (`homeRemote: <remote of the profile>`) keeps each
 # volume on that remote, its home, and its claims (ReadWriteOncePod) on any
-# node.
+# node; `homeRemote: agentfs-server` keeps it on the chart's git server
+# (homeServer), and the chart adds the class's four secret parameters.
 storageClasses: []

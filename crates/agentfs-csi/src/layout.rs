@@ -89,6 +89,27 @@ impl Layout {
     pub fn profile_file(&self, profile: &str, ext: &str) -> PathBuf {
         self.profiles.join(format!("{profile}.{ext}"))
     }
+
+    /// The directory of the logins of volumes on the chart's git server
+    /// (mode 0700): never under the base path, which a view's state is in.
+    pub fn logins_dir(&self) -> PathBuf {
+        self.node_state.join("logins")
+    }
+
+    /// A volume's login on the chart's git server,
+    /// `<node_state>/logins/<handle>` (mode 0600), as NodePublish last
+    /// brought it.
+    pub fn login(&self, handle: &str) -> PathBuf {
+        self.logins_dir().join(handle)
+    }
+
+    /// The settings a volume on the chart's git server includes first,
+    /// `<node_state>/homes/<handle>.config`: its remote, login and CA.
+    pub fn home_settings(&self, handle: &str) -> PathBuf {
+        self.node_state
+            .join("homes")
+            .join(format!("{handle}.config"))
+    }
 }
 
 /// A volume handle is a directory name and an agentfs name component.
@@ -160,5 +181,7 @@ mod tests {
         assert_eq!(l.retained_json("v"), Path::new("/b/v/csi.retained.json"));
         assert_eq!(l.published("v"), Path::new("/n/published/v.json"));
         assert_eq!(l.profile_file("ci", "config"), Path::new("/p/ci.config"));
+        assert_eq!(l.login("v"), Path::new("/n/logins/v"));
+        assert_eq!(l.home_settings("v"), Path::new("/n/homes/v.config"));
     }
 }

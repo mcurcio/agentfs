@@ -51,6 +51,7 @@ pub const BUILT_KEYS: &[&str] = &[
     "agentfssshkeypassphrase",
     "agentfssshagent",
     "agentfsknownhosts",
+    "agentfscainfo",
     "proxy",
     "agentfsrootbranch",
     "http.proxy",
@@ -75,14 +76,15 @@ pub struct LeftOut {
     pub why: String,
 }
 
-/// The five credential keys of a remote, as written, in
+/// The six file keys of a remote, as written, in
 /// [`CredentialFiles::paths`] order.
-const CREDENTIAL_KEYS: [&str; 5] = [
+const CREDENTIAL_KEYS: [&str; 6] = [
     "agentfsCredentials",
     "agentfsSshKey",
     "agentfsSshKeyPassphrase",
     "agentfsSshAgent",
     "agentfsKnownHosts",
+    "agentfsCAInfo",
 ];
 
 /// What a configured key would need that tree volumes do not build yet.
@@ -522,7 +524,7 @@ fn remote_spec(
                 .map_err(|e| left_out("agentfsRootBranch", &value, e.to_string()))?,
         ),
     };
-    let mut paths: [Option<PathBuf>; 5] = Default::default();
+    let mut paths: [Option<PathBuf>; 6] = Default::default();
     for (slot, key) in paths.iter_mut().zip(CREDENTIAL_KEYS) {
         if let Some(value) = last(key) {
             let path = PathBuf::from(&value);
@@ -538,6 +540,7 @@ fn remote_spec(
         ssh_key_passphrase,
         ssh_agent,
         known_hosts,
+        ca_info,
     ] = paths;
     let proxy = agentfs_transport::proxy::for_remote(name, last("proxy").as_deref(), http_proxy)
         .map_err(|refused| LeftOut {
@@ -556,6 +559,7 @@ fn remote_spec(
             ssh_key_passphrase,
             ssh_agent,
             known_hosts,
+            ca_info,
         },
         proxy,
     };
