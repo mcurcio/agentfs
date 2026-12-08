@@ -309,9 +309,10 @@ jobs:
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
 
   # The chart's git server image (examples/docker/git-server, docs/helm.md
-  # "The git server"): built, then a push and a refused password as the
-  # chart runs it (uid 33, read-only root filesystem, htpasswd from a
-  # file). The chart on kind is f8.yml's e2e-chart-server.
+  # "The git server"): built, then a push and a refused password in its
+  # `serve` mode as a non-root user (uid 33, read-only root filesystem,
+  # htpasswd from a file). The chart's `serve-homes` on kind is f8.yml's
+  # e2e-chart-server.
   git-server:
     name: git server image
     runs-on: ubuntu-24.04

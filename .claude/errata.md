@@ -3207,3 +3207,28 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
 - **The CO's reason was never read.** `wait_reason` looked for `the start waits: `, a line no host prints; the host
   prints `tree StartWaits: <why>`. Both sides now use `StartBlocked::line` and `StartBlocked::named_in`; a redirect
   (`StartBlocked::Redirected`) and a start that lost every take (`StartBlocked::Raced`) have their own waits.
+
+## 2026-12-08, PR 54, the chart's git server as a home (q3-design.md): where the build departs from the design
+
+- **The install's name on CreateVolume comes from the install login's username**, not from a flag of the node
+  plugin. The Secret `agentfs-git-server-install` already names it (the server checks the login against that
+  user), so a `--server-install` flag would be a second source that could disagree with it. The node plugin
+  records it in the context (`install`), and NodePublish checks the volume's Secret against it.
+- **The CA reaches a home's `git` through a new remote key, `remote.<name>.agentfsCAInfo`** (contracts'
+  `CredentialFiles::ca_info`, in the per-volume settings file), passed as `http.<url>.sslCAInfo` in
+  `GIT_CONFIG_*`. The design named `sslCAInfo` only; a key of agentfs's own travels with
+  `agentfsCredentials` (refused under a view, confined as a credential) instead of a bare git key the operator
+  settings do not read. A libgit2 mirror that sets it logs `tree CAInfoIgnored`.
+- **The per-volume settings file sets `agentfs.patchRemote = none`** and is included before the profile; a
+  profile naming the reserved `agentfs-server` as a remote or patch remote is refused at CreateVolume.
+- **A born repository is adopted without running init** when its id matches (nothing written); the design's
+  table had `born` write nothing, which is kept, but the create then answers at once.
+- **The admin answers `badRequest` with 400**, and the admin service is a hyper server in `agentfs-csi
+  server-admin serve`, not a CGI.
+- **The design's test names** map as: `node::publish_uses_the_install_in_the_context` and
+  `…_writes_the_login_under_node_state_0600` are one grpc test, `publish_writes_the_login_under_node_state_0600`
+  (a Secret of another install is refused); `admin_client_reads_the_ca_per_request` is
+  `server_home::the_ca_file_is_read_at_each_request`; `server_names_match_chart_and_cel` and
+  `hook_patterns_match_prefix` are agentfs-csi integration tests, not agentfs-repo's.
+- **Not built (deferred by the design):** a producer-only login, a NetworkPolicy, an overlap window for a CA
+  rotation. `server.tls.certManager` and `existingSecret` are rendered only in CI.

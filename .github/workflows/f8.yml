@@ -6,9 +6,9 @@ name: f8
 # (`startFrom`) is refused by design until its slice lands
 # (ci/e2e-csi-move.sh, docs/runbooks/moving.md), and a deleted claim's
 # directory is kept on its node. e2e-chart-server runs the chart's own git
-# server (server.enabled, ci/e2e-chart-server.sh, docs/helm.md): the
-# server works, the volume's host pushes its prefix there, and a
-# remote-backed volume is homed on it.
+# server (server.enabled, ci/e2e-chart-server.sh, docs/helm.md) as the
+# home of remote-backed volumes: a repository and a login per volume over
+# HTTPS, refused across volumes and installs.
 # e2e-csi-fork-of-fork asserts that a fork claim of a fork claim is refused
 # by design until nested forks are built (ci/e2e-csi-fork-of-fork.sh,
 # docs/target-architecture/future/nested-forks.md). e2e-csi-home moves a
@@ -84,9 +84,9 @@ jobs:
         run: kind delete cluster --name agentfs-move || true
 
   # The CSI chart's git server (server.enabled): ci/e2e-chart-server.sh on
-  # one kind node, with charts/agentfs-csi/ci/server.yaml. The server takes
-  # the runner's push and the volume's host's push of its prefix, and is a
-  # remote-backed volume's home.
+  # one kind node, with charts/agentfs-csi/ci/server.yaml. It homes each
+  # remote-backed volume in a repository of its own, over HTTPS, with a
+  # login of its own.
   e2e-chart-server:
     name: e2e (the chart's git server)
     runs-on: ubuntu-24.04
