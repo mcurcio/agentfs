@@ -655,9 +655,14 @@ impl Supervisor {
                 ..
             }) => match wait_exit(&mut exited).await {
                 Exit::Code(0) => home_made(&launcher::recent(&recent_log)).ok_or_else(|| {
-                    Error::Internal(format!(
-                        "agentfs init of volume {handle} on {home} named no volume id:\n{}",
+                    eprintln!(
+                        "agentfs init of volume {handle} on its home {home} named no volume \
+                         id:\n{}",
                         launcher::recent(&recent_log)
+                    );
+                    Error::Internal(format!(
+                        "agentfs init of volume {handle} on its home {home} named no volume id; \
+                         the node plugin's log has the details"
                     ))
                 }),
                 exit => {
@@ -749,6 +754,24 @@ impl Supervisor {
             Err(StartError::Gone(HostGone)) => {
                 let exit = wait_exit(&mut exited).await;
                 let log = launcher::recent(&recent_log);
+                // A remote-backed host's log can name the home's URL, refs
+                // and the git server's words: it stays in this plugin's
+                // log, and the CO (the pod's events) gets only why.
+                let remote = matches!(self.is_remote(volume), Ok(true));
+                if remote && !matches!(exit, Exit::Code(75 | 69)) {
+                    eprintln!("[host {volume}] exited before it served ({exit}):\n{log}");
+                    return Err(match exit {
+                        Exit::Code(1 | 2) => Error::FailedPrecondition(format!(
+                            "the host of volume {volume} refused to start ({exit}); the node \
+                             plugin's log has the details"
+                        )),
+                        _ => Error::Unavailable(format!(
+                            "the host of volume {volume} exited before it served ({exit}); the \
+                             node plugin's log has the details"
+                        )),
+                    }
+                    .into());
+                }
                 return Err(match exit {
                     Exit::Code(75) => NotStarted {
                         error: Error::Unavailable(format!(
@@ -757,9 +780,6 @@ impl Supervisor {
                         next: Next::Lease,
                     },
                     Exit::Code(69) => {
-                        // The log names the home's URL, refs and the git
-                        // server's words: it stays in this plugin's log, and
-                        // the CO (the pod's events) gets only why.
                         eprintln!("[host {volume}] waits for its home (exit 69):\n{log}");
                         Error::Unavailable(format!(
                             "the host of volume {volume} waits for its home ({}): nothing was \

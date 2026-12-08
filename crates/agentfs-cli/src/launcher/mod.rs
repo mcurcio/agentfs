@@ -189,8 +189,9 @@ pub struct InitArgs {
     pub owner: Option<FileOwner>,
     /// Make a remote-backed volume on this remote of the included settings,
     /// its home: created here, its Root commit and rows pushed in one atomic
-    /// push, every ref expected absent; a prefix there of a volume of the
-    /// same name is adopted. Prints `home created <id>` or `home adopted
+    /// push, every ref expected absent; a prefix there whose root names this
+    /// create's volume id (`--volume-id`) is adopted, and one of another id
+    /// refused. Prints `home created <id>` or `home adopted
     /// <id>`. The state area is the caller's to remove: the home is the
     /// create's record.
     #[arg(long, value_name = "REMOTE")]

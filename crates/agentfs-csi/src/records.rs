@@ -166,7 +166,6 @@ pub fn store_published(layout: &Layout, record: &PublishedRecord) -> Result<(), 
     store(&layout.published(&record.handle), record)
 }
 
-/// Removes the published record of `handle`; a missing one is fine.
 /// Every handle on this node whose claim record is a remote-backed claim of
 /// the volume `id`, by name.
 pub fn remote_handles_of(layout: &Layout, id: VolumeId) -> Vec<String> {
@@ -191,6 +190,7 @@ pub fn remote_handles_of(layout: &Layout, id: VolumeId) -> Vec<String> {
     handles
 }
 
+/// Removes the published record of `handle`; a missing one is fine.
 pub fn remove_published(layout: &Layout, handle: &str) -> Result<(), Error> {
     let path = layout.published(handle);
     match fs::remove_file(&path) {

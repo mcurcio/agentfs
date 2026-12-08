@@ -13,8 +13,9 @@
 //!   (`ClaimKind::Fork`). A fork of a fork claim and `landing: approval`
 //!   are refused by Trees (`INVALID_ARGUMENT`).
 //! - CreateVolume of a remote-backed class (`homeRemote`) makes the volume
-//!   on its home (`agentfs init --home`, which adopts a prefix holding a
-//!   volume of the same name), keeps nothing on the node, and answers the
+//!   on its home (`agentfs init --home`, which adopts a prefix whose root
+//!   names the create's own id, `--volume-id`, and refuses another id),
+//!   keeps nothing on the node, and answers the
 //!   volume's id in the context (`volumeId`) and the plugin's topology
 //!   ([`plugin_topology`]): any node running agentfs lays it out. Its CSI volume id is `<pv>.home-<remote>` ([`home_volume_id`]),
 //!   so every node knows a remote-backed volume by its id alone. Only

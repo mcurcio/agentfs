@@ -491,6 +491,10 @@ collector to turn it on. The plugin itself exports nothing.
 (their FUSE sessions cannot be handed to another process), so the DaemonSet is
 `updateStrategy: OnDelete`: upgrade node by node, stopping the node's agentfs
 pods first ([runbook](runbooks/csi-recovery.md#upgrading-the-node-plugin)).
+A node plugin of a release before remote-backed volumes reports no
+`topology.agentfs.mcurcio.github.io/plugin` key, so its node has no such
+label and no remote-backed volume's pod is scheduled there: delete every node
+plugin pod after the upgrade, before creating remote-backed volumes.
 
 ## 10. Security
 
@@ -528,7 +532,7 @@ requests from the node plugin's account:
 | Request | Admitted only when |
 |---|---|
 | create, change or delete a PV | the PV (before and after) is this driver's (`spec.csi.driver`), the token is bound to a pod on a node (`authentication.kubernetes.io/node-name`, Kubernetes 1.30 and later), and either its node affinity pins it with `topology.agentfs.mcurcio.github.io/node In [<node>]`, where `<node>` is that node, or it is a remote-backed volume's PV, which no node holds |
-| (a remote-backed volume's PV) | its handle is `<pv>.home-<homeRemote>` with a non-empty `<pv>`, its attributes carry a non-empty `homeRemote` and a `volumeId` that is a UUID, and it has no node affinity or one that names only `topology.agentfs.mcurcio.github.io/plugin` |
+| (a remote-backed volume's PV) | its handle is `<pv>.home-<homeRemote>` with a non-empty `<pv>`, its attributes carry a non-empty `homeRemote` and a `volumeId` that is a UUID, and it has no node affinity or one whose every term is only `topology.agentfs.mcurcio.github.io/plugin In [true]` (no `matchFields`). The policy does not tie `<pv>` to the PV's own name |
 | update a claim | its `volume.kubernetes.io/storage-provisioner` (or the beta) annotation names this driver |
 
 What is left: a compromised node can still create and delete this driver's PVs
@@ -842,8 +846,11 @@ same id, finds the prefix and adopts it, once the home shows it still
 advertises `atomic`; a prefix whose root names another id is another
 volume's, and the create is refused (`FailedPrecondition`).
 It answers the volume's id in the context (`volumeId`, beside `homeRemote`)
-and the plugin's topology, so the scheduler never puts the pod on a node
-where the plugin is not registered. The PV's handle, its CSI volume id, is
+and the plugin's topology, so the scheduler puts the pod only on a node
+whose kubelet has the plugin's label: one where the plugin has registered.
+Nothing here removes that label when the plugin leaves a node (untested
+whether the kubelet does): remove it by hand from a node that no longer runs
+the plugin. The PV's handle, its CSI volume id, is
 `<pv>.home-<remote>`: every node knows a remote-backed volume from it alone,
 which DeleteVolume and a fork class's source carry. Only ReadWriteOncePod is
 accepted; an unreachable home, an SSH home and one that does not advertise

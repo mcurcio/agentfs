@@ -63,6 +63,8 @@ struct World {
     /// The next host exits with this code before its hello, as a host
     /// whose start fails does (69: its start waits for its home).
     start_exit: Option<i32>,
+    /// What a host that exits before its hello logs.
+    start_log: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -184,7 +186,7 @@ impl Launcher for Fake {
         let (ours, theirs) = tokio::net::UnixStream::pair()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (kill, mut killed) = oneshot::channel();
-        let (eof_exit, hello_v, refuse, busy) = {
+        let (eof_exit, hello_v, refuse, busy, start_log) = {
             let mut world = self.world.lock().unwrap();
             let busy = if world.busy_starts > 0 {
                 Some(75)
@@ -208,6 +210,7 @@ impl Launcher for Fake {
                 world.hello_v.unwrap_or(HOST_PROTOCOL),
                 refuse,
                 busy,
+                std::mem::take(&mut world.start_log),
             )
         };
         Self::event(&self.log, format!("spawn host {volume}"));
@@ -216,10 +219,14 @@ impl Launcher for Fake {
             // start's code.
             drop(theirs);
             exit_tx.send(Some(Exit::Code(code))).unwrap();
+            let recent_log: RecentLog = Arc::default();
+            for line in start_log {
+                push_line(&recent_log, line);
+            }
             return Ok(Spawned {
                 pid: 2,
                 exited,
-                recent_log: Arc::default(),
+                recent_log,
                 control: Some(ours),
             });
         }
@@ -1686,4 +1693,83 @@ async fn an_existing_caches_rules_are_installed_at_every_start() {
         !info.join("attributes").exists(),
         "a rules file the profile does not have is removed"
     );
+}
+
+/// A remote-backed host that exits before it served, at any code: the CO
+/// (the pod's events) is told why in a few words, and never the host's log,
+/// which can name the home's URL.
+#[tokio::test(start_paused = true)]
+async fn a_remote_backed_hosts_log_never_reaches_the_co() {
+    let url = "https://user@git.example.com/acme/home.git";
+    for code in [69, 1, 2, 3] {
+        let n = Node::new();
+        n.remote("v");
+        {
+            let mut world = n.fake.world.lock().unwrap();
+            world.start_exit = Some(code);
+            world.start_log = vec![format!(
+                "tree HomeUnfit: server: fetching {url}: fatal: something went wrong"
+            )];
+        }
+        let a = n.target("a");
+        let published = n.sup.publish(n.view("v", "v", &a)).await;
+        let Err(error) = published else {
+            panic!("exit {code}: published");
+        };
+        let message = format!("{error:?}");
+        assert!(
+            !message.contains("example.com") && !message.contains("HomeUnfit"),
+            "exit {code}: {message}"
+        );
+        assert!(
+            message.contains("node plugin's log"),
+            "exit {code}: {message}"
+        );
+    }
+}
+
+/// A remote-backed view whose open fails while its home never answers:
+/// the publish returns without waiting for the host's settling stop, which
+/// is handed to the volume's leaving; the cache goes only once the host
+/// exits 0.
+#[tokio::test(start_paused = true)]
+async fn a_failed_open_of_a_remote_backed_view_leaves_without_holding_the_publish() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    {
+        let mut world = n.fake.world.lock().unwrap();
+        world.eof_exit = None;
+        world.refuse_reopen = Some(a.clone());
+        world.refuse_first = true;
+    }
+    // The cache the host laid out.
+    fs::create_dir_all(n.layout.state("v")).unwrap();
+    let publish = spawn_publish(&n, n.view("v", "v", &a));
+    for _ in 0..100 {
+        if publish.is_finished() {
+            break;
+        }
+        settle().await;
+    }
+    assert!(
+        publish.is_finished(),
+        "the publish waits for a settling stop: {:?}",
+        n.fake.events()
+    );
+    assert!(publish.await.unwrap().is_err());
+    n.fake.until("eof host v", 1).await;
+    assert!(
+        n.layout.state("v").exists(),
+        "the cache stays while it pushes"
+    );
+    let aborted = matches!(
+        n.sup.publish(n.view("v", "v", &a)).await,
+        Err(Error::Aborted(_))
+    );
+    assert!(aborted, "a publish waits for the leaving");
+    let last = n.fake.hosts() - 1;
+    n.fake.exit(last, Exit::Code(0));
+    settle().await;
+    assert!(!n.layout.volume_dir("v").exists(), "the cache is removed");
 }

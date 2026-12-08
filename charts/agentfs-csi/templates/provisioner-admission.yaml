@@ -57,14 +57,15 @@ spec:
         size(pv.spec.csi.volumeHandle) > size('.home-' + pv.spec.csi.volumeAttributes['homeRemote']) &&
         (!has(pv.spec.nodeAffinity) || has(pv.spec.nodeAffinity.required) &&
         pv.spec.nodeAffinity.required.nodeSelectorTerms.all(t,
-        has(t.matchExpressions) && t.matchExpressions.all(e,
-        e.key == 'topology.agentfs.mcurcio.github.io/plugin'))))
+        !has(t.matchFields) && has(t.matchExpressions) && t.matchExpressions.all(e,
+        e.key == 'topology.agentfs.mcurcio.github.io/plugin' && e.operator == 'In' &&
+        e.values == ['true']))))
       message: >-
         the node plugin's account may only create, change or delete PVs pinned
         to its own node (topology.agentfs.mcurcio.github.io/node), with a token
         bound to a pod on that node, or a remote-backed volume's PV: a handle
         <pv>.home-<homeRemote>, a volumeId, and no node affinity but
-        topology.agentfs.mcurcio.github.io/plugin
+        topology.agentfs.mcurcio.github.io/plugin In [true]
     - expression: >-
         request.resource.resource != 'persistentvolumeclaims' ||
         (has(oldObject.metadata.annotations) &&

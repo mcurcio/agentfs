@@ -267,9 +267,10 @@ fn describe(outcome: &Outcome) -> String {
 /// Volume's `ensure` as `launcher` at `state` (as [`crate::init`] makes it),
 /// then the volume made on its `home`, a remote of the settings `includes`
 /// give it: its Root commit and rows pushed in one atomic push, every ref
-/// expected absent (`Home::create`). A prefix on the home whose root is a
-/// volume of the same name is adopted, its id answered and nothing sent: a
-/// retried create, on any node. The caller removes `state` after: the home
+/// expected absent (`Home::create`). A prefix on the home whose root names
+/// the create's volume id (`--volume-id`) is adopted, its id answered and
+/// nothing sent: a retried create, on any node. One of another id is
+/// refused (`CreateError::OtherVolume`). The caller removes `state` after: the home
 /// is the create's record, never the node.
 ///
 /// # Errors

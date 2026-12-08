@@ -121,7 +121,9 @@ pub fn publish(
     let context = context(handle, &req.volume_context);
     // This node's claim record names the volume's kind where it has one; a
     // context that names a volume comes next; the remote-backed mark in
-    // the handle decides only where neither does.
+    // the handle decides only where neither does. The record is read only
+    // in a node plugin's own attach (`held`): the controller Deployment
+    // holds no volume, so there the context, then the mark, decide.
     let recorded = match &held {
         Some(held) => records::load_claim(held.layout, handle)?
             .map(|record| matches!(record.claim, ClaimKind::Remote { .. })),

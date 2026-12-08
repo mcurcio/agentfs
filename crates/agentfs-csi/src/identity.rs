@@ -23,8 +23,10 @@ use crate::csi::v1::{
 pub const TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/node";
 
 /// The topology key every node plugin reports as `"true"` from
-/// NodeGetInfo, so the kubelet labels only the nodes where the plugin
-/// registered. A remote-backed volume's PV selects it: any node lays the
+/// NodeGetInfo, so the kubelet labels each node once the plugin has
+/// registered there (the label stays when the plugin leaves; a plugin of an
+/// older release reports no such key, so its node lacks it until its pod is
+/// replaced: docs/csi.md). A remote-backed volume's PV selects it: any node lays the
 /// volume out from its home, but only a node running agentfs can serve it.
 pub const PLUGIN_TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/plugin";
 

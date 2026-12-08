@@ -718,3 +718,49 @@ fn client_refusal(refusal: &ClientError) -> Reply {
     };
     refused(kind, refusal)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        host: HostArgs,
+    }
+
+    fn args() -> HostArgs {
+        Cli::try_parse_from([
+            "host",
+            "--launcher",
+            "csi",
+            "--volume",
+            "v",
+            "--home",
+            "server",
+            "--volume-id",
+            "0123abcd-0000-4000-8000-000000000001",
+            "--leaving",
+        ])
+        .unwrap()
+        .host
+    }
+
+    /// Two state areas whose names share a stem (`v.1`, `v.2`): their fetch
+    /// and settings directories never collide.
+    #[test]
+    fn siblings_of_state_areas_sharing_a_stem_are_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = args();
+        let at = PodContext::default();
+        let (one, two) = (dir.path().join("v.1"), dir.path().join("v.2"));
+        let fetched = |state: &Path| home_start(state, &args, &at).unwrap().fetched;
+        assert_eq!(fetched(&one), dir.path().join("v.1.fetch"));
+        assert_ne!(fetched(&one), fetched(&two));
+        let start = home_start(&one, &args, &at).unwrap();
+        let settings = |state: &Path| home_settings(state, &start).unwrap();
+        assert_eq!(settings(&one), dir.path().join("v.1.settings"));
+        assert_ne!(settings(&one), settings(&two));
+    }
+}

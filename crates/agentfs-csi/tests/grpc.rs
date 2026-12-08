@@ -1002,6 +1002,36 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     d.stop().await;
 }
 
+/// A remote-backed create whose `agentfs init --home` never ends (a home
+/// that never answers) holds no other controller call up: a DeleteVolume
+/// answers meanwhile.
+#[tokio::test]
+async fn a_remote_backed_create_that_hangs_holds_no_other_call() {
+    let d = Driver::start_with(Some("exec sleep 600")).await;
+    let mut r = create_req("h", &[("profile", "p"), ("homeRemote", "server")]);
+    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+    let mut c = d.controller();
+    let create = tokio::spawn(async move { c.create_volume(r).await });
+    // The create's init is running.
+    let started = Instant::now();
+    while !d.layout.node_state.exists() && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!create.is_finished(), "the create's init never ends");
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(10),
+        d.controller().delete_volume(delete_req("gone")),
+    )
+    .await;
+    assert!(
+        matches!(deleted, Ok(Ok(_))),
+        "a delete waits for the hanging create: {deleted:?}"
+    );
+    create.abort();
+    d.stop().await;
+}
+
 /// A remote-backed class whose home remote sets `agentfsRootBranch`: every
 /// volume of the class would push that one published branch on the shared
 /// home. CreateVolume refuses it, INVALID_ARGUMENT, and runs no init.
@@ -1228,6 +1258,51 @@ async fn a_remote_backed_context_over_a_node_homed_claim_is_refused() {
             .claim,
         ClaimKind::Volume { .. }
     ));
+    d.stop().await;
+}
+
+/// NodePublish with a remote-backed context of a handle whose node-homed
+/// state area is here with no claim record (a kept volume behind a static
+/// PV) is refused, and the state area is left as it was.
+#[tokio::test]
+async fn a_remote_backed_context_over_a_kept_volume_is_refused() {
+    use agentfs_contracts::ports::StateArea as _;
+    let d = Driver::start().await;
+    let handle = "v";
+    let state = d.layout.state(handle);
+    fs::create_dir_all(&state).unwrap();
+    agentfs_engine::state_area::TreeStateArea::at(&state)
+        .create(
+            &VolumeName::parse("v").unwrap(),
+            None,
+            None,
+            &agentfs_contracts::pod::PodContext::default(),
+        )
+        .unwrap();
+    let before: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let target = d.layout.base.parent().unwrap().join("pods/t/mount");
+    let mut req = node_publish_req(handle, target.to_str().unwrap());
+    req.volume_context = [
+        ("profile", "p"),
+        ("volumeName", "v"),
+        ("homeRemote", "server"),
+        ("volumeId", HOME_ID),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let err = d.node().node_publish_volume(req).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert!(err.message().contains("remote-backed"), "{err:?}");
+    assert!(records::load_claim(&d.layout, handle).unwrap().is_none());
+    let after: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "the state area is untouched");
     d.stop().await;
 }
 
