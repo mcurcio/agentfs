@@ -196,7 +196,9 @@ design was reviewed on 2026-10-12.
   the old node's kubelet has unpublished it, so a remote-backed volume's new
   pod waits (`Multi-Attach error`) until the home holds every change of the
   old one, under a plain `kubectl drain`. A node-homed volume is attached
-  only to the node its PV names. `attachRequired` is immutable: an install
+  only to the node its PV names. The node plugin's account may now read
+  VolumeAttachments, as csi-provisioner needs for a driver that attaches.
+  `attachRequired` is immutable: an install
   from before this deletes the CSIDriver object
   (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
   `kubectl apply -k deploy/csi` or `helm upgrade` (docs/csi.md,

@@ -314,7 +314,7 @@ done
 pass "the node is labelled $TOPOLOGY=$NODE_NAME"
 
 step "(c) the RBAC inventory"
-for check in "get secrets" "list secrets" "create pods" "get pods" "get volumeattachments.storage.k8s.io" "update leases.coordination.k8s.io"; do
+for check in "get secrets" "list secrets" "create pods" "get pods" "patch volumeattachments.storage.k8s.io" "update leases.coordination.k8s.io"; do
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-node $check)" "the node plugin's account cannot $check"
   # shellcheck disable=SC2086
@@ -322,6 +322,8 @@ for check in "get secrets" "list secrets" "create pods" "get pods" "get volumeat
 done
 assert_eq yes "$(can_i agentfs-csi-node create persistentvolumes)" "csi-provisioner (the node plugin's account) creates PVs"
 assert_eq yes "$(can_i agentfs-csi-node list nodes)" "and reads the nodes' topology"
+assert_eq yes "$(can_i agentfs-csi-node list volumeattachments.storage.k8s.io)" \
+  "and reads VolumeAttachments, to delete no attached volume"
 for check in "get secrets" "create pods" "get pods" "delete persistentvolumes" "create persistentvolumes" "update persistentvolumeclaims"; do
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-attacher $check)" "csi-attacher's account cannot $check"

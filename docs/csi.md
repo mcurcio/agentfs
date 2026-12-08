@@ -479,11 +479,13 @@ snapshots through the API.
 | | | storageclasses | get, list, watch | read the parameters |
 | | | events | list, watch, create, update, patch | report provisioning |
 | | | csinodes, nodes | get, list, watch | `WaitForFirstConsumer` and per-node topology |
+| | | volumeattachments | get, list, watch | wait for a volume's attachments to go before deleting it |
 | `agentfs-csi-attacher` (csi-attacher in the controller Deployment) | ClusterRole `agentfs-csi-attacher` | volumeattachments | get, list, watch, patch | mark this driver's VolumeAttachments attached or detached |
 | | | volumeattachments/status | patch | the same, on their status |
 | | | persistentvolumes | get, list, watch, patch | keep a finalizer on each attached volume's PV |
 | | | csinodes | get, list, watch | the node's CSI node id |
 | | Role `agentfs-csi-attacher` (driver namespace) | leases | get, watch, list, delete, update, create | leader election |
+| | | events | create, patch | report the leader election |
 
 The node plugin pod sets `automountServiceAccountToken: false` and mounts a
 projected token only into csi-provisioner; the controller pod does the same
