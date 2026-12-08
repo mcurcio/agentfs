@@ -275,7 +275,8 @@ alone, and holds every planned move of the volume: the old pod stays
   | `final push: <home>: failed: ... does not advertise atomic pushes; nothing was sent` (or `tree PushFailed` with that message) | The home stopped advertising `atomic` (`receive.advertiseAtomic`): a home must ([remotes](../remotes.md#homes)) |
   | `error: the home's record cannot be laid out: ...` (a start's host exits 1; the pod's `FailedMount` says the start failed) | The home's prefix holds no root, or a tip's objects are missing: compare `git ls-remote "$HOME_URL" "refs/agentfs/<volume>/v0/*"` with the volume's last known refs, and restore the prefix from a cache or backup ([divergence](divergence.md#tree-volumes)) |
   | `tree ForksLive: a fork is not dropped (fork/<n> Open): ...` | The stop pushed what it had but does not settle while a fork lives: [A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling) |
-  | `tree PushFailed: <home>: unreachable: the home did not answer within 600s; the git program was killed` | The home accepted the connection and stalled: each call to a home is killed at its deadline and retried on the schedule |
+  | `tree PushFailed: <home>: unreachable: the home sent nothing for 600s; the git program was killed` | The home accepted the connection and stalled: a call to a home that reports nothing for ten minutes is killed and retried on the schedule. A transfer that keeps moving, however slow, is never killed |
+  | `tree PushFailed: <home>: unreachable: the home redirected to another URL, ...` | The home's URL answers with a redirect (`http` to `https`, a renamed repository). A redirect is refused so the credential never reaches another host: set the remote's URL to the one it redirects to |
 
 - A pod that stays `Terminating`, its node plugin answering NodeUnpublish
   `Aborted`: `volume <id> is leaving this node: its host pushes until its

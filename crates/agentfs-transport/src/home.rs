@@ -27,13 +27,14 @@
 //! them ([`HomeBindError::SshNotBuilt`]). Its errors are classified from the
 //! program's messages. A stop refuses a push before its child starts; a
 //! started child is not killed by the stop, so a shutdown waits for it, at
-//! most until its deadline ([`PushStop::enter`] marks it updating).
+//! most until it falls silent ([`PushStop::enter`] marks it updating).
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agentfs_contracts::replication::{
@@ -91,17 +92,20 @@ pub struct HomeRemote {
     bounds: Bounds,
 }
 
-/// How long the home's `git` program may take: no byte for
-/// [`Bounds::stall`] over HTTP fails it (`http.lowSpeedTime`), and any
-/// call still running at [`Bounds::deadline`] is killed. Either is a failed
-/// attempt (`Unreachable`), which the mirror retries on its schedule.
+/// How long the home's `git` program may wait on the home: no byte for
+/// [`Bounds::stall`] over HTTP fails it (`http.lowSpeedTime`), and a call
+/// that writes nothing on its output for [`Bounds::silence`] is killed.
+/// Either is a failed attempt (`Unreachable`), which the mirror retries on
+/// its schedule. Neither limits a transfer that keeps moving: pushes and
+/// fetches run with `--progress`, so a moving transfer keeps writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     /// No byte for this long fails an HTTP transfer: libgit2's I/O timeout
     /// (`agentfs_git::SERVER_IO_TIMEOUT_MS`).
     pub stall: Duration,
-    /// Any one call of the program is killed after this long.
-    pub deadline: Duration,
+    /// A call of the program that writes no byte on its stdout or stderr
+    /// for this long is killed.
+    pub silence: Duration,
 }
 
 impl Default for Bounds {
@@ -109,7 +113,7 @@ impl Default for Bounds {
         let io = Duration::from_millis(agentfs_git::SERVER_IO_TIMEOUT_MS.unsigned_abs().into());
         Self {
             stall: io,
-            deadline: io * 2,
+            silence: io * 2,
         }
     }
 }
@@ -307,19 +311,36 @@ impl HomeRemote {
         self.bounded(cmd)
     }
 
-    /// `cmd` run to its end, killed when it outlives the home's deadline
-    /// ([`Bounds::deadline`]): a killed child is a failed attempt
-    /// (`Unreachable`), retried on the mirror's schedule.
+    /// `cmd` run to its end, killed when it writes nothing for the home's
+    /// [`Bounds::silence`]: a killed child is a failed attempt
+    /// (`Unreachable`), retried on the mirror's schedule. Its stderr comes
+    /// back without the progress lines ([`without_progress`]).
     fn bounded(&self, mut cmd: Command) -> Result<Output, RemoteError> {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
             .map_err(|e| self.local(&format!("running git: {e}")))?;
+        let started = Instant::now();
+        // When the child last wrote a byte, in milliseconds since `started`.
+        let heard = Arc::new(AtomicU64::new(0));
+        let since_start = move || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let read = |pipe: Option<Box<dyn Read + Send>>| {
+            let heard = Arc::clone(&heard);
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
                 if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut buf);
+                    loop {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                heard.store(since_start(), Ordering::Relaxed);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
+                    }
                 }
                 buf
             })
@@ -336,11 +357,12 @@ impl HomeRemote {
                 .take()
                 .map(|p| Box::new(p) as Box<dyn Read + Send>),
         );
-        let until = Instant::now() + self.bounds.deadline;
+        let silent =
+            || Duration::from_millis(since_start().saturating_sub(heard.load(Ordering::Relaxed)));
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < until => {
+                Ok(None) if silent() < self.bounds.silence => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Ok(None) => {
@@ -351,8 +373,8 @@ impl HomeRemote {
                     return Err(self.failed(
                         PushFailureKind::Unreachable,
                         &format!(
-                            "the home did not answer within {}s; the git program was killed",
-                            self.bounds.deadline.as_secs()
+                            "the home sent nothing for {}s; the git program was killed",
+                            self.bounds.silence.as_secs()
                         ),
                     ));
                 }
@@ -363,7 +385,7 @@ impl HomeRemote {
         Ok(Output {
             status,
             stdout: joined(stdout),
-            stderr: joined(stderr),
+            stderr: without_progress(&joined(stderr)),
         })
     }
 
@@ -382,6 +404,17 @@ impl HomeRemote {
     /// A failed run's error, classified from what the program said.
     fn stderr_failure(&self, out: &Output) -> RemoteError {
         let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_redirect(&stderr) {
+            return self.failed(
+                PushFailureKind::Unreachable,
+                &format!(
+                    "the home redirected to another URL, which is refused so the credential \
+                     never reaches another host; set the remote's URL to the one it redirects \
+                     to: {}",
+                    stderr.trim()
+                ),
+            );
+        }
         self.failed(classify(&stderr), &stderr)
     }
 
@@ -431,6 +464,7 @@ impl HomeRemote {
             "--atomic".into(),
             "--porcelain".into(),
             "--no-verify".into(),
+            "--progress".into(),
         ];
         for push in pushes {
             let expected = listed
@@ -451,7 +485,7 @@ impl HomeRemote {
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         // The stop never kills the child: from here a shutdown waits for it,
-        // at most until its deadline.
+        // at most until it falls silent.
         if self.stop.enter(true).is_err() {
             return Err(RemoteError::Cancelled);
         }
@@ -537,7 +571,7 @@ impl HomeRemote {
             &self.scratch,
             &[
                 "fetch",
-                "--quiet",
+                "--progress",
                 "--depth=1",
                 "--no-tags",
                 "--",
@@ -571,6 +605,50 @@ fn porcelain(stdout: &str) -> BTreeMap<String, (char, String)> {
             Some((to.to_owned(), (flag, summary)))
         })
         .collect()
+}
+
+/// `stderr` without the progress the program reports (`--progress`): each
+/// line's `\r`-separated parts that show a count (`Receiving objects: 40%
+/// (4/10)`) dropped, so a failure's message is the program's own words.
+fn without_progress(stderr: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(stderr);
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let kept: Vec<&str> = line
+            .trim_end_matches('\n')
+            .split('\r')
+            .filter(|part| !part.is_empty() && !is_progress(part))
+            .collect();
+        if !kept.is_empty() {
+            out.push_str(&kept.join("\n"));
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+/// Whether `part` is a progress report: `<phase>: <n>% (<i>/<n>)...`,
+/// `<phase>: <n>, done.` or `<phase>: <n>`, with `remote: ` before it when the home sent it.
+fn is_progress(part: &str) -> bool {
+    let part = part.strip_prefix("remote: ").unwrap_or(part).trim();
+    let Some((phase, rest)) = part.split_once(": ") else {
+        return false;
+    };
+    let rest = rest.trim();
+    !phase.is_empty()
+        && phase.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+        && (rest.contains('%')
+            || rest.ends_with("done.")
+            || rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether the program failed on an HTTP redirect (`http.followRedirects`
+/// is false): `The requested URL returned error: 30x`.
+fn is_redirect(stderr: &str) -> bool {
+    ["301", "302", "303", "307", "308"]
+        .iter()
+        .any(|code| stderr.contains(&format!("returned error: {code}")))
 }
 
 /// A failure's kind read from the program's messages.
@@ -786,7 +864,7 @@ impl Home for HomeRemote {
         }
         self.init_bare(into)?;
         let url = self.spec.push_url.clone();
-        let mut args: Vec<String> = ["fetch", "--quiet", "--depth=1", "--no-tags", "--"]
+        let mut args: Vec<String> = ["fetch", "--progress", "--depth=1", "--no-tags", "--"]
             .map(str::to_owned)
             .to_vec();
         args.push(url);

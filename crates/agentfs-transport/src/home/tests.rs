@@ -750,7 +750,7 @@ fn a_redirect_never_carries_the_credential_to_another_host() {
         .unwrap()
         .with_bounds(Bounds {
             stall: Duration::from_secs(5),
-            deadline: Duration::from_secs(20),
+            silence: Duration::from_secs(20),
         });
     let listed = remote.list();
     let leaked: Vec<String> = seen_by_other
@@ -766,11 +766,11 @@ fn a_redirect_never_carries_the_credential_to_another_host() {
     );
     assert!(
         matches!(
-            listed,
+            &listed,
             Err(RemoteError::Failed {
                 kind: PushFailureKind::Unreachable,
-                ..
-            })
+                message,
+            }) if message.starts_with("the home redirected to another URL")
         ),
         "{listed:?}"
     );
@@ -794,12 +794,12 @@ fn a_stalled_home_fails_within_its_bounds() {
         // The stall limit ends it.
         Bounds {
             stall: Duration::from_secs(1),
-            deadline: Duration::from_secs(60),
+            silence: Duration::from_secs(60),
         },
-        // The deadline kills it.
+        // Its silence kills it.
         Bounds {
             stall: Duration::from_secs(600),
-            deadline: Duration::from_secs(2),
+            silence: Duration::from_secs(2),
         },
     ] {
         let mut remote = HomeRemote::bind(
@@ -828,4 +828,187 @@ fn a_stalled_home_fails_within_its_bounds() {
             started.elapsed()
         );
     }
+}
+
+/// `git http-backend` serving the bare repositories under `root`, each
+/// request on its own connection; a `POST`'s answer is sent `chunk` bytes
+/// at a time, `pause` apart, as a slow link would carry it.
+fn serve_slowly(root: PathBuf, chunk: usize, pause: Duration) -> u16 {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let mut lines = head.lines();
+                let mut request = lines.next().unwrap_or_default().split(' ');
+                let method = request.next().unwrap_or_default().to_owned();
+                let target = request.next().unwrap_or_default().to_owned();
+                let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                let header = |name: &str| {
+                    head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                    })
+                };
+                let length: usize = header("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                if stream.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let mut cmd = Command::new("git");
+                cmd.arg("http-backend")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_PROJECT_ROOT", &root)
+                    .env("GIT_HTTP_EXPORT_ALL", "1")
+                    .env("PATH_INFO", path)
+                    .env("QUERY_STRING", query)
+                    .env("REQUEST_METHOD", &method)
+                    .env("CONTENT_LENGTH", length.to_string())
+                    .env("CONTENT_TYPE", header("content-type").unwrap_or_default())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped());
+                if let Some(protocol) = header("git-protocol") {
+                    cmd.env("GIT_PROTOCOL", protocol);
+                }
+                if let Some(encoding) = header("content-encoding") {
+                    cmd.env("HTTP_CONTENT_ENCODING", encoding);
+                }
+                let mut child = cmd.spawn().unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&body);
+                });
+                let out = child.wait_with_output().unwrap().stdout;
+                let split = out
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .unwrap_or(out.len());
+                let cgi = String::from_utf8_lossy(&out[..split]).into_owned();
+                let answer = out.get(split + 4..).unwrap_or_default();
+                let mut status = "200 OK".to_owned();
+                let mut response = String::new();
+                for line in cgi.lines() {
+                    match line.strip_prefix("Status: ") {
+                        Some(s) => status = s.to_owned(),
+                        None => response.push_str(&format!("{line}\r\n")),
+                    }
+                }
+                let start = format!("HTTP/1.1 {status}\r\n{response}Connection: close\r\n\r\n");
+                if stream.write_all(start.as_bytes()).is_err() {
+                    return;
+                }
+                if method == "POST" {
+                    for piece in answer.chunks(chunk) {
+                        if stream.write_all(piece).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(pause);
+                    }
+                } else {
+                    let _ = stream.write_all(answer);
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A tree of `count` blobs of random bytes, `size` each, none compressible.
+fn random_tree(repo: &Repository, count: usize, size: usize) -> Oid {
+    let mut builder = repo.treebuilder(None).unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for i in 0..count {
+        let bytes: Vec<u8> = (0..size)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed.to_le_bytes()[0]
+            })
+            .collect();
+        let blob = repo.blob(&bytes).unwrap();
+        builder.insert(format!("f{i}"), blob, 0o100_644).unwrap();
+    }
+    builder.write().unwrap()
+}
+
+/// A home on a slow link that keeps sending: the fetch takes several times
+/// the silence limit and still lands, because the program keeps reporting
+/// its progress.
+#[test]
+fn a_slow_transfer_that_keeps_moving_is_not_killed() {
+    let setup = Setup::new();
+    let (root, _row) = setup.created();
+    let sig = Signature::new("t", "t@example.invalid", &git2::Time::new(0, 0)).unwrap();
+    let tree = setup
+        .store
+        .find_tree(random_tree(&setup.store, 300, 4096))
+        .unwrap();
+    let parent = setup.store.find_commit(root).unwrap();
+    let big = setup
+        .store
+        .commit(None, &sig, &sig, &save("big", 3), &tree, &[&parent])
+        .unwrap();
+    let sent = setup.home().push(&[ff(root_ref(), big)]).unwrap();
+    assert!(matches!(sent, PushReport::Sent(_)), "{sent:?}");
+    // About 1.2 MB, 4 KiB every 20 ms: some 6 s, three times the limit.
+    let port = serve_slowly(
+        setup.dir.path().to_path_buf(),
+        4096,
+        Duration::from_millis(20),
+    );
+    let silence = Duration::from_secs(2);
+    let mut remote = HomeRemote::bind(
+        None,
+        &setup.dir.path().join("scratch"),
+        &spec(&format!("http://127.0.0.1:{port}/home.git")),
+        prefix(),
+    )
+    .unwrap()
+    .with_bounds(Bounds {
+        stall: Duration::from_secs(5),
+        silence,
+    });
+    let into = setup.dir.path().join("fetch.git");
+    let started = std::time::Instant::now();
+    let seen = remote.fetch_tips(&into);
+    let took = started.elapsed();
+    let Ok(HomeSeen::Tips(tips)) = seen else {
+        panic!("after {took:?}: {seen:?}");
+    };
+    assert_eq!(tips.root, commit_id(big));
+    assert!(
+        took > silence * 2,
+        "the transfer was not slow ({took:?}): the test proves nothing"
+    );
+}
+
+/// The program's progress is left out of a failure's message; its own
+/// words stay.
+#[test]
+fn progress_is_left_out_of_the_programs_messages() {
+    let stderr = b"Enumerating objects: 5, done.\n\
+        Counting objects:  20% (1/5)\rCounting objects: 100% (5/5), done.\n\
+        remote: Resolving deltas: 100% (2/2), done.\n\
+        Writing objects:  40% (2/5)\rerror: RPC failed; HTTP 413 curl 22\n\
+        fatal: the remote end hung up unexpectedly\n";
+    assert_eq!(
+        String::from_utf8(without_progress(stderr)).unwrap(),
+        "error: RPC failed; HTTP 413 curl 22\nfatal: the remote end hung up unexpectedly\n"
+    );
 }

@@ -333,8 +333,10 @@ mirror:
   unreachable, because the redirect would carry the header to the host it
   names) and `http.proxy` as the mirrors do. Each call to a home is bounded
   as a mirror's is: an HTTP transfer that moves no byte for five minutes
-  fails, and a call still running after ten is killed; either is a failed
-  attempt, retried on the mirror's schedule.
+  fails, and a call that reports nothing for ten (pushes and fetches report
+  their progress while data moves) is killed; either is a failed attempt,
+  retried on the mirror's schedule. A transfer that keeps moving is never
+  cut short, however long it takes.
 - **The start fetches the tips** of every live ref under the prefix at depth
   1, so a cache is a shallow repository whose history begins at those tips.
   Counters the journal hands out continue past the highest the tips carry.
