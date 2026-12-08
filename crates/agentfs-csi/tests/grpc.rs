@@ -1081,6 +1081,83 @@ async fn a_remote_backed_class_whose_home_publishes_a_branch_is_refused() {
     d.stop().await;
 }
 
+/// A remote-backed class whose profile names the chart's git server's
+/// reserved remote, `agentfs-server`, as a remote of its own or as its
+/// patch remote is refused at CreateVolume, INVALID_ARGUMENT, before any
+/// init runs: the driver defines that remote for each server-homed volume.
+#[tokio::test]
+async fn a_profile_naming_the_chart_servers_remote_is_refused_at_create() {
+    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let mut c = d.controller();
+    for (config, why) in [
+        (
+            "[remote \"agentfs-server\"]\n\turl = /srv/git/r.git\n",
+            "names a remote agentfs-server",
+        ),
+        (
+            "[agentfs]\n\tpatchRemote = agentfs-server\n",
+            "its patch remote",
+        ),
+    ] {
+        fs::write(d.layout.profiles.join("p.config"), config).unwrap();
+        let mut r = create_req(HOME_PV, &[("profile", "p"), ("homeRemote", "server")]);
+        r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+        let err = c.create_volume(r).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{config}: {err:?}");
+        assert!(err.message().contains(why), "{err:?}");
+        assert!(
+            !d.layout.node_state.join("creating").exists(),
+            "no init ran"
+        );
+    }
+    d.stop().await;
+}
+
+/// CreateVolume of a class homed on the chart's git server
+/// (`homeRemote: agentfs-server`) takes the server's path: with no install
+/// login handed over it is FAILED_PRECONDITION naming the install Secret,
+/// and no init runs (a plain remote's path would run one); a volume name
+/// too long for the server's file names is INVALID_ARGUMENT.
+#[tokio::test]
+async fn a_create_on_the_chart_server_needs_the_install_login() {
+    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let mut c = d.controller();
+    let mut r = create_req(
+        HOME_PV,
+        &[("profile", "p"), ("homeRemote", "agentfs-server")],
+    );
+    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+    let err = c.create_volume(r).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert_eq!(err.message(), agentfs_csi::controller::NO_INSTALL_LOGIN);
+    assert!(
+        !d.layout.node_state.join("creating").exists(),
+        "no init ran"
+    );
+    // `a.<claim>.<pv>`: five bytes over the server's bound, well under
+    // the 253 bytes of any volume name.
+    let long =
+        "n".repeat(agentfs_csi::server_home::MAX_SERVER_VOLUME + 5 - "a..".len() - HOME_PV.len());
+    let mut r = create_req(
+        HOME_PV,
+        &[
+            ("profile", "p"),
+            ("homeRemote", "agentfs-server"),
+            ("csi.storage.k8s.io/pvc/namespace", "a"),
+            ("csi.storage.k8s.io/pvc/name", long.as_str()),
+        ],
+    );
+    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+    r.secrets = [("username", "east"), ("password", "pw")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let err = c.create_volume(r).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("bytes"), "{err:?}");
+    d.stop().await;
+}
+
 /// A name that holds `.home-` would read as a remote-backed id
 /// (`<pv>.home-<remote>`) on every node: CreateVolume refuses it on every
 /// class, INVALID_ARGUMENT, and creates nothing.

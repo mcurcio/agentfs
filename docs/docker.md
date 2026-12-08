@@ -195,8 +195,9 @@ nginx's workers and `git http-backend` as `www-data`; started as another
 user it can have a read-only root filesystem, and needs `/srv/git` and
 `/run/git-server` writable. `GIT_SERVER_HTPASSWD` names an htpasswd file to
 use instead of `/run/secrets/origin`, `GIT_REPO` another repository name,
-and `GIT_SERVER_DENY_DELETES=true` refuses every ref deletion over the
-network. The chart runs a fourth mode, `serve-homes`, never as root: HTTPS
+and `GIT_SERVER_DENY_DELETES=true` refuses a branch's deletion over the
+network (git's `receive.denyDeletes`, which guards `refs/heads/` only, never
+a volume's refs under `refs/agentfs/`). The chart runs a fourth mode, `serve-homes`, never as root: HTTPS
 on port 8443 with the certificate in `GIT_SERVER_TLS_DIR` (reloaded on a
 change when `GIT_SERVER_TLS_WATCH=true`), a repository per volume under
 `/srv/git/repos`, each taking only its own login from

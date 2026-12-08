@@ -1359,7 +1359,7 @@ through the pod's token.
 |---|---|---|---|
 | `--root DIR` | | `/srv/git` | the server's claim |
 | `--namespace NAME` | `AGENTFS_CSI_NAMESPACE` | required | where the ConfigMap and Secret go |
-| `--install NAME` | | required | this install's name on the server, a DNS label |
+| `--install NAME` | | required | this install's name on the server, a DNS label; added and marked the setup's when missing, refused when `install add` made it |
 | `--tls SOURCE` | | `generated` | `generated`: make the certificate and publish its CA; `external`: a Secret the server mounts (`server.tls`), whose CA ConfigMap is the operator's |
 | `--name NAME` | | none | a DNS name of the default certificate; repeatable |
 | `--git PATH` | | `git` | the `git` program |
@@ -1370,9 +1370,10 @@ in the server's `admin` container ([home-server.md](runbooks/home-server.md)):
 | Subcommand | Does |
 |---|---|
 | `serve [--socket PATH]` | serves `/admin/v1/ensure` on a Unix socket (default `/run/git-server/admin/admin.sock`), for nginx |
-| `list <install> [<prefix>]` | the install's repositories whose volume starts with the prefix: volume id, generation, born or unborn |
-| `login <install>/<volume> [--rotate]` | prints the repository's login as `username=`/`password=` lines and writes its login file again; `--rotate` makes a new one, the old one refused at once |
+| `list <install> [<prefix>]` | the install's repositories whose volume starts with the prefix: volume id, generation, born (holds its root) or unborn |
+| `login <install>/<volume> [--rotate]` | prints the repository's login as `username=`/`password=` lines and writes its login file again; `--rotate` makes a new one, the old one refused at once, and is refused on an unborn repository |
 | `install add <name>` | adds an install and prints its login; a taken name is refused |
+| `install rotate <name>` | prints a new login for an install, the old one refused at once; an install never added is refused |
 
 The node plugin passes its `OTEL_*` variables on to every host; it
 removes inherited `AGENTFS_*` variables, so the per-volume flags it sets

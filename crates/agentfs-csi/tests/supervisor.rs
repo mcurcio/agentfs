@@ -24,6 +24,7 @@ use agentfs_csi::launcher::{Exit, Launcher, ProcessSpec, RecentLog, Spawned, pus
 use agentfs_csi::layout::{Layout, target_key};
 use agentfs_csi::mounter::Mounter;
 use agentfs_csi::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
+use agentfs_csi::server_home::Login;
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor, ViewSpec};
 use agentfs_fuse::MountState;
 use agentfs_os::file_lock::{FileLock, Mode};
@@ -1291,6 +1292,28 @@ async fn a_remote_backed_volume_leaves_once_its_home_holds_everything() {
     );
     n.fake.until("eof host v", 2).await;
     assert!(aborted(n.sup.unpublish("v", &a).await));
+    // A server-homed volume's login and settings, as NodePublish and the
+    // host start wrote them: they leave with the volume.
+    n.sup
+        .store_login(
+            "v",
+            &Login {
+                username: "east.n.v".into(),
+                password: "secret".into(),
+            },
+        )
+        .unwrap();
+    fs::create_dir_all(n.layout.home_settings("v").parent().unwrap()).unwrap();
+    fs::write(n.layout.home_settings("v"), "[remote]").unwrap();
+    n.sup
+        .store_login(
+            "w",
+            &Login {
+                username: "east.n.w".into(),
+                password: "secret".into(),
+            },
+        )
+        .unwrap();
     n.fake.exit(1, Exit::Code(0));
     settle().await;
     assert!(records::load_published(&n.layout).0.is_empty());
@@ -1298,6 +1321,11 @@ async fn a_remote_backed_volume_leaves_once_its_home_holds_everything() {
         !n.layout.volume_dir("v").exists(),
         "the cache and its claim record are removed"
     );
+    assert!(
+        !n.layout.login("v").exists() && !n.layout.home_settings("v").exists(),
+        "a volume's login leaves the node with it"
+    );
+    assert!(n.layout.login("w").exists(), "another volume's login stays");
     n.sup.unpublish("v", &a).await.unwrap();
     assert_eq!(n.fake.hosts(), 2);
 }

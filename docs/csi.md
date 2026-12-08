@@ -583,20 +583,24 @@ login:
 
 | Who | Holds | Can |
 |---|---|---|
-| a volume's host | the volume's login, from `agentfs-home-<pv>`, in a file under the node state (0600) | fetch and push its one repository, `<install>/<volume>.git` |
-| the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and never stored | create a repository of its install, and take the login of one that holds no ref yet; never fetch or push |
+| a volume's host | the volume's login, from `agentfs-home-<pv>`, in a file under the node state (0600) while the volume is on the node; removed with its cache once it leaves | fetch and push its one repository, `<install>/<volume>.git` |
+| the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and never stored | create a repository of its install, and take the login of one that holds no root yet; never fetch or push |
 | the server's `setup` | the pod's token | create or update the CA ConfigMap and the install Secret, nothing else (admission policy `agentfs-git-server-writes`) |
 | the server's `admin` | the admin key, which derives every login | answer the install login on a unix socket |
 
 Each repository's update hook takes only refs under its volume's prefix,
-moves `root` and `rows/*` only forward, refuses `inbox/*`, and `receive.denyDeletes`
-refuses every deletion; `holder`, `line` and the saves under `fenced/` move
-as their writers lease them. A volume's login reaches no other repository: a
+refuses `inbox/*` and every deletion (git's `receive.denyDeletes` guards only
+`refs/heads/`), and moves every ref only forward but `holder` and `line`,
+which move as their writers lease them (the rules of
+[remotes](remotes.md#the-layout-on-a-remote)). A volume's login reaches no other repository: a
 leaked login exposes one volume. A born repository's login never crosses the
-network: the install login gets it only while the repository holds no ref.
+network: the install login gets it only while the repository holds no root.
 Logins are HMAC-SHA256 of the repository's name, the volume's id and a
 generation under the admin key, so a recreated repository or a rotated
-login gets a new one. The nodes check the server's certificate against the
+login gets a new one; an install login is rotated the same way
+([home-server.md](runbooks/home-server.md#rotating-an-install-login)). A
+chart's setup takes only the install it added itself, never one that
+`install add` made for another cluster. The nodes check the server's certificate against the
 CA ConfigMap; the server does not answer plain HTTP. Admission policies hold
 what RBAC cannot scope: `agentfs-home-class` (a class on the server names
 the two logins exactly), `agentfs-home-secrets` (the node plugin creates only
@@ -926,20 +930,25 @@ csi-provisioner's names (`pvc-<uid>`) do; another is refused
 4. runs `agentfs init --home agentfs-server` with that login, as for any
    home.
 
-A retry finds the repository still empty and gets the same login. A
-repository already born is adopted only if its root names the same id, with
-nothing written. One whose id is another volume's is refused
-(`FailedPrecondition`), as are a wrong or old install login and a path of
-another install. An unreachable server is `Unavailable`. At NodePublish the
+A retry finds the repository still unborn (no root) and gets the same
+login. A repository already born (holding its root) is adopted only if its
+root names the same id, with nothing written. One whose id is another
+volume's is refused (`FailedPrecondition`), as are a wrong or old install
+login and a path of another install. An unreachable server, or a fault on
+its side (HTTP 500), is `Unavailable`, and retried. A volume name over 245
+bytes is `InvalidArgument`: the server's file names hold it. At NodePublish the
 kubelet hands the driver the volume's Secret: the driver refuses one whose
 username is not `<install>/<volume>` of the PV's context, stores it under
 the node state (0600), and names it, with the server's URL and CA, in a
-settings file each host of the volume includes before the profile. That file
-sets `agentfs.patchRemote = none`: no producer holds a volume's login, so a
-volume homed on the server takes patches only if its profile names another
-remote as the patch remote.
+settings file each host of the volume includes before the profile. That
+file sets `agentfs.patchRemote = none`: no producer holds a volume's login,
+so a volume homed on the server takes patches only if its profile names
+another remote as the patch remote. Both files go with the volume's cache
+once it leaves the node, so a node the volume left holds no login to its
+repository.
 
-Deleting a claim keeps the repository, its login file and its Secret.
+Deleting a claim keeps the repository, its login file on the server and its
+Secret.
 **A recreated claim** gets a new PV, so a new volume: it never reaches the
 old history by itself. To attach a kept volume, follow
 [home-server.md](runbooks/home-server.md#attaching-a-kept-volume). Two

@@ -119,10 +119,8 @@ impl NodeService {
                 "a volume on the chart's git server names its install".into(),
             ));
         };
-        let repo = ServerRepository {
-            install: install.clone(),
-            volume: params.name.clone(),
-        };
+        let repo = ServerRepository::new(install.clone(), params.name.clone())
+            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
         let login = Login::from_secrets(secrets).ok_or_else(|| {
             Error::FailedPrecondition(format!(
                 "volume {handle} is on the chart's git server, and NodePublish brought no login: \

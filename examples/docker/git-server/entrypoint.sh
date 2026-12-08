@@ -47,10 +47,10 @@ init() {
   # branch and deleted its own copy (docs/csi.md §7). Set at every init,
   # so an existing repository gets it too.
   git --git-dir "$repo" config core.fsync committed
-  # GIT_SERVER_DENY_DELETES=true refuses every ref deletion over the
-  # network: the CSI chart sets it, so a remote-backed volume's refs on its
-  # home (its line, its fenced saves) are deleted only on the server
-  # (docs/runbooks/divergence.md).
+  # GIT_SERVER_DENY_DELETES=true refuses a branch's deletion over the
+  # network. git applies receive.denyDeletes to refs/heads/ only: a
+  # volume's refs under refs/agentfs/ stay deletable (serve-homes refuses
+  # those in its update hook).
   git --git-dir "$repo" config receive.denyDeletes "${GIT_SERVER_DENY_DELETES:-false}"
   if $root; then chown -R www-data:www-data /srv/git; fi
   echo "git-server: $repo is ready"

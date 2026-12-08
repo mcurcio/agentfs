@@ -1,16 +1,15 @@
 # The chart's git server's fixed settings for every repository
 # (GIT_CONFIG_SYSTEM, nginx-homes.conf), so no repository needs its own.
 [core]
-	# Each volume's refs are checked by the update hook (hooks/update).
+	# Each volume's refs are checked by the update hook (hooks/update),
+	# which also refuses every deletion: receive.denyDeletes guards only
+	# refs/heads/, never a volume's refs.
 	hooksPath = /etc/git-server/hooks
 	# Loose objects are synced before a ref names them (entrypoint.sh).
 	fsync = committed
 	# The admin service makes the repositories; git http-backend, in the
 	# same group, writes them.
 	sharedRepository = group
-[receive]
-	# A volume's refs are deleted only on the server.
-	denyDeletes = true
 [http]
 	receivepack = true
 [safe]

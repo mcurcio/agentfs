@@ -876,6 +876,33 @@ mod tests {
         assert_eq!(settings.overlay_limit().unwrap(), 1 << 20);
     }
 
+    /// An http remote's file keys reach their own fields: the login file
+    /// `credentials`, and `agentfsCAInfo` as `ca_info` (no other field;
+    /// the ssh keys need the `ssh` feature, tested with it).
+    #[test]
+    fn an_http_remotes_file_keys_reach_their_own_fields() {
+        let remotes = settings_of(
+            "[remote \"a\"]\n\turl = http://git.example/a.git\n\
+             \tagentfsCredentials = /run/credentials\n\tagentfsCAInfo = /run/ca\n",
+        )
+        .remotes();
+        assert!(remotes.left_out.is_empty(), "{:?}", remotes.left_out);
+        let f = &remotes.mirrored[0].files;
+        let path = |p: &Option<PathBuf>| p.as_deref().and_then(|p| p.to_str()).map(str::to_owned);
+        let s = |p: &str| Some(p.to_owned());
+        assert_eq!(
+            [
+                path(&f.credentials),
+                path(&f.ssh_key),
+                path(&f.ssh_key_passphrase),
+                path(&f.ssh_agent),
+                path(&f.known_hosts),
+                path(&f.ca_info),
+            ],
+            [s("/run/credentials"), None, None, None, None, s("/run/ca")]
+        );
+    }
+
     #[test]
     fn remotes_are_read_in_name_order_and_bad_ones_left_out() {
         let remotes = settings_of(

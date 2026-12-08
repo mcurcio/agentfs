@@ -138,7 +138,9 @@ write_secret() {
 ```
 
 **Rotate** (the login leaked): the old login is refused at once, so rotate
-only while no pod uses the volume. Stop its workload and wait for its
+only while no pod uses the volume. A repository that holds no root yet
+(`unborn` in `admin list`) is refused: its CreateVolume may still be making
+it with the login its Secret holds. Stop its workload and wait for its
 leaving to settle (the old pod is gone), then:
 
 <!-- ci: rotate -->
@@ -170,6 +172,10 @@ new certificate and the nodes' new CA, pushes fail and are retried
 - **`server.tls.existingSecret` or cert-manager**: replace the Secret's
   `tls.crt` and `tls.key` (cert-manager renews it); nginx reloads them. If
   the issuing CA changes, update `ca.crt` in `homeServer.caConfigMap` first.
+  A server switched to one of these from the default certificate keeps the
+  default's CA in `agentfs-git-server-ca`, which the setup made and nothing
+  removes: write the new CA there (or name another ConfigMap in
+  `homeServer.caConfigMap`) before the switch.
 
 ## Adding an install
 
@@ -177,7 +183,9 @@ Another cluster's agentfs install may keep its volumes on this server, under
 its own install name. Its logins reach nothing of this install's.
 
 1. On this server: `admin install add <name>` prints the new install's
-   login. A taken name is refused.
+   login. A taken name is refused, and so is a chart whose own
+   `server.install` later names it: its setup never takes over an install
+   `install add` made.
 2. Reach the server from the other cluster (the chart's Service is
    `ClusterIP`: expose it as your network allows) under a name in
    `server.tls.extraNames`.
@@ -189,11 +197,28 @@ its own install name. Its logins reach nothing of this install's.
    `homeServer.url=https://<name the certificate holds>:<port>`, and a class
    with `homeRemote: agentfs-server`.
 
-## Upgrading from a server with one shared repository
+## Rotating an install login
 
-Earlier builds of the chart served one repository, `history.git`, with one
-shared password. Nothing converts it. Before upgrading, delete every claim of
-a class homed on the server (`homeRemote` naming the server) and remove the
-server from every profile's remotes; after it, `agentfs-server` is the
-driver's reserved name, refused as a profile's remote. The old repository
-stays on the server's claim at `/srv/git/history.git` until removed by hand.
+When an install login leaks (every node plugin of its cluster can read
+`agentfs-git-server-install`), move it to a new one: the old one is refused
+at once. Volumes' logins are not changed.
+
+```sh
+admin install rotate <name> >/tmp/login
+```
+
+- **This chart's own install** (`server.install`): restart the server pod,
+  whose setup publishes the new login in `agentfs-git-server-install`, and
+  remove the printed copy:
+
+  ```sh
+  rm -f /tmp/login
+  kubectl -n agentfs-csi delete pod agentfs-git-server-0
+  ```
+
+- **Another cluster's install**: write the printed `username` and `password`
+  into that cluster's Secret `agentfs-git-server-install`, then remove
+  `/tmp/login`.
+
+Until the new login reaches the Secret, CreateVolume on that cluster is
+refused (`FailedPrecondition`, "refused the install login") and retried.

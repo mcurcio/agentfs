@@ -66,7 +66,17 @@ pub enum NameError {
     Volume(String, String),
     #[error("{0:?} is not a repository's login name (<install>/<volume>)")]
     Username(String),
+    #[error(
+        "volume name {0:?} is {1} bytes, and a volume on the chart's git server is at most \
+         {MAX_SERVER_VOLUME}: name the claim or its namespace shorter"
+    )]
+    TooLong(String, usize),
 }
+
+/// The longest volume name on the chart's git server, in bytes: its
+/// longest file name, the repository's temporary `.<volume>.creating`,
+/// then fits the 255 bytes of a file name.
+pub const MAX_SERVER_VOLUME: usize = 245;
 
 /// An install's name on the server: its install login's username. A DNS
 /// label, so it is one path component.
@@ -107,8 +117,8 @@ impl fmt::Display for InstallId {
 /// One volume's repository on the chart's server: every name of it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ServerRepository {
-    pub install: InstallId,
-    pub volume: VolumeName,
+    install: InstallId,
+    volume: VolumeName,
 }
 
 impl ServerRepository {
@@ -119,11 +129,35 @@ impl ServerRepository {
     ///
     /// [`NameError`].
     pub fn parse(install: &str, volume: &str) -> Result<Self, NameError> {
-        Ok(Self {
-            install: InstallId::parse(install)?,
-            volume: VolumeName::parse(volume)
+        Self::new(
+            InstallId::parse(install)?,
+            VolumeName::parse(volume)
                 .map_err(|e| NameError::Volume(volume.to_owned(), e.to_string()))?,
-        })
+        )
+    }
+
+    /// The repository of `volume` under `install`.
+    ///
+    /// # Errors
+    ///
+    /// [`NameError::TooLong`] for a volume name over [`MAX_SERVER_VOLUME`]
+    /// bytes.
+    pub fn new(install: InstallId, volume: VolumeName) -> Result<Self, NameError> {
+        let len = volume.as_str().len();
+        if len > MAX_SERVER_VOLUME {
+            return Err(NameError::TooLong(volume.as_str().to_owned(), len));
+        }
+        Ok(Self { install, volume })
+    }
+
+    /// The install it is under.
+    pub fn install(&self) -> &InstallId {
+        &self.install
+    }
+
+    /// The volume it holds.
+    pub fn volume(&self) -> &VolumeName {
+        &self.volume
     }
 
     /// The repository's path under the server's repositories
@@ -353,7 +387,7 @@ pub struct EnsureRequest {
 pub enum EnsureResult {
     /// 201: made now, with no ref; its login.
     Created { login: Login },
-    /// 200: made before for the same id, still with no ref; the same login.
+    /// 200: made before for the same id, still with no root; the same login.
     Unborn { login: Login },
     /// 200: made for the same id and holding history: adopt it. No login:
     /// a born repository's login never crosses the network again.
@@ -368,6 +402,9 @@ pub enum EnsureResult {
     /// 400: a name or id that does not parse.
     #[serde(rename_all = "camelCase")]
     BadRequest { why: String },
+    /// 500: the server's own fault (its files, its locks, `git`).
+    #[serde(rename_all = "camelCase")]
+    Failed { why: String },
 }
 
 impl EnsureResult {
@@ -380,6 +417,7 @@ impl EnsureResult {
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::BadRequest { .. } => 400,
+            Self::Failed { .. } => 500,
         }
     }
 }
@@ -562,7 +600,9 @@ impl AdminClient {
                     .collect::<String>()
             ))
         })?;
-        if result.status() == status {
+        if let EnsureResult::Failed { why } = &result {
+            Err(Unreached(format!("{url} failed: {why}")))
+        } else if result.status() == status {
             Ok(result)
         } else {
             Err(Unreached(format!(
@@ -711,6 +751,22 @@ mod tests {
         assert!(ServerRepository::from_username("east/a/b").is_err());
     }
 
+    /// A volume's name is at most [`MAX_SERVER_VOLUME`] bytes on the server,
+    /// so every file it names there (`.<volume>.creating` the longest)
+    /// fits a file name's 255 bytes.
+    #[test]
+    fn a_volume_name_fits_every_file_the_server_names() {
+        let longest = "v".repeat(MAX_SERVER_VOLUME);
+        assert!(ServerRepository::parse("east", &longest).is_ok());
+        assert_eq!(format!(".{longest}.creating").len(), 255);
+        let over = "v".repeat(MAX_SERVER_VOLUME + 1);
+        assert!(matches!(
+            ServerRepository::parse("east", &over),
+            Err(NameError::TooLong(..))
+        ));
+        assert!(ServerRepository::from_username(&format!("east/{over}")).is_err());
+    }
+
     /// The HMAC input holds the volume's id and the generation: either one
     /// changed is another login.
     #[test]
@@ -784,6 +840,7 @@ mod tests {
             (EnsureResult::Unauthorized, 401),
             (EnsureResult::Forbidden, 403),
             (EnsureResult::BadRequest { why: "w".into() }, 400),
+            (EnsureResult::Failed { why: "w".into() }, 500),
         ] {
             assert_eq!(result.status(), status);
             let json = serde_json::to_string(&result).unwrap();

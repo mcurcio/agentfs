@@ -25,7 +25,8 @@
 #   f. the hook: a non-fast-forward root, a deletion, an inbox ref and refs
 #      outside the volume's prefix are refused, and the root is unchanged;
 #   g. a move: a new pod on the claim reads the old pod's write (the
-#      host's leased line updates are accepted);
+#      host's leased line updates are accepted); the volume's login and
+#      settings leave the node with it;
 #   h. the recreated claim: the claim deleted keeps its repository and
 #      Secret, and docs/runbooks/home-server.md's blocks, run as written,
 #      attach it to a new claim whose pod reads the write;
@@ -35,7 +36,8 @@
 #   j. admission: a class without its secret parameters is refused, and
 #      the node plugin's account may create no Secret but a home's;
 #   k. a second install (`install add`): its login creates only under its
-#      own name, and its volume's login reaches nothing of the first's.
+#      own name, and its volume's login reaches nothing of the first's;
+#      `install rotate` refuses its old login and serves the new one.
 #
 # Needs docker, kind, kubectl, helm, curl and git, a kind cluster
 # $KIND_CLUSTER (default agentfs-server) made from ci/kind/cluster.yaml
@@ -389,6 +391,11 @@ ka exec one-writer -- sh -c 'printf moved > /data/moved.txt'
 leave one "$PV1"
 assert_eq moved "$(server_file "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root" moved.txt)" \
   "the server holds the new pod's write: its leased line updates landed"
+kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/logins/$PV1.home-agentfs-server" ||
+  fail "the volume left the node, and its login stayed there"
+kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/homes/$PV1.home-agentfs-server.config" ||
+  fail "the volume left the node, and its settings stayed there"
+pass "a volume that left the node took its login and settings with it"
 
 step "(h) a recreated claim: the runbook attaches the kept volume"
 ka delete pvc one --wait=true
@@ -465,6 +472,12 @@ refused "its volume's login is refused on the first install's repository" \
   g "$EAST_VOL" ls-remote "$(repo_url "$REPO2")"
 g "$EAST_VOL" ls-remote "$(repo_url east/probe)" >/dev/null || fail "east/probe's login does not reach its repository"
 pass "east/probe's login reaches its own repository"
+ROT=$(kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin install rotate east)
+ROT_LOGIN="$(sed -n 's/^username=//p' <<<"$ROT"):$(sed -n 's/^password=//p' <<<"$ROT")"
+said=$(ensure "$EAST_LOGIN" east probe 6f1c2a3b-4d5e-4f60-8172-839405162738)
+assert_eq 401 "${said%% *}" "a rotated install login refuses the old one"
+said=$(ensure "$ROT_LOGIN" east probe 6f1c2a3b-4d5e-4f60-8172-839405162738)
+assert_eq 200 "${said%% *}" "and serves the new one"
 
 step "clean up"
 ka delete pod two-writer --wait=true

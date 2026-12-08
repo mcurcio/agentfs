@@ -163,7 +163,7 @@ pub async fn run(setup: &Setup, kube: &Kube) -> Result<(), SetupError> {
         eprintln!("server-setup: the CA is in ConfigMap {CA_CONFIGMAP}");
     }
     let admin = Admin::open(setup.root.clone(), setup.git.clone())?;
-    let login = admin.install_login(&setup.install)?;
+    let login = admin.setup_install_login(&setup.install)?;
     kube.apply(
         "secrets",
         &setup.namespace,

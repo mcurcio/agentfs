@@ -4,9 +4,12 @@
 # pushed ref must be under the volume's prefix, refs/agentfs/<volume>/v0/
 # or refs/notes/agentfs/<volume>/v0/ (agentfs-contracts' Prefix, tested
 # against this file by agentfs-csi), <volume> being the repository's
-# name; `root` and `rows/*` move only forward; `inbox/*` is refused (no
-# producer queues patches here); no ref is deleted. `line`, `holder` and
-# the saves under `fenced/` move as their writers lease them.
+# name; `inbox/*` is refused (no producer queues patches here); no ref is
+# deleted (receive.denyDeletes guards only refs/heads/, so this hook is the
+# guard); `line` and `holder` move as their writers lease them, and every
+# other ref (root, rows, the notes, collisions, diverged and fenced saves)
+# is created or moved only forward (docs/remotes.md "The layout on a
+# remote").
 set -eu
 ref=$1
 old=$2
@@ -27,8 +30,8 @@ case "$new" in
 esac
 case "$ref" in
 "${prefix}inbox/"*) refuse "this repository queues no patches: queue them on another remote" ;;
-"${prefix}root" | "${prefix}rows/"*) forward=true ;;
-"$prefix"* | "$notes"*) forward=false ;;
+"${prefix}line" | "${prefix}holder") forward=false ;;
+"$prefix"* | "$notes"*) forward=true ;;
 *) refuse "outside this volume's prefix $prefix" ;;
 esac
 if $forward; then

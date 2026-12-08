@@ -1981,10 +1981,12 @@ fn settled(layout: &Layout, volume: &str) -> PathBuf {
     layout.volume_dir(volume).join("state.settled")
 }
 
-/// A settled remote-backed volume's directory removed: its state area
-/// renamed `state.settled` (durably: the directory synced), so a crash
-/// mid-removal leaves no state area a host could serve, then the whole
-/// directory. A missing one is fine.
+/// A settled remote-backed volume's directory removed: its login and
+/// settings on the chart's git server first (a node the volume left holds
+/// no way to push to it), then its state area renamed `state.settled`
+/// (durably: the directory synced), so a crash mid-removal leaves no state
+/// area a host could serve, then the whole directory. A missing one is
+/// fine.
 fn remove_settled(layout: &Layout, volume: &str) -> Result<(), Error> {
     let dir = layout.volume_dir(volume);
     let state = layout.state(volume);
@@ -1992,6 +1994,12 @@ fn remove_settled(layout: &Layout, volume: &str) -> Result<(), Error> {
         let what = what.display().to_string();
         move |e| Error::io(format!("removing {what}"), e)
     };
+    for file in [layout.login(volume), layout.home_settings(volume)] {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io(&file)(e)),
+            _ => {}
+        }
+    }
     // A remnant of a removal cut short after its claim record went: settled
     // by construction, and in the rename's way.
     let remnant = settled(layout, volume);

@@ -17,8 +17,9 @@
 //! - `logins/<install>/<volume>`: each repository's nginx login line
 //!   (mode 0640, read by nginx's group);
 //! - `admin/key`: the key every login is derived from (mode 0600), and
-//!   `admin/installs/<install>`: each install's login generation; nginx
-//!   reads neither.
+//!   `admin/installs/<install>`: each install's login generation (moved by
+//!   `install rotate`), with `admin/installs/<install>.setup` marking the
+//!   install the chart's setup added; nginx reads neither.
 //!
 //! One lock per repository orders the requests on it. A create makes the
 //! repository in a temporary directory with its config, renames it in, then
@@ -32,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
+use agentfs_contracts::replication::{CarriedRef, Prefix};
 use agentfs_contracts::volume::VolumeId;
 use base64::Engine as _;
 
@@ -258,9 +260,9 @@ impl Admin {
     }
 
     fn lock(&self, repo: &ServerRepository) -> Result<agentfs_os::file_lock::FileLock, AdminError> {
-        let dir = self.root.locks().join(repo.install.as_str());
+        let dir = self.root.locks().join(repo.install().as_str());
         make_dir(&dir, 0o700)?;
-        let path = dir.join(format!("{}.lock", repo.volume.as_str()));
+        let path = dir.join(format!("{}.lock", repo.volume().as_str()));
         let file = agentfs_os::file_lock::FileLock::open(&path)
             .map_err(io_error(format!("opening {}", path.display())))?;
         agentfs_os::file_lock::FileLock::wait(file, agentfs_os::file_lock::Mode::Exclusive)
@@ -285,9 +287,20 @@ impl Admin {
         Ok(Held { id, generation })
     }
 
-    fn born(&self, dir: &Path) -> Result<bool, AdminError> {
+    /// Whether `repo`'s repository at `dir` holds its root: born, by an
+    /// init's atomic push. Any other ref (a save) leaves it unborn.
+    fn born(&self, dir: &Path, repo: &ServerRepository) -> Result<bool, AdminError> {
+        let root = Prefix::of(repo.volume()).carried(CarriedRef::Root);
         Ok(!self
-            .git_ok(dir, &["for-each-ref", "--count=1", "--format=%(refname)"])?
+            .git_ok(
+                dir,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    root.as_str(),
+                ],
+            )?
             .is_empty())
     }
 
@@ -331,17 +344,56 @@ impl Admin {
         Ok(self.key.install_login(name, 1))
     }
 
-    /// The install `name`'s login, the install added when missing: the
-    /// setup's own install.
+    /// The mark of an install the setup added, `installs/<name>.setup`
+    /// (an install's name is a DNS label, so holds no `.`).
+    fn setup_mark(&self, name: &InstallId) -> PathBuf {
+        self.root.installs().join(format!("{name}.setup"))
+    }
+
+    /// The setup's own install `name`'s login, the install added (and
+    /// marked the setup's) when missing. An install `install add` made is
+    /// another cluster's, never taken over: two clusters under one install
+    /// name would share every repository name.
     ///
     /// # Errors
     ///
-    /// [`AdminError`].
-    pub fn install_login(&self, name: &InstallId) -> Result<Login, AdminError> {
+    /// [`AdminError::Refused`] for an install `install add` made.
+    pub fn setup_install_login(&self, name: &InstallId) -> Result<Login, AdminError> {
+        let mark = self.setup_mark(name);
         match self.install_generation(name)? {
-            Some(generation) => Ok(self.key.install_login(name, generation)),
-            None => self.install_add(name),
+            Some(generation) if mark.exists() => Ok(self.key.install_login(name, generation)),
+            Some(_) => Err(AdminError::Refused(format!(
+                "the server's install {name} was made by `install add` for another cluster: \
+                 give this chart another server.install"
+            ))),
+            None => {
+                // Marked first: a setup cut short between the two finds
+                // the install its own.
+                write_atomic(&mark, b"", 0o600)?;
+                self.install_add(name)
+            }
         }
+    }
+
+    /// A new login for the install `name`, its old one refused at once:
+    /// its generation moved.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError::Refused`] for an install never added.
+    pub fn install_rotate(&self, name: &InstallId) -> Result<Login, AdminError> {
+        let Some(generation) = self.install_generation(name)? else {
+            return Err(AdminError::Refused(format!(
+                "the server has no install named {name}"
+            )));
+        };
+        let next = generation + 1;
+        write_atomic(
+            &self.root.installs().join(name.as_str()),
+            format!("{next}\n").as_bytes(),
+            0o600,
+        )?;
+        Ok(self.key.install_login(name, next))
     }
 
     /// The install a request's `Authorization` header logs in as, when its
@@ -367,7 +419,7 @@ impl Admin {
             Ok(result) => result,
             Err(e) => {
                 eprintln!("server-admin: ensure failed: {e}");
-                EnsureResult::BadRequest {
+                EnsureResult::Failed {
                     why: "the server could not make the repository; its log has why".into(),
                 }
             }
@@ -411,7 +463,7 @@ impl Admin {
             if held.id != id.0.hyphenated().to_string() {
                 return Ok(EnsureResult::OtherVolume { held: held.id });
             }
-            if self.born(&dir)? {
+            if self.born(&dir, &repo)? {
                 return Ok(EnsureResult::Born);
             }
             let login = self.key.volume_login(&repo, id, held.generation);
@@ -435,7 +487,7 @@ impl Admin {
         let dir = self.repo_dir(repo);
         let parent = dir.parent().unwrap_or(Path::new("/"));
         make_dir(parent, 0o2770)?;
-        let tmp = parent.join(format!(".{}.creating", repo.volume.as_str()));
+        let tmp = parent.join(format!(".{}.creating", repo.volume().as_str()));
         if tmp.exists() {
             fs::remove_dir_all(&tmp).map_err(io_error(format!("removing {}", tmp.display())))?;
         }
@@ -501,7 +553,7 @@ impl Admin {
             found.push(Listed {
                 volume_id: held.as_ref().map(|h| h.id.clone()),
                 generation: held.map_or(0, |h| h.generation),
-                born: self.born(&path)?,
+                born: self.born(&path, &repo)?,
                 repo,
             });
         }
@@ -534,6 +586,13 @@ impl Admin {
             AdminError::Refused(format!("{}: agentfs.volumeId is no UUID", dir.display()))
         })?;
         let mut generation = held.generation;
+        if rotate && !self.born(&dir, repo)? {
+            return Err(AdminError::Refused(format!(
+                "{repo} is unborn: its volume's CreateVolume may still be making it with its \
+                 login, whose Secret a rotation would not reach. Rotate it once it holds its \
+                 root"
+            )));
+        }
         if rotate {
             generation += 1;
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -669,7 +728,7 @@ async fn handle(
         result
     })
     .await
-    .unwrap_or_else(|e| EnsureResult::BadRequest {
+    .unwrap_or_else(|e| EnsureResult::Failed {
         why: format!("the request's task: {e}"),
     });
     let status = result.status();
@@ -752,6 +811,24 @@ mod tests {
             f.admin.ensure(Some(&auth), &body("east", "v", 2)),
             EnsureResult::OtherVolume {
                 held: uuid::Uuid::from_u128(1).hyphenated().to_string()
+            }
+        );
+        // Refs other than its root (a save a holder of its login pushed)
+        // leave it unborn: born is a root, which only an init pushes.
+        f.admin
+            .git_ok(
+                &dir,
+                &[
+                    "update-ref",
+                    "refs/agentfs/v/v0/fenced/h/root",
+                    &empty_commit(&f.admin, &dir),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body("east", "v", 1)),
+            EnsureResult::Unborn {
+                login: login.clone()
             }
         );
         // Born: adopted, and no login crosses the network again.
@@ -860,9 +937,19 @@ mod tests {
         };
         let repo = ServerRepository::parse("east", "v").unwrap();
         assert_eq!(f.admin.login(&repo, false, "op").unwrap(), login);
+        let dir = f.admin.root().repos().join(repo.path());
+        // An unborn repository's login is not rotated: CreateVolume's
+        // retry would push with a login its Secret does not hold.
+        assert!(matches!(
+            f.admin.login(&repo, true, "op"),
+            Err(AdminError::Refused(why)) if why.contains("unborn")
+        ));
+        let root = empty_commit(&f.admin, &dir);
+        f.admin
+            .git_ok(&dir, &["update-ref", "refs/agentfs/v/v0/root", &root])
+            .unwrap();
         let rotated = f.admin.login(&repo, true, "op").unwrap();
         assert_ne!(rotated.password, login.password);
-        let dir = f.admin.root().repos().join(repo.path());
         assert_eq!(
             f.admin
                 .git_ok(&dir, &["config", "--get", "agentfs.generation"])
@@ -881,12 +968,70 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].generation, 2);
-        assert!(!listed[0].born);
+        assert!(listed[0].born);
         assert!(
             f.admin
                 .login(&ServerRepository::parse("east", "w").unwrap(), false, "op")
                 .is_err()
         );
+    }
+
+    /// A fault on the server's side (here its locks' directory is a
+    /// file) is a server error, 500, never a bad request.
+    #[test]
+    fn a_server_fault_is_a_server_error() {
+        let f = fixture();
+        fs::create_dir_all(f.admin.root().locks()).unwrap();
+        fs::write(f.admin.root().locks().join("east"), b"").unwrap();
+        let answer = f
+            .admin
+            .ensure(Some(&header(&f.east)), &body("east", "v", 1));
+        assert!(matches!(answer, EnsureResult::Failed { .. }), "{answer:?}");
+        assert_eq!(answer.status(), 500);
+    }
+
+    /// `install rotate` moves an install's generation: its old login is
+    /// refused at once, the new one served; an install never added is
+    /// refused.
+    #[test]
+    fn an_install_rotation_refuses_the_old_login() {
+        let f = fixture();
+        let east = InstallId::parse("east").unwrap();
+        let rotated = f.admin.install_rotate(&east).unwrap();
+        assert_ne!(rotated.password, f.east.password);
+        assert_eq!(
+            f.admin
+                .ensure(Some(&header(&f.east)), &body("east", "v", 1)),
+            EnsureResult::Unauthorized
+        );
+        assert!(matches!(
+            f.admin
+                .ensure(Some(&header(&rotated)), &body("east", "v", 1)),
+            EnsureResult::Created { .. }
+        ));
+        assert!(
+            f.admin
+                .install_rotate(&InstallId::parse("west").unwrap())
+                .is_err()
+        );
+    }
+
+    /// The setup's own install: added by the setup when missing and its
+    /// login read again at each start, while an install `install add` made
+    /// (another cluster's) is never taken over by a setup.
+    #[test]
+    fn the_setup_takes_only_its_own_install() {
+        let f = fixture();
+        let own = InstallId::parse("own").unwrap();
+        let first = f.admin.setup_install_login(&own).unwrap();
+        assert_eq!(f.admin.setup_install_login(&own).unwrap(), first);
+        let rotated = f.admin.install_rotate(&own).unwrap();
+        assert_eq!(f.admin.setup_install_login(&own).unwrap(), rotated);
+        let east = InstallId::parse("east").unwrap();
+        assert!(matches!(
+            f.admin.setup_install_login(&east),
+            Err(AdminError::Refused(why)) if why.contains("install add")
+        ));
     }
 
     #[test]

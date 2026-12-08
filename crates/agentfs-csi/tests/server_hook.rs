@@ -1,14 +1,15 @@
 //! The chart's git server's update hook (examples/docker/git-server/hooks/update)
 //! run by the real `git` program on a bare repository named as the server
 //! names it, with the refs [`Prefix`] builds: a volume's repository takes
-//! only that volume's refs, `root` and `rows/*` only forward, no `inbox/*`
-//! and no deletion, while `line`, `holder` and `fenced/*` move as leased.
+//! only that volume's refs, `line` and `holder` moved as leased and every
+//! other ref only created or moved forward, no `inbox/*` and no deletion.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use agentfs_contracts::TreeId;
 use agentfs_contracts::name::{Label, VolumeName};
-use agentfs_contracts::replication::{CarriedRef, Prefix, RowRef};
+use agentfs_contracts::replication::{CarriedRef, CommitId, Prefix, RowRef};
 
 fn hooks() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/docker/git-server/hooks")
@@ -53,7 +54,6 @@ impl Server {
             &repo,
             &["config", "core.hooksPath", hooks().to_str().unwrap()],
         );
-        ok(&repo, &["config", "receive.denyDeletes", "true"]);
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         ok(&work, &["init", "--quiet"]);
@@ -95,24 +95,39 @@ fn hook_patterns_match_prefix() {
     let holder = prefix.holder();
     let hold = Label::parse("hold-1").unwrap();
     let fenced = prefix.fenced(&hold, CarriedRef::Root);
+    let fenced_notes = prefix.fenced(&hold, CarriedRef::Verify);
+    let found = CommitId::from_bytes([7; 20]);
+    let diverged = prefix.diverged(CarriedRef::Root, found);
+    let diverged_notes = prefix.diverged(CarriedRef::Verify, found);
+    let collision = prefix.collision(TreeId::Root, found);
+    let fenced_collision = prefix.fenced_collision(&hold, TreeId::Root, found);
 
-    // Created, then moved forward: root, a row, the notes.
-    for name in [&root, &row, &verify] {
+    // Every ref but `line` and `holder` is created, moved forward, and
+    // never moved back or sideways, even forced.
+    for name in [
+        &root,
+        &row,
+        &verify,
+        &fenced,
+        &fenced_notes,
+        &diverged,
+        &diverged_notes,
+        &collision,
+        &fenced_collision,
+    ] {
         assert!(s.push(&format!("{a}:{}", name.as_str())), "create {name:?}");
         assert!(
             s.push(&format!("{b}:{}", name.as_str())),
             "forward {name:?}"
         );
-    }
-    // `root` and rows never move back or sideways, even forced.
-    for name in [&root, &row] {
         assert!(
             !s.push(&format!("+{other}:{}", name.as_str())),
             "non-fast-forward {name:?}"
         );
+        assert!(!s.push(&format!(":{}", name.as_str())), "delete {name:?}");
     }
-    // `line`, `holder` and a fenced save move as their writers lease them.
-    for name in [&line, &holder, &fenced] {
+    // `line` and `holder` move as their writers lease them.
+    for name in [&line, &holder] {
         assert!(s.push(&format!("{a}:{}", name.as_str())), "create {name:?}");
         assert!(
             s.push(&format!("+{other}:{}", name.as_str())),

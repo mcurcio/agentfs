@@ -152,7 +152,8 @@ enum AdminCommand {
         #[arg(long)]
         rotate: bool,
     },
-    /// The installs: `install add <name>` adds one and prints its login.
+    /// The installs: `install add <name>` adds one and prints its login;
+    /// `install rotate <name>` prints a new one, the old one refused.
     #[command(subcommand)]
     Install(InstallCommand),
 }
@@ -161,6 +162,8 @@ enum AdminCommand {
 enum InstallCommand {
     /// Add an install, refused when the name is taken; prints its login.
     Add { name: String },
+    /// A new login for an install, the old one refused at once; prints it.
+    Rotate { name: String },
 }
 
 fn main() -> ExitCode {
@@ -349,9 +352,18 @@ async fn server_admin(args: AdminArgs) -> Result<(), String> {
             print!("{}", login.credentials_file());
             Ok(())
         }
-        AdminCommand::Install(InstallCommand::Add { name }) => {
-            let name = InstallId::parse(&name).map_err(|e| e.to_string())?;
-            let login = admin.install_add(&name).map_err(|e| e.to_string())?;
+        AdminCommand::Install(command) => {
+            let login = match command {
+                InstallCommand::Add { name } => {
+                    let name = InstallId::parse(&name).map_err(|e| e.to_string())?;
+                    admin.install_add(&name)
+                }
+                InstallCommand::Rotate { name } => {
+                    let name = InstallId::parse(&name).map_err(|e| e.to_string())?;
+                    admin.install_rotate(&name)
+                }
+            }
+            .map_err(|e| e.to_string())?;
             print!("{}", login.credentials_file());
             Ok(())
         }

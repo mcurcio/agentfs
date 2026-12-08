@@ -250,8 +250,8 @@ pub async fn create_on_server(
     id: VolumeId,
 ) -> Result<(), Error> {
     let request = EnsureRequest {
-        install: repo.install.as_str().to_owned(),
-        volume: repo.volume.as_str().to_owned(),
+        install: repo.install().as_str().to_owned(),
+        volume: repo.volume().as_str().to_owned(),
         volume_id: id.0.hyphenated().to_string(),
     };
     let answer = ops
@@ -291,10 +291,14 @@ pub async fn create_on_server(
         ))),
         EnsureResult::Forbidden => Err(Error::FailedPrecondition(format!(
             "the chart's git server refused install {:?} a repository of install {}",
-            install.username, repo.install
+            install.username,
+            repo.install()
         ))),
         EnsureResult::BadRequest { why } => Err(Error::FailedPrecondition(format!(
             "the chart's git server refused the request for {repo}: {why}"
+        ))),
+        EnsureResult::Failed { why } => Err(Error::Unavailable(format!(
+            "the chart's git server failed making {repo}: {why}; retried"
         ))),
     }
 }
@@ -569,10 +573,8 @@ impl ControllerService {
                     .ok_or_else(|| Error::FailedPrecondition(NO_INSTALL_LOGIN.to_owned()))?;
                 let install = InstallId::parse(&install_login.username)
                     .map_err(|e| Error::FailedPrecondition(format!("the install login: {e}")))?;
-                let repo = ServerRepository {
-                    install: install.clone(),
-                    volume: params.name.clone(),
-                };
+                let repo = ServerRepository::new(install.clone(), params.name.clone())
+                    .map_err(|e| Error::InvalidArgument(e.to_string()))?;
                 let id = launcher::home_volume_uuid(&req.name);
                 let ops = LiveServer {
                     supervisor: &self.supervisor,
@@ -1071,9 +1073,14 @@ mod tests {
             );
             assert_eq!(calls, made[..1], "{answer:?}: never adopted or written");
         }
-        let (result, calls) = run(Err(Unreached("refused".into()))).await;
-        assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
-        assert_eq!(calls, made[..1]);
+        for answer in [
+            Err(Unreached("refused".into())),
+            Ok(EnsureResult::Failed { why: "w".into() }),
+        ] {
+            let (result, calls) = run(answer).await;
+            assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
+            assert_eq!(calls, made[..1]);
+        }
         // A login for another repository is never stored.
         let (result, calls) = run(Ok(EnsureResult::Created {
             login: Login {

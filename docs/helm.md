@@ -116,10 +116,11 @@ chart, and off by default.
     ([`examples/docker/git-server`](../examples/docker/git-server), mode
     `serve-homes`): nginx on HTTPS port 8443 and `git http-backend`, as uid 33.
     Each repository `/git/<install>/<volume>.git` takes only its own login.
-    Its system git config sets `core.fsync committed`, `core.sharedRepository
-    group` and `receive.denyDeletes`, and its update hook takes only the
-    volume's own prefix, `refs/agentfs/<volume>/v0/`, refuses `inbox/*`, and
-    takes only fast-forwards of the volume's root and rows.
+    Its system git config sets `core.fsync committed` and
+    `core.sharedRepository group`, and its update hook takes only the
+    volume's own prefix, `refs/agentfs/<volume>/v0/`, refuses `inbox/*` and
+    every deletion, and moves every ref but `line` and `holder` only
+    forward.
   - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
     65532: it creates repositories and hands out their logins, on a unix
     socket that nginx serves at `/admin/v1/ensure` to the install login.
@@ -150,7 +151,7 @@ chart, and off by default.
   template` and GitOps render the same objects every time. The install's
   name, `server.install` (default `local`), is in every name on the server.
   The install login may only create repositories of its install and take the
-  login of one that holds no ref yet. Each volume's login reaches its one
+  login of one that holds no root yet. Each volume's login reaches its one
   repository and lives in the Secret `agentfs-home-<pv>`, written by the
   node plugin at CreateVolume ([csi](csi.md#15-remote-backed-volumes)). An
   admission policy lets the node plugin create only Secrets of that name,

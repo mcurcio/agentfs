@@ -321,8 +321,8 @@ git --git-dir "$SCRATCH" diff \
 
 Keep the saves as the record of what the dead pod did. Delete them only
 when that record is not wanted, on the server itself, since a home's server
-may refuse deletes over the network (the chart's git server sets
-`receive.denyDeletes`):
+may refuse deletes over the network (the chart's git server's update hook
+refuses every deletion; git's `receive.denyDeletes` guards only branches):
 
 ```sh
 # On the git server, in the home's repository:
@@ -373,8 +373,8 @@ git --git-dir "$SCRATCH" push -q "$URL" \
   --force-with-lease="refs/agentfs/$VOL/v0/$REF:" "$WANT:refs/agentfs/$VOL/v0/$REF"
 ```
 
-A home that refuses deletes over the network (`receive.denyDeletes`, the
-chart's git server) takes the same two steps with `git update-ref` on the
+A home that refuses deletes over the network (the chart's git server, by its
+update hook) takes the same two steps with `git update-ref` on the
 server instead. The next attempt lands, and `tree PushSettled` follows. A rewrite of a
 volume's history on its home is not built
 ([history-rewrite.md](history-rewrite.md)).
