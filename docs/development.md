@@ -627,7 +627,13 @@ evidence. CI scripts judge the build:
   archive alone (`/etc/apt/sources.list.d/ubuntu.sources`), never the
   third-party sources the runner image preinstalls, such as
   packages.microsoft.com, so one of them answering 403 cannot fail the
-  job. kind and kubectl come from the
+  job. When that file names no package index apt can read (a runner once
+  ran `apt-get update` over it and fetched nothing), the script reads the
+  Ubuntu archive and its security pocket from a sources file it writes
+  itself, signed by the archive keyring the runner's file names, and
+  raises a warning on the run. It prints the sources file it reads, and
+  fails when `apt-get update` fetched no package index, before `apt-get
+  install` can report a missing package. kind and kubectl come from the
   [`kind`](../.github/actions/kind/action.yml) action around
   [`ci/install-kind.sh`](../ci/install-kind.sh), the one home of their
   versions and SHA-256s. The action restores both binaries from the
