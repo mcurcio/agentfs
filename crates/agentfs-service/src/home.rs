@@ -6,8 +6,8 @@
 //! that pushes until the home holds every recorded change and the line is
 //! released (`Domains::stop_settled`). The home's mirror is
 //! `agentfs_replication::HomeMirror` over the transport's `HomeRemote`, as
-//! the cache's hold; the volume's other remotes stay mirrors. The domains
-//! decide; this wires them.
+//! the cache's hold; the volume's other remotes stay mirrors, sent only
+//! what the home's line held. The domains decide; this wires them.
 //!
 //! A start serves only once its claim is on the line (the owner,
 //! 2026-12-08, "Q1. Wait"): it takes `holder`, fetches `line` by name with
@@ -30,7 +30,7 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::replication::{
     Created, Holder, HolderRecord, HolderState, Home as _, HomeSeen, LineSnapshot, Outcome, Prefix,
-    RemoteError, RemoteSpec, RetrySchedule, Taken,
+    PushFailureKind, RemoteError, RemoteSpec, RetrySchedule, Taken,
 };
 use agentfs_contracts::trees::ForkPhase;
 use agentfs_contracts::volume::{
@@ -171,8 +171,25 @@ fn stage_blocked(outcome: Option<&Outcome>) -> StartBlocked {
         Some(Outcome::Fenced { .. }) => StartBlocked::Fenced,
         Some(Outcome::HeldBy { holder }) => StartBlocked::OtherVolume(*holder),
         Some(Outcome::LineMoved { .. }) => StartBlocked::LineMoved,
+        Some(Outcome::Failed {
+            kind: PushFailureKind::Redirected,
+            ..
+        }) => StartBlocked::Redirected,
         _ => StartBlocked::Unreachable,
     }
+}
+
+/// Why a start waits after a call on its home reached no result, its line
+/// printed: a redirect is named, so the CO is told to fix the URL.
+fn unreached(start: &HomeStart, e: &RemoteError) -> ServiceError {
+    eprintln!("tree HomeUnreachable: {}: {e}", start.home);
+    ServiceError::StartWaits(match e {
+        RemoteError::Failed {
+            kind: PushFailureKind::Redirected,
+            ..
+        } => StartBlocked::Redirected,
+        _ => StartBlocked::Unreachable,
+    })
 }
 
 /// One attempt's outcome, for a start's line.
@@ -392,9 +409,20 @@ impl Domains {
                      {START_TRIES} tries; the start waits",
                     start.name, start.home
                 );
-                return Err(ServiceError::StartWaits(StartBlocked::Unreachable));
+                return Err(ServiceError::StartWaits(StartBlocked::Raced));
             }
             let read = home.read();
+            if let Err(e) = &read
+                && matches!(
+                    e,
+                    RemoteError::Failed {
+                        kind: PushFailureKind::Redirected,
+                        ..
+                    }
+                )
+            {
+                return Err(unreached(start, e));
+            }
             let seen = match &read {
                 Ok(HomeSeen::Seen(state)) => Some(state.clone()),
                 _ => None,
@@ -437,10 +465,7 @@ impl Domains {
                         // Another take or a release got there first: read
                         // again.
                         Ok(Taken::LeaseLost) => continue,
-                        Err(e) => {
-                            eprintln!("tree HomeUnreachable: {}: {e}", start.home);
-                            return Err(ServiceError::StartWaits(StartBlocked::Unreachable));
-                        }
+                        Err(e) => return Err(unreached(start, &e)),
                     }
                 }
                 StartDecision::LayOut => {}
@@ -451,10 +476,7 @@ impl Domains {
             }
             let line = match home.fetch_line() {
                 Ok(line) => line,
-                Err(e) => {
-                    eprintln!("tree HomeUnreachable: {}: {e}", start.home);
-                    return Err(ServiceError::StartWaits(StartBlocked::Unreachable));
-                }
+                Err(e) => return Err(unreached(start, &e)),
             };
             mark(state)?;
             let staged = Self::lay_out_and_stage(
@@ -603,6 +625,41 @@ impl Domains {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A redirect is its own wait, so the CO is told to fix the home's URL;
+    /// any other failure is unreachable.
+    #[test]
+    fn a_redirect_is_its_own_wait() {
+        let start = HomeStart {
+            name: VolumeName::parse("vol").unwrap(),
+            id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            home: RemoteName::parse("home").unwrap(),
+            start_for: StartFor::Leaving,
+            includes: Vec::new(),
+            exclude: None,
+            attributes: None,
+            fetched: PathBuf::from("/n/fetch"),
+        };
+        let failed = |kind| RemoteError::Failed {
+            kind,
+            message: "no".to_owned(),
+        };
+        assert!(matches!(
+            unreached(&start, &failed(PushFailureKind::Redirected)),
+            ServiceError::StartWaits(StartBlocked::Redirected)
+        ));
+        assert!(matches!(
+            unreached(&start, &failed(PushFailureKind::Unreachable)),
+            ServiceError::StartWaits(StartBlocked::Unreachable)
+        ));
+        let redirected = Outcome::Failed {
+            kind: PushFailureKind::Redirected,
+            message: "no".to_owned(),
+            retry_in: Duration::ZERO,
+        };
+        assert_eq!(stage_blocked(Some(&redirected)), StartBlocked::Redirected);
+        assert_eq!(stage_blocked(None), StartBlocked::Unreachable);
+    }
 
     /// Two state areas whose names share a stem keep paths of their own: a
     /// marker beside one never names the other's.

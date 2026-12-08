@@ -17,9 +17,9 @@ use agentfs_contracts::volume::VolumeId;
 use super::*;
 use crate::settles;
 
-/// One line push the fake was sent: its pushes, the value leased, the
-/// release sent.
-type LinePush = (Vec<RefPush>, CommitId, Option<(HolderRecord, CommitId)>);
+/// One line push the fake was sent: its pushes, the line leased, the
+/// holder leased, the release sent.
+type LinePush = (Vec<RefPush>, CommitId, CommitId, Option<HolderRecord>);
 
 /// Another writer's move, run before a line push is answered.
 type BeforePush = Box<dyn FnOnce(&mut Script)>;
@@ -115,24 +115,21 @@ impl Home for Fake {
         &mut self,
         pushes: &[RefPush],
         expect: &LineSnapshot,
-        release: Option<(&HolderRecord, CommitId)>,
+        holder: CommitId,
+        release: Option<&HolderRecord>,
     ) -> Result<LinePushed, RemoteError> {
         let mut s = self.0.borrow_mut();
-        s.lines.push((
-            pushes.to_vec(),
-            expect.value,
-            release.map(|(r, v)| (r.clone(), v)),
-        ));
+        s.lines
+            .push((pushes.to_vec(), expect.value, holder, release.cloned()));
         if let Some(before) = s.before_push.take() {
             before(&mut s);
         }
         if let Some(answer) = s.line_answers.pop_front() {
             return answer;
         }
-        // The lease: the line, and the holder for a release.
+        // The lease: the line and the holder, on every push.
         let line = s.line.clone().expect("a line");
-        let holder_held =
-            release.is_none_or(|(_, v)| s.holder.as_ref().map(|h| h.value) == Some(v));
+        let holder_held = s.holder.as_ref().map(|h| h.value) == Some(holder);
         if line.value != expect.value || !holder_held {
             return Ok(LinePushed::LeaseLost);
         }
@@ -150,7 +147,7 @@ impl Home for Fake {
             carried,
             ..line
         });
-        if let Some((record, _)) = release {
+        if let Some(record) = release {
             s.holder = Some(Holder {
                 value: commit(199),
                 record: record.clone(),
@@ -492,8 +489,8 @@ fn the_stop_releases_the_line_leased_at_its_hold() {
         Outcome::Held { released: true, .. }
     ));
     assert!(m.stop_may_end(BuiltPoint(2)));
-    let (_, _, release) = fake.with(|s| s.lines[1].clone());
-    let (record, leased) = release.expect("a release");
+    let (_, _, leased, release) = fake.with(|s| s.lines[1].clone());
+    let record = release.expect("a release");
     assert_eq!(leased, commit(90), "leased at the holder read");
     assert_eq!(record.pod, label("p1"));
     assert_eq!(record.state, HolderState::Released);
@@ -572,11 +569,11 @@ fn a_stopped_published_branch_never_fails_a_home_attempt() {
         &Outcome::Held {
             line: fake.with(|s| s.line.clone().unwrap().value),
             released: false,
-            published: Some(Divergence {
+            published: Some(PublishedMiss::Diverged(Divergence {
                 at: branch.clone(),
                 found: commit(77),
                 saved_as: None,
-            }),
+            })),
         }
     );
     assert!(settles(outcome(&attempt)));
@@ -587,4 +584,189 @@ fn a_stopped_published_branch_never_fails_a_home_attempt() {
     assert_eq!(pushed[0][0].name, branch);
     assert_eq!(pushed[0][0].new, commit(2));
     assert_eq!(fake.with(|s| s.lines.len()), 1);
+}
+
+/// A home where `p1` holds the line and `p2`'s new client row landed on it
+/// after the snapshot `p1` knows: the line moved past `line(50, 1, 101)`.
+fn a_client_row_landed_behind(fake: &Fake) -> RemoteRef {
+    let clients = prefix().carried(CarriedRef::Row(RowRef::Clients(TreeId::Root)));
+    fake.with(|s| {
+        let mut moved = line(60, 1, 101);
+        moved.carried.push((clients.clone(), commit(150)));
+        s.line = Some(moved);
+    });
+    clients
+}
+
+/// A stage leased at its lay-out's snapshot: a line that moved past it,
+/// even by a ref the cache does not carry (an old holder's new client row),
+/// is a moved line, nothing sent, and stays one on every retry: the cache
+/// never takes in a row it did not lay out.
+#[test]
+fn a_ref_new_on_the_line_since_the_snapshot_is_a_moved_line() {
+    let (mut m, fake) = held_by_me(Some(line(50, 1, 101)));
+    let clients = a_client_row_landed_behind(&fake);
+    let offered = m.offer(&carried(1, 2, 102), Woke::Built);
+    assert_eq!(
+        outcome(&offered),
+        &Outcome::LineMoved {
+            refs: vec![clients.clone()]
+        }
+    );
+    assert!(fake.with(|s| s.lines.is_empty() && s.saves.is_empty()));
+    let again = m.offer(&carried(1, 2, 102), Woke::Retry);
+    assert_eq!(
+        outcome(&again),
+        &Outcome::LineMoved {
+            refs: vec![clients]
+        }
+    );
+    assert!(fake.with(|s| s.lines.is_empty()));
+    // A line moved past what landed, after a push of its own, is judged
+    // against what landed the same way.
+    let (mut m, fake) = held_by_me(None);
+    assert!(matches!(
+        outcome(&m.offer(&carried(1, 2, 102), Woke::Built)),
+        Outcome::Held { .. }
+    ));
+    let clients = prefix().carried(CarriedRef::Row(RowRef::Clients(TreeId::Root)));
+    fake.with(|s| {
+        let mut moved = s.line.clone().unwrap();
+        moved.value = commit(61);
+        moved.carried.push((clients.clone(), commit(150)));
+        s.line = Some(moved);
+    });
+    assert_eq!(
+        outcome(&m.offer(&carried(2, 3, 102), Woke::Built)),
+        &Outcome::LineMoved {
+            refs: vec![clients]
+        }
+    );
+    assert_eq!(fake.with(|s| s.lines.len()), 1);
+}
+
+/// Every line push is leased at the `holder` its attempt read, not only a
+/// release: a take that lands between the read and the push loses the
+/// old holder's push, which reads again and is fenced.
+#[test]
+fn every_line_push_leases_the_holder_read() {
+    let (mut m, fake) = held_by_me(None);
+    fake.with(|s| {
+        s.before_push = Some(Box::new(|s: &mut Script| {
+            s.holder = Some(holder("p2", HolderState::Held, 92));
+        }))
+    });
+    let offered = m.offer(&carried(1, 2, 102), Woke::Built);
+    assert!(
+        matches!(outcome(&offered), Outcome::Fenced { by: Some(by), .. } if *by == label("p2")),
+        "{:?}",
+        outcome(&offered)
+    );
+    let (_, _, leased, release) = fake.with(|s| s.lines[0].clone());
+    assert_eq!(leased, commit(90), "leased at the holder read");
+    assert!(release.is_none());
+    assert_eq!(
+        fake.with(|s| s.line.clone().unwrap().value),
+        commit(50),
+        "the line is as the take left it"
+    );
+}
+
+/// A stage that finds another holder before it lands (its take
+/// overtaken) saves nothing: its cache was never served, so nothing of it
+/// is a tail. A cache that served saves what the line lacks.
+#[test]
+fn an_overtaken_stage_saves_nothing() {
+    let (mut m, fake) = held_by_me(Some(line(50, 1, 101)));
+    fake.with(|s| s.holder = Some(holder("p2", HolderState::Held, 91)));
+    let offered = m.offer(&carried(1, 2, 102), Woke::Built);
+    assert_eq!(
+        outcome(&offered),
+        &Outcome::Fenced {
+            by: Some(label("p2")),
+            saved: vec![]
+        }
+    );
+    assert!(fake.with(|s| s.saves.is_empty() && s.lines.is_empty()));
+    // A stage that landed, then fenced, saves its tail.
+    let (mut m, fake) = held_by_me(Some(line(50, 1, 101)));
+    assert!(matches!(
+        outcome(&m.offer(&carried(1, 2, 102), Woke::Built)),
+        Outcome::Held { .. }
+    ));
+    fake.with(|s| s.holder = Some(holder("p2", HolderState::Held, 91)));
+    let offered = m.offer(&carried(2, 3, 103), Woke::Built);
+    assert!(
+        matches!(outcome(&offered), Outcome::Fenced { saved, .. } if !saved.is_empty()),
+        "{:?}",
+        outcome(&offered)
+    );
+}
+
+/// A published branch the home refuses, or a push of it that reaches no
+/// result, is reported in `Held`, never a failed attempt: the line holds
+/// every value.
+#[test]
+fn a_refused_or_unreached_published_branch_never_fails_a_home_attempt() {
+    use agentfs_contracts::name::PublishedName;
+    let main = PublishedName::parse("main").unwrap();
+    let branch = RemoteRef::published(&main);
+    let answers: [Result<PushReport, RemoteError>; 2] = [
+        Ok(PushReport::Sent(vec![(
+            branch.clone(),
+            Applied::Refused("protected branch".into()),
+        )])),
+        Err(failed(PushFailureKind::Unreachable, "timed out")),
+    ];
+    for answer in answers {
+        let (_, fake) = held_by_me(None);
+        let mut m = HomeMirror::new(
+            RemoteName::parse("home").unwrap(),
+            identity(),
+            label("p1"),
+            SCHEDULE,
+            fake.clone(),
+            None,
+            Some(main.clone()),
+        );
+        fake.with(|s| s.save_answers.push_back(answer));
+        let attempt = m.offer(&carried(1, 2, 102), Woke::Built);
+        let Outcome::Held {
+            published: Some(PublishedMiss::NotPushed { at, .. }),
+            ..
+        } = outcome(&attempt)
+        else {
+            panic!("{:?}", outcome(&attempt));
+        };
+        assert_eq!(*at, branch);
+        assert!(settles(outcome(&attempt)));
+        assert!(matches!(m.wait(), Wait::Built { .. }));
+    }
+}
+
+/// A home's attempt is due at any carried value's change, a client row's
+/// alone among them: its line must hold every one.
+#[test]
+fn a_change_to_any_carried_value_is_due_at_a_home() {
+    let (mut m, fake) = held_by_me(None);
+    let first = carried(1, 2, 102);
+    assert!(m.offer(&first, Woke::Built).is_some());
+    let mut client = carried(2, 2, 102);
+    client
+        .rows
+        .push((RowRef::Clients(TreeId::Root), commit(150)));
+    let offered = m.offer(&client, Woke::Built);
+    assert!(matches!(outcome(&offered), Outcome::Held { .. }));
+    let clients = prefix().carried(CarriedRef::Row(RowRef::Clients(TreeId::Root)));
+    assert_eq!(
+        fake.with(|s| s.line.clone().unwrap().tip(&clients)),
+        Some(commit(150))
+    );
+    let mut verify = client.clone();
+    verify.at = BuiltPoint(3);
+    verify.verify = Some(commit(160));
+    assert!(m.offer(&verify, Woke::Built).is_some());
+    let mut same = verify.clone();
+    same.at = BuiltPoint(4);
+    assert!(m.offer(&same, Woke::Built).is_none(), "nothing changed");
 }

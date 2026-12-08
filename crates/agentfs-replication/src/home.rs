@@ -13,8 +13,9 @@ use alloc::vec::Vec;
 use agentfs_contracts::name::{Label, PublishedName, RemoteName};
 use agentfs_contracts::replication::{
     Applied, BuiltPoint, Carried, CarriedRef, CommitId, Divergence, Holder, HolderRecord,
-    HolderState, Home, HomeSeen, LinePushed, LineSnapshot, Outcome, Prefix, PushFailureKind,
-    PushReport, PushSettled, RefPush, RemoteError, RemoteRef, RetrySchedule, Rule, TipOwner,
+    HolderState, Home, HomeSeen, LinePushed, LineSnapshot, Outcome, Prefix, PublishedMiss,
+    PushFailureKind, PushReport, PushSettled, RefPush, RemoteError, RemoteRef, RetrySchedule, Rule,
+    TipOwner,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 
@@ -38,6 +39,10 @@ pub struct HomeMirror<H> {
     /// The line this hold last landed, or fetched: what its next push
     /// leases. None until the first attempt reads it.
     snapshot: Option<LineSnapshot>,
+    /// A start's stage, laid out from the snapshot given at `new`, not yet
+    /// on the line: a stage that finds another holder saves nothing, since
+    /// its cache was never served.
+    staging: bool,
 }
 
 impl<H: Home> HomeMirror<H> {
@@ -62,7 +67,8 @@ impl<H: Home> HomeMirror<H> {
             hold,
             home,
             published,
-            book: Book::new(remote_name, retry),
+            book: Book::new(remote_name, retry).every_value(),
+            staging: snapshot.is_some(),
             snapshot,
         }
     }
@@ -142,8 +148,10 @@ impl<H: Home> HomeMirror<H> {
     /// One attempt: the home read; another volume's prefix is `HeldBy`; a
     /// `holder` that is not this hold, held, fences the writer
     /// ([`HomeMirror::fenced`]); else the line pushed leased at its
-    /// snapshot ([`HomeMirror::held`]). A lost lease reads the home again,
-    /// at most [`LEASE_TRIES`] times.
+    /// snapshot and at the `holder` read ([`HomeMirror::held`]). A listed
+    /// line past the snapshot is fetched and judged against it: a ref it
+    /// moved, or named new, is a moved line, never taken in. A lost lease
+    /// reads the home again, at most [`LEASE_TRIES`] times.
     fn judge(&mut self, carried: &Carried, release: bool) -> Result<Outcome, RemoteError> {
         let mut tries = 0;
         loop {
@@ -173,11 +181,11 @@ impl<H: Home> HomeMirror<H> {
                 Some(holder) if holder.record.held_by(&self.hold) => holder,
                 other => return self.fenced(carried, other.as_ref()),
             };
-            let snapshot = match self.snapshot.take() {
-                Some(snapshot) if snapshot.value == state.line => snapshot,
-                _ => self.home.fetch_line()?,
+            let (snapshot, known) = match self.snapshot.take() {
+                Some(snapshot) if snapshot.value == state.line => (snapshot, None),
+                known => (self.home.fetch_line()?, known),
             };
-            match self.held(carried, snapshot, release.then_some(&holder))? {
+            match self.held(carried, snapshot, known, &holder, release)? {
                 Some(outcome) => return self.publish(carried, outcome),
                 None if tries < LEASE_TRIES => {}
                 None => {
@@ -190,19 +198,32 @@ impl<H: Home> HomeMirror<H> {
         }
     }
 
-    /// This hold's push of the line: each carried value must be on the
-    /// snapshot's line (the snapshot's tip, or past it), else `LineMoved`
-    /// with nothing sent. Nothing changed and no release: `Held` with
-    /// nothing sent. Else one push leased at the snapshot, releasing the
-    /// line with `release`'s record. None: a lease was lost (read again).
+    /// This hold's push of the line at `snapshot`, fetched past `known`
+    /// (the line this hold last landed or fetched; none: `snapshot` is
+    /// what it knows): each carried value must be on the snapshot's line
+    /// (the snapshot's tip, or past it), and no ref this push does not
+    /// carry may differ from `known` (another writer's new client or fork
+    /// row, which this cache never read), else `LineMoved` with nothing
+    /// sent, and `known` is still what this hold knows. Nothing changed and
+    /// no release: `Held` with nothing sent. Else one push leased at the
+    /// snapshot and at `holder`, releasing the line when `release`. None: a
+    /// lease was lost (read again).
     fn held(
         &mut self,
         carried: &Carried,
         snapshot: LineSnapshot,
-        release: Option<&Holder>,
+        known: Option<LineSnapshot>,
+        holder: &Holder,
+        release: bool,
     ) -> Result<Option<Outcome>, RemoteError> {
         let pushes = self.pushes(carried);
-        let mut moved = Vec::new();
+        let mut moved: Vec<RemoteRef> = known
+            .as_ref()
+            .map(|known| moved_since(known, &snapshot))
+            .unwrap_or_default();
+        // A ref written past the known line that this push carries is
+        // judged below as any carried ref is.
+        moved.retain(|name| !pushes.iter().any(|push| push.name == *name));
         for push in &pushes {
             let Some(tip) = snapshot.tip(&push.name) else {
                 continue;
@@ -216,13 +237,13 @@ impl<H: Home> HomeMirror<H> {
             }
         }
         if !moved.is_empty() {
-            self.snapshot = Some(snapshot);
+            self.snapshot = Some(known.unwrap_or(snapshot));
             return Ok(Some(Outcome::LineMoved { refs: moved }));
         }
         let unchanged = pushes
             .iter()
             .all(|push| snapshot.tip(&push.name) == Some(push.new));
-        if unchanged && release.is_none() {
+        if unchanged && !release {
             let line = snapshot.value;
             self.snapshot = Some(snapshot);
             return Ok(Some(Outcome::Held {
@@ -231,25 +252,19 @@ impl<H: Home> HomeMirror<H> {
                 published: None,
             }));
         }
-        let record = release.map(|holder| {
-            (
-                HolderRecord {
-                    volume: self.volume.id,
-                    pod: self.hold.clone(),
-                    state: HolderState::Released,
-                    from: Some((self.hold.clone(), HolderState::Held)),
-                    node: holder.record.node.clone(),
-                },
-                holder.value,
-            )
+        let record = release.then(|| HolderRecord {
+            volume: self.volume.id,
+            pod: self.hold.clone(),
+            state: HolderState::Released,
+            from: Some((self.hold.clone(), HolderState::Held)),
+            node: holder.record.node.clone(),
         });
-        let landed = self.home.push_line(
-            &pushes,
-            &snapshot,
-            record.as_ref().map(|(record, value)| (record, *value)),
-        )?;
+        let landed = self
+            .home
+            .push_line(&pushes, &snapshot, holder.value, record.as_ref())?;
         match landed {
             LinePushed::Landed(line) => {
+                self.staging = false;
                 let mut carried_now = snapshot.carried;
                 for push in pushes {
                     match carried_now.iter_mut().find(|(name, _)| *name == push.name) {
@@ -265,11 +280,14 @@ impl<H: Home> HomeMirror<H> {
                 });
                 Ok(Some(Outcome::Held {
                     line,
-                    released: release.is_some(),
+                    released: release,
                     published: None,
                 }))
             }
-            LinePushed::LeaseLost => Ok(None),
+            LinePushed::LeaseLost => {
+                self.snapshot = Some(known.unwrap_or(snapshot));
+                Ok(None)
+            }
             LinePushed::Refused(message) => Err(failed(PushFailureKind::Refused, &message)),
         }
     }
@@ -279,12 +297,23 @@ impl<H: Home> HomeMirror<H> {
     /// `fenced/<hold>/` in one push, each save leased at the value listed;
     /// the line is never touched. A `holder` this hold released, with the
     /// line holding every value, is this stop's own release found again:
-    /// `Held`, released, with nothing sent.
+    /// `Held`, released, with nothing sent. A stage not yet on the line
+    /// sends nothing: its cache was never served, so it holds no change of
+    /// its own.
     fn fenced(
         &mut self,
         carried: &Carried,
         holder: Option<&Holder>,
     ) -> Result<Outcome, RemoteError> {
+        let by = holder
+            .filter(|holder| holder.record.state == HolderState::Held)
+            .map(|holder| holder.record.pod.clone());
+        if self.staging {
+            return Ok(Outcome::Fenced {
+                by,
+                saved: Vec::new(),
+            });
+        }
         let line = self.home.fetch_line()?;
         let mut saves = Vec::new();
         for (of, new) in self.refs_of(carried) {
@@ -319,9 +348,6 @@ impl<H: Home> HomeMirror<H> {
                 published: None,
             });
         }
-        let by = holder
-            .filter(|holder| holder.record.state == HolderState::Held)
-            .map(|holder| holder.record.pod.clone());
         if saves.is_empty() {
             return Ok(Outcome::Fenced {
                 by,
@@ -357,9 +383,10 @@ impl<H: Home> HomeMirror<H> {
 
     /// The published branch, where one is set, moved to the root after a
     /// `Held` attempt, in a push of its own: the branch is never leased with
-    /// the line, so someone else's commit there (a merged pull request) never
-    /// holds the home back. Found moved, it is left as it is and reported in
-    /// `Held`'s `published`.
+    /// the line, so someone else's commit there (a merged pull request), a
+    /// refusal (a protected branch) or an unreachable home never holds the
+    /// home back. Found moved or refused, it is left as it is and reported
+    /// in `Held`'s `published`; unreached, the attempt is still held.
     fn publish(&mut self, carried: &Carried, outcome: Outcome) -> Result<Outcome, RemoteError> {
         let (Some(branch), Outcome::Held { line, released, .. }) = (&self.published, &outcome)
         else {
@@ -372,20 +399,29 @@ impl<H: Home> HomeMirror<H> {
             new: carried.root,
             rule: Rule::FastForward,
         };
-        let published = match self.home.push(&[push])? {
-            PushReport::Sent(sent) => {
-                if let Some((_, Applied::Refused(message))) = sent.first() {
-                    let mut text = String::from(at.as_str());
-                    text.push_str(": ");
-                    text.push_str(message);
-                    return Err(failed(PushFailureKind::Refused, &text));
-                }
-                None
+        let published = match self.home.push(&[push]) {
+            Ok(PushReport::Sent(sent)) => {
+                sent.into_iter().find_map(|(at, applied)| match applied {
+                    Applied::Refused(message) => Some(PublishedMiss::NotPushed {
+                        at,
+                        kind: PushFailureKind::Refused,
+                        message,
+                    }),
+                    _ => None,
+                })
             }
-            PushReport::Stopped(stopped) => stopped.first().map(|(_, found)| Divergence {
+            Ok(PushReport::Stopped(stopped)) => stopped.first().map(|(_, found)| {
+                PublishedMiss::Diverged(Divergence {
+                    at: at.clone(),
+                    found: *found,
+                    saved_as: None,
+                })
+            }),
+            Err(RemoteError::Cancelled) => return Err(RemoteError::Cancelled),
+            Err(RemoteError::Failed { kind, message }) => Some(PublishedMiss::NotPushed {
                 at: at.clone(),
-                found: *found,
-                saved_as: None,
+                kind,
+                message,
             }),
         };
         Ok(Outcome::Held {
@@ -420,6 +456,18 @@ impl<H: Home> HomeMirror<H> {
         }));
         pushes
     }
+}
+
+/// The refs `fetched` names at a value `known` does not, or names and
+/// `known` does not: what another writer put on the line after this hold
+/// last knew it.
+fn moved_since(known: &LineSnapshot, fetched: &LineSnapshot) -> Vec<RemoteRef> {
+    fetched
+        .carried
+        .iter()
+        .filter(|(name, tip)| known.tip(name) != Some(*tip))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn failed(kind: PushFailureKind, message: &str) -> RemoteError {

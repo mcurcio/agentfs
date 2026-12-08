@@ -342,6 +342,10 @@ pub(crate) struct Book {
     /// What the last attempt carried.
     attempted: Option<Carried>,
     pub(crate) last: Option<PushSettled>,
+    /// An attempt is due when any carried value changed (a home, whose line
+    /// must hold every one), not only the root, the collision refs or the
+    /// volume row (a mirror).
+    every_value: bool,
 }
 
 impl Book {
@@ -353,6 +357,15 @@ impl Book {
             seen: None,
             attempted: None,
             last: None,
+            every_value: false,
+        }
+    }
+
+    /// The book of a home: an attempt is due at any carried value's change.
+    pub(crate) fn every_value(self) -> Self {
+        Self {
+            every_value: true,
+            ..self
         }
     }
 
@@ -374,7 +387,8 @@ impl Book {
     /// `carried` seen, and whether an attempt at it is due: the first
     /// offer; after a failed attempt or a moved line, only when `woke` is
     /// [`Woke::Retry`]; after a cancelled one, always; else when the carried
-    /// root, collision refs or volume row differ from the last attempt's.
+    /// root, collision refs or volume row differ from the last attempt's
+    /// (for a home's book, any carried value).
     pub(crate) fn due(&mut self, carried: &Carried, woke: Woke) -> bool {
         self.seen = Some(carried.at);
         match (self.last.as_ref(), self.attempted.as_ref()) {
@@ -386,6 +400,12 @@ impl Book {
                 | Outcome::HeldBy { .. }
                 | Outcome::Held { .. }
                 | Outcome::Fenced { .. } => {
+                    if self.every_value {
+                        return Carried {
+                            at: carried.at,
+                            ..attempted.clone()
+                        } != *carried;
+                    }
                     attempted.root != carried.root
                         || attempted.collisions != carried.collisions
                         || volume_row(attempted) != volume_row(carried)

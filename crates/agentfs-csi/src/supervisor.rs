@@ -95,7 +95,7 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::ForkSettings;
-use agentfs_contracts::volume::VolumeId;
+use agentfs_contracts::volume::{StartBlocked, VolumeId};
 use agentfs_engine::operator_settings::{OperatorSettings, RuleFiles, install_rules};
 use agentfs_engine::state_area::TreeStateArea;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
@@ -294,22 +294,17 @@ fn exists(path: &Path) -> bool {
 }
 
 /// Why a remote-backed host's start waits, from its log, in words that
-/// carry no URL: the `StartBlocked` it printed (`the start waits: <why>`).
+/// carry no URL: the last `StartBlocked` it printed
+/// (`StartBlocked::line`).
 pub fn wait_reason(log: &str) -> String {
-    let why = log.lines().rev().find_map(|line| {
-        let rest = &line[line.find("the start waits: ")? + "the start waits: ".len()..];
-        Some(
-            rest.split(|c: char| !c.is_ascii_alphanumeric())
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-        )
-    });
-    match why.as_deref() {
-        Some("Unreachable") if redirected(log) => "its home redirected to another URL, which \
-            is never followed: set the home remote's URL to the one it redirects to"
-            .to_owned(),
+    match StartBlocked::named_in(log) {
         Some("Unreachable") => "its home is unreachable, or did not take its stage".to_owned(),
+        Some("Redirected") => "its home redirected to another URL, which is never followed: \
+            set the home remote's URL to the one it redirects to"
+            .to_owned(),
+        Some("Raced") => {
+            "other starts moved its home's holder under every take: it takes again".to_owned()
+        }
         Some("Lost") => "its home holds no line for it".to_owned(),
         Some("OtherVolume") => "its home's prefix or its cache is another volume's".to_owned(),
         Some("OtherHoldsCache") => {
@@ -326,13 +321,6 @@ pub fn wait_reason(log: &str) -> String {
         }
         _ => "see the node plugin's log".to_owned(),
     }
-}
-
-/// Whether a host's log says its home redirected (`PushFailureKind::Redirected`,
-/// `tree HomeUnreachable: <remote>: redirected: ...`).
-fn redirected(log: &str) -> bool {
-    log.lines()
-        .any(|line| line.contains("tree HomeUnreachable: ") && line.contains(": redirected: "))
 }
 
 /// What a remote-backed class whose home sets `agentfsRootBranch` is told.
@@ -1943,28 +1931,33 @@ mod tests {
     #[test]
     fn reasons_to_the_co_carry_no_url() {
         let url = "https://user@git.example.com/acme/home.git";
+        // Each log as the host writes it: the service's line, then the
+        // launcher's `StartBlocked::line`.
         let waits = format!(
-            "tree HomeUnreachable: server: unreachable: fatal: unable to access '{url}/': \
-             Could not resolve host\nerror: the start waits: Unreachable\n"
+            "tree HomeUnreachable: server: fatal: unable to access '{url}/': Could not \
+             resolve host\n{}\n",
+            StartBlocked::Unreachable.line()
         );
         assert_eq!(
             wait_reason(&waits),
             "its home is unreachable, or did not take its stage"
         );
-        // A redirect has its own words: the CO is told to fix the URL.
+        // A redirect has its own wait: the CO is told to fix the URL.
         let redirect = format!(
-            "tree HomeUnreachable: server: redirected: the home redirected to another URL, \
-             which is refused so the credential never reaches another host; set the remote's \
-             URL to the one it redirects to: fatal: unable to access '{url}/': The requested \
-             URL returned error: 301\nerror: the start waits: Unreachable\n"
+            "tree HomeUnreachable: server: the home redirected to another URL, which is \
+             refused so the credential never reaches another host; set the remote's URL to the \
+             one it redirects to: fatal: unable to access '{url}/': The requested URL returned \
+             error: 301\n{}\n",
+            StartBlocked::Redirected.line()
         );
         let told = wait_reason(&redirect);
         assert!(told.starts_with("its home redirected"), "{told}");
         assert!(!told.contains("example.com"), "{told}");
         assert!(create_reason(&redirect).starts_with("the home redirected"));
-        let other = "error: the start waits: OtherVolume(VolumeId(0b1c...))";
+        assert!(wait_reason(&StartBlocked::Raced.line()).starts_with("other starts moved"));
+        let other = StartBlocked::OtherVolume(VolumeId(uuid::Uuid::from_u128(7))).line();
         assert_eq!(
-            wait_reason(other),
+            wait_reason(&other),
             "its home's prefix or its cache is another volume's"
         );
         assert_eq!(wait_reason(url), "see the node plugin's log");

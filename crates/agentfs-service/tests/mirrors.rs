@@ -2082,7 +2082,7 @@ fn a_moved_published_branch_never_holds_a_home() {
     staged.save("a.txt", b"2\n");
     match staged.outcome() {
         Outcome::Held {
-            published: Some(divergence),
+            published: Some(agentfs_contracts::replication::PublishedMiss::Diverged(divergence)),
             ..
         } => {
             assert_eq!(divergence.at.as_str(), "refs/heads/main");
@@ -2264,8 +2264,8 @@ fn overtake(home: &Path, from: &str, to: &str) {
 
 /// A start whose take another start overtook before its stage push (the
 /// home's `holder` names pod 3 by then): its stage lands nothing on the
-/// line, the cache it laid out is removed, never served, and it waits as
-/// fenced; the holder stays pod 3's.
+/// line and saves nothing under `fenced/`, the cache it laid out is
+/// removed, never served, and it waits as fenced; the holder stays pod 3's.
 #[test]
 fn an_overtaken_take_lands_nothing_on_the_line_and_keeps_no_cache() {
     use agentfs_contracts::volume::StartBlocked;
@@ -2298,10 +2298,8 @@ fn an_overtaken_take_lands_nothing_on_the_line_and_keeps_no_cache() {
         let on_home = refs(&home);
         assert_eq!(on_home[&prefixed("vol-h", "line")], line, "the line is A's");
         assert!(
-            saves(&home)
-                .keys()
-                .all(|name| name.starts_with(&prefixed("vol-h", "fenced/uid-2/"))),
-            "{:?}",
+            saves(&home).is_empty(),
+            "a stage never served saves nothing: {:?}",
             saves(&home)
         );
         return;
@@ -2466,6 +2464,87 @@ fn a_fork_left_on_the_home_is_counted_at_the_lay_out() {
     assert_eq!(watch.forks_left(), 1);
     assert_eq!(watch.fenced_saves(), 0);
     drop(b);
+}
+
+/// A remote-backed volume's other mirrors trail its home: they are sent
+/// only values the home's line held. A tail another start's take fenced
+/// reaches no mirror, and once fenced a host sends its mirrors nothing more
+/// (`tree MirrorHeldBack`); a stage the home never took reaches none.
+#[test]
+fn a_fenced_or_never_served_cache_reaches_no_mirror() {
+    use agentfs_contracts::volume::StartBlocked;
+    let Some(stderr) = in_child("a_fenced_or_never_served_cache_reaches_no_mirror") else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = bare(&dir.path().join("home.git"));
+        let mirror = bare(&dir.path().join("mirror.git"));
+        let made =
+            HomeVolume::make_with(dir.path(), &home, &origin(mirror.to_str().unwrap(), None));
+        let (cache_a, cache_b) = two_caches(dir.path());
+        let status = |staged: &Staged, remote: &str| {
+            staged
+                .settle()
+                .into_iter()
+                .find(|status| status.remote.as_str() == remote)
+                .and_then(|status| status.last)
+                .map(|last| last.outcome)
+        };
+        let root = prefixed("vol-h", "root");
+        let row = prefixed("vol-h", "rows/volume");
+        let mut a = HomeVolume::staged(made.start(&cache_a, "uid-1").unwrap());
+        a.save("a.txt", b"from a\n");
+        assert!(held(&status(&a, "home").unwrap()));
+        assert_eq!(status(&a, "origin"), Some(clean()));
+        assert_eq!(refs(&mirror)[&root], a.head());
+        // B takes the line; A records on, fenced.
+        let b = HomeVolume::staged(made.start(&cache_b, "uid-2").unwrap());
+        assert!(held(&status(&b, "home").unwrap()));
+        let before_tail = refs(&mirror)[&root].clone();
+        a.save("tail.txt", b"a's tail\n");
+        assert!(matches!(status(&a, "home"), Some(Outcome::Fenced { .. })));
+        a.save("tail.txt", b"a's tail, again\n");
+        let _ = status(&a, "home");
+        let _ = status(&a, "origin");
+        assert_eq!(
+            refs(&mirror)[&root],
+            before_tail,
+            "A's fenced tail never reaches the mirror"
+        );
+        assert_ne!(refs(&mirror)[&root], a.head());
+        a.unstage();
+        a.domains.stop_settled(Duration::from_millis(200)).unwrap();
+        drop(a);
+        assert_eq!(
+            refs(&mirror)[&root],
+            before_tail,
+            "nor does A's stop send it"
+        );
+        // B stops, settled; then C's stage is refused by the home: the
+        // mirror gets nothing of it.
+        let mut b = b;
+        b.unstage();
+        b.domains.stop_settled(Duration::from_millis(200)).unwrap();
+        drop(b);
+        let mirror_then = refs(&mirror);
+        let closed = closable_under(&home, &prefixed("vol-h", "line"));
+        std::fs::write(&closed, b"").unwrap();
+        let cache_c = dir.path().join("c-cache");
+        match made.start(&cache_c, "uid-3") {
+            Err(agentfs_service::ServiceError::StartWaits(StartBlocked::Unreachable)) => {}
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a start whose stage never landed served"),
+        }
+        assert_eq!(
+            refs(&mirror),
+            mirror_then,
+            "a stage the home never took reaches no mirror"
+        );
+        assert_eq!(refs(&mirror)[&row], mirror_then[&row]);
+        return;
+    };
+    assert!(
+        stderr.contains("tree MirrorHeldBack: origin: held back: another start holds"),
+        "{stderr}"
+    );
 }
 
 /// Every path under `dir`, for a failure's message.

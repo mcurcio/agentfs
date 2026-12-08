@@ -150,8 +150,8 @@ Replication's `Home` through the `git` program: each push is one `git push
 --atomic --porcelain`. `take` writes a `holder` commit leased at the value
 read; `push_line` writes a `line` commit (empty tree, every carried tip a
 parent, each ref an `Agentfs-Line-Ref` trailer) and sends it with the
-changed refs, each leased at the snapshot's value, and the `holder` on a
-release; `Remote::push`, which a fenced writer's saves use, leases each ref
+changed refs, each leased at the snapshot's value, and the `holder` leased
+at the value read on every push (written only on a release); `Remote::push`, which a fenced writer's saves use, leases each ref
 at the value `git ls-remote` listed in the same attempt (the prefix's refs
 and the published branch). So a ref another writer moved, created or
 deleted lands nothing. `read` lists the prefix and reads `holder`'s record,

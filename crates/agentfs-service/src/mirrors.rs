@@ -18,7 +18,11 @@
 //! home's mirror keeps when the home stopped holding every recorded change:
 //! from the read of the built values whose attempt first left it unsettled
 //! (`agentfs_replication::settles`) until an attempt settles it, which
-//! [`HomeWatch`] answers for the `agentfs.home.unsettled_age` gauge.
+//! [`HomeWatch`] answers for the `agentfs.home.unsettled_age` gauge. A
+//! remote-backed volume's other mirrors are sent nothing until the home's
+//! mirror landed the start's stage on the line, and nothing more once an
+//! attempt of it found this hold fenced (`HomeGate`): a cache never served,
+//! or one another start took the line from, reaches no mirror.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -28,8 +32,8 @@ use std::time::{Duration, Instant};
 use agentfs_contracts::name::{Label, RemoteName};
 use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::replication::{
-    BuiltPoint, Carried, CarriedRef, LineSnapshot, Outcome, Prefix, PushFailureKind, PushSettled,
-    RemoteRef, RemoteSpec, RetrySchedule,
+    BuiltPoint, Carried, CarriedRef, LineSnapshot, Outcome, Prefix, PublishedMiss, PushFailureKind,
+    PushSettled, RemoteRef, RemoteSpec, RetrySchedule,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
@@ -77,6 +81,9 @@ struct State {
     stopping: bool,
     /// The stop's built point, for the last attempt (none: no last attempt).
     last_attempt: Option<Carried>,
+    /// The end of the stop's grace, for a remote-backed volume's other
+    /// mirror waiting for its home to hold the last values.
+    grace_ends: Option<Instant>,
     /// The last attempt is repeated until the remote holds its point: the
     /// home's, at a stop that settles.
     settle: bool,
@@ -100,6 +107,9 @@ struct State {
     stops_refused: StopsRefused,
     /// The home's mirror: forks whose rows the lay-out left on the home.
     forks_left: u64,
+    /// Another mirror of a remote-backed volume: why the home held it back,
+    /// once it stopped offering.
+    held_back: Option<HeldBack>,
 }
 
 /// A remote-backed volume's settling stops that ended refused, by why
@@ -118,6 +128,126 @@ pub struct StopsRefused {
 pub(crate) enum StopRefusal {
     ForksLive,
     Unsettled,
+}
+
+/// Why a remote-backed volume's mirror (not its home) was sent nothing
+/// more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldBack {
+    /// The home's line did not hold the values within the stop's grace.
+    NotOnLine,
+    /// The home's mirror found this hold fenced: another start holds the
+    /// line.
+    Fenced,
+}
+
+impl HeldBack {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::NotOnLine => {
+                "held back: the home's line did not hold the last values within the push grace, \
+                 so they were not sent"
+            }
+            Self::Fenced => {
+                "held back: another start holds the home's line, so nothing more is sent"
+            }
+        }
+    }
+}
+
+/// What a remote-backed volume's home lets its other mirrors send
+/// (docs/remotes.md, "Homes"): the values built through the last point the
+/// home's line held, and nothing once an attempt found this hold fenced. A
+/// mirror so trails the home: a stage the home never took, or a tail
+/// another start's take fenced, reaches no mirror.
+struct HomeGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// The last built point the home's line held (its mirror's last offer,
+    /// its last attempt `Held`).
+    through: Option<BuiltPoint>,
+    /// An attempt of the home's mirror found this hold fenced.
+    closed: bool,
+    /// The stop has begun: a mirror's offers no longer wait.
+    stopping: bool,
+}
+
+/// What a mirror may do with values built at one point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// The home's line held them: send.
+    Send,
+    /// This hold is fenced: send nothing more.
+    Closed,
+    /// Not yet: the stop began, or the deadline passed.
+    NotYet,
+}
+
+impl HomeGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The home's mirror was last offered `seen`, its last attempt `last`.
+    fn saw(&self, seen: Option<BuiltPoint>, last: Option<&Outcome>) {
+        let mut state = self.lock();
+        match last {
+            Some(Outcome::Fenced { .. }) => state.closed = true,
+            Some(Outcome::Held { .. }) => state.through = state.through.max(seen),
+            _ => {}
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// The stop has begun.
+    fn stop(&self) {
+        self.lock().stopping = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the home's line held the values built at `at`, or this
+    /// hold is fenced; with no `deadline`, until the stop begins, else
+    /// until the deadline.
+    fn wait(&self, at: BuiltPoint, deadline: Option<Instant>) -> Pass {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return Pass::Closed;
+            }
+            if state.through >= Some(at) {
+                return Pass::Send;
+            }
+            state = match deadline {
+                None if state.stopping => return Pass::NotYet,
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Pass::NotYet;
+                    }
+                    self.changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+    }
 }
 
 struct Shared {
@@ -210,6 +340,8 @@ pub(crate) struct Mirrors {
     /// The schedule a settling stop retries a failed read of the built
     /// values on.
     retry: Option<RetrySchedule>,
+    /// A remote-backed volume's: what its home lets the other mirrors send.
+    gate: Option<Arc<HomeGate>>,
 }
 
 /// A remote-backed volume's home as its mirror starts: the remote, the hold
@@ -233,8 +365,10 @@ impl Mirrors {
         retry: RetrySchedule,
         mut home: Option<HomeBind<'_>>,
     ) -> Result<Self, ServiceError> {
+        let gate = home.as_ref().map(|_| Arc::new(HomeGate::new()));
         let mut mirrors = Self {
             retry: Some(retry),
+            gate: gate.clone(),
             ..Self::default()
         };
         let scratch = state.join("replication");
@@ -267,6 +401,7 @@ impl Mirrors {
                     prefix,
                     retry,
                     home: true,
+                    gate: gate.clone().map(Role::Opens),
                 };
                 let thread = std::thread::Builder::new()
                     .name(format!("tree-mirror-{}", spec.name))
@@ -295,6 +430,7 @@ impl Mirrors {
                 let (name, published) = (spec.name.clone(), spec.published.clone());
                 let identity = identity.clone();
                 let prefix = Prefix::of(&identity.name);
+                let gate = gate.clone().map(Role::Waits);
                 move || {
                     // Before the first push, on the mirror's thread: a
                     // remote's disk never delays a stage.
@@ -308,6 +444,7 @@ impl Mirrors {
                         prefix,
                         retry,
                         home: false,
+                        gate,
                     }
                     .run();
                 }
@@ -419,6 +556,7 @@ impl Mirrors {
             running.shared.update(|state| {
                 state.stopping = true;
                 state.settle = settle;
+                state.grace_ends = Some(deadline);
                 state.last_attempt = if settle || !grace.is_zero() {
                     last_attempt.clone()
                 } else {
@@ -426,6 +564,9 @@ impl Mirrors {
                 };
             });
             running.source.cancel();
+        }
+        if let Some(gate) = &self.gate {
+            gate.stop();
         }
         // The last attempts, within the grace; the home's that settles,
         // until it has.
@@ -582,6 +723,9 @@ impl Mirrors {
             return;
         }
         let cap = Instant::now() + LOCAL_UPDATE_CAP;
+        if let Some(gate) = &self.gate {
+            gate.stop();
+        }
         for running in &self.running {
             running.shared.update(|state| state.stopping = true);
             running.source.cancel();
@@ -658,6 +802,9 @@ enum End {
 
 /// The `final push:` line's outcome.
 fn describe(state: &State, end: End, grace: Duration) -> String {
+    if let Some(held_back) = state.held_back {
+        return held_back.describe().to_owned();
+    }
     if grace.is_zero() {
         // `--push-grace 0`, or a drop with no stop (a start refused after
         // the stage): no last push, whatever the mirror was doing. An
@@ -765,6 +912,17 @@ struct Driver<M> {
     /// The volume's home: when it stopped holding every recorded change is
     /// kept ([`HomeWatch`]).
     home: bool,
+    /// A remote-backed volume's gate: the home's mirror sets it, every
+    /// other mirror offers only what it lets through.
+    gate: Option<Role>,
+}
+
+/// A mirror's part in a remote-backed volume's [`HomeGate`].
+enum Role {
+    /// The home's mirror: its outcomes set the gate.
+    Opens(Arc<HomeGate>),
+    /// Another mirror: it offers only values the home's line held.
+    Waits(Arc<HomeGate>),
 }
 
 impl<M: Replica> Driver<M> {
@@ -802,6 +960,9 @@ impl<M: Replica> Driver<M> {
                 }
             };
             read_failures = 0;
+            if !self.may_offer(carried.at, None) {
+                break;
+            }
             let read_at = Instant::now();
             if !self.begin(read_at) {
                 break;
@@ -820,6 +981,46 @@ impl<M: Replica> Driver<M> {
         }
         self.last_attempt();
         self.shared.update(|state| state.done = true);
+    }
+
+    /// Whether this mirror may offer the values built at `at`: always, but
+    /// for a remote-backed volume's other mirror, which waits until the
+    /// home's line held them (until `deadline`, or with none until the
+    /// stop), and offers nothing once an attempt of the home found this
+    /// hold fenced (`tree MirrorHeldBack`).
+    fn may_offer(&self, at: BuiltPoint, deadline: Option<Instant>) -> bool {
+        let Some(Role::Waits(gate)) = &self.gate else {
+            return true;
+        };
+        match gate.wait(at, deadline) {
+            Pass::Send => true,
+            Pass::Closed => {
+                self.hold_back(HeldBack::Fenced);
+                false
+            }
+            Pass::NotYet => {
+                if deadline.is_some() {
+                    self.hold_back(HeldBack::NotOnLine);
+                }
+                false
+            }
+        }
+    }
+
+    /// This mirror sends nothing more: `why` kept for the `final push:`
+    /// line, and printed once.
+    fn hold_back(&self, why: HeldBack) {
+        let mut state = self.shared.lock();
+        if state.held_back.is_none() {
+            state.held_back = Some(why);
+            drop(state);
+            self.shared.changed.notify_all();
+            eprintln!(
+                "tree MirrorHeldBack: {}: {}",
+                self.mirror.remote(),
+                why.describe()
+            );
+        }
     }
 
     /// Marks an offer of the values read at `read_at` begun, unless the
@@ -842,6 +1043,12 @@ impl<M: Replica> Driver<M> {
     /// An offer ended: its result shared, and a line for each change.
     fn end(&self, offered: Option<&Offered>) {
         self.stop.end_attempt();
+        if let Some(Role::Opens(gate)) = &self.gate {
+            gate.saw(
+                self.mirror.seen(),
+                self.mirror.last().map(|last| &last.outcome),
+            );
+        }
         let seen = self.mirror.seen();
         let last = self.mirror.last().cloned();
         self.shared.update(|state| {
@@ -862,13 +1069,20 @@ impl<M: Replica> Driver<M> {
     /// through the stop's point (`Mirror::settle`, `Mirror::stop_may_end`): a
     /// failed, refused or held attempt is retried, with no deadline.
     fn last_attempt(&mut self) {
-        let (carried, settle) = {
+        let (carried, grace_ends) = {
             let mut state = self.shared.lock();
             let Some(carried) = state.last_attempt.take() else {
                 return;
             };
+            (carried, state.grace_ends)
+        };
+        if !self.may_offer(carried.at, Some(grace_ends.unwrap_or_else(Instant::now))) {
+            return;
+        }
+        let settle = {
+            let mut state = self.shared.lock();
             state.attempting = true;
-            (carried, state.settle)
+            state.settle
         };
         let mut failures = 0u32;
         let read_at = Instant::now();
@@ -983,12 +1197,18 @@ impl<M: Replica> Driver<M> {
                         String::new()
                     }
                 );
-                if let Some(divergence) = published {
-                    eprintln!(
+                match published {
+                    Some(PublishedMiss::Diverged(divergence)) => eprintln!(
                         "tree PushDiverged: {remote}: {} holds {}; left as it is",
                         divergence.at.as_str(),
                         divergence.found
-                    );
+                    ),
+                    Some(PublishedMiss::NotPushed { at, kind, message }) => eprintln!(
+                        "tree PushRefused: {remote}: {}: {kind}: {message}; the line holds \
+                         every value; the branch is pushed again at the home's next attempt",
+                        at.as_str()
+                    ),
+                    None => {}
                 }
             }
             Outcome::Fenced { by, saved } => eprintln!(

@@ -180,14 +180,20 @@ design was reviewed on 2026-10-12.
   (exit 69, `Unavailable`) while the home cannot serve it. Every push to the
   home is one atomic `git push --atomic` of the changed refs and a new
   `line`, each leased with `--force-with-lease` at the line the holder last
-  landed, after agentfs's own fast-forward check; a home must advertise
+  landed, and `holder` leased at the value read, after agentfs's own
+  fast-forward check; a line moved past what the cache knows, by any ref,
+  lands nothing of it (`tree LineMoved`); a home must advertise
   `atomic` and accept leased non-fast-forward updates of `holder` and
   `line`, and SSH homes are refused. A planned move's NodeUnpublish answers
   `Aborted` until the home's line holds every recorded change and the line
   is released, with no deadline. After a node's death the new pod takes the
   line, and the dead pod's later pushes save only what the line lacks, under
-  `fenced/<its pod uid>/` (`tree PushFenced`); a fenced writer pushes to no
-  mirror. DeleteVolume keeps the volume on its home. The chart's git
+  `fenced/<its pod uid>/` (`tree PushFenced`); a stage another take
+  overtook saves nothing. The volume's other mirrors trail its home: they
+  are sent only values the home's line held, and nothing more once the host
+  is fenced (`tree MirrorHeldBack`). A start whose home redirects waits as
+  `Redirected`, and the CO is told to fix the URL. DeleteVolume keeps the
+  volume on its home. The chart's git
   server sets `receive.denyDeletes`. Homes made before this change are not
   read: replace every node plugin pod (the chart uses `OnDelete`) before
   moving a remote-backed volume.
@@ -199,8 +205,9 @@ design was reviewed on 2026-10-12.
   `agentfs.home.forks_left` (`AgentfsHomeForksLeft`) forks a lay-out left on
   the home; a host flushes them at its exit. A lagging mirror of a
   remote-backed volume catches up from the new node's cache after a move, a
-  patch on a base older than the move lands, and a stop that ended without
-  the home settled exits non-zero (service tests). The new pod of a
+  patch on a base older than the move lands, a fenced tail or a stage never
+  served reaches no mirror, and a stop that ended without the home settled
+  is refused (service tests), which the host turns into a non-zero exit. The new pod of a
   planned move starts only once the old node's leaving has settled: the
   driver now has the attach step (below). Forks of remote-backed volumes and homes on a disk attached where
   the pod lands are not built (docs/csi.md, "Remote-backed volumes").

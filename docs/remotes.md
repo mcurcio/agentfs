@@ -158,8 +158,10 @@ remote never delays a save, a landing or another remote.
 - **An attempt is due** as soon as the volume starts, with whatever is
   built, and then whenever the root, the collision refs or the volume row
   changed since the last attempt. The other rows and the notes go with the
-  next attempt, and with the stop's last one. Built events that come during an attempt are read together
-  after it.
+  next attempt, and with the stop's last one. A home's attempt is due
+  whenever any carried value changed, since its line must hold every one
+  ([Homes](#homes)). Built events that come during an attempt are read
+  together after it.
 - **After a failure** (no result: unreachable, refused credentials, an
   untrusted host, a local error) the next attempt waits on the retry
   schedule: 60 s, doubled for each failure in a row, up to 15 min. Built
@@ -296,7 +298,10 @@ coordinate the nodes that serve it:
   of agentfs with the volume's id, the pod's uid (its **hold**), `held` or
   `released`, the holder before it and the node. It is written only when a
   start takes the line and when a planned stop releases it, each push leased
-  at the value read before it.
+  at the value read before it. Every other push of the line leases it too,
+  unchanged: a holder's push lands only while it still holds the line, so
+  an attempt that read the home before another start's take never lands
+  after it.
 - **`line`** is the line itself: a commit whose parents are every carried
   ref's tip (root, `rows/*`, `collisions/*`, the verify notes), each named
   by an `Agentfs-Line-Ref` trailer. Every push of the holder moves it,
@@ -311,26 +316,43 @@ The home is pushed to unlike a mirror:
   first. When it names this cache's hold, held, every carried value that
   changed and a new `line` go in one push, each leased with
   `--force-with-lease=<ref>:<value>` at the line's value (absent: expected
-  absent). A lease lets git move a ref only from that value, but it is a
-  force for git; the fast-forward rule is agentfs's own: before the push,
-  each value must be on the line's history from the line's tip (a
-  collision ref created only), else the attempt sends nothing (`tree
-  LineMoved`, retried on the schedule). The home applies all of them or
+  absent), with `holder` leased at the value read. A lease lets git move a
+  ref only from that value, but it is a force for git; the fast-forward
+  rule is agentfs's own: before the push, each value must be on the line's
+  history from the line's tip (a collision ref created only), else the
+  attempt sends nothing (`tree LineMoved`, retried on the schedule). A line
+  that moved past the one this cache last landed or laid out from is
+  fetched and compared with it: a ref this cache does not carry that it
+  names anew or at another value (an old holder's new client row) is a
+  moved line too, never taken in, since the cache never read it. The home applies all of them or
   none: a lease another writer broke lands nothing, and the attempt reads
   the home again, at most three times, then fails and is retried. libgit2,
   which the mirrors use, never asks for `atomic`
   ([architecture](architecture.md#technology-choices)). The published
   branch, where the remote sets `agentfsRootBranch`, goes after the line in
-  a push of its own, never leased with it: someone else's commit there is
-  reported and left (a published branch belongs to one volume: the CSI
-  driver refuses a remote-backed class whose home sets it).
+  a push of its own, never leased with it: someone else's commit there, a
+  refusal or a push that reached no result is reported (`tree
+  PushDiverged`, `tree PushRefused`) and left, and the attempt is still
+  held (a published branch belongs to one volume: the CSI driver refuses a
+  remote-backed class whose home sets it).
 - **A writer that no longer holds the line is fenced.** When `holder` names
   another pod, or this pod released, nothing of the attempt lands on the
   line: the attempt fetches `line` and saves only the values it lacks,
   each under `fenced/<hold>/<ref>` (a collision under
   `fenced/<hold>/collisions/<tree>/<loser>`), named by the writer's own
-  hold, so two old writers never meet. The writer's mirrors are sent
-  nothing more. It goes on serving its pod until its kubelet stops it.
+  hold, so two old writers never meet. A stage not yet on the line (a take
+  another start overtook) saves nothing: its cache was never served. The
+  writer's mirrors are sent nothing more (next). It goes on serving its pod
+  until its kubelet stops it.
+- **The other mirrors trail the home.** A remote-backed volume's other
+  remotes are sent only values the home's line held: each attempt waits
+  until an attempt of the home's mirror was `Held` at or past its built
+  point, and once one finds the hold fenced the mirrors are sent nothing
+  more (`tree MirrorHeldBack: <remote>: held back: ...`). A stage the home
+  never took, or a tail another start fenced, so reaches no mirror. The
+  cost: while the home is unreachable the mirrors wait with it, and at a
+  stop a mirror gets its last push only if the home's line holds the stop's
+  values within `--push-grace` (`final push: <remote>: held back: ...`).
   `tree PushFenced` stands for the attempt
   ([runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail)).
 - **The create** pushes the Root commit, the rows and the first `line`, with
@@ -411,7 +433,8 @@ attempt, and one for each stale lock it handles at its start:
 | `tree PushDiverged: <remote>: <ref> holds <found>; saved as <save>` | Another writer moved `<ref>` ([A diverged ref](#a-diverged-ref)); `; left as it is` for one only reported |
 | `tree PushFenced: <remote>: <prefix>holder names pod <uid>: another start holds the volume's line; nothing lands on it, and <n> value(s) it lacks are saved under <prefix>fenced/` | A home's writer [no longer holds the line](#homes) |
 | `tree LineMoved: <remote>: <refs> not on this hold's line (written under the holder); nothing is sent, retried on the schedule` | A home's carried ref is off the line this hold leased ([Homes](#homes)) |
-| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused that ref: a hook, a protected branch. Only a smart HTTP or SSH server refuses: a path or `file://` remote runs no hooks ([how a push is made](#the-layout-on-a-remote)) |
+| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused that ref: a hook, a protected branch. Only a smart HTTP or SSH server refuses: a path or `file://` remote runs no hooks ([how a push is made](#the-layout-on-a-remote)). A home's published branch refused or not reached reads `<ref>: <kind>: <message>; the line holds every value; ...` |
+| `tree MirrorHeldBack: <remote>: held back: <why>` | A remote-backed volume's other mirror is sent nothing more: its home found this hold fenced ([Homes](#homes)) |
 | `tree PushHeldBy: <remote>: <ref> holds volume <uuid>'s history; nothing is pushed there` | [Held by another volume](#held-by-another-volume) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again, after any of the others |
 | `tree PushSettled: <remote>: the line holds <prefix>line through <point>` | A home's line holds the attempt's values, after any of the others; `; released at <line>` for a stop's release |

@@ -102,6 +102,14 @@ pub enum StartDecision {
 pub enum StartBlocked {
     /// The home could not be read, or did not take this start's stage push.
     Unreachable,
+    /// The home answered with an HTTP redirect, which is never followed so
+    /// a credential never reaches another host: the home remote's URL must
+    /// be the one it redirects to (`PushFailureKind::Redirected`).
+    Redirected,
+    /// Other starts' takes or releases moved the home's `holder` under
+    /// every take this start tried: the home answered, and the start is
+    /// asked again.
+    Raced,
     /// The home holds no line for the volume: lost or misconfigured. A
     /// start never creates.
     Lost,
@@ -121,6 +129,27 @@ pub enum StartBlocked {
     /// Another start took the line after this one did: its cache, never
     /// served, was removed, and the start is asked again.
     Fenced,
+}
+
+impl StartBlocked {
+    /// What a host's line for a start that waits begins with.
+    pub const LINE: &'static str = "tree StartWaits: ";
+
+    /// The host's line for this wait: [`StartBlocked::LINE`], the variant's
+    /// name (with what it carries), and that nothing was served.
+    pub fn line(&self) -> String {
+        format!("{}{self:?}: nothing was served or written", Self::LINE)
+    }
+
+    /// The name of the last wait a host's `log` printed with
+    /// [`StartBlocked::line`] (`Unreachable`, `OtherVolume`, ...); none when
+    /// it printed none.
+    pub fn named_in(log: &str) -> Option<&str> {
+        log.lines().rev().find_map(|line| {
+            let rest = &line[line.find(Self::LINE)? + Self::LINE.len()..];
+            rest.split(|c: char| !c.is_ascii_alphanumeric()).next()
+        })
+    }
 }
 
 /// One step of the start decision: the home is asked only when the cache

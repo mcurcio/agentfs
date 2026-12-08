@@ -758,7 +758,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   leaving pushing its tail before the next pod lays out, a cache laid out
   and never staged laid out again, a lay-out that failed laid out again
   without a second take, a take another start overtook before its stage
-  serving nothing, a start served only once its stage lands, a stop settled
+  serving and saving nothing, a fenced tail or a stage never served
+  reaching no mirror, a start served only once its stage lands, a stop settled
   only once released, a leaving restarted after its release writing
   nothing, a stop refused while a fork lives, a fork row left on the home
   counted, a restore, a revert and a patch reaching before a move, and a
@@ -772,8 +773,10 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   leaving with a live fork exiting non-zero); the atomic push
   against a real bare repository (`agentfs-transport`'s `home` tests: a stale
   expected value on any ref refuses the whole push, a take or a line push at
-  a stale lease lands nothing, a home without `atomic`, the line fetched
-  with its whole history and only what it names).
+  a stale lease lands nothing, a line push after another take lands
+  nothing, a home without `atomic`, the line fetched with its whole history
+  and only what it names); the CO's words for each wait, read from the
+  host's own line (`supervisor`'s unit tests).
 - **Hermes** (`ci/e2e-hermes-kind.sh csi`, the hermes workflow): upstream
   Hermes on a claim of the driver with a `hermes` profile, its remote logged as
   mirrored and its patch source built, and a pod restart onto a new host that reads what
@@ -918,7 +921,7 @@ changed profile reaches it. The host then:
 | none | the prefix carries the id, and `holder` names another pod, released or held, or none | takes the line for the pod (`holder` written leased at the value read; `tree LineTaken: <volume>: the home <remote>'s holder names pod <uid> ...`), then lays out as the next row |
 | none | `holder` names this pod, held | fetches `line` by name with its full history, lays the cache out at its root with every counter past the highest that history carries, records `VolumeStaged` for the pod and pushes it, leased at the line it fetched, and serves only once that push lands (`tree CacheLaidOut: <volume>: at <root> of the home <remote>; its stage is on the line`) |
 | staged for another pod | not asked | waits (`tree StartWaits: OtherHoldsCache`): the plugin lets that pod's cache leave first |
-| any | unreachable, no line, or another volume's | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable`, and the kubelet retries |
+| any | unreachable, redirected, no line, or another volume's | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable` naming the reason (a redirect: set the home remote's URL to the one it redirects to), and the kubelet retries |
 
 Through the driver, a node's cache for an older pod leaves before a new pod
 is served there: a rebooted node's kubelet unpublishes the old pod, whose
@@ -935,7 +938,12 @@ last push moved the line after this start fetched it), the cache, never
 served, is removed and the start waits (`tree StageNotLanded`, then `tree
 StartWaits`); the kubelet's retry finds `holder` still its own and lays out
 again without taking it again. A take that loses its lease (another take, or
-a release) reads the home again, at most four times.
+a release) reads the home again, at most four times, then waits (`tree
+StartRaced`, `StartWaits: Raced`). A stage leased at the line it laid out
+from never takes in what another writer put on the line after it: a line
+moved past it, by any ref, ends the stage as a moved line, and the next
+start lays out again. A stage another start's take overtook saves nothing
+under `fenced/`: its cache was never served.
 
 A lay-out writes `<state>.laying-out` (durably) before it starts and removes
 it once the stage push landed. A start that finds it removes the cache,
@@ -1024,13 +1032,10 @@ back with its host still running, every push it makes saves only what the
 line lacks, under `fenced/<hold>/`, and never moves the line, the root or
 the published branch, nor reaches a mirror (`tree PushFenced` in its plugin
 log). When its kubelet unpublishes the old pod, the leaving saves the tail
-the same way and removes the cache. A mirror of the profile that the dead
-node reached before its home may hold part of that tail: the new node's
-pushes there find the mirror's root off its line and save under
-`diverged/` on the mirror, as on any mirror
-([remotes](remotes.md#a-diverged-ref)); this case is not tested. A mirror
-that only lagged catches up from the new cache, which holds the whole
-history. Read and
+the same way and removes the cache. The profile's other mirrors are sent
+only values the home's line held ([remotes](remotes.md#homes)), so none
+holds a tail the line lacks; a mirror that only lagged catches up from the
+new cache, which holds the whole history. Read and
 recover the saves with [runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail).
 
 **Deleting a claim** removes nothing: the volume stays on its home, under
@@ -1075,7 +1080,9 @@ libgit2: libgit2 never asks for the `atomic` capability
 volume's whole history, every lay-out, a pod replaced on the same node
 included, since the plugin removes the cache after each stop; it is not
 measured. Each push writes one `line` commit, about 45 bytes for each
-carried ref, unreachable after the next push.
+carried ref, unreachable after the next push, and a release one `holder`
+commit; both stay loose in the cache's `replication/<home>.git` until the
+cache is removed (nothing collects them: one file per push).
 
 **Not tested:** homes on GitHub, GitLab or Gitea (their `atomic` is
 documented, not run); the no-op DeleteVolume called by every node's

@@ -116,7 +116,7 @@ fn stage_with<T: Send + 'static>(
     let mut domains = match staged() {
         Ok(domains) => domains,
         Err(ServiceError::StartWaits(blocked)) => {
-            eprintln!("tree StartWaits: {blocked:?}: nothing was served or written");
+            eprintln!("{}", blocked.line());
             return Ok(Err(ExitCode::from(super::host::EXIT_HOME_WAITS)));
         }
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(Err(busy())),

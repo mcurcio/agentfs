@@ -237,6 +237,24 @@ impl Prefix {
             .map(|_| RemoteRef(name.to_owned()))
     }
 
+    /// What every client row's name under the prefix starts with:
+    /// `<refs>rows/clients/`.
+    pub fn client_rows(&self) -> String {
+        format!("{}rows/clients/", self.refs())
+    }
+
+    /// What every fork's row name under the prefix starts with, its fork
+    /// number after it: `<refs>rows/trees/fork/`.
+    pub fn fork_rows(&self) -> String {
+        format!("{}rows/trees/fork/", self.refs())
+    }
+
+    /// `atomic-probe`: the ref a home's dry-run push names to read whether
+    /// it advertises atomic pushes; never written.
+    pub fn atomic_probe(&self) -> RemoteRef {
+        RemoteRef(format!("{}atomic-probe", self.refs()))
+    }
+
     /// `refs/agentfs/<volume>/v<MAJOR>/`: where the prefix's refs live.
     pub fn refs(&self) -> String {
         format!("refs/agentfs/{}/v{MAJOR}/", self.volume)
@@ -726,9 +744,11 @@ pub trait Home: Remote {
 
     /// One atomic push of the line: each of `pushes` whose value differs
     /// from `expect`'s leased at `expect`'s value (absent: expected absent),
-    /// and a new `line` naming `expect`'s refs with `pushes` over them,
-    /// leased at `expect.value`; with `release`, `holder` written with the
-    /// record, leased at the value given.
+    /// a new `line` naming `expect`'s refs with `pushes` over them, leased
+    /// at `expect.value`, and `holder` leased at `holder`, the value the
+    /// writer read naming it: a push lands only while its writer holds the
+    /// line. With `release`, `holder` is written with the record; without,
+    /// it is left at `holder`.
     ///
     /// # Errors
     ///
@@ -737,7 +757,8 @@ pub trait Home: Remote {
         &mut self,
         pushes: &[RefPush],
         expect: &LineSnapshot,
-        release: Option<(&HolderRecord, CommitId)>,
+        holder: CommitId,
+        release: Option<&HolderRecord>,
     ) -> Result<LinePushed, RemoteError>;
 }
 
@@ -855,6 +876,21 @@ pub struct Divergence {
     pub saved_as: Option<RemoteRef>,
 }
 
+/// A home's published branch left where it was after a held attempt: only
+/// reported, it never holds the home back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishedMiss {
+    /// Someone else moved the branch off this volume's history.
+    Diverged(Divergence),
+    /// The push of the branch reached no result, or the home refused it (a
+    /// protected branch, a hook): `kind` says which.
+    NotPushed {
+        at: RemoteRef,
+        kind: PushFailureKind,
+        message: String,
+    },
+}
+
 /// What one attempt at one remote settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -882,17 +918,18 @@ pub enum Outcome {
     /// (docs/remotes.md, "Homes"): its push landed, leased at the line's
     /// snapshot, or the line held them already. `released`: the planned
     /// stop's last push released the line with them. `published`: the
-    /// published branch, pushed after the line, found moved by someone else
-    /// (left as it is, only reported).
+    /// published branch, pushed after the line, found moved by someone else,
+    /// refused or not reached (left as it is, only reported).
     Held {
         line: CommitId,
         released: bool,
-        published: Option<Divergence>,
+        published: Option<PublishedMiss>,
     },
     /// A home's `holder` names another hold: nothing of this writer's lands
     /// on the line. Each carried value the line lacks went to its save
-    /// under `fenced/<hold>/` (`saved`); none went anywhere else, and
-    /// mirrors get nothing.
+    /// under `fenced/<hold>/` (`saved`); none went anywhere else, and the
+    /// volume's other mirrors are sent nothing more. A stage not yet on the
+    /// line saves nothing (`saved` empty).
     Fenced {
         /// The pod whose hold `holder` names; none when released by it.
         by: Option<Label>,
@@ -1018,6 +1055,21 @@ mod tests {
             format!("refs/agentfs/vol-a/{v}/holder")
         );
         assert_eq!(p.line().as_str(), format!("refs/agentfs/vol-a/{v}/line"));
+        assert_eq!(
+            p.carried(CarriedRef::Row(RowRef::Trees(fork)))
+                .as_str()
+                .strip_prefix(&p.fork_rows()),
+            Some("7")
+        );
+        assert!(
+            p.carried(CarriedRef::Row(RowRef::Clients(TreeId::Root)))
+                .as_str()
+                .starts_with(&p.client_rows())
+        );
+        assert_eq!(
+            p.atomic_probe().as_str(),
+            format!("refs/agentfs/vol-a/{v}/atomic-probe")
+        );
         let hold = Label::parse("pod-1").unwrap();
         assert_eq!(
             p.fenced(&hold, CarriedRef::Row(RowRef::Volume)).as_str(),

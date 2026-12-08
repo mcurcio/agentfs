@@ -421,6 +421,14 @@ fn record(pod: &str, state: HolderState) -> HolderRecord {
 }
 
 /// The home as a start binds it: no store, its own scratch.
+/// The line taken for `pod` on a home with no holder: the holder's value.
+fn taken(home: &mut HomeRemote, pod: &str) -> CommitId {
+    match home.take(None, &record(pod, HolderState::Held)).unwrap() {
+        Taken::Taken(value) => value,
+        lost => panic!("the take lost: {lost:?}"),
+    }
+}
+
 fn bare(setup: &Setup, scratch: &str) -> HomeRemote {
     HomeRemote::bind(
         None,
@@ -499,6 +507,7 @@ fn fetch_line_brings_full_history_and_only_what_the_line_names() {
     let setup = Setup::new();
     let (root, row) = setup.created();
     let mut home = setup.home();
+    let held = taken(&mut home, "pod-a");
     let snapshot = home.fetch_line().unwrap();
     let root2 = commit(
         &setup.store,
@@ -517,6 +526,7 @@ fn fetch_line_brings_full_history_and_only_what_the_line_names() {
                 ff(clients_ref.clone(), clients),
             ],
             &snapshot,
+            held,
             None,
         )
         .unwrap();
@@ -570,6 +580,7 @@ fn a_line_push_at_a_stale_snapshot_lands_nothing() {
     let setup = Setup::new();
     let (root, row) = setup.created();
     let mut ours = setup.home();
+    let held = taken(&mut ours, "pod-a");
     let stale = ours.fetch_line().unwrap();
     // Another writer, with its own copy of the store's objects.
     let mut theirs = HomeRemote::bind(
@@ -579,20 +590,59 @@ fn a_line_push_at_a_stale_snapshot_lands_nothing() {
         prefix(),
     )
     .unwrap();
+    // A writer reads the holder it leases (`Home::read`) before it pushes.
+    assert!(matches!(theirs.read().unwrap(), HomeSeen::Seen(_)));
     let at = theirs.fetch_line().unwrap();
     let row2 = commit(&setup.store, Some(row), &save("their row", 9));
-    let moved = theirs.push_line(&[ff(row_ref(), row2)], &at, None).unwrap();
+    let moved = theirs
+        .push_line(&[ff(row_ref(), row2)], &at, held, None)
+        .unwrap();
     assert!(matches!(moved, LinePushed::Landed(_)), "{moved:?}");
     let line_now = setup.on_home(&prefix().line());
 
     let root2 = commit(&setup.store, Some(root), &save("root 2", 3));
     assert_eq!(
-        ours.push_line(&[ff(root_ref(), root2)], &stale, None)
+        ours.push_line(&[ff(root_ref(), root2)], &stale, held, None)
             .unwrap(),
         LinePushed::LeaseLost
     );
     assert_eq!(setup.on_home(&root_ref()), Some(root));
     assert_eq!(setup.on_home(&prefix().line()), line_now);
+}
+
+/// A holder's line push is leased at the `holder` it read: once another
+/// pod took the line, the old holder's push lands nothing, even at the
+/// line it fetched, so no ref lands on the line behind the new holder's
+/// back.
+#[test]
+fn a_line_push_after_another_take_lands_nothing() {
+    let setup = Setup::new();
+    let (root, row) = setup.created();
+    let mut old = setup.home();
+    let held = taken(&mut old, "pod-a");
+    let snapshot = old.fetch_line().unwrap();
+    let taken_by_b = bare(&setup, "b")
+        .take(Some(held), &record("pod-b", HolderState::Held))
+        .unwrap();
+    assert!(matches!(taken_by_b, Taken::Taken(_)), "{taken_by_b:?}");
+    let line_then = setup.on_home(&prefix().line());
+    let clients = commit(&setup.store, None, &save("clients", 15));
+    let clients_ref = prefix().carried(CarriedRef::Row(RowRef::Clients(TreeId::Root)));
+    let row2 = commit(&setup.store, Some(row), &save("row 2", 16));
+    assert_eq!(
+        old.push_line(
+            &[ff(clients_ref.clone(), clients), ff(row_ref(), row2)],
+            &snapshot,
+            held,
+            None
+        )
+        .unwrap(),
+        LinePushed::LeaseLost
+    );
+    assert_eq!(setup.on_home(&prefix().line()), line_then);
+    assert_eq!(setup.on_home(&clients_ref), None);
+    assert_eq!(setup.on_home(&row_ref()), Some(row));
+    assert_eq!(setup.on_home(&root_ref()), Some(root));
 }
 
 /// The stop's release moves the holder with the line, both leased, in one
@@ -612,7 +662,7 @@ fn a_release_moves_the_holder_with_the_line() {
     let root2 = commit(&setup.store, Some(root), &save("root 2", 3));
     let released = record("pod-a", HolderState::Released);
     let landed = home
-        .push_line(&[ff(root_ref(), root2)], &snapshot, Some((&released, held)))
+        .push_line(&[ff(root_ref(), root2)], &snapshot, held, Some(&released))
         .unwrap();
     assert!(matches!(landed, LinePushed::Landed(_)), "{landed:?}");
     assert_eq!(setup.on_home(&root_ref()), Some(root2));
@@ -636,7 +686,7 @@ fn a_release_moves_the_holder_with_the_line() {
     let snapshot = home.fetch_line().unwrap();
     let root3 = commit(&setup.store, Some(root2), &save("root 3", 4));
     assert_eq!(
-        home.push_line(&[ff(root_ref(), root3)], &snapshot, Some((&released, held)))
+        home.push_line(&[ff(root_ref(), root3)], &snapshot, held, Some(&released))
             .unwrap(),
         LinePushed::LeaseLost
     );
@@ -1104,9 +1154,10 @@ fn a_slow_transfer_that_keeps_moving_is_not_killed() {
         .commit(None, &sig, &sig, &save("big", 3), &tree, &[&parent])
         .unwrap();
     let mut home = setup.home();
+    let held = taken(&mut home, "pod-a");
     let snapshot = home.fetch_line().unwrap();
     let sent = home
-        .push_line(&[ff(root_ref(), big)], &snapshot, None)
+        .push_line(&[ff(root_ref(), big)], &snapshot, held, None)
         .unwrap();
     assert!(matches!(sent, LinePushed::Landed(_)), "{sent:?}");
     // About 1.2 MB, 4 KiB every 20 ms: some 6 s, three times the limit.

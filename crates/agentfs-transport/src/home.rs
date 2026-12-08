@@ -729,13 +729,12 @@ impl HomeRemote {
                     )
                 })
         };
-        let refs = self.prefix.refs();
         let mut floors = Floors {
             opens: highest(&message(root)?, OPEN_TRAILER),
             ..Floors::default()
         };
-        let clients = format!("{refs}rows/clients/");
-        let forks = format!("{refs}rows/trees/fork/");
+        let clients = self.prefix.client_rows();
+        let forks = self.prefix.fork_rows();
         for (name, tip) in carried {
             let text = message(*tip)?;
             let event = highest(&text, EVENT_TRAILER);
@@ -761,7 +760,7 @@ impl HomeRemote {
             return Err(RemoteError::Cancelled);
         }
         let store = self.work_dir()?;
-        let probe = format!("{tip}:{}atomic-probe", self.prefix.refs());
+        let probe = format!("{tip}:{}", self.prefix.atomic_probe().as_str());
         let url = self.spec.push_url.clone();
         let out = self.run(
             &store,
@@ -1197,7 +1196,8 @@ impl Home for HomeRemote {
         &mut self,
         pushes: &[RefPush],
         expect: &LineSnapshot,
-        release: Option<(&HolderRecord, CommitId)>,
+        holder: CommitId,
+        release: Option<&HolderRecord>,
     ) -> Result<LinePushed, RemoteError> {
         crate::init();
         let TipOwner::Volume(id) = expect.owner else {
@@ -1225,15 +1225,23 @@ impl Home for HomeRemote {
             new: line,
             expected: Some(oid(expect.value)),
         });
-        if let Some((record, value)) = release {
-            let holder = self.write_holder(record)?;
-            self.holders.insert(commit_id(holder), record.clone());
-            updates.push(Update {
-                name: self.prefix.holder().as_str().to_owned(),
-                new: holder,
-                expected: Some(oid(value)),
-            });
-        }
+        // `holder` is leased in every push, written only by a release: a
+        // push lands only while its writer holds the line, so an old
+        // holder's attempt that read the home before a take never lands
+        // after it.
+        let new_holder = match release {
+            Some(record) => {
+                let written = self.write_holder(record)?;
+                self.holders.insert(commit_id(written), record.clone());
+                written
+            }
+            None => oid(holder),
+        };
+        updates.push(Update {
+            name: self.prefix.holder().as_str().to_owned(),
+            new: new_holder,
+            expected: Some(oid(holder)),
+        });
         match self.atomic(&updates)? {
             Pushed::Applied(_) => Ok(LinePushed::Landed(commit_id(line))),
             Pushed::Moved => Ok(LinePushed::LeaseLost),

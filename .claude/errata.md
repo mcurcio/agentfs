@@ -3183,3 +3183,27 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   now stops and joins the mirrors before the removal (`Mirrors::stop_and_join`).
 - **`Replica::settled` renamed `stop_may_end`** (tests-8): a fenced home's stop may end without the home
   being settled.
+
+## 2026-12-08, PR 54 fix round after the Q1/Q2 review: where the build departs from q1q2-design.md
+
+- **Every line push leases `holder`.** The design leased `holder` only at a take and a release, so an old
+  holder's attempt that read the home before a take could land a ref (a new client row) after it, which the new
+  cache's stage then adopted through a refetch: floors wrong, and every later push `LineMoved`. Built: every
+  `push_line` leases `holder` at the value read (a no-op update unless releasing), and a line fetched past the
+  snapshot a hold knows is compared with it: a ref it does not carry, new or moved, is `LineMoved`, never taken
+  in. Proved by `a_line_push_after_another_take_lands_nothing` (transport),
+  `every_line_push_leases_the_holder_read` and `a_ref_new_on_the_line_since_the_snapshot_is_a_moved_line`
+  (replication). Cost: git sends no command for a ref already at its value, so the `holder` lease is checked
+  against the advertisement only, a window of one push's update; the comparison with the known snapshot covers
+  that window for the stage.
+- **Mirrors trail the home** (replaces "Mirrors are still offered the local built point" above). A remote-backed
+  volume's other mirrors are sent only values built at or before the home's last `Held` point, and nothing once
+  the home finds the hold fenced (`tree MirrorHeldBack`). Cost: while the home is unreachable the mirrors wait
+  with it, and a stop's last mirror push needs the home settled within `--push-grace`.
+- **A stage that never served saves nothing** when fenced (design test `home::a_lost_take_lands_and_keeps_nothing`).
+- **The published branch on a home** refused or unreached is `Held { published: Some(PublishedMiss::NotPushed) }`,
+  not a failed attempt.
+- **A home's attempt is due at any carried value's change**, not only root, collisions and the volume row.
+- **The CO's reason was never read.** `wait_reason` looked for `the start waits: `, a line no host prints; the host
+  prints `tree StartWaits: <why>`. Both sides now use `StartBlocked::line` and `StartBlocked::named_in`; a redirect
+  (`StartBlocked::Redirected`) and a start that lost every take (`StartBlocked::Raced`) have their own waits.

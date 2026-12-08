@@ -135,8 +135,8 @@ decision is the mirror's. What it does on a remote is in
 | `wait()` | What the driver waits for next: `Wait::Built { after }`, a built point past the last offered, or `Wait::Retry { at_most }` after a failure |
 | `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root, the collision refs or the volume row changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
 | `finish(&carried)` | The stop's last attempt, never retried; none when the last attempt carried the same values and either pushed with nothing diverged or refused, or found the prefix held by another volume |
-| `settle(&carried)` | A settling stop's attempt: one attempt unless `settled(carried.at)`. Unlike `finish`, a last `HeldBy` is attempted again, because it does not settle |
-| `settled(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
+| `settle(&carried)` | A settling stop's attempt: one attempt unless `stop_may_end(carried.at)`. Unlike `finish`, a last `HeldBy` is attempted again, because it does not settle |
+| `stop_may_end(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
 | `last()`, `seen()`, `remote()` | The last `PushSettled`, the last built point offered, the remote's name |
 
 A remote-backed volume's home ([remotes](../remotes.md#homes)) has a
@@ -150,21 +150,26 @@ mirror of its own, `agentfs_replication::HomeMirror`, over Replication's
 | `take(expect, &record)` | Writes `holder` leased at `expect` (none: absent): `Taken::Taken(value)` or `Taken::LeaseLost` |
 | `fetch_line()` | Fetches `line` by name with its full history: a `LineSnapshot` (its value, root, owner, every carried ref it names and the `Floors` a laid-out journal starts past) |
 | `holds(tip, of)` | Whether `of` is `tip` or on its history, in what the home's repository holds |
-| `push_line(pushes, &expect, release)` | One atomic push of the changed refs and a new `line`, leased at `expect`'s values, and with `release` (`{hold, released}` and the `holder` value it is leased at) the holder too: `LinePushed::Landed(line)`, `LeaseLost` or `Refused` |
+| `push_line(pushes, &expect, holder, release)` | One atomic push of the changed refs and a new `line`, leased at `expect`'s values, with `holder` leased at the value read (unchanged, or with `release` written `{hold, released}`): `LinePushed::Landed(line)`, `LeaseLost` or `Refused` |
 
 `HomeMirror::new(remote, volume, hold, retry, home, snapshot, published)`
 pushes as the hold `hold` (the pod uid of the cache's stage), its first push
 leased at `snapshot` (a lay-out's), the root also published as `published`
 after the line. It has the mirror's calls (`wait`, `offer`, `finish`,
-`settle`, `settled`, `last`, `seen`, `remote`; both implement
+`settle`, `stop_may_end`, `last`, `seen`, `remote`; both implement
 `agentfs_replication::Replica`), and one judge for every attempt: the home
 read; another volume's prefix is `HeldBy`; a `holder` that is not this hold,
 held, is `Fenced { by, saved }` (the line fetched, each carried value it
 lacks saved under `Prefix::fenced(hold, of)` or `fenced_collision`, the line
-untouched); else each value is checked on the line's history (`LineMoved`
-when one is not) and `push_line` sends them, `Held { line, released,
-published }`. A lost lease reads the home again, at most three times, then
-fails. `settle` releases the line; `settled(through)` holds once an attempt
+untouched; a stage not yet on the line, constructed with a snapshot and
+never `Held`, saves nothing); else each value is checked on the line's
+history, and a line fetched past the snapshot this hold knows is compared
+with it (`LineMoved` for a value off the line, or a ref this push does not
+carry that the line names anew), and `push_line` sends them, `Held { line,
+released, published }` (`published`: a `PublishedMiss`, the branch
+diverged, refused or not reached, only reported). A home's attempt is due
+at any carried value's change. A lost lease reads the home again, at most
+three times, then fails. `settle` releases the line; `stop_may_end(through)` holds once an attempt
 at or past `through` was `Held { released: true }` or `Fenced`. `settles`
 counts `Held` alone.
 
@@ -182,7 +187,10 @@ pod), `Settle { hold }` (a leaving, as its cache's hold), `Take { expect }`
 `expect`), `LayOut` (no cache, and `holder` names this pod, held), or
 `Wait(StartBlocked)`: `Unreachable`, `Lost`, `OtherVolume`,
 `OtherHoldsCache` (a cache of another pod: it leaves first), `NoHold`,
-`LineMoved`, `NoCache` or `Fenced`.
+`LineMoved`, `NoCache` or `Fenced`; the service adds `Redirected` (a home
+that redirects) and `Raced` (every take lost). `StartBlocked::line()` is
+the host's `tree StartWaits: <why>` line, and `StartBlocked::named_in(log)`
+reads `<why>` back, which the CSI driver turns into the CO's words.
 `Volume::stage_for(at, pod, by)` stages for a workload pod: its
 `VolumeStaged` names the pod, and a volume already staged records nothing.
 `Volume::stage_anew(at, pod, by)` always records a `VolumeStaged`, so a

@@ -518,7 +518,7 @@ pod's node, or a deleted pod, moves it: nothing is cordoned or pinned.
 |---|---|
 | Integration point | Kubernetes adapter |
 | Sharing | one pod per claim, on whichever node it lands |
-| Remotes | the home holds the volume's history under `refs/agentfs/<volume>/v0/`; the profile's other remotes stay mirrors |
+| Remotes | the home holds the volume's history under `refs/agentfs/<volume>/v0/`; the profile's other remotes stay mirrors, sent only what the home's line holds |
 
 - **The workload sees** its files on the new node at the old pod's last
   change.
