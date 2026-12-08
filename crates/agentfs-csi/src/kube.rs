@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::server_home::{Unreached, chain, https_client};
+use crate::server_home::{Unreached, https_request};
 
 /// Where an in-cluster pod finds its token and the cluster's CA.
 pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -81,7 +81,7 @@ impl Kube {
 
     async fn call(
         &self,
-        method: reqwest::Method,
+        method: &str,
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value), KubeError> {
@@ -91,24 +91,18 @@ impl Kube {
                 self.token.display()
             ))
         })?;
-        let client = https_client(&self.ca)?;
-        let mut request = client
-            .request(method, format!("{}{path}", self.base))
-            .bearer_auth(token.trim());
-        if let Some(body) = body {
-            request = request
-                .header("content-type", "application/json")
-                .body(body.to_string());
+        let mut headers = vec![("authorization", format!("Bearer {}", token.trim()))];
+        if body.is_some() {
+            headers.push(("content-type", "application/json".to_owned()));
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| KubeError::Unreached(chain(&e)))?;
-        let status = response.status().as_u16();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| KubeError::Unreached(chain(&e)))?;
+        let (status, bytes) = https_request(
+            &self.ca,
+            method,
+            &format!("{}{path}", self.base),
+            &headers,
+            body.map(Value::to_string).unwrap_or_default().into_bytes(),
+        )
+        .await?;
         Ok((
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
@@ -134,9 +128,7 @@ impl Kube {
     ///
     /// [`KubeError`].
     pub async fn create(&self, collection: &str, object: &Value) -> Result<Made, KubeError> {
-        let (status, body) = self
-            .call(reqwest::Method::POST, collection, Some(object))
-            .await?;
+        let (status, body) = self.call("POST", collection, Some(object)).await?;
         match status {
             200..=202 => Ok(Made::Created),
             409 => Ok(Made::AlreadyExists),
@@ -150,7 +142,7 @@ impl Kube {
     ///
     /// [`KubeError`].
     pub async fn get(&self, path: &str) -> Result<Option<Value>, KubeError> {
-        let (status, body) = self.call(reqwest::Method::GET, path, None).await?;
+        let (status, body) = self.call("GET", path, None).await?;
         match status {
             200 => Ok(Some(body)),
             404 => Ok(None),
@@ -165,7 +157,7 @@ impl Kube {
     ///
     /// [`KubeError`].
     pub async fn replace(&self, path: &str, object: &Value) -> Result<(), KubeError> {
-        let (status, body) = self.call(reqwest::Method::PUT, path, Some(object)).await?;
+        let (status, body) = self.call("PUT", path, Some(object)).await?;
         match status {
             200 | 201 => Ok(()),
             _ => Err(Self::refused(&format!("PUT {path}"), status, &body)),

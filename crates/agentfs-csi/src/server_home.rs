@@ -418,19 +418,98 @@ pub fn tls_trusting(ca: &Path) -> Result<rustls::ClientConfig, Unreached> {
     .map(|b| b.with_root_certificates(roots).with_no_client_auth())
 }
 
-/// A reqwest client over [`tls_trusting`]`(ca)`, through no proxy: the
-/// server and the Kubernetes API are inside the cluster.
+/// How long one HTTPS request may take, connection included.
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One HTTPS request to `url`, its certificate checked against [`tls_trusting`]`(ca)`,
+/// through no proxy (the server and the Kubernetes API are inside the
+/// cluster), on a connection of its own: the answer's status and body.
 ///
 /// # Errors
 ///
-/// [`Unreached`].
-pub fn https_client(ca: &Path) -> Result<reqwest::Client, Unreached> {
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls_trusting(ca)?)
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| Unreached(format!("the HTTPS client: {e}")))
+/// [`Unreached`]: the CA file, the connection, TLS, or no answer within
+/// [`REQUEST_TIMEOUT`].
+pub async fn https_request(
+    ca: &Path,
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>), Unreached> {
+    tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        request_once(ca, method, url, headers, body),
+    )
+    .await
+    .map_err(|_| Unreached(format!("{url}: no answer within {REQUEST_TIMEOUT:?}")))?
+}
+
+async fn request_once(
+    ca: &Path,
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>), Unreached> {
+    use http_body_util::BodyExt as _;
+
+    let failed = |e: &dyn std::error::Error| Unreached(format!("{url}: {}", chain(e)));
+    let uri: hyper::Uri = url.parse().map_err(|e| failed(&e))?;
+    if uri.scheme_str() != Some("https") {
+        return Err(Unreached(format!("{url}: not an https:// URL")));
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| Unreached(format!("{url}: no host")))?
+        .clone();
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = authority.port_u16().unwrap_or(443);
+    let name = rustls_pki_types::ServerName::try_from(host.clone()).map_err(|e| failed(&e))?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_trusting(ca)?));
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| failed(&e))?;
+    let tls = connector.connect(name, tcp).await.map_err(|e| failed(&e))?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .map_err(|e| failed(&e))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut request = hyper::Request::builder()
+        .method(method)
+        .uri(uri.path_and_query().map_or("/", |p| p.as_str()))
+        .header(hyper::header::HOST, authority.as_str());
+    for (name, value) in headers {
+        request = request.header(*name, value.as_str());
+    }
+    let request = request
+        .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
+        .map_err(|e| failed(&e))?;
+    let response = sender.send_request(request).await.map_err(|e| failed(&e))?;
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| failed(&e))?
+        .to_bytes();
+    Ok((status, bytes.to_vec()))
+}
+
+/// `Authorization: Basic` for `login`.
+fn basic_auth(login: &Login) -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", login.username, login.password))
+    )
 }
 
 /// CreateVolume's side of the admin request: `POST <server>/admin/v1/ensure`
@@ -456,21 +535,19 @@ impl AdminClient {
         install: &Login,
         request: &EnsureRequest,
     ) -> Result<EnsureResult, Unreached> {
-        let client = https_client(&self.ca)?;
         let url = format!("{}{ENSURE_PATH}", self.server.trim_end_matches('/'));
-        let response = client
-            .post(&url)
-            .basic_auth(&install.username, Some(&install.password))
-            .header("content-type", "application/json")
-            .body(serde_json::to_vec(request).map_err(|e| Unreached(e.to_string()))?)
-            .send()
-            .await
-            .map_err(|e| Unreached(format!("{url}: {}", chain(&e))))?;
-        let status = response.status().as_u16();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| Unreached(format!("{url}: {}", chain(&e))))?;
+        let body = serde_json::to_vec(request).map_err(|e| Unreached(e.to_string()))?;
+        let (status, body) = https_request(
+            &self.ca,
+            "POST",
+            &url,
+            &[
+                ("authorization", basic_auth(install)),
+                ("content-type", "application/json".to_owned()),
+            ],
+            body,
+        )
+        .await?;
         match status {
             401 => return Ok(EnsureResult::Unauthorized),
             403 => return Ok(EnsureResult::Forbidden),

@@ -137,9 +137,11 @@ spec:
       # Group www-data (33) on the claim: nginx and git http-backend run as
       # www-data, the setup and the admin service as their own user in that
       # group, so the repositories and login files are shared and the key
-      # is not.
+      # is not. The pod's user is the setup's (the sandbox needs a user
+      # beside a group); each container sets its own.
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
         runAsGroup: 33
         fsGroup: 33
         fsGroupChangePolicy: OnRootMismatch
