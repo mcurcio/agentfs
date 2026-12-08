@@ -3139,3 +3139,28 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   Hermes `state.db` restore in `ci/` have no test; S1c's redundant boot `finish_integrations` is kept untested;
   serve-git vs `patch submit` needs the owner's call (one-engine.md now says half delivered); OWNER-GUIDANCE
   "Applies to" lines need the owner's say-so; the end-of-M6 full model sweep has not run.
+
+## 2026-12-08, PR 54 Q1/Q2 (q1q2-design.md revision 2): where the build departs from the design
+
+- **Stage → Fetch is not inline.** The design's start diagram re-fetches and re-lays-out inside one start when
+  the stage push's line lease is lost. A lay-out consumes the launcher's `Minter` (not `Clone`), so one start cannot
+  stage twice. Built instead: a stage that does not land removes the cache, never served, and the start waits
+  (`tree StageNotLanded`); the kubelet's retry finds `holder` still its own (`LayOut`) and lays out without taking
+  again. Proved by `a_start_serves_only_once_its_stage_lands` (crates/agentfs-service/tests/mirrors.rs).
+- **A leaving stages nothing.** The design says a leaving restarted after its release "writes nothing"; staging a
+  leaving recorded a new `VolumeStaged` and release the line lacked, which the fenced judge then saved under
+  `fenced/`. Built: `Settle { hold }` resumes the cache as it was left (`HomeStage::resume`), a released cache starts
+  released. Proved by `a_leaving_restarted_after_its_release_writes_nothing`.
+- **The published branch on a home.** The design does not say where a home's published branch goes once pushes
+  carry `line`. Built: after a `Held` attempt, in a push of its own, never leased with the line; a moved branch is
+  `Held { published: Some(..) }`. Proved by `a_stopped_published_branch_never_fails_a_home_attempt` (replication)
+  and `a_moved_published_branch_never_holds_a_home` (service).
+- **A ref moved under the holder** (written by hand without `line`) ends an attempt as `Failed { non_fast_forward }`
+  after three lost leases, not `LineMoved`: `LineMoved` is only a value off the line's own history.
+- **Not built from the design:** mirrors offered only the home's snapshot (data-loss-04); the plugin's leaving age
+  and fenced-saves counter, `agentfs.home.fenced_tails`, `agentfs.home.forks_left_on_home` and their alerts
+  (leftover c); a distinct exit for a fenced stop; the torn-listing test with a reference-transaction hook (the
+  torn read is covered by `fetch_line_brings_full_history_and_only_what_the_line_names`); the take test over smart
+  HTTP; `a_take_then_crash_lays_out_without_taking_again` (failpoint) and
+  `a_patch_on_an_older_base_lands_after_a_move`; `a_leaving_names_its_hold_from_its_cache` as its own test (covered
+  by the engine's `a_caches_hold_is_its_last_stage` and the leaving tests).
