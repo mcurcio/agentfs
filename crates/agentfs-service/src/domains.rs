@@ -14,12 +14,12 @@ use agentfs_contracts::clients::{
     Access, AttachedLookup as _, Binding, ClientError, ClientEvent, ClientId, ClientSet, Clients,
     Consistency, Grant,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey, RemoteName};
+use agentfs_contracts::name::{ClientLabel, ForkKey, Label, RemoteName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, Found, StateArea as _};
-use agentfs_contracts::replication::RetrySchedule;
+use agentfs_contracts::replication::{LineSnapshot, RetrySchedule};
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError, Trees, TreesEvent};
-use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent};
+use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent, VolumeState};
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::session::Sessions;
 use agentfs_engine::state_area::TreeStateArea;
@@ -31,7 +31,7 @@ use agentfs_volume::VolumeService;
 use crate::error::ServiceError;
 use crate::events::DomainEvents;
 use crate::launch::Launcher;
-use crate::mirrors::Mirrors;
+use crate::mirrors::{HomeBind, Mirrors};
 use crate::shared::Shared;
 use crate::takes::Takes;
 
@@ -46,11 +46,19 @@ type VolumeOf = VolumeService<TreeStateArea, ClientsSlot, DomainEvents>;
 pub(crate) struct HomeStage<'a> {
     /// The volume's home, whose mirror pushes with `HomeRemote`.
     pub(crate) home: &'a RemoteName,
-    /// The pod it is staged for; none: as the launcher (a leaving start).
-    pub(crate) pod: Option<&'a PodContext>,
-    /// The start takes the line: `VolumeStaged` recorded whatever the row
+    /// The pod it is staged for: a workload's, or a leaving's own hold.
+    pub(crate) pod: &'a PodContext,
+    /// The start took the line: `VolumeStaged` recorded whatever the row
     /// holds (`VolumeService::stage_anew`).
     pub(crate) anew: bool,
+    /// The hold the home's mirror pushes as.
+    pub(crate) hold: Label,
+    /// The line a lay-out read, which the first push leases.
+    pub(crate) line: Option<LineSnapshot>,
+    /// A leaving's cache, in the state it was left: resumed as it is, never
+    /// staged again, so a leaving records no `VolumeStaged` of its own and a
+    /// leaving whose release had landed writes nothing.
+    pub(crate) resume: Option<VolumeState>,
 }
 
 /// The volume the state area opened, served. An invariant: `open` keeps
@@ -160,12 +168,24 @@ impl Domains {
         let clients = ClientsSlot::new(None);
         let mut volume = VolumeService::new(area, clients.clone(), events.clone());
         let overlay_limit = settings.overlay_limit()?;
-        match home.as_ref().and_then(|h| h.pod.map(|pod| (pod, h.anew))) {
-            Some((pod, true)) => volume.stage_anew(&at, pod, &cap)?,
-            Some((pod, false)) => volume.stage_for(&at, pod, &cap)?,
-            None => volume.stage(&at, &cap)?,
-        };
-        let home = home.map(|h| h.home);
+        let resumed = home.as_ref().and_then(|h| h.resume);
+        match home.as_ref().map(|h| (h.pod, h.anew)) {
+            _ if resumed.is_some() => {}
+            Some((pod, true)) => {
+                volume.stage_anew(&at, pod, &cap)?;
+            }
+            Some((pod, false)) => {
+                volume.stage_for(&at, pod, &cap)?;
+            }
+            None => {
+                volume.stage(&at, &cap)?;
+            }
+        }
+        let home = home.map(|h| HomeBind {
+            remote: h.home,
+            hold: h.hold,
+            line: h.line,
+        });
         let identity = match volume.area().inspect()? {
             Found::Volume(identity) => identity,
             Found::Nothing | Found::Other => return Err(VolumeError::NotCreated.into()),
@@ -185,6 +205,8 @@ impl Domains {
             Self::restored(recording, (minter, cap, at), events, clients, Some(volume))?;
         domains.mirrors = mirrors;
         domains.takes = takes;
+        // A leaving's cache whose release was recorded: nothing to drain.
+        domains.released = matches!(resumed, Some(VolumeState::Released(_)));
         Ok(domains)
     }
 

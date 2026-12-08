@@ -15,7 +15,12 @@ This procedure is for the recording engine's volumes, on recording state areas, 
 ([moving.md](moving.md) moves the CSI volumes an older driver made). Its "Under CSI" steps apply to no volume today: the CSI driver runs tree volumes. A tree volume (the sidecar, the
 Docker examples and `agentfs mount`) keeps its history in
 `<state>/history.git` and pushes it nowhere yet; this runbook does not
-cover rewriting it.
+cover rewriting it. Nor does it cover a remote-backed volume's home
+([remotes](../remotes.md#homes)): a start lays a cache out from the home's
+`line`, so a rewrite there would have to be made with no pod serving the
+volume (its `holder` released), and write a new `line` naming every
+rewritten tip with the volume's id, in one atomic push leased at the old
+`line` and `holder`. No tool does that yet.
 
 If the volume has forks ([forks](../forks.md)), read
 [Forks](#forks) before you start: two of its steps come between steps 2

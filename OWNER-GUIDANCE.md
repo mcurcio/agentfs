@@ -162,6 +162,8 @@ on his answer.
 - **Guidance**, 2026-12-07. Asked "Which option: A (all-or-nothing push), B (one branch per volume) or C (disk first)?": "A". [Each push of a volume to its home sends every carried ref in one atomic push, each ref with its expected old value.] Applies to: `docs/target-architecture/future/remote-backed-volumes.md`, Replication, the transport.
 - **Requirement**, 2026-12-07. Asked as an absolute requirement: "Must a planned move (a drain) wait until the git server has everything?" His answer: "Yes". Applies to: `docs/target-architecture/future/remote-backed-volumes.md`, the CSI driver's NodeUnpublish, the service's stop.
 - **Guidance**, 2026-12-07. Asked "Call the git server a volume pushes to its "home", set by the class parameter homeRemote?": "Ok". Applies to: `docs/target-architecture/future/remote-backed-volumes.md`, the CSI driver's parameters.
+- **Guidance**, 2026-12-08. Asked as general guidance on the PR 54 review page (https://claude.ai/artifact/Lbcyu5pMQZ5MJBiewUpM4Y) whether a remote-backed volume's start should serve before the home has taken its stage, or wait for it: "Q1. Wait". [A start serves only once the push of its `VolumeStaged` lands on the home's line.] Applies to: the service's `start_from_home`, docs/csi.md "Remote-backed volumes", docs/remotes.md "Homes".
+- **Guidance**, 2026-12-08. Asked as general guidance on the same page whether a cache laid out from the home should hold the volume's whole history or only its tips: "Q2. Full history". [A lay-out fetches the home's `line` with its full history; no cache is shallow.] Applies to: the transport's `HomeRemote::fetch_line`, the engine's lay-out, docs/remotes.md "Homes".
 
 ## The sandbox overlay
 

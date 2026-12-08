@@ -306,10 +306,19 @@ pub fn wait_reason(log: &str) -> String {
         )
     });
     match why.as_deref() {
-        Some("Unreachable") => "its home is unreachable".to_owned(),
-        Some("Lost") => "its home holds no prefix for it".to_owned(),
+        Some("Unreachable") if redirected(log) => "its home redirected to another URL, which \
+            is never followed: set the home remote's URL to the one it redirects to"
+            .to_owned(),
+        Some("Unreachable") => "its home is unreachable, or did not take its stage".to_owned(),
+        Some("Lost") => "its home holds no line for it".to_owned(),
         Some("OtherVolume") => "its home's prefix or its cache is another volume's".to_owned(),
-        Some("Diverged") => "its home's root diverged: an operator decides".to_owned(),
+        Some("OtherHoldsCache") => {
+            "its cache on this node is another pod's: it leaves first".to_owned()
+        }
+        Some("NoHold") => "the pod has no uid to hold its line".to_owned(),
+        Some("LineMoved") => {
+            "its home's line moved after the start read it: it lays out again".to_owned()
+        }
         Some("NoCache") => "a leaving start found no cache".to_owned(),
         Some("Fenced") => "another start took its line".to_owned(),
         _ if log.contains("is volume") && log.contains("nothing was served") => {
@@ -317,6 +326,13 @@ pub fn wait_reason(log: &str) -> String {
         }
         _ => "see the node plugin's log".to_owned(),
     }
+}
+
+/// Whether a host's log says its home redirected (`PushFailureKind::Redirected`,
+/// `tree HomeUnreachable: <remote>: redirected: ...`).
+fn redirected(log: &str) -> bool {
+    log.lines()
+        .any(|line| line.contains("tree HomeUnreachable: ") && line.contains(": redirected: "))
 }
 
 /// What a remote-backed class whose home sets `agentfsRootBranch` is told.
@@ -335,6 +351,9 @@ pub fn create_reason(log: &str) -> &'static str {
         "the volume's prefix on the home holds refs no tree volume wrote"
     } else if log.contains("cannot be a home yet") {
         "an SSH remote cannot be a home"
+    } else if log.contains("the home redirected to another URL") {
+        "the home redirected to another URL, which is never followed: set the home remote's URL \
+         to the one it redirects to"
     } else if log.contains("making the volume on its home") {
         "the home could not be reached, or refused the create"
     } else {
@@ -1928,7 +1947,21 @@ mod tests {
             "tree HomeUnreachable: server: unreachable: fatal: unable to access '{url}/': \
              Could not resolve host\nerror: the start waits: Unreachable\n"
         );
-        assert_eq!(wait_reason(&waits), "its home is unreachable");
+        assert_eq!(
+            wait_reason(&waits),
+            "its home is unreachable, or did not take its stage"
+        );
+        // A redirect has its own words: the CO is told to fix the URL.
+        let redirect = format!(
+            "tree HomeUnreachable: server: redirected: the home redirected to another URL, \
+             which is refused so the credential never reaches another host; set the remote's \
+             URL to the one it redirects to: fatal: unable to access '{url}/': The requested \
+             URL returned error: 301\nerror: the start waits: Unreachable\n"
+        );
+        let told = wait_reason(&redirect);
+        assert!(told.starts_with("its home redirected"), "{told}");
+        assert!(!told.contains("example.com"), "{told}");
+        assert!(create_reason(&redirect).starts_with("the home redirected"));
         let other = "error: the start waits: OtherVolume(VolumeId(0b1c...))";
         assert_eq!(
             wait_reason(other),

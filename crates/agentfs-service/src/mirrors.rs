@@ -10,12 +10,13 @@
 //! one last attempt within the grace, then every attempt is cancelled; a
 //! local update past its negotiation is waited for at most
 //! `LOCAL_UPDATE_CAP`, and a network attempt is left on its thread. A
-//! remote-backed volume's home is one of them, pushed with the transport's
-//! `HomeRemote` (one atomic push per push); its stop may settle it: the last
-//! attempt repeated on the mirror's schedule, with no deadline, until the
-//! home holds every record built (docs/remotes.md, "Homes"). The home's
-//! mirror keeps when the home stopped holding every recorded change: from
-//! the read of the built values whose attempt first left it unsettled
+//! remote-backed volume's home is one of them, its own mirror
+//! (`agentfs_replication::HomeMirror`, as the cache's hold) over the
+//! transport's `HomeRemote`; its stop may settle it: the last attempt, which
+//! releases the line, repeated on the mirror's schedule, with no deadline,
+//! until the home holds every record built (docs/remotes.md, "Homes"). The
+//! home's mirror keeps when the home stopped holding every recorded change:
+//! from the read of the built values whose attempt first left it unsettled
 //! (`agentfs_replication::settles`) until an attempt settles it, which
 //! [`HomeWatch`] answers for the `agentfs.home.unsettled_age` gauge.
 
@@ -24,17 +25,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use agentfs_contracts::name::RemoteName;
+use agentfs_contracts::name::{Label, RemoteName};
 use agentfs_contracts::ports::StoreError;
-use agentfs_contracts::replication::Remote;
 use agentfs_contracts::replication::{
-    BuiltPoint, Carried, CarriedRef, CommitId, Outcome, Prefix, PushFailureKind, PushSettled,
-    RemoteSpec, RetrySchedule, RowRef,
+    BuiltPoint, Carried, CarriedRef, LineSnapshot, Outcome, Prefix, PushFailureKind, PushSettled,
+    RemoteRef, RemoteSpec, RetrySchedule,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::tree_actor::Recording;
-use agentfs_replication::{Mirror, Offered, Wait, Woke};
+use agentfs_replication::{HomeMirror, Mirror, Offered, Replica, Wait, Woke};
 use agentfs_transport::git_remote::{GitRemote, StaleLocks};
 use agentfs_transport::home::HomeRemote;
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
@@ -165,9 +165,18 @@ pub(crate) struct Mirrors {
     retry: Option<RetrySchedule>,
 }
 
+/// A remote-backed volume's home as its mirror starts: the remote, the hold
+/// it pushes as, and the line its first push leases (a lay-out's; none:
+/// read at the first attempt).
+pub(crate) struct HomeBind<'a> {
+    pub(crate) remote: &'a RemoteName,
+    pub(crate) hold: Label,
+    pub(crate) line: Option<LineSnapshot>,
+}
+
 impl Mirrors {
     /// One mirror per spec of `remotes`, each on its own thread; the spec
-    /// named `home`, a remote-backed volume's home, pushed with
+    /// `home` names, a remote-backed volume's home, its `HomeMirror` over
     /// `HomeRemote`.
     pub(crate) fn start(
         state: &Path,
@@ -175,7 +184,7 @@ impl Mirrors {
         identity: &VolumeIdentity,
         remotes: Vec<RemoteSpec>,
         retry: RetrySchedule,
-        home: Option<&RemoteName>,
+        mut home: Option<HomeBind<'_>>,
     ) -> Result<Self, ServiceError> {
         let mut mirrors = Self {
             retry: Some(retry),
@@ -188,18 +197,20 @@ impl Mirrors {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
             });
-            let is_home = home == Some(&spec.name);
-            if is_home {
+            let bound = home.take_if(|bind| *bind.remote == spec.name);
+            if let Some(bind) = bound {
                 let prefix = Prefix::of(&identity.name);
                 let remote =
                     HomeRemote::bind(Some(&source.store()), &scratch, &spec, prefix.clone())?;
                 let stop = remote.stop_handle();
-                let mirror = Mirror::new(
+                let mirror = HomeMirror::new(
                     spec.name.clone(),
-                    spec.published.clone(),
                     identity.clone(),
+                    bind.hold,
                     retry,
                     remote,
+                    bind.line,
+                    spec.published.clone(),
                 );
                 let driver = Driver {
                     mirror,
@@ -417,7 +428,12 @@ impl Mirrors {
         if report {
             for (running, end) in self.running.iter().zip(ends) {
                 let state = running.shared.lock();
-                let line = if settles(running) && state.settled {
+                let fenced = matches!(state.finished, Some(Some(Outcome::Fenced { .. })));
+                let line = if settles(running) && state.settled && fenced {
+                    "fenced: another start holds the line; every recorded change it lacks is \
+                     saved under fenced/"
+                        .to_owned()
+                } else if settles(running) && state.settled {
                     "settled: the home holds every recorded change".to_owned()
                 } else if settles(running) {
                     format!(
@@ -442,6 +458,33 @@ impl Mirrors {
                 remote: running.remote.clone(),
                 shared: Arc::clone(&running.shared),
             })
+    }
+
+    /// The home's push of a start's stage, once its mirror has been offered
+    /// every record built so far (a lay-out's `VolumeStaged` among them) and
+    /// is not mid-attempt, or its last attempt did not hold the line: that
+    /// attempt's result, with no deadline (the home's calls are bounded).
+    /// None with no home, or a home whose mirror ended before an attempt.
+    pub(crate) fn home_stage(&self) -> Option<PushSettled> {
+        let running = self.running.iter().find(|running| running.home)?;
+        let built = running.source.built_all().ok()?.at;
+        let mut state = running.shared.lock();
+        loop {
+            if !state.attempting
+                && let Some(last) = &state.last
+                && (state.seen >= Some(built) || !matches!(last.outcome, Outcome::Held { .. }))
+            {
+                return state.last.clone();
+            }
+            if state.done {
+                return state.last.clone();
+            }
+            state = running
+                .shared
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Whether the stop settled the home: true with no home, or when its
@@ -562,6 +605,17 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
             Outcome::HeldBy { holder } => format!("held by volume {}", holder.0),
             Outcome::Failed { kind, message, .. } => format!("failed: {kind}: {message}"),
             Outcome::Cancelled => "cancelled at the push grace's end; nothing was sent".to_owned(),
+            Outcome::Held {
+                released: false, ..
+            } => "pushed".to_owned(),
+            Outcome::Held { released: true, .. } => "pushed, and the line released".to_owned(),
+            Outcome::Fenced { saved, .. } => format!(
+                "fenced: another start holds the line; {} value(s) saved under fenced/",
+                saved.len()
+            ),
+            Outcome::LineMoved { .. } => {
+                "the line moved under the holder; nothing was sent".to_owned()
+            }
         },
     }
 }
@@ -616,8 +670,8 @@ fn report_stale_locks(remote: &RemoteName, locks: &StaleLocks) {
 }
 
 /// One mirror's thread: it waits as its mirror asks and offers.
-struct Driver<R> {
-    mirror: Mirror<R>,
+struct Driver<M> {
+    mirror: M,
     source: Arc<BuiltRefs>,
     stop: Arc<PushStop>,
     shared: Arc<Shared>,
@@ -629,7 +683,7 @@ struct Driver<R> {
     home: bool,
 }
 
-impl<R: Remote> Driver<R> {
+impl<M: Replica> Driver<M> {
     fn run(mut self) {
         // The first offer, at once: whatever is built.
         let mut next = self.source.carried().map(|carried| (carried, Woke::Built));
@@ -768,19 +822,18 @@ impl<R: Remote> Driver<R> {
         }
     }
 
-    /// The home's mirror keeps whether an attempt left the home holding
-    /// every carried ref's value on the volume's line: an attempt that
-    /// settles, not fenced, clears when it stopped; one that does not marks
-    /// it at `read_at`, the read of the values it carried, unless an earlier
-    /// one marked it already. A fenced attempt settles a stop (its saves
-    /// hold every value) but leaves the line without them, so it counts
-    /// here. No attempt (none due) changes nothing.
+    /// The home's mirror keeps whether an attempt left the home's line
+    /// holding every carried ref's value: an attempt that settles (held)
+    /// clears when it stopped; one that does not marks it at `read_at`, the
+    /// read of the values it carried, unless an earlier one marked it
+    /// already. A fenced attempt may end a stop (its saves hold every value)
+    /// but leaves the line without them, so it counts here. No attempt
+    /// (none due) changes nothing.
     fn track(&self, offered: Option<&Offered>, read_at: Instant) {
         let Some(offered) = offered.filter(|_| self.home) else {
             return;
         };
-        let outcome = &offered.settled.outcome;
-        let settled = agentfs_replication::settles(outcome) && self.fenced_by(outcome).is_none();
+        let settled = agentfs_replication::settles(&offered.settled.outcome);
         self.shared.update(|state| {
             if settled {
                 state.unsettled_since = None;
@@ -788,12 +841,6 @@ impl<R: Remote> Driver<R> {
                 state.unsettled_since = Some(read_at);
             }
         });
-    }
-
-    /// The volume row another start holds, when `outcome` was fenced by
-    /// it: the whole attempt went to saves named after that row.
-    fn fenced_by(&self, outcome: &Outcome) -> Option<CommitId> {
-        fenced_by(&self.prefix, outcome)
     }
 
     /// The stderr line of one changed result (M5 replaces these with
@@ -804,22 +851,7 @@ impl<R: Remote> Driver<R> {
             Outcome::Pushed {
                 diverged, refused, ..
             } => {
-                // The volume row moved by another start: the whole attempt
-                // went to saves named after its value (one line for all).
-                let row = self.prefix.carried(CarriedRef::Row(RowRef::Volume));
-                let fenced = self.fenced_by(&settled.outcome);
-                if let Some(line) = fenced {
-                    eprintln!(
-                        "tree PushFenced: {remote}: {} holds {line}: another start holds the \
-                         volume's line; every ref is saved as {}diverged/<ref>/{line}",
-                        row.as_str(),
-                        self.prefix.refs()
-                    );
-                }
                 for divergence in diverged {
-                    if fenced.is_some() && divergence.saved_as.is_some() {
-                        continue;
-                    }
                     let saved = match &divergence.saved_as {
                         Some(save) => format!("saved as {}", save.as_str()),
                         None => "left as it is".to_owned(),
@@ -847,20 +879,49 @@ impl<R: Remote> Driver<R> {
                 message,
                 retry_in,
             } => eprintln!("tree PushFailed: {remote}: {kind}: {message}; retry in {retry_in:?}"),
+            Outcome::Held {
+                line,
+                released,
+                published,
+            } => {
+                eprintln!(
+                    "tree PushSettled: {remote}: the line holds {} through {}{}",
+                    self.prefix.line().as_str(),
+                    settled.at.0,
+                    if *released {
+                        format!("; released at {line}")
+                    } else {
+                        String::new()
+                    }
+                );
+                if let Some(divergence) = published {
+                    eprintln!(
+                        "tree PushDiverged: {remote}: {} holds {}; left as it is",
+                        divergence.at.as_str(),
+                        divergence.found
+                    );
+                }
+            }
+            Outcome::Fenced { by, saved } => eprintln!(
+                "tree PushFenced: {remote}: {} names {}: another start holds the volume's line; \
+                 nothing lands on it, and {} value(s) it lacks are saved under {}fenced/",
+                self.prefix.holder().as_str(),
+                by.as_ref()
+                    .map_or_else(|| "no hold".to_owned(), |by| format!("pod {by}")),
+                saved.len(),
+                self.prefix.refs()
+            ),
+            Outcome::LineMoved { refs } => eprintln!(
+                "tree LineMoved: {remote}: {} not on this hold's line (written under the holder); \
+                 nothing is sent, retried on the schedule",
+                refs.iter()
+                    .map(RemoteRef::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Outcome::Cancelled => {}
         }
     }
-}
-
-/// The volume row another start holds, when `outcome` was fenced by it
-/// (docs/remotes.md, "Homes"): the attempt's divergence at `prefix`'s
-/// volume row, whose found value names the saves.
-pub(crate) fn fenced_by(prefix: &Prefix, outcome: &Outcome) -> Option<CommitId> {
-    let Outcome::Pushed { diverged, .. } = outcome else {
-        return None;
-    };
-    let row = prefix.carried(CarriedRef::Row(RowRef::Volume));
-    diverged.iter().find(|d| d.at == row).map(|d| d.found)
 }
 
 impl Domains {

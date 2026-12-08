@@ -10,7 +10,7 @@ use crate::caps::LaunchCap;
 use crate::clients::{ClientSet, FileOwner};
 use crate::name::{Label, RemoteName, VolumeName};
 use crate::pod::PodContext;
-use crate::replication::{CommitId, HomeTips};
+use crate::replication::{CommitId, LineSnapshot};
 use crate::tree::TreeId;
 
 /// The trailer every tree commit names its volume's id in, its one home: the
@@ -57,11 +57,11 @@ pub enum VolumeHome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartFor {
     /// A workload pod: its `VolumeStaged` carries this context, and its
-    /// `pod_uid` is what a cache is staged for.
+    /// `pod_uid`, required, is the stage's hold of the line.
     Pod(PodContext),
     /// No pod: the cache of a planned stop that has not settled (a
-    /// `leaving` record), started again to push until the home holds every
-    /// recorded change.
+    /// `leaving` record), started again as its own hold to push until the
+    /// home holds every recorded change and the line is released.
     Leaving,
 }
 
@@ -71,26 +71,27 @@ pub enum StartFor {
 pub struct CacheFacts {
     pub id: VolumeId,
     pub state: VolumeState,
-    /// The `pod_uid` of the cache's last `VolumeStaged`; none when it
-    /// carried none.
+    /// The cache's hold: the `pod_uid` of its last `VolumeStaged`, which
+    /// later events do not change; none when it carried none.
     pub staged_for: Option<Label>,
-    /// The commit of the cache's last `VolumeStaged` on `refs/agentfs/volume`,
-    /// once built.
-    pub staged_at: Option<CommitId>,
 }
 
 /// What a remote-backed volume's start does (docs/remotes.md, "Homes").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartDecision {
-    /// Serve the node's cache as it is: a host crash or a plugin restart.
+    /// Serve the node's cache as it is: the same pod's host back after a
+    /// crash or a plugin restart. Its stage push landed before it served.
     ServeCache,
-    /// The line is still the cache's: push its tail, then serve it.
-    PushTailThenServe,
-    /// Another start holds the line: push the cache's tail as diverged
-    /// saves, remove the cache, lay out.
-    SaveTailThenLayOut,
-    /// Lay a new cache out at the home's root tip `at`.
-    LayOut { at: CommitId },
+    /// Take the line for this pod: write `holder` leased at `expect` (none:
+    /// expected absent), then lay out. `holder` is absent, released, or
+    /// another pod's.
+    Take { expect: Option<CommitId> },
+    /// `holder` names this pod, held (it took the line, then stopped before
+    /// its stage push landed): lay out without taking again.
+    LayOut,
+    /// A leaving: push as the cache's hold until the line is released, or
+    /// save what the line lacks under `fenced/<hold>/`.
+    Settle { hold: Label },
     /// Serve nothing yet: the launcher answers unavailable and is asked
     /// again.
     Wait(StartBlocked),
@@ -99,22 +100,26 @@ pub enum StartDecision {
 /// Why a start waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartBlocked {
-    /// The home could not be read.
+    /// The home could not be read, or did not take this start's stage push.
     Unreachable,
-    /// The home holds no prefix for the volume: lost or misconfigured. A
+    /// The home holds no line for the volume: lost or misconfigured. A
     /// start never creates.
     Lost,
     /// The home's prefix, or the node's cache, is another volume's.
     OtherVolume(VolumeId),
-    /// The home's root is a value another writer put there, over which the
-    /// current holder saved its own (`diverged/root/<found>`): an operator
-    /// decides (docs/runbooks/divergence.md).
-    Diverged,
+    /// The node's cache is another pod's stage: its leaving owns it.
+    OtherHoldsCache,
+    /// A pod start with no uid that is a safe name: it has no hold.
+    NoHold,
+    /// A carried ref on the home is not on the line this start laid out
+    /// from: an old holder's last attempt moved it (the next start lays out
+    /// again), or an operator wrote under the holder
+    /// (docs/runbooks/divergence.md).
+    LineMoved,
     /// A leaving start found no cache: there is nothing to push.
     NoCache,
-    /// Another start moved the home's volume row after this start read it,
-    /// and this start's `VolumeStaged` was fenced: its cache, never served,
-    /// was removed, and the start is asked again.
+    /// Another start took the line after this one did: its cache, never
+    /// served, was removed, and the start is asked again.
     Fenced,
 }
 
@@ -122,7 +127,7 @@ pub enum StartBlocked {
 /// alone cannot decide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartStep {
-    /// Read the home's tips, then decide again with them.
+    /// Read the home, then decide again with what it holds.
     AskHome,
     Decided(StartDecision),
 }
@@ -280,8 +285,8 @@ pub enum VolumeError {
     /// is reopened.
     #[error("the volume has stopped; reopen it")]
     Stopped,
-    /// A cache could not be laid out from its home's record (no root among
-    /// the tips, a tip's objects missing): nothing was served, and the
+    /// A cache could not be laid out from its home's line (no root on it,
+    /// a tip's objects missing): nothing was served, and the
     /// partial state area is removed. A fork row that is not dropped is
     /// not one: the lay-out leaves it out (`tree ForkLeftOnHome`).
     #[error("the home's record cannot be laid out: {0}")]
@@ -303,7 +308,7 @@ impl From<crate::ports::StoreError> for VolumeError {
 
 /// A remote-backed volume's cache, as the Volume domain reaches it: the
 /// state area's facts once open, and a new state area laid out from a
-/// home's tips (docs/remotes.md, "Homes").
+/// home's line (docs/remotes.md, "Homes").
 pub trait Cache {
     /// What the open cache holds.
     ///
@@ -312,13 +317,13 @@ pub trait Cache {
     /// `Stopped` before the state area is open; `Unreadable`.
     fn facts(&self) -> Result<CacheFacts, VolumeError>;
 
-    /// A new state area at this cache's path, laid out at `tips`: the
-    /// identity file holding `identity`; the history repository holding the
-    /// objects of `objects` (a bare repository a depth-1 fetch of the tips
-    /// filled), shallow at the tips; each carried ref's tip as its built
+    /// A new state area at this cache's path, laid out at the home's
+    /// `line`: the identity file holding `identity`; the history repository
+    /// holding the objects of `objects` (the bare repository the line was
+    /// fetched into, full history); each carried ref's tip as its built
     /// pointer; the root's tree read whole, every file and directory on a
     /// new node number and with times now; a journal whose first record is
-    /// `tips.floors.next_record()`. Then `format`, as `create` writes it
+    /// `line.floors.next_record()`. Then `format`, as `create` writes it
     /// last. Opened, as `StateArea::open` does, with `at`. A cut-short lay-out
     /// is cleared as a cut-short create is.
     ///
@@ -329,7 +334,7 @@ pub trait Cache {
     fn lay_out(
         &mut self,
         identity: &VolumeIdentity,
-        tips: &HomeTips,
+        line: &LineSnapshot,
         objects: &std::path::Path,
         at: &PodContext,
     ) -> Result<VolumeIdentity, VolumeError>;

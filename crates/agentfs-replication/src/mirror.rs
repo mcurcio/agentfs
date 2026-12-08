@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use agentfs_contracts::name::{PublishedName, RemoteName};
+use agentfs_contracts::name::{Label, PublishedName, RemoteName};
 use agentfs_contracts::replication::{
     Applied, BuiltPoint, Carried, CarriedRef, CommitId, Divergence, Outcome, Prefix,
     PushFailureKind, PushReport, PushSettled, RefPush, Remote, RemoteError, RemoteRef,
@@ -46,19 +46,11 @@ pub struct Offered {
 
 /// One remote's mirror of one volume, over the port `R`.
 pub struct Mirror<R> {
-    remote_name: RemoteName,
     published: Option<PublishedName>,
     volume: VolumeIdentity,
     prefix: Prefix,
-    retry: RetrySchedule,
     remote: R,
-    /// Consecutive attempts that reached no result.
-    failures: u32,
-    /// The last built point offered, attempted or not.
-    seen: Option<BuiltPoint>,
-    /// What the last attempt carried.
-    attempted: Option<Carried>,
-    last: Option<PushSettled>,
+    book: Book,
     /// Each foreign commit's owner, read once: a commit's trailer never
     /// changes, so the memo never goes stale.
     owners: BTreeMap<CommitId, TipOwner>,
@@ -77,32 +69,18 @@ impl<R: Remote> Mirror<R> {
     ) -> Self {
         let prefix = Prefix::of(&volume.name);
         Self {
-            remote_name,
             published,
             volume,
             prefix,
-            retry,
             remote,
-            failures: 0,
-            seen: None,
-            attempted: None,
-            last: None,
+            book: Book::new(remote_name.clone(), retry),
             owners: BTreeMap::new(),
         }
     }
 
-    /// What the driver waits for next: [`Wait::Retry`] with
-    /// `retry.delay(failures)` after a failed attempt, else a built event
-    /// past the last point offered (`BuiltPoint(0)` before the first).
+    /// What the driver waits for next ([`Book::wait`]).
     pub fn wait(&self) -> Wait {
-        match self.last.as_ref().map(|last| &last.outcome) {
-            Some(Outcome::Failed { .. }) => Wait::Retry {
-                at_most: self.retry.delay(self.failures),
-            },
-            _ => Wait::Built {
-                after: self.seen.unwrap_or(BuiltPoint(0)),
-            },
-        }
+        self.book.wait()
     }
 
     /// `carried` offered: one attempt if due, else none (the point is seen
@@ -111,9 +89,9 @@ impl<R: Remote> Mirror<R> {
     /// the carried root, collision refs or volume row differ from the last
     /// attempt's (other rows and notes go with the next attempt: git-model
     /// §4, "a move of the root or a recorded collision makes a push due").
-    /// The volume row moves only at a stage, a drain and a release, and a
-    /// stage on another node is what fences the line's last holder, so it
-    /// goes at once (docs/remotes.md, "Homes").
+    /// The volume row moves only at a stage, a drain and a release, so a
+    /// stage reaches every remote at once (docs/remotes.md, "When a push is
+    /// due").
     ///
     /// An attempt is at most three pushes; the owner reads follow the first.
     /// The first sends the root to the prefix's root and, where set, to the
@@ -121,10 +99,7 @@ impl<R: Remote> Mirror<R> {
     /// every collision ref (`CreateOnly`). `Sent` ends it as `Pushed`.
     /// `Stopped`: the owner of each stopped ref's found commit under the
     /// prefix is read (memoized); another volume's ends it as `HeldBy` (the
-    /// root's holder first) with nothing sent. A stopped volume row diverges
-    /// the whole attempt: the second push sends every carried ref only as
-    /// its save, named after the volume row's found value (another start
-    /// holds the line; [`Mirror::fenced`]). Otherwise a second push sends
+    /// root's holder first) with nothing sent. Otherwise a second push sends
     /// the rest, each stopped fast-forward ref of the prefix saved under
     /// [`Prefix::diverged`], the stopped published branch and collision refs
     /// only reported. A save that itself diverged (the second push
@@ -135,41 +110,14 @@ impl<R: Remote> Mirror<R> {
     /// its `retry_in` from `retry` and the consecutive failures; any result
     /// resets them. `RemoteError::Cancelled` is `Cancelled`.
     pub fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered> {
-        self.seen = Some(carried.at);
-        let due = match (self.last.as_ref(), self.attempted.as_ref()) {
-            (None, _) | (_, None) => true,
-            (Some(last), Some(attempted)) => match last.outcome {
-                Outcome::Failed { .. } => woke == Woke::Retry,
-                Outcome::Cancelled => true,
-                Outcome::Pushed { .. } | Outcome::HeldBy { .. } => {
-                    attempted.root != carried.root
-                        || attempted.collisions != carried.collisions
-                        || volume_row(attempted) != volume_row(carried)
-                }
-            },
-        };
-        due.then(|| self.attempt(carried))
+        self.book.due(carried, woke).then(|| self.attempt(carried))
     }
 
     /// The stop's last attempt at `carried`: one attempt, never retried,
     /// unless the last one carried the same values (every field but `at`)
     /// and ended `Pushed` with nothing diverged or refused, or `HeldBy`.
     pub fn finish(&mut self, carried: &Carried) -> Option<Offered> {
-        self.seen = Some(carried.at);
-        let same = self.attempted.as_ref().is_some_and(|attempted| {
-            Carried {
-                at: carried.at,
-                ..attempted.clone()
-            } == *carried
-        });
-        let settled = self.last.as_ref().is_some_and(|last| match &last.outcome {
-            Outcome::Pushed {
-                diverged, refused, ..
-            } => diverged.is_empty() && refused.is_empty(),
-            Outcome::HeldBy { .. } => true,
-            Outcome::Failed { .. } | Outcome::Cancelled => false,
-        });
-        (!(same && settled)).then(|| self.attempt(carried))
+        self.book.finish_due(carried).then(|| self.attempt(carried))
     }
 
     /// A settling stop's attempt at `carried`: one attempt unless the
@@ -177,52 +125,20 @@ impl<R: Remote> Mirror<R> {
     /// [`Mirror::finish`], a last `HeldBy` is attempted again: it does not
     /// settle.
     pub fn settle(&mut self, carried: &Carried) -> Option<Offered> {
-        self.seen = Some(carried.at);
+        self.book.seen = Some(carried.at);
         (!self.settled(carried.at)).then(|| self.attempt(carried))
     }
 
     /// One attempt at `carried`, recorded as the last.
     fn attempt(&mut self, carried: &Carried) -> Offered {
-        let outcome = match self.judge(carried) {
-            Ok(outcome) => {
-                self.failures = 0;
-                outcome
-            }
-            Err(RemoteError::Cancelled) => Outcome::Cancelled,
-            Err(RemoteError::Failed { kind, message }) => {
-                self.failures = self.failures.saturating_add(1);
-                Outcome::Failed {
-                    kind,
-                    message,
-                    retry_in: self.retry.delay(self.failures),
-                }
-            }
-        };
-        let changed = match View::of(&outcome) {
-            None => false,
-            Some(view) => {
-                let before = self
-                    .last
-                    .as_ref()
-                    .and_then(|last| View::of(&last.outcome))
-                    .unwrap_or(View::Clean);
-                view != before
-            }
-        };
-        let settled = PushSettled {
-            remote: self.remote_name.clone(),
-            at: carried.at,
-            outcome,
-        };
-        self.attempted = Some(carried.clone());
-        self.last = Some(settled.clone());
-        Offered { settled, changed }
+        let judged = self.judge(carried);
+        self.book.record(carried, judged)
     }
 
     /// The attempt's pushes and what the remote's answers settle: at most
     /// three pushes, the owner reads after the first.
     fn judge(&mut self, carried: &Carried) -> Result<Outcome, RemoteError> {
-        let carried_refs = self.carried_refs(carried);
+        let carried_refs = carried_refs(carried);
         let published = self.published.as_ref().map(RemoteRef::published);
         let mut pushes: Vec<RefPush> = carried_refs
             .iter()
@@ -254,15 +170,7 @@ impl<R: Remote> Mirror<R> {
         if let Some(holder) = self.holder(&stopped, published.as_ref())? {
             return Ok(Outcome::HeldBy { holder });
         }
-        let volume_row = self.prefix.carried(CarriedRef::Row(RowRef::Volume));
-        let fenced = stopped
-            .iter()
-            .find(|(at, _)| *at == volume_row)
-            .map(|(_, found)| *found);
-        let (mut second, mut diverged) = match fenced {
-            Some(line) => self.fenced(carried, &carried_refs, &stopped, line),
-            None => self.saves(pushes, &carried_refs, &stopped),
-        };
+        let (mut second, mut diverged) = self.saves(pushes, &carried_refs, &stopped);
         // A save that itself diverged is only reported: its value stays
         // unsent and the rest go in a third push. A stop of any other ref,
         // or of the third push, is a ref that moved between the pushes.
@@ -291,63 +199,8 @@ impl<R: Remote> Mirror<R> {
         }
     }
 
-    /// The second push of an attempt whose volume row another start moved
-    /// to `line` (docs/remotes.md, "Homes"): the whole attempt diverges.
-    /// Every carried ref is sent only as its save `diverged/<ref>/<line>`,
-    /// each collision as `diverged/collisions/<tree>/<loser>/<line>`, and
-    /// the published branch not at all: nothing of this volume's line lands
-    /// on the holder's, and one fenced start costs one set of saves (the
-    /// volume row moves only at starts), not a new set per attempt. Each
-    /// ref is reported, its `found` the remote's value where the first push
-    /// stopped it, else `line`.
-    fn fenced(
-        &self,
-        carried: &Carried,
-        carried_refs: &[(CarriedRef, CommitId)],
-        stopped: &[(RemoteRef, CommitId)],
-        line: CommitId,
-    ) -> (Vec<RefPush>, Vec<Divergence>) {
-        let found_at = |at: &RemoteRef| {
-            stopped
-                .iter()
-                .find(|(name, _)| name == at)
-                .map_or(line, |(_, found)| *found)
-        };
-        let mut second = Vec::new();
-        let mut diverged = Vec::new();
-        for (of, new) in carried_refs {
-            let at = self.prefix.carried(*of);
-            let save = self.prefix.diverged(*of, line);
-            second.push(RefPush {
-                name: save.clone(),
-                new: *new,
-                rule: Rule::FastForward,
-            });
-            diverged.push(Divergence {
-                found: found_at(&at),
-                at,
-                saved_as: Some(save),
-            });
-        }
-        for (tree, loser) in &carried.collisions {
-            let at = self.prefix.collision(*tree, *loser);
-            let save = self.prefix.diverged_collision(*tree, *loser, line);
-            second.push(RefPush {
-                name: save.clone(),
-                new: *loser,
-                rule: Rule::CreateOnly,
-            });
-            diverged.push(Divergence {
-                found: found_at(&at),
-                at,
-                saved_as: Some(save),
-            });
-        }
-        (second, diverged)
-    }
-
-    /// The second push of an attempt whose first stopped on refs other than
-    /// the volume row: the rest as they are, each stopped fast-forward ref
+    /// The second push of an attempt whose first stopped: the rest as they
+    /// are, each stopped fast-forward ref
     /// of the prefix as its save, the stopped published branch and
     /// collision refs only reported.
     fn saves(
@@ -400,20 +253,6 @@ impl<R: Remote> Mirror<R> {
                 },
             ),
         }
-    }
-
-    /// Every fast-forward ref of the prefix `carried` holds, root first.
-    fn carried_refs(&self, carried: &Carried) -> Vec<(CarriedRef, CommitId)> {
-        let mut refs = alloc::vec![(CarriedRef::Root, carried.root)];
-        refs.extend(
-            carried
-                .rows
-                .iter()
-                .map(|(row, tip)| (CarriedRef::Row(*row), *tip)),
-        );
-        refs.extend(carried.verify.map(|tip| (CarriedRef::Verify, tip)));
-        refs.extend(carried.evidence.map(|tip| (CarriedRef::Evidence, tip)));
-        refs
     }
 
     /// `Pushed` from a sent push's answers: the root held unless the root's
@@ -470,25 +309,185 @@ impl<R: Remote> Mirror<R> {
     /// Whether the remote is settled through `through`: the last attempt
     /// carried a built point at or past it and [`settles`].
     pub fn settled(&self, through: BuiltPoint) -> bool {
-        self.last
-            .as_ref()
-            .is_some_and(|last| last.at >= through && settles(&last.outcome))
+        self.book.settled_by(through, settles)
     }
 
     /// The last attempt's result; none before the first.
     pub fn last(&self) -> Option<&PushSettled> {
-        self.last.as_ref()
+        self.book.last.as_ref()
     }
 
     /// The last built point offered; none before the first offer.
     pub fn seen(&self) -> Option<BuiltPoint> {
-        self.seen
+        self.book.seen
     }
 
     /// The remote this mirror publishes to.
     pub fn remote(&self) -> &RemoteName {
-        &self.remote_name
+        &self.book.remote
     }
+}
+
+/// What every mirror keeps of its attempts, and the rules they share: when
+/// one is due, what the driver waits for, and whether a result changed what
+/// an operator sees.
+pub(crate) struct Book {
+    pub(crate) remote: RemoteName,
+    retry: RetrySchedule,
+    /// Consecutive attempts that reached no result.
+    failures: u32,
+    /// The last built point offered, attempted or not.
+    pub(crate) seen: Option<BuiltPoint>,
+    /// What the last attempt carried.
+    attempted: Option<Carried>,
+    pub(crate) last: Option<PushSettled>,
+}
+
+impl Book {
+    pub(crate) fn new(remote: RemoteName, retry: RetrySchedule) -> Self {
+        Self {
+            remote,
+            retry,
+            failures: 0,
+            seen: None,
+            attempted: None,
+            last: None,
+        }
+    }
+
+    /// What the driver waits for next: [`Wait::Retry`] with
+    /// `retry.delay(failures)` after a failed attempt or a moved line, else
+    /// a built event past the last point offered (`BuiltPoint(0)` before
+    /// the first).
+    pub(crate) fn wait(&self) -> Wait {
+        match self.last.as_ref().map(|last| &last.outcome) {
+            Some(Outcome::Failed { .. } | Outcome::LineMoved { .. }) => Wait::Retry {
+                at_most: self.retry.delay(self.failures.max(1)),
+            },
+            _ => Wait::Built {
+                after: self.seen.unwrap_or(BuiltPoint(0)),
+            },
+        }
+    }
+
+    /// `carried` seen, and whether an attempt at it is due: the first
+    /// offer; after a failed attempt or a moved line, only when `woke` is
+    /// [`Woke::Retry`]; after a cancelled one, always; else when the carried
+    /// root, collision refs or volume row differ from the last attempt's.
+    pub(crate) fn due(&mut self, carried: &Carried, woke: Woke) -> bool {
+        self.seen = Some(carried.at);
+        match (self.last.as_ref(), self.attempted.as_ref()) {
+            (None, _) | (_, None) => true,
+            (Some(last), Some(attempted)) => match last.outcome {
+                Outcome::Failed { .. } | Outcome::LineMoved { .. } => woke == Woke::Retry,
+                Outcome::Cancelled => true,
+                Outcome::Pushed { .. }
+                | Outcome::HeldBy { .. }
+                | Outcome::Held { .. }
+                | Outcome::Fenced { .. } => {
+                    attempted.root != carried.root
+                        || attempted.collisions != carried.collisions
+                        || volume_row(attempted) != volume_row(carried)
+                }
+            },
+        }
+    }
+
+    /// `carried` seen at a stop, and whether its last attempt is due: unless
+    /// the last one carried the same values (every field but `at`) and
+    /// ended clean (pushed with nothing diverged or refused, or held), or
+    /// `HeldBy`.
+    pub(crate) fn finish_due(&mut self, carried: &Carried) -> bool {
+        self.seen = Some(carried.at);
+        let same = self.attempted.as_ref().is_some_and(|attempted| {
+            Carried {
+                at: carried.at,
+                ..attempted.clone()
+            } == *carried
+        });
+        let settled = self.last.as_ref().is_some_and(|last| match &last.outcome {
+            Outcome::Pushed {
+                diverged, refused, ..
+            } => diverged.is_empty() && refused.is_empty(),
+            Outcome::HeldBy { .. } | Outcome::Held { .. } => true,
+            Outcome::Failed { .. }
+            | Outcome::Cancelled
+            | Outcome::Fenced { .. }
+            | Outcome::LineMoved { .. } => false,
+        });
+        !(same && settled)
+    }
+
+    /// One attempt at `carried` that `judged`, recorded as the last: a call
+    /// that reached no result is `Failed`, its `retry_in` from the schedule
+    /// and the consecutive failures; any result resets them.
+    /// `RemoteError::Cancelled` is `Cancelled`.
+    pub(crate) fn record(
+        &mut self,
+        carried: &Carried,
+        judged: Result<Outcome, RemoteError>,
+    ) -> Offered {
+        let outcome = match judged {
+            Ok(outcome) => {
+                self.failures = match outcome {
+                    // A moved line is retried on the schedule as a failure is.
+                    Outcome::LineMoved { .. } => self.failures.saturating_add(1),
+                    _ => 0,
+                };
+                outcome
+            }
+            Err(RemoteError::Cancelled) => Outcome::Cancelled,
+            Err(RemoteError::Failed { kind, message }) => {
+                self.failures = self.failures.saturating_add(1);
+                Outcome::Failed {
+                    kind,
+                    message,
+                    retry_in: self.retry.delay(self.failures),
+                }
+            }
+        };
+        let changed = match View::of(&outcome) {
+            None => false,
+            Some(view) => {
+                let before = self
+                    .last
+                    .as_ref()
+                    .and_then(|last| View::of(&last.outcome))
+                    .unwrap_or(View::Clean);
+                view != before
+            }
+        };
+        let settled = PushSettled {
+            remote: self.remote.clone(),
+            at: carried.at,
+            outcome,
+        };
+        self.attempted = Some(carried.clone());
+        self.last = Some(settled.clone());
+        Offered { settled, changed }
+    }
+
+    /// Whether the last attempt carried a built point at or past `through`
+    /// and its outcome is one `settles` accepts.
+    pub(crate) fn settled_by(&self, through: BuiltPoint, settles: fn(&Outcome) -> bool) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|last| last.at >= through && settles(&last.outcome))
+    }
+}
+
+/// Every fast-forward ref of a prefix `carried` holds, root first.
+pub(crate) fn carried_refs(carried: &Carried) -> Vec<(CarriedRef, CommitId)> {
+    let mut refs = alloc::vec![(CarriedRef::Root, carried.root)];
+    refs.extend(
+        carried
+            .rows
+            .iter()
+            .map(|(row, tip)| (CarriedRef::Row(*row), *tip)),
+    );
+    refs.extend(carried.verify.map(|tip| (CarriedRef::Verify, tip)));
+    refs.extend(carried.evidence.map(|tip| (CarriedRef::Evidence, tip)));
+    refs
 }
 
 /// `carried`'s volume row tip, if it carries one.
@@ -501,10 +500,11 @@ fn volume_row(carried: &Carried) -> Option<CommitId> {
 }
 
 /// Whether an attempt's outcome leaves the remote holding every carried
-/// ref's value, at its own name or as its diverged save (docs/remotes.md,
-/// "Settled"): pushed, nothing refused, and every divergence saved but the
-/// published branch's, which never counts. An unsaved divergence of a
-/// carried or collision ref, a holder, a failure or a cancel holds a stop.
+/// ref's value (docs/remotes.md, "Settled"). A mirror: pushed, nothing
+/// refused, and every divergence saved but the published branch's, which
+/// never counts. A home: its line holds them (`Held`). An unsaved
+/// divergence of a carried or collision ref, a holder, a fenced writer, a
+/// moved line, a failure or a cancel does not.
 pub fn settles(outcome: &Outcome) -> bool {
     match outcome {
         Outcome::Pushed {
@@ -515,7 +515,12 @@ pub fn settles(outcome: &Outcome) -> bool {
                     .iter()
                     .all(|d| d.saved_as.is_some() || d.at.is_published())
         }
-        Outcome::HeldBy { .. } | Outcome::Failed { .. } | Outcome::Cancelled => false,
+        Outcome::Held { .. } => true,
+        Outcome::HeldBy { .. }
+        | Outcome::Failed { .. }
+        | Outcome::Cancelled
+        | Outcome::Fenced { .. }
+        | Outcome::LineMoved { .. } => false,
     }
 }
 
@@ -534,6 +539,11 @@ enum View {
         kind: PushFailureKind,
         message: String,
     },
+    Fenced {
+        by: Option<Label>,
+        saved: Vec<RemoteRef>,
+    },
+    LineMoved(Vec<RemoteRef>),
 }
 
 impl View {
@@ -553,6 +563,13 @@ impl View {
                 kind: *kind,
                 message: message.clone(),
             },
+            // A held line is clean, released or not.
+            Outcome::Held { .. } => Self::Clean,
+            Outcome::Fenced { by, saved } => Self::Fenced {
+                by: by.clone(),
+                saved: saved.clone(),
+            },
+            Outcome::LineMoved { refs } => Self::LineMoved(refs.clone()),
             Outcome::Cancelled => return None,
         })
     }

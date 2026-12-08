@@ -3,11 +3,73 @@
 //! remote answers. Pure, over the `Remote` port in
 //! `agentfs_contracts::replication`; the transport (`agentfs-transport`)
 //! talks to the remote, and the service runs one mirror per remote on its
-//! own thread, which only waits and offers.
+//! own thread, which only waits and offers. A remote-backed volume's home
+//! has a mirror of its own (`HomeMirror`), over the `Home` port: the one
+//! judge of whose the line is.
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+mod home;
 mod mirror;
 
+pub use home::HomeMirror;
 pub use mirror::{Mirror, Offered, Wait, Woke, settles};
+
+use agentfs_contracts::name::RemoteName;
+use agentfs_contracts::replication::{BuiltPoint, Carried, Home, PushSettled, Remote};
+
+/// What the service's driver asks of one remote's mirror, a mirror's or a
+/// home's alike: it waits as the mirror says and offers what is built.
+pub trait Replica {
+    /// What the driver waits for next.
+    fn wait(&self) -> Wait;
+    /// `carried` offered: one attempt if due.
+    fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered>;
+    /// The stop's last attempt.
+    fn finish(&mut self, carried: &Carried) -> Option<Offered>;
+    /// A settling stop's attempt, unless settled through `carried.at`.
+    fn settle(&mut self, carried: &Carried) -> Option<Offered>;
+    /// Whether a settling stop may end through `through`.
+    fn settled(&self, through: BuiltPoint) -> bool;
+    /// The last attempt's result; none before the first.
+    fn last(&self) -> Option<&PushSettled>;
+    /// The last built point offered.
+    fn seen(&self) -> Option<BuiltPoint>;
+    /// The remote's name.
+    fn remote(&self) -> &RemoteName;
+}
+
+macro_rules! replica {
+    ($mirror:ident, $port:ident) => {
+        impl<R: $port> Replica for $mirror<R> {
+            fn wait(&self) -> Wait {
+                $mirror::wait(self)
+            }
+            fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered> {
+                $mirror::offer(self, carried, woke)
+            }
+            fn finish(&mut self, carried: &Carried) -> Option<Offered> {
+                $mirror::finish(self, carried)
+            }
+            fn settle(&mut self, carried: &Carried) -> Option<Offered> {
+                $mirror::settle(self, carried)
+            }
+            fn settled(&self, through: BuiltPoint) -> bool {
+                $mirror::settled(self, through)
+            }
+            fn last(&self) -> Option<&PushSettled> {
+                $mirror::last(self)
+            }
+            fn seen(&self) -> Option<BuiltPoint> {
+                $mirror::seen(self)
+            }
+            fn remote(&self) -> &RemoteName {
+                $mirror::remote(self)
+            }
+        }
+    };
+}
+
+replica!(Mirror, Remote);
+replica!(HomeMirror, Home);

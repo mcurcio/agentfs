@@ -204,10 +204,9 @@ from what the remote answers, so a repair is seen at the next attempt.
 | `tree PushDiverged: <remote>: refs/agentfs/<volume>/v0/<ref> holds <found>; saved as refs/agentfs/<volume>/v0/diverged/<ref>/<found>` | Another writer moved one of the prefix's refs (`root`, a `rows/...` chain) or notes refs to `<found>`, a commit of no other volume. This volume's value is saved under `diverged/`, and later attempts move the save forward with it |
 | `tree PushDiverged: <remote>: refs/heads/<name> holds <found>; left as it is` | The published branch holds other history: someone pushed to it, a pull request was merged into it on a forge, or the name was another history's already. The prefix's root is unaffected |
 | `tree PushHeldBy: <remote>: refs/agentfs/<volume>/v0/root holds volume <uuid>'s history; nothing is pushed there` | The prefix holds another volume's commits: two volumes with one name on this remote, or this volume was re-created after its state was lost |
-| `tree PushFenced: <home>: refs/agentfs/<volume>/v0/rows/volume holds <line>: another start holds the volume's line; every ref is saved as refs/agentfs/<volume>/v0/diverged/<ref>/<line>` | A remote-backed volume's cache pushes after another node started the volume ([A dead node's tail](#a-dead-nodes-tail)) |
-| `tree CacheTailSaved: <volume>: the home <home> holds the cache's tail through <point> (<n> ref(s) saved under diverged/); ...` | A cache started for a new pod whose own `VolumeStaged` was not the home's line (a node back from its death, a host that stopped short) saved its tail, then laid its cache out again at what the home held after the save. `0 ref(s)` means the tail landed on the line itself |
-| `tree StartFenced: <volume>: the home <home>'s volume row moved to <line> after this start read it; ...` | Two starts raced (a planned move's new pod before the old one's last push): this one lost, removed its cache, never served, and waits for the kubelet's retry (`tree StartWaits: Fenced`). Nothing needs doing |
-| `tree StartWaits: Diverged: nothing was served or written` | A remote-backed volume's start found the home's root saved over by its line: a late push of a dead node moved it ([A home's root a late push moved](#a-homes-root-a-late-push-moved)) |
+| `tree PushFenced: <home>: refs/agentfs/<volume>/v0/holder names pod <uid>: another start holds the volume's line; nothing lands on it, and <n> value(s) it lacks are saved under refs/agentfs/<volume>/v0/fenced/` | A remote-backed volume's cache pushes after another pod took the line ([A dead node's tail](#a-dead-nodes-tail)) |
+| `tree StageNotLanded: <volume>: the home <home> did not take this start's stage (...); the cache, never served, is removed and the start waits` | A start laid its cache out and the push of its `VolumeStaged` did not land: the home refused it, or the old holder's last push moved the line first. Nothing was served; the kubelet's retry lays out again without taking the line again. Nothing needs doing unless it repeats ([stuck-pushes](stuck-pushes.md#homes)) |
+| `tree LineMoved: <home>: <refs> not on this hold's line (written under the holder); ...` | Someone wrote a carried ref of a remote-backed volume by hand, off its line ([A ref moved under the holder](#a-ref-moved-under-the-holder)) |
 
 Recording, saves and the other remotes carry on. Each line is printed
 once, when it starts, and `tree PushSettled` follows once the remote holds
@@ -280,99 +279,100 @@ attempt fast-forwards it.
 
 ### A dead node's tail
 
-A remote-backed volume's home holds one line: the volume row
-(`rows/volume`) names the start that holds it. A planned move never loses
-it while its node stays Ready: Kubernetes attaches the volume to the new
-node only once the old node's leaving has settled on the home. A node
-declared dead (`node.kubernetes.io/out-of-service`, or the pod
-force-deleted, whose volume Kubernetes then detaches by force once the node
-is not Ready and six minutes have passed since the pod left), or a planned
-move held past those six minutes whose node then turns unready,
-loses the line to the node the pod moved to, whose lay-out records the `VolumeStaged`
-`<line>` ([csi](../csi.md#15-remote-backed-volumes)). Whatever the dead node
-recorded after its last settled push is its tail. When it pushes again (its
-host never stopped, or its next start or its leaving), the home has moved
-its volume row, so the whole attempt is fenced: every ref it carries is
-created or fast-forwarded only as a save named after `<line>`, and the root,
-the rows and the published branch stay the line's.
+A remote-backed volume's home holds one line: `holder` names the pod whose
+cache holds it, and `line` is the line itself ([remotes](../remotes.md#homes)).
+A planned move never loses it while its node stays Ready: Kubernetes
+attaches the volume to the new node only once the old node's leaving has
+released the line. A node declared dead (`node.kubernetes.io/out-of-service`,
+or the pod force-deleted, whose volume Kubernetes then detaches by force
+once the node is not Ready and six minutes have passed since the pod left),
+or a planned move held past those six minutes whose node then turns
+unready, loses the line to the pod that took it, `<uid>`
+([csi](../csi.md#15-remote-backed-volumes)). Whatever the dead pod, `<hold>`,
+recorded after its last push that landed is its tail. When it pushes again
+(its host never stopped, or its leaving), `holder` names another pod, so the
+attempt is fenced: it fetches `line` and saves only the values the line
+lacks, each under its own hold; the line, the published branch and the
+mirrors are sent nothing.
 
-| The dead node's ref | Its save |
+| The dead pod's ref | Its save |
 |---|---|
-| `root`, a `rows/<row>` chain, a notes ref | `diverged/<ref>/<line>` |
-| a collision ref `collisions/<tree>/<loser>` | `diverged/collisions/<tree>/<loser>/<line>`, created only |
+| `root`, a `rows/<row>` chain, a notes ref | `fenced/<hold>/<ref>` |
+| a collision ref `collisions/<tree>/<loser>` | `fenced/<hold>/collisions/<tree>/<loser>`, created only |
 | the published branch | not pushed |
 
-The tail's last `rows/volume` value is a `VolumeReleased` (the leaving's)
-or the dead pod's `VolumeStaged`; its root save holds every change the dead
-pod made. Nothing needs doing for the volume to keep working: the line goes
-on, and the node's cache is removed once the save holds the tail. To take
-the dead pod's changes, read them and copy what is wanted through the live
-pod's mount:
+Two dead pods save apart, each under its own hold. The tail's root save
+holds every change the dead pod made. Nothing needs doing for the volume to
+keep working: the line goes on, and the node's cache is removed once its
+saves hold the tail. To take the dead pod's changes, read them and copy
+what is wanted through the live pod's mount:
 
 ```sh
-LINE=<line>                                        # from the PushFenced line
+HOLD=<hold>                                        # the dead pod's uid
 git --git-dir "$SCRATCH" fetch -q "$URL" "+$P/*:refs/theirs/*"
 # The dead pod's changes, after the last commit the line shares:
 git --git-dir "$SCRATCH" log --format='%h %ad %s' \
-  "refs/theirs/root..refs/theirs/diverged/root/$LINE"
+  "refs/theirs/root..refs/theirs/fenced/$HOLD/root"
 git --git-dir "$SCRATCH" diff \
-  "$(git --git-dir "$SCRATCH" merge-base refs/theirs/root "refs/theirs/diverged/root/$LINE")" \
-  "refs/theirs/diverged/root/$LINE"
+  "$(git --git-dir "$SCRATCH" merge-base refs/theirs/root "refs/theirs/fenced/$HOLD/root")" \
+  "refs/theirs/fenced/$HOLD/root"
 ```
 
-Keep the saves as the record of what the dead pod did; delete them, leased
-on what they hold, only when that record is not wanted. Several saves with
-one `<line>` are one tail; a later death adds saves named after its own
-line. A cache that never pushed its tail and whose node does not come back
-is lost from history, as [csi](../csi.md#15-remote-backed-volumes) says.
-
-A pod whose pushes are fenced raises `AgentfsHomeUnsettled` while it
-runs. Its saves still settle its stop, so its leaving ends, and the next
-start lays out at the line without its changes: recover them from the
-saves as above.
-
-The fence of a host that keeps running is covered by the service's tests
-(`a_dead_nodes_pushes_land_only_as_saves` in
-`crates/agentfs-service/tests/mirrors.rs`) and by CI on kind
-(`ci/e2e-csi-node-death.sh`, a job of f8, whose node keeps its plugin and
-host running and only loses its kubelet). The start's decisions after a
-host or plugin restart (`CacheTailSaved`, `CacheTailPushed`,
-`StartFenced`, `CacheNeverStaged`) and the plugin's settling of orphan
-caches are covered by the service's and the supervisor's tests only.
-
-### A home's root a late push moved
-
-A push the dead node negotiated before the new line's `VolumeStaged` landed
-can still land after it, root included (the node was declared dead while it
-still ran, against Kubernetes' rule). The line's next attempt then finds the
-home's root off its history and saves its own root as
-`diverged/root/<found>` (`tree PushDiverged`); the pod keeps recording and
-serving. The next start of the volume, on any node, waits with nothing
-written (`tree StartWaits: Diverged`, NodePublish `Unavailable`) until an
-operator puts the root back on one line.
-
-To keep the live line, set the late root aside under `overwritten/` and
-delete the root while it still holds it, in one atomic push; then create
-the root again at the line's save, expected absent:
+Keep the saves as the record of what the dead pod did. Delete them only
+when that record is not wanted, on the server itself, since a home's server
+may refuse deletes over the network (the chart's git server sets
+`receive.denyDeletes`):
 
 ```sh
-FOUND=<found>                                      # from the PushDiverged line
-# After Inspect's fetch: the line's own root, as it saved it.
-OURS=$(git --git-dir "$SCRATCH" rev-parse "refs/theirs/diverged/root/$FOUND")
-git --git-dir "$SCRATCH" push -q --atomic "$URL" \
-  "$FOUND:refs/agentfs/$VOL/v0/overwritten/$FOUND" \
-  --force-with-lease="refs/agentfs/$VOL/v0/root:$FOUND" ":refs/agentfs/$VOL/v0/root"
-git --git-dir "$SCRATCH" push -q "$URL" \
-  --force-with-lease="refs/agentfs/$VOL/v0/root:" "$OURS:refs/agentfs/$VOL/v0/root"
+# On the git server, in the home's repository:
+git update-ref -d "refs/agentfs/$VOL/v0/fenced/$HOLD/root" <value it holds>
 ```
 
-A start between the two pushes finds no root and waits. The line's next
-attempt fast-forwards the root from there, and the next start lays out at
-it. Once `tree PushSettled` is printed, delete the save
-`diverged/root/<found>`, leased on what it holds, as above. The late root's
-own changes are in `overwritten/<found>`: read them as
-[A dead node's tail](#a-dead-nodes-tail) does, with
-`refs/theirs/overwritten/$FOUND` after a fetch in place of the save.
+A cache that never pushed its tail and whose node does not come back is
+lost from history, as [csi](../csi.md#15-remote-backed-volumes) says.
+
+A pod whose pushes are fenced raises `AgentfsHomeUnsettled` while it
+runs: it is never settled. Its saves end its stop, so its leaving ends, and
+the next start lays out at the line without its changes: recover them from
+the saves as above.
+
+The fence of a host that keeps running is covered by the service's tests
+(`a_live_writer_yields_to_a_take` and `a_refused_fenced_save_keeps_the_cache`
+in `crates/agentfs-service/tests/mirrors.rs`) and by CI on kind
+(`ci/e2e-csi-node-death.sh`, a job of f8, whose node keeps its plugin and
+host running and only loses its kubelet).
+
+### A ref moved under the holder
+
+Every push of the holder leases each carried ref and `line` at the line it
+last landed. A carried ref someone wrote by hand, without a new `line` (a
+push with plain `git`), breaks that lease: the holder's attempts land
+nothing (`tree PushFailed: <home>: non_fast_forward: the home's line or
+holder moved during every push; nothing landed`, or `tree LineMoved` when
+the line itself names a value off the holder's history), and the pod keeps
+recording and serving. Starts read `line`, never the ref, so they are not
+misled. Put the ref back at the value `line` names for it: set the
+hand-written value aside under `overwritten/` and delete the ref while it
+still holds it, in one atomic push; then create the ref again at the line's
+value, expected absent:
+
+```sh
+REF=root                                           # the ref written by hand
+FOUND=$(git --git-dir "$SCRATCH" rev-parse "refs/theirs/$REF")
+WANT=$(git --git-dir "$SCRATCH" log -1 --format=%B "refs/theirs/line" \
+  | sed -n "s|^Agentfs-Line-Ref: $P/$REF ||p")
+git --git-dir "$SCRATCH" push -q --atomic "$URL" \
+  "$FOUND:refs/agentfs/$VOL/v0/overwritten/$FOUND" \
+  --force-with-lease="refs/agentfs/$VOL/v0/$REF:$FOUND" ":refs/agentfs/$VOL/v0/$REF"
+git --git-dir "$SCRATCH" push -q "$URL" \
+  --force-with-lease="refs/agentfs/$VOL/v0/$REF:" "$WANT:refs/agentfs/$VOL/v0/$REF"
+```
+
+A home that refuses deletes over the network (`receive.denyDeletes`, the
+chart's git server) takes the same two steps with `git update-ref` on the
+server instead. The next attempt lands, and `tree PushSettled` follows. A rewrite of a
+volume's history on its home is not built
+([history-rewrite.md](history-rewrite.md)).
 
 ### Held by another volume
 

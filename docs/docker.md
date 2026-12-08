@@ -194,8 +194,9 @@ published as `ghcr.io/mcurcio/agentfs-git-server`. Its entrypoint takes
 nginx's workers and `git http-backend` as `www-data`; started as another
 user, as the chart does, it can have a read-only root filesystem, and
 needs `/srv/git` and `/run/git-server` writable. `GIT_SERVER_HTPASSWD`
-names an htpasswd file to use instead of `/run/secrets/origin`, and
-`GIT_REPO` another repository name.
+names an htpasswd file to use instead of `/run/secrets/origin`,
+`GIT_REPO` another repository name, and `GIT_SERVER_DENY_DELETES=true`
+(the chart's) refuses every ref deletion over the network.
 
 **Settings:** `VOLUME`, `AGENTFS_IMAGE`, `WORKLOAD_IMAGE` and
 `WORKLOAD_USER` are read from the environment or an `.env` file.

@@ -1,22 +1,29 @@
 //! A remote-backed volume's home reached through the `git` program
 //! (docs/remotes.md, "Homes"): Replication's `Home` port. libgit2 never asks
-//! a server for the `atomic` capability, so each push to a home runs
+//! a server for the `atomic` capability, so every write to a home runs
 //! `git push --atomic --porcelain` with explicit `<commit>:<ref>` refspecs,
-//! each ref leased at the value `git ls-remote` listed in the same attempt
-//! (`--force-with-lease=<ref>:<expected>`, empty for a ref expected absent;
-//! the listing holds the prefix's refs and the published branch)
-//! after its claim is judged against the volume's history as
-//! [`crate::claim`] judges a mirror's: the home applies every update or none,
-//! and a lease that no longer holds lands nothing. A lease is only ever a
-//! value the claim judged on the volume's history, so no push moves a ref off
-//! it. The create is the same push with every ref expected absent, and a
-//! home whose receive-pack does not advertise `atomic` refuses it
+//! each ref leased at the value its writer read
+//! (`--force-with-lease=<ref>:<expected>`, empty for a ref expected absent):
+//! the home applies every update or none, and a lease that no longer holds
+//! lands nothing.
+//!
+//! The home's `holder` and `line` are commits this module writes, each
+//! with the empty tree, its fields in trailers: a `holder` is parentless
+//! (`Agentfs-Holder-Pod`, `-State`, `-From`, `-Node`, `Agentfs-Volume-Id`);
+//! a `line`'s parents are every carried ref's tip, each named by an
+//! `Agentfs-Line-Ref: <ref> <commit>` trailer. They are written in the
+//! home's own bare repository, `<scratch>/<remote>.git`, which borrows the
+//! volume's store's objects (`objects/info/alternates`) and never writes
+//! into the store. Every `git` call runs there. `line` is fetched by name
+//! with full history (`+<line>:refs/agentfs-home/line`, no `--depth`), so a
+//! lay-out reads one consistent snapshot. A create pushes every carried ref
+//! and a `line` naming them, each expected absent, and a home whose
+//! receive-pack does not advertise `atomic` refuses it
 //! (`CreateError::NoAtomic`). A create that finds the prefix made by the
 //! same volume id (a retry, on any node) sends nothing and adopts it; one
 //! made by another id is refused (`CreateError::OtherVolume`). It adopts
 //! only once a dry run of an atomic push (`git push --atomic --dry-run`,
-//! which writes nothing) shows the home still advertises `atomic`. The tips are fetched at depth 1 (`git fetch
-//! --depth=1`) into a bare repository the caller names.
+//! which writes nothing) shows the home still advertises `atomic`.
 //!
 //! The program runs as `agentfs_git::git_cli::command` runs it (its own
 //! environment, no system or global config), with the remote's credentials
@@ -25,9 +32,10 @@
 //! `http.proxy`, `GIT_TERMINAL_PROMPT=0` and the `file` and `https`/`http`
 //! protocols only. SSH homes are not built: [`HomeRemote::bind`] refuses
 //! them ([`HomeBindError::SshNotBuilt`]). Its errors are classified from the
-//! program's messages. A stop refuses a push before its child starts; a
-//! started child is not killed by the stop, so a shutdown waits for it, at
-//! most until it falls silent ([`PushStop::enter`] marks it updating).
+//! program's messages; a redirect, never followed, is `Redirected`. A stop
+//! refuses a push before its child starts; a started child is not killed by
+//! the stop, so a shutdown waits for it, at most until it falls silent
+//! ([`PushStop::enter`] marks it updating).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -37,12 +45,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use agentfs_contracts::name::Label;
 use agentfs_contracts::replication::{
-    Applied, Carried, CarriedRef, CommitId, CreateError, Created, Floors, Home, HomeSeen, HomeTips,
-    Prefix, PushFailureKind, PushReport, RefPush, Remote, RemoteError, RemoteRef, RemoteSpec,
-    RowRef, Rule, TipOwner,
+    Applied, Carried, CarriedRef, CommitId, CreateError, Created, Floors, Holder, HolderRecord,
+    HolderState, Home, HomeName, HomeSeen, HomeState, LinePushed, LineSnapshot, Prefix,
+    PushFailureKind, PushReport, RefPush, Remote, RemoteError, RemoteRef, RemoteSpec, Rule, Taken,
+    TipOwner,
 };
-use agentfs_contracts::volume::VolumeId;
+use agentfs_contracts::volume::{VOLUME_ID_TRAILER, VolumeId};
 use base64::Engine as _;
 use git2::{Oid, Repository};
 
@@ -57,6 +67,16 @@ use crate::stop::PushStop;
 const EVENT_TRAILER: &str = "Agentfs-Event: ";
 /// The trailer a root save names the open it closed in.
 const OPEN_TRAILER: &str = "Agentfs-Open: ";
+/// The trailer a `line` names each carried ref's tip in: `<ref> <commit>`.
+const LINE_REF_TRAILER: &str = "Agentfs-Line-Ref";
+/// The trailers of a `holder`.
+const HOLDER_POD: &str = "Agentfs-Holder-Pod";
+const HOLDER_STATE: &str = "Agentfs-Holder-State";
+const HOLDER_FROM: &str = "Agentfs-Holder-From";
+const HOLDER_NODE: &str = "Agentfs-Holder-Node";
+/// Where `line` and `holder` are fetched to in the home's own repository.
+const FETCHED_LINE: &str = "refs/agentfs-home/line";
+const FETCHED_HOLDER: &str = "refs/agentfs-home/holder";
 /// What `git push` says when the home does not advertise `atomic`.
 const NO_ATOMIC: &str = "does not support --atomic";
 
@@ -76,20 +96,26 @@ pub enum HomeBindError {
 }
 
 /// One home of one volume: the `git` program pushing from and fetching into
-/// the volume's repositories.
+/// the home's own repository, which borrows the volume's store's objects.
 pub struct HomeRemote {
     /// The `git` program (`agentfs_git::git_cli::find_git`).
     git: PathBuf,
-    /// The volume's bare repository the pushes read; none before a lay-out
-    /// (a home bound only to fetch tips).
+    /// The volume's bare repository whose objects the pushes send; none
+    /// before a lay-out (a start's home, which takes and fetches only).
     store: Option<PathBuf>,
-    /// Where a foreign commit's owner is fetched alone, and where a home
-    /// with no store lists from: `<scratch>/<remote>.git`.
-    scratch: PathBuf,
+    /// The home's own bare repository, `<scratch>/<remote>.git`: where
+    /// every call runs, `holder` and `line` commits are written and `line`
+    /// is fetched. Its objects borrow the store's.
+    work: PathBuf,
+    /// Where a foreign commit's owner is fetched alone:
+    /// `<scratch>/<remote>.owner.git`, removed after each read.
+    owner_scratch: PathBuf,
     spec: RemoteSpec,
     prefix: Prefix,
     stop: Arc<PushStop>,
     bounds: Bounds,
+    /// Each `holder` commit's record, read once: a commit never changes.
+    holders: BTreeMap<CommitId, HolderRecord>,
 }
 
 /// How long the home's `git` program may wait on the home: no byte for
@@ -131,11 +157,20 @@ enum Pushed {
     NoAtomic,
 }
 
+/// One ref an atomic push writes: its name, the commit, and the value it
+/// is leased at (none: expected absent).
+struct Update {
+    name: String,
+    new: Oid,
+    expected: Option<Oid>,
+}
+
 impl HomeRemote {
     /// `spec` as a home of the volume whose prefix is `prefix`: checked as
     /// any remote is ([`check`]), then refused over SSH, then the `git`
-    /// program found. `store` is the volume's `history.git`, none for a home
-    /// bound only to read tips.
+    /// program found. `store` is the volume's `history.git`, none for a
+    /// start's home that takes and fetches only; `scratch` holds the home's
+    /// own repository ([`HomeRemote::work`]).
     ///
     /// # Errors
     ///
@@ -156,11 +191,13 @@ impl HomeRemote {
         Ok(Self {
             git,
             store: store.map(Path::to_path_buf),
-            scratch: scratch.join(format!("{}.git", spec.name)),
+            work: scratch.join(format!("{}.git", spec.name)),
+            owner_scratch: scratch.join(format!("{}.owner.git", spec.name)),
             spec: spec.clone(),
             prefix,
             stop: Arc::new(PushStop::default()),
             bounds: Bounds::default(),
+            holders: BTreeMap::new(),
         })
     }
 
@@ -179,6 +216,12 @@ impl HomeRemote {
     /// The stop that may cancel this home's calls.
     pub fn stop_handle(&self) -> Arc<PushStop> {
         Arc::clone(&self.stop)
+    }
+
+    /// The home's own bare repository: after [`Home::fetch_line`], it holds
+    /// every object of the line's history (a lay-out copies them).
+    pub fn work(&self) -> &Path {
+        &self.work
     }
 
     /// The home's listing of every ref under the prefix (`git ls-remote`).
@@ -200,8 +243,7 @@ impl HomeRemote {
     }
 
     /// Every ref under the prefix, and the published branch, and its tip,
-    /// by full name. The branch is listed so its lease carries the value
-    /// the home holds.
+    /// by full name.
     fn listed(&self) -> Result<BTreeMap<String, Oid>, RemoteError> {
         if self.stop.cancelled() {
             return Err(RemoteError::Cancelled);
@@ -242,14 +284,20 @@ impl HomeRemote {
         Ok(listed)
     }
 
-    /// The repository the program runs in: the store, else the scratch
-    /// repository (made when absent).
+    /// The home's own repository, made when absent, its objects borrowing
+    /// the store's.
     fn work_dir(&self) -> Result<PathBuf, RemoteError> {
+        self.init_bare(&self.work)?;
         if let Some(store) = &self.store {
-            return Ok(store.clone());
+            let alternates = self.work.join("objects/info/alternates");
+            let line = format!("{}\n", store.join("objects").display());
+            if std::fs::read_to_string(&alternates).ok().as_deref() != Some(line.as_str()) {
+                std::fs::create_dir_all(self.work.join("objects/info"))
+                    .and_then(|()| std::fs::write(&alternates, line))
+                    .map_err(|e| self.local(&format!("borrowing the store's objects: {e}")))?;
+            }
         }
-        self.init_bare(&self.scratch)?;
-        Ok(self.scratch.clone())
+        Ok(self.work.clone())
     }
 
     /// A bare repository at `dir`, made when absent.
@@ -406,7 +454,7 @@ impl HomeRemote {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if is_redirect(&stderr) {
             return self.failed(
-                PushFailureKind::Unreachable,
+                PushFailureKind::Redirected,
                 &format!(
                     "the home redirected to another URL, which is refused so the credential \
                      never reaches another host; set the remote's URL to the one it redirects \
@@ -418,13 +466,10 @@ impl HomeRemote {
         self.failed(classify(&stderr), &stderr)
     }
 
-    /// The volume's store, opened for reads.
-    fn open_store(&self) -> Result<Repository, RemoteError> {
-        let store = self
-            .store
-            .as_deref()
-            .ok_or_else(|| self.local("a home bound without the volume's store cannot push"))?;
-        Repository::open_bare(store).map_err(|e| self.local(e.message()))
+    /// The home's own repository, opened.
+    fn open_work(&self) -> Result<Repository, RemoteError> {
+        let dir = self.work_dir()?;
+        Repository::open_bare(dir).map_err(|e| self.local(e.message()))
     }
 
     /// The pushes whose claims do not hold against `listed`: each with the
@@ -434,7 +479,7 @@ impl HomeRemote {
         pushes: &[RefPush],
         listed: &BTreeMap<String, Oid>,
     ) -> Result<Vec<(RemoteRef, CommitId)>, RemoteError> {
-        let repo = self.open_store()?;
+        let repo = self.open_work()?;
         Ok(pushes
             .iter()
             .filter_map(|push| {
@@ -447,18 +492,10 @@ impl HomeRemote {
             .collect())
     }
 
-    /// One `git push --atomic` of `pushes`, each leased at its value in
-    /// `listed` (absent: expected absent). Refused before its child starts
-    /// when the stop was cancelled.
-    fn atomic_push(
-        &self,
-        pushes: &[RefPush],
-        listed: &BTreeMap<String, Oid>,
-    ) -> Result<Pushed, RemoteError> {
-        let store = self
-            .store
-            .clone()
-            .ok_or_else(|| self.local("a home bound without the volume's store cannot push"))?;
+    /// One `git push --atomic` of `updates`, each leased at its expected
+    /// value. Refused before its child starts when the stop was cancelled.
+    fn atomic(&self, updates: &[Update]) -> Result<Pushed, RemoteError> {
+        let work = self.work_dir()?;
         let mut args: Vec<String> = vec![
             "push".into(),
             "--atomic".into(),
@@ -466,22 +503,16 @@ impl HomeRemote {
             "--no-verify".into(),
             "--progress".into(),
         ];
-        for push in pushes {
-            let expected = listed
-                .get(push.name.as_str())
-                .map(Oid::to_string)
-                .unwrap_or_default();
-            args.push(format!(
-                "--force-with-lease={}:{expected}",
-                push.name.as_str()
-            ));
+        for update in updates {
+            let expected = update.expected.map(|o| o.to_string()).unwrap_or_default();
+            args.push(format!("--force-with-lease={}:{expected}", update.name));
         }
         args.push("--".into());
         args.push(self.spec.push_url.clone());
         args.extend(
-            pushes
+            updates
                 .iter()
-                .map(|push| format!("{}:{}", push.new, push.name.as_str())),
+                .map(|update| format!("{}:{}", update.new, update.name)),
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         // The stop never kills the child: from here a shutdown waits for it,
@@ -489,7 +520,7 @@ impl HomeRemote {
         if self.stop.enter(true).is_err() {
             return Err(RemoteError::Cancelled);
         }
-        let out = self.run(&store, &args);
+        let out = self.run(&work, &args);
         self.stop.leave();
         let out = out?;
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -525,6 +556,203 @@ impl HomeRemote {
         Err(self.stderr_failure(&out))
     }
 
+    /// `pushes` as updates, each leased at its value in `listed`.
+    fn leased(pushes: &[RefPush], listed: &BTreeMap<String, Oid>) -> Vec<Update> {
+        pushes
+            .iter()
+            .map(|push| Update {
+                name: push.name.as_str().to_owned(),
+                new: oid(push.new),
+                expected: listed.get(push.name.as_str()).copied(),
+            })
+            .collect()
+    }
+
+    /// `name` on the home fetched by name, with its full history, to
+    /// `local` in the home's own repository: the commit it holds now.
+    fn fetch_ref(&self, name: &str, local: &str) -> Result<Oid, RemoteError> {
+        let work = self.work_dir()?;
+        if self.stop.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let url = self.spec.push_url.clone();
+        let refspec = format!("+{name}:{local}");
+        let out = self.run(
+            &work,
+            &["fetch", "--progress", "--no-tags", "--", &url, &refspec],
+        )?;
+        if !out.status.success() {
+            return Err(self.stderr_failure(&out));
+        }
+        let repo = self.open_work()?;
+        repo.refname_to_id(local)
+            .map_err(|e| self.local(&format!("reading {local}: {}", e.message())))
+    }
+
+    /// A commit with the empty tree, `parents` and `message`, written in
+    /// the home's own repository by agentfs, now.
+    fn write_commit(&self, parents: &[Oid], message: &str) -> Result<Oid, RemoteError> {
+        let repo = self.open_work()?;
+        let local = |e: git2::Error| self.local(e.message());
+        let tree = repo
+            .treebuilder(None)
+            .and_then(|b| b.write())
+            .map_err(local)?;
+        let tree = repo.find_tree(tree).map_err(local)?;
+        let parents: Vec<git2::Commit<'_>> = parents
+            .iter()
+            .map(|p| repo.find_commit(*p))
+            .collect::<Result<_, _>>()
+            .map_err(local)?;
+        let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+        let signature = git2::Signature::now("agentfs", "agentfs@localhost").map_err(local)?;
+        repo.commit(None, &signature, &signature, message, &tree, &parents)
+            .map_err(local)
+    }
+
+    /// A `holder` commit holding `record`.
+    fn write_holder(&self, record: &HolderRecord) -> Result<Oid, RemoteError> {
+        let mut message = format!(
+            "agentfs holder: {} {}\n\n{VOLUME_ID_TRAILER}: {}\n{HOLDER_POD}: {}\n{HOLDER_STATE}: {}\n",
+            record.state.as_str(),
+            record.pod,
+            record.volume.0.hyphenated(),
+            record.pod,
+            record.state.as_str(),
+        );
+        if let Some((pod, state)) = &record.from {
+            message.push_str(&format!("{HOLDER_FROM}: {pod} {}\n", state.as_str()));
+        }
+        if let Some(node) = &record.node {
+            message.push_str(&format!("{HOLDER_NODE}: {node}\n"));
+        }
+        self.write_commit(&[], &message)
+    }
+
+    /// A `line` commit of volume `id` naming `refs`: its parents every
+    /// distinct tip, each ref named by a trailer, in name order.
+    fn write_line(
+        &self,
+        id: VolumeId,
+        refs: &BTreeMap<String, CommitId>,
+    ) -> Result<Oid, RemoteError> {
+        let mut message = format!(
+            "agentfs line\n\n{VOLUME_ID_TRAILER}: {}\n",
+            id.0.hyphenated()
+        );
+        let mut parents = Vec::new();
+        for (name, tip) in refs {
+            message.push_str(&format!("{LINE_REF_TRAILER}: {name} {tip}\n"));
+            let tip = oid(*tip);
+            if !parents.contains(&tip) {
+                parents.push(tip);
+            }
+        }
+        self.write_commit(&parents, &message)
+    }
+
+    /// The record a `holder` commit holds; none for a commit that is not
+    /// one (no pod, no state, no volume).
+    fn holder_in(message: &str) -> Option<HolderRecord> {
+        let field = |key: &str| {
+            message
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+                .map(str::trim)
+        };
+        let state = |text: &str| match text {
+            "held" => Some(HolderState::Held),
+            "released" => Some(HolderState::Released),
+            _ => None,
+        };
+        let TipOwner::Volume(volume) = owner_in(message.as_bytes()) else {
+            return None;
+        };
+        let from = field(HOLDER_FROM).and_then(|text| {
+            let (pod, at) = text.split_once(' ')?;
+            Some((Label::parse(pod).ok()?, state(at)?))
+        });
+        Some(HolderRecord {
+            volume,
+            pod: Label::parse(field(HOLDER_POD)?).ok()?,
+            state: state(field(HOLDER_STATE)?)?,
+            from,
+            node: field(HOLDER_NODE).and_then(|node| Label::parse(node).ok()),
+        })
+    }
+
+    /// The `holder` the home listed at `value`: its record, memoized, else
+    /// fetched by name. The commit fetched is the one read, whatever was
+    /// listed.
+    fn holder(&mut self, value: Oid) -> Result<Holder, RemoteError> {
+        if let Some(record) = self.holders.get(&commit_id(value)) {
+            return Ok(Holder {
+                value: commit_id(value),
+                record: record.clone(),
+            });
+        }
+        let fetched = self.fetch_ref(self.prefix.holder().as_str(), FETCHED_HOLDER)?;
+        let repo = self.open_work()?;
+        let commit = repo
+            .find_commit(fetched)
+            .map_err(|e| self.local(e.message()))?;
+        let record =
+            Self::holder_in(&String::from_utf8_lossy(commit.message_bytes())).ok_or_else(|| {
+                self.failed(
+                    PushFailureKind::Refused,
+                    &format!("{} holds no holder record", self.prefix.holder().as_str()),
+                )
+            })?;
+        self.holders.insert(commit_id(fetched), record.clone());
+        Ok(Holder {
+            value: commit_id(fetched),
+            record,
+        })
+    }
+
+    /// Every carried ref's tip and the floors, read from the line's tips in
+    /// `repo`.
+    fn floors(
+        &self,
+        repo: &Repository,
+        carried: &BTreeMap<String, CommitId>,
+        root: CommitId,
+    ) -> Result<Floors, RemoteError> {
+        let message = |tip: CommitId| -> Result<Vec<u8>, RemoteError> {
+            repo.find_commit(oid(tip))
+                .map(|c| c.message_bytes().to_vec())
+                .map_err(|_| {
+                    self.failed(
+                        PushFailureKind::NonFastForward,
+                        &format!("the home's line names {tip}, which it does not hold"),
+                    )
+                })
+        };
+        let refs = self.prefix.refs();
+        let mut floors = Floors {
+            opens: highest(&message(root)?, OPEN_TRAILER),
+            ..Floors::default()
+        };
+        let clients = format!("{refs}rows/clients/");
+        let forks = format!("{refs}rows/trees/fork/");
+        for (name, tip) in carried {
+            let text = message(*tip)?;
+            let event = highest(&text, EVENT_TRAILER);
+            floors.events = floors.events.max(event);
+            if name.starts_with(&clients) {
+                floors.clients = floors.clients.max(event);
+            }
+            if let Some(n) = name
+                .strip_prefix(&forks)
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                floors.forks = floors.forks.max(n);
+            }
+        }
+        Ok(floors)
+    }
+
     /// Whether the home advertises `atomic`: a dry run of an atomic push of
     /// `tip` to a ref under the prefix the volume never writes, which reads
     /// the home's capabilities and writes nothing.
@@ -532,10 +760,7 @@ impl HomeRemote {
         if self.stop.cancelled() {
             return Err(RemoteError::Cancelled);
         }
-        let store = self
-            .store
-            .clone()
-            .ok_or_else(|| self.local("a home bound without the volume's store cannot push"))?;
+        let store = self.work_dir()?;
         let probe = format!("{tip}:{}atomic-probe", self.prefix.refs());
         let url = self.spec.push_url.clone();
         let out = self.run(
@@ -561,14 +786,15 @@ impl HomeRemote {
         }
     }
 
-    /// `tip`'s owner, fetched alone at depth 1 into the scratch repository.
+    /// `tip`'s owner, fetched alone at depth 1 into the owner scratch
+    /// repository.
     fn fetch_owner(&self, at: &RemoteRef, tip: Oid) -> Result<TipOwner, RemoteError> {
-        let _ = std::fs::remove_dir_all(&self.scratch);
-        self.init_bare(&self.scratch)?;
+        let _ = std::fs::remove_dir_all(&self.owner_scratch);
+        self.init_bare(&self.owner_scratch)?;
         let url = self.spec.push_url.clone();
         let refspec = format!("{}:refs/owner", at.as_str());
         let out = self.run(
-            &self.scratch,
+            &self.owner_scratch,
             &[
                 "fetch",
                 "--progress",
@@ -582,7 +808,8 @@ impl HomeRemote {
         if !out.status.success() {
             return Err(self.stderr_failure(&out));
         }
-        let scratch = Repository::open_bare(&self.scratch).map_err(|e| self.local(e.message()))?;
+        let scratch =
+            Repository::open_bare(&self.owner_scratch).map_err(|e| self.local(e.message()))?;
         let commit = scratch.find_commit(tip).map_err(|_| {
             self.failed(
                 PushFailureKind::NonFastForward,
@@ -676,11 +903,12 @@ fn highest(message: &[u8], trailer: &str) -> u64 {
 }
 
 impl Remote for HomeRemote {
-    /// One `git push --atomic`: every update leased at the value listed in
-    /// this attempt, after each claim holds by its rule; `Stopped` with
-    /// nothing sent when one does not, or when a lease no longer holds at
-    /// the home (the refs listed again). A refusal by the home (a hook)
-    /// refuses every update: each is `Applied::Refused`.
+    /// A fenced writer's saves: one `git push --atomic`, every update
+    /// leased at the value listed in this call, after each claim holds by
+    /// its rule; `Stopped` with nothing sent when one does not, or when a
+    /// lease no longer holds at the home (the refs listed again). A refusal
+    /// by the home (a hook) refuses every update: each is
+    /// `Applied::Refused`.
     fn push(&mut self, pushes: &[RefPush]) -> Result<PushReport, RemoteError> {
         crate::init();
         let listed = self.listed()?;
@@ -688,7 +916,7 @@ impl Remote for HomeRemote {
         if !stopped.is_empty() {
             return Ok(PushReport::Stopped(stopped));
         }
-        match self.atomic_push(pushes, &listed)? {
+        match self.atomic(&Self::leased(pushes, &listed))? {
             Pushed::Applied(flags) => Ok(PushReport::Sent(
                 pushes
                     .iter()
@@ -741,26 +969,32 @@ impl Remote for HomeRemote {
                     Ok(PushReport::Stopped(stopped))
                 }
             }
-            Pushed::NoAtomic => Err(self.failed(
-                PushFailureKind::Refused,
-                "the home does not advertise atomic pushes; nothing was sent",
-            )),
+            Pushed::NoAtomic => Err(self.no_atomic()),
         }
     }
 
-    /// As `GitRemote::owner_of`, through the `git` program.
+    /// As `GitRemote::owner_of`, through the `git` program: read in the
+    /// home's own repository when it holds the commit.
     fn owner_of(&mut self, at: &RemoteRef, tip: CommitId) -> Result<TipOwner, RemoteError> {
         crate::init();
         let tip = oid(tip);
-        if let Some(store) = &self.store
-            && let Ok(repo) = Repository::open_bare(store)
+        if let Ok(repo) = self.open_work()
             && let Ok(commit) = repo.find_commit(tip)
         {
             return Ok(owner_in(commit.message_bytes()));
         }
         let owner = self.fetch_owner(at, tip);
-        let _ = std::fs::remove_dir_all(&self.scratch);
+        let _ = std::fs::remove_dir_all(&self.owner_scratch);
         owner
+    }
+}
+
+impl HomeRemote {
+    fn no_atomic(&self) -> RemoteError {
+        self.failed(
+            PushFailureKind::Refused,
+            "the home does not advertise atomic pushes; nothing was sent",
+        )
     }
 }
 
@@ -813,7 +1047,18 @@ impl Home for HomeRemote {
                 return Err(CreateError::NoAtomic);
             }
         } else {
-            match self.atomic_push(&pushes, &listed)? {
+            let names: BTreeMap<String, CommitId> = pushes
+                .iter()
+                .map(|push| (push.name.as_str().to_owned(), push.new))
+                .collect();
+            let line = self.write_line(id, &names)?;
+            let mut updates = Self::leased(&pushes, &listed);
+            updates.push(Update {
+                name: self.prefix.line().as_str().to_owned(),
+                new: line,
+                expected: None,
+            });
+            match self.atomic(&updates)? {
                 Pushed::Applied(_) => return Ok(Created::New(id)),
                 Pushed::NoAtomic => return Err(CreateError::NoAtomic),
                 Pushed::Refused(why) => {
@@ -837,101 +1082,179 @@ impl Home for HomeRemote {
         }
     }
 
-    fn fetch_tips(&mut self, into: &Path) -> Result<HomeSeen, RemoteError> {
+    fn read(&mut self) -> Result<HomeSeen, RemoteError> {
         crate::init();
         let listed = self.listed()?;
-        let refs = self.prefix.refs();
-        let notes = self.prefix.notes();
-        let root_name = self.prefix.carried(CarriedRef::Root);
-        let Some(root) = listed.get(root_name.as_str()).copied() else {
+        let Some(line) = listed.get(self.prefix.line().as_str()).copied() else {
             return Ok(HomeSeen::NoPrefix);
         };
-        // The carried refs: root, rows, collisions and the notes refs;
-        // never a save of a divergence or a queued patch.
-        let carried: BTreeMap<&String, Oid> = listed
-            .iter()
-            .filter(|(name, _)| {
-                name.strip_prefix(&refs).is_some_and(|rest| {
-                    rest == "root" || rest.starts_with("rows/") || rest.starts_with("collisions/")
-                }) || name
-                    .strip_prefix(&notes)
-                    .is_some_and(|rest| rest == "verify" || rest == "verify-evidence")
-            })
-            .map(|(name, tip)| (name, *tip))
-            .collect();
-        if into.exists() {
-            std::fs::remove_dir_all(into).map_err(|e| self.local(&e.to_string()))?;
-        }
-        self.init_bare(into)?;
-        let url = self.spec.push_url.clone();
-        let mut args: Vec<String> = ["fetch", "--progress", "--depth=1", "--no-tags", "--"]
-            .map(str::to_owned)
-            .to_vec();
-        args.push(url);
-        args.extend(carried.keys().map(|name| format!("{name}:{name}")));
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        if self.stop.cancelled() {
-            return Err(RemoteError::Cancelled);
-        }
-        let out = self.run(into, &args)?;
-        if !out.status.success() {
-            return Err(self.stderr_failure(&out));
-        }
-        let repo = Repository::open_bare(into).map_err(|e| self.local(e.message()))?;
-        let message = |tip: Oid| -> Result<Vec<u8>, RemoteError> {
-            repo.find_commit(tip)
-                .map(|c| c.message_bytes().to_vec())
-                .map_err(|_| {
-                    self.failed(
-                        PushFailureKind::NonFastForward,
-                        "a tip moved on the home while it was fetched",
-                    )
-                })
+        let holder = match listed.get(self.prefix.holder().as_str()) {
+            Some(value) => Some(self.holder(*value)?),
+            None => None,
         };
-        let root_message = message(root)?;
-        let mut floors = Floors {
-            opens: highest(&root_message, OPEN_TRAILER),
-            ..Floors::default()
+        let owner = match &holder {
+            Some(holder) => TipOwner::Volume(holder.record.volume),
+            None => self.owner_of(&self.prefix.line(), commit_id(line))?,
         };
-        let clients = format!("{refs}rows/clients/");
-        let forks = format!("{refs}rows/trees/fork/");
-        for (name, tip) in &carried {
-            let text = message(*tip)?;
-            let event = highest(&text, EVENT_TRAILER);
-            floors.events = floors.events.max(event);
-            if name.starts_with(&clients) {
-                floors.clients = floors.clients.max(event);
-            }
-            if let Some(n) = name
-                .strip_prefix(&forks)
-                .and_then(|n| n.parse::<u64>().ok())
-            {
-                floors.forks = floors.forks.max(n);
-            }
-        }
-        let saved_over = format!("{refs}diverged/root/");
-        let root_saved_over = listed
-            .keys()
-            .filter_map(|name| name.strip_prefix(&saved_over)?.parse::<CommitId>().ok())
-            .collect();
-        let volume_row = listed
-            .get(
-                self.prefix
-                    .carried(CarriedRef::Row(RowRef::Volume))
-                    .as_str(),
-            )
-            .map(|tip| commit_id(*tip));
-        Ok(HomeSeen::Tips(HomeTips {
-            root: commit_id(root),
-            owner: owner_in(&root_message),
-            volume_row,
-            carried: carried
-                .iter()
-                .filter_map(|(name, tip)| Some((self.prefix.under(name)?, commit_id(*tip))))
-                .collect(),
-            root_saved_over,
-            floors,
+        Ok(HomeSeen::Seen(HomeState {
+            owner,
+            holder,
+            line: commit_id(line),
         }))
+    }
+
+    fn take(
+        &mut self,
+        expect: Option<CommitId>,
+        record: &HolderRecord,
+    ) -> Result<Taken, RemoteError> {
+        crate::init();
+        let commit = self.write_holder(record)?;
+        let update = Update {
+            name: self.prefix.holder().as_str().to_owned(),
+            new: commit,
+            expected: expect.map(oid),
+        };
+        match self.atomic(&[update])? {
+            Pushed::Applied(_) => {
+                self.holders.insert(commit_id(commit), record.clone());
+                Ok(Taken::Taken(commit_id(commit)))
+            }
+            Pushed::Moved => Ok(Taken::LeaseLost),
+            Pushed::Refused(why) => Err(self.failed(
+                PushFailureKind::Refused,
+                &format!(
+                    "the home refused the take: {}",
+                    why.into_values().next().unwrap_or_default()
+                ),
+            )),
+            Pushed::NoAtomic => Err(self.no_atomic()),
+        }
+    }
+
+    fn fetch_line(&mut self) -> Result<LineSnapshot, RemoteError> {
+        crate::init();
+        let line = self.fetch_ref(self.prefix.line().as_str(), FETCHED_LINE)?;
+        let repo = self.open_work()?;
+        let commit = repo
+            .find_commit(line)
+            .map_err(|e| self.local(e.message()))?;
+        let message = String::from_utf8_lossy(commit.message_bytes()).into_owned();
+        let mut carried = BTreeMap::new();
+        for value in message
+            .lines()
+            .filter_map(|l| l.strip_prefix(LINE_REF_TRAILER)?.strip_prefix(':'))
+        {
+            let Some((name, tip)) = value.trim().split_once(' ') else {
+                continue;
+            };
+            let Ok(tip) = tip.parse::<CommitId>() else {
+                continue;
+            };
+            if self.prefix.classify(name) == Some(HomeName::Carried) {
+                carried.insert(name.to_owned(), tip);
+            }
+        }
+        let root_name = self.prefix.carried(CarriedRef::Root);
+        let root = *carried.get(root_name.as_str()).ok_or_else(|| {
+            self.failed(
+                PushFailureKind::NonFastForward,
+                "the home's line names no root",
+            )
+        })?;
+        let floors = self.floors(&repo, &carried, root)?;
+        let owner = owner_in(
+            repo.find_commit(oid(root))
+                .map_err(|e| self.local(e.message()))?
+                .message_bytes(),
+        );
+        Ok(LineSnapshot {
+            value: commit_id(line),
+            root,
+            owner,
+            carried: carried
+                .into_iter()
+                .filter_map(|(name, tip)| Some((self.prefix.under(&name)?, tip)))
+                .collect(),
+            floors,
+        })
+    }
+
+    fn holds(&mut self, tip: CommitId, of: CommitId) -> Result<bool, RemoteError> {
+        crate::init();
+        if tip == of {
+            return Ok(true);
+        }
+        let repo = self.open_work()?;
+        let odb = repo.odb().map_err(|e| self.local(e.message()))?;
+        if !odb.exists(oid(tip)) || !odb.exists(oid(of)) {
+            return Ok(false);
+        }
+        Ok(repo.graph_descendant_of(oid(tip), oid(of)).unwrap_or(false))
+    }
+
+    fn push_line(
+        &mut self,
+        pushes: &[RefPush],
+        expect: &LineSnapshot,
+        release: Option<(&HolderRecord, CommitId)>,
+    ) -> Result<LinePushed, RemoteError> {
+        crate::init();
+        let TipOwner::Volume(id) = expect.owner else {
+            return Err(self.local("the home's line is no tree volume's"));
+        };
+        let mut refs: BTreeMap<String, CommitId> = expect
+            .carried
+            .iter()
+            .map(|(name, tip)| (name.as_str().to_owned(), *tip))
+            .collect();
+        let mut updates = Vec::new();
+        for push in pushes {
+            let old = refs.insert(push.name.as_str().to_owned(), push.new);
+            if old != Some(push.new) {
+                updates.push(Update {
+                    name: push.name.as_str().to_owned(),
+                    new: oid(push.new),
+                    expected: old.map(oid),
+                });
+            }
+        }
+        let line = self.write_line(id, &refs)?;
+        updates.push(Update {
+            name: self.prefix.line().as_str().to_owned(),
+            new: line,
+            expected: Some(oid(expect.value)),
+        });
+        if let Some((record, value)) = release {
+            let holder = self.write_holder(record)?;
+            self.holders.insert(commit_id(holder), record.clone());
+            updates.push(Update {
+                name: self.prefix.holder().as_str().to_owned(),
+                new: holder,
+                expected: Some(oid(value)),
+            });
+        }
+        match self.atomic(&updates)? {
+            Pushed::Applied(_) => Ok(LinePushed::Landed(commit_id(line))),
+            Pushed::Moved => Ok(LinePushed::LeaseLost),
+            // A refusal may be a lease lost at the home itself ("failed to
+            // update ref"): the line or the holder listed again.
+            Pushed::Refused(why) => {
+                let listed = self.listed()?;
+                let moved = updates
+                    .iter()
+                    .any(|update| listed.get(&update.name).copied() != update.expected);
+                if moved {
+                    return Ok(LinePushed::LeaseLost);
+                }
+                Ok(LinePushed::Refused(
+                    why.into_values()
+                        .next()
+                        .unwrap_or_else(|| "the home refused the push".to_owned()),
+                ))
+            }
+            Pushed::NoAtomic => Err(self.no_atomic()),
+        }
     }
 }
 

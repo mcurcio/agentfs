@@ -597,7 +597,7 @@ impl Recording {
         )?)
     }
 
-    /// Writes a volume's state area laid out at a home's tips, as
+    /// Writes a volume's state area laid out at a home's line, as
     /// `TreeActor::lay_out` does: nothing is served; open it after.
     ///
     /// # Errors
@@ -606,11 +606,11 @@ impl Recording {
     pub(crate) fn lay_out(
         root: &Path,
         identity: &VolumeIdentity,
-        tips: &agentfs_contracts::replication::HomeTips,
+        line: &agentfs_contracts::replication::LineSnapshot,
         objects: &Path,
         rules: crate::operator_settings::RuleFiles<'_>,
     ) -> Result<(), Error> {
-        TreeActor::lay_out(root, identity, tips, objects, rules)
+        TreeActor::lay_out(root, identity, line, objects, rules)
     }
 
     /// Recovers a volume as [`TreeActor::open`] does, then serves it.

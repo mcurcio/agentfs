@@ -5,7 +5,7 @@
 //! Once open, it is the Volume domain's row store and queue facts too, through
 //! the [`TreeStore`] it makes over that actor (docs/trees.md, "Volume
 //! lifecycle"). For a remote-backed volume it is the node's cache: the
-//! [`Cache`] port, a state area laid out from its home's tips
+//! [`Cache`] port, a state area laid out from its home's line
 //! (docs/remotes.md, "Homes").
 
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, QueueFacts, StateArea, StoreError, VolumeStore};
-use agentfs_contracts::replication::{CommitId, HomeTips};
+use agentfs_contracts::replication::LineSnapshot;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{
     Cache, CacheFacts, EnsureOutcome, VolumeError, VolumeEvent, VolumeId, VolumeIdentity,
@@ -219,12 +219,14 @@ impl QueueFacts for TreeStateArea {
 const VOLUME_STAGED: &str = "VolumeStaged";
 
 /// The cache's facts once [`StateArea::open`] served it; the lay-out builds
-/// the volume a `create` would, from the home's tips instead of an empty
+/// the volume a `create` would, from the home's line instead of an empty
 /// root (`TreeActor::lay_out`), then opens it.
 impl Cache for TreeStateArea {
-    /// The volume row's state; the `Agentfs-Pod-Uid` of its last event when
-    /// that is a `VolumeStaged`, from the actor's saved rows; and the volume
-    /// row's built tip when that commit is the same `VolumeStaged`.
+    /// The volume row's state; the cache's hold, the `Agentfs-Pod-Uid` of
+    /// its last `VolumeStaged`: the row's last event when that is one (from
+    /// the actor's saved rows, built or not), else the last one on the
+    /// row's chain once every step is built, so a later drain or release
+    /// keeps it.
     fn facts(&self) -> Result<CacheFacts, VolumeError> {
         let (recording, store) = self.served.as_ref().ok_or(VolumeError::Stopped)?;
         let row = store
@@ -235,33 +237,32 @@ impl Cache for TreeStateArea {
             .actor()
             .map_err(|e| volume_error(&self.root, &e))?;
         let id = actor.identity().id;
-        let staged_for = actor
-            .last_event(crate::tree_actor::Chain::Volume)
-            .filter(|(kind, _)| kind == VOLUME_STAGED)
-            .and_then(|(_, at)| at.pod_uid);
+        let last = actor.last_event(crate::tree_actor::Chain::Volume);
         drop(actor);
-        let staged_at = tree_actor::built_volume_event(&self.root)
-            .map_err(|e| VolumeError::Unreadable(e.to_string()))?
-            .filter(|(_, kind, at)| {
-                kind == VOLUME_STAGED && staged_for.is_some() && at.pod_uid == staged_for
-            })
-            .map(|(tip, _, _)| {
-                let mut bytes = [0u8; 20];
-                bytes.copy_from_slice(tip.as_bytes());
-                CommitId::from_bytes(bytes)
-            });
+        let staged_for = match last {
+            Some((kind, at)) if kind == VOLUME_STAGED => at.pod_uid,
+            // Every row step built first, so the chain's last stage is the
+            // row's.
+            _ => {
+                recording
+                    .settle()
+                    .map_err(|e| volume_error(&self.root, &e))?;
+                tree_actor::built_volume_stage(&self.root, VOLUME_STAGED)
+                    .map_err(|e| VolumeError::Unreadable(e.to_string()))?
+                    .and_then(|at| at.pod_uid)
+            }
+        };
         Ok(CacheFacts {
             id,
             state: row.value,
             staged_for,
-            staged_at,
         })
     }
 
     fn lay_out(
         &mut self,
         identity: &VolumeIdentity,
-        tips: &HomeTips,
+        line: &LineSnapshot,
         objects: &Path,
         at: &PodContext,
     ) -> Result<VolumeIdentity, VolumeError> {
@@ -269,7 +270,7 @@ impl Cache for TreeStateArea {
             exclude: self.rules.0.as_deref(),
             attributes: self.rules.1.as_deref(),
         };
-        match Recording::lay_out(&self.root, identity, tips, objects, rules) {
+        match Recording::lay_out(&self.root, identity, line, objects, rules) {
             Ok(()) => {}
             Err(tree_actor::Error::Exists) => return Err(VolumeError::OtherFormat),
             Err(tree_actor::Error::HomeUnfit(why)) => return Err(VolumeError::HomeUnfit(why)),

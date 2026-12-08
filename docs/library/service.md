@@ -85,7 +85,7 @@ thread. Its calls:
 | `mirrors()` | Each mirror's last built point offered, last result and, until a read succeeds, why its last read of the built values failed (`MirrorStatus`), in remote name order; empty for zero remotes. A failed read is a `tree PushFailed: <remote>: local: ...` line, retried on the mirror's schedule; only the stop ends a mirror |
 | `settle_mirrors(at_most)` | Waits until every record appended before the call is built, with zero remotes too, then until each mirror has been offered that point, or failed to read it, and is not mid-attempt, or `at_most` passes; answers `mirrors()`. `at_most` bounds the mirrors' wait, not the build's. A save still pending at the call is not waited for: `Recording::settle` waits for those too ([reading history](#reading-history-and-landing-forks)) |
 | `stop_mirrors(grace)` | The stop's last push (below); answers `mirrors()` |
-| `home_watch()` | A remote-backed volume's `HomeWatch`, none for any other: `remote()` and `unsettled_for()`, how long the home's line has not held every recorded change (from the read of the values whose attempt first left it unsettled, an attempt fenced by another start's volume row included, until an attempt settles it, or from the read of the values an attempt still in flight carries; zero while it holds them and no attempt runs; a new host starts at zero), readable from any thread through the stop's push too. The binary's `agentfs.home.unsettled_age` gauge reads it |
+| `home_watch()` | A remote-backed volume's `HomeWatch`, none for any other: `remote()` and `unsettled_for()`, how long the home's line has not held every recorded change (from the read of the values whose attempt first left it unsettled, a fenced writer included, until an attempt settles it, or from the read of the values an attempt still in flight carries; zero while it holds them and no attempt runs; a new host starts at zero), readable from any thread through the stop's push too. The binary's `agentfs.home.unsettled_age` gauge reads it |
 | `credentials_under(at)` | A mirrored remote's credential file at or under the mount point `at`, both resolved (`CredentialUnderView`: the remote, the key and the path), if any |
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
 | `take_until_quiet()` | The root's and the forks' takes, on this thread, until none can land now ([below](#restores-and-reverts)) |
@@ -268,31 +268,32 @@ integration returns, before its verdict is recorded).
 caller removes `state`, because the home is the create's record.
 `home_spec(settings, home)` finds the home among the mirrored remotes.
 `Domains::start_from_home(state, launcher, settings, &HomeStart)` starts
-it: the node's cache inspected, Volume's `decide_start` asked, the home's
-tips fetched into `HomeStart::fetched` when it asks, then the decision
-carried out. `ServeCache` stages the cache for the pod. `PushTailThenServe`
-stages it anew (`Volume::stage_anew`) and waits up to `TAIL_PUSH_WAIT`
-(60 s) for the home to take the tail and the new `VolumeStaged` in one
-atomic push before it serves. `SaveTailThenLayOut` settles one attempt at
-the home first (Replication fences it into saves where another start holds
-the row; a row still on the cache's history takes it on the line), and
-keeps the cache (`StartWaits`) when the home did not take it; then it reads
-the home again, removes the cache and lays out as `LayOut` does, at what
-the home holds after the save. Every start that stages anew waits up to
-`TAIL_PUSH_WAIT` for the home's first attempt: fenced (another start moved
-the volume row after this one read it), it removes the cache, never served,
-with the lay-out marker still there, and answers
-`StartWaits(StartBlocked::Fenced)`. `LayOut` writes the marker
-`<state>.laying-out` (synced with its directory), lays the cache out at
-the home's root (the engine's `Cache::lay_out`), stages it anew for the pod
-and removes the marker; a start that finds the marker removes the cache
-first, since nothing was staged on it. `HomeStart` holds the volume's name and id, the home, the
+it: the node's cache inspected, Volume's `decide_start` asked, then the
+decision carried out. `ServeCache` stages the cache for the pod. `Settle {
+hold }` (a leaving) resumes the cache as it was left, staging nothing, its
+home's mirror pushing as `hold`; a cache whose release was recorded starts
+released. With no cache, the home is read and the line taken for the pod
+(`Home::take`, a lost lease read again, at most four times), `line` fetched
+into the home's own repository under `HomeStart::fetched`, then the cache
+laid out: the marker `<state>.laying-out` written (synced with its
+directory), the cache laid out at the line's root (the engine's
+`Cache::lay_out`, its objects copied from the fetch), staged anew for the
+pod, and its home's mirror started leased at the line fetched. The start
+waits, with no deadline, for that mirror's first attempt: `Held`, the
+marker is removed and the cache served; anything else removes the cache,
+never served, and answers `StartWaits` (`tree StageNotLanded`), and the next
+start finds `holder` still its own and lays out without taking it again. A
+start that finds the marker removes the cache first, since nothing was
+served on it. `HomeStart` holds the volume's name and id, the home, the
 `StartFor`, the settings files and rule files a laid-out cache installs,
-and the fetch directory. The home's mirror pushes with the transport's
-`HomeRemote`; the other remotes stay mirrors. `stop_settled(grace)` is the
-stop: the home attempted on its schedule (`Mirror::settle`) until it is
-settled through the last point built, with no deadline, failures, refusals
-and holders alike; the other mirrors as at `stop_mirrors`. It answers
+and the fetch directory. The home's mirror is a `HomeMirror` over the
+transport's `HomeRemote`; the other remotes stay mirrors.
+`stop_settled(grace)` is the stop: the home attempted on its schedule
+(`HomeMirror::settle`) until its last attempt released the line through the
+last point built, or, fenced, saved what the line lacks, with no deadline,
+failures and refusals alike; the other mirrors as at `stop_mirrors`. A fork
+not dropped refuses the stop (`ServiceError::ForksLive`) after a last push
+that does not release the line. It answers
 `Err(ServiceError::HomeNotSettled)` when it ended without the home
 settled, and the caller keeps the cache.
 

@@ -1389,13 +1389,14 @@ fn a_remote_backed_volume_moves_through_its_home() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut host = two.host(&args);
     host.hello();
-    assert!(
+    // Full history: the cache is no shallow clone of the home.
+    assert_eq!(
         git_at(
             &two.state().join("history.git"),
             &["rev-parse", "--is-shallow-repository"]
         )
-        .trim()
-            == "true"
+        .trim(),
+        "false"
     );
     host.kill();
     let mut host = two.host(&args);

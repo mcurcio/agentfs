@@ -732,16 +732,20 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   home that refuses pushes, and one whose root another volume holds, a dead
   node's pushes landing only as saves and its next start saving its tail and
   laying out again, a rebooted node pushing its tail then serving, a cache
-  laid out and never staged laid out again
+  laid out and never staged laid out again, a live writer yielding to a
+  take, a start served only once its stage lands, a stop settled only once
+  released, a leaving restarted after its release writing nothing, a
+  restore and a revert reaching before a move
   (`crates/agentfs-service/tests/mirrors.rs`); the start's decisions and
-  Replication's whole-attempt fence (`agentfs-volume`'s `start` and
-  `agentfs-replication`'s `mirror` unit tests); `agentfs host --home` against a local bare
+  the home's judge (`agentfs-volume`'s `start` and `agentfs-replication`'s
+  `home` unit tests); `agentfs host --home` against a local bare
   home (`crates/agentfs-cli/tests/launcher_host.rs`: created then adopted, a
   cache laid out on one node and another, a killed host serving its cache
   staged once, an empty home waiting with nothing written); the atomic push
   against a real bare repository (`agentfs-transport`'s `home` tests: a stale
-  expected value on any ref refuses the whole push, a home without `atomic`,
-  a depth-1 fetch, a push from a shallow store).
+  expected value on any ref refuses the whole push, a take or a line push at
+  a stale lease lands nothing, a home without `atomic`, the line fetched
+  with its whole history and only what it names).
 - **Hermes** (`ci/e2e-hermes-kind.sh csi`, the hermes workflow): upstream
   Hermes on a claim of the driver with a `hermes` profile, its remote logged as
   mirrored and its patch source built, and a pod restart onto a new host that reads what
@@ -820,22 +824,24 @@ on any node running agentfs, and a drain moves it. `deploy/csi/example/home-stor
      │ view                                    │ view
  ┌───▼──────────── node A ┐            ┌───────▼──────────── node B ┐
  │ host, cache staged for │            │ host: no cache, so lay out │
- │ P1; pushes to the home │            │ at the home's tips, stage  │
+ │ P1; pushes to the home │            │ at the home's line, stage  │
  └──────┬─────────────────┘            └──────▲─────────────┬───────┘
- 1 drain: push until the home  3 fetch at     │             │ 4 VolumeStaged
-   holds it all; 2 cache gone    depth 1      │             ▼   pushed
+ 1 drain: push, release the    3 take, fetch  │             │ 4 VolumeStaged
+   line; 2 cache gone            the line     │             ▼   lands: serve
  ┌──────────────────────────────────────────────────────────────────┐
  │ HOME: any git remote whose receive-pack advertises `atomic`      │
- │ refs/agentfs/<volume>/v0/{root, rows/*, collisions/*}, notes     │
+ │ refs/agentfs/<volume>/v0/{holder, line, root, rows/*, ...}, notes│
  └──────────────────────────────────────────────────────────────────┘
 ```
 
 **The home.** Any remote whose `git receive-pack` advertises `atomic`, which
 git does unless `receive.advertiseAtomic` is false; the chart's git server
-qualifies (`ci/e2e-chart-server.sh` homes a volume on it). SSH homes are refused. Each push to the home is one atomic push
-of every carried ref, each leased at the value the home listed in the same
-attempt ([remotes](remotes.md#homes)); the profile's other remotes stay
-mirrors.
+qualifies (`ci/e2e-chart-server.sh` homes a volume on it). SSH homes are refused. Two refs coordinate the nodes: `holder` names the
+pod that holds the volume's line, and `line` is the line itself. Each push
+of the holder is one atomic push of the carried refs that changed and a new
+`line`, leased at the line it last landed ([remotes](remotes.md#homes)); the
+profile's other remotes stay mirrors. The chart's git server sets
+`receive.denyDeletes`, so a ref on it is deleted only on the server.
 
 **Create.** CreateVolume runs `agentfs init --home <remote>` in a scratch
 state area under the node state, which it removes after: the volume's Root
@@ -880,45 +886,44 @@ changed profile reaches it. The host then:
 
 | The node's cache | The home | The host |
 |---|---|---|
-| staged for this pod's uid | not asked | serves the cache: a host crash or a plugin restart |
-| none | the prefix carries the id | fetches every live ref's tip at depth 1, lays the cache out at the root's tip with every counter past the highest the tips carry, records `VolumeStaged` for the pod, pushes, and serves (`tree CacheLaidOut: <volume>: at <root> of the home <remote>`) |
-| staged for another pod (a rebooted node, a new pod of the same claim) | its volume row is the cache's own `VolumeStaged`: no other node started since | records `VolumeStaged` for the new pod, and pushes it with the cache's tail in one atomic push, waited for up to 60 s (`tree CacheTailPushed`, or `tree CacheTailNotPushed` and pushed again on the mirror's schedule), then serves |
-| staged for another pod, or its last row event a release or a stage never built (a node back from its death, a host that stopped short) | its volume row is not the cache's own `VolumeStaged` | pushes the cache's tail: where another start holds the line, the home takes it only as saves under `diverged/` named after that start's line (`tree PushFenced`); where the row is still on the cache's own history, it lands on the line itself (`tree CacheTailSaved` either way). Then it reads the home again, removes the cache, and lays it out as with none at what the home holds after the save; a tail the home did not take waits (`tree CacheTailNotSaved`), the cache kept |
-| any | unreachable, no prefix, another volume's, or root saved as diverged | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable`, and the kubelet retries |
+| staged for this pod's uid | not asked | serves the cache: a host crash or a plugin restart. Its stage push landed before it first served |
+| none | the prefix carries the id, and `holder` names another pod, released or held, or none | takes the line for the pod (`holder` written leased at the value read; `tree LineTaken: <volume>: the home <remote>'s holder names pod <uid> ...`), then lays out as the next row |
+| none | `holder` names this pod, held | fetches `line` by name with its full history, lays the cache out at its root with every counter past the highest that history carries, records `VolumeStaged` for the pod and pushes it, leased at the line it fetched, and serves only once that push lands (`tree CacheLaidOut: <volume>: at <root> of the home <remote>; its stage is on the line`) |
+| staged for another pod | not asked | waits (`tree StartWaits: OtherHoldsCache`): the plugin lets that pod's cache leave first |
+| any | unreachable, no line, or another volume's | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable`, and the kubelet retries |
 
 Through the driver, a node's cache for an older pod leaves before a new pod
 is served there: a rebooted node's kubelet unpublishes the old pod, whose
-leaving settles on the home and removes the cache, and a restarted plugin
-lets a cache no record names leave the same way; the new pod then lays out
-(the second row). The third and fourth rows (`PushTailThenServe` and
-`SaveTailThenLayOut`) are what `agentfs host --home` decides when it is
-started over a cache by hand, and what a host decides in the narrow case of
-a start over a cache no leaving removed.
+leaving releases the line on the home and removes the cache, and a
+restarted plugin lets a cache no record names leave the same way; the new
+pod then takes the line and lays out. A leaving (`--leaving`) starts as its
+cache's own hold, the pod uid of its last `VolumeStaged`, and resumes the
+cache as it was left, recording no stage of its own: a leaving whose
+release had landed finds it and writes nothing.
 
-A start that records its own `VolumeStaged` (a lay-out, or a tail pushed
-with it) waits up to 60 s for the home's first attempt before it serves. If
-that attempt is fenced, another start moved the volume row after this one
-read the home: the cache, never served, is removed (a tail it carried is
-in the saves first) and the start waits (`tree StartFenced`, then `tree
-StartWaits: Fenced`); the kubelet's retry lays out at what the home holds
-then. A first attempt the home refused, or that did not end within 60 s,
-does not hold the start back: the pod is served and the mirror pushes again
-on its schedule, and an attempt fenced later counts in
-`agentfs.home.unsettled_age` (Alarms, below).
+A start serves only once its stage push lands (the owner, 2026-12-08: "Q1.
+Wait"). If the push does not land (the home refused it, or the old holder's
+last push moved the line after this start fetched it), the cache, never
+served, is removed and the start waits (`tree StageNotLanded`, then `tree
+StartWaits`); the kubelet's retry finds `holder` still its own and lays out
+again without taking it again. A take that loses its lease (another take, or
+a release) reads the home again, at most four times.
 
 A lay-out writes `<state>.laying-out` (durably) before it starts and removes
-it once the cache is staged. A start that finds it removes the cache, which
-holds nothing the home lacks, and starts as with none (`tree
-CacheNeverStaged`). Every lay-out records its own `VolumeStaged`, even over a
-row staged for a pod that died: that row value is the new line, and a
-pod's pushes from another node land only as saves named after it
-([remotes](remotes.md#a-diverged-ref)). Database groups are laid out whole at
-their last recorded point.
+it once the stage push landed. A start that finds it removes the cache,
+which holds nothing the home lacks, and starts as with none (`tree
+CacheNeverStaged`). The lay-out syncs every directory it writes before the
+stage push. Every lay-out records its own `VolumeStaged`, even over a row
+staged for a pod that died. The history is whole (the owner, 2026-12-08:
+"Q2. Full history"): every lay-out fetches it, and a restore, a revert or a
+patch on an older base reaches commits made before the move. Database groups
+are laid out whole at their last recorded point.
 
 **A planned move.** NodeUnpublish closes the view, keeps the published record
 marked `leaving` and answers `Aborted`. Its host drains the volume, then
-pushes until the home holds every recorded change, `VolumeReleased`
-included, with no deadline, and exits 0; then the volume directory and then
+pushes until the home's line holds every recorded change, `VolumeReleased`
+included, and `holder` names its pod released, with no deadline, and exits
+0; then the volume directory and then
 the record are removed (`volume <pv> left this node: ...`), and the next
 NodeUnpublish answers OK. Until then the old pod stays `Terminating`, and a
 drain ends only once the home holds everything.
@@ -935,10 +940,10 @@ no host, until the old node's leaving has settled. Its start then lays out
 at the old pod's last change. A plain `kubectl drain`, a deleted pod or a
 rollout of a `Recreate` Deployment is enough: nothing is cordoned. The
 fences stay for the detaches Kubernetes forces (a node's death, or a planned
-move held until its node turned unready, below):
-a start whose first push finds the volume row moved removes its cache and
-waits (`tree StartFenced`), and a push behind another start's
-`VolumeStaged` lands only as saves under `diverged/` (`tree PushFenced`).
+move held until its node turned unready, below): a start whose stage push
+does not land removes its cache and waits (`tree StageNotLanded`), and a
+push of a pod `holder` no longer names lands only as saves under
+`fenced/<its hold>/` (`tree PushFenced`).
 A host that stops short is started again
 with `--leaving` after a backoff, and a restarted plugin resumes every
 `leaving` record the same way. A recorded view the restarted host refuses
@@ -964,8 +969,9 @@ is not Ready once six minutes (its `maxWaitForUnmountDuration`) have passed
 since the detach was asked for, which is when the old pod left, not when
 the node turned unready. So a planned move held past six minutes (a home
 that does not take the pushes) becomes a forced move if the old node turns
-unready while it waits: the new node lays out at what the home holds, and
-the old node's tail lands later only as saves under `diverged/`
+unready while it waits: the new node takes the line and lays out at what
+the home holds, and the old node's tail lands later only as saves under
+`fenced/<hold>/`
 ([divergence](runbooks/divergence.md#a-dead-nodes-tail)). A cluster that
 wants the order kept whatever happens runs kube-controller-manager with
 `--disable-force-detach-on-timeout`; then only the out-of-service taint
@@ -976,14 +982,15 @@ taint it `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` once it
 is shut down, which deletes its pods and detaches their volumes at once. A
 pod force-deleted without the taint waits for the attach-detach controller
 to detach the volume by force, once the node is not Ready and six minutes
-have passed since the detach was asked for (the pod left). The new pod's node lays its cache out
-at the last change the home holds, and its `VolumeStaged` becomes the
-volume's line. Whatever the dead node recorded after its last push is not
-on that line. If the node comes back with its host still running, every
-push it makes lands only as saves under `diverged/`, each named after the
-new line, and never moves the root or the published branch (`tree
-PushFenced` in its plugin log). When its kubelet unpublishes the old pod,
-the leaving pushes the tail the same way and removes the cache. Read and
+have passed since the detach was asked for (the pod left). The new pod
+takes the line from the dead pod (`holder` names it, held: a forced move)
+and lays its cache out at the last change the line holds. Whatever the dead
+node recorded after its last push is not on that line. If the node comes
+back with its host still running, every push it makes saves only what the
+line lacks, under `fenced/<hold>/`, and never moves the line, the root or
+the published branch, nor reaches a mirror (`tree PushFenced` in its plugin
+log). When its kubelet unpublishes the old pod, the leaving saves the tail
+the same way and removes the cache. Read and
 recover the saves with [runbooks/divergence.md](runbooks/divergence.md#a-dead-nodes-tail).
 
 **Deleting a claim** removes nothing: the volume stays on its home, under
@@ -999,8 +1006,7 @@ no node affinity but the plugin's key, so any node's provisioner may create
 or delete them; their history is on the home (§10).
 
 **Alarms.** `agentfs.home.unsettled_age` is how long the home's line has
-not held every recorded change, an attempt fenced by another start's
-volume row included, and `AgentfsHomeUnsettled` fires past 15 minutes;
+not held every recorded change, a fenced writer included, and `AgentfsHomeUnsettled` fires past 15 minutes;
 [stuck-pushes.md](runbooks/stuck-pushes.md#homes) has the procedure,
 including forcing a stuck leaving to end.
 
@@ -1016,8 +1022,11 @@ as the patch remote, so the queue follows the volume.
 
 **Costs.** The home's push runs the `git` program and the mirrors' run
 libgit2: libgit2 never asks for the `atomic` capability
-([architecture](architecture.md#technology-choices)). A start's time is the
-fetch of the tips' trees, about the volume's size; it is not measured.
+([architecture](architecture.md#technology-choices)). A start fetches the
+volume's whole history, every lay-out, a pod replaced on the same node
+included, since the plugin removes the cache after each stop; it is not
+measured. Each push writes one `line` commit, about 45 bytes for each
+carried ref, unreachable after the next push.
 
 **Not tested:** homes on GitHub, GitLab or Gitea (their `atomic` is
 documented, not run); the no-op DeleteVolume called by every node's

@@ -757,11 +757,14 @@ two delegate; before `open` the row, a write and the queues answer `Stopped`:
 never a default nobody read.
 
 `TreeStateArea` is also Volume's `Cache` for a remote-backed volume:
-`facts()` reads what an open cache holds (its id, state, and the pod and
-volume row it was staged for and at), and `lay_out(identity, tips, objects,
-at)` makes a new state area at a home's tips: the history repository
-shallow at them, each carried tip its built pointer, the root's files read
-whole, a journal whose first record is `tips.floors.next_record()`, then
+`facts()` reads what an open cache holds (its id, state, and its hold:
+the pod uid of its last `VolumeStaged`, read from the built volume row,
+which later events do not change), and `lay_out(identity, line, objects,
+at)` makes a new state area at a home's `line` (a `LineSnapshot`): every
+object of `objects` copied into the history repository, which holds the
+line's whole history (no `shallow` file), each carried tip its built
+pointer, the root's files read whole, a journal whose first record is
+`line.floors.next_record()`, every directory it writes synced, then
 opened. `with_rules(exclude, attributes)` names the operator's rule files a
 lay-out installs before it reads each file's form.
 

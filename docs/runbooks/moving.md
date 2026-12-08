@@ -141,7 +141,7 @@ node, which lays its cache out from the home
   more than six minutes after its pod left, the volume is detached by force
   and the move becomes a forced one: the new pod lays out at what the home
   holds, and the old node's tail lands later only as saves under
-  `diverged/` ([divergence](divergence.md#a-dead-nodes-tail)). Keep the
+  `fenced/<its pod uid>/` ([divergence](divergence.md#a-dead-nodes-tail)). Keep the
   node Ready until the drain ends, or run kube-controller-manager with
   `--disable-force-detach-on-timeout` ([csi](../csi.md#15-remote-backed-volumes)).
 - **No controller** (`agentfs-csi-controller` not Ready): no volume of the
@@ -152,7 +152,10 @@ node, which lays its cache out from the home
 removed at the next start, which lays it out again (`tree CacheNeverStaged`
 in the plugin log), and a cache no record names leaves at plugin start
 ([csi](../csi.md#15-remote-backed-volumes)). A node that died and came back
-pushes its tail as saves ([divergence](divergence.md#a-dead-nodes-tail)).
+saves its tail under `fenced/<its pod uid>/`
+([divergence](divergence.md#a-dead-nodes-tail)). A start whose stage push did
+not land removes its cache, never served, and waits (`tree StageNotLanded`);
+the kubelet's retry lays out again.
 
 **A node-homed volume does not move.** It never leaves its node, and a class
 with `startFrom` is refused (`startFrom is not built on tree volumes`).

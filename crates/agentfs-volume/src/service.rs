@@ -119,14 +119,14 @@ where
         }
     }
 
-    /// A remote-backed volume's start that takes the line (docs/remotes.md,
-    /// "Homes"; `PushTailThenServe`, `LayOut`, `SaveTailThenLayOut`): as
-    /// `stage_for`, but `VolumeStaged` is recorded whatever the row holds.
-    /// A row laid out from a home whose last holder died is `Staged` for
-    /// that holder's pod, and every start for another pod moves the volume
-    /// row: that move is what fences the old holder's attempts. A start that
-    /// serves its own cache for the same pod (`ServeCache`) uses `stage_for`,
-    /// which writes nothing while staged.
+    /// A remote-backed volume's start that lays a cache out from its home
+    /// (docs/remotes.md, "Homes"; `Take`, `LayOut`): as `stage_for`, but
+    /// `VolumeStaged` is recorded whatever the row holds. A row laid out from
+    /// a home whose last holder died is `Staged` for that holder's pod; the
+    /// new `VolumeStaged` names this cache's own hold, and its push is the
+    /// stage the start waits for before it serves. A start that serves its
+    /// own cache for the same pod (`ServeCache`) uses `stage_for`, which
+    /// writes nothing while staged.
     ///
     /// # Errors
     ///

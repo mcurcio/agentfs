@@ -1,7 +1,7 @@
-//! A remote-backed volume's cache laid out from its home's tips
+//! A remote-backed volume's cache laid out from its home's line
 //! (docs/remotes.md): the state area a create would write, from the
-//! home's root tip instead of an empty root. The history repository holds the
-//! objects a depth-1 fetch of the tips brought, shallow at the tips; each
+//! line's root instead of an empty root. The history repository holds every
+//! object of the line's full history, as its fetch brought them; each
 //! carried ref's tip is its built pointer; the journal's checkpoint is built
 //! at the record before the floors' next, with every file and directory of
 //! the root's tree on a new number and with times now, and each file's form
@@ -19,7 +19,7 @@ use agentfs_contracts::TreeId;
 use agentfs_contracts::audit::Audited;
 use agentfs_contracts::forms::Form;
 use agentfs_contracts::ports::Found;
-use agentfs_contracts::replication::{HomeTips, Prefix, RemoteRef};
+use agentfs_contracts::replication::{LineSnapshot, Prefix, RemoteRef};
 use agentfs_contracts::trees::{ForkFacts, ForkPhase};
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_referee::EventNumber;
@@ -63,8 +63,9 @@ fn local_name(prefix: &Prefix, remote: &RemoteRef) -> Option<String> {
 }
 
 /// Copies every object file and pack under `from/objects` into
-/// `to/objects`, and `from/shallow`, each fsynced: what a depth-1 fetch
-/// brought.
+/// `to/objects`, each file and every directory written into fsynced: the
+/// line's full history, as its fetch brought it. `info` (the fetch
+/// repository's alternates) is never copied.
 fn copy_objects(from: &Path, to: &Path) -> std::io::Result<()> {
     fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         fs::create_dir_all(to)?;
@@ -83,11 +84,7 @@ fn copy_objects(from: &Path, to: &Path) -> std::io::Result<()> {
         sync_dir(to)
     }
     copy_dir(&from.join("objects"), &to.join("objects"))?;
-    match fs::copy(from.join("shallow"), to.join("shallow")) {
-        Ok(_) => File::open(to.join("shallow"))?.sync_all(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+    sync_dir(to)
 }
 
 /// The numbers the lay-out hands out at the built point: each a take's
@@ -114,8 +111,8 @@ impl Numbers {
 }
 
 impl TreeActor {
-    /// Writes a volume's state area at `root`, laid out at `tips` from the
-    /// objects of the bare repository `objects`, with the rule files `rules`
+    /// Writes a volume's state area at `root`, laid out at the home's `line`
+    /// from the objects of the bare repository `objects`, with the rule files `rules`
     /// installed: the marker, `volume`, the repository, the journal, then
     /// `format`, each fsynced, as a create writes them. Serves nothing: the
     /// caller opens it.
@@ -123,13 +120,13 @@ impl TreeActor {
     /// # Errors
     ///
     /// [`Error::Exists`] for any other directory, [`Error::LeaseHeld`];
-    /// [`Error::HomeUnfit`] for tips that lack the root (a fork row that is
+    /// [`Error::HomeUnfit`] for a line that lacks the root (a fork row that is
     /// not dropped is left out, `tree ForkLeftOnHome`: forks do not move); [`Error::TooLarge`] past the numbers'
     /// fields; any failed read or write.
     pub(crate) fn lay_out(
         root: &Path,
         identity: &VolumeIdentity,
-        tips: &HomeTips,
+        line: &LineSnapshot,
         objects: &Path,
         rules: RuleFiles<'_>,
     ) -> Result<()> {
@@ -166,7 +163,7 @@ impl TreeActor {
         let prefix = Prefix::of(&identity.name);
         let mut pointers = BTreeMap::new();
         let mut notes = Vec::new();
-        for (remote, tip) in &tips.carried {
+        for (remote, tip) in &line.carried {
             let Some(name) = local_name(&prefix, remote) else {
                 continue;
             };
@@ -212,7 +209,7 @@ impl TreeActor {
         }
         let head = *pointers
             .get(&refs::branch(TreeId::Root))
-            .ok_or_else(|| Error::HomeUnfit("the tips hold no root".to_owned()))?;
+            .ok_or_else(|| Error::HomeUnfit("the line holds no root".to_owned()))?;
         repo.ref_transaction(&notes)?;
         // Every commit with no file names the empty tree; every sync queue
         // entry names this blob.
@@ -221,7 +218,7 @@ impl TreeActor {
         repo.sync_objects()?;
 
         let (snapshot, kept) = format::read_commit_kept(&repo, head)?;
-        let built = tips.floors.next_record().saturating_sub(1);
+        let built = line.floors.next_record().saturating_sub(1);
         let mut numbers = Numbers {
             built,
             next: BTreeMap::new(),

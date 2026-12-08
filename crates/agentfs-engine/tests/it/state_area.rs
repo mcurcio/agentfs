@@ -580,8 +580,8 @@ fn a_failed_builder_does_not_hold_the_drain() {
 }
 
 /// A remote-backed volume's cache facts (docs/remotes.md, "Homes"): the
-/// pod its last `VolumeStaged` was for, from the journal before it is
-/// built, and that step's commit once built; a later stop clears both.
+/// pod its last `VolumeStaged` was for (its hold), from the journal before
+/// it is built and from the built row after a later stop, which keeps it.
 #[test]
 fn a_caches_facts_name_the_pod_it_was_staged_for() {
     use agentfs_contracts::name::Label;
@@ -605,29 +605,18 @@ fn a_caches_facts_name_the_pod_it_was_staged_for() {
     let facts = volume.area().facts().unwrap();
     assert_eq!(facts.state, VolumeState::Staged);
     assert_eq!(facts.staged_for, pod.pod_uid);
-    volume.area().recording().unwrap().settle().unwrap();
-    let tip = git(&root, &["rev-parse", "refs/agentfs/volume"]);
-    assert_eq!(
-        volume
-            .area()
-            .facts()
-            .unwrap()
-            .staged_at
-            .map(|c| c.to_string()),
-        Some(tip.trim().to_owned()),
-        "the built VolumeStaged"
-    );
     volume.unstage(&root_cap()).unwrap();
     let facts = volume.area().facts().unwrap();
-    assert_eq!((facts.staged_for, facts.staged_at), (None, None));
+    assert_eq!(facts.staged_for, pod.pod_uid);
+    volume.area().recording().unwrap().settle().unwrap();
+    assert_eq!(volume.area().facts().unwrap().staged_for, pod.pod_uid);
 }
 
-/// The cache facts read only a `VolumeStaged`, and only its own pod's: a
-/// built `VolumeStaged` of an earlier pod is never the staged commit of a
-/// later one, and a later step of another kind (a drain held by a queued
-/// landing, which carries the pod too) names no pod staged for.
+/// A cache's hold is its last `VolumeStaged`'s pod: a later pod's stage,
+/// built or not, never an earlier pod's built one, and a later step of
+/// another kind (a drain held by a queued landing) keeps it.
 #[test]
-fn a_caches_facts_read_only_the_last_stage_of_its_pod() {
+fn a_caches_hold_is_its_last_stage() {
     use agentfs_contracts::TreeId;
     use agentfs_contracts::name::Label;
     use agentfs_contracts::ports::ForkStore;
@@ -651,22 +640,14 @@ fn a_caches_facts_read_only_the_last_stage_of_its_pod() {
     );
     let recording = volume.area().recording().unwrap();
     recording.settle().unwrap();
-    let staged_2 = git(&root, &["rev-parse", "refs/agentfs/volume"])
-        .trim()
-        .to_owned();
     // A new pod's start on the same cache: its stage, not built yet, is
-    // not the earlier pod's built one.
+    // the hold, not the earlier pod's built one.
     assert_eq!(
         volume.stage_anew(&service, &pod("uid-1"), &root_cap()),
         Ok(VolumeState::Staged)
     );
     let facts = volume.area().facts().unwrap();
     assert_eq!(facts.staged_for, pod("uid-1").pod_uid);
-    assert_ne!(
-        facts.staged_at.map(|c| c.to_string()),
-        Some(staged_2),
-        "another pod's built stage"
-    );
     // A landing queued holds the drain: its step is the row's last, and
     // carries the pod, but is no stage.
     let mut store = TreeStore::new(Arc::clone(&recording));
@@ -694,6 +675,5 @@ fn a_caches_facts_read_only_the_last_stage_of_its_pod() {
     let state = volume.unstage(&root_cap()).unwrap();
     assert!(matches!(state, VolumeState::Draining(_)), "{state:?}");
     let facts = volume.area().facts().unwrap();
-    assert_eq!(facts.staged_for, None, "{facts:?}");
-    assert_eq!(facts.staged_at, None, "{facts:?}");
+    assert_eq!(facts.staged_for, pod("uid-1").pod_uid, "{facts:?}");
 }

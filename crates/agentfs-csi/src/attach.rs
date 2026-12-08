@@ -14,9 +14,12 @@
 //!
 //! - A remote-backed volume is attached to any node: a context with
 //!   `homeRemote`, or this node's claim record of a remote-backed claim;
-//!   only where there is neither a record nor a context naming a volume,
-//!   its id `<pv>.home-<remote>`. A node-homed volume whose handle holds
-//!   the mark is node-homed by its record or context.
+//!   in a node plugin's own attach, where there is neither a record nor a
+//!   context naming a volume, its id `<pv>.home-<remote>`. The controller
+//!   Deployment fails closed: a handle with the mark and a context that
+//!   names no volume is `NOT_FOUND`, never attached to any node. A
+//!   node-homed volume whose handle holds the mark is node-homed by its
+//!   record or context.
 //! - A node-homed volume, or a fork claim, is attached only to the node
 //!   that holds it. A node plugin knows the volumes on its own disk: it
 //!   refuses another node for a volume it holds, and refuses itself for one
@@ -121,9 +124,10 @@ pub fn publish(
     let context = context(handle, &req.volume_context);
     // This node's claim record names the volume's kind where it has one; a
     // context that names a volume comes next; the remote-backed mark in
-    // the handle decides only where neither does. The record is read only
-    // in a node plugin's own attach (`held`): the controller Deployment
-    // holds no volume, so there the context, then the mark, decide.
+    // the handle decides only where neither does, and only in a node
+    // plugin's own attach (`held`), which reads the record. The controller
+    // Deployment holds no volume: there the context decides, and a mark
+    // with no context is no volume (it fails closed).
     let recorded = match &held {
         Some(held) => records::load_claim(held.layout, handle)?
             .map(|record| matches!(record.claim, ClaimKind::Remote { .. })),
@@ -133,7 +137,7 @@ pub fn publish(
         (Context::Remote, _) => true,
         (_, Some(remote)) => remote,
         (Context::OnNode, None) => false,
-        (Context::Unknown, None) => home_of_volume_id(handle).is_some(),
+        (Context::Unknown, None) => held.is_some() && home_of_volume_id(handle).is_some(),
     };
     if remote {
         // Any node lays a remote-backed volume out from its home.
@@ -305,13 +309,33 @@ mod tests {
             layout: &layout,
             node_id: "a",
         };
+        let ctx = [
+            ("profile", "p"),
+            ("homeRemote", "origin"),
+            ("volumeId", "0b1c2d3e-0000-4000-8000-000000000000"),
+        ];
         for node in ["a", "b"] {
             assert_eq!(
                 code(publish(Some(held), &request("pv.home-origin", node, &[]))),
                 "ok"
             );
             assert_eq!(
+                code(publish(None, &request("pv.home-origin", node, &ctx))),
+                "ok"
+            );
+            // The controller fails closed: the mark with no context naming
+            // a volume is no volume, never attached to any node.
+            assert_eq!(
                 code(publish(None, &request("pv.home-origin", node, &[]))),
+                "not found"
+            );
+            // A context naming a node-homed volume (a static PV whose
+            // handle happens to hold the mark): its PV's node decides.
+            assert_eq!(
+                code(publish(
+                    None,
+                    &request("pv.home-origin", node, &[("profile", "p")])
+                )),
                 "ok"
             );
         }

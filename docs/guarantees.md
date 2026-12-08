@@ -278,7 +278,7 @@ move loses none of them. A Ready node is never detached by force, so the
 move waits for the home however long it takes; but a move held more than six
 minutes after the old pod left becomes a forced move if its node then turns
 unready, and the old node's tail then lands only as saves under
-`diverged/`, recovered by hand
+`fenced/<its pod uid>/`, recovered by hand
 ([divergence](runbooks/divergence.md#a-dead-nodes-tail)).
 kube-controller-manager's `--disable-force-detach-on-timeout` keeps the
 order then too. A move loses what history never holds: the

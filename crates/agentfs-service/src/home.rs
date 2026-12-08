@@ -1,18 +1,23 @@
 //! A remote-backed volume composed (docs/remotes.md, "Homes"): the volume
 //! made on its home (`init_on_home`), each start decided by the Volume
-//! domain from the node's cache and the home's tips and carried out here
-//! (`Domains::start_from_home`: serve the cache, push its tail then serve
-//! it, save its tail then lay a new one out, or lay one out at the home's
-//! root), and the stop that pushes until the home holds every recorded
-//! change (`Domains::stop_settled`). The home's mirror pushes with the
-//! transport's `HomeRemote`, one atomic push per push; the volume's other
-//! remotes stay mirrors. The domains decide; this wires them.
+//! domain from the node's cache and the home's `holder` and `line`, and
+//! carried out here (`Domains::start_from_home`: serve the cache, settle a
+//! leaving, or take the line and lay a cache out from it), and the stop
+//! that pushes until the home holds every recorded change and the line is
+//! released (`Domains::stop_settled`). The home's mirror is
+//! `agentfs_replication::HomeMirror` over the transport's `HomeRemote`, as
+//! the cache's hold; the volume's other remotes stay mirrors. The domains
+//! decide; this wires them.
 //!
-//! A lay-out is bracketed by a marker beside the state area,
-//! `<state>.laying-out`, written (durably) before the lay-out begins and
-//! removed (durably) once the new cache is staged: a start that finds it
-//! knows the cache there was never staged, so it holds nothing of its own,
-//! and removes it before it decides.
+//! A start serves only once its claim is on the line (the owner,
+//! 2026-12-08, "Q1. Wait"): it takes `holder`, fetches `line` by name with
+//! full history ("Q2. Full history"), lays out from that one commit, and
+//! serves once its stage push (`VolumeStaged`, the refs and a new `line`)
+//! landed leased at that snapshot. A lay-out is bracketed by a marker beside
+//! the state area, `<state>.laying-out`, written (durably) before the
+//! lay-out begins and removed (durably) once the stage push landed: a start
+//! that finds it knows the cache there was never served, so it holds
+//! nothing of its own, and removes it before it decides.
 
 use std::fs::File;
 use std::io;
@@ -21,10 +26,11 @@ use std::time::Duration;
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::name::{RemoteName, VolumeName};
+use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::replication::{
-    Created, Home as _, HomeSeen, HomeTips, Outcome, Prefix, PushSettled, RemoteError, RemoteSpec,
-    RetrySchedule,
+    Created, Holder, HolderRecord, HolderState, Home as _, HomeSeen, LineSnapshot, Outcome, Prefix,
+    RemoteError, RemoteSpec, RetrySchedule, Taken,
 };
 use agentfs_contracts::trees::ForkPhase;
 use agentfs_contracts::volume::{
@@ -34,14 +40,13 @@ use agentfs_contracts::volume::{
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::operator_settings::{self, OperatorSettings};
 use agentfs_engine::state_area::TreeStateArea;
-use agentfs_replication::Mirror;
 use agentfs_transport::home::HomeRemote;
-use agentfs_volume::start::{HomeRead, decide_start};
+use agentfs_volume::start::{HomeRead, decide_start, hold_of};
 
 use crate::domains::{Domains, HomeStage, served};
 use crate::error::ServiceError;
 use crate::launch::Launcher;
-use crate::mirrors::{MirrorStatus, fenced_by};
+use crate::mirrors::MirrorStatus;
 
 /// One start of a remote-backed volume, as its launcher asks for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,10 +65,15 @@ pub struct HomeStart {
     /// installs before it reads each file's form.
     pub exclude: Option<PathBuf>,
     pub attributes: Option<PathBuf>,
-    /// A directory beside the state area the home's tips are fetched into
-    /// (a bare repository), removed once the start is decided and done.
+    /// A directory beside the state area where the start's home keeps its
+    /// own repository (the line is fetched there, with full history), removed
+    /// once the start is done.
     pub fetched: PathBuf,
 }
+
+/// How many times one start takes the line again after another take or a
+/// release moved `holder` under it, before it waits.
+const START_TRIES: u32 = 4;
 
 /// The home's spec among `settings`' remotes: it must be a remote the
 /// settings mirror (every one binds).
@@ -82,12 +92,6 @@ pub fn home_spec(
         .find(|spec| spec.name == *home)
         .ok_or_else(|| ServiceError::NoHome(home.clone()))
 }
-
-/// How long a start that takes the line (a lay-out, `PushTailThenServe`)
-/// waits for the home's first attempt before the caller serves: the
-/// attempt's own network calls end it sooner; this only bounds a home that
-/// never answers.
-pub const TAIL_PUSH_WAIT: Duration = Duration::from_secs(60);
 
 /// `<path>.<suffix>`: a path beside `path`, its whole file name kept, so
 /// two state areas whose names share a stem (`v.1`, `v.2`) never share one.
@@ -149,102 +153,26 @@ fn remove_cache(state: &Path) -> Result<(), ServiceError> {
     }
 }
 
-/// The home's tips fetched into `start.fetched` (a scratch repository
-/// beside it bound for the read, then removed): the outer error a bind
-/// that failed, the inner what the read answered.
-fn fetch_home(
-    spec: &RemoteSpec,
-    start: &HomeStart,
-) -> Result<Result<HomeSeen, RemoteError>, ServiceError> {
-    let scratch = beside(&start.fetched, "scratch");
-    let mut home = HomeRemote::bind(None, &scratch, spec, Prefix::of(&start.name))?;
-    let fetched = home.fetch_tips(&start.fetched);
-    let _ = std::fs::remove_dir_all(&scratch);
-    if let Err(e) = &fetched {
-        eprintln!("tree HomeUnreachable: {}: {e}", start.home);
-    }
-    Ok(fetched)
-}
-
-/// What a read of the home answered, for `decide_start`.
-fn home_read(fetched: &Result<HomeSeen, RemoteError>) -> HomeRead<'_> {
-    match fetched {
+/// What a read of the home answered, for `decide_start`; a failed read's
+/// line printed.
+fn home_read<'a>(start: &HomeStart, read: &'a Result<HomeSeen, RemoteError>) -> HomeRead<'a> {
+    match read {
         Ok(seen) => HomeRead::Seen(seen),
-        Err(_) => HomeRead::Unreachable,
+        Err(e) => {
+            eprintln!("tree HomeUnreachable: {}: {e}", start.home);
+            HomeRead::Unreachable
+        }
     }
 }
 
-/// `SaveTailThenLayOut`'s save: every record of the cache `area` opened
-/// built, then one attempt at the home settled through the last
-/// (`Mirror::settle`). Where another start holds the line, Replication
-/// sends it as saves under `diverged/` (a stopped volume row diverges the
-/// whole attempt); a home whose volume row is still on the cache's history
-/// (a cache whose own `VolumeStaged` never reached it, or whose last row
-/// event is a release) takes it at its own names, moving the home's root
-/// and volume row. Either way the tips read before the save are stale: the
-/// caller reads the home again before it lays out.
-///
-/// # Errors
-///
-/// [`ServiceError::StartWaits`]: the home does not hold the tail
-/// (`OtherVolume` for a holder, else `Unreachable`): the cache is kept and
-/// the start is asked again.
-fn save_tail(
-    state: &Path,
-    area: &TreeStateArea,
-    spec: &RemoteSpec,
-    start: &HomeStart,
-    retry: RetrySchedule,
-) -> Result<(), ServiceError> {
-    let recording = served(area);
-    let source = BuiltRefs::new(&recording);
-    let carried = source
-        .built_all()
-        .map_err(|e| ServiceError::Volume(VolumeError::Unreadable(e.to_string())))?;
-    let remote = HomeRemote::bind(
-        Some(&source.store()),
-        &state.join("replication"),
-        spec,
-        Prefix::of(&start.name),
-    )?;
-    let identity = VolumeIdentity {
-        name: start.name.clone(),
-        id: start.id,
-    };
-    let mut mirror = Mirror::new(
-        spec.name.clone(),
-        spec.published.clone(),
-        identity,
-        retry,
-        remote,
-    );
-    let outcome = mirror
-        .settle(&carried)
-        .map(|offered| offered.settled.outcome);
-    if mirror.settled(carried.at) {
-        let saved = match &outcome {
-            Some(Outcome::Pushed { diverged, .. }) => diverged.len(),
-            _ => 0,
-        };
-        eprintln!(
-            "tree CacheTailSaved: {}: the home {} holds the cache's tail through {} ({saved} \
-             ref(s) saved under diverged/); the cache is removed and laid out again",
-            start.name, start.home, carried.at.0
-        );
-        return Ok(());
-    }
-    let why = outcome
-        .as_ref()
-        .map_or_else(|| "not attempted".to_owned(), describe);
-    eprintln!(
-        "tree CacheTailNotSaved: {}: the home {} does not hold the cache's tail ({why}); the \
-         cache is kept",
-        start.name, start.home
-    );
-    Err(ServiceError::StartWaits(match outcome {
-        Some(Outcome::HeldBy { holder }) => StartBlocked::OtherVolume(holder),
+/// Why a start waits after its stage push did not hold the line.
+fn stage_blocked(outcome: Option<&Outcome>) -> StartBlocked {
+    match outcome {
+        Some(Outcome::Fenced { .. }) => StartBlocked::Fenced,
+        Some(Outcome::HeldBy { holder }) => StartBlocked::OtherVolume(*holder),
+        Some(Outcome::LineMoved { .. }) => StartBlocked::LineMoved,
         _ => StartBlocked::Unreachable,
-    }))
+    }
 }
 
 /// One attempt's outcome, for a start's line.
@@ -253,14 +181,20 @@ fn describe(outcome: &Outcome) -> String {
         Outcome::Pushed {
             diverged, refused, ..
         } => format!(
-            "pushed; {} diverged, {} saved, {} refused",
+            "pushed; {} diverged, {} refused",
             diverged.len(),
-            diverged.iter().filter(|d| d.saved_as.is_some()).count(),
             refused.len()
         ),
         Outcome::HeldBy { holder } => format!("held by volume {}", holder.0),
         Outcome::Failed { kind, message, .. } => format!("failed: {kind}: {message}"),
         Outcome::Cancelled => "cancelled".to_owned(),
+        Outcome::Held { line, .. } => format!("held at {line}"),
+        Outcome::Fenced { by, .. } => format!(
+            "fenced by {}",
+            by.as_ref()
+                .map_or_else(|| "a release".to_owned(), |by| format!("pod {by}"))
+        ),
+        Outcome::LineMoved { refs } => format!("{} ref(s) moved under the holder", refs.len()),
     }
 }
 
@@ -311,36 +245,33 @@ pub fn init_on_home(
 impl Domains {
     /// A remote-backed volume's start: the node's cache inspected (opened
     /// and its facts read when there is one), Volume's `decide_start`
-    /// asked, the home's tips fetched into `start.fetched` when it asks, and
-    /// the decision carried out. A cache whose lay-out never reached its
-    /// stage (its `<state>.laying-out` marker still there) is removed
-    /// first, and the start decides as with none (`tree CacheNeverStaged`).
-    /// `ServeCache`: the cache staged (`stage_for` the pod; a leaving start
-    /// stages as the launcher), as [`Domains::stage`] does.
-    /// `PushTailThenServe`: staged the same way, then the home's first
-    /// attempt, which carries the cache's tail and the new `VolumeStaged` in
-    /// one atomic push, waited for at most [`TAIL_PUSH_WAIT`] before the
-    /// caller serves (`tree CacheTailPushed`, or `CacheTailNotPushed` and
-    /// pushed again on the mirror's schedule). `SaveTailThenLayOut`: every
-    /// record built, one attempt at the home settled through it (where a
-    /// start elsewhere holds the line Replication sends it as saves under
-    /// `diverged/`, else it lands on the line; `tree CacheTailSaved`), the
-    /// home read again, the cache removed, then as `LayOut` at what the
-    /// home holds now; a tail the home does not hold waits and keeps the
-    /// cache. A start that stages anew waits for the home's first attempt:
-    /// fenced, its cache is removed and it waits (`StartBlocked::Fenced`).
-    /// `LayOut`: the state area laid out at the home's root with `start`'s
-    /// rule files (`Cache::lay_out`), `start.includes` written as `init`
-    /// writes them, then staged for the pod. The home's mirror pushes with
-    /// `HomeRemote`; the other remotes `settings` mirror get a mirror each,
-    /// as at [`Domains::stage`].
+    /// asked, the home read when it asks, and the decision carried out. A
+    /// cache whose lay-out never reached its stage push (its
+    /// `<state>.laying-out` marker still there) is removed first, and the
+    /// start decides as with none (`tree CacheNeverStaged`).
+    ///
+    /// `ServeCache`: the cache staged for the pod, as [`Domains::stage`]
+    /// does. `Settle`: the cache staged for its own hold (a leaving, whose
+    /// host only stops). `Take`: `holder` written for this pod, leased at
+    /// the value read (`tree LineTaken`); a lost lease reads the home again.
+    /// Then, as `LayOut`: `line` fetched by name with full history, the
+    /// marker written, the state area laid out from that snapshot with
+    /// `start`'s rule files (`Cache::lay_out`), `start.includes` written as
+    /// `init` writes them, staged for the pod, and served only once the
+    /// home's mirror landed its stage push leased at the snapshot (`tree
+    /// CacheLaidOut`): no timer stands in for it. A stage push that did not
+    /// land (the line moved by an old holder's last attempt, fenced by
+    /// another take, refused or unanswered) removes the cache and waits:
+    /// the next start, finding `holder` still this pod's, lays out again
+    /// without taking. At most [`START_TRIES`] takes per start.
     ///
     /// # Errors
     ///
-    /// [`ServiceError::StartWaits`] for a `Wait`, or a tail the home did not
-    /// take (nothing served; nothing written but a never-staged cache
-    /// removed); [`ServiceError::Cache`] for a cache or marker not removed
-    /// or written; as [`Domains::stage`] otherwise, and
+    /// [`ServiceError::StartWaits`] for a `Wait`, a stage push that did not
+    /// land, or a home that could not be read, taken or fetched (nothing
+    /// served; nothing kept but the home's `holder`);
+    /// [`ServiceError::Cache`] for a cache or marker not removed or
+    /// written; as [`Domains::stage`] otherwise, and
     /// [`ServiceError::NoHome`], [`ServiceError::HomeBind`].
     pub fn start_from_home(
         state: &Path,
@@ -356,11 +287,11 @@ impl Domains {
                 .with_rules(start.exclude.clone(), start.attributes.clone())
         };
         if laying_out(state).exists() {
-            // A lay-out that never reached its stage: nothing of its own.
+            // A lay-out whose stage push never landed: nothing of its own.
             remove_cache(state)?;
             unmark(state)?;
             eprintln!(
-                "tree CacheNeverStaged: {}: the cache at {} was laid out and never staged; \
+                "tree CacheNeverStaged: {}: the cache at {} was laid out and never served; \
                  removed",
                 start.name,
                 state.display()
@@ -375,223 +306,258 @@ impl Domains {
                 Some(area.facts()?)
             }
         };
-        let mut step = decide_start(
+        let parts = (minter, cap, at, retry);
+        let started = match decide_start(
             start.id,
             &start.start_for,
             cache.as_ref(),
             HomeRead::NotAsked,
-        );
-        let mut seen = None;
-        if step == StartStep::AskHome {
-            let fetched = fetch_home(&spec, start)?;
-            step = decide_start(
-                start.id,
-                &start.start_for,
-                cache.as_ref(),
-                home_read(&fetched),
-            );
-            seen = fetched.ok();
-        }
-        let pod = match &start.start_for {
-            StartFor::Pod(pod) => Some(pod.clone()),
-            StartFor::Leaving => None,
-        };
-        let decision = match step {
-            StartStep::Decided(decision) => decision,
-            // The home is asked once: a second ask is the decision's bug.
-            StartStep::AskHome => StartDecision::Wait(StartBlocked::Unreachable),
-        };
-        let parts = (minter, cap, at.clone(), retry);
-        let home = |anew| {
-            Some(HomeStage {
-                home: &start.home,
-                pod: pod.as_ref(),
-                anew,
-            })
-        };
-        let tips = match &seen {
-            Some(HomeSeen::Tips(tips)) => Some(tips),
-            _ => None,
-        };
-        let domains = match decision {
-            StartDecision::ServeCache => {
-                Self::stage_area(state, area, parts, settings, home(false))
+        ) {
+            StartStep::Decided(StartDecision::ServeCache) => {
+                let StartFor::Pod(pod) = &start.start_for else {
+                    return Err(ServiceError::StartWaits(StartBlocked::NoHold));
+                };
+                let hold = hold_of(&start.start_for)
+                    .cloned()
+                    .ok_or(ServiceError::StartWaits(StartBlocked::NoHold))?;
+                let stage = HomeStage {
+                    home: &start.home,
+                    pod,
+                    anew: false,
+                    hold,
+                    line: None,
+                    resume: None,
+                };
+                Self::stage_area(state, area, parts, settings, Some(stage))
             }
-            // A new pod on the cache's own line: its `VolumeStaged` moves the
-            // volume row, and goes with the tail in one atomic push.
-            StartDecision::PushTailThenServe => {
-                Self::stage_area(state, area, parts, settings, home(true))
-                    .and_then(|domains| domains.push_tail(state, start))
+            StartStep::Decided(StartDecision::Settle { hold }) => {
+                let pod = PodContext {
+                    pod_uid: Some(hold.clone()),
+                    ..PodContext::default()
+                };
+                let stage = HomeStage {
+                    home: &start.home,
+                    pod: &pod,
+                    anew: false,
+                    hold,
+                    line: None,
+                    resume: cache.as_ref().map(|facts| facts.state),
+                };
+                Self::stage_area(state, area, parts, settings, Some(stage))
             }
-            StartDecision::SaveTailThenLayOut => match tips {
-                Some(_) => save_tail(state, &area, &spec, start, retry).and_then(|()| {
-                    // The save may have moved the home's line (its volume
-                    // row was on the cache's history): lay out at what the
-                    // home holds now, never at the tips read before it.
-                    let again = fetch_home(&spec, start)?;
-                    let tips = match (
-                        decide_start(start.id, &start.start_for, None, home_read(&again)),
-                        &again,
-                    ) {
-                        (
-                            StartStep::Decided(StartDecision::LayOut { .. }),
-                            Ok(HomeSeen::Tips(tips)),
-                        ) => tips,
-                        (StartStep::Decided(StartDecision::Wait(blocked)), _) => {
-                            return Err(ServiceError::StartWaits(blocked));
-                        }
-                        _ => return Err(ServiceError::StartWaits(StartBlocked::Unreachable)),
-                    };
-                    drop(area);
-                    mark(state)?;
-                    remove_cache(state)?;
-                    Self::lay_out_and_stage(state, fresh(), parts, settings, start, tips)
-                }),
-                None => Err(ServiceError::StartWaits(StartBlocked::Lost)),
-            },
-            StartDecision::LayOut { .. } => match tips {
-                Some(tips) => mark(state).and_then(|()| {
-                    Self::lay_out_and_stage(state, area, parts, settings, start, tips)
-                }),
-                None => Err(ServiceError::StartWaits(StartBlocked::Lost)),
-            },
-            StartDecision::Wait(blocked) => Err(ServiceError::StartWaits(blocked)),
+            StartStep::Decided(StartDecision::Wait(blocked)) => {
+                Err(ServiceError::StartWaits(blocked))
+            }
+            // No cache: the home decides. A decision that needs the home
+            // with a cache is the decision's bug.
+            StartStep::AskHome
+            | StartStep::Decided(StartDecision::Take { .. } | StartDecision::LayOut) => {
+                drop(area);
+                Self::take_and_lay_out(state, fresh, parts, settings, start, &spec)
+            }
         };
         let _ = std::fs::remove_dir_all(&start.fetched);
-        domains
+        started
     }
 
-    /// `area`, with no state area yet and the lay-out marker written, laid
-    /// out at the home's `tips` with `start`'s rule files and includes,
-    /// then staged for `start`'s pod; the marker removed once it is.
+    /// A start with no cache: the home read and the line taken for the
+    /// pod (a lost lease read again, at most [`START_TRIES`] times), then
+    /// laid out and staged, served once the stage push lands.
+    fn take_and_lay_out(
+        state: &Path,
+        fresh: impl Fn() -> TreeStateArea,
+        parts: (
+            agentfs_contracts::caps::Minter,
+            agentfs_contracts::caps::LaunchCap,
+            PodContext,
+            RetrySchedule,
+        ),
+        settings: &OperatorSettings,
+        start: &HomeStart,
+        spec: &RemoteSpec,
+    ) -> Result<Self, ServiceError> {
+        let StartFor::Pod(pod) = &start.start_for else {
+            return Err(ServiceError::StartWaits(StartBlocked::NoCache));
+        };
+        let hold = hold_of(&start.start_for)
+            .cloned()
+            .ok_or(ServiceError::StartWaits(StartBlocked::NoHold))?;
+        let mut home = HomeRemote::bind(None, &start.fetched, spec, Prefix::of(&start.name))?;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            if tries > START_TRIES {
+                eprintln!(
+                    "tree StartRaced: {}: the home {}'s holder or line moved under every one of \
+                     {START_TRIES} tries; the start waits",
+                    start.name, start.home
+                );
+                return Err(ServiceError::StartWaits(StartBlocked::Unreachable));
+            }
+            let read = home.read();
+            let seen = match &read {
+                Ok(HomeSeen::Seen(state)) => Some(state.clone()),
+                _ => None,
+            };
+            let decision =
+                match decide_start(start.id, &start.start_for, None, home_read(start, &read)) {
+                    StartStep::Decided(decision) => decision,
+                    // The home is asked once a try: a second ask is the
+                    // decision's bug.
+                    StartStep::AskHome => StartDecision::Wait(StartBlocked::Unreachable),
+                };
+            match decision {
+                StartDecision::Take { expect } => {
+                    let from = seen
+                        .as_ref()
+                        .and_then(|state| state.holder.as_ref())
+                        .map(|holder: &Holder| (holder.record.pod.clone(), holder.record.state));
+                    let record = HolderRecord {
+                        volume: start.id,
+                        pod: hold.clone(),
+                        state: HolderState::Held,
+                        from: from.clone(),
+                        node: pod.node.clone(),
+                    };
+                    match home.take(expect, &record) {
+                        Ok(Taken::Taken(value)) => eprintln!(
+                            "tree LineTaken: {}: the home {}'s holder names pod {hold} at {value}{}",
+                            start.name,
+                            start.home,
+                            match &from {
+                                Some((pod, HolderState::Held)) => {
+                                    format!(", taken from pod {pod}, which held it (a forced move)")
+                                }
+                                Some((pod, HolderState::Released)) => {
+                                    format!(", after pod {pod} released it")
+                                }
+                                None => String::new(),
+                            }
+                        ),
+                        // Another take or a release got there first: read
+                        // again.
+                        Ok(Taken::LeaseLost) => continue,
+                        Err(e) => {
+                            eprintln!("tree HomeUnreachable: {}: {e}", start.home);
+                            return Err(ServiceError::StartWaits(StartBlocked::Unreachable));
+                        }
+                    }
+                }
+                StartDecision::LayOut => {}
+                StartDecision::Wait(blocked) => return Err(ServiceError::StartWaits(blocked)),
+                StartDecision::ServeCache | StartDecision::Settle { .. } => {
+                    return Err(ServiceError::StartWaits(StartBlocked::Unreachable));
+                }
+            }
+            let line = match home.fetch_line() {
+                Ok(line) => line,
+                Err(e) => {
+                    eprintln!("tree HomeUnreachable: {}: {e}", start.home);
+                    return Err(ServiceError::StartWaits(StartBlocked::Unreachable));
+                }
+            };
+            mark(state)?;
+            let staged = Self::lay_out_and_stage(
+                state,
+                fresh(),
+                parts,
+                settings,
+                start,
+                &line,
+                home.work(),
+                pod,
+                &hold,
+            )?;
+            let landed = staged.mirrors.home_stage();
+            match landed.as_ref().map(|last| &last.outcome) {
+                Some(Outcome::Held { .. }) => {
+                    // On the line: the cache holds its own `VolumeStaged`
+                    // from here, and is never removed as never served.
+                    unmark(state)?;
+                    eprintln!(
+                        "tree CacheLaidOut: {}: at {} of the home {}; its stage is on the line",
+                        start.name, line.root, start.home
+                    );
+                    return Ok(staged);
+                }
+                outcome => {
+                    // Never served: removed. A line the old holder's last
+                    // attempt moved after this start read it is laid out
+                    // again at the next start, which finds `holder` still
+                    // its own and takes nothing again.
+                    let why = outcome.map_or_else(|| "not attempted".to_owned(), describe);
+                    let blocked = stage_blocked(outcome);
+                    drop(staged);
+                    remove_cache(state)?;
+                    unmark(state)?;
+                    eprintln!(
+                        "tree StageNotLanded: {}: the home {} did not take this start's stage \
+                         ({why}); the cache, never served, is removed and the start waits",
+                        start.name, start.home
+                    );
+                    return Err(ServiceError::StartWaits(blocked));
+                }
+            }
+        }
+    }
+
+    /// The state area at `state`, with the lay-out marker written, laid out
+    /// at the home's `line` from the objects of `objects` with `start`'s
+    /// rule files and includes, then staged for `pod`, its home's mirror
+    /// pushing as `hold`, its first push leased at `line`.
+    #[allow(clippy::too_many_arguments)]
     fn lay_out_and_stage(
         state: &Path,
         mut area: TreeStateArea,
         parts: (
             agentfs_contracts::caps::Minter,
             agentfs_contracts::caps::LaunchCap,
-            agentfs_contracts::pod::PodContext,
+            PodContext,
             RetrySchedule,
         ),
         settings: &OperatorSettings,
         start: &HomeStart,
-        tips: &HomeTips,
+        line: &LineSnapshot,
+        objects: &Path,
+        pod: &PodContext,
+        hold: &agentfs_contracts::name::Label,
     ) -> Result<Self, ServiceError> {
         let identity = VolumeIdentity {
             name: start.name.clone(),
             id: start.id,
         };
-        area.lay_out(&identity, tips, &start.fetched, &parts.2)?;
+        area.lay_out(&identity, line, objects, &parts.2)?;
         if !start.includes.is_empty() {
             operator_settings::write_includes(state, &start.includes)?;
         }
-        eprintln!(
-            "tree CacheLaidOut: {}: at {} of the home {}",
-            start.name, tips.root, start.home
-        );
-        let pod = match &start.start_for {
-            StartFor::Pod(pod) => Some(pod),
-            StartFor::Leaving => None,
-        };
-        // Every lay-out takes the line: the row laid out may be `Staged` for
-        // a holder that died, and this start's `VolumeStaged` fences it.
         let stage = HomeStage {
             home: &start.home,
             pod,
             anew: true,
+            hold: hold.clone(),
+            line: Some(line.clone()),
+            resume: None,
         };
-        let domains = Self::stage_area(state, area, parts, settings, Some(stage))?;
-        // The cache holds nothing of the pod's yet: a start that lost the
-        // line to another (its `VolumeStaged` fenced) removes it, the
-        // marker still there, and is asked again.
-        if let Some(line) = domains.line_lost(start) {
-            eprintln!(
-                "tree StartFenced: {}: the home {}'s volume row moved to {line} after this \
-                 start read it; the cache, never served, is removed and the start is asked again",
-                start.name, start.home
-            );
-            drop(domains);
-            remove_cache(state)?;
-            unmark(state)?;
-            return Err(ServiceError::StartWaits(StartBlocked::Fenced));
-        }
-        // Staged and on the line: the cache holds its own `VolumeStaged`
-        // from here, and is never removed as never staged.
-        unmark(state)?;
-        Ok(domains)
-    }
-
-    /// The home's first attempt after a start that takes the line, waited
-    /// for at most [`TAIL_PUSH_WAIT`]; none when it did not end in time.
-    fn first_settled(&self, start: &HomeStart) -> Option<PushSettled> {
-        self.settle_mirrors(TAIL_PUSH_WAIT)
-            .into_iter()
-            .find(|status| status.remote == start.home)
-            .and_then(|status| status.last)
-    }
-
-    /// The volume row another start holds, when this start's `VolumeStaged`
-    /// was fenced by it at the home (`first_settled`); none when it took
-    /// the line or the home did not answer in time.
-    fn line_lost(&self, start: &HomeStart) -> Option<agentfs_contracts::replication::CommitId> {
-        let last = self.first_settled(start)?;
-        fenced_by(&Prefix::of(&start.name), &last.outcome)
-    }
-
-    /// `PushTailThenServe`'s push: the home's first attempt, which carries
-    /// the cache's tail and its new `VolumeStaged`, waited for at most
-    /// [`TAIL_PUSH_WAIT`]; a line says whether the home holds it. Fenced (another start took the line after this one
-    /// read it), with the tail saved under `diverged/`: the cache is
-    /// removed and the start is asked again, so the pod is never served off
-    /// the line.
-    fn push_tail(self, state: &Path, start: &HomeStart) -> Result<Self, ServiceError> {
-        let last = self.first_settled(start);
-        let fenced = last
-            .as_ref()
-            .and_then(|last| fenced_by(&Prefix::of(&start.name), &last.outcome));
-        match (&last, fenced) {
-            (Some(last), Some(line)) if agentfs_replication::settles(&last.outcome) => {
-                eprintln!(
-                    "tree StartFenced: {}: the home {}'s volume row moved to {line} after this \
-                     start read it; the cache's tail is saved under diverged/, the cache is \
-                     removed and the start is asked again",
-                    start.name, start.home
-                );
-                drop(self);
-                mark(state)?;
-                remove_cache(state)?;
-                unmark(state)?;
-                return Err(ServiceError::StartWaits(StartBlocked::Fenced));
-            }
-            (Some(last), None) if agentfs_replication::settles(&last.outcome) => eprintln!(
-                "tree CacheTailPushed: {}: the home {} holds the cache's tail through {}",
-                start.name, start.home, last.at.0
-            ),
-            (last, _) => eprintln!(
-                "tree CacheTailNotPushed: {}: the home {} does not hold the cache's tail yet \
-                 ({}); served, and pushed again on the mirror's schedule",
-                start.name,
-                start.home,
-                last.as_ref()
-                    .map_or_else(|| "not attempted".to_owned(), |l| describe(&l.outcome))
-            ),
-        }
-        Ok(self)
+        Self::stage_area(state, area, parts, settings, Some(stage))
     }
 
     /// The stop's push of a remote-backed volume: the take worker stopped,
     /// every record appended built, then the home's mirror attempts on its
-    /// schedule until it settles through the last point built
-    /// (`agentfs_replication::settles`), with no deadline: a planned stop
-    /// ends only once the home holds every recorded change (the owner's
-    /// requirement, 2026-12-07). The other mirrors get their last attempt
-    /// within `grace`, as at [`Domains::stop_mirrors`]. Prints `final push:`
-    /// lines: the home's `settled` only once it is. Idempotent.
+    /// schedule, with no deadline, until its last attempt released the line
+    /// with every value through the last point built (`holder` written
+    /// `{hold, released}`, leased at `{hold, held}`): a planned stop ends only
+    /// once the home holds every recorded change (the owner's requirement,
+    /// 2026-12-07). A hold another start fenced ends once every value the
+    /// line lacks is saved under `fenced/<hold>/` (`final push: ... fenced`).
+    /// The other mirrors get their last attempt within `grace`, as at
+    /// [`Domains::stop_mirrors`]. Prints `final push:` lines: the home's
+    /// `settled` only once it is. Idempotent.
     ///
     /// A fork that is not dropped once the take worker has stopped keeps the
     /// stop from settling: forks do not move with their volume, so the
     /// cache, which holds the fork's changes, must stay. The stop still
-    /// pushes what it has, then prints `tree ForksLive:` and refuses.
+    /// pushes what it has, never releasing the line, then prints `tree
+    /// ForksLive:` and refuses.
     ///
     /// # Errors
     ///
@@ -608,12 +574,13 @@ impl Domains {
             .filter(|facts| facts.phase != ForkPhase::Dropped)
             .map(|facts| (TreeId::from(facts.fork), facts.phase))
             .collect();
-        let statuses = self.mirrors.stop(grace, true, true);
         if !live.is_empty() {
+            self.mirrors.stop(grace, true, false);
             let refused = ServiceError::ForksLive(live);
             eprintln!("tree ForksLive: {refused}");
             return Err(refused);
         }
+        let statuses = self.mirrors.stop(grace, true, true);
         if self.mirrors.home_settled() {
             Ok(statuses)
         } else {

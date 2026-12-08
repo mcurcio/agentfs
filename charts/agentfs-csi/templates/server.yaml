@@ -5,7 +5,8 @@ examples/docker/git-server image, its repositories on a claim of any
 StorageClass, behind the Service agentfs-git-server. Its credentials are
 wired once: one Secret holds `htpasswd` (read by the server) and `token`
 (mounted into the node plugin as credentials key agentfs-server,
-node.yaml). No fencing, per-volume keys or hooks.
+node.yaml). Ref deletions over the network are refused
+(receive.denyDeletes). No per-volume keys or hooks.
 */}}
 {{- if .Values.server.enabled }}
 {{- $name := "agentfs-git-server" }}
@@ -103,6 +104,9 @@ spec:
         - name: init
           {{- include "agentfs-csi.serverImage" . | nindent 10 }}
           args: [init]
+          env:
+            # A home's refs are deleted only on the server.
+            - { name: GIT_SERVER_DENY_DELETES, value: "true" }
           {{- include "agentfs-csi.serverSecurityContext" . | nindent 10 }}
           volumeMounts:
             - { name: repos, mountPath: /srv/git }

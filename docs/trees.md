@@ -281,11 +281,12 @@ claim drains its volume and keeps the directory.
 
 A remote-backed claim's volume lives on its home, a git remote
 ([remotes](remotes.md#homes)). Its node holds a **cache**: a state area that
-`agentfs host --home` lays out from the home's tips at depth 1, a shallow
-history whose counters (events, opens, forks, clients) continue past the
-highest the tips carry, with a database group's members laid out whole at
-their last point. The cache is served again while it is staged for the same
-pod, and removed once the home holds every change it recorded
+`agentfs host --home` lays out from the home's `line` with its whole
+history, whose counters (events, opens, forks, clients) continue past the
+highest that history carries, with a database group's members laid out
+whole at their last point. It serves only once its own `VolumeStaged` is on
+the line. The cache is served again while it is staged for the same pod,
+and removed once its stop released the line with every change it recorded
 ([csi](csi.md#15-remote-backed-volumes)).
 
 ## Volume identity and trailers

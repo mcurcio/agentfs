@@ -389,9 +389,12 @@ async fn the_controller_only_server_serves_the_attach_step() {
     let mut req = controller_publish_req("v", "node-7");
     req.volume_context = [("profile".to_owned(), "p".to_owned())].into();
     c.controller_publish_volume(req).await.unwrap();
-    c.controller_publish_volume(controller_publish_req("pv.home-origin", "node-7"))
-        .await
-        .unwrap();
+    // The remote-backed mark with no context naming a volume: the
+    // controller holds no record, so it fails closed.
+    let r = c
+        .controller_publish_volume(controller_publish_req("pv.home-origin", "node-7"))
+        .await;
+    assert_eq!(code(r), Code::NotFound, "the mark alone names no volume");
     let r = c
         .controller_publish_volume(controller_publish_req("v", "node-7"))
         .await;

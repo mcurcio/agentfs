@@ -78,7 +78,8 @@ only if every claim holds:
 `Agentfs-Volume-Id` trailer (`TipOwner::Volume(id)`, or `TipOwner::Unmarked`):
 from the volume's store when it holds the commit, in place from a local or
 `file://` remote opened read-only, else fetched alone, at depth 1, into the
-scratch repository, never into the volume's store.
+scratch repository, never into the volume's store. (A home's line is never
+fetched this way: [Homes](#homes).)
 
 ## The inbox fetch
 
@@ -141,11 +142,21 @@ the service's `Domains::stop_mirrors` both stop this way.
 remote-backed volume's home ([remotes](../remotes.md#homes)): checked as
 any remote, then refused over SSH (`HomeBindError::SshNotBuilt`) or with no
 `git` program (`NoGit`). `store` is the volume's `history.git`, none for a
-home bound only to fetch tips. It implements `Remote` and Replication's
-`Home` through the `git` program: each push is one `git push --atomic
---porcelain`, every ref leased at the value `git ls-remote` listed in the
-same attempt (the prefix's refs and the published branch), so a ref another
-writer moved, created or deleted lands nothing. A push the home refuses
+start's home that takes and fetches only; `scratch` holds the home's own
+bare repository (`work()`), which borrows the store's objects through
+`objects/info/alternates`, and into which `fetch_line` fetches `line` by
+name (`+<line>:<local>`, full history, forced). It implements `Remote` and
+Replication's `Home` through the `git` program: each push is one `git push
+--atomic --porcelain`. `take` writes a `holder` commit leased at the value
+read; `push_line` writes a `line` commit (empty tree, every carried tip a
+parent, each ref an `Agentfs-Line-Ref` trailer) and sends it with the
+changed refs, each leased at the snapshot's value, and the `holder` on a
+release; `Remote::push`, which a fenced writer's saves use, leases each ref
+at the value `git ls-remote` listed in the same attempt (the prefix's refs
+and the published branch). So a ref another writer moved, created or
+deleted lands nothing. `read` lists the prefix and reads `holder`'s record,
+fetched by name once per value. A home that redirects fails as
+`PushFailureKind::Redirected`. A push the home refuses
 (`[remote rejected]`) is listed again: a lease that no longer holds (a ref
 another push moved between this push's listing and its update) stops it
 as one judged before the push would, else every ref is refused. `list()` answers the refs

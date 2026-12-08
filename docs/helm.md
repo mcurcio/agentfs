@@ -112,7 +112,10 @@ part of the one chart, and off by default.
   `history.git` once, and at every start sets `core.fsync committed`:
   git's default leaves loose objects (how a small push arrives) unsynced
   while it syncs the ref, so an unclean shutdown of the server's node
-  could leave a branch naming objects that are gone. The Service serves it at
+  could leave a branch naming objects that are gone. It also sets
+  `receive.denyDeletes`, so no push deletes a ref: a remote-backed volume's
+  `holder`, `line` and `fenced/` saves are deleted only on the server
+  ([divergence](runbooks/divergence.md#a-dead-nodes-tail)). The Service serves it at
   `http://agentfs-git-server.<namespace>.svc:<server.service.port>/git/history.git`
   (port 8080 by default).
 - **Where the history lives.** On the claim `repos-agentfs-git-server-0`,

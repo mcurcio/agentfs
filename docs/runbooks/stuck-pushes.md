@@ -261,7 +261,7 @@ alone, and holds every planned move of the volume: the old pod stays
   first left the home unsettled, or that a push still in flight carries,
   and is 0 while the home's line holds every change
   ([telemetry](../telemetry.md#metrics)). A volume whose pushes are fenced
-  (`tree PushFenced`: another start holds its line) counts too: see
+  (`tree PushFenced`: `holder` names another pod) counts too: see
   [divergence.md](divergence.md#a-dead-nodes-tail).
 - The node plugin's log (`kubectl -n agentfs-csi logs <node plugin pod> -c
   agentfs-csi`) relays the volume's host lines, `[host <id>]`:
@@ -271,12 +271,15 @@ alone, and holds every planned move of the volume: the old pod stays
   | `tree PushFailed: <home>: <kind>: ...` | No result: by kind, as in [Diagnose by kind](#diagnose-by-kind) |
   | `tree PushRefused: <home>: <ref>: [remote rejected] ...` | The home refused the push, and with it every ref of the attempt (one atomic push): a hook, a protected ref, a quota |
   | `tree PushHeldBy: <home>: ...` | Another volume's root is under the prefix: [divergence.md](divergence.md#tree-volumes) |
-  | `tree PushNotSettled: <home>: the home does not hold every recorded change yet; the stop pushes again in <delay>` | A stop is pushing: the pod is leaving the node and waits for the home |
+  | `tree PushNotSettled: <home>: the home does not hold every recorded change yet; the stop pushes again in <delay>` | A stop is pushing: the pod is leaving the node and waits for the home's line to hold every change and the line to be released |
+  | `tree StageNotLanded: <volume>: the home <home> did not take this start's stage (...); the cache, never served, is removed and the start waits` | A start laid out, and its `VolumeStaged` did not land on the line: the pod waits in `ContainerCreating` and the kubelet retries. Repeated, the home refuses the push: fix it as below |
+  | `tree PushFailed: <home>: non_fast_forward: the home's line or holder moved during every push; nothing landed` | Another writer moved the line or a carried ref under this holder three times in one attempt, or a ref was written by hand: [divergence.md](divergence.md#a-ref-moved-under-the-holder) |
+  | `tree PushRefused` naming `holder` or `line` with `[remote rejected] ... (non-fast-forward)` | The home sets `receive.denyNonFastForwards`: `holder` and `line` move by leased updates that are not fast-forwards, so such a server cannot be a home. Unset it on the home's repository |
   | `final push: <home>: failed: ... does not advertise atomic pushes; nothing was sent` (or `tree PushFailed` with that message) | The home stopped advertising `atomic` (`receive.advertiseAtomic`): a home must ([remotes](../remotes.md#homes)) |
   | `error: the home's record cannot be laid out: ...` (a start's host exits 1; the pod's `FailedMount` says the start failed) | The home's prefix holds no root, or a tip's objects are missing: compare `git ls-remote "$HOME_URL" "refs/agentfs/<volume>/v0/*"` with the volume's last known refs, and restore the prefix from a cache or backup ([divergence](divergence.md#tree-volumes)) |
   | `tree ForksLive: a fork is not dropped (fork/<n> Open): ...` | The stop pushed what it had but does not settle while a fork lives: [A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling) |
   | `tree PushFailed: <home>: unreachable: the home sent nothing for 600s; the git program was killed` | The home accepted the connection and stalled: a call to a home that reports nothing for ten minutes is killed and retried on the schedule. A transfer that keeps moving, however slow, is never killed |
-  | `tree PushFailed: <home>: unreachable: the home redirected to another URL, ...` | The home's URL answers with a redirect (`http` to `https`, a renamed repository). A redirect is refused so the credential never reaches another host: set the remote's URL to the one it redirects to |
+  | `tree PushFailed: <home>: redirected: the home redirected to another URL, ...` | The home's URL answers with a redirect (`http` to `https`, a renamed repository). A redirect is refused so the credential never reaches another host: set the remote's URL to the one it redirects to |
 
 - A pod that stays `Terminating`, its node plugin answering NodeUnpublish
   `Aborted`: `volume <id> is leaving this node: its host pushes until its
@@ -308,8 +311,9 @@ it elsewhere only once this node has unpublished it.
 While the node stays Ready, Kubernetes never detaches the volume by force,
 however long the leaving takes. If the node turns unready (a reboot, a
 kubelet stopped) more than six minutes after the pod left, the attach-detach
-controller detaches it by force: the new pod lays out at what the home
-holds, and this node's tail lands later only as saves under `diverged/`
+controller detaches it by force: the new pod takes the line and lays out at
+what the home holds, and this node's tail lands later only as saves under
+`fenced/<its pod uid>/`
 ([divergence](divergence.md#a-dead-nodes-tail)). So keep a node with a
 leaving record Ready until the home is fixed; a cluster that wants the
 order kept whatever happens runs kube-controller-manager with
@@ -370,7 +374,8 @@ starts from what the home holds. They stay in the cache you set aside, for
 reading by hand.
 
 1. Note what will be lost: the commits of the cache's `root` and
-   `refs/agentfs/*` that the home's refs (above) do not hold.
+   `refs/agentfs/*` that the home's `line` (its `Agentfs-Line-Ref`
+   trailers) does not hold.
 2. On the node (a node shell, for example `kubectl debug node/<node> -it
    --image=busybox` and `chroot /host`), move the cache out of the
    driver's directory, on the same filesystem:
@@ -395,8 +400,9 @@ reading by hand.
    no cache, ends the leaving: the record goes and it logs `volume <id> left
    this node: ...`. That line says the home holds every recorded change; here
    it holds every change but those set aside in step 2. The next
-   NodeUnpublish answers OK and the pod ends; its replacement lays a cache
-   out at the home's tips.
+   NodeUnpublish answers OK and the pod ends; its replacement takes the
+   line from the killed pod (`holder` still names it held: a forced move)
+   and lays a cache out at the home's line.
 5. Read what was lost from `/var/lib/agentfs-csi/abandoned-<id>/state/history.git`
    with git ([recovery-and-undo.md](recovery-and-undo.md)), then remove the
    directory.

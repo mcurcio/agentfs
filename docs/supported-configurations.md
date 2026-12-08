@@ -531,7 +531,7 @@ pod's node, or a deleted pod, moves it: nothing is cordoned or pinned.
   Ready node is never detached by force, but a move held more than six
   minutes after the old pod left becomes a forced one if the node turns
   unready, and the old node's tail then lands only as saves under
-  `diverged/` ([divergence](runbooks/divergence.md#a-dead-nodes-tail)).
+  `fenced/<its pod uid>/` ([divergence](runbooks/divergence.md#a-dead-nodes-tail)).
   SSH homes and forks of remote-backed volumes are refused.
 - **A node-homed volume** (no `homeRemote`) stays on the node that created
   it. A class with `startFrom` is refused at CreateVolume (`startFrom is

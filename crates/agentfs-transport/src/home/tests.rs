@@ -1,14 +1,16 @@
 //! `HomeRemote` against bare repositories on local paths, through the real
-//! `git` program: the create and its adoption, the refusal of a home without
-//! atomic pushes, a stale lease on any ref landing nothing, a claim that
-//! stops before anything is sent, a hook refusing every ref, and the tips
-//! fetched at depth 1 with their floors.
+//! `git` program: the create and its adoption with its line, the refusal of
+//! a home without atomic pushes, a stale lease on any ref landing nothing,
+//! a take or a line push at a stale lease landing nothing, the release
+//! moving the holder with the line, a claim that stops before anything is
+//! sent, a hook refusing every ref, and the line fetched with its whole
+//! history, carrying only what it names.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use agentfs_contracts::name::{RemoteName, VolumeName};
-use agentfs_contracts::replication::{BuiltPoint, CredentialFiles};
+use agentfs_contracts::replication::{BuiltPoint, CredentialFiles, RowRef};
 use agentfs_contracts::tree::{ForkId, TreeId};
 use agentfs_contracts::volume::VOLUME_ID_TRAILER;
 use git2::Signature;
@@ -16,6 +18,17 @@ use git2::Signature;
 use super::*;
 
 const VOLUME: u128 = 7;
+
+impl HomeRemote {
+    /// One atomic push of `pushes`, each leased at its `listed` value.
+    fn atomic_push(
+        &self,
+        pushes: &[RefPush],
+        listed: &BTreeMap<String, Oid>,
+    ) -> Result<Pushed, RemoteError> {
+        self.atomic(&Self::leased(pushes, listed))
+    }
+}
 
 fn volume_id() -> VolumeId {
     VolumeId(uuid::Uuid::from_u128(VOLUME))
@@ -396,20 +409,97 @@ fn a_hook_refusal_refuses_every_ref() {
     assert_eq!(setup.on_home(&root_ref()), Some(root));
 }
 
-#[test]
-fn tips_are_fetched_at_depth_one_with_their_floors() {
-    let setup = Setup::new();
-    let into = setup.dir.path().join("fetch.git");
-    let mut bare = HomeRemote::bind(
+/// A record of the volume's holder: `pod` in `state`.
+fn record(pod: &str, state: HolderState) -> HolderRecord {
+    HolderRecord {
+        volume: volume_id(),
+        pod: Label::parse(pod).unwrap(),
+        state,
+        from: None,
+        node: Some(Label::parse("node-a").unwrap()),
+    }
+}
+
+/// The home as a start binds it: no store, its own scratch.
+fn bare(setup: &Setup, scratch: &str) -> HomeRemote {
+    HomeRemote::bind(
         None,
-        &setup.dir.path().join("scratch"),
+        &setup.dir.path().join(scratch),
         &spec(setup.home_path.to_str().unwrap()),
         prefix(),
     )
-    .unwrap();
-    assert_eq!(bare.fetch_tips(&into).unwrap(), HomeSeen::NoPrefix);
+    .unwrap()
+}
 
+/// The create writes the line beside the refs it names, and no holder.
+#[test]
+fn a_create_writes_the_line_and_no_holder() {
+    let setup = Setup::new();
+    let mut start = bare(&setup, "start");
+    assert_eq!(start.read().unwrap(), HomeSeen::NoPrefix);
     let (root, row) = setup.created();
+    let HomeSeen::Seen(state) = start.read().unwrap() else {
+        panic!("no line");
+    };
+    assert_eq!(state.owner, TipOwner::Volume(volume_id()));
+    assert_eq!(state.holder, None);
+    assert_eq!(Some(oid(state.line)), setup.on_home(&prefix().line()));
+    let line = start.fetch_line().unwrap();
+    assert_eq!(line.value, state.line);
+    assert_eq!(line.root, commit_id(root));
+    assert_eq!(line.tip(&row_ref()), Some(commit_id(row)));
+}
+
+/// A take leased at a holder value someone else moved lands nothing; the
+/// record the home keeps is read back whole.
+#[test]
+fn a_take_with_a_stale_lease_lands_nothing() {
+    let setup = Setup::new();
+    setup.created();
+    let mut a = bare(&setup, "a");
+    let mut b = bare(&setup, "b");
+    let Taken::Taken(first) = a.take(None, &record("pod-a", HolderState::Held)).unwrap() else {
+        panic!("the first take lost");
+    };
+    // `b` read the home before `a` took it: its lease is absent.
+    assert_eq!(
+        b.take(None, &record("pod-b", HolderState::Held)).unwrap(),
+        Taken::LeaseLost
+    );
+    let HomeSeen::Seen(state) = b.read().unwrap() else {
+        panic!("no line");
+    };
+    let holder = state.holder.unwrap();
+    assert_eq!(holder.value, first);
+    assert_eq!(holder.record, record("pod-a", HolderState::Held));
+    // Leased at what it read, `b` takes it, its record naming the one before.
+    let mut taking = record("pod-b", HolderState::Held);
+    taking.from = Some((Label::parse("pod-a").unwrap(), HolderState::Held));
+    let Taken::Taken(second) = b.take(Some(first), &taking).unwrap() else {
+        panic!("a take at the read value lost");
+    };
+    assert_eq!(
+        a.take(Some(first), &record("pod-a", HolderState::Held))
+            .unwrap(),
+        Taken::LeaseLost
+    );
+    let HomeSeen::Seen(state) = a.read().unwrap() else {
+        panic!("no line");
+    };
+    let holder = state.holder.unwrap();
+    assert_eq!(holder.value, second);
+    assert_eq!(holder.record, taking);
+}
+
+/// The line is fetched by name with its whole history, and its trailers
+/// alone say what is carried: a save, and a ref moved without the line,
+/// are not.
+#[test]
+fn fetch_line_brings_full_history_and_only_what_the_line_names() {
+    let setup = Setup::new();
+    let (root, row) = setup.created();
+    let mut home = setup.home();
+    let snapshot = home.fetch_line().unwrap();
     let root2 = commit(
         &setup.store,
         Some(root),
@@ -419,30 +509,37 @@ fn tips_are_fetched_at_depth_one_with_their_floors() {
     let clients = commit(&setup.store, None, &save("clients", 15));
     let fork_ref = prefix().carried(CarriedRef::Row(RowRef::Trees(ForkId(3))));
     let clients_ref = prefix().carried(CarriedRef::Row(RowRef::Clients(TreeId::Root)));
-    let sent = setup
-        .home()
-        .push(&[
-            ff(root_ref(), root2),
-            ff(fork_ref.clone(), fork),
-            ff(clients_ref.clone(), clients),
-        ])
+    let landed = home
+        .push_line(
+            &[
+                ff(root_ref(), root2),
+                ff(fork_ref.clone(), fork),
+                ff(clients_ref.clone(), clients),
+            ],
+            &snapshot,
+            None,
+        )
         .unwrap();
-    assert!(matches!(sent, PushReport::Sent(_)));
-    // A save of a divergence at root, and a queued patch: neither carried.
-    let remote = setup.remote();
-    let found = commit(&remote, None, "found at root");
-    let saved = prefix().diverged(CarriedRef::Root, commit_id(found));
-    remote.reference(saved.as_str(), root, false, "t").unwrap();
-
-    let HomeSeen::Tips(tips) = bare.fetch_tips(&into).unwrap() else {
-        panic!("no tips");
+    let LinePushed::Landed(value) = landed else {
+        panic!("{landed:?}");
     };
-    assert_eq!(tips.root, commit_id(root2));
-    assert_eq!(tips.owner, TipOwner::Volume(volume_id()));
-    assert_eq!(tips.volume_row, Some(commit_id(row)));
-    assert_eq!(tips.root_saved_over, vec![commit_id(found)]);
+    // A fenced save, and the root moved on the home without the line.
+    let remote = setup.remote();
+    let fenced = prefix().fenced(&Label::parse("pod-z").unwrap(), CarriedRef::Root);
+    remote.reference(fenced.as_str(), root, false, "t").unwrap();
+    let torn = commit(&remote, Some(root2), &save("torn", 30));
+    remote
+        .reference(root_ref().as_str(), torn, true, "t")
+        .unwrap();
+
+    let mut start = bare(&setup, "start");
+    let line = start.fetch_line().unwrap();
+    assert_eq!(line.value, value);
+    assert_eq!(line.root, commit_id(root2));
+    assert_eq!(line.owner, TipOwner::Volume(volume_id()));
+    assert_eq!(line.tip(&row_ref()), Some(commit_id(row)));
     assert_eq!(
-        tips.floors,
+        line.floors,
         Floors {
             events: 20,
             opens: 12,
@@ -450,7 +547,7 @@ fn tips_are_fetched_at_depth_one_with_their_floors() {
             clients: 15
         }
     );
-    let mut names: Vec<&str> = tips.carried.iter().map(|(r, _)| r.as_str()).collect();
+    let mut names: Vec<&str> = line.carried.iter().map(|(r, _)| r.as_str()).collect();
     names.sort_unstable();
     let mut want = [root_ref(), row_ref(), fork_ref, clients_ref];
     want.sort();
@@ -458,50 +555,92 @@ fn tips_are_fetched_at_depth_one_with_their_floors() {
         names,
         want.iter().map(RemoteRef::as_str).collect::<Vec<_>>()
     );
-    // Depth 1: the root's tip is there, its parent is not.
-    let fetched = Repository::open_bare(&into).unwrap();
-    assert!(fetched.is_shallow());
-    assert!(fetched.find_commit(root2).is_ok());
-    assert!(fetched.find_commit(root).is_err());
-    assert_eq!(fetched.refname_to_id(root_ref().as_str()).unwrap(), root2);
+    // Full history: the root's parent is there, and nothing is shallow.
+    let fetched = Repository::open_bare(start.work()).unwrap();
+    assert!(!fetched.is_shallow());
+    assert!(fetched.find_commit(root).is_ok());
+    assert!(start.holds(commit_id(root2), commit_id(root)).unwrap());
+    assert!(!start.holds(commit_id(root), commit_id(root2)).unwrap());
 }
 
-/// A shallow store, as a laid-out cache's is: a commit on its boundary
-/// fast-forwards the home, though the boundary's parents are not there.
+/// A line push leased at a snapshot another writer moved past lands
+/// nothing: not the line, not the refs it carries.
 #[test]
-fn a_shallow_store_fast_forwards_from_its_boundary() {
+fn a_line_push_at_a_stale_snapshot_lands_nothing() {
     let setup = Setup::new();
-    let (root, _) = setup.created();
-    let remote = setup.remote();
-    let on = commit(&remote, Some(root), &save("root 2", 3));
-    remote
-        .reference(root_ref().as_str(), on, true, "t")
-        .unwrap();
-    let shallow = setup.dir.path().join("shallow.git");
-    std::fs::create_dir_all(&shallow).unwrap();
-    git(&shallow, &["init", "--quiet", "--bare"]);
-    let url = format!("file://{}", setup.home_path.display());
-    let refspec = format!("{0}:{0}", root_ref().as_str());
-    git(&shallow, &["fetch", "--quiet", "--depth=1", &url, &refspec]);
-    let store = Repository::open_bare(&shallow).unwrap();
-    assert!(store.is_shallow());
-    let next = commit(&store, Some(on), &save("root 3", 4));
-    let mut home = HomeRemote::bind(
-        Some(&shallow),
-        &setup.dir.path().join("scratch"),
+    let (root, row) = setup.created();
+    let mut ours = setup.home();
+    let stale = ours.fetch_line().unwrap();
+    // Another writer, with its own copy of the store's objects.
+    let mut theirs = HomeRemote::bind(
+        Some(&setup.store_path),
+        &setup.dir.path().join("theirs"),
         &spec(setup.home_path.to_str().unwrap()),
         prefix(),
     )
     .unwrap();
+    let at = theirs.fetch_line().unwrap();
+    let row2 = commit(&setup.store, Some(row), &save("their row", 9));
+    let moved = theirs.push_line(&[ff(row_ref(), row2)], &at, None).unwrap();
+    assert!(matches!(moved, LinePushed::Landed(_)), "{moved:?}");
+    let line_now = setup.on_home(&prefix().line());
+
+    let root2 = commit(&setup.store, Some(root), &save("root 2", 3));
     assert_eq!(
-        home.push(&[ff(root_ref(), next)]).unwrap(),
-        PushReport::Sent(vec![(
-            root_ref(),
-            Applied::FastForwarded {
-                from: commit_id(on)
-            }
-        )])
+        ours.push_line(&[ff(root_ref(), root2)], &stale, None)
+            .unwrap(),
+        LinePushed::LeaseLost
     );
+    assert_eq!(setup.on_home(&root_ref()), Some(root));
+    assert_eq!(setup.on_home(&prefix().line()), line_now);
+}
+
+/// The stop's release moves the holder with the line, both leased, in one
+/// push.
+#[test]
+fn a_release_moves_the_holder_with_the_line() {
+    let setup = Setup::new();
+    let (root, _) = setup.created();
+    let mut home = setup.home();
+    let Taken::Taken(held) = home
+        .take(None, &record("pod-a", HolderState::Held))
+        .unwrap()
+    else {
+        panic!("the take lost");
+    };
+    let snapshot = home.fetch_line().unwrap();
+    let root2 = commit(&setup.store, Some(root), &save("root 2", 3));
+    let released = record("pod-a", HolderState::Released);
+    let landed = home
+        .push_line(&[ff(root_ref(), root2)], &snapshot, Some((&released, held)))
+        .unwrap();
+    assert!(matches!(landed, LinePushed::Landed(_)), "{landed:?}");
+    assert_eq!(setup.on_home(&root_ref()), Some(root2));
+    let HomeSeen::Seen(state) = bare(&setup, "reader").read().unwrap() else {
+        panic!("no line");
+    };
+    assert_eq!(state.holder.unwrap().record, released);
+    // Another pod takes the line; a release leased at the value before it
+    // lands nothing.
+    let HomeSeen::Seen(state) = home.read().unwrap() else {
+        panic!("no line");
+    };
+    let mut other = bare(&setup, "other");
+    let taken = other
+        .take(
+            Some(state.holder.unwrap().value),
+            &record("pod-b", HolderState::Held),
+        )
+        .unwrap();
+    assert!(matches!(taken, Taken::Taken(_)), "{taken:?}");
+    let snapshot = home.fetch_line().unwrap();
+    let root3 = commit(&setup.store, Some(root2), &save("root 3", 4));
+    assert_eq!(
+        home.push_line(&[ff(root_ref(), root3)], &snapshot, Some((&released, held)))
+            .unwrap(),
+        LinePushed::LeaseLost
+    );
+    assert_eq!(setup.on_home(&root_ref()), Some(root2));
 }
 
 /// Option A's lease, where a plain fast-forward would land: another holder
@@ -768,7 +907,7 @@ fn a_redirect_never_carries_the_credential_to_another_host() {
         matches!(
             &listed,
             Err(RemoteError::Failed {
-                kind: PushFailureKind::Unreachable,
+                kind: PushFailureKind::Redirected,
                 message,
             }) if message.starts_with("the home redirected to another URL")
         ),
@@ -964,8 +1103,12 @@ fn a_slow_transfer_that_keeps_moving_is_not_killed() {
         .store
         .commit(None, &sig, &sig, &save("big", 3), &tree, &[&parent])
         .unwrap();
-    let sent = setup.home().push(&[ff(root_ref(), big)]).unwrap();
-    assert!(matches!(sent, PushReport::Sent(_)), "{sent:?}");
+    let mut home = setup.home();
+    let snapshot = home.fetch_line().unwrap();
+    let sent = home
+        .push_line(&[ff(root_ref(), big)], &snapshot, None)
+        .unwrap();
+    assert!(matches!(sent, LinePushed::Landed(_)), "{sent:?}");
     // About 1.2 MB, 4 KiB every 20 ms: some 6 s, three times the limit.
     let port = serve_slowly(
         setup.dir.path().to_path_buf(),
@@ -975,7 +1118,7 @@ fn a_slow_transfer_that_keeps_moving_is_not_killed() {
     let silence = Duration::from_secs(2);
     let mut remote = HomeRemote::bind(
         None,
-        &setup.dir.path().join("scratch"),
+        &setup.dir.path().join("slow"),
         &spec(&format!("http://127.0.0.1:{port}/home.git")),
         prefix(),
     )
@@ -984,14 +1127,13 @@ fn a_slow_transfer_that_keeps_moving_is_not_killed() {
         stall: Duration::from_secs(5),
         silence,
     });
-    let into = setup.dir.path().join("fetch.git");
     let started = std::time::Instant::now();
-    let seen = remote.fetch_tips(&into);
+    let seen = remote.fetch_line();
     let took = started.elapsed();
-    let Ok(HomeSeen::Tips(tips)) = seen else {
+    let Ok(line) = seen else {
         panic!("after {took:?}: {seen:?}");
     };
-    assert_eq!(tips.root, commit_id(big));
+    assert_eq!(line.root, commit_id(big));
     assert!(
         took > silence * 2,
         "the transfer was not slow ({took:?}): the test proves nothing"

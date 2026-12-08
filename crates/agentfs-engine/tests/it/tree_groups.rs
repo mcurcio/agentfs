@@ -2199,15 +2199,15 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// A cache laid out from a home's tips (docs/remotes.md, "Homes"): the
-/// source volume's refs pushed under its prefix, fetched at depth 1, laid
-/// out in a new state area and opened. The root's files read back, the
+/// A cache laid out from a home's line (docs/remotes.md, "Homes"): the
+/// source volume's refs pushed under its prefix, fetched with full history,
+/// laid out in a new state area and opened, its whole history there. The root's files read back, the
 /// database's members are in the untracked area as history holds them, and
 /// a save continues the home's history past its floors.
 #[test]
 fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
     use agentfs_contracts::ports::StateArea as _;
-    use agentfs_contracts::replication::{CommitId, Floors, HomeTips, Prefix, TipOwner};
+    use agentfs_contracts::replication::{CommitId, Floors, LineSnapshot, Prefix, TipOwner};
     use agentfs_contracts::volume::Cache as _;
     use agentfs_engine::state_area::TreeStateArea;
 
@@ -2252,7 +2252,6 @@ fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
         &[
             "fetch",
             "--quiet",
-            "--depth=1",
             &format!("file://{}", home.display()),
             &format!("{refs}*:{refs}*"),
         ],
@@ -2276,12 +2275,11 @@ fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
         .find(|(name, _)| name.as_str().ends_with("/root"))
         .unwrap()
         .1;
-    let tips = HomeTips {
+    let tips = LineSnapshot {
+        value: root,
         root,
         owner: TipOwner::Volume(identity().id),
-        volume_row: None,
         carried,
-        root_saved_over: vec![],
         floors: Floors {
             events: built,
             ..Floors::default()
@@ -2296,14 +2294,18 @@ fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
             .unwrap(),
         identity()
     );
+    let history = cache.join("history.git");
     assert_eq!(
-        git_in(
-            &cache.join("history.git"),
-            &["rev-parse", "--is-shallow-repository"]
-        )
-        .trim(),
-        "true"
+        git_in(&history, &["rev-parse", "--is-shallow-repository"]).trim(),
+        "false"
     );
+    assert!(!history.join("shallow").exists());
+    assert_eq!(
+        git_in(&history, &["rev-list", "--count", &root.to_string()]),
+        git_in(&store, &["rev-list", "--count", "refs/heads/root"]),
+        "the whole history"
+    );
+    git_in(&history, &["fsck", "--connectivity-only", "--no-dangling"]);
     let recording = area.recording().unwrap();
     {
         let v = recording.actor().unwrap();
@@ -2356,7 +2358,7 @@ fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
 /// the volume starts; forks do not move with their volume.
 #[test]
 fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
-    use agentfs_contracts::replication::{CommitId, Floors, HomeTips, Prefix, TipOwner};
+    use agentfs_contracts::replication::{CommitId, Floors, LineSnapshot, Prefix, TipOwner};
     use agentfs_contracts::trees::{ForkSettings, Landing, Trees};
     use agentfs_contracts::volume::Cache as _;
     use agentfs_engine::state_area::TreeStateArea;
@@ -2404,7 +2406,6 @@ fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
         &[
             "fetch",
             "--quiet",
-            "--depth=1",
             &format!("file://{}", home.display()),
             &format!("{refs}*:{refs}*"),
         ],
@@ -2434,12 +2435,11 @@ fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
         .find(|(name, _)| name.as_str().ends_with("/root"))
         .unwrap()
         .1;
-    let tips = HomeTips {
+    let tips = LineSnapshot {
+        value: root,
         root,
         owner: TipOwner::Volume(identity().id),
-        volume_row: None,
         carried,
-        root_saved_over: vec![],
         floors: Floors {
             events: built,
             forks: 1,

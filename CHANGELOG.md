@@ -171,16 +171,26 @@ design was reviewed on 2026-10-12.
   drain moves it. CreateVolume makes the volume on the home (`agentfs init
   --home`, a retry adopting the prefix of the same name) and keeps nothing on
   the node; the handle is `<pv>.home-<remote>`, and only ReadWriteOncePod is
-  accepted. A start serves a cache staged for its pod, or lays one out from
-  the home's tips (`agentfs host --home`), and waits (exit 69, `Unavailable`)
-  while the home cannot serve it. Every push to the home is one atomic
-  `git push --atomic`, each ref leased with `--force-with-lease` at the value
-  listed in the same attempt after agentfs's own fast-forward check; a home
-  must advertise `atomic`, and SSH homes are refused. A planned move's
-  NodeUnpublish answers `Aborted` until the home holds every recorded change,
-  with no deadline. After a node's death the new pod's `VolumeStaged` is the
-  volume's line, and the dead node's later pushes land only as saves under
-  `diverged/` (`tree PushFenced`). DeleteVolume keeps the volume on its home.
+  accepted. Two refs on the home coordinate the nodes: `holder` names the
+  pod that holds the volume's line, written only when a start takes it and
+  when a planned stop releases it, and `line` is the line, a commit whose
+  parents are every carried tip. A start takes the line for its pod, fetches
+  `line` with its full history, lays the cache out from it, and serves only
+  once its `VolumeStaged` lands on the line (`agentfs host --home`); it waits
+  (exit 69, `Unavailable`) while the home cannot serve it. Every push to the
+  home is one atomic `git push --atomic` of the changed refs and a new
+  `line`, each leased with `--force-with-lease` at the line the holder last
+  landed, after agentfs's own fast-forward check; a home must advertise
+  `atomic` and accept leased non-fast-forward updates of `holder` and
+  `line`, and SSH homes are refused. A planned move's NodeUnpublish answers
+  `Aborted` until the home's line holds every recorded change and the line
+  is released, with no deadline. After a node's death the new pod takes the
+  line, and the dead pod's later pushes save only what the line lacks, under
+  `fenced/<its pod uid>/` (`tree PushFenced`); a fenced writer pushes to no
+  mirror. DeleteVolume keeps the volume on its home. The chart's git
+  server sets `receive.denyDeletes`. Homes made before this change are not
+  read: replace every node plugin pod (the chart uses `OnDelete`) before
+  moving a remote-backed volume.
   `agentfs.home.unsettled_age` and the example alert `AgentfsHomeUnsettled`
   report a home left behind. The new pod of a planned move starts only once
   the old node's leaving has settled: the driver now has the attach step

@@ -294,39 +294,12 @@ pub(crate) fn commit_id(oid: Oid) -> CommitId {
 }
 
 /// Whether `old` is `new` or an ancestor of it in `repo`: false for an
-/// object `repo` lacks. A shallow store (a remote-backed volume's cache,
-/// docs/remotes.md, "Homes") lacks the parents of its boundary commits, on
-/// which libgit2's merge-base walk fails: `new`'s parents are then walked
-/// as far as the store holds them.
+/// object `repo` lacks.
 fn on_history(repo: &Repository, new: Oid, old: Oid) -> bool {
     if !repo.odb().is_ok_and(|odb| odb.exists(old)) {
         return false;
     }
-    if old == new {
-        return true;
-    }
-    match repo.graph_descendant_of(new, old) {
-        Ok(found) => found,
-        Err(_) => reaches(repo, new, old),
-    }
-}
-
-/// Whether `old` is among `new`'s ancestors that `repo` holds.
-fn reaches(repo: &Repository, new: Oid, old: Oid) -> bool {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut next = vec![new];
-    while let Some(at) = next.pop() {
-        if at == old {
-            return true;
-        }
-        if !seen.insert(at) {
-            continue;
-        }
-        if let Ok(commit) = repo.find_commit(at) {
-            next.extend(commit.parent_ids());
-        }
-    }
-    false
+    old == new || repo.graph_descendant_of(new, old).unwrap_or(false)
 }
 
 /// Whether the remote's `old` value (`None`: absent) lets `push` through.

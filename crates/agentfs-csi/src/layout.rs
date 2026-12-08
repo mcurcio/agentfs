@@ -10,8 +10,9 @@
 //!     csi.retained.json           the record once DeleteVolume kept the volume
 //!                                 (a fork claim's directory holds only its
 //!                                 csi.json: its fork is in its source's state)
-//!     state.fetch/                a remote-backed volume's home tips, fetched
-//!                                 at depth 1 for a lay-out, removed after it
+//!     state.fetch/                a remote-backed volume's home's own
+//!                                 repository: its line fetched with full
+//!                                 history for a lay-out, removed after it
 //!                                 (the whole directory is the node's cache,
 //!                                 removed once its home holds every change)
 //! <node-state>/                   --node-state: on the node, survives plugin restarts
