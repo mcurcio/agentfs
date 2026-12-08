@@ -210,7 +210,18 @@ impl OperatorSettings {
     /// [`SettingsError::Read`] for a file or include that cannot be read or
     /// parsed; [`SettingsError::Deleted`] for a deleted key.
     pub fn read(state: &Path) -> Result<Self, SettingsError> {
-        let path = state.join(FILE);
+        Self::read_file(&state.join(FILE))
+    }
+
+    /// The settings of the git-config file at `path` and its includes, as
+    /// [`OperatorSettings::read`] reads a state area's (a CSI profile's
+    /// `<profile>.config`, for one).
+    ///
+    /// # Errors
+    ///
+    /// As [`OperatorSettings::read`].
+    pub fn read_file(path: &Path) -> Result<Self, SettingsError> {
+        let path = path.to_path_buf();
         let read = |source| SettingsError::Read {
             path: path.clone(),
             source,

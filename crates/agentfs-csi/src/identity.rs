@@ -18,9 +18,15 @@ use crate::csi::v1::{
 /// The topology key of every node-homed agentfs volume: the node whose
 /// disk holds it. NodeGetInfo reports it (the kubelet labels the node with
 /// it), and CreateVolume answers it, so the PV's node affinity keeps a
-/// node-homed volume's pods on its node. A remote-backed volume has no
-/// topology: any node lays it out from its home.
+/// node-homed volume's pods on its node. A remote-backed volume is not
+/// tied to a node: its PV names [`PLUGIN_TOPOLOGY_KEY`] instead.
 pub const TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/node";
+
+/// The topology key every node plugin reports as `"true"` from
+/// NodeGetInfo, so the kubelet labels only the nodes where the plugin
+/// registered. A remote-backed volume's PV selects it: any node lays the
+/// volume out from its home, but only a node running agentfs can serve it.
+pub const PLUGIN_TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/plugin";
 
 #[derive(Debug, Clone, Default)]
 pub struct IdentityService;

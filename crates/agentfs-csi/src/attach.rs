@@ -12,8 +12,11 @@
 //!
 //! Neither call does any work: the order is Kubernetes'.
 //!
-//! - A remote-backed volume (its id `<pv>.home-<remote>`, or a context
-//!   with `homeRemote`) is attached to any node.
+//! - A remote-backed volume is attached to any node: a context with
+//!   `homeRemote`, or this node's claim record of a remote-backed claim;
+//!   only where there is neither a record nor a context naming a volume,
+//!   its id `<pv>.home-<remote>`. A node-homed volume whose handle holds
+//!   the mark is node-homed by its record or context.
 //! - A node-homed volume, or a fork claim, is attached only to the node
 //!   that holds it. A node plugin knows the volumes on its own disk: it
 //!   refuses another node for a volume it holds, and refuses itself for one
@@ -45,6 +48,7 @@ use crate::csi::v1::{
 use crate::error::Error;
 use crate::layout::{Layout, validate_handle};
 use crate::params::{HOME_REMOTE, VolumeParams};
+use crate::records::{self, ClaimKind};
 use crate::volume;
 
 /// The volumes a node plugin holds: those under its base path.
@@ -115,7 +119,21 @@ pub fn publish(
         return Err(Error::NotFound(format!("volume {handle} does not exist")));
     }
     let context = context(handle, &req.volume_context);
-    if home_of_volume_id(handle).is_some() || context == Context::Remote {
+    // This node's claim record names the volume's kind where it has one; a
+    // context that names a volume comes next; the remote-backed mark in
+    // the handle decides only where neither does.
+    let recorded = match &held {
+        Some(held) => records::load_claim(held.layout, handle)?
+            .map(|record| matches!(record.claim, ClaimKind::Remote { .. })),
+        None => None,
+    };
+    let remote = match (context, recorded) {
+        (Context::Remote, _) => true,
+        (_, Some(remote)) => remote,
+        (Context::OnNode, None) => false,
+        (Context::Unknown, None) => home_of_volume_id(handle).is_some(),
+    };
+    if remote {
         // Any node lays a remote-backed volume out from its home.
         return attached;
     }

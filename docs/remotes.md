@@ -297,7 +297,10 @@ mirror:
 - **One atomic push per attempt.** The home runs the `git` program, `git push
   --atomic --porcelain`, with explicit refspecs: every carried
   ref of the volume (root, `rows/*`, `collisions/*`, the verify notes) in one
-  push, with the published branch where the remote sets `agentfsRootBranch`,
+  push, with the published branch where the remote sets `agentfsRootBranch`
+  (a published branch belongs to one volume: the CSI driver refuses a
+  remote-backed class whose home sets it, since all of the class's volumes
+  share the home),
   each leased with `--force-with-lease=<ref>:<value>` at the value the
   home listed in the same attempt (absent: expected absent). A lease lets
   git move a ref only from that value, but it is a force for git: git itself

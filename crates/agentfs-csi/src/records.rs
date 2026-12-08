@@ -167,6 +167,30 @@ pub fn store_published(layout: &Layout, record: &PublishedRecord) -> Result<(), 
 }
 
 /// Removes the published record of `handle`; a missing one is fine.
+/// Every handle on this node whose claim record is a remote-backed claim of
+/// the volume `id`, by name.
+pub fn remote_handles_of(layout: &Layout, id: VolumeId) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(&layout.base) else {
+        return Vec::new();
+    };
+    let mut handles: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|handle| crate::layout::validate_handle(handle).is_ok())
+        .filter(|handle| {
+            matches!(
+                load_claim(layout, handle),
+                Ok(Some(ClaimRecord {
+                    claim: ClaimKind::Remote { id: of, .. },
+                    ..
+                })) if of == id
+            )
+        })
+        .collect();
+    handles.sort();
+    handles
+}
+
 pub fn remove_published(layout: &Layout, handle: &str) -> Result<(), Error> {
     let path = layout.published(handle);
     match fs::remove_file(&path) {

@@ -55,6 +55,8 @@ struct World {
     hello_v: Option<u32>,
     /// A target every host but the first refuses to open (`fork_taken`).
     refuse_reopen: Option<PathBuf>,
+    /// The first host refuses `refuse_reopen` too.
+    refuse_first: bool,
     /// How many of the next hosts exit 75 before their hello, as a host
     /// does while another process holds the volume's lease.
     busy_starts: usize,
@@ -190,7 +192,7 @@ impl Launcher for Fake {
                 world.start_exit.take()
             };
             world.busy_starts = world.busy_starts.saturating_sub(1);
-            let refuse = if world.hosts.is_empty() {
+            let refuse = if world.hosts.is_empty() && !world.refuse_first {
                 None
             } else {
                 world.refuse_reopen.clone()
@@ -1601,5 +1603,87 @@ async fn a_cache_not_removed_keeps_its_leaving_record_and_state() {
     assert!(
         n.layout.state("v").join("history.git").exists(),
         "the state area is kept whole"
+    );
+}
+
+/// A restarted plugin whose host refuses a remote-backed claim's recorded
+/// view: the record is marked leaving, never dropped, and the reconcile
+/// returns without waiting for the home (the settling stop runs in the
+/// leaving's own task); once the host exits 0, the cache and the record go.
+#[tokio::test(start_paused = true)]
+async fn a_refused_replay_of_a_remote_backed_view_leaves_without_holding_the_reconcile() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    fs::create_dir_all(&a).unwrap();
+    {
+        let mut world = n.fake.world.lock().unwrap();
+        world.eof_exit = None;
+        world.refuse_reopen = Some(a.clone());
+        world.refuse_first = true;
+    }
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: "v".into(),
+            volume: "v".into(),
+            tree: TreeRef::Root,
+            target: a.clone(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
+            leaving: false,
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(n.layout.state("v")).unwrap();
+    // The home never answers: the host's stop does not end by itself.
+    let sup = Arc::clone(&n.sup);
+    let reconcile = tokio::spawn(async move { sup.reconcile().await });
+    n.fake.until("reconcile", 1).await;
+    for _ in 0..100 {
+        if reconcile.is_finished() {
+            break;
+        }
+        settle().await;
+    }
+    assert!(
+        reconcile.is_finished(),
+        "the reconcile waits for a settling stop: {:?}",
+        n.fake.events()
+    );
+    let report = reconcile.await.unwrap();
+    assert_eq!(report.dropped, 0, "{report:?}");
+    let (records, _) = records::load_published(&n.layout);
+    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
+    assert!(
+        n.layout.state("v").exists(),
+        "the cache stays while it pushes"
+    );
+    n.fake.until("eof host v", 1).await;
+    n.fake.exit(0, Exit::Code(0));
+    settle().await;
+    assert!(records::load_published(&n.layout).0.is_empty());
+    assert!(!n.layout.volume_dir("v").exists(), "the cache is removed");
+}
+
+/// A remote-backed volume's cache that is there already (a host crash, a
+/// plugin restart) gets the profile's rule files at every start, as a
+/// node-homed volume does: a changed profile applies, and a removed file
+/// goes.
+#[tokio::test(start_paused = true)]
+async fn an_existing_caches_rules_are_installed_at_every_start() {
+    let n = Node::new();
+    n.remote("v");
+    let info = n.layout.state("v").join("history.git/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("attributes"), "* stale\n").unwrap();
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    assert_eq!(fs::read_to_string(info.join("exclude")).unwrap(), "*.tmp\n");
+    assert!(
+        !info.join("attributes").exists(),
+        "a rules file the profile does not have is removed"
     );
 }

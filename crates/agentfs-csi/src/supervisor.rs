@@ -96,7 +96,7 @@ use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::ForkSettings;
 use agentfs_contracts::volume::VolumeId;
-use agentfs_engine::operator_settings::{RuleFiles, install_rules};
+use agentfs_engine::operator_settings::{OperatorSettings, RuleFiles, install_rules};
 use agentfs_engine::state_area::TreeStateArea;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
 
@@ -290,6 +290,55 @@ fn exists(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(_) => true,
         Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// Why a remote-backed host's start waits, from its log, in words that
+/// carry no URL: the `StartBlocked` it printed (`the start waits: <why>`).
+pub fn wait_reason(log: &str) -> String {
+    let why = log.lines().rev().find_map(|line| {
+        let rest = &line[line.find("the start waits: ")? + "the start waits: ".len()..];
+        Some(
+            rest.split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    });
+    match why.as_deref() {
+        Some("Unreachable") => "its home is unreachable".to_owned(),
+        Some("Lost") => "its home holds no prefix for it".to_owned(),
+        Some("OtherVolume") => "its home's prefix or its cache is another volume's".to_owned(),
+        Some("Diverged") => "its home's root diverged: an operator decides".to_owned(),
+        Some("NoCache") => "a leaving start found no cache".to_owned(),
+        Some("Fenced") => "another start took its line".to_owned(),
+        _ if log.contains("is volume") && log.contains("nothing was served") => {
+            "its cache is another volume's".to_owned()
+        }
+        _ => "see the node plugin's log".to_owned(),
+    }
+}
+
+/// What a remote-backed class whose home sets `agentfsRootBranch` is told.
+pub const PUBLISHED_ON_HOME: &str = "the profile's home remote sets agentfsRootBranch: a \
+    published branch belongs to one volume, and every volume of the class shares its home; \
+    remove it from the home's section";
+
+/// Why `agentfs init --home` failed, from its log, in words that carry no
+/// URL.
+pub fn create_reason(log: &str) -> &'static str {
+    if log.contains("does not advertise atomic") {
+        "the home does not advertise atomic pushes"
+    } else if log.contains("belongs to another volume") {
+        "the volume's prefix on the home belongs to another volume"
+    } else if log.contains("holds refs no tree volume wrote") {
+        "the volume's prefix on the home holds refs no tree volume wrote"
+    } else if log.contains("cannot be a home yet") {
+        "an SSH remote cannot be a home"
+    } else if log.contains("making the volume on its home") {
+        "the home could not be reached, or refused the create"
+    } else {
+        "the create was refused"
     }
 }
 
@@ -564,7 +613,19 @@ impl Supervisor {
     ) -> Result<VolumeId, Error> {
         let _start = self.lock_start(handle).await;
         let layout = self.layout();
-        volume::profile_config(layout, &params.profile)?;
+        let config = volume::profile_config(layout, &params.profile)?;
+        let published = OperatorSettings::read_file(&config)
+            .map_err(|e| Error::InvalidArgument(format!("reading {}: {e}", config.display())))?
+            .remotes()
+            .mirrored
+            .into_iter()
+            .any(|spec| spec.name == *home && spec.published.is_some());
+        if published {
+            return Err(Error::InvalidArgument(format!(
+                "profile {:?}: {PUBLISHED_ON_HOME}",
+                params.profile
+            )));
+        }
         let scratch = Layout {
             base: layout.node_state.join("creating"),
             ..layout.clone()
@@ -599,10 +660,17 @@ impl Supervisor {
                         launcher::recent(&recent_log)
                     ))
                 }),
-                exit => Err(Error::FailedPrecondition(format!(
-                    "agentfs init of volume {handle} on its home {home} failed ({exit}):\n{}",
-                    launcher::recent(&recent_log)
-                ))),
+                exit => {
+                    let log = launcher::recent(&recent_log);
+                    eprintln!(
+                        "agentfs init of volume {handle} on its home {home} ({exit}):\n{log}"
+                    );
+                    Err(Error::FailedPrecondition(format!(
+                        "agentfs init of volume {handle} on its home {home} failed ({exit}): {}; \
+                         the node plugin's log has the details",
+                        create_reason(&log)
+                    )))
+                }
             },
             Err(e) => Err(e),
         };
@@ -688,11 +756,19 @@ impl Supervisor {
                         )),
                         next: Next::Lease,
                     },
-                    Exit::Code(69) => Error::Unavailable(format!(
-                        "the host of volume {volume} waits for its home: nothing was served or \
-                         written; the kubelet tries again:\n{log}"
-                    ))
-                    .into(),
+                    Exit::Code(69) => {
+                        // The log names the home's URL, refs and the git
+                        // server's words: it stays in this plugin's log, and
+                        // the CO (the pod's events) gets only why.
+                        eprintln!("[host {volume}] waits for its home (exit 69):\n{log}");
+                        Error::Unavailable(format!(
+                            "the host of volume {volume} waits for its home ({}): nothing was \
+                             served or written; the kubelet tries again; the node plugin's log \
+                             has the details",
+                            wait_reason(&log)
+                        ))
+                        .into()
+                    }
                     Exit::Code(1 | 2) => Error::FailedPrecondition(format!(
                         "the host of volume {volume} refused to start ({exit}):\n{log}"
                     ))
@@ -737,11 +813,12 @@ impl Supervisor {
     }
 
     /// The host to start for `volume` and the volume name its hello must
-    /// carry. A volume of its own has the profile's rules installed; a
-    /// remote-backed volume's cache gets them through its host, which
-    /// starts staged for the pod of its record (else `pod`, whose open is
-    /// in flight), or to finish its leaving (a leaving record's, or an
-    /// orphan cache's that no record names).
+    /// carry. A volume of its own has the profile's rules installed; so
+    /// does a remote-backed volume's cache that is there already, at every
+    /// start, while a cache laid out anew gets them through its host. A
+    /// remote-backed host starts staged for the pod of its record (else
+    /// `pod`, whose open is in flight), or to finish its leaving (a leaving
+    /// record's, or an orphan cache's that no record names).
     fn host_of_claim(
         &self,
         volume: &str,
@@ -771,6 +848,9 @@ impl Supervisor {
                     "remote-backed volume {volume} is staged for no pod on this node"
                 )));
             };
+            if layout.state(volume).join("history.git").is_dir() {
+                self.install_rules(volume, &profile)?;
+            }
             let host = HomeHost {
                 home,
                 id,
@@ -798,7 +878,7 @@ impl Supervisor {
     /// A new host's first calls: (`replay`) the recorded views, then the
     /// reconcile.
     async fn serve(
-        &self,
+        self: &Arc<Self>,
         volume: &str,
         client: &HostClient,
         replay: bool,
@@ -835,9 +915,17 @@ impl Supervisor {
 
     /// Opens every recorded view of `volume` again: its target still there
     /// (a stale mount of it included), else its record dropped. A view the
-    /// host refuses is logged and its record dropped. The caller holds the
-    /// volume's start lock.
-    async fn replay(&self, volume: &str, client: &HostClient) -> Result<(usize, usize), Replay> {
+    /// host refuses is logged and its record dropped. A remote-backed
+    /// claim's record is never dropped: its cache may hold what its home
+    /// lacks, so it is marked leaving and leaves as a planned stop does
+    /// ([`Supervisor::finish_leaving`], a task of its own). The caller
+    /// holds the volume's start lock.
+    async fn replay(
+        self: &Arc<Self>,
+        volume: &str,
+        client: &HostClient,
+    ) -> Result<(usize, usize), Replay> {
+        let remote = self.is_remote(volume).map_err(Replay::Record)?;
         let mut views = 0;
         let mut dropped = 0;
         for record in self.records_of(volume) {
@@ -858,6 +946,24 @@ impl Supervisor {
             } else {
                 "its target is gone".to_owned()
             };
+            if remote {
+                eprintln!(
+                    "volume {volume}: the view of {} at {} is not served again: {why}; it \
+                     leaves: its host pushes until its home holds every recorded change",
+                    record.handle,
+                    record.target.display()
+                );
+                records::store_published(
+                    self.layout(),
+                    &PublishedRecord {
+                        leaving: true,
+                        ..record
+                    },
+                )
+                .map_err(Replay::Record)?;
+                self.start_leaving(volume);
+                continue;
+            }
             eprintln!(
                 "volume {volume}: dropped the view of {} at {}: {why}",
                 record.handle,
@@ -977,17 +1083,28 @@ impl Supervisor {
 
     /// Stops the volume's host when the volume is idle: the decision and
     /// taking the host out of service are one step under `using`. The
-    /// caller holds the volume's start lock.
-    async fn stop_if_idle(&self, volume: &str) {
+    /// caller holds the volume's start lock. A remote-backed volume's stop
+    /// settles on its home, with no deadline, so it is never awaited here:
+    /// it is handed to its leaving ([`Supervisor::finish_leaving`], a task
+    /// of its own), which removes the cache only once the host exits 0.
+    async fn stop_if_idle(self: &Arc<Self>, volume: &str) {
+        let remote = matches!(self.is_remote(volume), Ok(true));
         let host = {
             let using = self.using();
-            if !self.idle(&using, volume) {
+            if !self.idle(&using, volume) || !self.hosts().contains_key(volume) {
                 return;
             }
-            self.hosts().remove(volume)
+            if remote {
+                None
+            } else {
+                self.hosts().remove(volume)
+            }
         };
-        if let Some(host) = host {
-            Self::stop(host).await;
+        match host {
+            Some(host) => {
+                Self::stop(host).await;
+            }
+            None => self.start_leaving(volume),
         }
     }
 
@@ -1781,6 +1898,34 @@ fn recording_volumes(layout: &Layout) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What reaches the CO of a start that waits, or a create that failed,
+    /// names why and never the home's URL or the git server's words.
+    #[test]
+    fn reasons_to_the_co_carry_no_url() {
+        let url = "https://user@git.example.com/acme/home.git";
+        let waits = format!(
+            "tree HomeUnreachable: server: unreachable: fatal: unable to access '{url}/': \
+             Could not resolve host\nerror: the start waits: Unreachable\n"
+        );
+        assert_eq!(wait_reason(&waits), "its home is unreachable");
+        let other = "error: the start waits: OtherVolume(VolumeId(0b1c...))";
+        assert_eq!(
+            wait_reason(other),
+            "its home's prefix or its cache is another volume's"
+        );
+        assert_eq!(wait_reason(url), "see the node plugin's log");
+        let create = format!(
+            "error: making the volume on its home: {url}: the remote does not advertise atomic \
+             pushes, so it cannot be a volume's home"
+        );
+        assert_eq!(
+            create_reason(&create),
+            "the home does not advertise atomic pushes"
+        );
+        let unreachable = format!("error: making the volume on its home: {url}: timed out");
+        assert!(!create_reason(&unreachable).contains("example.com"));
+    }
 
     #[test]
     fn backoff_doubles_to_its_cap_and_resets_after_a_long_run() {

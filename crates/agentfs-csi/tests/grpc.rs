@@ -25,7 +25,7 @@ use agentfs_csi::csi::v1::node_client::NodeClient;
 use agentfs_csi::csi::v1::volume_capability::access_mode::Mode;
 use agentfs_csi::csi::v1::volume_capability::{AccessMode, AccessType, BlockVolume, MountVolume};
 use agentfs_csi::csi::v1::*;
-use agentfs_csi::identity::{IdentityService, TOPOLOGY_KEY};
+use agentfs_csi::identity::{IdentityService, PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
 use agentfs_csi::launcher::AgentfsLauncher;
 use agentfs_csi::layout::Layout;
 use agentfs_csi::mounter::KernelMounter;
@@ -188,12 +188,6 @@ fn delete_req(id: &str) -> DeleteVolumeRequest {
     DeleteVolumeRequest {
         volume_id: id.into(),
         ..Default::default()
-    }
-}
-
-fn topology(node: &str) -> Topology {
-    Topology {
-        segments: HashMap::from([(TOPOLOGY_KEY.to_owned(), node.to_owned())]),
     }
 }
 
@@ -702,7 +696,18 @@ async fn node_calls_are_validated() {
         .unwrap()
         .into_inner();
     assert_eq!(info.node_id, "node-1");
-    assert_eq!(info.accessible_topology, Some(topology("node-1")));
+    // This node's segment, and the plugin's, which a remote-backed PV
+    // selects.
+    let segments = info.accessible_topology.unwrap().segments;
+    assert_eq!(
+        segments.get(TOPOLOGY_KEY).map(String::as_str),
+        Some("node-1")
+    );
+    assert_eq!(
+        segments.get(PLUGIN_TOPOLOGY_KEY).map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(segments.len(), 2, "{segments:?}");
     let caps = n
         .node_get_capabilities(NodeGetCapabilitiesRequest {})
         .await
@@ -928,8 +933,9 @@ const HOME_ID: &str = "0123abcd-0000-4000-8000-000000000001";
 
 /// CreateVolume of a remote-backed class: any access mode but
 /// ReadWriteOncePod is FAILED_PRECONDITION and starts nothing; an RWOP
-/// claim answers the volume's id in its context and no topology (any node
-/// can lay it out from its home), leaving nothing on the node. Its CSI id
+/// claim answers the volume's id in its context and the plugin's topology
+/// (any node running agentfs can lay it out from its home), leaving
+/// nothing on the node. Its CSI id
 /// is `<pv>.home-<remote>`; one longer than CSI's 128 bytes is refused.
 #[tokio::test]
 async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
@@ -962,7 +968,20 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     let made = c.create_volume(r).await.unwrap().into_inner();
     let volume = made.volume.unwrap();
     assert_eq!(volume.volume_id, "h.home-server");
-    assert!(volume.accessible_topology.is_empty(), "{volume:?}");
+    // Any node running the plugin, never one node.
+    let segments: Vec<_> = volume
+        .accessible_topology
+        .iter()
+        .map(|t| t.segments.clone())
+        .collect();
+    assert_eq!(
+        segments,
+        vec![HashMap::from([(
+            PLUGIN_TOPOLOGY_KEY.to_owned(),
+            "true".to_owned()
+        )])],
+        "{volume:?}"
+    );
     assert_eq!(
         volume.volume_context.get("volumeId").map(String::as_str),
         Some(HOME_ID)
@@ -980,6 +999,27 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     let err = c.create_volume(r).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
     assert!(err.message().contains("128 bytes"), "{err:?}");
+    d.stop().await;
+}
+
+/// A remote-backed class whose home remote sets `agentfsRootBranch`: every
+/// volume of the class would push that one published branch on the shared
+/// home. CreateVolume refuses it, INVALID_ARGUMENT, and runs no init.
+#[tokio::test]
+async fn a_remote_backed_class_whose_home_publishes_a_branch_is_refused() {
+    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    fs::write(
+        d.layout.profiles.join("p.config"),
+        "[remote \"server\"]\n\turl = /srv/git/r.git\n\tagentfsRootBranch = main\n",
+    )
+    .unwrap();
+    let mut c = d.controller();
+    let mut r = create_req("h", &[("profile", "p"), ("homeRemote", "server")]);
+    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+    let err = c.create_volume(r).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("agentfsRootBranch"), "{err:?}");
+    assert!(!d.layout.volume_dir("h").exists());
     d.stop().await;
 }
 
@@ -1130,5 +1170,102 @@ async fn a_fork_of_a_remote_backed_claim_is_refused() {
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
     assert_eq!(err.message(), agentfs_csi::controller::FORK_OF_REMOTE);
     assert!(!d.layout.volume_dir("f").exists(), "nothing was made");
+    d.stop().await;
+}
+
+/// A node-homed volume whose handle holds the remote-backed mark (a static
+/// PV over a kept volume, or one an older driver made) is node-homed by its
+/// claim record, which wins over the mark: ControllerPublish attaches it
+/// only to its node, and DeleteVolume keeps it as a node-homed volume
+/// (`csi.retained.json`).
+#[tokio::test]
+async fn a_claim_record_wins_over_the_remote_backed_mark() {
+    let d = Driver::start().await;
+    let mut c = d.controller();
+    let handle = "pv.home-origin";
+    d.claim(handle);
+    let r = c
+        .controller_publish_volume(controller_publish_req(handle, "node-2"))
+        .await;
+    assert_eq!(code(r), Code::NotFound, "another node than its own");
+    c.controller_publish_volume(controller_publish_req(handle, "node-1"))
+        .await
+        .unwrap();
+    c.delete_volume(delete_req(handle)).await.unwrap();
+    assert!(
+        d.layout.retained_json(handle).exists(),
+        "kept as a node-homed volume"
+    );
+    d.stop().await;
+}
+
+/// NodePublish with a remote-backed context (`homeRemote`) of a handle
+/// whose claim record here is node-homed is refused, and the record is
+/// left as it was.
+#[tokio::test]
+async fn a_remote_backed_context_over_a_node_homed_claim_is_refused() {
+    let d = Driver::start().await;
+    let handle = "v";
+    d.claim(handle);
+    let target = d.layout.base.parent().unwrap().join("pods/t/mount");
+    let mut req = node_publish_req(handle, target.to_str().unwrap());
+    req.volume_context = [
+        ("profile", "p"),
+        ("volumeName", "v"),
+        ("homeRemote", "server"),
+        ("volumeId", HOME_ID),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let err = d.node().node_publish_volume(req).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert!(err.message().contains("remote-backed"), "{err:?}");
+    assert!(matches!(
+        records::load_claim(&d.layout, handle)
+            .unwrap()
+            .unwrap()
+            .claim,
+        ClaimKind::Volume { .. }
+    ));
+    d.stop().await;
+}
+
+/// Two PVs of one remote-backed volume (the same `volumeId`) on one node:
+/// the second's NodePublish is refused, and nothing of it is recorded.
+#[tokio::test]
+async fn a_second_pv_of_one_remote_backed_volume_is_refused_on_its_node() {
+    let d = Driver::start().await;
+    records::store_claim(
+        &d.layout,
+        HOME_HANDLE,
+        &ClaimRecord {
+            v: RECORD_VERSION,
+            capacity_bytes: 0,
+            claim: ClaimKind::Remote {
+                name: VolumeName::parse("pvc-1").unwrap(),
+                profile: "p".into(),
+                home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
+                id: HOME_ID.parse().unwrap(),
+            },
+        },
+    )
+    .unwrap();
+    let handle = "pv-static";
+    let target = d.layout.base.parent().unwrap().join("pods/s/mount");
+    let mut req = node_publish_req(handle, target.to_str().unwrap());
+    req.volume_context = [
+        ("profile", "p"),
+        ("volumeName", "pvc-1"),
+        ("homeRemote", "server"),
+        ("volumeId", HOME_ID),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let err = d.node().node_publish_volume(req).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert!(err.message().contains("one PV"), "{err:?}");
+    assert!(records::load_claim(&d.layout, handle).unwrap().is_none());
     d.stop().await;
 }

@@ -2,8 +2,9 @@
 //! claim, and hands them to the [`Supervisor`]. There is no stage step:
 //! NodePublish opens the pod's view at the kubelet's target on the volume's
 //! host. NodeGetInfo reports this node's topology
-//! ([`crate::identity::TOPOLOGY_KEY`]), which the kubelet puts on the node
-//! as a label and the PVs' node affinity matches.
+//! ([`crate::identity::TOPOLOGY_KEY`]) and the plugin's
+//! ([`crate::identity::PLUGIN_TOPOLOGY_KEY`]), which the kubelet puts on
+//! the node as labels and the PVs' node affinity matches.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -107,7 +108,18 @@ impl NodeService {
         if found == Found::Other {
             return Err(recording_format(layout, handle));
         }
+        let remote_context = volume_context.contains_key(HOME_REMOTE);
         if let Some(record) = records::load_claim(layout, handle)? {
+            // The claim record is this node's knowledge of the volume: a
+            // context that says remote-backed never turns a node-homed
+            // volume or a fork claim into one.
+            if remote_context && !matches!(record.claim, ClaimKind::Remote { .. }) {
+                return Err(Error::FailedPrecondition(format!(
+                    "volume {handle} is not remote-backed on node {}: its claim record names \
+                     a node-homed volume or a fork claim, and the PV's context names a home",
+                    config.node_id
+                )));
+            }
             return match record.claim {
                 ClaimKind::Volume { .. } => Ok((handle.to_owned(), TreeRef::Root)),
                 // A remote-backed volume's cache, served or laid out by its host.
@@ -123,13 +135,36 @@ impl NodeService {
             VolumeParams::from_static(handle, volume_context)
                 .map_err(|e| Error::InvalidArgument(e.to_string()))
         };
-        if volume_context.contains_key(HOME_REMOTE)
+        if remote_context && matches!(found, Found::Volume(_)) {
+            // A node-homed volume's state with no claim record (a kept
+            // volume): never served as a remote-backed cache.
+            return Err(Error::FailedPrecondition(format!(
+                "volume {handle} is not remote-backed on node {}: a node-homed volume's state \
+                 is here, and the PV's context names a home",
+                config.node_id
+            )));
+        }
+        if remote_context
             && let params = params()?
             && let Some(HomeParams {
                 remote,
                 id: Some(id),
             }) = &params.home
         {
+            // One PV per remote-backed volume: another PV of the same
+            // volume on this node would run it twice. (Kubernetes orders
+            // attaches per PV, so one on another node is not seen here.)
+            if let Some(other) = records::remote_handles_of(layout, *id)
+                .into_iter()
+                .find(|other| other != handle)
+            {
+                return Err(Error::FailedPrecondition(format!(
+                    "remote-backed volume {} is the volume of PV handle {other} on node {} \
+                     already: give each remote-backed volume one PV",
+                    id.0.hyphenated(),
+                    config.node_id
+                )));
+            }
             // A remote-backed volume: its claim record names its home, and
             // its host lays the cache out (or serves the one left here).
             crate::volume::profile_config(layout, &params.profile)?;
@@ -263,7 +298,7 @@ impl Node for NodeService {
     ) -> Result<Response<NodeGetInfoResponse>, Status> {
         let node_id = self.supervisor.config().node_id.clone();
         Ok(Response::new(NodeGetInfoResponse {
-            accessible_topology: Some(crate::controller::topology(&node_id)),
+            accessible_topology: Some(crate::controller::node_topology(&node_id)),
             node_id,
             max_volumes_per_node: 0,
         }))

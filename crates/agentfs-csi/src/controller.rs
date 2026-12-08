@@ -15,8 +15,8 @@
 //! - CreateVolume of a remote-backed class (`homeRemote`) makes the volume
 //!   on its home (`agentfs init --home`, which adopts a prefix holding a
 //!   volume of the same name), keeps nothing on the node, and answers the
-//!   volume's id in the context (`volumeId`) and no topology: any node lays
-//!   it out. Its CSI volume id is `<pv>.home-<remote>` ([`home_volume_id`]),
+//!   volume's id in the context (`volumeId`) and the plugin's topology
+//!   ([`plugin_topology`]): any node running agentfs lays it out. Its CSI volume id is `<pv>.home-<remote>` ([`home_volume_id`]),
 //!   so every node knows a remote-backed volume by its id alone. Only
 //!   ReadWriteOncePod; an unreachable home, or one that does not advertise
 //!   `atomic`, is `FAILED_PRECONDITION`.
@@ -67,7 +67,7 @@ use crate::csi::v1::{
     ValidateVolumeCapabilitiesRequest, ValidateVolumeCapabilitiesResponse, Volume,
 };
 use crate::error::Error;
-use crate::identity::TOPOLOGY_KEY;
+use crate::identity::{PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
 use crate::layout::{Layout, validate_handle};
 use crate::params::{ForkClass, HomeParams, ParamError, VolumeParams, is_fork_class};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
@@ -142,6 +142,22 @@ fn capacity(req: &CreateVolumeRequest) -> Result<i64, Error> {
 pub fn topology(node_id: &str) -> Topology {
     Topology {
         segments: [(TOPOLOGY_KEY.to_owned(), node_id.to_owned())].into(),
+    }
+}
+
+/// What NodeGetInfo reports: this node's segment and the plugin's
+/// (`{TOPOLOGY_KEY: node_id, PLUGIN_TOPOLOGY_KEY: "true"}`).
+pub fn node_topology(node_id: &str) -> Topology {
+    let mut t = topology(node_id);
+    t.segments.extend(plugin_topology().segments);
+    t
+}
+
+/// A remote-backed volume's topology: any node where the plugin runs
+/// (`{PLUGIN_TOPOLOGY_KEY: "true"}`).
+pub fn plugin_topology() -> Topology {
+    Topology {
+        segments: [(PLUGIN_TOPOLOGY_KEY.to_owned(), "true".to_owned())].into(),
     }
 }
 
@@ -307,7 +323,7 @@ impl ControllerService {
     /// ReadWriteOncePod (`FAILED_PRECONDITION`, [`crate::params::HOME_NEEDS_RWOP`]);
     /// `agentfs init --home` on this node (the volume made, or adopted, on
     /// its home, whose prefix is the create's record), its state removed;
-    /// answered with the volume's id in the context and no topology. An
+    /// answered with the volume's id in the context and the plugin's topology. An
     /// unreachable home, or one that does not advertise `atomic`, is
     /// `FAILED_PRECONDITION`.
     async fn create_on_home(
@@ -357,8 +373,9 @@ impl ControllerService {
                 volume_id,
                 volume_context: made.to_context(),
                 content_source: None,
-                // No topology: any node can lay the volume out from its home.
-                accessible_topology: Vec::new(),
+                // Any node running the plugin can lay the volume out
+                // from its home.
+                accessible_topology: vec![plugin_topology()],
             }),
         })
     }
@@ -446,15 +463,19 @@ impl ControllerService {
             // Not one of ours, so already gone.
             return Ok(());
         }
-        if let Some(home) = home_of_volume_id(handle) {
-            return self.keep_on_home(handle, &home).await;
-        }
         // The state first: a recording driver's csi.json is no claim record.
         let found = inspect(layout, handle)?;
         if found == Found::Other {
             return Err(recording_format(layout, handle));
         }
+        // The claim record names the volume's kind where there is one: a
+        // node-homed volume whose handle holds the remote-backed mark (a
+        // static PV over a kept volume) is node-homed. The mark decides only
+        // where no record is.
         let Some(record) = records::load_claim(layout, handle)? else {
+            if let Some(home) = home_of_volume_id(handle) {
+                return self.keep_on_home(handle, &home).await;
+            }
             return Ok(());
         };
         match record.claim {

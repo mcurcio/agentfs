@@ -38,8 +38,10 @@ Every multi-node access mode is refused.
   CreateVolume answer the node's topology,
   `topology.agentfs.mcurcio.github.io/node = <node>`, so the PV's node affinity
   keeps every pod of the claim on that node. Use `WaitForFirstConsumer` so the
-  scheduler picks the node first. A remote-backed volume's CreateVolume
-  answers no topology, so its PV names no node.
+  scheduler picks the node first. NodeGetInfo also answers
+  `topology.agentfs.mcurcio.github.io/plugin = "true"`, and a remote-backed
+  volume's CreateVolume answers only that, so its PV names no node but
+  selects any node where the plugin registered.
 - `CSIDriver.attachRequired` is `true`, and the Controller service advertises
   `PUBLISH_UNPUBLISH_VOLUME`: Kubernetes attaches each volume to one node at a
   time ([the attach step](#the-attach-step)). NodeStage and NodeUnstage answer
@@ -78,7 +80,7 @@ Every multi-node access mode is refused.
 
 | CSI call | What happens |
 |---|---|
-| CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote>` in a scratch state area under `<nodeState>/creating/`, reads the volume's id from its `home created <id>` or `home adopted <id>` line, and removes the scratch area. The answer's CSI volume id is `<pv>.home-<remote>` (`controller::home_volume_id`), so every node knows the volume as remote-backed from the id alone; it carries `homeRemote` and `volumeId` in the context and no topology. ReadWriteOncePod only |
+| CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote>` in a scratch state area under `<nodeState>/creating/`, reads the volume's id from its `home created <id>` or `home adopted <id>` line, and removes the scratch area. The answer's CSI volume id is `<pv>.home-<remote>` (`controller::home_volume_id`), so every node knows the volume as remote-backed from the id alone; it carries `homeRemote` and `volumeId` in the context and the plugin's topology (`controller::plugin_topology`). A profile whose home sets `agentfsRootBranch` is refused first. ReadWriteOncePod only |
 | CreateVolume | Inspects `<base>/<pv>/state` first (a recording-format state area is `ALREADY_EXISTS`, naming the moving runbook). Then `Supervisor::ensure` runs `agentfs --state <base>/<pv>/state init --volume <name> --include <profiles>/<profile>.config` (Volume's ensure) and installs the profile's rule files, and `csi.json` is written. The request's topology must include this node (`RESOURCE_EXHAUSTED` otherwise). A fork class makes a fork claim ([CSI](../csi.md#14-forks)) |
 | ControllerPublish | `attach::publish`: no work and no publish context, only a verdict. A remote-backed volume (its id `<pv>.home-<remote>`, or `homeRemote` in its context) is attached to any node. A node plugin (`Held`) attaches a node-homed volume or a fork claim it holds (a directory under its base path) to its own node only, and answers `NOT_FOUND` for another node, or for its own node when it does not hold the volume. The controller Deployment holds nothing: it attaches a volume whose context names an agentfs volume to the node asked, which the PV's node affinity chose. A volume no context names is `NOT_FOUND` |
 | ControllerUnpublish | `attach::unpublish`: always OK once a volume id is given |

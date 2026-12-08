@@ -7,7 +7,8 @@
 # whose SQLite databases are database groups. Each line is one assertion:
 #
 #   a. CreateVolume makes the volume on its home: the PV names the driver,
-#      carries the volume's id and pins no node, and its handle is
+#      carries the volume's id and pins no node (it selects the plugin's
+#      topology key), and its handle is
 #      `<pv>.home-origin`; the server holds the volume's prefix; the pod on A
 #      sees an agentfs mount;
 #   b. the pod on A writes files and a SQLite database; a plain drain of A
@@ -271,7 +272,9 @@ read -r P1 _ <<<"$(app_pod)"
 PV=$(ka get pvc data -o jsonpath='{.spec.volumeName}')
 [ -n "$PV" ] || fail "the claim is not bound"
 assert_eq "$DRIVER" "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.driver}')" "the PV names the agentfs driver"
-assert_eq "" "$(kubectl get pv "$PV" -o jsonpath='{.spec.nodeAffinity}')" "the PV pins no node"
+assert_eq "topology.agentfs.mcurcio.github.io/plugin In true" \
+  "$(kubectl get pv "$PV" -o jsonpath='{range .spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*]}{.key} {.operator} {.values[*]}{"\n"}{end}')" \
+  "the PV pins no node: it selects any node running the plugin"
 assert_eq origin "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.homeRemote}')" "the PV names its home"
 ID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volumeId}')
 [ -n "$ID" ] || fail "the PV carries no volumeId"

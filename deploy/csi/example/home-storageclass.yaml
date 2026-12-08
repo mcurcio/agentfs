@@ -1,9 +1,9 @@
 # A remote-backed class (docs/csi.md "Remote-backed volumes"): each claim's
 # volume lives on its home, the profile's remote `origin`, which must
 # advertise `atomic` (a git server running git's receive-pack does).
-# CreateVolume makes the volume there and answers no topology, so the PV
-# pins no node: the pod may land on any node, which lays its cache out
-# from the home. A planned move (a drain) waits until the home holds every
+# CreateVolume makes the volume there and answers only the plugin's
+# topology, so the PV pins no node: the pod may land on any node running
+# agentfs, which lays its cache out from the home. A planned move (a drain) waits until the home holds every
 # recorded change. Claims are ReadWriteOncePod only.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
