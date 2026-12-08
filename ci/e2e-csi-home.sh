@@ -348,10 +348,11 @@ assert_eq "$NODE_B=true" "$(xargs <<<"$attached")" \
   "the volume is attached to B alone (no VolumeAttachment exists without the attach step)"
 P2_UID=$(ka get pod "$P2" -o jsonpath='{.metadata.uid}')
 ROW=refs/agentfs/$V/v0/rows/volume
-RELEASED=$(rgit log --format='%H %s' "$ROW" | awk '$2 == "VolumeReleased" { print $1; exit }')
+# awk reads all of git log's output: an early exit would end git with SIGPIPE.
+RELEASED=$(rgit log --format='%H %s' "$ROW" | awk '!found && $2 == "VolumeReleased" { print $1; found = 1 }')
 [ -n "$RELEASED" ] || fail "the home's volume row holds no VolumeReleased of A"
 STAGED_B=$(rgit log --format='%H|%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)' "$ROW" |
-  awk -F'|' -v uid="$P2_UID" '$2 == "VolumeStaged" && $3 == uid { print $1; exit }')
+  awk -F'|' -v uid="$P2_UID" '!found && $2 == "VolumeStaged" && $3 == uid { print $1; found = 1 }')
 [ -n "$STAGED_B" ] || fail "the home's volume row holds no VolumeStaged of the pod on B"
 rgit merge-base --is-ancestor "$RELEASED" "$STAGED_B" ||
   fail "B's VolumeStaged ($STAGED_B) does not descend from A's VolumeReleased ($RELEASED)"
