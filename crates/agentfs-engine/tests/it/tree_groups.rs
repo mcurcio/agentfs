@@ -2356,7 +2356,6 @@ fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
 /// the volume starts; forks do not move with their volume.
 #[test]
 fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
-    use agentfs_contracts::ports::StateArea as _;
     use agentfs_contracts::replication::{CommitId, Floors, HomeTips, Prefix, TipOwner};
     use agentfs_contracts::trees::{ForkSettings, Landing, Trees};
     use agentfs_contracts::volume::Cache as _;
