@@ -3305,3 +3305,44 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   a take or stage is pending answers `Aborted` and the cache stays `Serving` or `LayingOut`, so `Leaving`'s pending
   is always its release; R1, I3 and H4 unchanged. §5's table and docs/csi.md say so; `ci/e2e-csi-home.sh` (b)
   asserts either phase with the line unreleased while the home is cut off.
+
+## 2026-12-09, PR 54, S7: `agentfs-transport` cannot reach "no `git2`, no `libgit2-sys`" while it uses `agentfs-git`
+
+- **The spec** (remote-backed-rework.md §13, S7): done when "`agentfs-transport` reaches no `git2` and no `russh`";
+  the gate is `ci/check-deps.sh`: "`cargo tree -p agentfs-transport -e normal` holds no `git2`, `libgit2-sys`,
+  `russh` or `tokio`". The same page (§ on `GitProgram`, and S6) has `GitProgram` start git through
+  `agentfs_git::git_cli::command`, and `program.rs` reads `agentfs_git::{SERVER_CONNECT_TIMEOUT_MS,
+  SERVER_IO_TIMEOUT_MS}` and `git_cli::{find_git, GIT_PATH}`.
+- **The code:** `crates/agentfs-git/Cargo.toml` depends on `git2` and `libgit2-sys` unconditionally (its `setup.rs`,
+  `init`, is the process's one libgit2 setup, called by core and the engine). So any crate that uses
+  `agentfs_git::git_cli` links libgit2, and `cargo tree -p agentfs-transport -e normal` lists `git2` and
+  `libgit2-sys` after every move S7 owns. Checked on 5d6f39f: the transport's only remaining git2 users are the
+  modules S7 moves, but `agentfs-git` brings it back.
+- **Why it stops S7:** the fix is in `crates/agentfs-git`, which S7 does not own (and S5 runs beside it). Dropping
+  the gate's `git2|libgit2-sys` check would water down the done condition; copying `git_cli` into the transport
+  breaks DRY.
+- **Options for the coordinator:** (a) S7 also owns `crates/agentfs-git/Cargo.toml` and `src/lib.rs`: `setup`
+  (`init`, `git2`, `libgit2-sys`) behind a feature `libgit2` (default on), and the transport takes `agentfs-git`
+  with `default-features = false`; the timeouts stay plain constants outside the feature. (b) The gate checks only
+  `russh` and `tokio` for the transport until M9, and the done condition reads "the transport's own code calls no
+  `git2`".
+- **Two smaller findings, workable inside S7's files:** `connection::check_keyed` and `connection::HTTPS` read the
+  transport's `https`/`ssh` features, which S7 deletes; they are the recording engine's build check and move to
+  core (`remote::check_keyed`), with `connection::check_rules` and `ConnectionError` staying. And
+  `docs/library/agentfs-transport.md` does not exist; the page is `docs/library/transport.md` (as S6 found).
+- Stopped here; no S7 code changed.
+- **Resolved (2026-12-09, the S7 frozen page re-cut in remote-backed-rework.md):** option (a). S7 also owns
+  `crates/agentfs-git/{Cargo.toml,src/lib.rs,src/setup.rs}`: `git2` and `libgit2-sys` become optional behind a
+  feature `libgit2` (default on, so core, the engine, the service and the CLI keep `init` unchanged), the two
+  timeouts move out of `setup.rs` to the crate root, and the transport takes `agentfs-git` with
+  `default-features = false`. Probed on 5d6f39f in a scratch worktree: `cargo tree -p agentfs-transport -e normal`
+  then lists no `git2`, `libgit2-sys`, `russh` or `tokio`, and `agentfs-git` checks with and without the feature.
+  `check-deps.sh` also gains `cargo check -p agentfs-transport --lib` ("transport alone"). Option (b) was not taken:
+  it weakens the done condition. The build-feature check moves to core as `remote::{HTTPS, SSH}` and
+  `ConfigError::{HttpsUnsupported, SshUnsupported}` (beside `LfsHttpsUnsupported`, same messages); no
+  `remote::check_keyed`. `connection::{check, check_keyed, HTTPS}` and the two `ConnectionError` variants go.
+  `PushStop::enter` returns a new `stop::Cancelled`. A further error in the page, found in the re-cut:
+  `agentfs_test_home::ssh` cannot carry the moved SSH tests (no host certificates, no `git-lfs-authenticate`, one
+  fixed host key), so `ssh_transport::test_server` moves to core as `remote::ssh::test_server` under
+  `#[cfg(test)]`, unchanged. The library pages are `docs/library/transport.md` and `docs/library/core.md`, both
+  S7's. No owner question: the frame (Q3 "A") is unchanged.

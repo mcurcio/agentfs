@@ -345,7 +345,7 @@ frozen page (section 13); milestone 2's interfaces, manifests and module rows ar
 | **S4 identity and logins** | contracts' `identity`, `VolumeHome::Server`; the CSI controller, attach, parameters and server admin; admission manifests; their e2e lines; `uuid`'s `v5` | one parser; a retried create keeps its id; a re-created claim gets a new repository; another volume's Secret refused; `ensure` mismatch; `revoke` keeps the repository | not built; page frozen |
 | **S5 the server as a full remote** | `admit` in replication and patches; `server-hook`, `serve-git`; server admin's generations; the git-server image; the fsck list; the chart; `AgentfsGitServerDiskLow` | the hook refuses a tip without `line`, deletion, no user; producer only to the inbox; the writer unbounded; tree history's names land; `.git` refused; a lock removed at start; rotation's finish waits | not built; page frozen |
 | **S6 one transport for tree remotes** | SSH and fetch in `GitProgram`; libgit2's tree remotes deleted; the mirror domain onto the new port; the patch queue's fetch from the home onto `GitProgram`; the image's `openssh-client` | host key checked before authentication; no `~/.ssh`; passphrase; stall; a path push runs to its end on a stop; a patch fetch from an `https` home reads its `agentfsCAInfo` (today the tree host's patch fetch goes through libgit2 and logs `PatchFetchFailed: ... the SSL certificate is invalid` on a private CA) | not built; page frozen |
-| **S7 the recording engine keeps its own** | `agentfs-core` takes `remote_auth`, `claim`, the SSH transport, `failure`, `proxy` and the libgit2 half of `stop` (Q3) | `agentfs-transport` reaches no `git2` and no `russh` | not built; page frozen |
+| **S7 the recording engine keeps its own** | `agentfs-core` takes `remote_auth`, `claim`, the SSH transport and its test server, `failure`, `proxy`, the libgit2 half of `stop` and the build-feature check (Q3); `agentfs-git`'s libgit2 setup behind a default feature | `agentfs-transport` reaches no `git2` and no `russh` | not built; page frozen |
 | **S8 cache kept across moves (may be cut)** | the kept cache, the service's reopen, the eviction watch and its RBAC | only the difference is fetched; the same line reopens; eviction removes the record last | not built; page frozen |
 | **S10 conformance** | `agentfs-conformance`'s home replay; the model's `home::run`; the planted corpus's `bytes_point_after` re-anchored | the model's regression seeds replayed on the service and `TestHome`; no stale anchor in the planted corpus | not built; page frozen |
 | **S11 acceptance** | the Hermes job, workflows, runbooks' markers | Hermes on a server-homed class with a live writer survives a drain, a plugin restart and a forced detach | not built; page frozen |
@@ -1310,39 +1310,88 @@ git add -A -- $P && git commit -m "feat(transport): one git program for every tr
 
 Runs with S5, after S6. Q3 "A": the libgit2 and russh code moves into `agentfs-core`, unchanged in behaviour,
 until M9 deletes it. **Owns:** `crates/agentfs-core`, `crates/agentfs-transport` (its `Cargo.toml` included),
-`Cargo.lock`, `ci/check-deps.sh`, `docs/architecture.md`, `AGENTS.md`'s transport and core rows,
-`docs/library/agentfs-transport.md`, `docs/development.md`'s build settings.
+`crates/agentfs-git/{Cargo.toml,src/lib.rs,src/setup.rs}`, `Cargo.lock`, `ci/check-deps.sh`, `docs/architecture.md`,
+`AGENTS.md`'s transport, core and leaves rows, `docs/library/transport.md`, `docs/library/core.md`,
+`docs/development.md`'s build settings and its `check-deps.sh` lines.
 
 | From `agentfs_transport` | To `agentfs_core::remote` (a module of its own, `remote.rs` and `remote/`) |
 |---|---|
 | `remote_auth` (`AuthState`, `RemoteAuth`, `SshRemote`, `SshScope`) | `remote::auth` |
 | `claim` (`Claim`, `claim`) | `remote::claim` |
-| `ssh_transport` (`register`, `run_command`; its tests) | `remote::ssh`, behind core's `ssh` feature; its tests serve over `agentfs_test_home::ssh` |
-| `ssh_transport::test_server` | deleted: core's tests use `agentfs_test_home::ssh`, and its git2 `Fixture` moves to core's tests |
+| `ssh_transport` (`register`, `run_command`; its tests) | `remote::ssh`, behind core's `ssh` feature |
+| `ssh_transport::test_server` (`TestServer`, `Mode`, `LfsAnswer`, `Fixture`, ...) | `remote::ssh::test_server`, `#[cfg(test)]` and `ssh`, unchanged: core's unit tests (`remote::ssh`, `lfs::ssh_auth`, `patch::fetch`) are its only users. Not `agentfs_test_home::ssh`, which has no host certificates, no `git-lfs-authenticate` and one fixed host key |
 | `failure::classify` | `remote::failure::classify` |
 | `proxy::git_options` | `remote::proxy::git_options` |
-| `stop::PushStop::enter(local) -> Result<(), git2::Error>` | `remote::stop::enter(stop: &PushStop, local: bool) -> Result<(), git2::Error>` |
+| `stop::PushStop::enter(local) -> Result<(), git2::Error>` | `remote::stop::enter(stop: &PushStop, local: bool) -> Result<(), git2::Error>`, mapping `Cancelled` to `git2::Error::from_str` of its message |
 | `init` (libgit2 and the SSH transport, once) | `remote::init` |
+| `connection::check_keyed`, `connection::check`, `connection::HTTPS`; `ConnectionError::{HttpsUnsupported, SshUnsupported}` | deleted from the transport: they read its `https` and `ssh` features, which go. Core's `config::validate_transport` runs `connection::check_rules`, then refuses by `remote::HTTPS` and `remote::SSH` with `ConfigError::{HttpsUnsupported, SshUnsupported}`, beside `LfsHttpsUnsupported`, whose check reads `remote::HTTPS` too |
 
-Stays in `agentfs-transport`, with no `git2`, `russh` or `tokio`: `program`, `connection`, `credentials`,
-`known_hosts`, `remote_url`, `watched`, `failure::{redact_url, scrub_userinfo}`, `proxy::{parse, for_remote,
-redact, git_uses_proxy, Refused, DEFAULT_PORT}`, `stop::{PushStop, PushPhase, LOCAL_UPDATE_CAP, ChildError}` with
-`PushStop::enter(&self, local: bool) -> Result<(), Cancelled>`. Its `https`, `ssh` and `test-util` features go; core's
-`https` and `ssh` features name `git2/https` and core's own `russh` and `tokio`.
+```rust
+// agentfs_core::remote
+/// Whether this build pushes to `https://` remotes and LFS endpoints (core's `https` feature).
+pub const HTTPS: bool = cfg!(feature = "https");
+/// Whether this build pushes to `ssh://` and scp-like remotes (core's `ssh` feature).
+pub const SSH: bool = cfg!(feature = "ssh");
+pub fn init();
+// agentfs_core::config::ConfigError, two variants added; their messages are byte-for-byte the transport's
+// (`crates/agentfs-cli/tests/cli/cli_push.rs` pins the ssh one)
+#[error("{key}: https remotes need agentfs built with the `https` cargo feature")] HttpsUnsupported { key: String },
+#[error("{key}: ssh remotes need agentfs built with the `ssh` cargo feature")]     SshUnsupported { key: String },
+
+// agentfs_transport::stop
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the push was cancelled at shutdown; nothing was sent")]
+pub struct Cancelled;
+impl PushStop { pub fn enter(&self, local: bool) -> Result<(), Cancelled>; }
+
+// agentfs_git: `setup` behind a feature `libgit2` (default on), the timeouts outside it
+pub mod git_cli;                                                   // no git2: the `git` program only
+pub const SERVER_CONNECT_TIMEOUT_MS: std::ffi::c_int = 30_000;     // moved from setup.rs, unchanged
+pub const SERVER_IO_TIMEOUT_MS: std::ffi::c_int = 300_000;         // the git program's stall limits too
+#[cfg(feature = "libgit2")] pub fn init();                         // setup.rs, unchanged
+```
+
+```toml
+# crates/agentfs-git/Cargo.toml
+git2 = { version = "0.21.0", default-features = false, optional = true }
+libgit2-sys = { version = "0.18.8", default-features = false, optional = true }
+[features]
+default = ["libgit2"]
+libgit2 = ["dep:git2", "dep:libgit2-sys"]
+# crates/agentfs-transport/Cargo.toml: no git2, russh or tokio among its dependencies; no [features]
+agentfs-git = { version = "0.1.0", path = "../agentfs-git", default-features = false }
+# crates/agentfs-core/Cargo.toml
+https = ["git2/https", "ureq/native-tls"]
+ssh = ["dep:russh"]          # russh as the transport had it; core's tokio already has rt, net, time, io-util
+# dev: agentfs-transport without `test-util`; tokio with `process` for the test server
+```
+
+Stays in `agentfs-transport`, with no `git2`, `libgit2-sys`, `russh` or `tokio`: `program`, `connection::{check_rules,
+ConnectionError}`, `credentials`, `known_hosts`, `remote_url`, `watched`, `failure::{redact_url, scrub_userinfo}`,
+`proxy::{parse, for_remote, redact, git_uses_proxy, Refused, DEFAULT_PORT}`, `stop::{PushStop, PushPhase,
+LOCAL_UPDATE_CAP, ChildError, Cancelled}`. Its `https`, `ssh` and `test-util` features go. Every other crate that uses
+`agentfs-git` (core, the engine, the service, the CLI) keeps the default: libgit2's one setup stays one function.
+Outside core nothing uses a moved item (checked on 5d6f39f), so no other crate's source changes; the core users to
+repoint are `push.rs`, `patch/fetch.rs`, `fork/{start,receive,deliver}.rs`, `release.rs`,
+`lfs/{ssh_auth,client,endpoint}.rs`, `config.rs`, `history.rs` and `service.rs`.
 
 | Test | Mutation that turns it red |
 |---|---|
-| `ci/check-deps.sh`: `cargo tree -p agentfs-transport -e normal` holds no `git2`, `libgit2-sys`, `russh` or `tokio`; the binary's checks as before | add `git2` back to the transport |
-| every moved test, in core, green with its old mutation | each test's own |
-| `cargo nextest run -p agentfs-core --features ssh` over `agentfs_test_home::ssh` | the test server's host key check skipped |
+| `ci/check-deps.sh`: `cargo tree -p agentfs-transport -e normal` holds no `git2`, `libgit2-sys`, `russh` or `tokio`; the binary's checks as before | take `agentfs-git` with its default features in the transport |
+| `ci/check-deps.sh`: `cargo check --locked -p agentfs-transport --lib` (`ok   transport alone`), so `agentfs-git` builds without `libgit2` | `mod setup` outside `#[cfg(feature = "libgit2")]` |
+| every moved test, in core, green with its old mutation; `agentfs-git`'s three setup tests unchanged | each test's own |
+| `cargo nextest run -p agentfs-core --features ssh` over `remote::ssh::test_server` (`untrusted_hosts_never_see_the_key`) | skip `check_server_key`'s known_hosts match in `remote::ssh` |
+| `cli_push::ssh_remotes_are_validated` (the CLI's `cli` tests), unchanged: a default build refuses an ssh remote with the transport's old message | `validate_transport` without the `remote::SSH` refusal |
 
-Run: `cargo clippy -p agentfs-transport -p agentfs-core --all-targets -- -D warnings` (and `--features ssh` on core
-where the container builds it); `cargo nextest run -p agentfs-transport -p agentfs-core -p agentfs-repo`;
-`ci/check-deps.sh`. Land:
+Run: `cargo clippy -p agentfs-git -p agentfs-transport -p agentfs-core --all-targets -- -D warnings` (and `--features
+ssh` on core where the container builds it); `cargo clippy -p agentfs-git --no-default-features -- -D warnings`;
+`cargo nextest run -p agentfs-git -p agentfs-transport -p agentfs-core -p agentfs-repo`; `cargo nextest run -p
+agentfs-cli --test cli cli_push::ssh_remotes_are_validated`; `ci/check-deps.sh`. Land:
 
 ```sh
-P="crates/agentfs-core crates/agentfs-transport Cargo.lock ci/check-deps.sh docs/architecture.md AGENTS.md \
-   docs/library/agentfs-transport.md docs/development.md"
+P="crates/agentfs-core crates/agentfs-transport crates/agentfs-git/Cargo.toml crates/agentfs-git/src/lib.rs \
+   crates/agentfs-git/src/setup.rs Cargo.lock ci/check-deps.sh docs/architecture.md AGENTS.md \
+   docs/library/transport.md docs/library/core.md docs/development.md"
 git add -A -- $P && git commit -m "refactor(core): the recording engine keeps its libgit2 transport" -- $P \
  && git push origin HEAD:claude/bold-hopper-72ixu2
 ```
