@@ -1129,7 +1129,8 @@ const HOME_PV: &str = "pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
 /// UNAVAILABLE while the host lays the cache out, then OK with a live view;
 /// a write is recorded and reaches the home; NodeUnpublish answers ABORTED
 /// until the home holds every change and the line is released, then OK;
-/// nothing of the volume is left on the node.
+/// nothing of the claim is left on the node, and its cache is kept,
+/// settled.
 ///
 /// Mutation: map the host's `Aborted` to OK in the supervisor's
 /// NodeUnpublish of a remote-backed claim.
@@ -1240,7 +1241,12 @@ async fn the_tracer_through_the_plugin() {
         "the first unpublish waits for the release: {answers:?}"
     );
     assert!(!target.exists(), "the target directory is removed");
-    assert!(!cache.exists(), "the cache is removed");
+    assert!(
+        fs::read_to_string(cache.join("phase.json"))
+            .unwrap()
+            .contains("\"settled\""),
+        "the cache is kept on the node, settled"
+    );
     assert!(
         !d.layout.volume_dir(&handle).exists(),
         "the claim's files are removed"

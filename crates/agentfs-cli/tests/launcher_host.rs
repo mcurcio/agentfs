@@ -1472,8 +1472,8 @@ fn publish_of(uid: &str) -> Request {
 /// cache out, then `ok`, its record `Serving` and the home's line a stage
 /// held by the pod; `unpublish` answers `aborted` until the release lands,
 /// then `ok` (or the host has ended by the next ask: it exits once its cache
-/// is removed); the host exits 0, the cache is removed with its lock file
-/// kept, and the line is released.
+/// is settled); the host exits 0, the cache is kept on the node, settled,
+/// and the line is released.
 ///
 /// Mutation: answer `Unpublish` OK at `Serving`.
 #[test]
@@ -1504,7 +1504,11 @@ fn home_host_from_publish_to_removal() {
     assert!(others.is_empty(), "{others:?}");
     let (status, log) = host.eof();
     assert_eq!(status.code(), Some(0), "{log}");
-    assert!(!on.cache().exists(), "the cache is removed: {log}");
+    assert!(
+        matches!(on.phase(), Some(Phase::Settled { line: Some(_) })),
+        "the cache is kept, settled: {:?} {log}",
+        on.phase()
+    );
     assert!(
         on.root().join("locks").join(HOME_ID).exists(),
         "its lock file is kept"

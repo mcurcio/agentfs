@@ -6,7 +6,11 @@
 //! Rule L (`agentfs_replication::HomeLease` over the transport's
 //! `GitProgram`, on a worker thread of its own, so the caller's loop never
 //! waits on the network), the lay-out, the domains staged on the cache, the
-//! followers gated on the landed line, and the cache removed. Three effects
+//! followers gated on the landed line, and the cache kept once it settles
+//! (the host ends; a later Publish reopens it when the home's line is still
+//! the one it settled at, else lays it out over its kept history, so only
+//! the difference is fetched), or removed once fenced and saved. Only
+//! [`evict`] removes a settled cache, once its volume is gone. Three effects
 //! are the caller's (`HostWork`): the patch queue's run and the views'
 //! open and close. The plugin's Publish and Unpublish are named methods; the
 //! engine's notifications and the host's own wakes come through
@@ -367,7 +371,7 @@ impl HomeHost {
         let record = cache.read().map_err(CacheError::from)?;
         let spec = crate::home::home_spec(&settings, &volume.home)?;
         let phase = record.as_ref().map(|record| &record.phase);
-        let objects = objects_for(&cache, phase);
+        let objects = objects_for(&cache);
         if objects == cache.fetched() {
             init_bare(&objects)?;
         }
@@ -454,13 +458,25 @@ impl HomeHost {
             self.pod = Some(pod);
             self.seen = None;
             self.landed = None;
-            let fetched = self.cache.fetched();
-            init_bare(&fetched)?;
-            self.worker.bind(uid, fetched);
+            if matches!(self.phase(), Some(Phase::LayingOut { kept: None, .. })) {
+                self.set_aside()?;
+            }
+            let objects = objects_for(&self.cache);
+            if objects == self.cache.fetched() {
+                init_bare(&objects)?;
+            }
+            self.worker.bind(uid, objects);
             eprintln!(
-                "tree HomePublished: {}: the lay-out for pod {} begins; the home {}'s line is read",
+                "tree HomePublished: {}: the lay-out for pod {} begins{}; the home {}'s line is \
+                 read",
                 self.volume.identity.name,
                 self.pod_uid_text(),
+                match self.phase() {
+                    Some(Phase::LayingOut {
+                        kept: Some(kept), ..
+                    }) => format!(" from the cache kept at {kept}"),
+                    _ => String::new(),
+                },
                 self.volume.home
             );
         }
@@ -737,7 +753,11 @@ impl HomeHost {
                 self.apply(PhaseEvent::LaidOut, turn)?;
                 return Ok(Flow::Next);
             }
-            Effect::Reopen => return self.refuse(effect),
+            Effect::Reopen => {
+                self.reopen()?;
+                self.apply(PhaseEvent::LaidOut, turn)?;
+                return Ok(Flow::Next);
+            }
             Effect::RunPatches => {
                 turn.work.push(HostWork::RunPatches);
                 return Ok(Flow::Next);
@@ -816,6 +836,10 @@ impl HomeHost {
                 self.remove(turn)?;
                 return Ok(Flow::Next);
             }
+            Effect::Keep => {
+                self.keep(turn);
+                return Ok(Flow::Next);
+            }
         };
         self.busy = Some(effect);
         self.worker.call(self.epoch, effect, call);
@@ -823,13 +847,10 @@ impl HomeHost {
     }
 
     /// An effect the host cannot carry out in its phase: a bug in the host.
-    fn refuse(&self, effect: Effect) -> Result<Flow, ServiceError> {
+    fn refuse(&self, _effect: Effect) -> Result<Flow, ServiceError> {
         Err(ServiceError::PhaseRefused(Box::new(Refused {
             phase: self.phase().cloned().map(Box::new),
-            event: Box::new(match effect {
-                Effect::Reopen => PhaseEvent::Resumed,
-                _ => PhaseEvent::Failed(Blocked::Refused),
-            }),
+            event: Box::new(PhaseEvent::Failed(Blocked::Refused)),
         })))
     }
 
@@ -937,7 +958,20 @@ impl HomeHost {
                     eprintln!("tree HomeNoLine: {name}: the home {home} holds no line of it");
                 }
                 self.seen = seen;
+                let kept = matches!(self.phase(), Some(Phase::LayingOut { kept: Some(_), .. }));
                 self.apply(PhaseEvent::Read(summary), turn)?;
+                if kept
+                    && let Some(Phase::LayingOut {
+                        pod, kept: None, ..
+                    }) = self.phase().cloned()
+                {
+                    // The home's line moved since the cache settled: it is
+                    // laid out anew, over its kept history.
+                    self.set_aside()?;
+                    let fetched = self.cache.fetched();
+                    init_bare(&fetched)?;
+                    self.worker.bind(pod, fetched);
+                }
             }
             Answered::Prepared(Ok(pending)) => {
                 self.failures = 0;
@@ -1234,8 +1268,10 @@ impl HomeHost {
             return self.refuse(Effect::LayOut).map(drop);
         }
         let state = self.cache.state();
-        remove_dir(&state)?;
         let fetched = self.cache.fetched();
+        // An earlier lay-out's state area (a restart's): its history, where
+        // the home's fetches landed, is what the lay-out copies from.
+        self.set_aside()?;
         let snapshot = cache::line_snapshot(
             &fetched,
             &self.volume.identity,
@@ -1290,10 +1326,78 @@ impl HomeHost {
         Ok(())
     }
 
-    /// The cache removed: the followers' last push within the push grace,
-    /// the domains dropped, the worker stopped and joined, the cache's
-    /// files removed with the record last; nothing more is served.
-    fn remove(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+    /// A kept state area that will not be reopened set aside before a take:
+    /// its history becomes `fetch.git` (unless one is there), where the
+    /// home's fetches land, so they bring only the difference, and the rest
+    /// is removed. Nothing but this lay-out's own, or a kept cache the take
+    /// reopens, is ever staged from the state area.
+    fn set_aside(&mut self) -> Result<(), ServiceError> {
+        let (state, fetched) = (self.cache.state(), self.cache.fetched());
+        if !state.exists() {
+            return Ok(());
+        }
+        if !fetched.join("HEAD").exists() && self.cache.history().exists() {
+            remove_dir(&fetched)?;
+            rename_dir(&self.cache.history(), &fetched)?;
+        }
+        remove_dir(&state)
+    }
+
+    /// A kept cache reopened at the landed take, which followed the line
+    /// it settled at: its state area as it is (nothing fetched, no
+    /// `fetch.git`), the volume's includes written again, and the domains
+    /// staged anew for the publishing pod.
+    fn reopen(&mut self) -> Result<(), ServiceError> {
+        let Some(landed) = self.landed.clone() else {
+            return self.refuse(Effect::Reopen).map(drop);
+        };
+        if self.domains.is_some() || !self.cache.history().exists() {
+            return self.refuse(Effect::Reopen).map(drop);
+        }
+        let Some(launcher) = self.launcher.take() else {
+            return self.refuse(Effect::Reopen).map(drop);
+        };
+        let state = self.cache.state();
+        if !self.volume.includes.is_empty() {
+            operator_settings::write_includes(&state, &self.volume.includes)?;
+        }
+        let (minter, cap, at, upkeep, retry) = launcher.into_parts();
+        let area = TreeStateArea::at(&state)
+            .with_upkeep(upkeep)
+            .with_rules(self.volume.exclude.clone(), self.volume.attributes.clone());
+        let hold = self.phase().and_then(hold_of).ok_or(ServiceError::NoPod)?;
+        let pod = self.pod.clone().unwrap_or_else(|| PodContext {
+            pod_uid: Some(hold.clone()),
+            ..PodContext::default()
+        });
+        let stage = HomeStage {
+            home: &self.volume.home,
+            pod: &pod,
+            anew: true,
+            resume: None,
+        };
+        let domains = Domains::stage_area(
+            &state,
+            area,
+            (minter, cap, at, retry),
+            &self.settings,
+            Some(stage),
+        )?;
+        self.domains = Some(domains);
+        eprintln!(
+            "tree CacheReopened: {}: the cache kept on this node is served again at {} of the \
+             home {}; nothing was fetched",
+            self.volume.identity.name,
+            landed.value(),
+            self.volume.home
+        );
+        Ok(())
+    }
+
+    /// The host's end: the watches cancelled, the followers' last push
+    /// within the push grace, the domains dropped, the worker stopped and
+    /// joined; nothing more is served.
+    fn end(&mut self, turn: &mut HomeTurn) {
         for watch in [self.watch.take(), self.leaving.take()]
             .into_iter()
             .flatten()
@@ -1305,17 +1409,92 @@ impl HomeHost {
             drop(domains);
         }
         self.worker.stop();
-        self.cache.remove(&self.lock)?;
-        self.record = None;
         self.queue.clear();
         self.busy = None;
         turn.ended = true;
+    }
+
+    /// The cache kept on this node, its record `Settled`, and the host
+    /// ended: nothing is removed until the volume is evicted ([`evict`]).
+    fn keep(&mut self, turn: &mut HomeTurn) {
+        self.end(turn);
+        eprintln!(
+            "tree CacheKept: {}: the cache holds nothing the home {} lacks; kept on this node{} \
+             until its volume is gone",
+            self.volume.identity.name,
+            self.volume.home,
+            match self.phase() {
+                Some(Phase::Settled { line: Some(line) }) => format!(" at {line}"),
+                _ => String::new(),
+            }
+        );
+    }
+
+    /// The cache removed: the host ended, then the cache's files removed
+    /// with the record last.
+    fn remove(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        self.end(turn);
+        self.cache.remove(&self.lock)?;
+        self.record = None;
         eprintln!(
             "tree CacheRemoved: {}: the cache holds nothing the home {} lacks; removed",
             self.volume.identity.name, self.volume.home
         );
         Ok(())
     }
+}
+
+/// What [`evict`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Evicted {
+    /// The cache was removed, its record last.
+    Removed,
+    /// No cache is on this node.
+    Absent,
+    /// The cache holds what its home may lack (its phase): left as it is;
+    /// its host settles it.
+    NotSettled(Box<Phase>),
+}
+
+/// A settled cache of a volume that is gone, removed from this node by its
+/// eviction (the plugin's `agentfs evict`, docs/csi.md): `Evict` stepped
+/// from the record, `Removing` written by [`Writer::Evict`], then the cache
+/// removed with the record last. `lock` is the cache's, which no host
+/// holds meanwhile. A removal an earlier eviction or host left is carried
+/// out again; a directory with no record is a removal that stopped after
+/// the record went.
+///
+/// # Errors
+///
+/// [`ServiceError::CacheDir`]: the record unreadable or of another volume,
+/// or a file not removed; [`ServiceError::PhaseRefused`]: the step asked
+/// for anything but the removal.
+pub fn evict(cache: &CacheDir, lock: CacheLock) -> Result<Evicted, ServiceError> {
+    let Some(record) = cache.read().map_err(CacheError::from)? else {
+        if !cache.dir().exists() {
+            return Ok(Evicted::Absent);
+        }
+        cache.remove(&lock)?;
+        return Ok(Evicted::Removed);
+    };
+    let stepped = match step(Some(&record.phase), PhaseEvent::Evict) {
+        Ok(stepped) => stepped,
+        Err(_) => return Ok(Evicted::NotSettled(Box::new(record.phase))),
+    };
+    if stepped.next != Some(Phase::Removing) || stepped.effects != [Effect::Remove] {
+        return Err(ServiceError::PhaseRefused(Box::new(Refused {
+            phase: Some(Box::new(record.phase)),
+            event: Box::new(PhaseEvent::Evict),
+        })));
+    }
+    if record.phase != Phase::Removing {
+        cache
+            .clone()
+            .write(Phase::Removing, Writer::Evict, &lock)
+            .map_err(CacheError::from)?;
+    }
+    cache.remove(&lock)?;
+    Ok(Evicted::Removed)
 }
 
 /// The phase's kind, whatever its fields.
@@ -1357,24 +1536,16 @@ fn with_pending(phase: &Phase, value: LineValue) -> Option<Phase> {
     Some(phase)
 }
 
-/// Where the home's fetches land for a cache in `phase`: `fetch.git` until
-/// the cache is laid out (and for a lay-out begun again at a restart), the
-/// state area's repository after.
-fn objects_for(cache: &CacheDir, phase: Option<&Phase>) -> PathBuf {
-    let laid_out = cache.history().exists()
-        && !matches!(
-            phase,
-            None | Some(
-                Phase::LayingOut { pending: None, .. }
-                    | Phase::LayingOut { line: None, .. }
-                    | Phase::Settled { .. }
-                    | Phase::Removing
-            )
-        );
-    if laid_out {
+/// Where the home's fetches land for `cache`: `fetch.git` while it exists
+/// (a lay-out's, until the state area holds everything), else the state
+/// area's repository when there is one (a cache laid out, or kept: a fetch
+/// then brings only the difference), else a new `fetch.git`.
+fn objects_for(cache: &CacheDir) -> PathBuf {
+    let fetched = cache.fetched();
+    if !fetched.join("HEAD").exists() && cache.history().exists() {
         cache.history()
     } else {
-        cache.fetched()
+        fetched
     }
 }
 
@@ -1404,6 +1575,23 @@ fn init_bare(path: &Path) -> Result<(), ServiceError> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))))
     }
+}
+
+/// `from` renamed to `to`, durably.
+fn rename_dir(from: &Path, to: &Path) -> Result<(), ServiceError> {
+    let io = |source: std::io::Error| {
+        ServiceError::CacheDir(CacheError::Io {
+            path: from.to_path_buf(),
+            source,
+        })
+    };
+    std::fs::rename(from, to).map_err(io)?;
+    for dir in [from.parent(), to.parent()].into_iter().flatten() {
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io)?;
+    }
+    Ok(())
 }
 
 /// `path` and everything under it removed; none is fine.

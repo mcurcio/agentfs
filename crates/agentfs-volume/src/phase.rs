@@ -27,9 +27,13 @@
 //! - In `Serving`, each [`PhaseEvent::Built`] with no write pending stages
 //!   the new tips; one built while a stage is pending waits for the next,
 //!   and the release carries every tip in the end.
-//! - Until the kept cache (slice S8) exists, a cache that settles is removed
-//!   at once: the step that settles answers `Removing` and
-//!   [`Effect::Remove`].
+//! - A cache that settles is kept on its node: the step that settles
+//!   answers `Settled` with the line it settled at and [`Effect::Keep`],
+//!   and the host ends. A Publish from `Settled` lays out with that line as
+//!   `kept`: a take whose previous value is `kept` (the home's line read as
+//!   it) emits [`Effect::Reopen`], the state area served as it is; any other
+//!   lays out anew over the kept history, so its fetch brings only the
+//!   difference. Only an eviction ([`PhaseEvent::Evict`]) removes it.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -100,7 +104,8 @@ pub enum Effect {
     FetchHistory,
     /// Lay the cache out from the landed line.
     LayOut,
-    /// Reopen a kept cache (slice S8).
+    /// Reopen a kept cache at the take that followed its settled line: its
+    /// state area staged as it is, nothing fetched.
     Reopen,
     /// Run the patch queue.
     RunPatches,
@@ -114,6 +119,9 @@ pub enum Effect {
     CloseView,
     /// Remove the cache, the record last.
     Remove,
+    /// End the host with the cache kept on this node, its record
+    /// `Settled`: nothing removed.
+    Keep,
 }
 
 /// What one step decided.
@@ -142,9 +150,14 @@ pub struct Refused {
 pub fn step(now: Option<&Phase>, event: PhaseEvent) -> Result<Stepped, Refused> {
     let decided = match now {
         None => from_none(event),
-        Some(at @ Phase::LayingOut { pod, line, pending }) => {
-            laying_out(at, pod, *line, *pending, event)
-        }
+        Some(
+            at @ Phase::LayingOut {
+                pod,
+                line,
+                pending,
+                kept,
+            },
+        ) => laying_out(at, pod, (*line, *pending, *kept), event),
         Some(
             at @ Phase::Serving {
                 hold,
@@ -169,7 +182,7 @@ pub fn step(now: Option<&Phase>, event: PhaseEvent) -> Result<Stepped, Refused> 
             },
             event,
         ),
-        Some(Phase::Settled { .. }) => settled(event),
+        Some(at @ Phase::Settled { line }) => settled(at, *line, event),
         Some(
             at @ Phase::Fenced {
                 hold,
@@ -200,23 +213,25 @@ fn stay(now: &Phase, effects: Vec<Effect>, answer: Option<Answer>) -> Decided {
     to(now.clone(), effects, answer)
 }
 
-/// The cache holds nothing the home lacks. With no kept cache (slice S8),
-/// `Settled` goes straight to `Removing`.
-fn settle(answer: Option<Answer>) -> Decided {
-    remove(answer)
+/// The cache holds nothing the home lacks: kept on this node, settled at
+/// `line`, and its host ends.
+fn settle(line: Option<LineValue>, answer: Option<Answer>) -> Decided {
+    to(Phase::Settled { line }, vec![Effect::Keep], answer)
 }
 
 fn remove(answer: Option<Answer>) -> Decided {
     to(Phase::Removing, vec![Effect::Remove], answer)
 }
 
-/// A lay-out for `pod` begins: read `line` at depth 1.
-fn lay_out(pod: Label) -> Decided {
+/// A lay-out for `pod` begins, from the cache kept at `kept` if any: read
+/// `line` at depth 1.
+fn lay_out(pod: Label, kept: Option<LineValue>) -> Decided {
     to(
         Phase::LayingOut {
             pod,
             line: None,
             pending: None,
+            kept,
         },
         vec![Effect::Read],
         Some(Answer::Unavailable(None)),
@@ -225,7 +240,7 @@ fn lay_out(pod: Label) -> Decided {
 
 fn from_none(event: PhaseEvent) -> Decided {
     match event {
-        PhaseEvent::Published { pod, .. } => lay_out(pod),
+        PhaseEvent::Published { pod, .. } => lay_out(pod, None),
         PhaseEvent::Unpublished => Ok(Stepped {
             next: None,
             effects: Vec::new(),
@@ -240,37 +255,38 @@ fn from_none(event: PhaseEvent) -> Decided {
     }
 }
 
+/// What a lay-out takes the cache from: a kept cache is reopened as it
+/// is, any other laid out from the landed line's full history.
+fn from_take(kept: Option<LineValue>) -> Vec<Effect> {
+    match kept {
+        Some(_) => vec![Effect::Reopen],
+        None => vec![Effect::FetchHistory, Effect::LayOut],
+    }
+}
+
 fn laying_out(
     now: &Phase,
     pod: &Label,
-    line: Option<LineValue>,
-    pending: Option<LineValue>,
+    (line, pending, kept): (Option<LineValue>, Option<LineValue>, Option<LineValue>),
     event: PhaseEvent,
 ) -> Decided {
+    let with = |line: Option<LineValue>, kept: Option<LineValue>| Phase::LayingOut {
+        pod: pod.clone(),
+        line,
+        pending: None,
+        kept,
+    };
     // The landed pending was the take when no take had landed, else the stage.
     let landed = |value: LineValue| match line {
-        None => to(
-            Phase::LayingOut {
-                pod: pod.clone(),
-                line: Some(value),
-                pending: None,
-            },
-            vec![Effect::FetchHistory, Effect::LayOut],
-            None,
-        ),
-        Some(_) => to(
-            Phase::LayingOut {
-                pod: pod.clone(),
-                line: Some(value),
-                pending: None,
-            },
-            vec![Effect::OpenView],
-            None,
-        ),
+        None => to(with(Some(value), kept), from_take(kept), None),
+        Some(_) => to(with(Some(value), kept), vec![Effect::OpenView], None),
     };
+    // Settled with nothing landed, the state area is the kept cache's as it
+    // was; once a take landed, nothing laid out is kept whole.
+    let settled_at = if line.is_none() { kept } else { None };
     match (event, line, pending) {
         (PhaseEvent::Published { .. }, _, _) => stay(now, vec![], Some(Answer::Unavailable(None))),
-        (PhaseEvent::Unpublished, None, None) => settle(Some(Answer::Ok)),
+        (PhaseEvent::Unpublished, None, None) => settle(settled_at, Some(Answer::Ok)),
         (PhaseEvent::Unpublished, Some(line), None) => to(
             Phase::Leaving {
                 hold: pod.clone(),
@@ -283,15 +299,20 @@ fn laying_out(
         ),
         (PhaseEvent::Unpublished, _, Some(_)) => stay(now, vec![], Some(Answer::Aborted(None))),
         // No take is ever resumed from disk.
-        (PhaseEvent::Resumed, None, None) => settle(None),
+        (PhaseEvent::Resumed, None, None) => settle(settled_at, None),
         (PhaseEvent::Resumed, _, Some(_)) => stay(now, vec![Effect::Judge], None),
         (PhaseEvent::Resumed, Some(_), None) => stay(now, vec![Effect::Confirm], None),
-        (PhaseEvent::Read(Some(_)), None, None) => {
-            stay(now, vec![Effect::Take, Effect::Send], None)
+        // The take's previous value is the line read: the kept cache is
+        // reopened only when that is the line it settled at.
+        (PhaseEvent::Read(Some(read)), None, None) => {
+            let kept = kept.filter(|kept| *kept == read.value);
+            to(with(None, kept), vec![Effect::Take, Effect::Send], None)
         }
         // The prefix has no line: nothing to take, nothing laid out. The
         // kubelet's next Publish starts again.
-        (PhaseEvent::Read(None), None, None) => settle(None),
+        (PhaseEvent::Read(None), None, None) => settle(settled_at, None),
+        // No take landed: a settled lay-out holds nothing the home lacks.
+        (PhaseEvent::Evict, None, None) => remove(None),
         (PhaseEvent::Written(WriteOutcome::Landed { line: value, .. }), _, Some(p))
             if value == p =>
         {
@@ -302,16 +323,16 @@ fn laying_out(
         }
         (PhaseEvent::Judged(Judgment::Landed(value)), _, Some(p)) if value == p => landed(value),
         // A restart's confirm: the take (and any stage) is still this
-        // cache's; lay out again.
+        // cache's; lay out again, or reopen the kept cache again.
         (PhaseEvent::Judged(Judgment::Landed(value)), Some(l), None) if value == l => {
-            stay(now, vec![Effect::FetchHistory, Effect::LayOut], None)
+            stay(now, from_take(kept), None)
         }
         (PhaseEvent::Judged(Judgment::NotLanded), _, Some(_)) => {
             stay(now, vec![Effect::Send], None)
         }
         // Nothing was served: the cache holds nothing the home lacks.
         (PhaseEvent::Judged(Judgment::Overtaken { .. }), l, p) if l.is_some() || p.is_some() => {
-            settle(None)
+            settle(settled_at, None)
         }
         // A fork ended (a settle after a take, a `fork end`) changes
         // nothing until the cache serves: it stays, as `Built` does.
@@ -472,9 +493,11 @@ fn leaving(now: &Phase, at: &Leaving<'_>, event: PhaseEvent) -> Decided {
         (PhaseEvent::Resumed, None) => stay(now, vec![Effect::Confirm], None),
         // The release landed, its tips the cache's.
         (PhaseEvent::Written(WriteOutcome::Landed { line: value, .. }), Some(p)) if value == p => {
-            settle(None)
+            settle(Some(value), None)
         }
-        (PhaseEvent::Judged(Judgment::Landed(value)), Some(p)) if value == p => settle(None),
+        (PhaseEvent::Judged(Judgment::Landed(value)), Some(p)) if value == p => {
+            settle(Some(value), None)
+        }
         (PhaseEvent::Written(WriteOutcome::JudgeNext), Some(p)) => {
             to(at.with(Some(p), at.cleared()), vec![Effect::Judge], None)
         }
@@ -493,7 +516,7 @@ fn leaving(now: &Phase, at: &Leaving<'_>, event: PhaseEvent) -> Decided {
             to(at.with(None, at.blocked), vec![Effect::Reach], None)
         }
         // Overtaken: settles only built and reached; else fenced.
-        (PhaseEvent::Reached(true), None) if !at.building() => settle(None),
+        (PhaseEvent::Reached(true), None) if !at.building() => settle(Some(at.line), None),
         (PhaseEvent::Reached(_), None) => at.fence(),
         (PhaseEvent::Failed(why), _) => {
             let blocked = if at.building() { at.blocked } else { Some(why) };
@@ -507,11 +530,15 @@ fn leaving(now: &Phase, at: &Leaving<'_>, event: PhaseEvent) -> Decided {
     }
 }
 
-fn settled(event: PhaseEvent) -> Decided {
+/// A cache kept on this node. A host that resumes it waits for a Publish
+/// (the plugin starts one only to publish); an Unpublish ends it; only an
+/// eviction removes the cache.
+fn settled(now: &Phase, line: Option<LineValue>, event: PhaseEvent) -> Decided {
     match event {
-        PhaseEvent::Published { pod, .. } => lay_out(pod),
-        PhaseEvent::Unpublished => settle(Some(Answer::Ok)),
-        PhaseEvent::Resumed | PhaseEvent::Evict => settle(None),
+        PhaseEvent::Published { pod, .. } => lay_out(pod, line),
+        PhaseEvent::Unpublished => stay(now, vec![Effect::Keep], Some(Answer::Ok)),
+        PhaseEvent::Resumed => stay(now, vec![], None),
+        PhaseEvent::Evict => remove(None),
         other => Err(other),
     }
 }
@@ -552,7 +579,8 @@ fn removing(event: PhaseEvent) -> Decided {
     match event {
         PhaseEvent::Published { .. } => stay(&now, vec![], Some(Answer::Unavailable(None))),
         PhaseEvent::Unpublished => stay(&now, vec![], Some(Answer::Ok)),
-        PhaseEvent::Resumed => remove(None),
+        // An eviction or a removal that stopped is carried out again.
+        PhaseEvent::Resumed | PhaseEvent::Evict => remove(None),
         PhaseEvent::Failed(_) => stay(&now, vec![], None),
         other => Err(other),
     }

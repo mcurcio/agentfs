@@ -22,7 +22,9 @@ kind: ClusterRole
 metadata:
   name: agentfs-csi-provisioner
 rules:
-  # Creates the PV for a claim, and deletes it after DeleteVolume.
+  # Creates the PV for a claim, and deletes it after DeleteVolume. List and
+  # watch are also agentfs-csi's eviction watch's: a node's settled cache of
+  # a remote-backed volume is evicted once no PV names it.
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]

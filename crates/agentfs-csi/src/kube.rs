@@ -2,10 +2,13 @@
 //! "Security"): a volume's login Secret probed (a dry-run create of it
 //! without its data) and
 //! created by CreateVolume on the chart's git server, which never reads
-//! one, and the server's setup reading and publishing its own install's
-//! login and publishing its CA. REST over HTTPS with the pod's projected token and
+//! one, the server's setup reading and publishing its own install's
+//! login and publishing its CA, and the node plugin's eviction watch
+//! listing and watching PersistentVolumes (`crate::evict`). REST over
+//! HTTPS with the pod's projected token and
 //! the cluster's CA, both read at each call (a projected token rotates).
-//! Every other call is csi-provisioner's.
+//! Every other call is csi-provisioner's. A watch is one request the API
+//! server ends after [`WATCH_SECONDS`], its events read once it has.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,6 +20,21 @@ use crate::server_home::{INSTALL_SECRET, Unreached, https_request};
 
 /// Where an in-cluster pod finds its token and the cluster's CA.
 pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/// How long the API server keeps one watch open (`timeoutSeconds`): under
+/// a request's own limit (`server_home::REQUEST_TIMEOUT`), so the server
+/// ends it with every event it saw.
+pub const WATCH_SECONDS: u64 = 20;
+
+/// One event of a watch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WatchEvent {
+    Added(Value),
+    Modified(Value),
+    Deleted(Value),
+    /// The resource version watched from is gone (410): list again.
+    Gone,
+}
 
 /// A call's failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -87,6 +105,20 @@ impl Kube {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value), KubeError> {
+        let (status, bytes) = self.send(method, path, body).await?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    }
+
+    /// One request with the pod's token: the answer's status and body.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Vec<u8>), KubeError> {
         let token = std::fs::read_to_string(&self.token).map_err(|e| {
             KubeError::Unreached(format!(
                 "the pod's token {}: {e} (is it mounted?)",
@@ -105,10 +137,7 @@ impl Kube {
             body.map(Value::to_string).unwrap_or_default().into_bytes(),
         )
         .await?;
-        Ok((
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        ))
+        Ok((status, bytes))
     }
 
     fn refused(what: &str, status: u16, body: &Value) -> KubeError {
@@ -158,6 +187,53 @@ impl Kube {
             404 => Ok(None),
             _ => Err(Self::refused(&format!("GET {path}"), status, &body)),
         }
+    }
+
+    /// The items of the list at `path` (`/api/v1/persistentvolumes`), and
+    /// its `resourceVersion`, where a watch of it starts.
+    ///
+    /// # Errors
+    ///
+    /// [`KubeError`]: refused (its RBAC, say), or an answer that is no
+    /// list.
+    pub async fn list(&self, path: &str) -> Result<(Vec<Value>, String), KubeError> {
+        let (status, body) = self.call("GET", path, None).await?;
+        if status != 200 {
+            return Err(Self::refused(&format!("GET {path}"), status, &body));
+        }
+        list_of(&body).ok_or_else(|| KubeError::Refused {
+            what: format!("GET {path}"),
+            status,
+            message: "the answer is not a list with a resourceVersion".to_owned(),
+        })
+    }
+
+    /// The events of the collection at `path` from the resource version
+    /// `from`, until the API server ends the watch (after
+    /// [`WATCH_SECONDS`]): the stream ends with it. A `from` the server no
+    /// longer holds is [`WatchEvent::Gone`].
+    ///
+    /// # Errors
+    ///
+    /// [`KubeError`]: refused, or not reached.
+    pub async fn watch(
+        &self,
+        path: &str,
+        from: &str,
+    ) -> Result<impl tokio_stream::Stream<Item = Result<WatchEvent, KubeError>> + use<>, KubeError>
+    {
+        let query =
+            format!("{path}?watch=true&resourceVersion={from}&timeoutSeconds={WATCH_SECONDS}");
+        let (status, bytes) = self.send("GET", &query, None).await?;
+        let events = match status {
+            200 => watch_events(&String::from_utf8_lossy(&bytes)),
+            410 => vec![Ok(WatchEvent::Gone)],
+            _ => {
+                let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                return Err(Self::refused(&format!("GET {query}"), status, &body));
+            }
+        };
+        Ok(tokio_stream::iter(events))
     }
 
     /// The data of the install's own login Secret ([`INSTALL_SECRET`]) in
@@ -281,6 +357,47 @@ fn create_path(collection: &str, dry_run: bool) -> String {
     }
 }
 
+/// A list's items and resource version.
+fn list_of(body: &Value) -> Option<(Vec<Value>, String)> {
+    let items = body.get("items")?.as_array()?.clone();
+    let version = body
+        .get("metadata")?
+        .get("resourceVersion")?
+        .as_str()?
+        .to_owned();
+    Some((items, version))
+}
+
+/// The events of a watch's body, one JSON object a line; an `ERROR` event
+/// whose status is 410 is [`WatchEvent::Gone`], any other a refusal.
+fn watch_events(body: &str) -> Vec<Result<WatchEvent, KubeError>> {
+    body.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).map_err(|e| KubeError::Refused {
+                what: "a watch event".to_owned(),
+                status: 200,
+                message: format!("not JSON: {e}"),
+            })?;
+            let object = event.get("object").cloned().unwrap_or(Value::Null);
+            match event.get("type").and_then(Value::as_str) {
+                Some("ADDED") => Ok(WatchEvent::Added(object)),
+                Some("MODIFIED") => Ok(WatchEvent::Modified(object)),
+                Some("DELETED") => Ok(WatchEvent::Deleted(object)),
+                Some("ERROR") if object.get("code").and_then(Value::as_u64) == Some(410) => {
+                    Ok(WatchEvent::Gone)
+                }
+                other => Err(Kube::refused(
+                    &format!("a watch event {}", other.unwrap_or("of no type")),
+                    u16::try_from(object.get("code").and_then(Value::as_u64).unwrap_or(0))
+                        .unwrap_or(0),
+                    &object,
+                )),
+            }
+        })
+        .collect()
+}
+
 fn secret(
     namespace: &str,
     name: &str,
@@ -335,6 +452,43 @@ fn data_of(object: &Value, is_secret: bool) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_and_its_watch_events_are_read() {
+        let list = json!({
+            "kind": "PersistentVolumeList",
+            "metadata": {"resourceVersion": "42"},
+            "items": [{"metadata": {"name": "pv-1"}}],
+        });
+        let (items, version) = list_of(&list).unwrap();
+        assert_eq!(version, "42");
+        assert_eq!(items[0]["metadata"]["name"], "pv-1");
+        assert!(list_of(&json!({"items": []})).is_none());
+        let body = concat!(
+            r#"{"type":"ADDED","object":{"metadata":{"name":"a"}}}"#,
+            "\n",
+            r#"{"type":"DELETED","object":{"metadata":{"name":"b"}}}"#,
+            "\n\n",
+            r#"{"type":"ERROR","object":{"kind":"Status","code":410,"message":"too old"}}"#,
+            "\n",
+            r#"{"type":"ERROR","object":{"kind":"Status","code":500,"message":"no"}}"#,
+        );
+        let events = watch_events(body);
+        assert_eq!(
+            events[0],
+            Ok(WatchEvent::Added(json!({"metadata": {"name": "a"}})))
+        );
+        assert_eq!(
+            events[1],
+            Ok(WatchEvent::Deleted(json!({"metadata": {"name": "b"}})))
+        );
+        assert_eq!(events[2], Ok(WatchEvent::Gone));
+        assert!(matches!(
+            &events[3],
+            Err(KubeError::Refused { status: 500, .. })
+        ));
+        assert_eq!(events.len(), 4);
+    }
 
     #[test]
     fn a_secret_is_opaque_with_its_data_in_base64() {

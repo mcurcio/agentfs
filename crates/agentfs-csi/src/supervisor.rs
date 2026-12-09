@@ -2096,7 +2096,7 @@ fn remove_target(target: &Path) -> Result<(), Error> {
 
 /// The ids of the remote-backed caches under the node state
 /// (`caches/<id>/`), by id.
-fn cache_ids(layout: &Layout) -> Vec<VolumeId> {
+pub(crate) fn cache_ids(layout: &Layout) -> Vec<VolumeId> {
     let Ok(entries) = fs::read_dir(layout.cache_root().join("caches")) else {
         return Vec::new();
     };
