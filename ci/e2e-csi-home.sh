@@ -15,11 +15,14 @@
 #      (every pod on it evicted, a controller pod there included, which the
 #      controller's disruption budget allows one at a time) waits until the
 #      home holds every recorded change. The home is cut
-#      off from the cluster first (its EndpointSlice deleted): while A's
-#      leaving cannot push, the drain waits, the replacement pod is
-#      scheduled on B and waits on the attach step (a FailedAttachVolume
-#      event: the volume is still attached to A), and the home's volume
-#      row holds no release. Once the home is back, the drain ends; the
+#      off from the cluster first (its EndpointSlice deleted): while A
+#      cannot push, the drain waits, A's cache is serving with its stage
+#      pending or leaving (whichever the timing gives), the replacement pod
+#      is scheduled on B and waits on the attach step (a FailedAttachVolume
+#      event: the volume is still attached to A), and neither the home's
+#      line nor its volume row holds a release. Once the home is back, the
+#      kubelet's next unpublish moves A's cache to leaving, its release
+#      lands and the drain ends; the
 #      server's root has every file and A holds no directory of the
 #      volume (docs/csi.md "Remote-backed volumes", a planned move);
 #   c. the pod's replacement on B reads the files, and the database passes
@@ -315,7 +318,7 @@ PY
 GDB_SUM=$(sha256sum <"$W/g.db" | cut -d' ' -f1)
 ka exec -i "$P1" -- sh -c 'cat > /data/g.db' <"$W/g.db"
 in_pod "$P1" 'mkdir -p /data/notes && printf one > /data/notes/a.txt && printf two > /data/b.txt'
-# The home cut off: A's leaving cannot release its line until it is back.
+# The home cut off: A cannot land its stage or release its line until it is back.
 kd delete endpointslice git-server-runner
 # A plain drain of the whole node, nothing cordoned but A: no wait for a
 # push, the drain itself waits. It evicts every pod on A, a controller pod
@@ -346,7 +349,20 @@ until_ok 120 "the replacement waits on the attach step: the volume is still atta
 sleep 20
 kill -0 "$DRAIN" 2>/dev/null || fail "the drain ended while the home was cut off: $(cat "$W/drain.log")"
 pass "the drain still waits while the home cannot take A's last push"
-assert_eq leaving "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A's cache is leaving: its line not released"
+# The drain's Unpublish answers ABORTED while the home is cut off: a cache
+# whose stage is still pending stays serving (one pending at a time: a
+# leaving cache's pending is its release), else it is leaving
+# (docs/csi.md). Which one depends on whether the stage landed before the
+# cut; either way the line is not released.
+held=$(docker exec "$NODE_A" cat "$NODE_STATE/caches/$ID/phase.json" |
+  jq -r '.phase.kind + (if .phase.kind == "serving" and .phase.pending != null then " pending" else "" end)')
+case "$held" in
+"serving pending" | leaving) pass "A's cache holds the volume ($held) while the home is cut off" ;;
+*) fail "A's cache is neither serving with a write pending nor leaving: $held" ;;
+esac
+LINE=refs/agentfs/$V/v0/line
+[ "$(line_field "$LINE" Kind)" != release ] || fail "the home's line is released while it is cut off"
+pass "the home's line is not released"
 assert_eq Pending "$(ka get pod "$P2" -o jsonpath='{.status.phase}')" "the replacement has not started"
 assert_eq "" "$(plugin_log "$NODE_B" | grep -F "[host $HANDLE]" || true)" \
   "B has started no host of the volume"
@@ -384,7 +400,6 @@ STAGED_B=$(rgit log --format='%H|%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,sep
 rgit merge-base --is-ancestor "$RELEASED" "$STAGED_B" ||
   fail "B's VolumeStaged ($STAGED_B) does not descend from A's VolumeReleased ($RELEASED)"
 pass "B's start came after A's last push: its VolumeStaged descends from A's VolumeReleased"
-LINE=refs/agentfs/$V/v0/line
 assert_eq "stage $P2_UID held" \
   "$(line_field "$LINE" Kind) $(line_field "$LINE" Hold) $(line_field "$LINE" State)" \
   "the home's line is a stage held by the pod on B"

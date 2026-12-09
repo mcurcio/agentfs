@@ -1001,7 +1001,7 @@ and the Volume domain's phase machine judges every step:
 |---|---|---|
 | `laying_out` | the line taken for the pod (or being taken), the cache being laid out | `ABORTED` once a take has landed or is pending, else OK |
 | `serving` | the cache's stage landed on the line; the view is served | `ABORTED` until `settled` |
-| `leaving` | unpublished: the views closed, the release not landed yet | `ABORTED` until `settled` |
+| `leaving` | unpublished with no write pending (an Unpublish while a take or stage is pending answers `ABORTED` and the cache stays where it is): the views closed, the release not landed yet | `ABORTED` until `settled` |
 | `fenced` | another pod took the line; what the line lacks is saved under `fenced/<hold>/` | `ABORTED` until the view is closed and every recorded change saved |
 | `settled` | the cache holds nothing the home lacks | OK |
 | `removing`, or no record | the cache is going, or gone | OK |

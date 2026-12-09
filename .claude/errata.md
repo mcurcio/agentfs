@@ -3301,3 +3301,7 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   script asserts "serving with a pending, or leaving": the line not released), or the step changes so `Leaving`
   can carry a pending stage and release after it lands (a change to S2's approved machine and its model). The
   script is not changed until then. Stopped here.
+- **Resolved, 2026-12-09:** the spec follows the code (coordinator's decision): S2's rule stands, an Unpublish while
+  a take or stage is pending answers `Aborted` and the cache stays `Serving` or `LayingOut`, so `Leaving`'s pending
+  is always its release; R1, I3 and H4 unchanged. §5's table and docs/csi.md say so; `ci/e2e-csi-home.sh` (b)
+  asserts either phase with the line unreleased while the home is cut off.

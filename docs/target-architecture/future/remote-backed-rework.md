@@ -160,8 +160,10 @@ transition function `phase::step` is pure, in `agentfs-volume`, and tested over 
 | none, or `Settled` here | Publish, with a grant | `LayingOut` (from `Settled`: an incremental fetch) |
 | `LayingOut` | laid out, patches run, stage landed, view open | `Serving` |
 | `LayingOut` | overtaken; or unpublished with no take landed or pending | `Settled` |
-| `LayingOut` | unpublished after a take landed or while one is pending | `Leaving` |
-| `Serving` | Unpublish | `Leaving` |
+| `LayingOut` | unpublished after a take landed, no write pending | `Leaving` |
+| `LayingOut` | unpublished, a take or stage pending | `LayingOut`, `Aborted` |
+| `Serving` | Unpublish, no write pending | `Leaving` |
+| `Serving` | Unpublish, a write pending | `Serving`, `Aborted` |
 | `Serving` | overtaken (the view is open) | `Fenced` |
 | `Leaving` | release landed, its tips the cache's; or overtaken, built, and the line reaches every cache tip | `Settled` |
 | `Leaving` | overtaken, and unbuilt or the home lacks a cache tip | `Fenced` |
@@ -185,6 +187,8 @@ pub enum Phase {                               // contracts::phase; absent: no c
 | `Fenced` | `Aborted` until its view is closed and every recorded change is saved under `fenced/` (R1) |
 | `LayingOut` with no take, `Settled`, `Removing`, absent | OK |
 
+- **One pending, so `Leaving`'s is its release.** An Unpublish while a take or a stage is pending answers `Aborted`
+  and the cache stays where it is; the kubelet's next NodeUnpublish, after the write resolves, moves it to `Leaving`.
 - **Restart** resumes from the record and resolves `pending`; a `LayingOut` with no take landed settles: no take is
   ever resumed from disk. **Publish while leaving** waits for `Settled`; the kubelet retries.
 - **Fenced keeps recording** (principle 5): each new record is saved under `fenced/<self>/`.
@@ -338,7 +342,7 @@ S9, S3a and S3b have frozen pages (section 13); the others get theirs when they 
 | **S3b tracer, the cutover** | the host protocol v3 and its two ends (`agentfs-cli`'s host, `agentfs-csi`'s node side), `init_on_home` on the lease, the home's telemetry, the deletion of the built protocol, and every CI script, alert rule, manifest and tested doc row that breaks | the same volume through the real `agentfs host` and the real plugin: Hello before any lay-out, NodePublish `UNAVAILABLE` then OK, NodeUnpublish `ABORTED` then OK; a plugin restart never publishes and never releases; the e2e scripts on the new layout | built |
 | **S4 identity and logins** | contracts' `identity`, `VolumeHome::Server`; the CSI controller, attach, parameters and server admin; admission manifests; their e2e lines; `uuid`'s `v5` | one parser; a retried create keeps its id; a re-created claim gets a new repository; another volume's Secret refused; `ensure` mismatch; `revoke` keeps the repository | not built |
 | **S5 the server as a full remote** | `admit` in replication and patches; `server-hook`, `serve-git`; server admin's generations; the git-server image; the fsck list; the chart; `AgentfsGitServerDiskLow` | the hook refuses a tip without `line`, deletion, no user; producer only to the inbox; the writer unbounded; tree history's names land; `.git` refused; a lock removed at start; rotation's finish waits | not built |
-| **S6 one transport for tree remotes** | SSH and fetch in `GitProgram`; libgit2's tree remotes deleted; the mirror domain onto the new port; the image's `openssh-client` | host key checked before authentication; no `~/.ssh`; passphrase; stall; a path push runs to its end on a stop | not built |
+| **S6 one transport for tree remotes** | SSH and fetch in `GitProgram`; libgit2's tree remotes deleted; the mirror domain onto the new port; the patch queue's fetch from the home onto `GitProgram`; the image's `openssh-client` | host key checked before authentication; no `~/.ssh`; passphrase; stall; a path push runs to its end on a stop; a patch fetch from an `https` home reads its `agentfsCAInfo` (today the tree host's patch fetch goes through libgit2 and logs `PatchFetchFailed: ... the SSL certificate is invalid` on a private CA) | not built |
 | **S7 the recording engine keeps its own** | `agentfs-core` takes `remote_auth`, `claim`, the SSH transport, `failure`, `proxy` and the libgit2 half of `stop` (Q3) | `agentfs-transport` reaches no `git2` and no `russh` | not built |
 | **S8 cache kept across moves (may be cut)** | the kept cache, the service's reopen, the eviction watch and its RBAC | only the difference is fetched; the same line reopens; eviction removes the record last | not built |
 | **S10 conformance** | `agentfs-conformance`'s home replay | the model's regression seeds replayed on the service and `TestHome` | not built |
