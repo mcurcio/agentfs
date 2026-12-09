@@ -3359,3 +3359,58 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   carries the Secret's annotations and labels without its data: the admission policy `agentfs-home-secrets` judges
   dry runs too, and refuses a node-account Secret without the repository annotation, so a metadata-only probe
   (name alone) would be refused on every first create. No RBAC change.
+
+## 2026-12-09, PR 54, S10: the regression seeds cannot reach a serving step with PowerCut out of scope
+
+- **The spec** (remote-backed-rework.md §13, S10): `scope` answers `Outside("power-loss job")` for `PowerCut`, and an
+  out-of-scope action "ends the replay of that trace where it occurs"; done when `home_regression_seeds_replay`
+  holds: "every seed of `REGRESSION` replays with no disagreement and at least one serving step each".
+- **The probe** (S10's replay on 257ff74 plus S8's committed phase): `home::run` picks `PowerCut` (weight 1, enabled
+  on any node with a cache) before the first serving step in 9 of the 12 regression seeds. Replay ended at / first
+  serving step: seed 2 28/31, 3 17/51, 4 50/66, 5 18/23, 6 10/15, 7 8/17, 8 21/44, 9 10/20, 17 3/43. Only seeds 1,
+  10 and 13 reach a serving step before a power cut. So the done condition cannot hold with the frozen `scope`,
+  whatever the replay does.
+- **A second gap, same page:** "Lose is `kill_client_keep_server`". The model's Lose of a push in flight makes its
+  host judge and send again at its next Attempt, before the first push applies (`a_lost_reply_is_sent_again_and_lands_once`).
+  On the real side the push is held in the home's `pre-receive` (the Attempt/Apply contract). Killing its `git push`
+  client there did not make the host send again within 20 s (observed, the scenario trace at its step 11); the likely
+  cause, not proven: the `file://` client's `receive-pack` keeps the worker's stderr pipe open while it waits in the
+  hook, so the host hears nothing until the Apply. `kill_client_keep_server` itself only arms the *next* push, so it
+  cannot lose a push already held.
+- **Why it stops S10:** both are the frozen contract, not the slice's code; changing `scope` or the done condition is
+  the coordinator's call.
+- **Options for the coordinator:** (a) `scope` replays `PowerCut` as a `Crash` when the model's node has every record
+  built (nothing is lost) and only the rest is `Outside`; this needs the world (a `scope(action, world)` or a model
+  accessor for "records built"). (b) The done condition reads "no disagreement up to each seed's first out-of-scope
+  step, and the seeds together reach serving, leaving and fenced steps" (a tally floor like the model's). (c) A Lose
+  of a held push is replayed by killing the client and its `receive-pack` only after the Apply lets it go (the reply
+  lost after the server applied, as `kill_client_keep_server` does), with the model's resend checked at the next
+  Attempt; or Lose of a held push is `Outside`.
+- **Where the attempt is:** `wip/s10` (the model's `home::run`, `REGRESSION`, `HomeWorld::line` and accessors; the
+  corpus's `bytes_point_after` re-anchored, `--anchors-only` clean; the replay and its tests, red as above).
+- **Resolved (2026-12-09, the S10 frozen page re-cut in remote-backed-rework.md):** option (a) for the power cut, and
+  a held front for Lose; no owner question (the model, its rules and the ledger are unchanged).
+  - `HomeWorld::lost()` (records the last step's PowerCut dropped unbuilt) and `scope(action, after: &HomeWorld)`: a
+    PowerCut that lost nothing is the model's own Crash step (`records = built` is a no-op, then `restart`) and is
+    replayed as one; only a PowerCut that lost records is `Outside`. Records are made only while serving, so no seed
+    ends before its first serving step. Probed on `wip/s10`'s `home::run`: only seeds 5 and 13 reach a lossy power cut,
+    at steps 32 and 21, after first serving at 23 and 7. Option (b) (a tally floor) was not taken: it weakens the
+    per-seed rule.
+  - The cause of the second gap is proven: a `file://` push's `receive-pack` is the client's child and inherits its
+    standard error, so a caller reading it waits until the hook releases the push even after `git push` is killed;
+    with standard error not piped it returns at once. Lose of a held push occurs in 6 seeds (seed 8 at step 5, before
+    serving), and Lose of a reply already applied but not taken in 7 (seeds 2, 4, 8 before serving), so `Outside` for
+    either breaks the done condition, and killing the client after the Apply (option (c)) cannot model a Lose before
+    the next Attempt. Instead each node's host reaches the home through its own `agentfs_test_home::HeldFront` (HTTP,
+    on the test home's `git http-backend` runner): a receive-pack request held unsent until `HeldPush::apply`, its
+    answer held until `deliver` (the model's host takes its reply at its next Attempt), `lose` closing the client's
+    connection. Probed: an HTTP push whose connection closed while the home held it returns at once, and the home
+    applied it on release. No `pre-receive` hook is used, which also removes the one-shot pause's re-arm window (the
+    wip re-arms after the arrival message is pumped; a push in between goes unheld), a likely cause of the
+    timing-dependent step-24 failure, not proven.
+  - `step(action, after)` takes the model's world after the action, so the waits the attempt did in `agrees` belong
+    to `step`; `agrees` only compares. The departures the attempt made (accessors `pod`, `pending`, `taken`, `saved`,
+    `flights`, `waiting`; `STEPS` public; a `PublishCap` and launcher minted per host opening; a lay-out not yet begun
+    agreeing with no record, its real Publish at the model's first Attempt) are now on the page.
+  - S10 also owns `crates/agentfs-test-home/src/lib.rs`. The changed `scope` and `step` and the `HeldFront`/`HeldPush`
+    skeletons are committed as interface code with the page; `wip/s10` must take them over its working tree's edits.

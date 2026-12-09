@@ -3,17 +3,21 @@
 //! the home protocol's world (`agentfs_model::home`) runs a seed and records
 //! each action; [`HomeReplay`] makes the same actions on real hosts of a
 //! cache (`agentfs_service::HomeHost`, one cache root per node) against a
-//! `file://` `agentfs_test_home::TestHome`, an Attempt held in its
-//! `pre-receive` until the Apply, a Lose as a client killed after the server
-//! applied. After each step the real system must show what the model shows
+//! `agentfs_test_home::TestHome`, each node's host reaching it through its
+//! own `agentfs_test_home::HeldFront`: an Attempt's push held unsent at the
+//! front until the Apply, its answer held until the host takes it, a Lose as
+//! the client's connection closed. After each step the real system must
+//! show what the model shows
 //! ([`HomeReplay::agrees`]): the home's ref names, the line's kind and hold,
 //! and each node's phase (a real `Settled` and no record both stand for the
 //! model's settled or absent cache, so a kept cache agrees with a removed
-//! one). Actions the replay cannot make in one process ([`scope`]) end the
-//! replay of that trace where they occur, counted, never skipped silently.
+//! one). Actions the replay cannot make in one process ([`scope`]: a power
+//! cut that lost records) end the replay of that trace where they occur,
+//! counted, never skipped silently; a power cut that lost nothing is made as
+//! a crash.
 //!
-//! The interface is frozen by milestone 2's interface commit; slice S10
-//! writes the bodies.
+//! The interface is frozen by milestone 2's interface commit and S10's
+//! re-cut; slice S10 writes the bodies.
 #![allow(
     dead_code,
     unused_variables,
@@ -38,8 +42,11 @@ pub enum Scope {
     Outside(&'static str),
 }
 
-/// Whether `action` is replayed: a power cut is not (the power-loss job's).
-pub fn scope(action: &Action) -> Scope {
+/// Whether `action` is replayed, `after` the model's world after it: a
+/// power cut that lost records (`after.lost() > 0`) is not (the power-loss
+/// job's); one that lost none is the same step as a crash, and is made as
+/// one.
+pub fn scope(action: &Action, after: &HomeWorld) -> Scope {
     todo!()
 }
 
@@ -68,12 +75,15 @@ impl HomeReplay {
         todo!()
     }
 
-    /// `action` made on the real system, waiting until its effects are done.
+    /// `action` made on the real system, waiting on the hosts' wakes and
+    /// the fronts' pushes until it shows what `after` (the model's world
+    /// after `action`) shows, or a deadline fails the step.
     ///
     /// # Errors
     ///
-    /// [`Disagreement`]: the real system refused what the model did.
-    pub fn step(&mut self, action: &Action) -> Result<(), Disagreement> {
+    /// [`Disagreement`]: the real system refused what the model did, or did
+    /// not reach it by the deadline.
+    pub fn step(&mut self, action: &Action, after: &HomeWorld) -> Result<(), Disagreement> {
         todo!()
     }
 

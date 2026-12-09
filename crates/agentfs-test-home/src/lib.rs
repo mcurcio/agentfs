@@ -3,8 +3,9 @@
 //! "Verification"). A bare repository that advertises `atomic` (or not), a
 //! `pre-receive` hook that pauses a push on a FIFO until the test releases
 //! it, a client killed with its push half sent, a stale ref lock planted, an
-//! operator's write, and an HTTP front over `git http-backend` that can
-//! redirect and logs each login it is sent. It runs the `git` program and
+//! operator's write, an HTTP front over `git http-backend` that can
+//! redirect and logs each login it is sent, and a front that holds each
+//! push and its reply until the test lets them go ([`HeldFront`]). It runs the `git` program and
 //! depends on no agentfs crate, so the model, the conformance replay and the
 //! engines' tests may all use it.
 //!
@@ -677,6 +678,92 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// An HTTP front over a [`TestHome`] whose pushes the test holds: the
+/// network between one client and its home. A receive-pack request waits at
+/// the front unsent until [`HeldPush::apply`]; its answer waits until
+/// [`HeldPush::deliver`]; [`HeldPush::lose`] closes the client's connection,
+/// so the client ends at once whether the push applied or not. Fetches, a
+/// push's advertisement and a receive-pack request whose body is a lone
+/// flush packet (git's probe before a large pack) are served at once, as
+/// [`TestHome::http`] serves them. Dropped, the front stops as an
+/// [`HttpHome`] does.
+///
+/// The interface is frozen by slice S10's re-cut
+/// (docs/target-architecture/future/remote-backed-rework.md, "S10"); the
+/// slice writes the bodies.
+pub struct HeldFront {
+    url: String,
+}
+
+impl HeldFront {
+    /// `http://127.0.0.1:<port>/home.git`.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+/// One receive-pack request held at a [`HeldFront`], with its client's
+/// connection.
+pub struct HeldPush {
+    _private: (),
+}
+
+#[allow(
+    clippy::unused_self,
+    clippy::needless_pass_by_ref_mut,
+    clippy::needless_pass_by_value,
+    reason = "slice S10's re-cut froze the interface; the slice writes the bodies"
+)]
+impl HeldPush {
+    /// The request sent to the home and its answer read, held for the
+    /// client; a second call does nothing.
+    ///
+    /// # Errors
+    ///
+    /// The home could not be run.
+    pub fn apply(&mut self) -> io::Result<()> {
+        todo!()
+    }
+
+    /// The client's connection closed now: the client ends, its reply
+    /// lost. A request not yet applied still applies at
+    /// [`HeldPush::apply`], its answer then dropped.
+    pub fn lose(&mut self) {
+        todo!()
+    }
+
+    /// Applied if not yet, the answer written to the client (none after
+    /// [`HeldPush::lose`]), and the connection closed.
+    ///
+    /// # Errors
+    ///
+    /// The home could not be run, or the answer could not be written.
+    pub fn deliver(self) -> io::Result<()> {
+        todo!()
+    }
+}
+
+#[allow(
+    unused_variables,
+    clippy::unused_self,
+    reason = "slice S10's re-cut froze the interface; the slice writes the bodies"
+)]
+impl TestHome {
+    /// A [`HeldFront`] over this home, without a login: `on_push` is handed
+    /// each receive-pack request that reaches it, in arrival order, on the
+    /// front's own thread.
+    ///
+    /// # Errors
+    ///
+    /// The listener could not be bound.
+    pub fn held_front(
+        &self,
+        on_push: impl Fn(HeldPush) + Send + Sync + 'static,
+    ) -> io::Result<HeldFront> {
+        todo!()
+    }
 }
 
 #[cfg(test)]
