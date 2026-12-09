@@ -3471,3 +3471,14 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   `agentfs-home-*`, and a found Secret's logins are checked against the server (`ensure` compares hashes with a
   salt, so it would need a check by password); (c) the server records which create's logins it holds, and
   `ensure` refuses a revoke-and-replace once a Secret names them. (b) widens what every node reads.
+
+## 2026-12-09, milestone 2 closing round 2, item 4: the brief's fact count
+
+- **What the brief says:** docs/library/transport.md names 15 of the design's 23 git facts; F6, F9, F13, F16, D5 and
+  D6 are unnamed, and "F7 only in agentfs-os".
+- **Where it is wrong:** the design's table (8f793d9, the removed page's fact list) has 24 rows (transport.md named 16), and F14 was also
+  unnamed by its id (transport.md said only "its fsck list"). The `F7` in `crates/agentfs-os/src/shared_fs.rs` is
+  not the design's F7 ("only `pre-receive` sees every command"): it is an older decision's label, a reference to
+  no page; left as it is (not a docs file of this item).
+- **Done:** F6, F7, F13, D5 and D6 are tests in `crates/agentfs-transport/tests/home/facts.rs`; F9, F14 and F16
+  are named in transport.md with the tests that check them where they run (CI scripts, `agentfs-csi`).

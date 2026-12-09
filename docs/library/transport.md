@@ -175,8 +175,9 @@ gives every rule.
 ## Facts of git it rests on
 
 A home's lease and the mirrors rest on what the `git` program does, each a
-test on the real `git` (`tests/home/facts.rs`; F8 and D7 in `program`'s own tests),
-whose mutation is its own negation:
+test on the real `git` (`tests/home/facts.rs`; F8 and D7 in `program`'s own
+tests), whose mutation is its own negation. The chart's git server rests on
+F6, F7, F13 and D5, and the kept repository on D6:
 
 | | What git does |
 |---|---|
@@ -185,19 +186,41 @@ whose mutation is its own negation:
 | F3 | A ref pushed at the value the server holds sends no command: no hook and no lock sees it. So every home write moves `line`: an unchanged ref proves nothing |
 | F4 | A lease (`--force-with-lease`) is a force: a leased non-fast-forward lands |
 | F5 | A plain refspec in an `--atomic` push: the client refuses a non-fast-forward and sends nothing; the server compares and swaps from the advertised value |
+| F6 | `receive.denyDeletes` and `receive.denyNonFastForwards` guard only `refs/heads/`: a volume's refs are rewound and deleted all the same, so the chart's git server's `pre-receive` refuses deletions |
+| F7 | Only `pre-receive` sees every command of a push, in one run; `update` runs once a ref |
 | F8 | `http.followRedirects=false` stops a redirect before a request reaches the target; a credential helper scoped to a URL is never asked for another |
 | F10 | A push whose reply the client lost can land later; the same commit sent again at the same lease lands exactly once, in either order |
 | F11 | A commit whose one parent is a `line` value fetched at depth 1 can be pushed, leased, from the shallow repository |
 | F12 | A save sent create-or-forward is forwarded by each later write; sent create-only, it refuses the next write whole |
+| F13 | `receive.maxInputSize` bounds a whole push, not each object; a repository without it takes the same push |
 | F15 | A ref lock a killed receive-pack left refuses every later write (`File exists`), unlike a lost swap (`but expected`); once removed, the same push lands |
 | D1 | A push held in `pre-receive` loses to one that lands meanwhile |
 | D3 | A repository that fetched a ref fetches only the difference next |
+| D5 | The login an HTTP front passes to `git http-backend` as `REMOTE_USER` reaches `pre-receive` |
+| D6 | receive-pack's automatic maintenance may prune an old `line` commit once nothing names it; `git gc` in a repository with alternates packs only its own objects, so the kept repository runs no automatic maintenance |
 | D7 | A get-only `credential-store` helper answers its URL, refuses another, and survives a `reject` |
 | E1 | A `pre-receive` hook reads the pushed objects with `git cat-file` while they are in quarantine |
 | E2 | git accepts `core.fsync=objects,reference` |
 | E3 | git's text marks each refusal (`(stale info)`, `(non-fast-forward)`, `(atomic push failed)`, a hook's message, `File exists`, `but expected`); `label_of` names an alarm from it, never a verdict |
 
-The chart's git server's own facts are `agentfs-csi`'s tests: its fsck list lands a tree history's names and refuses `.git` (`tests/server_git.rs`), and its reflog names the login of each update, which a rotation's finish reads (`server_admin`). Not checked: GitHub's and GitLab's `atomic`.
+The facts outside `git` alone are tested where they run. F9 is
+Kubernetes': it keys attachments by `driver^volumeHandle`, and
+force-detaches only a node unhealthy at that instant or tainted out of
+service. `ci/e2e-csi-home.sh` step b sees a drained pod's replacement
+wait on the attach step while the volume is attached to the old node, and
+`ci/e2e-csi-node-death.sh` step b sees the pod start on another node once
+its dead node is tainted `node.kubernetes.io/out-of-service`. F13's other
+half, a bound set on one nginx location only, is `ci/e2e-chart-server.sh`
+step l: the writers' location takes a push larger than the inbox's bound.
+The chart's git server's own facts are `agentfs-csi`'s tests. F14: its
+fsck list lands a tree history's names and refuses `.git`
+(`tests/server_git.rs`, `tree_history_names_land`). F16: `git
+http-backend` names `REMOTE_USER` as the committer of each ref update, so
+with `core.logAllRefUpdates=always` the reflog says which login moved
+`line`; a rotation's finish reads it (`server_admin`'s
+`rotation_finishes_only_on_the_new_generation`, which writes the reflog
+with each login as committer, and `ci/e2e-chart-server.sh` step l, through
+the chart's nginx). Not checked: GitHub's and GitLab's `atomic`.
 
 ## What this layer does not do
 

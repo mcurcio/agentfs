@@ -8,7 +8,8 @@ with two logins of its own, a writer and a producer, in the Secret
 with `serverMirror: "true"` gets the same for each claim's mirror. This page
 covers what an operator does by hand: reading what the server holds,
 attaching or removing a kept volume, logins, saves left under `fenced/` and
-`diverged/`, the disk, the certificate, and another install.
+`diverged/`, the disk, the server down or its claim lost, the certificate,
+and another install.
 
 Every server command runs in the server pod's `admin` container:
 
@@ -212,6 +213,63 @@ kubectl -n agentfs-csi exec agentfs-git-server-0 -c admin -- du -s /srv/git/repo
 Grow the claim where its StorageClass allows expansion, or remove kept
 volumes no longer wanted (above). A producer's push is bounded by
 `server.producerMaxBytes`.
+
+## The server down or its claim lost
+
+The server runs one replica, with no standby: while it is down, every
+volume homed on it waits for it
+([csi](../csi.md#15-remote-backed-volumes), "Where the home runs").
+
+**What waits.** A pod already serving keeps reading and writing, and its
+node records every change in the volume's cache. Each write to the home
+fails and is tried again (`tree HomeUnreachable`, `tree HomeRetry` in the
+node plugin's log), and `AgentfsHomeUnsettled` fires after 15 minutes. A
+pod that leaves its node stays `Terminating` until the home takes its
+release, so a drain of that node waits; a pod that starts waits in
+`ContainerCreating` (NodePublish `UNAVAILABLE`); CreateVolume answers
+`Unavailable` and the provisioner tries again. All of it goes on by itself
+once the server serves again
+([stuck-pushes](stuck-pushes.md#homes)). Keep a node whose cache is
+leaving Ready meanwhile: a node unready for six minutes is detached by
+force, and its tail lands later only as saves under `fenced/`
+([stuck-pushes](stuck-pushes.md#the-phase-record)).
+
+**Bring it back.** Find why the pod does not serve:
+
+```sh
+kubectl -n agentfs-csi get pod agentfs-git-server-0 -o wide
+kubectl -n agentfs-csi describe pod agentfs-git-server-0     # events: scheduling, attach, mount
+kubectl -n agentfs-csi get pvc repos-agentfs-git-server-0
+kubectl -n agentfs-csi logs agentfs-git-server-0 -c setup
+kubectl -n agentfs-csi logs agentfs-git-server-0 -c git-server
+```
+
+- **Its node is lost.** A StatefulSet starts no new pod while the old one
+  may still run. Once the node is known to be down for good, taint it
+  `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute`, or delete
+  the Node object: Kubernetes then removes the pod, detaches its claim and
+  starts it on another node. On node-local storage the claim cannot
+  follow, and the volumes wait until the node returns (which is why the
+  server needs network storage, [helm](../helm.md#the-git-server)).
+- **A push cut short** by the stop leaves a ref lock; the `setup` container
+  removes every one at the pod's start. One left while the pod runs is
+  [A stale ref lock on a home](stuck-pushes.md#a-stale-ref-lock-on-a-home).
+
+**The claim lost.** The claim `repos-agentfs-git-server-0` holds every
+repository the server serves, with the hashes of the volumes' logins and
+the reflogs. If it is lost, restore it from your storage's backup or
+snapshot under the same name before the pod starts: the server keeps
+nothing elsewhere, and `helm uninstall` keeps the claim but does not
+back it up. A volume's whole history up to its last landed write is then
+on the home again; what pods wrote after the copy was taken is only in
+their nodes' caches. Each node keeps the caches of the volumes it served,
+`/var/lib/agentfs-csi/node/caches/<id>/state/history.git`, each with the
+volume's whole history up to its last write there: never remove them
+while a home is being restored. agentfs has no procedure that rebuilds a
+home from a cache: read what a cache holds and a home lacks with git, as
+in [Force a stuck leaving to end, and accept the
+loss](stuck-pushes.md#force-a-stuck-leaving-to-end-and-accept-the-loss),
+step 5.
 
 ## Rotating the certificate
 

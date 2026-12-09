@@ -1,7 +1,8 @@
 //! The facts of git a home's lease rests on, each checked on the real
 //! `git` program (docs/library/transport.md). Each test's mutation is its own negation:
 //! asserting the opposite turns it red. D7 is `program::tests`', where the
-//! program's own credential helper is in reach.
+//! program's own credential helper is in reach; F9 (Kubernetes'), F14 and
+//! F16 (the chart's git server's) are named in docs/library/transport.md.
 
 use std::path::Path;
 use std::process::Output;
@@ -47,34 +48,64 @@ fn push_from(dir: &Path, args: &[&str]) -> Output {
 
 /// A commit in the repository at `dir`, its one file `text`.
 fn commit(dir: &Path, parents: &[&str], text: &str) -> String {
+    commit_files(dir, parents, &[("file", text)], text)
+}
+
+/// The output of `git args` in `dir` with `input` on its standard input.
+fn piped(dir: &Path, args: &[&str], input: &str) -> String {
     let mut child = git_command(dir)
-        .args(["hash-object", "-w", "--stdin"])
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::io::Write::write_all(child.stdin.as_mut().unwrap(), text.as_bytes()).unwrap();
-    let blob = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
-    let mut child = git_command(dir)
-        .arg("mktree")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(
-        child.stdin.as_mut().unwrap(),
-        format!("100644 blob {}\tfile\n", blob.trim()).as_bytes(),
-    )
-    .unwrap();
-    let tree = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
-    let mut args = vec!["commit-tree".to_owned(), tree.trim().to_owned()];
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A commit in the repository at `dir` whose files are `files` (name,
+/// text), after `parents`, its message `message`.
+fn commit_files(dir: &Path, parents: &[&str], files: &[(&str, &str)], message: &str) -> String {
+    let mut tree = String::new();
+    for (name, text) in files {
+        let blob = piped(dir, &["hash-object", "-w", "--stdin"], text);
+        tree.push_str(&format!("100644 blob {blob}\t{name}\n"));
+    }
+    let tree = piped(dir, &["mktree"], &tree);
+    let mut args = vec!["commit-tree".to_owned(), tree];
     for parent in parents {
         args.push("-p".into());
         args.push((*parent).to_owned());
     }
-    args.extend(["-m".to_owned(), text.to_owned()]);
+    args.extend(["-m".to_owned(), message.to_owned()]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     git(dir, &args).unwrap()
+}
+
+/// `len` characters that do not compress much: a fixed pseudo-random
+/// sequence from `seed`, six bits a character.
+fn noise(seed: u64, len: usize) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut x = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            char::from(CHARS[usize::try_from(x >> 58).unwrap()])
+        })
+        .collect()
+}
+
+/// A hook `name` of `body` (POSIX shell) in `home`.
+fn hook(home: &TestHome, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.path().join("hooks").join(name);
+    std::fs::create_dir_all(home.path().join("hooks")).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// What git said, both streams.
@@ -227,6 +258,83 @@ fn f5_a_plain_non_fast_forward_sends_nothing() {
     assert_eq!(at(&home, LINE), Some(a));
 }
 
+/// F6: `receive.deny*` cover only `refs/heads/`: with `denyDeletes` and
+/// `denyNonFastForwards` set, a branch's rewind and deletion are refused,
+/// and a volume's `line` is rewound and deleted all the same. So the chart's
+/// git server's own `pre-receive` refuses a volume's deletions.
+#[test]
+fn f6_receive_deny_covers_only_branches() {
+    let home = TestHome::new().unwrap();
+    let client = Client::new();
+    let a = started(&home, &client);
+    let branch = "refs/heads/main";
+    let out = client.push(&[&home.url(), &format!("{a}:{branch}")]);
+    assert!(out.status.success(), "{}", said(&out));
+    git(home.path(), &["config", "receive.denyDeletes", "true"]).unwrap();
+    git(
+        home.path(),
+        &["config", "receive.denyNonFastForwards", "true"],
+    )
+    .unwrap();
+    let unrelated = client.commit(&[], "unrelated");
+    for name in [branch, LINE] {
+        let rewound = client.push(&["--force", &home.url(), &format!("{unrelated}:{name}")]);
+        let deleted = client.push(&[&home.url(), &format!(":{name}")]);
+        let guarded = name == branch;
+        assert_eq!(
+            rewound.status.success(),
+            !guarded,
+            "{name}: {}",
+            said(&rewound)
+        );
+        assert_eq!(
+            deleted.status.success(),
+            !guarded,
+            "{name}: {}",
+            said(&deleted)
+        );
+    }
+    assert_eq!(at(&home, branch), Some(a));
+    assert_eq!(at(&home, LINE), None);
+}
+
+/// F7: only `pre-receive` sees every command of a push: it runs once with
+/// all of them, while `update` runs once a ref, each run seeing one.
+#[test]
+fn f7_only_pre_receive_sees_every_command() {
+    let home = TestHome::new().unwrap();
+    let client = Client::new();
+    let a = started(&home, &client);
+    let b = client.commit(&[&a], "b");
+    let (whole, each) = (home.path().join("whole"), home.path().join("each"));
+    home.pre_receive(&format!(
+        "{{ echo run; cat; }} >> '{}'\nexit 0\n",
+        whole.display()
+    ))
+    .unwrap();
+    hook(
+        &home,
+        "update",
+        &format!("echo \"run $1\" >> '{}'\nexit 0\n", each.display()),
+    );
+    let out = client.push(&[
+        "--atomic",
+        &home.url(),
+        &format!("{b}:{LINE}"),
+        &format!("{b}:{ROOT}"),
+    ]);
+    assert!(out.status.success(), "{}", said(&out));
+    let whole = std::fs::read_to_string(whole).unwrap();
+    let runs = |text: &str| text.lines().filter(|l| l.starts_with("run")).count();
+    assert_eq!(runs(&whole), 1, "{whole}");
+    assert!(whole.contains(LINE) && whole.contains(ROOT), "{whole}");
+    let each = std::fs::read_to_string(each).unwrap();
+    assert_eq!(runs(&each), 2, "{each}");
+    for run in each.lines() {
+        assert_eq!(run.split(' ').count(), 2, "one ref a run: {each}");
+    }
+}
+
 /// F10: a push whose reply the client lost lands; the same commit sent
 /// again at the same lease lands it exactly once, in either order: after
 /// it (up to date), or before it while it waits in `pre-receive` (it is
@@ -333,6 +441,41 @@ fn f12_a_forwarded_save_converges_a_create_only_one_refuses() {
     assert_eq!(at(&home, LINE), Some(s2));
 }
 
+/// F13: `receive.maxInputSize` bounds a whole push, not each object: a
+/// push of four blobs, each far under the bound, is refused together, and
+/// a repository without the setting takes the same push.
+#[test]
+fn f13_max_input_size_bounds_the_whole_push() {
+    let bounded = TestHome::new().unwrap();
+    let unbounded = TestHome::new().unwrap();
+    let client = Client::new();
+    let a = started(&bounded, &client);
+    git(bounded.path(), &["config", "receive.maxInputSize", "8000"]).unwrap();
+    let small = client.commit(&[&a], &noise(0, 2000));
+    let out = client.push(&[&bounded.url(), &format!("{small}:{LINE}")]);
+    assert!(
+        out.status.success(),
+        "one blob under the bound: {}",
+        said(&out)
+    );
+    let texts: Vec<String> = (1..=4).map(|n| noise(n, 3000)).collect();
+    let files: Vec<(&str, &str)> = ["1", "2", "3", "4"]
+        .into_iter()
+        .zip(texts.iter().map(String::as_str))
+        .collect();
+    let many = commit_files(&client.path(), &[&small], &files, "many");
+    let out = client.push(&[&bounded.url(), &format!("{many}:{LINE}")]);
+    assert!(!out.status.success());
+    assert!(
+        said(&out).contains("maximum allowed size"),
+        "{}",
+        said(&out)
+    );
+    assert_eq!(at(&bounded, LINE), Some(small));
+    let out = client.push(&[&unbounded.url(), &format!("{many}:{LINE}")]);
+    assert!(out.status.success(), "{}", said(&out));
+}
+
 /// F15: a ref lock a killed receive-pack left refuses every write with
 /// `File exists`, unlike a lost swap's `but expected`; once removed, the
 /// same push lands.
@@ -426,6 +569,80 @@ fn d3_a_kept_repository_fetches_only_the_difference() {
     push(&client.commit(&[&tip], "next"));
     let second = fetch();
     assert_eq!(second, 3, "a commit, its tree and its blob");
+}
+
+/// D5: the login an HTTP front passes to `git http-backend` as
+/// `REMOTE_USER` reaches `pre-receive`, which judges the push by it.
+#[test]
+fn d5_remote_user_reaches_pre_receive() {
+    let home = TestHome::new().unwrap();
+    let client = Client::new();
+    let a = started(&home, &client);
+    let b = client.commit(&[&a], "b");
+    let seen = home.path().join("user");
+    home.pre_receive(&format!(
+        "echo \"$REMOTE_USER\" > '{}'\nexit 0\n",
+        seen.display()
+    ))
+    .unwrap();
+    let front = home.http(Some(("writer-1", "s3cret"))).unwrap();
+    let url = front
+        .url()
+        .replacen("http://", "http://writer-1:s3cret@", 1);
+    let out = client.push(&[&url, &format!("{b}:{LINE}")]);
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(std::fs::read_to_string(seen).unwrap().trim(), "writer-1");
+}
+
+/// D6: receive-pack's automatic maintenance may prune an old `line`
+/// commit once nothing names it; `git gc` in a repository with alternates
+/// packs only its own objects. So the kept repository runs no automatic
+/// maintenance (`program`'s settings) and borrows the state area's objects.
+#[test]
+fn d6_maintenance_prunes_an_old_line_and_gc_keeps_to_local_objects() {
+    let home = TestHome::new().unwrap();
+    let client = Client::new();
+    // Maintenance after each push, which packs once two pushes are kept
+    // as packs, and prunes at once what nothing names.
+    for (key, value) in [
+        ("receive.autogc", "true"),
+        ("gc.auto", "6700"),
+        ("receive.unpackLimit", "1"),
+        ("gc.autoPackLimit", "1"),
+        ("gc.autoDetach", "false"),
+        ("maintenance.autoDetach", "false"),
+        ("gc.pruneExpire", "now"),
+        ("gc.reflogExpire", "now"),
+        ("gc.reflogExpireUnreachable", "now"),
+    ] {
+        git(home.path(), &["config", key, value]).unwrap();
+    }
+    let a = started(&home, &client);
+    git(home.path(), &["update-ref", "-d", ROOT]).unwrap();
+    let unrelated = client.commit(&[], "unrelated");
+    let out = client.push(&[
+        &format!("--force-with-lease={LINE}:{a}"),
+        &home.url(),
+        &format!("{unrelated}:{LINE}"),
+    ]);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        git(home.path(), &["cat-file", "-e", &a]).is_err(),
+        "a is pruned"
+    );
+
+    let kept = Client::new();
+    std::fs::write(
+        kept.path().join("objects/info/alternates"),
+        format!("{}\n", client.path().join("objects").display()),
+    )
+    .unwrap();
+    let own = kept.commit(&[&unrelated], "own");
+    git(&kept.path(), &["update-ref", "refs/own", &own]).unwrap();
+    git(&kept.path(), &["gc", "--quiet", "--prune=now"]).unwrap();
+    std::fs::remove_file(kept.path().join("objects/info/alternates")).unwrap();
+    assert!(git(&kept.path(), &["cat-file", "-e", &own]).is_ok());
+    assert!(git(&kept.path(), &["cat-file", "-e", &unrelated]).is_err());
 }
 
 /// E1: a `pre-receive` hook reads the pushed objects with `git cat-file`
