@@ -16,9 +16,10 @@ const N1: NodeId = NodeId(1);
 const N2: NodeId = NodeId(2);
 
 /// The random runs' regression seeds, and the sweep's last seed. Measured
-/// at seeds 1..=200 on 2026-12-09, after a plugin restart became a restart
-/// of the host: every seed reaches a leaving cache, and only 3, 9, 22, 27
-/// and 25 more reach a fenced one, so 22 joins for the floor's third.
+/// at seeds 1..=200 on 2026-12-09, once a fenced save saved only what the
+/// home lacks (every seed drew the same steps as before it): 194 seeds
+/// reach a leaving cache, and only 3, 9, 22, 27 and 25 more reach a fenced
+/// one, so 22 joins for the floor's third.
 const REGRESSION: &[u64] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 17, 22];
 const SWEEP: u64 = 200;
 /// Steps of one random run before its fair finish.
@@ -162,6 +163,41 @@ fn a_forced_detach_and_a_return() {
     assert_eq!(w.phase_name(N0), "removing");
     steps(&mut w, &[Action::Unpublish(N0)]);
     write(&mut w, N1);
+    finish(&mut w);
+}
+
+/// A fenced cache saves only what the home lacks: nothing while the line
+/// reaches its tip, its tip once it records past the line.
+#[test]
+fn a_fenced_cache_saves_only_what_the_home_lacks() {
+    let mut w = world();
+    serve(&mut w, N0);
+    write(&mut w, N0);
+    steps(&mut w, &[Action::Die(N0), Action::ForcedDetach(N0)]);
+    serve(&mut w, N1);
+    steps(&mut w, &[Action::Return(N0), Action::Attempt(N0)]);
+    assert_eq!(w.phase_name(N0), "fenced");
+    steps(&mut w, &[Action::Attempt(N0)]);
+    assert_eq!(w.phase_name(N0), "fenced");
+    assert!(
+        !has_ref(&w, "refs/v/fenced/pod-1/root"),
+        "the line reaches the cache's tip, yet it was saved: {:?}",
+        w.home_refs()
+    );
+    // A record past the line is what the home lacks: it is saved.
+    steps(
+        &mut w,
+        &[Action::Record(N0), Action::Build(N0), Action::Attempt(N0)],
+    );
+    assert!(
+        has_ref(&w, "refs/v/fenced/pod-1/root"),
+        "{:?}",
+        w.home_refs()
+    );
+    // The view closes and the cache saves again before it settles.
+    steps(&mut w, &[Action::Unpublish(N0)]);
+    host(&mut w, N0);
+    assert_eq!(w.phase_name(N0), "removing");
     finish(&mut w);
 }
 

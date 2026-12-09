@@ -684,9 +684,6 @@ seeds = 64
 find = '''
             } else {
                 let due = self.groups.bytes_due(o.tree, g, bytes.len());
-                if due.is_some() {
-                    self.trace_call(out_of_scope("point-after"));
-                }
                 self.point_if(due);
             }
         }
@@ -1109,3 +1106,12 @@ find = '''
 replace = '''
             Action::PluginRestart(_) => {}
             Action::Crash(n) => {'''
+
+[[bug]]
+id = "home_save_fenced_what_the_home_holds"
+rule = "H4"
+seeds = 64
+find = '''
+            && !self.line_reaches(n, &tip)'''
+replace = '''
+            && (true || !self.line_reaches(n, &tip))'''

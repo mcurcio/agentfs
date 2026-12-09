@@ -1226,9 +1226,28 @@ impl HomeWorld {
             == 0
     }
 
-    /// Saves under `fenced/<hold>/` what the home lacks.
+    /// Whether the home's `line`, fetched into `n`'s cache, reaches `tip`.
+    fn line_reaches(&self, n: NodeId, tip: &str) -> bool {
+        let Some(seen) = self.home_line() else {
+            return false;
+        };
+        self.fetch(n);
+        let dir = &self.node(n).dir;
+        try_git(
+            dir,
+            &["merge-base", "--is-ancestor", tip, &seen.value],
+            None,
+        )
+        .code
+            == 0
+    }
+
+    /// Saves under `fenced/<hold>/` what the home lacks: the cache's tip,
+    /// unless the home's `line` reaches it.
     fn save_fenced(&mut self, n: NodeId, hold: &str, view_open: bool) {
-        if let Some(tip) = self.node(n).tip.clone() {
+        if let Some(tip) = self.node(n).tip.clone()
+            && !self.line_reaches(n, &tip)
+        {
             let args = vec![
                 "push".to_string(),
                 "-q".to_string(),
