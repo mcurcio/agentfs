@@ -3414,3 +3414,42 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
     agreeing with no record, its real Publish at the model's first Attempt) are now on the page.
   - S10 also owns `crates/agentfs-test-home/src/lib.rs`. The changed `scope` and `step` and the `HeldFront`/`HeldPush`
     skeletons are committed as interface code with the page; `wip/s10` must take them over its working tree's edits.
+
+## 2026-12-09, PR 54, S10 (after the re-cut): the regression seeds disagree past the first restart
+
+- **The spec** (remote-backed-rework.md §13, S10, re-cut): done when `home_regression_seeds_replay` replays every
+  regression seed "with no disagreement until its end or a power cut that lost records"; PluginRestart and Crash "drop
+  the host and open it again on the same root"; a push the model does not count as a flight "is delivered at once".
+- **The probe** (`wip/s10` at this entry, on 782a2a4): the held front, `lost()`, `scope(action, after)` and
+  `step(action, after)` are built; the six scenarios replay green; seeds 5 and 10 replay green (5 ends at its lossy cut,
+  step 32). The two re-cut fixes hold (no Lose or PowerCut failure remains). Two replay gaps were fixed in the replay:
+  the patch queue now runs at `RunPatches` (it was answered without running, so a stage never carried a patch and the
+  model's `diverged/root/*` was missing, seed 2 step 29), and the producer's patch is a real one (a ten-digit
+  `inbox/<n>`, its file under history's `files/<aa>/<bb>/` layout). Ten seeds still disagree, in four classes:
+  1. **A restart's confirm dropped by a phase change: the host errors.** Seeds 2 (step 45), 7 (34), 9 (46): a host
+     reopened on a `Serving` record queues `Confirm`; an Unpublish before its answer moves it to `Leaving` (the kind
+     change clears the queue and the answer's epoch is stale), so `landed` is never set and the next `Release` hits
+     `refuse` ("the phase machine refused Failed(Refused) in Leaving: a bug in the host"). The model keeps
+     `host.confirm` across the phase change. Reached by Crash as well as PluginRestart (seeds 7 and 9 fail the same
+     way with PluginRestart made a no-op).
+  2. **The model's view is open before a restarted host confirms.** Seeds 1 (step 45), 4 (70): after a Crash with the
+     home down, the model enables Record (`view_open` is any `Serving`); the real host opens no view until its confirm
+     reaches the home, so there is nothing to record in.
+  3. **PluginRestart: the model's host keeps running, the spec's replay restarts it.** Seeds 6 (42), 8 (57), 13 (12):
+     the model's PluginRestart is a no-op (no confirm), so its next Attempt stages; the reopened real host must
+     confirm first, and a record built across the restart is not staged at that Attempt. Seeds 8 and 13 replay past
+     these steps when PluginRestart is made a no-op; seed 6 does not (a Crash then a Return precede it).
+  4. **The real side runs ahead of the model's step granularity.** Seed 3 (65): an overtaken serving host goes to
+     `Fenced` in the step where the model only sends its stage (the model judges at a later Attempt). Seed 17 (69): a
+     fenced save the model has not made yet is pushed by the worker and, not counted as a flight, "delivered at once",
+     so the home holds `fenced/pod-2/root` before the model does (seed 17 replays green with PluginRestart a no-op;
+     seed 3 does not).
+- **Why it stops S10:** classes 1 and 2 are differences between the model's rules and `agentfs-service`/`agentfs-volume`
+  (one is a host error), class 3 is the page against the model (`PluginRestart`), and class 4 is the page's arrival
+  rule against the model's step granularity. None is in S10's files; changing the model's rules needs the ledger and
+  the full sweep, changing the host is another slice's.
+- **Options for the coordinator:** (a) fix class 1 in the host (keep a pending confirm across a phase change, or set
+  `landed` before Unpublish is taken) and decide class 2 (the model's `view_open` waits for the confirm, or the host
+  opens the view before it); (b) make the replay's PluginRestart a no-op, as the model's comment says ("The host keeps
+  running"), and re-cut the page; (c) hold every push the model does not yet show until the step that shows it, rather
+  than delivering it at once; (d) scope the done condition to each seed's first restart (a weaker per-seed rule).

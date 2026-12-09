@@ -329,7 +329,14 @@ pub(crate) enum Serve {
     Backend { root: PathBuf, login: Option<Login> },
     /// A redirect to the same path under `to`.
     Redirect { to: String },
+    /// `git http-backend` over the repositories under `root`, without a
+    /// login, each receive-pack request with a pack handed to `on_push`
+    /// unsent ([`HeldFront`]).
+    Held { root: PathBuf, on_push: OnPush },
 }
+
+/// What a [`HeldFront`] hands each push it holds to.
+pub(crate) type OnPush = Arc<dyn Fn(HeldPush) + Send + Sync>;
 
 /// What a front saw.
 #[derive(Default)]
@@ -455,15 +462,53 @@ impl Request {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
     }
+
+    /// A receive-pack request that carries commands: not the push's
+    /// advertisement, nor the lone flush packet git sends to probe before
+    /// a large pack.
+    fn is_pack_push(&self) -> bool {
+        let path = self
+            .target
+            .split_once('?')
+            .map_or(self.target.as_str(), |(p, _)| p);
+        self.method == "POST" && path.ends_with("/git-receive-pack") && self.body != b"0000"
+    }
 }
 
 /// One connection's one request answered; the connection is closed after.
+/// A push a [`HeldFront`] holds is handed on with its connection instead.
 fn answer(stream: TcpStream, serve: &Serve, seen: &Mutex<Seen>) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
-    answer_on(&mut reader, serve, seen)?;
+    if let Serve::Held { root, on_push } = serve {
+        let Some(request) = read_request(&mut reader)? else {
+            return Ok(());
+        };
+        saw(seen, &request);
+        if request.is_pack_push() {
+            on_push(HeldPush {
+                request,
+                stream: Some(reader.into_inner()),
+                root: root.clone(),
+                answer: None,
+            });
+            return Ok(());
+        }
+        respond(&request, serve, reader.get_mut())?;
+    } else {
+        answer_on(&mut reader, serve, seen)?;
+    }
     let out = reader.get_mut();
     out.flush()?;
     out.shutdown(Shutdown::Both)
+}
+
+/// `request` counted, and its login kept.
+fn saw(seen: &Mutex<Seen>, request: &Request) {
+    let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    seen.requests += 1;
+    if let Some(auth) = request.header("authorization") {
+        seen.logins.push(auth.to_owned());
+    }
 }
 
 /// One request read from `reader` and answered on its stream.
@@ -475,14 +520,12 @@ pub(crate) fn answer_on<S: Read + Write>(
     let Some(request) = read_request(reader)? else {
         return Ok(());
     };
-    {
-        let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.requests += 1;
-        if let Some(auth) = request.header("authorization") {
-            seen.logins.push(auth.to_owned());
-        }
-    }
-    let out = reader.get_mut();
+    saw(seen, &request);
+    respond(&request, serve, reader.get_mut())
+}
+
+/// `request` answered on `out` as `serve` says.
+fn respond(request: &Request, serve: &Serve, out: &mut impl Write) -> io::Result<()> {
     match serve {
         Serve::Redirect { to } => {
             let location = format!("{to}{}", request.target);
@@ -503,9 +546,10 @@ pub(crate) fn answer_on<S: Read + Write>(
                 )?;
             } else {
                 let user = login.as_ref().map_or("anonymous", |l| l.user.as_str());
-                backend(&request, root, user, out)?;
+                backend(request, root, user, out)?;
             }
         }
+        Serve::Held { root, .. } => backend(request, root, "anonymous", out)?,
     }
     out.flush()
 }
@@ -689,33 +733,30 @@ fn base64(bytes: &[u8]) -> String {
 /// flush packet (git's probe before a large pack) are served at once, as
 /// [`TestHome::http`] serves them. Dropped, the front stops as an
 /// [`HttpHome`] does.
-///
-/// The interface is frozen by slice S10's re-cut
-/// (docs/target-architecture/future/remote-backed-rework.md, "S10"); the
-/// slice writes the bodies.
 pub struct HeldFront {
-    url: String,
+    front: HttpHome,
 }
 
 impl HeldFront {
     /// `http://127.0.0.1:<port>/home.git`.
     pub fn url(&self) -> &str {
-        &self.url
+        self.front.url()
     }
 }
 
 /// One receive-pack request held at a [`HeldFront`], with its client's
-/// connection.
+/// connection. Dropped, its connection closes and the request is never
+/// sent.
 pub struct HeldPush {
-    _private: (),
+    request: Request,
+    /// The client's connection; none once lost or delivered.
+    stream: Option<TcpStream>,
+    /// The repositories `git http-backend` serves.
+    root: PathBuf,
+    /// The home's answer, once applied.
+    answer: Option<Vec<u8>>,
 }
 
-#[allow(
-    clippy::unused_self,
-    clippy::needless_pass_by_ref_mut,
-    clippy::needless_pass_by_value,
-    reason = "slice S10's re-cut froze the interface; the slice writes the bodies"
-)]
 impl HeldPush {
     /// The request sent to the home and its answer read, held for the
     /// client; a second call does nothing.
@@ -724,14 +765,21 @@ impl HeldPush {
     ///
     /// The home could not be run.
     pub fn apply(&mut self) -> io::Result<()> {
-        todo!()
+        if self.answer.is_none() {
+            let mut answer = Vec::new();
+            backend(&self.request, &self.root, "anonymous", &mut answer)?;
+            self.answer = Some(answer);
+        }
+        Ok(())
     }
 
     /// The client's connection closed now: the client ends, its reply
     /// lost. A request not yet applied still applies at
     /// [`HeldPush::apply`], its answer then dropped.
     pub fn lose(&mut self) {
-        todo!()
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     /// Applied if not yet, the answer written to the client (none after
@@ -740,16 +788,17 @@ impl HeldPush {
     /// # Errors
     ///
     /// The home could not be run, or the answer could not be written.
-    pub fn deliver(self) -> io::Result<()> {
-        todo!()
+    pub fn deliver(mut self) -> io::Result<()> {
+        self.apply()?;
+        if let (Some(mut stream), Some(answer)) = (self.stream.take(), self.answer.as_ref()) {
+            stream.write_all(answer)?;
+            stream.flush()?;
+            stream.shutdown(Shutdown::Both)?;
+        }
+        Ok(())
     }
 }
 
-#[allow(
-    unused_variables,
-    clippy::unused_self,
-    reason = "slice S10's re-cut froze the interface; the slice writes the bodies"
-)]
 impl TestHome {
     /// A [`HeldFront`] over this home, without a login: `on_push` is handed
     /// each receive-pack request that reaches it, in arrival order, on the
@@ -762,7 +811,11 @@ impl TestHome {
         &self,
         on_push: impl Fn(HeldPush) + Send + Sync + 'static,
     ) -> io::Result<HeldFront> {
-        todo!()
+        let front = HttpHome::serve(Serve::Held {
+            root: self.dir.path().to_path_buf(),
+            on_push: Arc::new(on_push),
+        })?;
+        Ok(HeldFront { front })
     }
 }
 
@@ -788,5 +841,137 @@ mod tests {
         assert_eq!(advertised(&without).as_deref(), Some("false"));
         assert!(home.url().starts_with("file:///"));
         assert!(home.refs().unwrap().is_empty());
+    }
+
+    use std::process::{Child, ExitStatus};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// How long a held front's test waits for an event before it fails.
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// A home behind a held front, its held pushes on a channel, and a
+    /// client repository with one commit.
+    struct Held {
+        home: TestHome,
+        front: HeldFront,
+        pushes: mpsc::Receiver<HeldPush>,
+        client: tempfile::TempDir,
+    }
+
+    fn held() -> Held {
+        let home = TestHome::new().unwrap();
+        let (sent, pushes) = mpsc::channel();
+        let sent = Mutex::new(sent);
+        let front = home
+            .held_front(move |push| {
+                let _ = sent
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(push);
+            })
+            .unwrap();
+        let client = tempfile::tempdir().unwrap();
+        git(client.path(), &["init", "-q"]).unwrap();
+        git(
+            client.path(),
+            &["commit", "-q", "--allow-empty", "-m", "one"],
+        )
+        .unwrap();
+        Held {
+            home,
+            front,
+            pushes,
+            client,
+        }
+    }
+
+    impl Held {
+        /// `git push <front> HEAD:refs/heads/main`, running.
+        fn push(&self) -> Child {
+            git_command(self.client.path())
+                .args(["push", "-q", self.front.url(), "HEAD:refs/heads/main"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+
+        fn held(&self) -> HeldPush {
+            self.pushes
+                .recv_timeout(WAIT)
+                .expect("a push held at the front")
+        }
+
+        fn landed(&self) -> bool {
+            self.home.refs().unwrap().contains_key("refs/heads/main")
+        }
+    }
+
+    /// The client's end, waited on a thread so a client that never ends
+    /// fails the test.
+    fn ended(child: Child) -> ExitStatus {
+        let (sent, got) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = sent.send(child.wait().unwrap());
+        });
+        got.recv_timeout(WAIT).expect("the client ended")
+    }
+
+    #[test]
+    fn held_front_holds_a_push_unsent_until_apply_and_its_answer_until_deliver() {
+        let h = held();
+        let mut client = h.push();
+        let mut push = h.held();
+        assert!(!h.landed(), "a held push is not sent");
+        push.apply().unwrap();
+        assert!(h.landed(), "an applied push lands");
+        assert!(
+            client.try_wait().unwrap().is_none(),
+            "the client waits for its answer"
+        );
+        push.apply().unwrap();
+        push.deliver().unwrap();
+        assert!(ended(client).success());
+    }
+
+    #[test]
+    fn held_front_lose_before_apply_ends_the_client_and_still_applies() {
+        let h = held();
+        let client = h.push();
+        let mut push = h.held();
+        push.lose();
+        assert!(!ended(client).success(), "a lost reply fails the client");
+        assert!(!h.landed());
+        push.apply().unwrap();
+        assert!(h.landed(), "the lost push lands at its apply");
+        push.deliver().unwrap();
+    }
+
+    #[test]
+    fn held_front_lose_after_apply_ends_the_client_with_the_update_landed() {
+        let h = held();
+        let client = h.push();
+        let mut push = h.held();
+        push.apply().unwrap();
+        push.lose();
+        assert!(!ended(client).success());
+        assert!(h.landed());
+    }
+
+    #[test]
+    fn held_front_serves_a_fetch_at_once() {
+        let h = held();
+        let head = git(h.client.path(), &["rev-parse", "HEAD"]).unwrap();
+        git(
+            h.client.path(),
+            &["push", "-q", &h.home.url(), "HEAD:refs/heads/main"],
+        )
+        .unwrap();
+        let listed = git(h.client.path(), &["ls-remote", h.front.url()]).unwrap();
+        assert!(listed.contains(&head), "{listed}");
+        git(h.client.path(), &["fetch", "-q", h.front.url(), "main"]).unwrap();
+        assert!(h.pushes.try_recv().is_err(), "nothing held");
     }
 }

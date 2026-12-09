@@ -274,6 +274,8 @@ pub struct HomeWorld {
     patches: u32,
     deaths: u32,
     crashes: u32,
+    /// Records the last step's PowerCut dropped unbuilt.
+    lost: u32,
     /// Each line value decoded once; a commit never changes.
     lines: RefCell<BTreeMap<String, Line>>,
     /// What the last step did, for the checks.
@@ -284,7 +286,7 @@ pub struct HomeWorld {
     seen: RefCell<Seen>,
 }
 
-fn run(dir: &Path, args: &[String], input: Option<&str>) -> Output {
+fn git_run(dir: &Path, args: &[String], input: Option<&str>) -> Output {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     try_git(dir, &args, input)
 }
@@ -430,6 +432,7 @@ impl HomeWorld {
             patches: 0,
             deaths: 0,
             crashes: 0,
+            lost: 0,
             lines: RefCell::new(BTreeMap::new()),
             last: None,
             ok_unpublish: None,
@@ -523,6 +526,7 @@ impl HomeWorld {
         self.ok_unpublish = None;
         self.removed.clear();
         self.minted_takes.clear();
+        self.lost = 0;
         self.last = Some(action.clone());
         match *action {
             Action::Publish(n) => self.publish(n),
@@ -548,7 +552,9 @@ impl HomeWorld {
                 self.crashes += 1;
                 // Records not built were not yet durable.
                 let node = self.node_mut(n);
+                let lost = node.records - node.built;
                 node.records = node.built;
+                self.lost = lost;
                 self.restart(n);
             }
             Action::Die(n) => {
@@ -582,12 +588,20 @@ impl HomeWorld {
     /// [`check::Violation`]: an invariant a step broke, or
     /// [`check::Invariant::Liveness`] when the schedule ran out first.
     pub fn finish(&mut self) -> Result<(), check::Violation> {
+        self.finish_recorded(&mut |_, _| {})
+    }
+
+    /// [`HomeWorld::finish`], each step handed to `record` after it.
+    fn finish_recorded(
+        &mut self,
+        record: &mut dyn FnMut(&Action, &HomeWorld),
+    ) -> Result<(), check::Violation> {
         if !self.home_up {
-            self.step(&Action::HomeUp)?;
+            self.recorded(&Action::HomeUp, record)?;
         }
         for i in 0..self.nodes.len() {
             if !self.nodes[i].alive {
-                self.step(&Action::Return(NodeId(i as u8)))?;
+                self.recorded(&Action::Return(NodeId(i as u8)), record)?;
             }
         }
         let fair = |a: &Action| match a {
@@ -597,19 +611,89 @@ impl HomeWorld {
             Action::Unpublish(_) => Some(3),
             _ => None,
         };
-        self.drive(fair, |w| {
-            w.kube.attached().is_none() && w.nodes.iter().all(|n| settled(n.phase.as_ref()))
-        })?;
-        self.step(&Action::Publish(NodeId(0)))?;
+        self.drive(
+            fair,
+            |w| w.kube.attached().is_none() && w.nodes.iter().all(|n| settled(n.phase.as_ref())),
+            record,
+        )?;
+        self.recorded(&Action::Publish(NodeId(0)), record)?;
         let serve = |a: &Action| match a {
             Action::Apply(_) => Some(0),
             Action::Attempt(_) => Some(1),
             Action::Build(_) => Some(2),
             _ => None,
         };
-        self.drive(serve, |w| {
-            matches!(w.nodes[0].phase, Some(Phase::Serving { pending: None, .. }))
-        })
+        self.drive(
+            serve,
+            |w| matches!(w.nodes[0].phase, Some(Phase::Serving { pending: None, .. })),
+            record,
+        )
+    }
+
+    /// `action` stepped, then handed to `record` with the world after it.
+    fn recorded(
+        &mut self,
+        action: &Action,
+        record: &mut dyn FnMut(&Action, &HomeWorld),
+    ) -> Result<(), check::Violation> {
+        self.step(action)?;
+        record(action, self);
+        Ok(())
+    }
+
+    /// The line's kind (`create`, `take`, `stage` or `release`) and hold,
+    /// as the home holds it now; none before the volume is made.
+    pub fn line(&self) -> Option<(&'static str, Option<String>)> {
+        self.home_line().map(|l| (l.kind.as_str(), l.hold))
+    }
+
+    /// The records the last step's PowerCut dropped unbuilt; 0 after any
+    /// other step. A PowerCut that lost none is the same step as a Crash.
+    pub fn lost(&self) -> u32 {
+        self.lost
+    }
+
+    /// The pod the volume's attachment runs, whose uid a Publish carries.
+    pub fn pod(&self) -> Option<&str> {
+        self.kube.pod()
+    }
+
+    /// Whether `node`'s record holds a pending write.
+    pub fn pending(&self, node: NodeId) -> bool {
+        match &self.node(node).phase {
+            Some(
+                Phase::LayingOut { pending, .. }
+                | Phase::Serving { pending, .. }
+                | Phase::Leaving { pending, .. },
+            ) => pending.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether `node`'s lay-out has landed its take.
+    pub fn taken(&self, node: NodeId) -> bool {
+        matches!(
+            self.node(node).phase,
+            Some(Phase::LayingOut { line: Some(_), .. })
+        )
+    }
+
+    /// Whether `node`'s fenced cache has saved what the home lacks.
+    pub fn saved(&self, node: NodeId) -> bool {
+        matches!(
+            self.node(node).phase,
+            Some(Phase::Fenced { saved: true, .. })
+        )
+    }
+
+    /// How many of `node`'s pushes are sent and not yet applied.
+    pub fn flights(&self, node: NodeId) -> usize {
+        self.flights.iter().filter(|f| f.node == node).count()
+    }
+
+    /// Whether `node`'s host awaits the reply of a push.
+    pub fn waiting(&self, node: NodeId) -> bool {
+        self.node(node).host.waiting.is_some()
     }
 
     /// The names of the home's refs, for a scenario's assertions.
@@ -631,6 +715,7 @@ impl HomeWorld {
         &mut self,
         rank: impl Fn(&Action) -> Option<u8>,
         done: impl Fn(&Self) -> bool,
+        record: &mut dyn FnMut(&Action, &HomeWorld),
     ) -> Result<(), check::Violation> {
         for _ in 0..FAIR_STEPS {
             if done(self) {
@@ -642,7 +727,7 @@ impl HomeWorld {
                 .filter_map(|a| rank(&a).map(|r| (r, a)))
                 .min_by_key(|(r, _)| *r);
             let Some((_, a)) = next else { break };
-            self.step(&a)?;
+            self.recorded(&a, record)?;
         }
         if done(self) {
             return Ok(());
@@ -684,7 +769,7 @@ impl HomeWorld {
             args.push("-p".to_string());
             args.push(p.clone());
         }
-        let o = run(dir, &args, Some(message));
+        let o = git_run(dir, &args, Some(message));
         assert!(
             o.code == 0,
             "commit-tree in {}: {}",
@@ -1234,7 +1319,7 @@ impl HomeWorld {
                 path(&self.home),
                 format!("{tip}:refs/v/fenced/{hold}/root"),
             ];
-            if run(&self.node(n).dir, &args, None).code != 0 {
+            if git_run(&self.node(n).dir, &args, None).code != 0 {
                 return;
             }
         }
@@ -1340,7 +1425,7 @@ impl HomeWorld {
             .position(|f| f.node == n)
             .expect("a flight to apply");
         let flight = self.flights.remove(at);
-        let landed = run(&self.node(n).dir, &flight.args, None).code == 0;
+        let landed = git_run(&self.node(n).dir, &flight.args, None).code == 0;
         let node = self.node_mut(n);
         if node.alive && node.host.waiting == Some(flight.id) {
             node.host.waiting = None;
@@ -1380,7 +1465,7 @@ impl HomeWorld {
             format!("{point}:{ROOT}"),
         ];
         // A refusal alarms and never holds a stop.
-        let _ = run(&self.node(n).dir, &args, None);
+        let _ = git_run(&self.node(n).dir, &args, None);
     }
 
     // --- The operator and the producer -------------------------------------
@@ -1405,9 +1490,96 @@ impl HomeWorld {
             format!("--force-with-lease={INBOX}{k}:"),
             format!("{c}:{INBOX}{k}"),
         ];
-        let o = run(&producer, &args, None);
+        let o = git_run(&producer, &args, None);
         assert!(o.code == 0, "the producer's push: {}", o.stderr);
     }
+}
+
+/// The random runs' regression seeds.
+pub const REGRESSION: &[u64] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 17];
+/// Steps of one random run before its fair finish.
+pub const STEPS: usize = 80;
+
+/// The random runs' generator, so every failure replays from its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// How often a run picks `a` among the enabled actions: the hosts' own steps
+/// most, so runs reach serving, moving and fenced caches; faults least.
+fn weight(a: &Action) -> u64 {
+    match a {
+        Action::Attempt(_) | Action::Apply(_) => 8,
+        Action::Build(_) | Action::Record(_) | Action::Publish(_) => 4,
+        Action::ForcedDetach(_) | Action::HomeUp => 4,
+        Action::Die(_) => 3,
+        Action::MirrorAttempt(..) | Action::Unpublish(_) => 2,
+        Action::Lose(_)
+        | Action::Return(_)
+        | Action::Crash(_)
+        | Action::PowerCut(_)
+        | Action::PluginRestart(_)
+        | Action::OperatorWrite
+        | Action::ProducerPush
+        | Action::HomeDown => 1,
+    }
+}
+
+/// One seed's random run on a world of three nodes: random steps, then the
+/// fair finish ([`HomeWorld::finish`]), each step handed to `record` with
+/// the world after it (the conformance replay makes the same steps on the
+/// real service).
+///
+/// # Errors
+///
+/// [`check::Violation`]: the first invariant a step broke, its detail
+/// naming the seed, the step and the trace.
+///
+/// # Panics
+///
+/// The world's repositories could not be made.
+pub fn run(seed: u64, record: &mut dyn FnMut(&Action, &HomeWorld)) -> Result<(), check::Violation> {
+    let mut w = HomeWorld::new(3).expect("the world's repositories");
+    let mut rng = Rng(seed);
+    let mut trace = Vec::new();
+    let traced = |v: check::Violation, k: usize, trace: &[String]| check::Violation {
+        invariant: v.invariant,
+        detail: format!(
+            "seed {seed}, step {k}: {}\n  trace: {}",
+            v.detail,
+            trace.join(", ")
+        ),
+    };
+    for k in 0..STEPS {
+        let enabled = w.enabled();
+        let total: u64 = enabled.iter().map(weight).sum();
+        let mut at = rng.next() % total;
+        let a = enabled
+            .iter()
+            .find(|a| {
+                let w = weight(a);
+                if at < w {
+                    return true;
+                }
+                at -= w;
+                false
+            })
+            .expect("a pick below the total weight")
+            .clone();
+        trace.push(format!("{a:?}"));
+        w.step(&a).map_err(|v| traced(v, k, &trace))?;
+        record(&a, &w);
+    }
+    w.finish_recorded(record)
+        .map_err(|v| traced(v, STEPS, &trace))
 }
 
 impl Drop for HomeWorld {

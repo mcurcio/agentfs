@@ -5,21 +5,19 @@
 //! [`HomeWorld::finish`], liveness under a fair schedule. A failure panics with
 //! the check's name (`home_i3: ...`), which the planted corpus counts.
 //!
-//! The random runs take the regression seeds [`REGRESSION`] by default;
+//! The random runs ([`home::run`]) take the regression seeds
+//! [`home::REGRESSION`] by default;
 //! `AGENTFS_MODEL_SEED=<n>` runs one seed, `AGENTFS_MODEL_SEEDS=<n>` seeds
 //! 1..=n, and `AGENTFS_MODEL_SWEEP` seeds 1..=[`SWEEP`].
 
-use agentfs_model::home::{Action, HomeWorld, NodeId};
+use agentfs_model::home::{self, Action, HomeWorld, NodeId, REGRESSION};
 
 const N0: NodeId = NodeId(0);
 const N1: NodeId = NodeId(1);
 const N2: NodeId = NodeId(2);
 
-/// The random runs' regression seeds, and the sweep's last seed.
-const REGRESSION: &[u64] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 17];
+/// The sweep's last seed.
 const SWEEP: u64 = 200;
-/// Steps of one random run before its fair finish.
-const STEPS: usize = 80;
 
 fn world() -> HomeWorld {
     HomeWorld::new(3).expect("the world's repositories")
@@ -347,18 +345,6 @@ fn an_overtaken_leaving_cache_still_building_is_fenced() {
     overtaken_leaving(true, false);
 }
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
 fn set(var: &str) -> bool {
     std::env::var_os(var).is_some_and(|v| !v.is_empty())
 }
@@ -377,26 +363,6 @@ fn seeds() -> Vec<u64> {
     REGRESSION.to_vec()
 }
 
-/// How often a run picks `a` among the enabled actions: the hosts' own steps
-/// most, so runs reach serving, moving and fenced caches; faults least.
-fn weight(a: &Action) -> u64 {
-    match a {
-        Action::Attempt(_) | Action::Apply(_) => 8,
-        Action::Build(_) | Action::Record(_) | Action::Publish(_) => 4,
-        Action::ForcedDetach(_) | Action::HomeUp => 4,
-        Action::Die(_) => 3,
-        Action::MirrorAttempt(..) | Action::Unpublish(_) => 2,
-        Action::Lose(_)
-        | Action::Return(_)
-        | Action::Crash(_)
-        | Action::PowerCut(_)
-        | Action::PluginRestart(_)
-        | Action::OperatorWrite
-        | Action::ProducerPush
-        | Action::HomeDown => 1,
-    }
-}
-
 /// The phases a run reached: the tally its floor reads.
 #[derive(Default)]
 struct Reached {
@@ -404,31 +370,16 @@ struct Reached {
     leaving: bool,
 }
 
-/// One seed's run: random steps, then the fair finish. Its trace on a failure.
+/// One seed's run ([`home::run`]): what it reached, or its violation.
 fn random_run(seed: u64) -> Result<Reached, String> {
     let mut reached = Reached::default();
-    let mut w = world();
-    let mut rng = Rng(seed);
-    let mut trace = Vec::new();
-    for k in 0..STEPS {
-        let enabled = w.enabled();
-        let total: u64 = enabled.iter().map(weight).sum();
-        let mut at = rng.next() % total;
-        let a = enabled
-            .iter()
-            .find(|a| {
-                let w = weight(a);
-                if at < w {
-                    return true;
-                }
-                at -= w;
-                false
-            })
-            .expect("a pick below the total weight")
-            .clone();
-        trace.push(format!("{a:?}"));
-        w.step(&a)
-            .map_err(|v| format!("seed {seed}, step {k}: {v}\n  trace: {}", trace.join(", ")))?;
+    let mut steps = 0;
+    home::run(seed, &mut |_, w| {
+        // The random steps only, as before the fair finish.
+        steps += 1;
+        if steps > home::STEPS {
+            return;
+        }
         for n in [N0, N1, N2] {
             match w.phase_name(n) {
                 "fenced" => reached.fenced = true,
@@ -436,13 +387,8 @@ fn random_run(seed: u64) -> Result<Reached, String> {
                 _ => {}
             }
         }
-    }
-    w.finish().map_err(|v| {
-        format!(
-            "seed {seed}, step {STEPS}: {v}\n  trace: {}",
-            trace.join(", ")
-        )
-    })?;
+    })
+    .map_err(|v| v.to_string())?;
     Ok(reached)
 }
 
