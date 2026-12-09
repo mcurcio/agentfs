@@ -10,8 +10,8 @@ use russh::keys::ssh_key::LineEnding;
 
 use super::test_server::{Fixture, Mode, TestServer, ed25519, fingerprint};
 use super::*;
-use crate::failure::classify;
-use crate::remote_auth::RemoteAuth;
+use crate::remote::auth::RemoteAuth;
+use crate::remote::failure::classify;
 use agentfs_contracts::replication::PushFailureKind;
 
 #[test]

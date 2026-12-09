@@ -36,7 +36,6 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use git2::Error as GitError;
 use rustix::process::{Pid, Signal, WaitIdOptions};
 
 /// How long past the push grace a shutdown (the recording engine's
@@ -104,6 +103,12 @@ pub enum ChildError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
+
+/// Why [`PushStop::enter`] refused a push: the stop was cancelled before
+/// its update, so nothing was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the push was cancelled at shutdown; nothing was sent")]
+pub struct Cancelled;
 
 impl PushStop {
     /// The push thread starts an attempt.
@@ -240,13 +245,15 @@ impl PushStop {
     /// At the end of a push's negotiation: an error if the push was
     /// cancelled (nothing is sent), else, for a `local` push, the update
     /// begins.
-    pub fn enter(&self, local: bool) -> Result<(), GitError> {
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when the stop was cancelled: nothing is sent.
+    pub fn enter(&self, local: bool) -> Result<(), Cancelled> {
         let mut state = self.lock();
         if state.cancelled {
             state.stopped = true;
-            return Err(GitError::from_str(
-                "the push was cancelled at shutdown; nothing was sent",
-            ));
+            return Err(Cancelled);
         }
         if local {
             state.phase = PushPhase::Updating;

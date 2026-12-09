@@ -153,6 +153,10 @@ pub enum ConfigError {
     },
     #[error("{key}: https LFS endpoints need agentfs built with the `https` cargo feature")]
     LfsHttpsUnsupported { key: String },
+    #[error("{key}: https remotes need agentfs built with the `https` cargo feature")]
+    HttpsUnsupported { key: String },
+    #[error("{key}: ssh remotes need agentfs built with the `ssh` cargo feature")]
+    SshUnsupported { key: String },
     #[error(
         "{key}: {value:?} is not a number of concurrent transfers from 1 to \
          {MAX_CONCURRENT_TRANSFERS}"
@@ -1510,7 +1514,10 @@ fn remote_proxy(
 }
 
 /// Checks the agentfs keys against the push URL's transport
-/// (`agentfs_transport::connection`), naming `pushurl` when it is set.
+/// (`agentfs_transport::connection::check_rules`), then this build: an
+/// `https` remote needs the `https` feature ([`crate::remote::HTTPS`]) and an
+/// ssh remote the `ssh` feature ([`crate::remote::SSH`]). Names `pushurl`
+/// when it is set.
 fn validate_transport(remote: &RemoteSettings) -> Result<(), ConfigError> {
     let url_key = format!(
         "remote.{}.{}",
@@ -1521,8 +1528,15 @@ fn validate_transport(remote: &RemoteSettings) -> Result<(), ConfigError> {
             "url"
         }
     );
-    agentfs_transport::connection::check_keyed(&remote.spec(), &url_key)?;
-    Ok(())
+    let spec = remote.spec();
+    agentfs_transport::connection::check_rules(&spec, &url_key)?;
+    match remote_url::transport(&spec.push_url) {
+        Transport::Https if !crate::remote::HTTPS => {
+            Err(ConfigError::HttpsUnsupported { key: url_key })
+        }
+        Transport::Ssh if !crate::remote::SSH => Err(ConfigError::SshUnsupported { key: url_key }),
+        _ => Ok(()),
+    }
 }
 
 /// Checks every LFS endpoint that could apply to `remote`: the
@@ -1546,7 +1560,7 @@ fn validate_lfs(remote: &RemoteSettings, lfs: &LfsSettings) -> Result<(), Config
         let Some(value) = value else { continue };
         match remote_url::transport(value) {
             Transport::Http | Transport::Local if !value.trim().is_empty() => {}
-            Transport::Https if cfg!(feature = "https") => {}
+            Transport::Https if crate::remote::HTTPS => {}
             Transport::Https => return Err(ConfigError::LfsHttpsUnsupported { key }),
             _ => {
                 return Err(ConfigError::LfsUrl {

@@ -281,6 +281,13 @@ read, beside each:
   re-export of std (none in the graph today). A local `cargo clippy -p
   agentfs-referee --all-targets` turns `io` on through the crate's
   dev-dependency, so only that build alone refuses a call into it.
+- **The transport without libgit2** (`check-deps.sh`'s `ok   transport`
+  and `ok   transport alone`). The first refuses `git2`, `libgit2-sys`,
+  `russh` and `tokio` among what `agentfs-transport` links; the second
+  builds it alone, so `agentfs-git` without its `libgit2` feature must
+  build. Not read: a dev-dependency of the transport, and the workspace
+  build, where cargo turns `libgit2` on for the crates that take its
+  default.
 - **Cargo commands** (`cargo_commands_name_what_the_workspace_has`). A
   stale `cargo test` or `cargo nextest run -p agentfs`, meant for the
   binary, is in form a right use of the library crate, and so is one in
@@ -342,7 +349,9 @@ Every push runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
   `test-util` or `failpoints` feature; and that the landing rules
   (`agentfs-referee`) and the storage forms (`agentfs-forms`) each build
   alone, without `agentfs-lines`' `io` feature, and link no git, libc,
-  rustix or OpenTelemetry. Then the library as a consumer builds
+  rustix or OpenTelemetry; and that `agentfs-transport` links no `git2`,
+  `libgit2-sys`, `russh` or `tokio` and builds alone, with `agentfs-git`'s
+  `libgit2` feature off. Then the library as a consumer builds
   it, without `test-util`: clippy of `agentfs-engine`, `agentfs-service`
   and `agentfs`'s libraries, and `agentfs`'s doctest.
 - **test:** the workspace tests under nextest's `ci` profile, then the

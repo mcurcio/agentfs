@@ -28,6 +28,7 @@ recorded; [guarantees](../guarantees.md) says what the engine promises.
 | Open a volume, record, commit | `volume` | `StateDir`, `init`, `open`, `Recorder`, `Committer`, `Input` |
 | Background commit and push loops | `service` | `Service`, `ServiceHandle`, `Stop` |
 | Push to remotes | `push` | `RemotePusher`, `open_all`, `PushOutcome` |
+| Git remotes over libgit2 | `remote` | `init`, `auth::RemoteAuth`, `claim::claim`, `HTTPS`, `SSH` |
 | Alarms and events | `events` | `Event`, `EventSink`, `MemorySink`, `NullSink` |
 | OpenTelemetry signals | `telemetry` | `Telemetry`, `Telemetry::sink` |
 | Exclusive use of a state area | `lock`, and `agentfs_os::file_lock` | `StateLock`, `FileLock` |
@@ -287,12 +288,30 @@ does.
 `push::status` and `push::backlog` read per-remote status without opening
 the volume.
 
-The transports, credentials, host keys and proxies, the branch rule's
-`claim` and the push stop (`PushStop`, `LOCAL_UPDATE_CAP`) are
-[`agentfs-transport`](transport.md)'s, which this layer pushes, fetches and
-authenticates through, as tree volumes' mirrors do. `config` checks each
-remote with the transport's `connection::check`, and its `ConfigError`
-wraps the transport's `ConnectionError` with the same messages.
+### Remotes
+
+`remote` holds this engine's git remotes over libgit2. Its pushes, listings
+and patch fetches go through it; tree volumes never do.
+
+| Item | Use |
+|---|---|
+| `remote::init()` | The process's git setup for remotes, once and idempotent: `agentfs_git::init` (no config outside the repository, no home directory, the remote timeouts), then, with the `ssh` feature, the SSH transport's registration inside one `Once`. `history::init_git` calls it before any remote is opened |
+| `remote::HTTPS`, `remote::SSH` | Whether this build has the `https` and `ssh` features |
+| `remote::auth::RemoteAuth::new(&spec)` | A remote's credentials bound to its push URL's host and port, and each libgit2 connection's callbacks: `agentfsCredentials` (a token or `username=`/`password=` lines) for that host only, one attempt per connection; for SSH, the host key or certificate checked against `agentfsKnownHosts` before any key is offered, then the key (decrypted with `agentfsSshKeyPassphrase`) or the ssh-agent's identities |
+| `remote::claim::claim` | The branch rule, judged in libgit2's push negotiation from the remote's value in that connection: `Claim::Create`, `UpToDate`, `FastForward` or `Diverged` |
+| `remote::failure::classify` | A failed push's `PushFailureKind` |
+| `remote::proxy::git_options` | libgit2's proxy options for one connection: the remote's proxy for an `https` URL, none otherwise |
+| `remote::stop::enter(&stop, local)` | The push stop at the end of a negotiation: the transport's `Cancelled` as a libgit2 error, so nothing is sent |
+| `remote::ssh` | `ssh` feature: agentfs's libgit2 subtransport over `russh` (ring; no OpenSSL or libssh2), and `run_command` for `git-lfs-authenticate` |
+
+The rules each remote must meet, its credential and known_hosts files, its
+proxy setting, URL redaction and the push stop (`PushStop`,
+`LOCAL_UPDATE_CAP`) are [`agentfs-transport`](transport.md)'s, shared with
+tree volumes' mirrors. `config` checks each remote with the transport's
+`connection::check_rules`, whose `ConnectionError` it wraps with the same
+messages, then refuses an `https` remote without the `https` feature
+(`ConfigError::HttpsUnsupported`) and an ssh remote without `ssh`
+(`ConfigError::SshUnsupported`).
 
 ## Settings
 

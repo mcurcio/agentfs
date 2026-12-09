@@ -81,16 +81,17 @@ use crate::history::init_git;
 use crate::lfs::upload::objects_to_upload;
 use crate::lfs::{Direction, LfsError, ObjectCache, Transfer, UploadReport, transfer_for};
 use crate::push_size::Step;
+use crate::remote::auth::{AuthState, RemoteAuth};
 use crate::telemetry::{Telemetry, spans};
 use crate::volume::StateDir;
-use agentfs_transport::remote_auth::{AuthState, RemoteAuth};
 use agentfs_transport::remote_url::{self, Transport};
 
 mod lease;
 
+use crate::remote::claim::{Claim, claim};
+use crate::remote::failure::classify;
 use agentfs_contracts::replication::{PushFailureKind, RetrySchedule};
-use agentfs_transport::claim::{Claim, claim};
-use agentfs_transport::failure::{classify, redact_url, scrub_userinfo};
+use agentfs_transport::failure::{redact_url, scrub_userinfo};
 use agentfs_transport::stop::PushStop;
 pub use lease::{LeaseClaim, Recording, Stamp, StartBranchMoved, lease_claim, start_branch_moved};
 
@@ -1651,7 +1652,7 @@ impl RemotePusher {
             )]
             let mut remote = self.repo.remote_anonymous(self.remote.push_url())?;
             let callbacks = self.auth.callbacks(&auth);
-            let proxy = agentfs_transport::proxy::git_options(
+            let proxy = crate::remote::proxy::git_options(
                 self.remote.proxy.as_ref(),
                 self.remote.push_url(),
             );
@@ -1796,7 +1797,7 @@ impl RemotePusher {
                     }
                 }
                 // The last point where libgit2 lets a push stop.
-                self.stop.enter(local)?;
+                crate::remote::stop::enter(&self.stop, local)?;
                 #[cfg(test)]
                 if let Some(hook) = &self.after_negotiation {
                     hook();
@@ -1813,7 +1814,7 @@ impl RemotePusher {
             });
             let mut options = PushOptions::new();
             options.remote_callbacks(callbacks);
-            options.proxy_options(agentfs_transport::proxy::git_options(
+            options.proxy_options(crate::remote::proxy::git_options(
                 self.remote.proxy.as_ref(),
                 self.remote.push_url(),
             ));

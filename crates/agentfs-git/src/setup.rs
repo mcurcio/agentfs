@@ -1,13 +1,11 @@
-//! The process's one libgit2 setup ([`init`]), and the remote timeouts it
-//! sets. Every libgit2 option is set here and nowhere else: `clippy.toml`
-//! disallows the setters everywhere, and each call below expects that lint.
+//! The process's one libgit2 setup ([`init`]), which sets the crate's
+//! remote timeouts. Every libgit2 option is set here and nowhere else:
+//! `clippy.toml` disallows the setters everywhere, and each call below
+//! expects that lint.
 
 use std::sync::Once;
 
-/// How long libgit2 waits for a remote to accept a connection.
-pub const SERVER_CONNECT_TIMEOUT_MS: std::ffi::c_int = 30_000;
-/// How long libgit2 waits on a stalled read or write to a remote.
-pub const SERVER_IO_TIMEOUT_MS: std::ffi::c_int = 300_000;
+use crate::{SERVER_CONNECT_TIMEOUT_MS, SERVER_IO_TIMEOUT_MS};
 
 /// Process-wide libgit2 setup, done once before any repository is opened:
 ///
@@ -23,7 +21,7 @@ pub const SERVER_IO_TIMEOUT_MS: std::ffi::c_int = 300_000;
 ///   remote ends as an unreachable push.
 ///
 /// It registers no transport: agentfs-core's SSH transport is registered by
-/// its own `init_git`, after this.
+/// its own `remote::init`, after this.
 pub fn init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {

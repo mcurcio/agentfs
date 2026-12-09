@@ -8,7 +8,7 @@
 //! [russh](russh) session, with ring for its cryptography.
 //!
 //! The remote's settings reach the transport through a thread-local
-//! [`Scope`], entered by [`crate::remote_auth::RemoteAuth::ssh_scope`]
+//! [`Scope`], entered by [`crate::remote::auth::RemoteAuth::ssh_scope`]
 //! around each push or fetch: libgit2 creates the transport and does all
 //! its reads and writes on the calling thread. A connection made with no
 //! scope, to a URL that is not the scope's push URL host and port, or to a
@@ -25,7 +25,7 @@
 //!    matches the host, then the host key types it lists for the host, as
 //!    OpenSSH does;
 //! 3. checks the host key or certificate with
-//!    [`SshRemote`](crate::remote_auth::SshRemote) before any
+//!    [`SshRemote`](crate::remote::auth::SshRemote) before any
 //!    authentication, recording a refusal in the connection's
 //!    [`AuthState`];
 //! 4. authenticates as the URL's user (else `git`): offers the key once,
@@ -63,10 +63,10 @@ use russh::keys::{
 use russh::{Channel, ChannelMsg, Disconnect, Preferred};
 use tokio::runtime::Runtime;
 
-use crate::credentials::DEFAULT_SSH_USERNAME;
-use crate::known_hosts::{HostCertificate, fingerprint, lookup_name};
-use crate::remote_auth::{AuthState, SshRemote};
-use crate::remote_url::{self, Endpoint};
+use crate::remote::auth::{AuthState, SshRemote};
+use agentfs_transport::credentials::DEFAULT_SSH_USERNAME;
+use agentfs_transport::known_hosts::{HostCertificate, fingerprint, lookup_name};
+use agentfs_transport::remote_url::{self, Endpoint};
 
 /// The URL schemes the transport is registered for (scp-like URLs reach
 /// it through `ssh`, as libgit2 looks them up).
@@ -120,12 +120,12 @@ impl Drop for Scope {
 }
 
 /// Registers the transport with libgit2. Called once, from
-/// [`crate::init`], before any remote is used.
+/// [`crate::remote::init`], before any remote is used.
 pub(crate) fn register() {
     for scheme in SCHEMES {
         // SAFETY: git2 requires that `transport::register` not run while
         // this process creates a transport. It runs once, inside
-        // `crate::init`'s `Once`, which every path that opens a remote
+        // `crate::remote::init`'s `Once`, which every path that opens a remote
         // calls first (the recording engine's through its `init_git`), so
         // no call returns before the registration has finished. Nothing
         // else opens a remote: clippy refuses every git2 call that creates
@@ -301,7 +301,7 @@ fn key_blob(key: &russh::keys::ssh_key::public::KeyData) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// What [`crate::known_hosts`] checks of a host certificate.
+/// What [`agentfs_transport::known_hosts`] checks of a host certificate.
 fn host_certificate(cert: &Certificate) -> HostCertificate {
     HostCertificate {
         key_type: cert.algorithm().to_certificate_type(),
@@ -927,7 +927,7 @@ impl Drop for Stream {
     }
 }
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(test)]
 pub mod test_server;
 #[cfg(test)]
 mod tests;

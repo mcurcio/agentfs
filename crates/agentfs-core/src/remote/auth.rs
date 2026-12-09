@@ -1,13 +1,13 @@
 //! Authenticating to one remote over libgit2: the recording engine's pushes
 //! and patch-queue fetches. Tree volumes reach remotes through the `git`
-//! program ([`crate::program`]).
+//! program (`agentfs_transport::program`).
 //!
 //! HTTP(S) remotes authenticate through libgit2's credentials callback,
 //! which gives one username and password (token) per connection from
 //! `agentfsCredentials`, for the remote URL's host only.
 //!
 //! SSH remotes never go through libgit2's callbacks: agentfs's own SSH
-//! transport (`ssh_transport`, `ssh` feature) checks the host key against
+//! transport (`remote::ssh`, the `ssh` feature) checks the host key against
 //! `agentfsKnownHosts` before any authentication and then offers only the
 //! key from `agentfsSshKey` (decrypted with `agentfsSshKeyPassphrase`) or
 //! the identities of the ssh-agent at `agentfsSshAgent`. It finds the remote's [`SshRemote`] and the
@@ -24,9 +24,11 @@ use git2::{Cred, CredentialType, Error as GitError, ErrorClass, ErrorCode, Remot
 
 use agentfs_contracts::replication::RemoteSpec;
 
-use crate::credentials::{Credential, CredentialFile, PassphraseFile, SshKey, SshKeyFile};
-use crate::known_hosts::{self, HostCertificate, KnownHostsFile};
-use crate::remote_url::{Endpoint, ssh_endpoint};
+use agentfs_transport::credentials::{
+    Credential, CredentialFile, PassphraseFile, SshKey, SshKeyFile,
+};
+use agentfs_transport::known_hosts::{self, HostCertificate, KnownHostsFile};
+use agentfs_transport::remote_url::{Endpoint, ssh_endpoint};
 
 /// What one connection's authentication saw, read once libgit2 returns.
 /// Shared with the SSH transport, which may run on another thread.
@@ -243,7 +245,7 @@ impl SshRemote {
     /// push URL's. The error says which file, CA and certified key, and
     /// how to inspect the certificate.
     ///
-    /// [`KnownHosts::check_certificate`]: crate::known_hosts::KnownHosts::check_certificate
+    /// [`KnownHosts::check_certificate`]: agentfs_transport::known_hosts::KnownHosts::check_certificate
     pub(crate) fn check_host_certificate(
         &self,
         hostname: &str,
@@ -295,7 +297,7 @@ impl SshRemote {
 #[must_use = "the scope ends when dropped"]
 pub struct SshScope {
     #[cfg(feature = "ssh")]
-    _scope: Option<crate::ssh_transport::Scope>,
+    _scope: Option<crate::remote::ssh::Scope>,
 }
 
 /// One remote's credentials, SSH key and known hosts, bound to its push
@@ -357,7 +359,7 @@ impl RemoteAuth {
         {
             SshScope {
                 _scope: self.ssh.as_ref().map(|remote| {
-                    crate::ssh_transport::Scope::enter(Arc::clone(remote), Arc::clone(state))
+                    crate::remote::ssh::Scope::enter(Arc::clone(remote), Arc::clone(state))
                 }),
             }
         }
@@ -449,7 +451,39 @@ mod tests {
     use agentfs_contracts::replication::CredentialFiles;
 
     use super::*;
-    use crate::known_hosts::tests::{ecdsa, ed25519, line};
+
+    fn ssh_string(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+    }
+
+    /// An Ed25519 public key blob whose key bytes are all `seed`.
+    fn ed25519(seed: u8) -> Vec<u8> {
+        let mut blob = Vec::new();
+        ssh_string(&mut blob, b"ssh-ed25519");
+        ssh_string(&mut blob, &[seed; 32]);
+        blob
+    }
+
+    /// An ECDSA P-256 public key blob whose point bytes are all `seed`.
+    fn ecdsa(seed: u8) -> Vec<u8> {
+        let mut blob = Vec::new();
+        ssh_string(&mut blob, b"ecdsa-sha2-nistp256");
+        ssh_string(&mut blob, b"nistp256");
+        let mut point = vec![4u8];
+        point.extend([seed; 64]);
+        ssh_string(&mut blob, &point);
+        blob
+    }
+
+    /// A known_hosts line for `hosts` with the key `blob`.
+    fn line(hosts: &str, blob: &[u8]) -> String {
+        format!(
+            "{hosts} {} {} comment",
+            known_hosts::key_type(blob).unwrap(),
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        )
+    }
 
     /// The remote `origin` at `url`, with no files.
     fn spec(url: &str) -> RemoteSpec {
@@ -490,7 +524,7 @@ mod tests {
         assert_eq!(
             auth.answer(url, None, CredentialType::USER_PASS_PLAINTEXT, &calls),
             Ok(Credential {
-                username: crate::credentials::DEFAULT_USERNAME.into(),
+                username: agentfs_transport::credentials::DEFAULT_USERNAME.into(),
                 password: "tok".into()
             })
         );

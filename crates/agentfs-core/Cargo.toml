@@ -17,9 +17,10 @@ agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 agentfs-failpoints = { version = "0.1.0", path = "../agentfs-failpoints" }
 agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
 agentfs-os = { version = "0.1.0", path = "../agentfs-os" }
-# Git remotes: the transports (SSH, HTTP(S), local), credentials, host keys
-# and proxies, the branch rule's claim, a push's stop at shutdown and its
-# failure kinds and URL redaction, shared with the tree volumes' mirrors.
+# What the remotes of both engines share: each remote's rules, credential
+# and known_hosts files, proxies, URL redaction and a push's stop at
+# shutdown. The libgit2 transports, the SSH transport and the claim are this
+# crate's own (`remote`).
 agentfs-transport = { version = "0.1.0", path = "../agentfs-transport" }
 # The Rules domain's attribute states, read by the operator rules (rules.rs).
 agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
@@ -59,6 +60,9 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
 # The history service's runtimes.
 tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+# The SSH transport (`ssh` feature, `remote::ssh`): russh with ring; no
+# OpenSSL or libssh2. It drives one connection on the tokio above.
+russh = { version = "0.64", default-features = false, features = ["ring", "rsa"], optional = true }
 
 [build-dependencies]
 # Compiles the history service's .proto without protoc.
@@ -82,22 +86,19 @@ socket2 = "0.6.5"
 # service tests: tonic's channel, test builds only.
 tonic = { version = "0.14.6", features = ["transport"] }
 tower = { version = "0.5.3", features = ["util"] }
-# The history service tests' runtimes.
-tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
-# The in-process SSH server of the patch fetch and LFS tests over SSH
-# (`ssh` feature): `agentfs_transport::ssh_transport::test_server`.
-agentfs-transport = { version = "0.1.0", path = "../agentfs-transport", features = ["test-util"] }
+# The history service tests' runtimes, and the git child of the in-process
+# SSH server (`remote::ssh::test_server`, with `ssh`).
+tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "macros", "process"] }
 
 [features]
 # Push to https:// remotes and https LFS endpoints: libgit2 and ureq with TLS
 # (both link OpenSSL and use the system trust store). Local,
 # file:// and plain http:// remotes need no feature.
-https = ["git2/https", "ureq/native-tls", "agentfs-transport/https"]
+https = ["git2/https", "ureq/native-tls"]
 # Push to ssh:// and scp-like remotes through agentfs's own libgit2
-# subtransport on russh (agentfs-transport's `ssh`: ring for crypto; no
-# OpenSSL or libssh2). Without it an ssh remote is reported as
-# misconfigured.
-ssh = ["agentfs-transport/ssh"]
+# subtransport on russh (`remote::ssh`: ring for crypto; no OpenSSL or
+# libssh2). Without it an ssh remote is reported as misconfigured.
+ssh = ["dep:russh"]
 # Test builds only: failpoints on the durable path (`failpoints`). Never in a release or image.
 failpoints = ["agentfs-failpoints/failpoints"]
 

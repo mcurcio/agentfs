@@ -58,12 +58,12 @@ pub enum HistoryError {
 }
 
 /// The process's git setup, done once before any repository is opened or
-/// remote used: [`agentfs_transport::init`], which runs
+/// remote used: [`crate::remote::init`], which runs
 /// [`agentfs_git::init`] and, with the `ssh` feature, registers the SSH
 /// transport once. Every recording-engine path that opens a remote calls
 /// this first.
 pub(crate) fn init_git() {
-    agentfs_transport::init();
+    crate::remote::init();
 }
 
 pub struct History {

@@ -42,9 +42,9 @@ use crate::fork::finish::FinishRecord;
 use crate::history::{HistoryError, finish_from_message};
 use crate::lfs::ObjectCache;
 use crate::lock::{LockError, StateLock};
+use crate::remote::claim::{Claim, claim};
 use crate::volume::StateDir;
 use agentfs_contracts::replication::PushFailureKind;
-use agentfs_transport::claim::{Claim, claim};
 
 use super::identity::{ForkIdentity, PushTarget, change_ref, finish_ref};
 

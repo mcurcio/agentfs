@@ -3,8 +3,7 @@
 //! create a ref the remote lacks and fast-forward one whose value is on its
 //! own history; nothing else. Every write a worktree makes to its branch and
 //! to `refs/agentfs/<volume>/*` asks it, from the old value the remote
-//! reports in the connection that sends the update; so does every
-//! fast-forward ref a tree volume's mirror pushes.
+//! reports in the connection that sends the update.
 //!
 //! It is pure: the inputs are what the remote advertised and a predicate
 //! over this worktree's own history. A remote's value that is not in this

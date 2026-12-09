@@ -167,6 +167,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prost",
  "protox",
+ "russh",
  "rustix",
  "serde",
  "serde_json",
@@ -439,19 +440,14 @@ version = "0.1.0"
 dependencies = [
  "agentfs-contracts",
  "agentfs-git",
- "agentfs-os",
  "agentfs-replication",
  "agentfs-test-home",
  "base64 0.23.1",
- "futures",
- "git2",
- "russh",
  "rustix",
  "sha1_smol",
  "sha2",
  "tempfile",
  "thiserror",
- "tokio",
  "uuid",
 ]
 

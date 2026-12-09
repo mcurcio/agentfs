@@ -1,9 +1,9 @@
-//! Tests only (`test-util`): an in-process russh server that runs the real
+//! Tests only: an in-process russh server that runs the real
 //! `git upload-pack` and `git receive-pack`, and answers
 //! `git-lfs-authenticate` as told, without sshd; and a client fixture: a
 //! repository with one commit, a served bare repository, and a remote's
-//! key and known_hosts files. The transport's tests and the recording
-//! engine's tests over SSH share it.
+//! key and known_hosts files. The recording engine's tests over SSH
+//! (`remote::ssh`, `lfs::ssh_auth`, `patch::fetch`) share it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -22,7 +22,7 @@ use russh::server::{self, Auth, Msg, Session};
 use russh::{ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::remote_auth::{AuthState, RemoteAuth};
+use crate::remote::auth::{AuthState, RemoteAuth};
 
 /// A deterministic Ed25519 key.
 pub fn ed25519(seed: u8) -> PrivateKey {
@@ -343,7 +343,7 @@ impl Default for Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
-        crate::init();
+        crate::remote::init();
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::init_bare(dir.path().join("local.git")).unwrap();
         let blob = repo.blob(b"hello\n").unwrap();

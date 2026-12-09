@@ -1,10 +1,20 @@
 //! Git as agentfs uses it below both engines: the `git` program run in an
 //! environment of its own, with the count of the children it starts and
-//! every repack's memory bounds, and the process's one libgit2 setup
-//! (docs/architecture.md, "Technology choices", says why each runs where it
-//! does). Nothing here knows a volume, a tree's layout or a recording rule.
+//! every repack's memory bounds, and the process's one libgit2 setup (the
+//! `libgit2` feature, on by default). docs/architecture.md, "Technology
+//! choices", says why each runs where it does. Nothing here knows a volume,
+//! a tree's layout or a recording rule.
 
 pub mod git_cli;
+#[cfg(feature = "libgit2")]
 mod setup;
 
-pub use setup::{SERVER_CONNECT_TIMEOUT_MS, SERVER_IO_TIMEOUT_MS, init};
+#[cfg(feature = "libgit2")]
+pub use setup::init;
+
+/// How long a remote may take to accept a connection: libgit2's limit,
+/// which `init` sets, and the `git` program's.
+pub const SERVER_CONNECT_TIMEOUT_MS: std::ffi::c_int = 30_000;
+/// How long a read or write to a remote may stall: libgit2's limit, which
+/// [`init`] sets, and the `git` program's.
+pub const SERVER_IO_TIMEOUT_MS: std::ffi::c_int = 300_000;
