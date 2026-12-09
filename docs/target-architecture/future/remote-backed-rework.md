@@ -1513,13 +1513,17 @@ impl HeldPush {
     pub fn lose(&mut self);                              // the client's connection closed now; unapplied, the
                                                          // request still applies at `apply`, its answer dropped
     pub fn deliver(self) -> io::Result<()>;              // applied if not yet, the answer written, the connection closed
+    pub fn updates(&self) -> Vec<RefUpdate>;             // the request's ref updates, in its order
 }
+pub struct RefUpdate { pub old: String, pub new: String, pub name: String }  // deletes(): `new` all zeros
 // agentfs_conformance::home (committed)
 pub enum Scope { Replayed, Outside(&'static str) }
 pub fn scope(action: &Action, after: &HomeWorld) -> Scope;  // a PowerCut with after.lost() > 0 is
                                                          // Outside("power-loss job"); every other action Replayed
 pub struct Disagreement { pub step: usize, pub action: Action, pub detail: String }
-pub struct HomeReplay;                                   // new(nodes), step(action, after), agrees(world)
+pub struct HomeReplay;                                   // new(nodes), step(action, after), agrees(world),
+                                                         // finish(): no push held the model never showed;
+                                                         // until_save_held(node), for the scenarios
 pub struct Replayed { pub steps: usize, pub ended_at: Option<usize> }
 pub fn replay_seed(seed: u64) -> Result<Replayed, Disagreement>;
 ```
@@ -1528,9 +1532,9 @@ pub fn replay_seed(seed: u64) -> Result<Replayed, Disagreement>;
 (`HomeWorld::step`): with every record built, the two steps are the same step. `lost()` says which it was, read on
 the world after the step that `run` hands `record`. A PowerCut that lost nothing is replayed as a Crash; one that lost
 records needs the page cache dropped, which one process cannot do, and ends that trace's replay, counted. Records
-are made only while a node serves, so every power cut before a seed's first serving step lost nothing. On the
-regression seeds, only seeds 5 and 13 reach a power cut that loses records, at steps 32 and 21, after their first
-serving steps at 23 and 7 (probed on the S10 attempt, `wip/s10`).
+are made only while a node serves, so every power cut before a seed's first serving step lost nothing. Which
+regression seeds reach a power cut that loses records moves with the model's generator; `home_regression_seeds_replay`
+checks that each seed's replay reaches its first serving step before it ends.
 
 **The held front.** The model's push is a Send at Attempt and an Apply later; Lose drops the host's wait, at once,
 whether the push has applied or not (`host.waiting` or `host.reply`), and the push still applies at its Apply. On a
@@ -1546,20 +1550,33 @@ is used, so no push passes a hook being re-armed.
 
 Contract points:
 
-- Each node is a cache root with its own `HomeHost`, driven by a loop that does its `HostWork` as the service's test
-  loop does. Each host, and each opening again, is minted its launcher and its `PublishCap` by the replay, its own
-  composition root (`HomeHost::open` takes the capability by value).
+- Each node is a cache root with its own `HomeHost`, driven by a loop that does its `HostWork` as the binary's host
+  does: the patch queue run, the views opened and closed, and each take of its domains that landed or failed settled
+  (`Domains::settle`, which ends a landed patch's fork) and fed to the host as `ForkEnded`. Each host, and each
+  opening again, is minted its launcher and its `PublishCap` by the replay, its own composition root (`HomeHost::open`
+  takes the capability by value).
 - `step(action, after)` makes `action` and waits, on the hosts' wakes and the fronts' pushes, never a timer, until
   the real side shows what `after` shows or a deadline fails the step: an Attempt hands its node's held wakes to its
-  host until the node's record shows `after`'s and the pushes its front holds are `after`'s flights of that node.
+  host until the node's record shows `after`'s and the replay holds `after`'s flights of that node.
   `agrees(after)` then compares, and only compares.
-- A push reaching node `n`'s front is held when `after` has one more flight for `n` than the front holds; any other
-  (a fenced save, a write `after` shows landed) is delivered at once. Apply applies `n`'s oldest held push. Its answer
-  is delivered when the model's host takes its reply (`n`'s next Attempt); Lose loses `n`'s newest push not yet lost,
-  applied or not.
-- PluginRestart and Crash (and a PowerCut that lost nothing) drop the host and open it again on the same root; Crash
-  and PowerCut first lose every push of that node the front holds. Die loses them, drops the host and marks the node
-  dead; Return opens it again. ForcedDetach lets another node publish. A lost push still applies at its Apply.
+- Every push reaching node `n`'s front is held; a step applies and delivers only what `after` shows. A push that moves
+  the line (`HeldPush::updates`) is `n`'s flight once `after` has more flights of `n` than the replay holds; one the
+  host sends first waits, unsent, until the model sends. Any other (a fenced save) is applied and delivered in the
+  first step whose `after` shows each ref it writes (a deleted ref gone; refs the model does not keep show nothing).
+  A push still held at a trace's end that the model never showed is a disagreement (`finish`).
+- A send the client refused before it reached the front (`git` checks a lease on the advertisement, so a stage leased
+  at a line already moved is never sent) stands for the model's flight when `after` has one more flight of `n` than
+  the replay holds: the host's answer to it is held as a flight's is, Apply applies nothing (the model's push against
+  the moved line is refused too), and the answer is handed to the host when the model's host takes its reply. A
+  refused send the model did not make is the host's next wake. The replay tells a send's answer from the host's other
+  wakes by its debug form, and a refused one from an answer of a push that reached the front by counting those.
+- Apply applies `n`'s oldest flight. Its answer is delivered when the model's host takes its reply (`n`'s next
+  Attempt); Lose loses `n`'s newest flight not yet lost, applied or not.
+- PluginRestart, Crash and a PowerCut that lost nothing first lose every flight of that node, then drop the host and
+  open it again on the same root: a plugin restart ends every host of the plugin, and the new plugin starts one per
+  cache not settled. Die loses them, drops the host and marks the node dead; Return opens it again. A dropped host's
+  pushes the model never counted (early sends, saves) are dropped unsent. ForcedDetach lets another node publish. A
+  lost push still applies at its Apply.
 - A lay-out not yet begun (the model's `LayingOut` with no take landed or pending) agrees with no record: the real
   Publish is made at the model's first Attempt of it, so the take reads the line the model reads.
 - HomeDown and HomeUp move the home's directory away and back; MirrorAttempt feeds the host's followers (two more
@@ -1585,7 +1602,11 @@ with its `replace` unchanged in meaning (the byte trigger read after the write).
 | Test | Mutation that turns it red |
 |---|---|
 | `home_regression_seeds_replay` (conformance `tests/home.rs`): every seed of `REGRESSION` replays with no disagreement until its end or a power cut that lost records, and reaches at least one serving step before that | in `agentfs-service`, treat a send's `JudgeNext` as landed; or answer `Unpublish` OK at `Serving`; or send a stage without `line` (each once, then restored) |
-| `the_scenarios_replay` (conformance): `tests/home.rs`'s six scenarios as traces, the lost reply among them | as above |
+| `the_scenarios_replay` (conformance): `tests/home.rs`'s six scenarios as traces, the lost reply among them, each ending with `finish` | as above |
+| `a_send_refused_before_the_front_is_the_models_flight` (conformance): node 0 sends a stage leased at a line node 1's take has moved; the model's flight is the refused send, and node 0 is fenced at the Attempt after its Apply | hand a refused send's answer to the host at once |
+| `a_fenced_save_waits_for_the_model_to_save` (conformance): the host's fenced save is held at the front until the model saves, then the cache settles | deliver a save at once |
+| `a_save_is_shown_once_the_world_has_each_ref_it_writes` (conformance unit) | a save shown whatever the world has |
+| `held_front_names_a_held_pushs_updates` (test-home unit) | `updates` that reads no command |
 | `a_power_cut_is_replayed_only_when_it_lost_nothing` (conformance unit, on a model world stepped to each case) | answer `Replayed` for a power cut that lost records; or `Outside` for one that lost none |
 | `held_front_*` (test-home unit): a push held unsent until `apply`; an answer held until `deliver`; `lose` before `apply` ends the client at once and the update still lands at `apply`; `lose` after `apply` ends the client with the update landed; a fetch served at once | `apply` a no-op; `lose` that keeps the connection; serve a receive-pack request at once |
 | the model's `tests/home.rs`, on `home::run` | the model's mutants, as built |
