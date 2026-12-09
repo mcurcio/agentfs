@@ -299,7 +299,10 @@ has no kustomize equivalent, and the comparison renders it off. Its
 admission policies (`home-admission.yaml`) are always on, in both. A
 kustomize user runs the image from
 [`examples/docker/git-server`](../examples/docker/git-server) with
-their own manifests.
+their own manifests: the published `ghcr.io/mcurcio/agentfs-git-server`
+of the release their agentfs image is, or one built with
+`--build-arg AGENTFS_IMAGE=` naming that agentfs image
+([docker.md](docker.md#4-docker-compose)).
 
 The comparison ([`ci/helm-equivalence.py`](../ci/helm-equivalence.py))
 is object by object and field by field. It ignores only what Helm adds on its own: the release's Namespace object, Helm's standard labels, `checksum/`

@@ -20,6 +20,14 @@
 # your host's certificate needs a CA of your own), and put your token in
 # the secret.
 
+# The git server's image, built on the agentfs image the `agentfs`
+# service runs (AGENTFS_IMAGE, as in compose.yaml), so the server's
+# pre-receive hook is the same agentfs release (git-server/Dockerfile).
+x-git-server-build: &git-server-build
+  context: ./git-server
+  args:
+    AGENTFS_IMAGE: ${AGENTFS_IMAGE:-ghcr.io/mcurcio/agentfs:latest}
+
 services:
   agentfs-init:
     volumes:
@@ -38,7 +46,7 @@ services:
   # Makes the git server's certificate for the name `git-server`, and the
   # CA that signed it, on the first run; finds them on every later one.
   git-server-tls:
-    build: ./git-server
+    build: *git-server-build
     command: [tls]
     environment:
       GIT_SERVER_TLS_DIR: /tls
@@ -53,7 +61,7 @@ services:
   # for trying the example. Not hardened: use your own git host in real
   # use.
   git-server:
-    build: ./git-server
+    build: *git-server-build
     environment:
       GIT_SERVER_TLS_DIR: /tls
     secrets: [origin]

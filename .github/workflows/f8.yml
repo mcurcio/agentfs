@@ -110,7 +110,10 @@ jobs:
           cache-from: type=gha,scope=agentfs-image
           provenance: false
       - name: build the git server image
-        run: docker build -t agentfs-git-server:ci examples/docker/git-server
+        run: |
+          docker build -t agentfs-git-server:ci \
+            --build-arg AGENTFS_IMAGE=agentfs:ci \
+            examples/docker/git-server
       - name: FUSE
         run: |
           sudo modprobe fuse

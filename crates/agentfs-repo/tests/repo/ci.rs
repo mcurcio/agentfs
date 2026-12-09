@@ -1254,3 +1254,91 @@ fn hand_read_formats_are_found() {
     }
     assert!(format_problems(FORMAT_HOMES[0], "b\"Agentfs-Format: envelope-2\"").is_empty());
 }
+
+/// The git server image's directory: its pre-receive hook is the `agentfs`
+/// binary of the agentfs image its build argument `AGENTFS_IMAGE` names.
+const GIT_SERVER: &str = "examples/docker/git-server";
+
+/// The builds of the git server image in `text`, and each one that names no
+/// `AGENTFS_IMAGE` build argument, as `name:line` with the command's first
+/// line. Commands continued with `\` are read whole; comments are skipped.
+/// The Dockerfile has no default for the argument, so such a build fails;
+/// this finds it before a runner does.
+fn git_server_build_problems(name: &str, text: &str) -> (usize, Vec<String>) {
+    let (mut builds, mut problems) = (0, Vec::new());
+    let mut command = String::new();
+    let mut first = 0;
+    for (n, line) in text.lines().enumerate() {
+        let code = line.trim();
+        if command.is_empty() {
+            if code.starts_with('#') {
+                continue;
+            }
+            first = n + 1;
+        }
+        command.push_str(code.trim_end_matches('\\'));
+        command.push(' ');
+        if code.ends_with('\\') {
+            continue;
+        }
+        if command.contains("docker build") && command.contains(GIT_SERVER) {
+            builds += 1;
+            if !command.contains("--build-arg AGENTFS_IMAGE=") {
+                problems.push(format!(
+                    "{name}:{first}: builds {GIT_SERVER} without --build-arg AGENTFS_IMAGE= \
+                     (the agentfs image of the same commit, whose binary is its hook)"
+                ));
+            }
+        }
+        command.clear();
+    }
+    (builds, problems)
+}
+
+/// Every build of the git server image in the workflows and `ci/` pairs its
+/// pre-receive hook with the agentfs image of the same commit: it passes
+/// `AGENTFS_IMAGE` (examples/docker/git-server/Dockerfile, docs/docker.md).
+#[test]
+fn git_server_builds_name_their_agentfs_image() {
+    let root = root();
+    let mut files = Vec::new();
+    files_under(&root.join(".github"), &mut files);
+    files_under(&root.join("ci"), &mut files);
+    files.sort();
+    let (mut builds, mut problems) = (0, Vec::new());
+    for path in &files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let name = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
+        let (found, wrong) = git_server_build_problems(&name, &text);
+        builds += found;
+        problems.extend(wrong);
+    }
+    assert!(
+        builds >= 2,
+        "only {builds} builds of {GIT_SERVER} found: is the scan broken?"
+    );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn git_server_builds_without_their_agentfs_image_are_found() {
+    for bad in [
+        "        run: docker build -t agentfs-git-server:ci examples/docker/git-server\n",
+        "docker build -t s \\\n  --label a=b \\\n  examples/docker/git-server\n",
+    ] {
+        let (builds, problems) = git_server_build_problems("x.yml", bad);
+        assert_eq!((builds, problems.len()), (1, 1), "{bad}");
+    }
+    for good in [
+        "docker build -t s \\\n  --build-arg AGENTFS_IMAGE=agentfs:ci \\\n  examples/docker/git-server\n",
+        "# docker build -t s examples/docker/git-server\n",
+        "docker build -t agentfs:ci .\n",
+    ] {
+        assert!(
+            git_server_build_problems("x.sh", good).1.is_empty(),
+            "{good}"
+        );
+    }
+}

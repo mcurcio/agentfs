@@ -150,7 +150,8 @@ drains the volume; `stop_grace_period: 60s` gives it the time.
 
 **With a remote.** [`compose.remote.yaml`](../examples/docker/compose.remote.yaml)
 adds a throwaway git server (nginx and `git http-backend`, built from
-[`git-server/`](../examples/docker/git-server)), binds
+[`git-server/`](../examples/docker/git-server) on the agentfs image
+`AGENTFS_IMAGE` names, the one the `agentfs` service runs), binds
 [`config/remote`](../examples/docker/config/remote) as the operator
 settings instead (the remote `origin` at
 `https://git-server:8443/git/history.git`), and passes the credentials
@@ -194,8 +195,17 @@ remote are in
 [configuration.md](configuration.md#ssh-remotes).
 
 The same image, published as `ghcr.io/mcurcio/agentfs-git-server`, is the
-CSI chart's git server ([helm.md](helm.md#the-git-server)). Its entrypoint
-takes `init` (create `/srv/git/history.git` if it is missing, then exit),
+CSI chart's git server ([helm.md](helm.md#the-git-server)). Its
+pre-receive hook is the `agentfs` binary, copied from the agentfs image
+the build argument `AGENTFS_IMAGE` names; it has no default, so build it
+on the agentfs image of the same commit or release:
+
+```sh
+docker build --build-arg AGENTFS_IMAGE=ghcr.io/mcurcio/agentfs:<tag> \
+  -t agentfs-git-server examples/docker/git-server
+```
+
+Its entrypoint takes `init` (create `/srv/git/history.git` if it is missing, then exit),
 `serve` (HTTPS on port 8443 with the `tls.crt` and `tls.key` in
 `GIT_SERVER_TLS_DIR` when it is set, as here, else HTTP on port 8080),
 nothing (both, as here), or `tls` (make a throwaway CA's `ca.crt` in
