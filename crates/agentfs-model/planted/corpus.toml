@@ -953,3 +953,149 @@ replace = '''
             return;
         }
         let i = self.group_call(Call::Recover { tree: t });'''
+
+# The home protocol of remote-backed volumes (src/home.rs; the ledger's section 14,
+# rules H1 to H4). Each runs tests/home.rs first (planted/run.py, `targets`).
+
+[[bug]]
+id = "home_lease_the_hold_unchanged"
+rule = "H2"
+seeds = 64
+find = '''
+        args.push(format!("{}:{LINE}", line.value));'''
+replace = '''
+        if line.kind == Kind::Take {
+            args.push(format!("{}:{LINE}", line.value));
+        }'''
+
+[[bug]]
+id = "home_feed_a_follower_the_built_point"
+rule = "H2"
+seeds = 64
+find = '''
+                Some(self.known(line).root)'''
+replace = '''
+                self.node(n).tip.clone()'''
+
+[[bug]]
+id = "home_resume_a_take_from_the_record"
+rule = "H2"
+seeds = 64
+find = '''
+            Some(Phase::LayingOut {
+                line: None,
+                pending: None,
+                ..
+            }) => self.remove(n),'''
+replace = '''
+            Some(Phase::LayingOut {
+                pod,
+                line: None,
+                pending: None,
+            }) => self.node_mut(n).host.grant = Some(pod),'''
+
+[[bug]]
+id = "home_take_a_held_line_without_a_grant"
+rule = "H2"
+seeds = 64
+find = '''
+        let _ = seen;
+        self.set(
+            n,
+            Phase::Fenced {
+                hold,
+                view_open: true,
+                saved: false,
+            },
+        );'''
+replace = '''
+        self.take(n, hold, &seen);'''
+
+[[bug]]
+id = "home_mint_a_pending_while_one_is_unresolved"
+rule = "H3"
+seeds = 64
+find = '''
+        if pending.is_none() && tip != self.known(&line).root {'''
+replace = '''
+        if tip != self.known(&line).root {'''
+
+[[bug]]
+id = "home_unpublish_ok_at_serving"
+rule = "H4"
+seeds = 64
+find = '''
+                    Phase::Leaving {
+                        hold,
+                        line,
+                        pending: None,
+                    },
+                );
+                false'''
+replace = '''
+                    Phase::Leaving {
+                        hold,
+                        line,
+                        pending: None,
+                    },
+                );
+                true'''
+
+[[bug]]
+id = "home_unpublish_ok_at_fenced_before_the_save"
+rule = "H4"
+seeds = 64
+find = '''
+            Some(Phase::Fenced {
+                view_open: false,
+                saved: true,
+                ..
+            }) => {
+                self.remove(n);
+                true'''
+replace = '''
+            Some(Phase::Fenced {
+                view_open: false,
+                ..
+            }) => {
+                self.remove(n);
+                true'''
+
+[[bug]]
+id = "home_remove_a_fence_with_its_view_open"
+rule = "H4"
+seeds = 64
+find = '''
+        if !view_open {
+            self.remove(n);'''
+replace = '''
+        if true {
+            self.remove(n);'''
+
+[[bug]]
+id = "home_save_a_divergence_create_only"
+rule = "H2"
+seeds = 64
+find = '''
+                    args.push(format!("{}:{saved}", line.root));'''
+replace = '''
+                    args.push(format!("--force-with-lease={saved}:"));
+                    args.push(format!("{}:{saved}", line.root));'''
+
+[[bug]]
+id = "home_settle_with_line_tips_short_of_the_caches"
+rule = "H1"
+seeds = 64
+find = '''
+        let reached = self.reaches(n, seen);'''
+replace = '''
+        let reached = true;'''
+
+[[bug]]
+id = "home_settle_an_overtaken_leaving_cache_still_building"
+rule = "H1"
+seeds = 64
+find = '''
+        let built = self.node(n).records == self.node(n).built;'''
+replace = '''
+        let built = true;'''

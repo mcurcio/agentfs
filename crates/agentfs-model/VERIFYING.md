@@ -14,6 +14,17 @@ every save is a commit, and the rules decide what each tree shows. It is tests o
 agentfs crate. A design rule counts as designed when the model encodes it, its scenario tests show it, and
 every invariant holds after every step of every run. A rule that exists only in prose is not yet designed.
 
+The model has a second world beside the landing rules: the home protocol of remote-backed volumes
+(`src/home.rs`, `src/home/check.rs`, `src/home/kube.rs`; the ledger's section 14). A bare home, three nodes with
+caches and phase records, two mirrors, a producer and Kubernetes' attach-detach play on the real `git`; every push is
+split into Attempt (up to its send) and Apply (the receive), so any step runs between them, and Lose drops a reply.
+After every step its checks read the home's refs and each node's record and judge invariants I1 to I6, each failure
+printed `home_i<N>: ...`; each test ends with a fair schedule (`HomeWorld::finish`) that must settle every planned
+stop and serve a new start, `home_liveness` when it does not. Its tests are `tests/home.rs`: a scenario for each way a
+volume moves, and the seeded random runs `random_home_runs`, whose regression seeds are `REGRESSION` in that file
+(the seed variables below apply to it too). It shares no code with the landing model, so the digest and the
+conformance replay do not cover it.
+
 ## When to run what
 
 | You changed | Run |
@@ -87,6 +98,9 @@ cargo test --locked -p agentfs-model
 
 # The full sweep: the random runs and the groups at seeds 1..64, rounds at 1..16.
 AGENTFS_MODEL_SWEEP=1 cargo test --locked -p agentfs-model --test interleavings
+
+# The home protocol alone: its scenarios and random runs.
+cargo test --locked -p agentfs-model --test home
 
 # One rule's scenarios (they are named r<N>_... after the rule they show).
 cargo test --locked -p agentfs-model --test scenarios r9_
@@ -288,6 +302,9 @@ What counts: a bug is caught when an invariant or a scenario assertion fails bec
 a harness panic unrelated to the rule does not count. A check that no planted bug trips is not counted as
 protection: either plant a bug it should catch, or say in the pull request that it is unproven. A bug that
 nothing catches is a finding: add the missing check, then confirm it now catches the bug.
+
+The corpus's bugs in the home protocol (ids `home_*`, rules H1 to H4) run `tests/home.rs` first, then the
+landing model's targets (`planted/run.py`, `targets`).
 
 Planted bugs stay local. CI does not run them; record the results in the pull request body.
 

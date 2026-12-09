@@ -597,3 +597,42 @@ not judged: it writes a commit's files whole on a stopped volume.
   patches are just a kind of a fork".
   Tests: `r18_a_change_made_at_an_old_base_keeps_the_agents_lines`,
   `r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b`
+
+## 14. Homes
+
+A remote-backed volume's history lives on a git remote, its *home*, and a node holds only a cache of it. Its one
+lock is the ref `line` under the volume's prefix on the home: one commit naming the pod that holds the volume (its
+*hold*), the value it replaced, and the tips it carries. A *take* moves `line` to a new hold; a *stage* sends new
+tips; a *release* frees the line at a planned stop. The design is
+[the remote-backed rework](future/remote-backed-rework.md), which the owner approved with its slice plan on
+2026-12-09 ("Approved", `OWNER-GUIDANCE.md`); the model of it is `crates/agentfs-model/src/home.rs`, on the real
+`git` program, its tests `crates/agentfs-model/tests/home.rs`.
+
+- **H1** · owner · R1 of the rework: a planned move (a drain) waits until the home holds everything. A cache answers
+  NodeUnpublish OK only once its release has landed with the cache's tips, or, overtaken by another hold, once its
+  journal is built and the line reaches every cache tip; otherwise it is fenced and saves under `fenced/<hold>/`
+  what the home lacks. Owner, 2026-12-07, asked as an absolute requirement "Must a planned move (a drain) wait until
+  the git server has everything?": "Yes".
+  Tests: `a_planned_move_waits_for_the_home`, `a_drain_under_a_live_writer`,
+  `an_overtaken_leaving_cache_the_line_lacks_is_fenced`, `an_overtaken_leaving_cache_still_building_is_fenced`
+- **H2** · approved · Rule L: every write to a home moves `line`, leased at the value its writer last landed, in one
+  atomic push with every tip it changes, each tip sent plain, so the home's compare-and-swap is the lock and a writer
+  that no longer holds the line lands nothing. A take needs the grant a Publish carries (or an operator's command
+  naming the hold it replaces), and no take is resumed from disk. A tip another writer moved keeps its value; the
+  writer's goes to `diverged/<ref>/<found>`, create or forward, and the line still moves. Followers (mirrors, the
+  published branch) get landed values only. Owner, 2026-12-09, of the design and its slice plan: "Approved".
+  Tests: `a_forced_detach_and_a_return`, `a_death_while_laying_out_never_resumes_the_take`,
+  `a_divergence_is_saved_and_forwarded`, `a_follower_gets_only_landed_values`, `random_home_runs`
+- **H3** · approved · One pending, sent again until resolved: a writer records its next `line` value in its phase
+  record before sending it. A write not reported landed is judged by reading `line`: equal to the pending, landed;
+  equal to the pending's previous value, sent again; anything else, overtaken. No new pending is made while one is
+  unresolved, so a push that lands late is the one awaited. Owner, 2026-12-09: "Approved".
+  Tests: `a_lost_reply_is_sent_again_and_lands_once`,
+  `a_plugin_restart_and_host_crashes_resume_from_the_record`, `random_home_runs`
+- **H4** · approved · The NodeUnpublish table: a serving or leaving cache, or one laying out after its take landed
+  or while one is pending, answers `Aborted` until it settles; a fenced cache answers `Aborted` until its view is
+  closed and every recorded change is saved under `fenced/`; a cache laying out with no take, a settled or removed
+  cache, or none, answers OK. A cache is removed only once settled, or fenced with its view closed and saved. Owner,
+  2026-12-09: "Approved".
+  Tests: `a_drain_under_a_live_writer`, `a_forced_detach_and_a_return`,
+  `a_plugin_restart_and_host_crashes_resume_from_the_record`
