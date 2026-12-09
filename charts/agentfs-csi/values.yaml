@@ -173,8 +173,9 @@ alerts:
 # Where the node plugins reach the chart's git server as the home of
 # remote-backed volumes (docs/csi.md "Remote-backed volumes"): a class with
 # `homeRemote: agentfs-server` makes each claim's volume a repository of its
-# own there, `<install>/<volume>.git`, with a login of its own, kept in the
-# Secret `agentfs-home-<pv>` in this namespace.
+# own there, `<install>/<id>.git` (`<id>` the volume's id, its CSI handle),
+# with random logins of its own, kept in the Secret `agentfs-home-<pv>` in
+# this namespace.
 homeServer:
   # -- The server's URL, `https://host:port`. Empty: the chart's own server
   # (`https://agentfs-git-server.<namespace>.svc:<server.service.port>`) when
@@ -196,7 +197,7 @@ server:
   enabled: false
   # -- This install's name on the server: its install login's username, a
   # DNS label unique on the server. Every repository of this install is
-  # `<install>/<volume>.git`.
+  # `<install>/<id>.git`.
   install: local
   image:
     # -- The server's image (examples/docker/git-server).

@@ -90,7 +90,7 @@ in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }
 
 # git on the source's history, in the node plugin.
-hgit() { in_plugin git --git-dir "$BASE/$SOURCE_PV/state/history.git" "$@"; }
+hgit() { in_plugin git --git-dir "$BASE/$SOURCE_ID/state/history.git" "$@"; }
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
 
@@ -218,6 +218,9 @@ kubectl apply -k ci/k8s-csi/forks/apps
 ka wait --for=condition=Ready pod/writer --timeout=300s >/dev/null || fail "the writer never became Ready"
 SOURCE_PV=$(ka get pvc source -o jsonpath='{.spec.volumeName}')
 [ -n "$SOURCE_PV" ] || fail "the source claim is not bound"
+# The source volume's id, its CSI handle, names its directory.
+SOURCE_ID=$(kubectl get pv "$SOURCE_PV" -o jsonpath='{.spec.csi.volumeHandle}')
+[ -n "$SOURCE_ID" ] || fail "the PV $SOURCE_PV has no handle"
 in_pod writer 'printf "from the source" > /data/shared.txt'
 until_ok 120 "the source's history has shared.txt" history_file_is shared.txt "from the source"
 fork_claim_and_pod child source

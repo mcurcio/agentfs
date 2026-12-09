@@ -282,12 +282,14 @@ P1_UID=$(ka get pod "$P1" -o jsonpath='{.metadata.uid}')
 PV=$(ka get pvc data -o jsonpath='{.spec.volumeName}')
 [ -n "$PV" ] || fail "the claim is not bound"
 assert_eq "$DRIVER" "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.driver}')" "the PV names the agentfs driver"
-V=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volume}')
-# The CSI volume id, `<pv>.home-origin`: the node's directory of the volume.
+V=$(pv_identity "$PV" .volume.name)
+# The CSI handle is the volume's id: the node's directory of the volume and
+# its cache's name.
 HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
-assert_eq "$PV.home-origin" "$HANDLE" "the PV's handle names its home"
+assert_eq "$HANDLE origin" "$(pv_identity "$PV" .volume.id) $(pv_identity "$PV" .home.remote)" \
+  "the PV's identity names its id, the handle, and its home"
 docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no claim record of the volume on A"
-ID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volumeId}')
+ID=$HANDLE
 assert_eq serving "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A holds the volume's cache, serving"
 P=refs/agentfs/$V/v0
 ROOT=$P/root

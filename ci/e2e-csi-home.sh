@@ -8,8 +8,8 @@
 #
 #   a. CreateVolume makes the volume on its home: the PV names the driver,
 #      carries the volume's id and pins no node (it selects the plugin's
-#      topology key), and its handle is
-#      `<pv>.home-origin`; the server holds the volume's prefix; the pod on A
+#      topology key), and its handle is the id of its identity, whose
+#      home is origin; the server holds the volume's prefix; the pod on A
 #      sees an agentfs mount;
 #   b. the pod on A writes files and a SQLite database; a plain drain of A
 #      (every pod on it evicted, a controller pod there included, which the
@@ -290,13 +290,14 @@ assert_eq "$DRIVER" "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.driver}')" "
 assert_eq "topology.agentfs.mcurcio.github.io/plugin In true" \
   "$(kubectl get pv "$PV" -o jsonpath='{range .spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*]}{.key} {.operator} {.values[*]}{"\n"}{end}')" \
   "the PV pins no node: it selects any node running the plugin"
-assert_eq origin "$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.homeRemote}')" "the PV names its home"
-ID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volumeId}')
-[ -n "$ID" ] || fail "the PV carries no volumeId"
-V=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volume}')
-# The CSI volume id: every node knows a remote-backed volume by it.
+assert_eq "remote origin" "$(pv_identity "$PV" .home.kind) $(pv_identity "$PV" .home.remote)" \
+  "the PV's identity names its home"
+ID=$(pv_identity "$PV" .volume.id)
+if [ -z "$ID" ] || [ "$ID" = null ]; then fail "the PV's identity carries no id"; fi
+V=$(pv_identity "$PV" .volume.name)
+# The CSI handle is the volume's id: every node knows the volume by it.
 HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
-assert_eq "$PV.home-origin" "$HANDLE" "the PV's handle names its home"
+assert_eq "$ID" "$HANDLE" "the PV's handle is its identity's id"
 echo "volume $V ($PV, handle $HANDLE), id $ID, first pod $P1"
 ROOT=refs/agentfs/$V/v0/root
 rgit rev-parse -q --verify "$ROOT" >/dev/null || fail "the home holds no $ROOT"

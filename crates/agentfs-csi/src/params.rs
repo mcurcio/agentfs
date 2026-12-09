@@ -9,10 +9,10 @@
 //! | Parameter | Meaning |
 //! |---|---|
 //! | `profile` | required: `<profile>.config`, `.exclude`, `.attributes` in the profiles directory |
-//! | `volumeName` | the agentfs volume name, a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}`; default [`DEFAULT_TEMPLATE`] (with the provisioner's `--extra-create-metadata`), else the PV name. In a static PV's attributes, a literal name |
+//! | `volumeName` | the agentfs volume name, a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}`; default [`DEFAULT_TEMPLATE`] (with the provisioner's `--extra-create-metadata`), else the PV name |
 //! | `onDelete` | `retain` only: DeleteVolume keeps the volume |
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
-//! | `homeRemote` | a remote-backed volume ([`HomeParams`]): the remote of the profile that is its home, or `agentfs-server`, the chart's git server ([`HomeKind::Server`]); its claims are ReadWriteOncePod only. The volume context carries it back with the volume's id, `volumeId`, and on the chart's server its `install` |
+//! | `homeRemote` | a remote-backed volume: the remote of the profile that is its home, or `agentfs-server`, the chart's git server (`VolumeHome::Server`); its claims are ReadWriteOncePod only |
 //!
 //! `startFrom`, `workloadMounts` and `onDelete: delete` are refused: they
 //! are not built on tree volumes. A node-homed volume never moves
@@ -20,19 +20,28 @@
 //! provisioner's metadata) are read for the template and otherwise
 //! ignored; any other key is refused.
 //!
+//! CreateVolume writes the volume context once: `profile` and `identity`,
+//! the claim's identity record ([`agentfs_contracts::identity`]), whose
+//! volume id, `claim_id(<PV name>)`, is the CSI handle of every volume. Every
+//! node call and the attach step read it back through
+//! [`VolumeParams::from_context`], the identity's one parser; a static PV
+//! carries the same two attributes.
+//!
 //! A fork class's claim is a keyed fork in its source claim's volume
 //! ([`ForkClass`]): `landing` (`automatic`, the default, or `approval`,
 //! which Trees refuses) and `link` (`linked` only). It takes everything
 //! else from its source.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use agentfs_contracts::identity::{
+    self, ClaimIdentity, IDENTITY_KEY, IDENTITY_VERSION, IdentityError, InstallId, Role,
+    SERVER_REMOTE, ServerPath, ServerRepo, claim_id,
+};
 use agentfs_contracts::name::{Label, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::trees::{ForkSettings, Landing};
-use agentfs_contracts::volume::VolumeId;
-
-use crate::server_home::{InstallId, SERVER_REMOTE};
+use agentfs_contracts::volume::{VolumeHome, VolumeId, VolumeIdentity};
 
 /// The provisioner's metadata keys (`--extra-create-metadata`).
 pub const PVC_NAME: &str = "csi.storage.k8s.io/pvc/name";
@@ -46,14 +55,8 @@ pub const POD_UID: &str = "csi.storage.k8s.io/pod.uid";
 /// Set by the kubelet for inline (ephemeral) volumes, which are refused.
 pub const EPHEMERAL: &str = "csi.storage.k8s.io/ephemeral";
 
-/// The class parameter, and volume context key, naming a remote-backed
-/// volume's home.
+/// The class parameter naming a remote-backed volume's home.
 pub const HOME_REMOTE: &str = "homeRemote";
-/// The volume context key carrying a remote-backed volume's id.
-pub const VOLUME_ID: &str = "volumeId";
-/// The volume context key carrying the install a volume on the chart's git
-/// server was made by (`crate::server_home::InstallId`).
-pub const INSTALL: &str = "install";
 
 /// What a remote-backed claim of an access mode other than ReadWriteOncePod
 /// is told.
@@ -101,31 +104,19 @@ pub enum ParamError {
         "unknown StorageClass parameter {0:?} (known: profile, volumeName, onDelete, fork, homeRemote)"
     )]
     UnknownKey(String),
-    #[error(
-        "unknown volume attribute {0:?} (known: profile, volumeName (or volume), onDelete, homeRemote, volumeId, install)"
-    )]
+    #[error("unknown volume attribute {0:?} (known: profile, identity)")]
     UnknownAttribute(String),
     #[error("homeRemote {0:?} is not a valid remote name")]
     BadHomeRemote(String),
-    #[error("volumeId {0:?} is not a volume id (a hyphenated UUID)")]
-    BadVolumeId(String),
-    /// A static PV's attributes with `homeRemote` and no `volumeId`, or the
-    /// other way round.
-    #[error("homeRemote and volumeId go together: a remote-backed volume is named by both")]
-    HomeWithoutId,
-    /// A static PV on the chart's git server without its `install`.
+    /// A server-homed create without the install it is made under.
     #[error(
-        "homeRemote agentfs-server needs install, the install that made the volume on the chart's \
-         git server (its repository is <install>/<volume>.git)"
+        "homeRemote agentfs-server makes the volume under the install of the install login, \
+         and CreateVolume was given none (its repository is <install>/<volume id>.git)"
     )]
     ServerWithoutInstall,
-    /// `install` on a volume whose home is no chart's git server.
-    #[error("install is the chart's git server's only (homeRemote: agentfs-server)")]
-    InstallWithoutServer,
-    #[error("install {0:?}: {1}")]
-    BadInstall(String, String),
-    #[error("the volume attributes name two volumes, {a:?} and {b:?} (volume and volumeName)")]
-    ConflictingNames { a: String, b: String },
+    /// The volume context's identity record.
+    #[error("{0}")]
+    Identity(#[from] IdentityError),
     #[error(
         "volumeName {template:?}: unknown placeholder {{{name}}} (known: pvcNamespace, pvcName, pvName)"
     )]
@@ -172,77 +163,19 @@ pub enum ParamError {
     BadPod { what: &'static str, value: String },
 }
 
-/// A tree volume's settings, from CreateVolume's parameters or a static
-/// PV's volume attributes.
+/// A tree volume's settings, from CreateVolume's parameters or a volume
+/// context (a static PV's included).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeParams {
     pub profile: String,
-    pub name: VolumeName,
-    /// A remote-backed volume's home; none for a node-homed one.
-    pub home: Option<HomeParams>,
+    pub identity: ClaimIdentity,
 }
 
-/// A remote-backed volume's home (`homeRemote`, docs/csi.md): the remote of
-/// the profile its history lives on, and its id once CreateVolume made it
-/// there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HomeParams {
-    pub remote: RemoteName,
-    /// None in a class's parameters; the volume context always carries it.
-    pub id: Option<VolumeId>,
-    /// On the chart's git server, the install whose repository holds the
-    /// volume: none in a class's parameters (CreateVolume takes it from
-    /// the install login), always in a server-homed volume's context.
-    pub install: Option<InstallId>,
-}
-
-/// Where a remote-backed volume's home is: the one place the reserved name
-/// is compared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HomeKind {
-    /// `agentfs-server`: the chart's git server, one repository and one
-    /// login per volume ([`crate::server_home`]).
-    Server,
-    /// A remote of the profile: any remote, its credentials the operator's.
-    Remote,
-}
-
-impl HomeParams {
-    /// A class's home: its remote, no id and no install yet.
-    pub fn of_class(remote: RemoteName) -> Self {
-        Self {
-            remote,
-            id: None,
-            install: None,
-        }
-    }
-
-    /// Which kind of home this is.
-    pub fn kind(&self) -> HomeKind {
-        kind_of(&self.remote)
-    }
-}
-
-/// Which kind of home `remote` names.
-pub fn kind_of(remote: &RemoteName) -> HomeKind {
-    if remote.as_str() == SERVER_REMOTE {
-        HomeKind::Server
-    } else {
-        HomeKind::Remote
-    }
-}
-
-/// Whether a PV name holds a UUID (csi-provisioner names each PV
-/// `pvc-<claim UID>`): a remote-backed volume's name on its home must be
-/// unique, and the PV name is what makes it so.
-pub fn holds_uuid(pv_name: &str) -> bool {
-    let bytes = pv_name.as_bytes();
-    bytes.windows(36).any(|w| {
-        w.iter().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => *b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-    })
+/// Whether the class's `homeRemote` is the chart's git server.
+pub fn is_server_class(parameters: &HashMap<String, String>) -> bool {
+    parameters
+        .get(HOME_REMOTE)
+        .is_some_and(|home| home == SERVER_REMOTE)
 }
 
 /// `onDelete`: only `retain` is built.
@@ -255,15 +188,19 @@ fn on_delete(value: &str) -> Result<(), ParamError> {
 }
 
 impl VolumeParams {
-    /// From CreateVolume: `pv_name` is the PV name the CO chose,
-    /// `parameters` the StorageClass's (plus the provisioner's metadata).
+    /// From CreateVolume: `request_name` is the PV name the CO chose,
+    /// `parameters` the StorageClass's (plus the provisioner's metadata),
+    /// `install` the install login's, on the chart's git server. The volume
+    /// id is [`claim_id`]`(request_name)` for every class, so a retried
+    /// create names the same volume and a claim made again a new one.
     pub fn from_create(
-        pv_name: &str,
+        request_name: &str,
         parameters: &HashMap<String, String>,
+        install: Option<&InstallId>,
     ) -> Result<Self, ParamError> {
         let mut profile = None;
         let mut template = None;
-        let mut home = None;
+        let mut remote = None;
         // Refusals in a fixed order, so a class with several gets the same
         // answer every time.
         let mut keys: Vec<&String> = parameters.keys().collect();
@@ -276,7 +213,7 @@ impl VolumeParams {
                 "onDelete" => on_delete(value)?,
                 "startFrom" => return Err(ParamError::StartFromNotBuilt),
                 "workloadMounts" => return Err(ParamError::WorkloadMountsNotBuilt),
-                HOME_REMOTE => home = Some(remote_name(value)?),
+                HOME_REMOTE => remote = Some(remote_name(value)?),
                 "fork" if value == "false" => {}
                 "fork" if value == "true" => return Err(ParamError::ForkClass),
                 "fork" => return Err(ParamError::BadFork(value.clone())),
@@ -289,112 +226,95 @@ impl VolumeParams {
         }
         let profile = profile.ok_or(ParamError::MissingProfile)?;
         validate_profile(&profile)?;
-        let name = unique_volume_name(pv_name, template, parameters)?;
-        let home = home.map(HomeParams::of_class);
+        let name = unique_volume_name(request_name, template, parameters)?;
+        let id = claim_id(request_name);
+        let home = match remote {
+            None => VolumeHome::Node,
+            Some(remote) if remote.as_str() == SERVER_REMOTE => {
+                let install = install.ok_or(ParamError::ServerWithoutInstall)?;
+                VolumeHome::Server(ServerRepo::new(
+                    ServerPath::of(install.clone(), id),
+                    Role::Home,
+                ))
+            }
+            Some(remote) => VolumeHome::Remote(remote),
+        };
         Ok(Self {
             profile,
-            name,
-            home,
+            identity: ClaimIdentity {
+                version: IDENTITY_VERSION,
+                volume: VolumeIdentity { name, id },
+                home,
+                server_mirror: None,
+            },
         })
     }
 
-    /// From a static PV's `volumeAttributes`: `profile` (required),
-    /// `volumeName` or `volume` (a literal name, not a template; default:
-    /// the volume handle) and `onDelete` (`retain` only). Keys under the
-    /// CO's prefixes are ignored; any other key is refused, so a typo fails
-    /// loudly rather than naming the volume after its handle.
-    pub fn from_static(
+    /// From a volume context, which CreateVolume wrote or an operator's
+    /// static PV carries: `profile` and `identity`, read by the identity's
+    /// one parser against the CSI handle. Keys under the CO's prefixes are
+    /// ignored; any other key is refused, so a typo fails loudly.
+    pub fn from_context(
         handle: &str,
-        attributes: &HashMap<String, String>,
+        context: &HashMap<String, String>,
     ) -> Result<Self, ParamError> {
         let mut profile = None;
-        let mut names: Vec<&str> = Vec::new();
-        let mut remote = None;
-        let mut id = None;
-        let mut install = None;
-        let mut keys: Vec<&String> = attributes.keys().collect();
+        let mut keys: Vec<&String> = context.keys().collect();
         keys.sort();
         for key in keys {
-            let value = &attributes[key];
             match key.as_str() {
-                "profile" => profile = Some(value.clone()),
-                "volume" | "volumeName" => names.push(value),
-                "onDelete" => on_delete(value)?,
-                HOME_REMOTE => remote = Some(remote_name(value)?),
-                VOLUME_ID => id = Some(volume_id(value)?),
-                INSTALL => {
-                    install = Some(
-                        InstallId::parse(value)
-                            .map_err(|e| ParamError::BadInstall(value.clone(), e.to_string()))?,
-                    );
-                }
+                "profile" => profile = Some(context[key].clone()),
+                IDENTITY_KEY => {}
                 k if CO_CONTEXT_PREFIXES.iter().any(|p| k.starts_with(p)) => {}
                 other => return Err(ParamError::UnknownAttribute(other.to_owned())),
             }
         }
         let profile = profile.ok_or(ParamError::MissingProfile)?;
         validate_profile(&profile)?;
-        let name = match names.as_slice() {
-            [] => handle,
-            [one] => *one,
-            [a, b] if a == b => *a,
-            [a, b, ..] => {
-                return Err(ParamError::ConflictingNames {
-                    a: (*a).to_owned(),
-                    b: (*b).to_owned(),
-                });
-            }
-        };
-        let name = VolumeName::parse(name).map_err(|_| ParamError::BadVolumeName {
-            template: "volumeName".into(),
-            value: name.to_owned(),
-        })?;
-        let home = match (remote, id) {
-            (None, None) => None,
-            (Some(remote), Some(id)) => Some(HomeParams {
-                remote,
-                id: Some(id),
-                install: None,
-            }),
-            _ => return Err(ParamError::HomeWithoutId),
-        };
-        let home = match (home, install) {
-            (Some(mut home), Some(install)) if home.kind() == HomeKind::Server => {
-                home.install = Some(install);
-                Some(home)
-            }
-            (Some(home), None) if home.kind() == HomeKind::Server => {
-                return Err(ParamError::ServerWithoutInstall);
-            }
-            (_, Some(_)) => return Err(ParamError::InstallWithoutServer),
-            (home, None) => home,
-        };
+        let record: BTreeMap<String, String> = context
+            .get(IDENTITY_KEY)
+            .map(|text| (IDENTITY_KEY.to_owned(), text.clone()))
+            .into_iter()
+            .collect();
         Ok(Self {
             profile,
-            name,
-            home,
+            identity: identity::parse(handle, &record)?,
         })
     }
 
     /// The volume context CreateVolume returns, which every node call
-    /// carries back: `profile` and `volume`, and a remote-backed volume's
-    /// `homeRemote` and `volumeId`. It reads back with
-    /// [`VolumeParams::from_static`].
+    /// carries back: `profile` and `identity`, nothing else. It reads back
+    /// with [`VolumeParams::from_context`].
     pub fn to_context(&self) -> HashMap<String, String> {
-        let mut context = HashMap::from([
+        HashMap::from([
             ("profile".to_owned(), self.profile.clone()),
-            ("volume".to_owned(), self.name.as_str().to_owned()),
-        ]);
-        if let Some(home) = &self.home {
-            context.insert(HOME_REMOTE.to_owned(), home.remote.as_str().to_owned());
-            if let Some(id) = home.id {
-                context.insert(VOLUME_ID.to_owned(), id.0.hyphenated().to_string());
-            }
-            if let Some(install) = &home.install {
-                context.insert(INSTALL.to_owned(), install.as_str().to_owned());
-            }
-        }
-        context
+            (IDENTITY_KEY.to_owned(), self.identity.to_context()),
+        ])
+    }
+
+    /// The agentfs volume name.
+    pub fn name(&self) -> &VolumeName {
+        &self.identity.volume.name
+    }
+
+    /// The volume id: the CSI handle.
+    pub fn id(&self) -> VolumeId {
+        self.identity.volume.id
+    }
+
+    /// The CSI handle: the volume id's text.
+    pub fn handle(&self) -> String {
+        self.id().0.hyphenated().to_string()
+    }
+
+    /// Where its history lives.
+    pub fn home(&self) -> &VolumeHome {
+        &self.identity.home
+    }
+
+    /// Whether it is remote-backed (any home but the node).
+    pub fn is_remote(&self) -> bool {
+        !matches!(self.identity.home, VolumeHome::Node)
     }
 }
 
@@ -452,13 +372,6 @@ impl ForkClass {
 /// A `homeRemote` value: a remote name.
 fn remote_name(value: &str) -> Result<RemoteName, ParamError> {
     RemoteName::parse(value).map_err(|_| ParamError::BadHomeRemote(value.to_owned()))
-}
-
-/// A `volumeId` value: a hyphenated UUID.
-fn volume_id(value: &str) -> Result<VolumeId, ParamError> {
-    uuid::Uuid::try_parse(value)
-        .map(VolumeId)
-        .map_err(|_| ParamError::BadVolumeId(value.to_owned()))
 }
 
 /// Whether the StorageClass is a fork class (`fork: "true"`).
@@ -607,21 +520,25 @@ mod tests {
         m
     }
 
+    fn create(
+        name: &str,
+        parameters: &HashMap<String, String>,
+    ) -> Result<VolumeParams, ParamError> {
+        VolumeParams::from_create(name, parameters, None)
+    }
+
     #[test]
     fn every_accepted_key() {
-        let p = VolumeParams::from_create("pvc-1", &with_meta(&[("profile", "p")])).unwrap();
-        assert_eq!(
-            p,
-            VolumeParams {
-                profile: "p".into(),
-                name: name("apps.data.pvc-1"),
-                home: None,
-            }
-        );
+        let p = create("pvc-1", &with_meta(&[("profile", "p")])).unwrap();
+        assert_eq!(p.profile, "p");
+        assert_eq!(p.name(), &name("apps.data.pvc-1"));
+        assert_eq!(p.id(), claim_id("pvc-1"));
+        assert_eq!(p.home(), &VolumeHome::Node);
+        assert_eq!(p.identity.server_mirror, None);
         // Without the metadata the PV name is the volume name.
-        let p = VolumeParams::from_create("pvc-2", &map(&[("profile", "p")])).unwrap();
-        assert_eq!(p.name, name("pvc-2"));
-        let p = VolumeParams::from_create(
+        let p = create("pvc-2", &map(&[("profile", "p")])).unwrap();
+        assert_eq!(p.name(), &name("pvc-2"));
+        let p = create(
             "pvc-1",
             &with_meta(&[
                 ("profile", "web-1"),
@@ -632,13 +549,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.profile, "web-1");
-        assert_eq!(p.name, name("x-data-pvc-1"));
+        assert_eq!(p.name(), &name("x-data-pvc-1"));
+        let context = p.to_context();
         assert_eq!(
-            p.to_context(),
-            map(&[("profile", "web-1"), ("volume", "x-data-pvc-1")])
+            context
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["identity", "profile"].into(),
+            "profile and identity, nothing else"
         );
-        // The context reads back as a static PV's attributes.
-        assert_eq!(VolumeParams::from_static("h", &p.to_context()).unwrap(), p);
+        // The context reads back against the handle, the volume id.
+        assert_eq!(
+            VolumeParams::from_context(&p.handle(), &context).unwrap(),
+            p
+        );
     }
 
     #[test]
@@ -646,9 +571,7 @@ mod tests {
         let refused = |extra: &[(&str, &str)]| {
             let mut m = with_meta(&[("profile", "p")]);
             m.extend(map(extra));
-            VolumeParams::from_create("pvc-1", &m)
-                .unwrap_err()
-                .to_string()
+            create("pvc-1", &m).unwrap_err().to_string()
         };
         assert_eq!(
             refused(&[("onDelete", "delete")]),
@@ -714,7 +637,7 @@ mod tests {
              name ([A-Za-z0-9][A-Za-z0-9._-]*, no '..', no .lock suffix)"
         );
         assert_eq!(
-            VolumeParams::from_create(
+            create(
                 "pvc-1",
                 &map(&[("profile", "p"), ("volumeName", "{pvcName}.{pvName}")])
             )
@@ -724,11 +647,11 @@ mod tests {
              csi-provisioner with --extra-create-metadata)"
         );
         assert_eq!(
-            VolumeParams::from_create("pvc-1", &map(&[])).unwrap_err(),
+            create("pvc-1", &map(&[])).unwrap_err(),
             ParamError::MissingProfile
         );
         assert_eq!(
-            VolumeParams::from_create("pvc-1", &map(&[("profile", "Bad")])).unwrap_err(),
+            create("pvc-1", &map(&[("profile", "Bad")])).unwrap_err(),
             ParamError::BadProfile("Bad".into())
         );
     }
@@ -808,48 +731,49 @@ mod tests {
         );
     }
 
+    /// A static PV carries `profile` and `identity`, read against its
+    /// handle; a key it does not know is refused.
     #[test]
     fn static_attributes() {
-        let p = VolumeParams::from_static("h", &map(&[("profile", "p")])).unwrap();
-        assert_eq!(p.name, name("h"));
-        let p = VolumeParams::from_static(
-            "h",
-            &map(&[
-                ("profile", "p"),
-                ("volumeName", "apps.data.pvc-1"),
-                ("onDelete", "retain"),
-                ("storage.kubernetes.io/csiProvisionerIdentity", "x"),
-                (POD_NAME, "w"),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(p.name, name("apps.data.pvc-1"));
+        let p = create("pvc-1", &with_meta(&[("profile", "p")])).unwrap();
+        let mut context = p.to_context();
+        context.insert(
+            "storage.kubernetes.io/csiProvisionerIdentity".into(),
+            "x".into(),
+        );
+        context.insert(POD_NAME.into(), "w".into());
         assert_eq!(
-            VolumeParams::from_static(
-                "h",
-                &map(&[("profile", "p"), ("volume", "a"), ("volumeName", "b")])
-            )
-            .unwrap_err(),
-            ParamError::ConflictingNames {
-                a: "a".into(),
-                b: "b".into()
-            }
+            VolumeParams::from_context(&p.handle(), &context),
+            Ok(p.clone())
+        );
+        for old in ["volumeName", "volume", "homeRemote", "volumeId", "install"] {
+            let mut stale = p.to_context();
+            stale.insert(old.into(), "x".into());
+            assert_eq!(
+                VolumeParams::from_context(&p.handle(), &stale),
+                Err(ParamError::UnknownAttribute(old.into()))
+            );
+        }
+        assert_eq!(
+            VolumeParams::from_context("pvc-1", &p.to_context()),
+            Err(ParamError::Identity(IdentityError::HandleNotId {
+                handle: "pvc-1".into(),
+                id: p.handle()
+            }))
         );
         assert_eq!(
-            VolumeParams::from_static("h", &map(&[("profile", "p"), ("volumename", "x")]))
-                .unwrap_err(),
-            ParamError::UnknownAttribute("volumename".into())
+            VolumeParams::from_context(&p.handle(), &map(&[("profile", "p")])),
+            Err(ParamError::Identity(IdentityError::Missing))
         );
+        let mut no_profile = p.to_context();
+        no_profile.remove("profile");
         assert_eq!(
-            VolumeParams::from_static("h", &map(&[("profile", "p"), ("onDelete", "delete")]))
-                .unwrap_err(),
-            ParamError::OnDeleteNotBuilt
+            VolumeParams::from_context(&p.handle(), &no_profile),
+            Err(ParamError::MissingProfile)
         );
-        assert!(matches!(
-            VolumeParams::from_static("h", &map(&[("profile", "p"), ("volume", "a b")]))
-                .unwrap_err(),
-            ParamError::BadVolumeName { .. }
-        ));
+        let mut on_delete = p.to_context();
+        on_delete.insert("onDelete".into(), "retain".into());
+        assert!(VolumeParams::from_context(&p.handle(), &on_delete).is_err());
     }
 
     #[test]
@@ -875,46 +799,28 @@ mod tests {
         assert!(!is_ephemeral(&map(&[(EPHEMERAL, "false")])));
     }
 
-    /// `homeRemote` makes a remote-backed class; its volume context carries
-    /// the home and the id back, and a static PV needs both. A fork class
-    /// takes its source's.
+    /// `homeRemote` makes a remote-backed class; its identity names the
+    /// home; a fork class takes its source's.
     #[test]
     fn a_home_remote_and_its_id() {
-        let p = VolumeParams::from_create(
+        let p = create(
             "pvc-1",
             &with_meta(&[("profile", "p"), (HOME_REMOTE, "server")]),
         )
         .unwrap();
-        let home = p.home.clone().unwrap();
-        assert_eq!(home.remote.as_str(), "server");
-        assert_eq!(home.id, None);
         assert_eq!(
-            VolumeParams::from_create("pvc-1", &map(&[("profile", "p"), (HOME_REMOTE, "a b")])),
+            p.home(),
+            &VolumeHome::Remote(RemoteName::parse("server").unwrap())
+        );
+        assert!(p.is_remote());
+        assert_eq!(p.id(), claim_id("pvc-1"));
+        assert_eq!(
+            VolumeParams::from_context(&p.handle(), &p.to_context()),
+            Ok(p)
+        );
+        assert_eq!(
+            create("pvc-1", &map(&[("profile", "p"), (HOME_REMOTE, "a b")])),
             Err(ParamError::BadHomeRemote("a b".into()))
-        );
-        let id = VolumeId(uuid::Uuid::from_u128(7));
-        let made = VolumeParams {
-            home: Some(HomeParams {
-                id: Some(id),
-                ..home
-            }),
-            ..p
-        };
-        let context = made.to_context();
-        assert_eq!(context[HOME_REMOTE], "server");
-        assert_eq!(context[VOLUME_ID], "00000000-0000-0000-0000-000000000007");
-        assert_eq!(VolumeParams::from_static("pvc-1", &context), Ok(made));
-        let mut no_id = context.clone();
-        no_id.remove(VOLUME_ID);
-        assert_eq!(
-            VolumeParams::from_static("pvc-1", &no_id),
-            Err(ParamError::HomeWithoutId)
-        );
-        let mut bad = context;
-        bad.insert(VOLUME_ID.into(), "x".into());
-        assert_eq!(
-            VolumeParams::from_static("pvc-1", &bad),
-            Err(ParamError::BadVolumeId("x".into()))
         );
         assert_eq!(
             ForkClass::from_create(&map(&[("fork", "true"), (HOME_REMOTE, "server")])),
@@ -922,60 +828,28 @@ mod tests {
         );
     }
 
-    /// `agentfs-server` is the chart's git server: [`HomeKind`] says so,
-    /// once, and its context carries the install back; a static PV on it
-    /// needs the install, and no other home takes one.
+    /// `agentfs-server` is the chart's git server: its repository is
+    /// `<install>/<id>.git` under the install login's install, which the
+    /// create must be given.
     #[test]
     fn server_kind_is_resolved_once() {
-        let p = VolumeParams::from_create(
-            "pvc-1",
-            &with_meta(&[("profile", "p"), (HOME_REMOTE, "agentfs-server")]),
-        )
-        .unwrap();
-        let home = p.home.clone().unwrap();
-        assert_eq!(home.kind(), HomeKind::Server);
-        assert_eq!(home.install, None, "a class names no install");
+        let class = with_meta(&[("profile", "p"), (HOME_REMOTE, "agentfs-server")]);
+        assert!(is_server_class(&class));
+        assert!(!is_server_class(&map(&[(HOME_REMOTE, "server")])));
         assert_eq!(
-            HomeParams::of_class(RemoteName::parse("server").unwrap()).kind(),
-            HomeKind::Remote
-        );
-        let made = VolumeParams {
-            home: Some(HomeParams {
-                id: Some(VolumeId(uuid::Uuid::from_u128(7))),
-                install: Some(InstallId::parse("east").unwrap()),
-                ..home
-            }),
-            ..p
-        };
-        let context = made.to_context();
-        assert_eq!(context[INSTALL], "east");
-        assert_eq!(VolumeParams::from_static("pvc-1", &context), Ok(made));
-        let mut no_install = context.clone();
-        no_install.remove(INSTALL);
-        assert_eq!(
-            VolumeParams::from_static("pvc-1", &no_install),
+            create("pvc-1", &class),
             Err(ParamError::ServerWithoutInstall)
         );
-        let mut other_home = context.clone();
-        other_home.insert(HOME_REMOTE.into(), "server".into());
+        let east = InstallId::parse("east").unwrap();
+        let p = VolumeParams::from_create("pvc-1", &class, Some(&east)).unwrap();
+        let VolumeHome::Server(repo) = p.home() else {
+            panic!("{:?}", p.home());
+        };
+        assert_eq!(repo.path().to_string(), format!("east/{}.git", p.handle()));
+        assert_eq!(repo.role(), Role::Home);
         assert_eq!(
-            VolumeParams::from_static("pvc-1", &other_home),
-            Err(ParamError::InstallWithoutServer)
+            VolumeParams::from_context(&p.handle(), &p.to_context()),
+            Ok(p)
         );
-        let mut bad = context;
-        bad.insert(INSTALL.into(), "East/x".into());
-        assert!(matches!(
-            VolumeParams::from_static("pvc-1", &bad),
-            Err(ParamError::BadInstall(..))
-        ));
-    }
-
-    #[test]
-    fn a_pv_name_holds_a_uuid_or_not() {
-        assert!(holds_uuid("pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"));
-        assert!(holds_uuid("0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"));
-        assert!(!holds_uuid("pvc-1"));
-        assert!(!holds_uuid("pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f"));
-        assert!(!holds_uuid("pvc-0b1c2d3e_4f50_6172_8394_a5b6c7d8e9f0"));
     }
 }

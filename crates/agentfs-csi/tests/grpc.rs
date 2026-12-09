@@ -17,6 +17,7 @@ use tonic::Code;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
+use agentfs_contracts::identity::{InstallId, LoginKind, LoginUser, claim_id};
 use agentfs_contracts::name::VolumeName;
 use agentfs_csi::controller::ControllerService;
 use agentfs_csi::csi::v1::controller_client::ControllerClient;
@@ -30,6 +31,7 @@ use agentfs_csi::launcher::AgentfsLauncher;
 use agentfs_csi::layout::Layout;
 use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
+use agentfs_csi::params::VolumeParams;
 use agentfs_csi::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
 use agentfs_csi::server;
 use agentfs_csi::supervisor::{NodeConfig, Supervisor};
@@ -205,6 +207,29 @@ fn code<T: std::fmt::Debug>(r: Result<T, tonic::Status>) -> Code {
     r.expect_err("expected an error").code()
 }
 
+/// The handle and volume context CreateVolume gives the claim `pv` of a
+/// class of `parameters` (on the chart's git server, under install
+/// `east`).
+fn claim_of(pv: &str, parameters: &[(&str, &str)]) -> (String, HashMap<String, String>) {
+    let parameters: HashMap<String, String> = parameters
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let east = InstallId::parse("east").unwrap();
+    let params = VolumeParams::from_create(pv, &parameters, Some(&east)).unwrap();
+    (params.handle(), params.to_context())
+}
+
+/// A fake `agentfs`: `init` makes the state area's directory and prints
+/// what the real one does, with the id it was given (`--volume-id`).
+const FAKE_INIT: &str = r#"id=; state=; home=
+while [ $# -gt 0 ]; do
+  case "$1" in --volume-id) id=$2 ;; --state) state=$2 ;; --home) home=$2 ;; esac
+  shift
+done
+[ -n "$state" ] && mkdir -p "$state"
+if [ -n "$home" ]; then echo "home created $id"; else git init -q --bare "$state/history.git" && echo "v $id created"; fi"#;
+
 #[tokio::test]
 async fn identity() {
     let d = Driver::start().await;
@@ -313,10 +338,11 @@ async fn controller_publish_attaches_a_volume_to_its_nodes() {
         .controller_publish_volume(controller_publish_req("absent", "node-1"))
         .await;
     assert_eq!(code(r), Code::NotFound, "a volume this node does not hold");
+    let (remote, context) = claim_of("pv", &[("profile", "p"), ("homeRemote", "origin")]);
     for node in ["node-1", "node-2"] {
-        c.controller_publish_volume(controller_publish_req("pv.home-origin", node))
-            .await
-            .unwrap();
+        let mut req = controller_publish_req(&remote, node);
+        req.volume_context = context.clone();
+        c.controller_publish_volume(req).await.unwrap();
     }
     for (what, r) in [
         ("no volume id", controller_publish_req("", "node-1")),
@@ -386,17 +412,14 @@ async fn the_controller_only_server_serves_the_attach_step() {
         .collect();
     assert_eq!(rpcs, [Rpc::PublishUnpublishVolume as i32]);
     // It holds no volume: a node-homed PV's own node decides.
-    let mut req = controller_publish_req("v", "node-7");
-    req.volume_context = [("profile".to_owned(), "p".to_owned())].into();
+    let (v, context) = claim_of("v", &[("profile", "p")]);
+    let mut req = controller_publish_req(&v, "node-7");
+    req.volume_context = context;
     c.controller_publish_volume(req).await.unwrap();
-    // The remote-backed mark with no context naming a volume: the
-    // controller holds no record, so it fails closed.
+    // No context naming a volume: the controller holds no record, so it
+    // fails closed.
     let r = c
-        .controller_publish_volume(controller_publish_req("pv.home-origin", "node-7"))
-        .await;
-    assert_eq!(code(r), Code::NotFound, "the mark alone names no volume");
-    let r = c
-        .controller_publish_volume(controller_publish_req("v", "node-7"))
+        .controller_publish_volume(controller_publish_req(&v, "node-7"))
         .await;
     assert_eq!(code(r), Code::NotFound, "no context names the volume");
     let r = c.create_volume(create_req("v", &[("profile", "p")])).await;
@@ -563,7 +586,8 @@ async fn a_fork_claims_source_must_be_a_tree_volume_on_this_node() {
     assert_eq!(
         err.message(),
         "source volume src is not on node node-1: a fork claim is made on its source's node \
-         (give its pod affinity to the source's pods)"
+         (give its pod affinity to the source's pods), and forks of remote-backed volumes are \
+         not built"
     );
     d.recording_fixture("old");
     let err = c.create_volume(fork_req("f", "old")).await.unwrap_err();
@@ -620,9 +644,12 @@ async fn a_recording_format_volume_is_refused_and_left() {
         "{}",
         err.message()
     );
+    // A claim whose volume id is a recording-format volume's directory.
+    let (old, _) = claim_of("pvc-old", &[("profile", "p")]);
+    d.recording_fixture(&old);
     let err = d
         .controller()
-        .create_volume(create_req("old", &[("profile", "p")]))
+        .create_volume(create_req("pvc-old", &[("profile", "p")]))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
@@ -931,43 +958,84 @@ async fn a_bound_socket_takes_a_connect_before_anything_serves_it() {
     UnixStream::connect(&socket).await.unwrap();
 }
 
-/// The id the fake `agentfs init --home` prints.
-const HOME_ID: &str = "0123abcd-0000-4000-8000-000000000001";
-
 /// A remote-backed claim's PV name, as csi-provisioner makes it
 /// (`pvc-<claim UID>`).
 const HOME_PV: &str = "pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
 
-/// A remote-backed create whose PV name holds no UUID is refused,
-/// INVALID_ARGUMENT, before anything runs: the PV name is what keeps the
-/// volume's name on its home unique.
+/// Every volume's handle is `claim_id(<PV name>)`: a node-homed create
+/// and a remote-backed one answer it, and the node-homed volume's
+/// directory is `<base>/<id>`.
+///
+/// Mutation: answer the PV name as the handle.
 #[tokio::test]
-async fn a_remote_backed_create_needs_a_uuid_in_its_name() {
-    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+async fn every_handle_is_the_volume_id() {
+    let d = Driver::start_with(Some(FAKE_INIT)).await;
     let mut c = d.controller();
-    for home in ["server", "agentfs-server"] {
-        let mut r = create_req("h", &[("profile", "p"), ("homeRemote", home)]);
-        r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
-        let err = c.create_volume(r).await.unwrap_err();
-        assert_eq!(err.code(), Code::InvalidArgument, "{home}: {err:?}");
-        assert!(err.message().contains("UUID"), "{err:?}");
-    }
-    assert!(
-        !d.layout.node_state.join("creating").exists(),
-        "no init ran"
+    let id = claim_id("pvc-1").0.hyphenated().to_string();
+    let made = c
+        .create_volume(create_req("pvc-1", &[("profile", "p")]))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(made.volume_id, id);
+    assert!(d.layout.csi_json(&id).exists(), "volumes/<id>");
+    assert!(d.layout.base.join(&id).join("state").is_dir());
+    assert!(!d.layout.volume_dir("pvc-1").exists());
+    let parsed = VolumeParams::from_context(&made.volume_id, &made.volume_context).unwrap();
+    assert_eq!(parsed.id(), claim_id("pvc-1"));
+    let mut r = create_req(HOME_PV, &[("profile", "p"), ("homeRemote", "server")]);
+    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+    let remote = c
+        .create_volume(r)
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(
+        remote.volume_id,
+        claim_id(HOME_PV).0.hyphenated().to_string()
     );
+    d.stop().await;
+}
+
+/// Two CreateVolume calls of one name make one volume: the same id, the
+/// same identity, and the home's create given that id both times (so the
+/// second adopts what the first made).
+///
+/// Mutation: derive the id from a random value.
+#[tokio::test]
+async fn a_retried_create_keeps_its_id() {
+    let d = Driver::start_with(Some(FAKE_INIT)).await;
+    let mut c = d.controller();
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        let mut r = create_req(HOME_PV, &[("profile", "p"), ("homeRemote", "server")]);
+        r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
+        let volume = c
+            .create_volume(r)
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap();
+        made.push((volume.volume_id, volume.volume_context));
+    }
+    assert_eq!(made[0], made[1]);
+    assert_eq!(made[0].0, claim_id(HOME_PV).0.hyphenated().to_string());
     d.stop().await;
 }
 
 /// CreateVolume of a remote-backed class: any access mode but
 /// ReadWriteOncePod is FAILED_PRECONDITION and starts nothing; an RWOP
-/// claim answers the volume's id in its context and the plugin's topology
+/// claim answers its identity in its context and the plugin's topology
 /// (any node running agentfs can lay it out from its home), leaving
-/// nothing on the node. Its CSI id
-/// is `<pv>.home-<remote>`; one longer than CSI's 128 bytes is refused.
+/// nothing on the node.
 #[tokio::test]
 async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
-    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let d = Driver::start_with(Some(FAKE_INIT)).await;
     let mut c = d.controller();
     let params = [("profile", "p"), ("homeRemote", "server")];
     for mode in [
@@ -995,7 +1063,6 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let made = c.create_volume(r).await.unwrap().into_inner();
     let volume = made.volume.unwrap();
-    assert_eq!(volume.volume_id, format!("{HOME_PV}.home-server"));
     // Any node running the plugin, never one node.
     let segments: Vec<_> = volume
         .accessible_topology
@@ -1011,22 +1078,13 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
         "{volume:?}"
     );
     assert_eq!(
-        volume.volume_context.get("volumeId").map(String::as_str),
-        Some(HOME_ID)
-    );
-    assert_eq!(
-        volume.volume_context.get("homeRemote").map(String::as_str),
-        Some("server")
+        (volume.volume_id.clone(), volume.volume_context.clone()),
+        claim_of(HOME_PV, &params)
     );
     assert!(
-        !d.layout.volume_dir(HOME_PV).exists(),
+        !d.layout.volume_dir(&volume.volume_id).exists(),
         "nothing is left on the node"
     );
-    let mut r = create_req(&format!("{}{HOME_PV}", "p".repeat(90)), &params);
-    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
-    let err = c.create_volume(r).await.unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
-    assert!(err.message().contains("128 bytes"), "{err:?}");
     d.stop().await;
 }
 
@@ -1065,7 +1123,7 @@ async fn a_remote_backed_create_that_hangs_holds_no_other_call() {
 /// home. CreateVolume refuses it, INVALID_ARGUMENT, and runs no init.
 #[tokio::test]
 async fn a_remote_backed_class_whose_home_publishes_a_branch_is_refused() {
-    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let d = Driver::start_with(Some(FAKE_INIT)).await;
     fs::write(
         d.layout.profiles.join("p.config"),
         "[remote \"server\"]\n\turl = /srv/git/r.git\n\tagentfsRootBranch = main\n",
@@ -1077,7 +1135,7 @@ async fn a_remote_backed_class_whose_home_publishes_a_branch_is_refused() {
     let err = c.create_volume(r).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
     assert!(err.message().contains("agentfsRootBranch"), "{err:?}");
-    assert!(!d.layout.volume_dir(HOME_PV).exists());
+    assert!(!d.layout.node_state.join("creating").exists());
     d.stop().await;
 }
 
@@ -1087,7 +1145,7 @@ async fn a_remote_backed_class_whose_home_publishes_a_branch_is_refused() {
 /// init runs: the driver defines that remote for each server-homed volume.
 #[tokio::test]
 async fn a_profile_naming_the_chart_servers_remote_is_refused_at_create() {
-    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let d = Driver::start_with(Some(FAKE_INIT)).await;
     let mut c = d.controller();
     for (config, why) in [
         (
@@ -1116,11 +1174,10 @@ async fn a_profile_naming_the_chart_servers_remote_is_refused_at_create() {
 /// CreateVolume of a class homed on the chart's git server
 /// (`homeRemote: agentfs-server`) takes the server's path: with no install
 /// login handed over it is FAILED_PRECONDITION naming the install Secret,
-/// and no init runs (a plain remote's path would run one); a volume name
-/// too long for the server's file names is INVALID_ARGUMENT.
+/// and no init runs (a plain remote's path would run one).
 #[tokio::test]
 async fn a_create_on_the_chart_server_needs_the_install_login() {
-    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
+    let d = Driver::start_with(Some(FAKE_INIT)).await;
     let mut c = d.controller();
     let mut r = create_req(
         HOME_PV,
@@ -1134,68 +1191,27 @@ async fn a_create_on_the_chart_server_needs_the_install_login() {
         !d.layout.node_state.join("creating").exists(),
         "no init ran"
     );
-    // `a.<claim>.<pv>`: five bytes over the server's bound, well under
-    // the 253 bytes of any volume name.
-    let long =
-        "n".repeat(agentfs_csi::server_home::MAX_SERVER_VOLUME + 5 - "a..".len() - HOME_PV.len());
-    let mut r = create_req(
-        HOME_PV,
-        &[
-            ("profile", "p"),
-            ("homeRemote", "agentfs-server"),
-            ("csi.storage.k8s.io/pvc/namespace", "a"),
-            ("csi.storage.k8s.io/pvc/name", long.as_str()),
-        ],
-    );
-    r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
-    r.secrets = [("username", "east"), ("password", "pw")]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-    let err = c.create_volume(r).await.unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
-    assert!(err.message().contains("bytes"), "{err:?}");
     d.stop().await;
 }
 
-/// A name that holds `.home-` would read as a remote-backed id
-/// (`<pv>.home-<remote>`) on every node: CreateVolume refuses it on every
-/// class, INVALID_ARGUMENT, and creates nothing.
+/// A fork class whose source no claim record on this node names (a
+/// remote-backed volume, whose id alone does not say so, or a node-homed
+/// one elsewhere) is refused naming both causes, and nothing made.
 #[tokio::test]
-async fn a_name_shaped_like_a_remote_backed_id_is_refused() {
-    let d = Driver::start_with(Some(&format!("echo 'home created {HOME_ID}'"))).await;
-    let mut c = d.controller();
-    for params in [
-        &[("profile", "p")][..],
-        &[("profile", "p"), ("homeRemote", "server")][..],
-    ] {
-        let mut r = create_req("x.home-a", params);
-        r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
-        let err = c.create_volume(r).await.unwrap_err();
-        assert_eq!(err.code(), Code::InvalidArgument, "{params:?}: {err:?}");
-        assert!(err.message().contains(".home-"), "{err:?}");
-        assert!(!d.layout.volume_dir("x.home-a").exists());
-    }
-    d.stop().await;
-}
-
-/// A remote-backed volume's id, `<pv>.home-<remote>`.
-const HOME_HANDLE: &str = "pvc-1.home-server";
-
-/// A fork class whose source is a remote-backed volume is refused on a node
-/// that holds nothing of it (no claim record, no cache): INVALID_ARGUMENT
-/// naming forks of remote-backed volumes, never "not on node", and nothing
-/// made.
-#[tokio::test]
-async fn a_fork_of_a_remote_backed_volume_is_refused_on_every_node() {
+async fn a_fork_of_a_volume_not_on_this_node_is_refused() {
     let d = Driver::start().await;
+    let (source, _) = claim_of(HOME_PV, &[("profile", "p"), ("homeRemote", "server")]);
     let err = d
         .controller()
-        .create_volume(fork_req("f", HOME_HANDLE))
+        .create_volume(fork_req("f", &source))
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
-    assert_eq!(err.message(), agentfs_csi::controller::FORK_OF_REMOTE);
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert!(
+        err.message()
+            .contains(agentfs_csi::controller::FORK_OF_REMOTE),
+        "{err:?}"
+    );
     assert!(!d.layout.volume_dir("f").exists(), "nothing was made");
     d.stop().await;
 }
@@ -1221,26 +1237,11 @@ fn publish_record(layout: &Layout, handle: &str) {
     .unwrap();
 }
 
-/// DeleteVolume of a remote-backed volume removes nothing, on any node: on
-/// one that never held it, and on one that holds a cache no view uses (left
-/// for the plugin's start to settle), it answers OK and leaves the cache.
-/// Only a claim published on this node refuses it. ValidateVolumeCapabilities
-/// knows it by its id on any node.
-#[tokio::test]
-async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
-    let d = Driver::start().await;
-    let mut c = d.controller();
-    c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap();
-    // A record still names the claim with its directory gone (its claim
-    // forgotten before the record went): known by its id alone, the claim
-    // is in use here.
-    publish_record(&d.layout, HOME_HANDLE);
-    let err = c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
-    records::remove_published(&d.layout, HOME_HANDLE).unwrap();
+/// A remote-backed claim record of `handle` on this node.
+fn remote_record(layout: &Layout, handle: &str) {
     records::store_claim(
-        &d.layout,
-        HOME_HANDLE,
+        layout,
+        handle,
         &ClaimRecord {
             v: RECORD_VERSION,
             capacity_bytes: 0,
@@ -1248,26 +1249,48 @@ async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
                 name: VolumeName::parse("pvc-1").unwrap(),
                 profile: "p".into(),
                 home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
-                id: HOME_ID.parse().unwrap(),
+                id: handle.parse().unwrap_or(claim_id(handle)),
                 install: None,
             },
         },
     )
     .unwrap();
-    fs::create_dir_all(d.layout.state(HOME_HANDLE)).unwrap();
-    c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap();
+}
+
+/// DeleteVolume of a remote-backed volume removes nothing, on any node: on
+/// one that never held it, and on one that holds a cache no view uses (left
+/// for the plugin's start to settle), it answers OK and leaves the cache.
+/// Only a claim published on this node refuses it.
+/// ValidateVolumeCapabilities knows it by its context on any node.
+#[tokio::test]
+async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
+    let d = Driver::start().await;
+    let mut c = d.controller();
+    let (handle, _) = claim_of("pvc-1", &[("profile", "p"), ("homeRemote", "server")]);
+    c.delete_volume(delete_req(&handle)).await.unwrap();
+    // A record still names the claim with its directory gone (its claim
+    // forgotten before the record went): the claim is in use here.
+    publish_record(&d.layout, &handle);
+    let err = c.delete_volume(delete_req(&handle)).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    records::remove_published(&d.layout, &handle).unwrap();
+    remote_record(&d.layout, &handle);
+    fs::create_dir_all(d.layout.state(&handle)).unwrap();
+    c.delete_volume(delete_req(&handle)).await.unwrap();
     assert!(
-        d.layout.csi_json(HOME_HANDLE).exists() && d.layout.state(HOME_HANDLE).exists(),
+        d.layout.csi_json(&handle).exists() && d.layout.state(&handle).exists(),
         "the cache is left as it was"
     );
-    publish_record(&d.layout, HOME_HANDLE);
-    let err = c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap_err();
+    publish_record(&d.layout, &handle);
+    let err = c.delete_volume(delete_req(&handle)).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
     assert!(err.message().contains("is in use on this node"), "{err:?}");
+    let (other, context) = claim_of("pvc-2", &[("profile", "p"), ("homeRemote", "server")]);
     let confirmed = c
         .validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
-            volume_id: "pvc-2.home-server".into(),
+            volume_id: other,
             volume_capabilities: vec![mount_cap(Mode::SingleNodeSingleWriter)],
+            volume_context: context,
             ..Default::default()
         })
         .await
@@ -1282,22 +1305,7 @@ async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
 #[tokio::test]
 async fn a_fork_of_a_remote_backed_claim_is_refused() {
     let d = Driver::start().await;
-    records::store_claim(
-        &d.layout,
-        "src",
-        &ClaimRecord {
-            v: RECORD_VERSION,
-            capacity_bytes: 1 << 30,
-            claim: ClaimKind::Remote {
-                name: VolumeName::parse("src").unwrap(),
-                profile: "p".into(),
-                home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
-                id: HOME_ID.parse().unwrap(),
-                install: None,
-            },
-        },
-    )
-    .unwrap();
+    remote_record(&d.layout, "src");
     let err = d
         .controller()
         .create_volume(fork_req("f", "src"))
@@ -1309,64 +1317,32 @@ async fn a_fork_of_a_remote_backed_claim_is_refused() {
     d.stop().await;
 }
 
-/// A node-homed volume whose handle holds the remote-backed mark (a static
-/// PV over a kept volume, or one an older driver made) is node-homed by its
-/// claim record, which wins over the mark: ControllerPublish attaches it
-/// only to its node, and DeleteVolume keeps it as a node-homed volume
-/// (`csi.retained.json`).
-#[tokio::test]
-async fn a_claim_record_wins_over_the_remote_backed_mark() {
-    let d = Driver::start().await;
-    let mut c = d.controller();
-    let handle = "pv.home-origin";
-    d.claim(handle);
-    let r = c
-        .controller_publish_volume(controller_publish_req(handle, "node-2"))
-        .await;
-    assert_eq!(code(r), Code::NotFound, "another node than its own");
-    c.controller_publish_volume(controller_publish_req(handle, "node-1"))
-        .await
-        .unwrap();
-    c.delete_volume(delete_req(handle)).await.unwrap();
-    assert!(
-        d.layout.retained_json(handle).exists(),
-        "kept as a node-homed volume"
-    );
-    d.stop().await;
+/// Secrets of a login of `user`.
+fn secrets(user: &str) -> HashMap<String, String> {
+    [("username", user), ("password", "pw")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
 }
 
-/// NodePublish of a volume on the chart's git server stores the login the
-/// kubelet brought, from the install in the PV's context, under the node
-/// state (directory 0700, file 0600), never under the base path; with no
-/// login, or one for another repository, it is refused before anything
+/// NodePublish of a volume on the chart's git server refuses a Secret
+/// whose user is not the writer of the claim's volume id, before anything
 /// is written.
+///
+/// Mutation: skip the user's volume check.
 #[tokio::test]
-async fn publish_writes_the_login_under_node_state_0600() {
-    use std::os::unix::fs::PermissionsExt as _;
+async fn another_volumes_secret_is_refused() {
     let d = Driver::start().await;
-    let handle = format!("{HOME_PV}.home-agentfs-server");
+    let server = [("profile", "p"), ("homeRemote", "agentfs-server")];
+    let (handle, context) = claim_of(HOME_PV, &server);
     let target = d.layout.base.parent().unwrap().join("pods/t/mount");
-    let context: HashMap<String, String> = [
-        ("profile", "p"),
-        ("volume", "apps.data"),
-        ("homeRemote", "agentfs-server"),
-        ("volumeId", HOME_ID),
-        ("install", "east"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
-    let secrets = |user: &str| -> HashMap<String, String> {
-        [("username", user), ("password", "pw")]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect()
-    };
-    let login = d.layout.login(&handle);
+    let other = LoginUser::first(claim_id("pvc-other"), LoginKind::Writer);
+    let producer = LoginUser::first(claim_id(HOME_PV), LoginKind::Producer);
     for (given, why) in [
         (HashMap::new(), "nodePublishSecretRef"),
-        (secrets("west/apps.data"), "another volume's Secret"),
-        (secrets("east/other"), "another volume's Secret"),
+        (secrets(&other.to_string()), "another volume's Secret"),
+        (secrets(&producer.to_string()), "another volume's Secret"),
+        (secrets("east/apps.data"), "another volume's Secret"),
     ] {
         let mut req = node_publish_req(&handle, target.to_str().unwrap());
         req.volume_context = context.clone();
@@ -1374,17 +1350,37 @@ async fn publish_writes_the_login_under_node_state_0600() {
         let err = d.node().node_publish_volume(req).await.unwrap_err();
         assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
         assert!(err.message().contains(why), "{err:?}");
-        assert!(!login.exists(), "nothing written");
+        assert!(!d.layout.login(&handle).exists(), "nothing written");
+        assert!(records::load_claim(&d.layout, &handle).unwrap().is_none());
     }
+    d.stop().await;
+}
+
+/// NodePublish of a volume on the chart's git server stores the writer
+/// login the kubelet brought under the node state (directory 0700, file
+/// 0600), never under the base path.
+#[tokio::test]
+async fn publish_writes_the_login_under_node_state_0600() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = Driver::start().await;
+    let (handle, context) = claim_of(
+        HOME_PV,
+        &[("profile", "p"), ("homeRemote", "agentfs-server")],
+    );
+    let target = d.layout.base.parent().unwrap().join("pods/t/mount");
+    let login = d.layout.login(&handle);
+    let writer = LoginUser::first(claim_id(HOME_PV), LoginKind::Writer).to_string();
     let mut req = node_publish_req(&handle, target.to_str().unwrap());
     req.volume_context = context;
-    req.secrets = secrets("east/apps.data");
+    req.secrets = secrets(&writer);
+    req.secrets
+        .insert("producerUsername".into(), "never-written".into());
     // The publish goes on to the host (`/bin/false` here); the login is
     // stored first.
     let _ = d.node().node_publish_volume(req).await;
     assert_eq!(
         fs::read_to_string(&login).unwrap(),
-        "username=east/apps.data\npassword=pw\n"
+        format!("username={writer}\npassword=pw\n")
     );
     assert!(login.starts_with(&d.layout.node_state));
     assert_eq!(
@@ -1402,30 +1398,21 @@ async fn publish_writes_the_login_under_node_state_0600() {
     d.stop().await;
 }
 
-/// NodePublish with a remote-backed context (`homeRemote`) of a handle
-/// whose claim record here is node-homed is refused, and the record is
-/// left as it was.
+/// NodePublish with a remote-backed context of a handle whose claim
+/// record here is node-homed is refused, and the record is left as it was.
 #[tokio::test]
 async fn a_remote_backed_context_over_a_node_homed_claim_is_refused() {
     let d = Driver::start().await;
-    let handle = "v";
-    d.claim(handle);
+    let (handle, context) = claim_of("v", &[("profile", "p"), ("homeRemote", "server")]);
+    d.claim(&handle);
     let target = d.layout.base.parent().unwrap().join("pods/t/mount");
-    let mut req = node_publish_req(handle, target.to_str().unwrap());
-    req.volume_context = [
-        ("profile", "p"),
-        ("volumeName", "v"),
-        ("homeRemote", "server"),
-        ("volumeId", HOME_ID),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
+    let mut req = node_publish_req(&handle, target.to_str().unwrap());
+    req.volume_context = context;
     let err = d.node().node_publish_volume(req).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
     assert!(err.message().contains("remote-backed"), "{err:?}");
     assert!(matches!(
-        records::load_claim(&d.layout, handle)
+        records::load_claim(&d.layout, &handle)
             .unwrap()
             .unwrap()
             .claim,
@@ -1441,8 +1428,8 @@ async fn a_remote_backed_context_over_a_node_homed_claim_is_refused() {
 async fn a_remote_backed_context_over_a_kept_volume_is_refused() {
     use agentfs_contracts::ports::StateArea as _;
     let d = Driver::start().await;
-    let handle = "v";
-    let state = d.layout.state(handle);
+    let (handle, context) = claim_of("v", &[("profile", "p"), ("homeRemote", "server")]);
+    let state = d.layout.state(&handle);
     fs::create_dir_all(&state).unwrap();
     agentfs_engine::state_area::TreeStateArea::at(&state)
         .create(
@@ -1457,64 +1444,16 @@ async fn a_remote_backed_context_over_a_kept_volume_is_refused() {
         .map(|e| e.unwrap().file_name())
         .collect();
     let target = d.layout.base.parent().unwrap().join("pods/t/mount");
-    let mut req = node_publish_req(handle, target.to_str().unwrap());
-    req.volume_context = [
-        ("profile", "p"),
-        ("volumeName", "v"),
-        ("homeRemote", "server"),
-        ("volumeId", HOME_ID),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
+    let mut req = node_publish_req(&handle, target.to_str().unwrap());
+    req.volume_context = context;
     let err = d.node().node_publish_volume(req).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
     assert!(err.message().contains("remote-backed"), "{err:?}");
-    assert!(records::load_claim(&d.layout, handle).unwrap().is_none());
+    assert!(records::load_claim(&d.layout, &handle).unwrap().is_none());
     let after: Vec<_> = fs::read_dir(&state)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(before, after, "the state area is untouched");
-    d.stop().await;
-}
-
-/// Two PVs of one remote-backed volume (the same `volumeId`) on one node:
-/// the second's NodePublish is refused, and nothing of it is recorded.
-#[tokio::test]
-async fn a_second_pv_of_one_remote_backed_volume_is_refused_on_its_node() {
-    let d = Driver::start().await;
-    records::store_claim(
-        &d.layout,
-        HOME_HANDLE,
-        &ClaimRecord {
-            v: RECORD_VERSION,
-            capacity_bytes: 0,
-            claim: ClaimKind::Remote {
-                name: VolumeName::parse("pvc-1").unwrap(),
-                profile: "p".into(),
-                home: agentfs_contracts::name::RemoteName::parse("server").unwrap(),
-                id: HOME_ID.parse().unwrap(),
-                install: None,
-            },
-        },
-    )
-    .unwrap();
-    let handle = "pv-static";
-    let target = d.layout.base.parent().unwrap().join("pods/s/mount");
-    let mut req = node_publish_req(handle, target.to_str().unwrap());
-    req.volume_context = [
-        ("profile", "p"),
-        ("volumeName", "pvc-1"),
-        ("homeRemote", "server"),
-        ("volumeId", HOME_ID),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
-    let err = d.node().node_publish_volume(req).await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
-    assert!(err.message().contains("one PV"), "{err:?}");
-    assert!(records::load_claim(&d.layout, handle).unwrap().is_none());
     d.stop().await;
 }

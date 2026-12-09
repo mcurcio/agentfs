@@ -1311,28 +1311,40 @@ pods, which must be added there) and the pod's scheduling; and
 `homeServer.url` and `homeServer.caConfigMap`, listed in the [chart's
 README](../charts/agentfs-csi/README.md)) is the home of a class with
 `homeRemote: agentfs-server`, a name no profile may use for a remote
-([helm.md](helm.md#the-git-server)). Each claim's
-tree volume (`<base>/<pv>/state`, its history in `state/history.git`)
+([helm.md](helm.md#the-git-server)). Every volume's id, its CSI handle,
+is the version 5 UUID of its PV name, so a retried CreateVolume names the
+same volume and a claim made again a new one. A node-homed claim's tree
+volume (`<base>/<id>/state`, its history in `state/history.git`)
 lives on the disk of the node that created it, for good. Each volume's
 host pushes to the remotes its profile mirrors ([tree volumes'
 settings](#tree-volumes-the-operator-settings-file)); `pushInterval` and
 the other push settings tree volumes do not build are logged as not
 built.
 
-**StorageClass parameters** (or a static PV's `volumeAttributes`, where unknown keys are refused too):
+**StorageClass parameters:**
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `profile` | required | the profile, a DNS label: CreateVolume runs `agentfs init --include <profile>.config` and installs `<profile>.exclude` and `<profile>.attributes`; a host installs them again each time it starts. A missing `<profile>.config` is `INVALID_ARGUMENT` |
-| `volumeName` | `{pvcNamespace}.{pvcName}.{pvName}`, else the PV name | the agentfs volume name; a template over `{pvcNamespace}`, `{pvcName}`, `{pvName}` that must contain `{pvName}` (`INVALID_ARGUMENT` otherwise): each claim is a volume of its own, and a claim deleted and created again is a new one. There is no `branch` parameter. In a static PV's attributes, a literal name (`volume` is the same key), default the volume handle; it must be the name the kept volume holds (`ALREADY_EXISTS` otherwise) |
+| `volumeName` | `{pvcNamespace}.{pvcName}.{pvName}`, else the PV name | the agentfs volume name; a template over `{pvcNamespace}`, `{pvcName}`, `{pvName}` that must contain `{pvName}` (`INVALID_ARGUMENT` otherwise): each claim is a volume of its own, and a claim deleted and created again is a new one. There is no `branch` parameter |
 | `onDelete` | `retain` | `retain` only: DeleteVolume drains the volume and keeps its directory (`csi.json` becomes `csi.retained.json`). `delete` is refused, not built: a deleted claim's volume is kept, because no remote is sure to hold all of its history |
 | `startFrom` | none | refused, not built: `startFrom is not built on tree volumes: a volume starts empty; moving a node-homed volume between nodes is not built (docs/runbooks/moving.md); a remote-backed class (homeRemote) makes volumes that move with their pod (docs/csi.md, Remote-backed volumes)` ([runbooks/moving.md](runbooks/moving.md), [csi](csi.md#15-remote-backed-volumes)) |
 | `workloadMounts` | none | refused, not built: tree volumes record nested repositories as written, without the workload's mount points |
-| `homeRemote` | none: a node-homed volume | `agentfs-server`: the chart's git server (`--server-url`), each volume in a repository `<install>/<volume>.git` with a login of its own; the PV name must hold a UUID (`INVALID_ARGUMENT`), the class must carry the four secret parameters of [csi](csi.md#5-parameters), and a static PV's attributes add `install`. Otherwise a remote of the profile that is the volume's home: a remote-backed volume, whose history lives on that remote and whose pods may land on any node ([csi](csi.md)). CreateVolume makes the volume there (`agentfs init --home`), answers its id in the volume context (`volumeId`) and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`), refuses (`FAILED_PRECONDITION`) any access mode but ReadWriteOncePod, an unreachable home and one that does not advertise `atomic`, and refuses (`INVALID_ARGUMENT`) a profile whose home sets `agentfsRootBranch`. A fork class takes its source's (`INVALID_ARGUMENT`). In a static PV's attributes, with `volumeId`: both or neither. Its NodePublish starts the host with `--home` and sends it the pod's `publish`, answering `UNAVAILABLE` while the cache is laid out; its NodeUnpublish answers `ABORTED` until the home holds every recorded change, then the cache is removed |
-| `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source: `profile`, `volumeName`, `onDelete`, `startFrom`, `branch` and `workloadMounts` are refused in it. Not a static PV attribute |
-| `landing` | `automatic` | a fork class only (`INVALID_ARGUMENT` in any other): `automatic` lands the fork's saves in its source as they are made. `approval` is refused, not built (`INVALID_ARGUMENT`: landing approvals are not built), and no fork is made. Not a static PV attribute |
-| `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built). Not a static PV attribute |
-| `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter. Not a static PV attribute |
+| `homeRemote` | none: a node-homed volume | `agentfs-server`: the chart's git server (`--server-url`), each volume in a repository `<install>/<id>.git` with random logins of its own (a writer and a producer, kept in the Secret `agentfs-home-<pv>`; the server holds only their hashes); the class must carry the four secret parameters of [csi](csi.md#5-parameters). DeleteVolume revokes the volume's logins and keeps its repository. Otherwise a remote of the profile that is the volume's home: a remote-backed volume, whose history lives on that remote and whose pods may land on any node ([csi](csi.md)). CreateVolume makes the volume there (`agentfs init --home`), answers its identity in the volume context and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`), refuses (`FAILED_PRECONDITION`) any access mode but ReadWriteOncePod, an unreachable home and one that does not advertise `atomic`, and refuses (`INVALID_ARGUMENT`) a profile whose home sets `agentfsRootBranch`. A fork class takes its source's (`INVALID_ARGUMENT`). Its NodePublish starts the host with `--home` and sends it the pod's `publish`, answering `UNAVAILABLE` while the cache is laid out; its NodeUnpublish answers `ABORTED` until the home holds every recorded change, then the cache is removed |
+| `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source: `profile`, `volumeName`, `onDelete`, `startFrom`, `branch` and `workloadMounts` are refused in it |
+| `landing` | `automatic` | a fork class only (`INVALID_ARGUMENT` in any other): `automatic` lands the fork's saves in its source as they are made. `approval` is refused, not built (`INVALID_ARGUMENT`: landing approvals are not built), and no fork is made |
+| `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built) |
+| `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter |
+
+**Volume context.** CreateVolume answers two keys, and every node call
+and the attach step read them back; a static PV's `volumeAttributes`
+carry the same two, its `volumeHandle` the identity's id, and any other
+key is refused (`INVALID_ARGUMENT`):
+
+| Key | Meaning |
+|---|---|
+| `profile` | the profile, as in the class |
+| `identity` | the claim's identity, JSON in one fixed form: `{"version":1,"volume":{"name":<volume name>,"id":<id>},"home":<home>,"serverMirror":null}`, where `<home>` is `{"kind":"node"}`, `{"kind":"remote","remote":<remote>}` or `{"kind":"server","install":<install>,"path":"<install>/<id>.git","role":"home"}`. Its id must be the PV's `volumeHandle`, and a version other than 1 is refused. The admission rules read it by this form |
 
 Every class of the driver must have `reclaimPolicy: Delete`, so that
 DeleteVolume always runs and drains the volume; the chart's
@@ -1346,8 +1358,8 @@ any other.
 | `--endpoint ADDR` | `CSI_ENDPOINT` | `unix:///csi/csi.sock` | the CSI socket (`unix://`, `unix:` or an absolute path) |
 | `--node-id NAME` | `NODE_NAME` | required, except with `--controller-only` | this node's name (`spec.nodeName`), its topology (`topology.agentfs.mcurcio.github.io/node`) |
 | `--controller-only` | | off | serve only the Identity service and the attach step (ControllerPublish, ControllerUnpublish), holding no volume: the chart's controller Deployment, beside external-attacher ([csi](csi.md#7-what-each-csi-call-does)); every other flag but `--endpoint` is unused |
-| `--base-path DIR` | | `/var/lib/agentfs-csi/volumes` | where this node's volumes live (`<base>/<pv>/state`, `csi.json`): a directory on the node's own disk, ideally a disk of its own (a full disk makes the kubelet evict every pod on the node). A network filesystem (NFS, SMB, CephFS, GlusterFS, Lustre, GPFS, AFS) is refused before anything is served, naming its type |
-| `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<pv>.json`); must survive plugin restarts |
+| `--base-path DIR` | | `/var/lib/agentfs-csi/volumes` | where this node's volumes live (`<base>/<id>/state`, `csi.json`; a fork claim's `<base>/<pv>`): a directory on the node's own disk, ideally a disk of its own (a full disk makes the kubelet evict every pod on the node). A network filesystem (NFS, SMB, CephFS, GlusterFS, Lustre, GPFS, AFS) is refused before anything is served, naming its type |
+| `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<handle>.json`, the handle a volume's id or a fork claim's PV name); must survive plugin restarts |
 | `--profiles-dir DIR` | | `/etc/agentfs-csi/profiles` | the profiles |
 | `--agentfs-bin PATH` | | `/usr/local/bin/agentfs` | the `agentfs` binary the node plugin runs: `agentfs init` per CreateVolume, one `agentfs host` per volume in use on the node |
 | `--backoff-max DURATION` | | `30s` | the longest delay between restarts of a crashed host |
@@ -1356,8 +1368,10 @@ any other.
 | `--server-ca PATH` | | `/etc/agentfs-csi/server-ca/ca.crt` | the PEM CA the server's certificate is checked against, read at each use; missing, server-homed calls are `UNAVAILABLE` naming `homeServer.caConfigMap` |
 
 **`agentfs-csi server-setup`**, the chart's git server's init container
-([helm.md](helm.md#the-git-server)): makes the admin key once and the
-default certificate when the names change, then writes the ConfigMap
+([helm.md](helm.md#the-git-server)): makes the install's random login
+once (the server keeps only its hash, and a login in the Secret that
+matches it is kept) and the default certificate when the names change,
+then writes the ConfigMap
 `agentfs-git-server-ca` and the Secret `agentfs-git-server-install`
 through the pod's token.
 
@@ -1375,9 +1389,8 @@ in the server's `admin` container ([home-server.md](runbooks/home-server.md)):
 
 | Subcommand | Does |
 |---|---|
-| `serve [--socket PATH]` | serves `/admin/v1/ensure` on a Unix socket (default `/run/git-server/admin/admin.sock`), for nginx |
-| `list <install> [<prefix>]` | the install's repositories whose volume starts with the prefix: volume id, generation, born (holds its root) or unborn |
-| `login <install>/<volume> [--rotate]` | prints the repository's login as `username=`/`password=` lines and writes its login file again; `--rotate` makes a new one, the old one refused at once, and is refused on an unborn repository |
+| `serve [--socket PATH]` | serves `/admin/v1/ensure` (make a volume's repository and hold its logins' hashes; a login the server holds with another hash is refused, never overwritten) and `/admin/v1/revoke` (remove a volume's logins, the repository kept) on a Unix socket (default `/run/git-server/admin/admin.sock`), for nginx |
+| `list <install>` | the install's repositories: each one's path, volume, role and login users |
 | `install add <name>` | adds an install and prints its login; a taken name is refused |
 | `install rotate <name>` | prints a new login for an install, the old one refused at once; an install never added is refused |
 

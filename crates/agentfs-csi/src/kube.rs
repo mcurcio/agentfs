@@ -1,7 +1,7 @@
 //! The few Kubernetes API calls the driver makes itself (docs/csi.md
-//! "Security"): a remote-backed volume's Secret created by CreateVolume on
-//! the chart's git server, and the server's setup publishing its CA and its
-//! own install's login. REST over HTTPS with the pod's projected token and
+//! "Security"): a volume's login Secret created (or read back) by
+//! CreateVolume on the chart's git server, and the server's setup reading
+//! and publishing its own install's login and publishing its CA. REST over HTTPS with the pod's projected token and
 //! the cluster's CA, both read at each call (a projected token rotates).
 //! Every other call is csi-provisioner's.
 
@@ -148,6 +148,23 @@ impl Kube {
             404 => Ok(None),
             _ => Err(Self::refused(&format!("GET {path}"), status, &body)),
         }
+    }
+
+    /// The data of the Secret `name` in `namespace`, decoded; none when it
+    /// does not exist.
+    ///
+    /// # Errors
+    ///
+    /// [`KubeError`].
+    pub async fn secret_data(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, KubeError> {
+        Ok(self
+            .get(&format!("/api/v1/namespaces/{namespace}/secrets/{name}"))
+            .await?
+            .map(|secret| data_of(&secret, true)))
     }
 
     /// Replaces the object at `path` with `object` (its `resourceVersion`

@@ -1,38 +1,31 @@
 //! The chart's git server as a home (docs/csi.md "Remote-backed volumes",
-//! docs/helm.md "The git server"): every name on it, built here only, and
-//! the two sides of its admin request.
+//! docs/helm.md "The git server"): the logins on it, the volume's Secret,
+//! and the two sides of its admin requests.
 //!
-//! On the chart's server each remote-backed volume has a repository of its
-//! own, `<install>/<volume>.git`, and a login of its own that reaches only
-//! that repository. `<install>` is the install login's username: one agentfs
-//! CSI install, unique on the server, so two installs never share a name
-//! there. [`ServerRepository`] builds every name: the repository's path,
-//! its login file, its URL and its Kubernetes Secret. The refs inside are
-//! the volume's prefix, as on any remote ([`agentfs_contracts::replication::Prefix`]).
-//!
-//! A volume's login is derived, never stored in clear: its password is
-//! HMAC-SHA256 of the server's key over `<install>/<volume>/<volumeId>/<generation>`
-//! ([`LoginKey`]), so a retried or concurrent create gets the same login and
-//! the install's Secret is created once. nginx checks a volume login against
-//! its file, one `{SSHA}` line ([`htpasswd_line`]). The admin service
-//! (`crate::server_admin`) answers [`EnsureRequest`] with an
-//! [`EnsureResult`]; CreateVolume asks through [`AdminClient`], over HTTPS
-//! with the server's CA read at each request.
+//! On the chart's server each server-homed (or server-mirrored) volume has a
+//! repository of its own, `<install>/<id>.git`
+//! ([`agentfs_contracts::identity::ServerPath`]), and two logins of its own
+//! that reach only it: a writer and a producer
+//! ([`agentfs_contracts::identity::LoginUser`], `<id>-<kind>.<generation>`).
+//! Each login's password is 256 random bits ([`Login::generate`]), made once
+//! by the provisioner, kept only in the volume's Secret
+//! `agentfs-home-<pv>` ([`VolumeLogins`]); the server holds its hash
+//! ([`LoginHash`]), one `{SSHA}` line per user in its nginx login file
+//! ([`htpasswd_line`]). The admin service (`crate::server_admin`) answers
+//! [`EnsureRequest`] with an [`EnsureResult`] and [`RevokeRequest`] with a
+//! [`RevokeResult`]; the provisioner asks through [`AdminClient`], over
+//! HTTPS with the server's CA read at each request. No login crosses the
+//! network: only hashes do.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use agentfs_contracts::name::VolumeName;
+use agentfs_contracts::identity::{IdentityError, LoginKind, LoginUser, SERVER_REMOTE, ServerPath};
 use agentfs_contracts::volume::VolumeId;
 use base64::Engine as _;
-use hmac::{KeyInit as _, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
-
-/// The reserved remote name of the chart's git server: `homeRemote:
-/// agentfs-server` makes a server-homed class. No profile may name a remote
-/// so.
-pub const SERVER_REMOTE: &str = "agentfs-server";
 
 /// The prefix of each volume's Secret, `agentfs-home-<pv>`, in the
 /// driver's namespace.
@@ -48,162 +41,19 @@ pub const INSTALL_SECRET: &str = "agentfs-git-server-install";
 pub const CA_CONFIGMAP: &str = "agentfs-git-server-ca";
 
 /// The annotation on a volume's Secret naming its repository,
-/// `<install>/<volume>`.
+/// `<install>/<id>.git`.
 pub const REPOSITORY_ANNOTATION: &str = "agentfs.mcurcio.github.io/repository";
 
-/// The admin request's path, on the server's URL.
+/// The ensure request's path, on the server's URL.
 pub const ENSURE_PATH: &str = "/admin/v1/ensure";
 
-/// Why a name on the server is refused.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum NameError {
-    #[error(
-        "install name {0:?} is not a DNS label (lowercase letters, digits and `-`, at most 63 \
-         bytes, a letter or digit at each end)"
-    )]
-    Install(String),
-    #[error("volume name {0:?}: {1}")]
-    Volume(String, String),
-    #[error("{0:?} is not a repository's login name (<install>/<volume>)")]
-    Username(String),
-    #[error(
-        "volume name {0:?} is {1} bytes, and a volume on the chart's git server is at most \
-         {MAX_SERVER_VOLUME}: name the claim or its namespace shorter"
-    )]
-    TooLong(String, usize),
-}
+/// The revoke request's path, on the server's URL.
+pub const REVOKE_PATH: &str = "/admin/v1/revoke";
 
-/// The longest volume name on the chart's git server, in bytes: its
-/// longest file name, the repository's temporary `.<volume>.creating`,
-/// then fits the 255 bytes of a file name.
-pub const MAX_SERVER_VOLUME: usize = 245;
-
-/// An install's name on the server: its install login's username. A DNS
-/// label, so it is one path component.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InstallId(String);
-
-impl InstallId {
-    /// # Errors
-    ///
-    /// [`NameError::Install`] for anything but a DNS label.
-    pub fn parse(text: &str) -> Result<Self, NameError> {
-        let bytes = text.as_bytes();
-        let ok = !bytes.is_empty()
-            && bytes.len() <= 63
-            && bytes
-                .iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-            && bytes.last().is_some_and(u8::is_ascii_alphanumeric);
-        if ok {
-            Ok(Self(text.to_owned()))
-        } else {
-            Err(NameError::Install(text.to_owned()))
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for InstallId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// One volume's repository on the chart's server: every name of it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ServerRepository {
-    install: InstallId,
-    volume: VolumeName,
-}
-
-impl ServerRepository {
-    /// Both names parsed: the install as [`InstallId`], the volume by
-    /// [`VolumeName`]'s grammar, so neither can be `..` or hold a `/`.
-    ///
-    /// # Errors
-    ///
-    /// [`NameError`].
-    pub fn parse(install: &str, volume: &str) -> Result<Self, NameError> {
-        Self::new(
-            InstallId::parse(install)?,
-            VolumeName::parse(volume)
-                .map_err(|e| NameError::Volume(volume.to_owned(), e.to_string()))?,
-        )
-    }
-
-    /// The repository of `volume` under `install`.
-    ///
-    /// # Errors
-    ///
-    /// [`NameError::TooLong`] for a volume name over [`MAX_SERVER_VOLUME`]
-    /// bytes.
-    pub fn new(install: InstallId, volume: VolumeName) -> Result<Self, NameError> {
-        let len = volume.as_str().len();
-        if len > MAX_SERVER_VOLUME {
-            return Err(NameError::TooLong(volume.as_str().to_owned(), len));
-        }
-        Ok(Self { install, volume })
-    }
-
-    /// The install it is under.
-    pub fn install(&self) -> &InstallId {
-        &self.install
-    }
-
-    /// The volume it holds.
-    pub fn volume(&self) -> &VolumeName {
-        &self.volume
-    }
-
-    /// The repository's path under the server's repositories
-    /// (`GIT_PROJECT_ROOT`): `<install>/<volume>.git`.
-    pub fn path(&self) -> PathBuf {
-        Path::new(self.install.as_str()).join(format!("{}.git", self.volume.as_str()))
-    }
-
-    /// Its login file under the server's logins: `<install>/<volume>`.
-    pub fn login_file(&self) -> PathBuf {
-        Path::new(self.install.as_str()).join(self.volume.as_str())
-    }
-
-    /// Its URL on the server at `server` (`https://host:port`):
-    /// `<server>/git/<install>/<volume>.git`.
-    pub fn url(&self, server: &str) -> String {
-        format!(
-            "{}/git/{}/{}.git",
-            server.trim_end_matches('/'),
-            self.install,
-            self.volume.as_str()
-        )
-    }
-
-    /// Its login's username: `<install>/<volume>`.
-    pub fn username(&self) -> String {
-        format!("{}/{}", self.install, self.volume.as_str())
-    }
-
-    /// The repository a login's username names.
-    ///
-    /// # Errors
-    ///
-    /// [`NameError`].
-    pub fn from_username(username: &str) -> Result<Self, NameError> {
-        let (install, volume) = username
-            .split_once('/')
-            .ok_or_else(|| NameError::Username(username.to_owned()))?;
-        Self::parse(install, volume)
-    }
-}
-
-impl fmt::Display for ServerRepository {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.username())
-    }
+/// A repository's URL on the server at `server` (`https://host:port`):
+/// `<server>/git/<install>/<id>.git`.
+pub fn repo_url(server: &str, path: &ServerPath) -> String {
+    format!("{}/git/{path}", server.trim_end_matches('/'))
 }
 
 /// A remote-backed volume's Secret: `agentfs-home-<pv>`. The chart's
@@ -229,7 +79,39 @@ impl fmt::Debug for Login {
     }
 }
 
+/// 256 random bits in base64url, unpadded.
+///
+/// # Errors
+///
+/// When the system's random source fails.
+pub fn random_password() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("random bytes: {e}"))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
 impl Login {
+    /// A new login of `user`: 256 random bits, base64url.
+    ///
+    /// # Errors
+    ///
+    /// When the system's random source fails.
+    pub fn generate(user: LoginUser) -> Result<Self, String> {
+        Ok(Self {
+            username: user.to_string(),
+            password: random_password()?,
+        })
+    }
+
+    /// The volume login its username names.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::User`] for a username that is no volume's login.
+    pub fn user(&self) -> Result<LoginUser, IdentityError> {
+        LoginUser::parse(&self.username)
+    }
+
     /// The login as an agentfs credentials file: `username=` and
     /// `password=` lines (`agentfsCredentials`).
     pub fn credentials_file(&self) -> String {
@@ -238,7 +120,7 @@ impl Login {
 
     /// A login from a CSI call's secrets (`username`, `password`); none
     /// when either is missing or empty.
-    pub fn from_secrets(secrets: &std::collections::HashMap<String, String>) -> Option<Self> {
+    pub fn from_secrets(secrets: &HashMap<String, String>) -> Option<Self> {
         let get = |key: &str| secrets.get(key).filter(|v| !v.is_empty()).cloned();
         Some(Self {
             username: get("username")?,
@@ -247,159 +129,182 @@ impl Login {
     }
 }
 
-/// The server's key: 32 random bytes on its claim, readable by the admin
-/// service and the setup alone. Every login is derived from it.
-pub struct LoginKey([u8; 32]);
+/// A login's hash as nginx checks it: `{SSHA}` and base64 of SHA-1 over the
+/// password and an 8-byte salt, then the salt. The salt is the first 8 bytes
+/// of SHA-256 of `agentfs login salt` and the password, so one password has
+/// one hash: a retried create sends the hash the server holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LoginHash(String);
 
-impl LoginKey {
-    /// Its length on disk.
-    pub const LEN: usize = 32;
-
-    /// A key from its bytes on disk.
-    ///
-    /// # Errors
-    ///
-    /// When `bytes` is not [`LoginKey::LEN`] long.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let key: [u8; 32] = bytes.try_into().map_err(|_| {
-            format!(
-                "the server's key is {} bytes, not {}",
-                bytes.len(),
-                Self::LEN
-            )
-        })?;
-        Ok(Self(key))
+impl LoginHash {
+    pub fn of(login: &Login) -> Self {
+        let salt = sha2::Sha256::new()
+            .chain_update(b"agentfs login salt")
+            .chain_update(login.password.as_bytes())
+            .finalize();
+        let salt = &salt[..8];
+        let mut bytes = sha1::Sha1::new()
+            .chain_update(login.password.as_bytes())
+            .chain_update(salt)
+            .finalize()
+            .to_vec();
+        bytes.extend_from_slice(salt);
+        Self(format!(
+            "{{SSHA}}{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ))
     }
 
-    /// A fresh random key.
+    /// A hash as sent: refused unless it has the form [`LoginHash::of`]
+    /// writes (an `{SSHA}` of 20 digest and 8 salt bytes).
+    pub fn parse(text: &str) -> Option<Self> {
+        let encoded = text.strip_prefix("{SSHA}")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()?;
+        (bytes.len() == 28).then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One nginx `auth_basic_user_file` line: `<user>:<hash>`.
+pub fn htpasswd_line(user: &LoginUser, hash: &LoginHash) -> String {
+    format!("{user}:{}\n", hash.as_str())
+}
+
+/// A volume's two logins, as its Secret holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeLogins {
+    pub writer: Login,
+    pub producer: Login,
+}
+
+impl VolumeLogins {
+    /// Generation 1 of each kind, random.
     ///
     /// # Errors
     ///
     /// When the system's random source fails.
-    pub fn generate() -> Result<Self, String> {
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).map_err(|e| format!("random bytes: {e}"))?;
-        Ok(Self(key))
+    pub fn generate(volume: VolumeId) -> Result<Self, String> {
+        Ok(Self {
+            writer: Login::generate(LoginUser::first(volume, LoginKind::Writer))?,
+            producer: Login::generate(LoginUser::first(volume, LoginKind::Producer))?,
+        })
     }
 
-    pub fn bytes(&self) -> &[u8; 32] {
-        &self.0
+    /// The logins of a volume's Secret (`username`, `password`,
+    /// `producerUsername`, `producerPassword`); none when a key is missing
+    /// or empty.
+    pub fn from_secret(data: &HashMap<String, String>) -> Option<Self> {
+        let get = |key: &str| data.get(key).filter(|v| !v.is_empty()).cloned();
+        Some(Self {
+            writer: Login {
+                username: get("username")?,
+                password: get("password")?,
+            },
+            producer: Login {
+                username: get("producerUsername")?,
+                password: get("producerPassword")?,
+            },
+        })
     }
 
-    fn mac(&self) -> hmac::Hmac<sha2::Sha256> {
-        <hmac::Hmac<sha2::Sha256>>::new_from_slice(&self.0).expect("HMAC takes a key of any length")
+    /// The Secret's data ([`VolumeLogins::from_secret`]).
+    pub fn to_secret(&self) -> HashMap<String, String> {
+        HashMap::from([
+            ("username".to_owned(), self.writer.username.clone()),
+            ("password".to_owned(), self.writer.password.clone()),
+            (
+                "producerUsername".to_owned(),
+                self.producer.username.clone(),
+            ),
+            (
+                "producerPassword".to_owned(),
+                self.producer.password.clone(),
+            ),
+        ])
     }
 
-    fn derive(&self, input: &str) -> String {
-        let mut mac = self.mac();
-        mac.update(input.as_bytes());
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-    }
-
-    /// The login of `repo`, whose volume id is `id`, at `generation`: its
-    /// password is HMAC-SHA256 over [`volume_login_input`], 256 bits in
-    /// base64url.
-    pub fn volume_login(&self, repo: &ServerRepository, id: VolumeId, generation: u64) -> Login {
-        Login {
-            username: repo.username(),
-            password: self.derive(&volume_login_input(repo, id, generation)),
+    /// The one volume both logins name, each of its own kind.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::User`] naming the login that is not.
+    pub fn volume(&self) -> Result<VolumeId, IdentityError> {
+        let writer = self.writer.user()?;
+        let producer = self.producer.user()?;
+        if writer.kind != LoginKind::Writer {
+            return Err(IdentityError::User(self.writer.username.clone()));
         }
-    }
-
-    /// The install login of `install` at `generation`.
-    pub fn install_login(&self, install: &InstallId, generation: u64) -> Login {
-        Login {
-            username: install.as_str().to_owned(),
-            password: self.derive(&install_login_input(install, generation)),
+        if producer.kind != LoginKind::Producer || producer.volume != writer.volume {
+            return Err(IdentityError::User(self.producer.username.clone()));
         }
+        Ok(writer.volume)
     }
 
-    /// Whether `password` is the install login of `install` at
-    /// `generation`, compared in constant time.
-    pub fn verify_install(&self, install: &InstallId, generation: u64, password: &str) -> bool {
-        let Ok(given) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(password) else {
-            return false;
-        };
-        let mut mac = self.mac();
-        mac.update(install_login_input(install, generation).as_bytes());
-        mac.verify_slice(&given).is_ok()
+    /// Each login's user and hash, for an ensure request.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::User`] for a login that is no volume's.
+    pub fn hashes(&self) -> Result<Vec<EnsureLogin>, IdentityError> {
+        [&self.writer, &self.producer]
+            .into_iter()
+            .map(|login| {
+                Ok(EnsureLogin {
+                    user: login.user()?.to_string(),
+                    hash: LoginHash::of(login).as_str().to_owned(),
+                })
+            })
+            .collect()
     }
 }
 
-/// What a volume login's password is derived over:
-/// `<install>/<volume>/<volumeId>/<generation>`. The id keeps a repository
-/// made again for another volume from reusing a login; the generation is
-/// what a rotation moves.
-pub fn volume_login_input(repo: &ServerRepository, id: VolumeId, generation: u64) -> String {
-    format!(
-        "{}/{}/{}/{generation}",
-        repo.install,
-        repo.volume.as_str(),
-        id.0.hyphenated()
-    )
-}
-
-/// What an install login's password is derived over:
-/// `<install>/<generation>`; never a volume's input, which has four parts.
-pub fn install_login_input(install: &InstallId, generation: u64) -> String {
-    format!("{install}/{generation}")
-}
-
-/// One nginx `auth_basic_user_file` line for `login`: `<username>:{SSHA}`
-/// and base64 of SHA-1 over the password and an 8-byte salt, then the
-/// salt.
-///
-/// # Errors
-///
-/// When the system's random source fails.
-pub fn htpasswd_line(login: &Login) -> Result<String, String> {
-    let mut salt = [0u8; 8];
-    getrandom::fill(&mut salt).map_err(|e| format!("random bytes: {e}"))?;
-    Ok(htpasswd_line_salted(login, &salt))
-}
-
-fn htpasswd_line_salted(login: &Login, salt: &[u8]) -> String {
-    let mut hash = sha1::Sha1::new();
-    hash.update(login.password.as_bytes());
-    hash.update(salt);
-    let mut bytes = hash.finalize().to_vec();
-    bytes.extend_from_slice(salt);
-    format!(
-        "{}:{{SSHA}}{}\n",
-        login.username,
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    )
-}
-
-/// The admin request: make, or find, the repository of `volume` under
-/// `install`, for the volume `volumeId`.
+/// The ensure request: make, or find, the repository `path` of the volume
+/// `volume` (its name) with id `volumeId`, in `role`, and hold each login's
+/// hash. No password: only hashes cross the network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnsureRequest {
     pub install: String,
+    pub path: String,
+    pub role: String,
     pub volume: String,
     pub volume_id: String,
+    pub logins: Vec<EnsureLogin>,
 }
 
-/// The admin service's answer, one per HTTP status.
+/// One login of an ensure request: its user and [`LoginHash`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnsureLogin {
+    pub user: String,
+    pub hash: String,
+}
+
+/// The ensure answer, one per HTTP status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum EnsureResult {
-    /// 201: made now, with no ref; its login.
-    Created { login: Login },
-    /// 200: made before for the same id, still with no root; the same login.
-    Unborn { login: Login },
-    /// 200: made for the same id and holding history: adopt it. No login:
-    /// a born repository's login never crosses the network again.
-    Born,
+    /// 201: made now, with its logins.
+    Created,
+    /// 200: made before for the same volume; every login held as asked.
+    Exists,
     /// 409: the repository is another volume's.
     #[serde(rename_all = "camelCase")]
     OtherVolume { held: String },
+    /// 409: the server holds another hash for this user.
+    #[serde(rename_all = "camelCase")]
+    LoginMismatch { user: String },
     /// 401: no install login, or a wrong one.
     Unauthorized,
     /// 403: an install login asking for another install's repository.
     Forbidden,
-    /// 400: a name or id that does not parse.
+    /// 400: a name, id, role or login that does not parse.
     #[serde(rename_all = "camelCase")]
     BadRequest { why: String },
     /// 500: the server's own fault (its files, its locks, `git`).
@@ -411,9 +316,51 @@ impl EnsureResult {
     /// Its HTTP status.
     pub fn status(&self) -> u16 {
         match self {
-            Self::Created { .. } => 201,
-            Self::Unborn { .. } | Self::Born => 200,
-            Self::OtherVolume { .. } => 409,
+            Self::Created => 201,
+            Self::Exists => 200,
+            Self::OtherVolume { .. } | Self::LoginMismatch { .. } => 409,
+            Self::Unauthorized => 401,
+            Self::Forbidden => 403,
+            Self::BadRequest { .. } => 400,
+            Self::Failed { .. } => 500,
+        }
+    }
+}
+
+/// The revoke request: every login of the repository `path` refused from
+/// now on; the repository kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RevokeRequest {
+    pub install: String,
+    pub path: String,
+}
+
+/// The revoke answer, one per HTTP status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RevokeResult {
+    /// 200: its logins removed; the repository kept.
+    Revoked,
+    /// 200: no repository of that path, so no login.
+    Absent,
+    /// 401.
+    Unauthorized,
+    /// 403.
+    Forbidden,
+    /// 400.
+    #[serde(rename_all = "camelCase")]
+    BadRequest { why: String },
+    /// 500.
+    #[serde(rename_all = "camelCase")]
+    Failed { why: String },
+}
+
+impl RevokeResult {
+    /// Its HTTP status.
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::Revoked | Self::Absent => 200,
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::BadRequest { .. } => 400,
@@ -550,7 +497,7 @@ fn basic_auth(login: &Login) -> String {
     )
 }
 
-/// CreateVolume's side of the admin request: `POST <server>/admin/v1/ensure`
+/// The provisioner's side of the admin requests: `POST <server>/admin/v1/..`
 /// with the install login, the server's certificate checked against the CA
 /// file read at each request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,6 +506,43 @@ pub struct AdminClient {
     pub server: String,
     /// The server's CA (PEM), as the node trusts it.
     pub ca: PathBuf,
+}
+
+/// An admin answer: its HTTP status, as [`EnsureResult::status`] and
+/// [`RevokeResult::status`] give it.
+trait Answer: serde::de::DeserializeOwned {
+    const UNAUTHORIZED: Self;
+    const FORBIDDEN: Self;
+    fn status(&self) -> u16;
+    fn failed(&self) -> Option<&str>;
+}
+
+impl Answer for EnsureResult {
+    const UNAUTHORIZED: Self = Self::Unauthorized;
+    const FORBIDDEN: Self = Self::Forbidden;
+    fn status(&self) -> u16 {
+        EnsureResult::status(self)
+    }
+    fn failed(&self) -> Option<&str> {
+        match self {
+            Self::Failed { why } => Some(why),
+            _ => None,
+        }
+    }
+}
+
+impl Answer for RevokeResult {
+    const UNAUTHORIZED: Self = Self::Unauthorized;
+    const FORBIDDEN: Self = Self::Forbidden;
+    fn status(&self) -> u16 {
+        RevokeResult::status(self)
+    }
+    fn failed(&self) -> Option<&str> {
+        match self {
+            Self::Failed { why } => Some(why),
+            _ => None,
+        }
+    }
 }
 
 impl AdminClient {
@@ -573,7 +557,29 @@ impl AdminClient {
         install: &Login,
         request: &EnsureRequest,
     ) -> Result<EnsureResult, Unreached> {
-        let url = format!("{}{ENSURE_PATH}", self.server.trim_end_matches('/'));
+        self.post(ENSURE_PATH, install, request).await
+    }
+
+    /// The server's answer to `request`.
+    ///
+    /// # Errors
+    ///
+    /// [`Unreached`], as [`AdminClient::ensure`].
+    pub async fn revoke(
+        &self,
+        install: &Login,
+        request: &RevokeRequest,
+    ) -> Result<RevokeResult, Unreached> {
+        self.post(REVOKE_PATH, install, request).await
+    }
+
+    async fn post<A: Answer>(
+        &self,
+        path: &str,
+        install: &Login,
+        request: &impl Serialize,
+    ) -> Result<A, Unreached> {
+        let url = format!("{}{path}", self.server.trim_end_matches('/'));
         let body = serde_json::to_vec(request).map_err(|e| Unreached(e.to_string()))?;
         let (status, body) = https_request(
             &self.ca,
@@ -587,11 +593,11 @@ impl AdminClient {
         )
         .await?;
         match status {
-            401 => return Ok(EnsureResult::Unauthorized),
-            403 => return Ok(EnsureResult::Forbidden),
+            401 => return Ok(A::UNAUTHORIZED),
+            403 => return Ok(A::FORBIDDEN),
             _ => {}
         }
-        let result: EnsureResult = serde_json::from_slice(&body).map_err(|_| {
+        let result: A = serde_json::from_slice(&body).map_err(|_| {
             Unreached(format!(
                 "{url} answered {status}: {}",
                 String::from_utf8_lossy(&body)
@@ -600,7 +606,7 @@ impl AdminClient {
                     .collect::<String>()
             ))
         })?;
-        if let EnsureResult::Failed { why } = &result {
+        if let Some(why) = result.failed() {
             Err(Unreached(format!("{url} failed: {why}")))
         } else if result.status() == status {
             Ok(result)
@@ -704,139 +710,89 @@ pub fn home_settings(url: &str, login: &Path, ca: &Path) -> String {
 mod tests {
     use super::*;
 
-    fn repo() -> ServerRepository {
-        ServerRepository::parse("east", "apps.data.pvc-0b1c").unwrap()
-    }
-
     fn id(n: u128) -> VolumeId {
         VolumeId(uuid::Uuid::from_u128(n))
     }
 
     #[test]
     fn every_name_on_the_server_comes_from_one_place() {
-        let r = repo();
-        assert_eq!(r.path(), Path::new("east/apps.data.pvc-0b1c.git"));
-        assert_eq!(r.login_file(), Path::new("east/apps.data.pvc-0b1c"));
-        assert_eq!(
-            r.url("https://agentfs-git-server.agentfs-csi.svc:8443/"),
-            "https://agentfs-git-server.agentfs-csi.svc:8443/git/east/apps.data.pvc-0b1c.git"
+        let path = ServerPath::of(
+            agentfs_contracts::identity::InstallId::parse("east").unwrap(),
+            id(1),
         );
-        assert_eq!(r.username(), "east/apps.data.pvc-0b1c");
-        assert_eq!(ServerRepository::from_username(&r.username()), Ok(r));
+        assert_eq!(
+            repo_url("https://agentfs-git-server.agentfs-csi.svc:8443/", &path),
+            "https://agentfs-git-server.agentfs-csi.svc:8443/git/east/\
+             00000000-0000-0000-0000-000000000001.git"
+        );
         assert_eq!(secret_name("pvc-0b1c"), "agentfs-home-pvc-0b1c");
     }
 
-    /// The admin service parses both names with `VolumeName`'s grammar
-    /// and a DNS label: `..`, an escaped dot or a `/` never reach a path.
+    /// Mutation: a random salt.
     #[test]
-    fn admin_parses_names_with_volume_name() {
-        for (install, volume) in [
-            ("east", ".."),
-            ("east", "a/b"),
-            ("east", "%2e%2e"),
-            ("east", "../x"),
-            ("..", "v"),
-            ("East", "v"),
-            ("a/b", "v"),
-            ("-a", "v"),
-            ("", "v"),
-            ("east", ""),
-        ] {
-            assert!(
-                ServerRepository::parse(install, volume).is_err(),
-                "{install:?} {volume:?}"
-            );
-        }
-        assert!(ServerRepository::from_username("east").is_err());
-        assert!(ServerRepository::from_username("east/a/b").is_err());
-    }
-
-    /// A volume's name is at most [`MAX_SERVER_VOLUME`] bytes on the server,
-    /// so every file it names there (`.<volume>.creating` the longest)
-    /// fits a file name's 255 bytes.
-    #[test]
-    fn a_volume_name_fits_every_file_the_server_names() {
-        let longest = "v".repeat(MAX_SERVER_VOLUME);
-        assert!(ServerRepository::parse("east", &longest).is_ok());
-        assert_eq!(format!(".{longest}.creating").len(), 255);
-        let over = "v".repeat(MAX_SERVER_VOLUME + 1);
-        assert!(matches!(
-            ServerRepository::parse("east", &over),
-            Err(NameError::TooLong(..))
-        ));
-        assert!(ServerRepository::from_username(&format!("east/{over}")).is_err());
-    }
-
-    /// The HMAC input holds the volume's id and the generation: either one
-    /// changed is another login.
-    #[test]
-    fn login_input_holds_id_and_generation() {
-        let key = LoginKey::from_bytes(&[7u8; 32]).unwrap();
-        let r = repo();
-        assert_eq!(
-            volume_login_input(&r, id(1), 3),
-            format!("east/apps.data.pvc-0b1c/{}/3", id(1).0.hyphenated())
-        );
-        let first = key.volume_login(&r, id(1), 1);
-        assert_eq!(first, key.volume_login(&r, id(1), 1), "derived, so stable");
-        assert_ne!(first.password, key.volume_login(&r, id(2), 1).password);
-        assert_ne!(first.password, key.volume_login(&r, id(1), 2).password);
-        let other = LoginKey::from_bytes(&[8u8; 32]).unwrap();
-        assert_ne!(first.password, other.volume_login(&r, id(1), 1).password);
-        assert_eq!(first.username, "east/apps.data.pvc-0b1c");
+    fn a_login_hash_is_stable_per_password() {
+        let login = Login::generate(LoginUser::first(id(1), LoginKind::Writer)).unwrap();
+        let hash = LoginHash::of(&login);
+        assert_eq!(hash, LoginHash::of(&login), "one password, one hash");
+        let other = Login::generate(LoginUser::first(id(1), LoginKind::Writer)).unwrap();
+        assert_ne!(other.password, login.password, "random");
+        assert_ne!(LoginHash::of(&other), hash);
         // 256 bits in base64url, unpadded.
-        assert_eq!(first.password.len(), 43);
-    }
-
-    #[test]
-    fn an_install_login_verifies_only_at_its_generation() {
-        let key = LoginKey::from_bytes(&[7u8; 32]).unwrap();
-        let east = InstallId::parse("east").unwrap();
-        let login = key.install_login(&east, 1);
-        assert!(key.verify_install(&east, 1, &login.password));
-        assert!(!key.verify_install(&east, 2, &login.password));
-        assert!(!key.verify_install(&InstallId::parse("west").unwrap(), 1, &login.password));
-        assert!(!key.verify_install(&east, 1, "not base64!"));
-        assert!(!key.verify_install(&east, 1, ""));
-    }
-
-    #[test]
-    fn an_htpasswd_line_is_ssha_of_the_password_and_salt() {
-        let login = Login {
-            username: "east/v".into(),
-            password: "secret".into(),
-        };
-        let line = htpasswd_line_salted(&login, b"saltsalt");
-        let (user, hash) = line.trim_end().split_once(':').unwrap();
-        assert_eq!(user, "east/v");
+        assert_eq!(login.password.len(), 43);
+        // nginx's {SSHA}: SHA-1 of the password and the salt, then the salt.
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(hash.strip_prefix("{SSHA}").unwrap())
+            .decode(hash.as_str().strip_prefix("{SSHA}").unwrap())
             .unwrap();
         let (digest, salt) = bytes.split_at(20);
-        assert_eq!(salt, b"saltsalt");
         let mut h = sha1::Sha1::new();
-        h.update(b"secret");
-        h.update(b"saltsalt");
+        h.update(login.password.as_bytes());
+        h.update(salt);
         assert_eq!(digest, h.finalize().as_slice());
-        assert!(htpasswd_line(&login).unwrap().starts_with("east/v:{SSHA}"));
+        assert_eq!(LoginHash::parse(hash.as_str()), Some(hash.clone()));
+        assert_eq!(LoginHash::parse("{SSHA}AAAA"), None);
+        assert_eq!(LoginHash::parse("plain"), None);
+        let user = login.user().unwrap();
+        assert_eq!(
+            htpasswd_line(&user, &hash),
+            format!("{}-writer.1:{}\n", id(1).0.hyphenated(), hash.as_str())
+        );
     }
 
     #[test]
-    fn ensure_results_carry_their_status() {
-        let login = Login {
-            username: "u".into(),
-            password: "p".into(),
+    fn volume_logins_name_one_volume_each_of_its_kind() {
+        let logins = VolumeLogins::generate(id(1)).unwrap();
+        assert_eq!(logins.volume(), Ok(id(1)));
+        assert_eq!(
+            VolumeLogins::from_secret(&logins.to_secret()),
+            Some(logins.clone())
+        );
+        let other = VolumeLogins::generate(id(2)).unwrap();
+        let crossed = VolumeLogins {
+            writer: logins.writer.clone(),
+            producer: other.producer,
         };
+        assert!(crossed.volume().is_err());
+        let swapped = VolumeLogins {
+            writer: logins.producer.clone(),
+            producer: logins.writer.clone(),
+        };
+        assert!(swapped.volume().is_err());
+        let mut missing = logins.to_secret();
+        missing.remove("producerPassword");
+        assert_eq!(VolumeLogins::from_secret(&missing), None);
+        let hashes = logins.hashes().unwrap();
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(hashes[0].user, logins.writer.username);
+        assert_eq!(hashes[0].hash, LoginHash::of(&logins.writer).as_str());
+    }
+
+    #[test]
+    fn admin_answers_carry_their_status() {
         for (result, status) in [
-            (
-                EnsureResult::Created {
-                    login: login.clone(),
-                },
-                201,
-            ),
-            (EnsureResult::Unborn { login }, 200),
-            (EnsureResult::Born, 200),
+            (EnsureResult::Created, 201),
+            (EnsureResult::Exists, 200),
             (EnsureResult::OtherVolume { held: "x".into() }, 409),
+            (EnsureResult::LoginMismatch { user: "u".into() }, 409),
             (EnsureResult::Unauthorized, 401),
             (EnsureResult::Forbidden, 403),
             (EnsureResult::BadRequest { why: "w".into() }, 400),
@@ -846,14 +802,38 @@ mod tests {
             let json = serde_json::to_string(&result).unwrap();
             assert_eq!(serde_json::from_str::<EnsureResult>(&json).unwrap(), result);
         }
+        for (result, status) in [
+            (RevokeResult::Revoked, 200),
+            (RevokeResult::Absent, 200),
+            (RevokeResult::Unauthorized, 401),
+            (RevokeResult::Forbidden, 403),
+            (RevokeResult::BadRequest { why: "w".into() }, 400),
+            (RevokeResult::Failed { why: "w".into() }, 500),
+        ] {
+            assert_eq!(result.status(), status);
+            let json = serde_json::to_string(&result).unwrap();
+            assert_eq!(serde_json::from_str::<RevokeResult>(&json).unwrap(), result);
+        }
         let request = EnsureRequest {
             install: "east".into(),
+            path: "east/x.git".into(),
+            role: "home".into(),
             volume: "v".into(),
             volume_id: "id".into(),
+            logins: vec![EnsureLogin {
+                user: "u".into(),
+                hash: "h".into(),
+            }],
         };
         assert_eq!(
             serde_json::to_string(&request).unwrap(),
-            r#"{"install":"east","volume":"v","volumeId":"id"}"#
+            r#"{"install":"east","path":"east/x.git","role":"home","volume":"v","volumeId":"id","logins":[{"user":"u","hash":"h"}]}"#
+        );
+        // No password field exists to send.
+        assert!(
+            !serde_json::to_string(&request)
+                .unwrap()
+                .contains("password")
         );
     }
 

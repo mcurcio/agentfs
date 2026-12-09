@@ -172,3 +172,10 @@ line_take_of() { # ref hold
 cache_phase() { # node node-state id
   docker exec "$1" cat "$2/caches/$3/phase.json" 2>/dev/null | jq -r '.phase.kind' 2>/dev/null || true
 }
+
+# A field of a CSI PV's identity (its `identity` attribute, the claim's
+# record in agentfs_contracts::identity's one JSON form), by jq path:
+# `.volume.name`, `.volume.id`, `.home.kind`, `.home.remote`, `.home.path`.
+pv_identity() { # pv jq-path
+  kubectl get pv "$1" -o jsonpath='{.spec.csi.volumeAttributes.identity}' | jq -r "$2"
+}

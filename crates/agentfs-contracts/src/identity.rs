@@ -7,19 +7,19 @@
 //! volume, with one [`Role`]) and its logins (`<id>-<kind>.<generation>`,
 //! [`LoginUser`]), which the provisioner, the node plugin, the server's admin
 //! and its `pre-receive` hook all read through this module.
-//!
-//! The interface is frozen by milestone 2's interface commit; slice S4 writes
-//! the bodies.
-#![allow(
-    unused_variables,
-    dead_code,
-    reason = "milestone 2's interface commit froze the interface; slice S4 writes the bodies"
-)]
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
+use crate::name::{RemoteName, VolumeName};
 use crate::volume::{VolumeHome, VolumeId, VolumeIdentity};
+
+/// The reserved remote name of the chart's git server: a server-homed
+/// volume's home, and a server-mirrored volume's follower, is the remote of
+/// this name in its own settings. No profile may name a remote so.
+pub const SERVER_REMOTE: &str = "agentfs-server";
 
 /// The volume-context key the identity record is written under.
 pub const IDENTITY_KEY: &str = "identity";
@@ -37,7 +37,10 @@ pub const CLAIM_NAMESPACE: uuid::Uuid =
 /// A retried create keeps its id; a claim made again gets a new one, so a
 /// new repository.
 pub fn claim_id(request_name: &str) -> VolumeId {
-    todo!()
+    VolumeId(uuid::Uuid::new_v5(
+        &CLAIM_NAMESPACE,
+        request_name.as_bytes(),
+    ))
 }
 
 /// What a claim is: written once at create, the same on every node.
@@ -61,8 +64,109 @@ impl ClaimIdentity {
     /// with `remote`, or `server` with `install`, `path` and `role`) and
     /// `serverMirror`. [`parse`] reads exactly what this writes.
     pub fn to_context(&self) -> String {
-        todo!()
+        let wire = Wire {
+            version: self.version,
+            volume: WireVolume {
+                name: self.volume.name.as_str().to_owned(),
+                id: id_text(self.volume.id),
+            },
+            home: match &self.home {
+                VolumeHome::Node => WireHome::Node,
+                VolumeHome::Remote(remote) => WireHome::Remote {
+                    remote: remote.as_str().to_owned(),
+                },
+                VolumeHome::Server(repo) => WireHome::Server(WireRepo::of(repo)),
+            },
+            server_mirror: self.server_mirror.as_ref().map(WireRepo::of),
+        };
+        // Strings and numbers only: serialising cannot fail.
+        serde_json::to_string(&wire).unwrap_or_default()
     }
+}
+
+/// The record's text form: fields in this order, so the one writer pins it
+/// and the chart's admission rules can match it without parsing it.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Wire {
+    version: u32,
+    volume: WireVolume,
+    home: WireHome,
+    server_mirror: Option<WireRepo>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireVolume {
+    name: String,
+    id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum WireHome {
+    Node,
+    Remote { remote: String },
+    Server(WireRepo),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRepo {
+    install: String,
+    path: String,
+    role: String,
+}
+
+impl WireRepo {
+    fn of(repo: &ServerRepo) -> Self {
+        Self {
+            install: repo.install().as_str().to_owned(),
+            path: repo.path().to_string(),
+            role: repo.role().as_str().to_owned(),
+        }
+    }
+
+    /// The repository it names, which must hold `volume` in `role`.
+    fn read(self, volume: VolumeId, role: Role) -> Result<ServerRepo, IdentityError> {
+        let install = InstallId::parse(&self.install)?;
+        let path = ServerPath::parse(&self.path)?;
+        let found = Role::parse(&self.role)?;
+        if *path.install() != install {
+            return Err(malformed(format!(
+                "repository {path} is not under its install {install}"
+            )));
+        }
+        if path.volume() != volume {
+            return Err(malformed(format!(
+                "repository {path} is not the volume {}'s",
+                id_text(volume)
+            )));
+        }
+        if found != role {
+            return Err(malformed(format!(
+                "repository {path} has the role {}, not {}",
+                found.as_str(),
+                role.as_str()
+            )));
+        }
+        Ok(ServerRepo::new(path, found))
+    }
+}
+
+fn malformed(why: impl Into<String>) -> IdentityError {
+    IdentityError::Malformed { why: why.into() }
+}
+
+/// A volume id's text: hyphenated, lower-case.
+fn id_text(id: VolumeId) -> String {
+    id.0.hyphenated().to_string()
+}
+
+/// `text` as a volume id only in its one text form.
+fn canonical_id(text: &str) -> Option<VolumeId> {
+    let id = uuid::Uuid::try_parse(text).ok()?;
+    (id.hyphenated().to_string() == text).then_some(VolumeId(id))
 }
 
 /// Why a volume context does not name a claim.
@@ -111,7 +215,62 @@ pub fn parse(
     handle: &str,
     context: &BTreeMap<String, String>,
 ) -> Result<ClaimIdentity, IdentityError> {
-    todo!()
+    let text = context.get(IDENTITY_KEY).ok_or(IdentityError::Missing)?;
+    // The version first, so a newer record is named as such, whatever else
+    // it holds.
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| malformed(e.to_string()))?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| malformed("no version"))?;
+    if version != u64::from(IDENTITY_VERSION) {
+        return Err(IdentityError::Version {
+            found: u32::try_from(version).unwrap_or(u32::MAX),
+        });
+    }
+    let wire: Wire = serde_json::from_value(value).map_err(|e| malformed(e.to_string()))?;
+    let name = VolumeName::parse(&wire.volume.name).map_err(|e| malformed(e.to_string()))?;
+    let id = canonical_id(&wire.volume.id).ok_or_else(|| {
+        malformed(format!(
+            "volume id {:?} is not a hyphenated lower-case UUID",
+            wire.volume.id
+        ))
+    })?;
+    if handle != wire.volume.id {
+        return Err(IdentityError::HandleNotId {
+            handle: handle.to_owned(),
+            id: wire.volume.id,
+        });
+    }
+    let home = match wire.home {
+        WireHome::Node => VolumeHome::Node,
+        WireHome::Remote { remote } => {
+            if remote == SERVER_REMOTE {
+                return Err(malformed(format!(
+                    "a remote home may not be {SERVER_REMOTE}, the chart's git server's name: \
+                     its home kind is server"
+                )));
+            }
+            VolumeHome::Remote(RemoteName::parse(&remote).map_err(|e| malformed(e.to_string()))?)
+        }
+        WireHome::Server(repo) => VolumeHome::Server(repo.read(id, Role::Home)?),
+    };
+    let server_mirror = match wire.server_mirror {
+        None => None,
+        Some(_) if matches!(home, VolumeHome::Server(_)) => {
+            return Err(malformed(
+                "a server-homed volume has no server mirror: its home is the server",
+            ));
+        }
+        Some(repo) => Some(repo.read(id, Role::Plain)?),
+    };
+    Ok(ClaimIdentity {
+        version: IDENTITY_VERSION,
+        volume: VolumeIdentity { name, id },
+        home,
+        server_mirror,
+    })
 }
 
 /// An install's name on the chart's git server: its install login's user. A
@@ -124,7 +283,19 @@ impl InstallId {
     ///
     /// [`IdentityError::Install`] for anything but a DNS label.
     pub fn parse(text: &str) -> Result<Self, IdentityError> {
-        todo!()
+        let bytes = text.as_bytes();
+        let ok = !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric);
+        if ok {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(IdentityError::Install(text.to_owned()))
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -156,7 +327,13 @@ impl ServerPath {
     ///
     /// [`IdentityError::Path`] for anything but `<install>/<id>.git`.
     pub fn parse(text: &str) -> Result<Self, IdentityError> {
-        todo!()
+        let refused = || IdentityError::Path(text.to_owned());
+        let (install, repo) = text.split_once('/').ok_or_else(refused)?;
+        let id = repo.strip_suffix(".git").ok_or_else(refused)?;
+        Ok(Self {
+            install: InstallId::parse(install).map_err(|_| refused())?,
+            volume: canonical_id(id).ok_or_else(refused)?,
+        })
     }
 
     pub fn install(&self) -> &InstallId {
@@ -171,7 +348,7 @@ impl ServerPath {
 /// `<install>/<id>.git`, the id hyphenated and lower-case.
 impl fmt::Display for ServerPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        write!(f, "{}/{}.git", self.install, id_text(self.volume))
     }
 }
 
@@ -198,7 +375,11 @@ impl Role {
     ///
     /// [`IdentityError::Role`].
     pub fn parse(text: &str) -> Result<Self, IdentityError> {
-        todo!()
+        match text {
+            "home" => Ok(Self::Home),
+            "plain" => Ok(Self::Plain),
+            other => Err(IdentityError::Role(other.to_owned())),
+        }
     }
 }
 
@@ -272,18 +453,278 @@ impl LoginUser {
     /// [`IdentityError::User`] for anything but `<id>-<kind>.<generation>`
     /// with a generation from 1.
     pub fn parse(text: &str) -> Result<Self, IdentityError> {
-        todo!()
+        let refused = || IdentityError::User(text.to_owned());
+        // The id is 36 bytes of ASCII, so the split is on a boundary.
+        let id = text.get(..36).ok_or_else(refused)?;
+        let rest = text[36..].strip_prefix('-').ok_or_else(refused)?;
+        let (kind, generation) = rest.split_once('.').ok_or_else(refused)?;
+        let kind = match kind {
+            "writer" => LoginKind::Writer,
+            "producer" => LoginKind::Producer,
+            _ => return Err(refused()),
+        };
+        // Digits only, from 1, with no leading zero: one text per user.
+        if generation.is_empty()
+            || generation.starts_with('0')
+            || !generation.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(refused());
+        }
+        Ok(Self {
+            volume: canonical_id(id).ok_or_else(refused)?,
+            kind,
+            generation: generation.parse().map_err(|_| refused())?,
+        })
     }
 
     /// The same login's next generation.
     pub fn next(&self) -> Self {
-        todo!()
+        Self {
+            generation: self.generation.saturating_add(1),
+            ..*self
+        }
     }
 }
 
 /// `<id>-<kind>.<generation>`.
 impl fmt::Display for LoginUser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        write!(
+            f,
+            "{}-{}.{}",
+            id_text(self.volume),
+            self.kind.as_str(),
+            self.generation
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(text: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([(IDENTITY_KEY.to_owned(), text.to_owned())])
+    }
+
+    fn identity(home: VolumeHome, server_mirror: Option<ServerRepo>) -> ClaimIdentity {
+        ClaimIdentity {
+            version: IDENTITY_VERSION,
+            volume: VolumeIdentity {
+                name: VolumeName::parse("apps.data.pvc-1").unwrap(),
+                id: claim_id("pvc-1"),
+            },
+            home,
+            server_mirror,
+        }
+    }
+
+    fn repo(role: Role) -> ServerRepo {
+        ServerRepo::new(
+            ServerPath::of(InstallId::parse("east").unwrap(), claim_id("pvc-1")),
+            role,
+        )
+    }
+
+    fn handle() -> String {
+        id_text(claim_id("pvc-1"))
+    }
+
+    /// Mutation: make the id random.
+    #[test]
+    fn claim_id_is_stable() {
+        assert_eq!(claim_id("pvc-1"), claim_id("pvc-1"));
+        assert_ne!(claim_id("pvc-1"), claim_id("pvc-2"));
+        assert_eq!(claim_id("pvc-1").0.get_version_num(), 5);
+    }
+
+    /// Mutation: drop `serverMirror` from `to_context`.
+    #[test]
+    fn identity_round_trips_every_home() {
+        let remote = VolumeHome::Remote(RemoteName::parse("origin").unwrap());
+        for record in [
+            identity(VolumeHome::Node, None),
+            identity(remote.clone(), None),
+            identity(VolumeHome::Server(repo(Role::Home)), None),
+            identity(VolumeHome::Node, Some(repo(Role::Plain))),
+            identity(remote, Some(repo(Role::Plain))),
+        ] {
+            let text = record.to_context();
+            assert_eq!(parse(&handle(), &context(&text)), Ok(record), "{text}");
+        }
+    }
+
+    /// Mutation: reorder two fields.
+    #[test]
+    fn the_identity_is_pinned() {
+        let id = handle();
+        assert_eq!(
+            identity(VolumeHome::Server(repo(Role::Home)), None).to_context(),
+            format!(
+                r#"{{"version":1,"volume":{{"name":"apps.data.pvc-1","id":"{id}"}},"home":{{"kind":"server","install":"east","path":"east/{id}.git","role":"home"}},"serverMirror":null}}"#
+            )
+        );
+        assert_eq!(
+            identity(
+                VolumeHome::Remote(RemoteName::parse("origin").unwrap()),
+                Some(repo(Role::Plain))
+            )
+            .to_context(),
+            format!(
+                r#"{{"version":1,"volume":{{"name":"apps.data.pvc-1","id":"{id}"}},"home":{{"kind":"remote","remote":"origin"}},"serverMirror":{{"install":"east","path":"east/{id}.git","role":"plain"}}}}"#
+            )
+        );
+        assert_eq!(
+            identity(VolumeHome::Node, None).to_context(),
+            format!(
+                r#"{{"version":1,"volume":{{"name":"apps.data.pvc-1","id":"{id}"}},"home":{{"kind":"node"}},"serverMirror":null}}"#
+            )
+        );
+    }
+
+    /// Mutation: skip the handle check.
+    #[test]
+    fn parse_refuses_what_is_not_the_claim() {
+        let text = identity(VolumeHome::Node, None).to_context();
+        assert_eq!(
+            parse(&handle(), &BTreeMap::new()),
+            Err(IdentityError::Missing)
+        );
+        assert_eq!(
+            parse(
+                &handle(),
+                &context(&text.replace("\"version\":1", "\"version\":2"))
+            ),
+            Err(IdentityError::Version { found: 2 })
+        );
+        assert_eq!(
+            parse("pvc-1", &context(&text)),
+            Err(IdentityError::HandleNotId {
+                handle: "pvc-1".into(),
+                id: handle()
+            })
+        );
+        for bad in [
+            "not json".to_owned(),
+            text.replace("\"kind\":\"node\"", "\"kind\":\"elsewhere\""),
+            text.replace("\"serverMirror\":null", "\"serverMirror\":null,\"extra\":1"),
+            text.replace(&handle(), &handle().to_uppercase()),
+            identity(VolumeHome::Server(repo(Role::Plain)), None).to_context(),
+            identity(VolumeHome::Node, Some(repo(Role::Home))).to_context(),
+            identity(
+                VolumeHome::Server(repo(Role::Home)),
+                Some(repo(Role::Plain)),
+            )
+            .to_context(),
+            identity(
+                VolumeHome::Remote(RemoteName::parse(SERVER_REMOTE).unwrap()),
+                None,
+            )
+            .to_context(),
+        ] {
+            assert!(
+                matches!(
+                    parse(&handle(), &context(&bad)),
+                    Err(IdentityError::Malformed { .. })
+                ),
+                "{bad}"
+            );
+        }
+        // A repository of another volume, or under another install.
+        let other = ServerRepo::new(
+            ServerPath::of(InstallId::parse("east").unwrap(), claim_id("pvc-2")),
+            Role::Home,
+        );
+        assert!(
+            parse(
+                &handle(),
+                &context(&identity(VolumeHome::Server(other), None).to_context())
+            )
+            .is_err()
+        );
+        let text = identity(VolumeHome::Server(repo(Role::Home)), None).to_context();
+        assert!(
+            parse(
+                &handle(),
+                &context(&text.replace("\"install\":\"east\"", "\"install\":\"west\""))
+            )
+            .is_err()
+        );
+    }
+
+    /// Mutation: accept generation 0.
+    #[test]
+    fn login_users_round_trip() {
+        let id = handle();
+        for (text, kind, generation) in [
+            (format!("{id}-writer.1"), LoginKind::Writer, 1),
+            (format!("{id}-producer.7"), LoginKind::Producer, 7),
+        ] {
+            let user = LoginUser::parse(&text).unwrap();
+            assert_eq!(
+                user,
+                LoginUser {
+                    volume: claim_id("pvc-1"),
+                    kind,
+                    generation
+                }
+            );
+            assert_eq!(user.to_string(), text);
+        }
+        let first = LoginUser::first(claim_id("pvc-1"), LoginKind::Writer);
+        assert_eq!(first.to_string(), format!("{id}-writer.1"));
+        assert_eq!(first.next().to_string(), format!("{id}-writer.2"));
+        for bad in [
+            format!("{id}-writer.0"),
+            format!("{id}-writer.01"),
+            format!("{id}-writer."),
+            format!("{id}-writer"),
+            format!("{id}-reader.1"),
+            format!("{id}-writer.+1"),
+            format!("{}-writer.1", id.to_uppercase()),
+            "east/v".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(
+                LoginUser::parse(&bad),
+                Err(IdentityError::User(bad.clone()))
+            );
+        }
+    }
+
+    #[test]
+    fn server_names_parse_their_one_form() {
+        let id = handle();
+        let path = ServerPath::parse(&format!("east/{id}.git")).unwrap();
+        assert_eq!(path.install().as_str(), "east");
+        assert_eq!(path.volume(), claim_id("pvc-1"));
+        assert_eq!(path.to_string(), format!("east/{id}.git"));
+        for bad in [
+            format!("east/{id}"),
+            format!("East/{id}.git"),
+            format!("east/x/{id}.git"),
+            format!("../{id}.git"),
+            "east/v.git".to_owned(),
+        ] {
+            assert_eq!(
+                ServerPath::parse(&bad),
+                Err(IdentityError::Path(bad.clone()))
+            );
+        }
+        for bad in ["", "East", "-a", "a-", "a/b", "..", &"a".repeat(64)] {
+            assert!(InstallId::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(InstallId::parse(&"a".repeat(63)).is_ok());
+        assert_eq!(Role::parse("home"), Ok(Role::Home));
+        assert_eq!(Role::parse("plain"), Ok(Role::Plain));
+        assert!(Role::parse("Home").is_err());
+        assert_eq!(
+            VolumeHome::Server(repo(Role::Home))
+                .remote()
+                .unwrap()
+                .as_str(),
+            SERVER_REMOTE
+        );
+        assert_eq!(VolumeHome::Node.remote(), None);
     }
 }

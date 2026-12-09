@@ -1,30 +1,32 @@
 //! The chart's git server's admin service (`agentfs-csi server-admin`,
 //! docs/helm.md "The git server", docs/runbooks/home-server.md): it makes
-//! each volume's repository and its login, and nothing else does.
+//! each volume's repository and holds its logins' hashes, and nothing else
+//! does.
 //!
 //! It runs in its own container of the server pod, holds no Kubernetes
-//! token, and listens on a Unix socket only nginx reaches
-//! ([`serve`]): `POST /admin/v1/ensure`, with an install login it checks
-//! itself. The operator runs its other commands in that container
-//! (`list`, `login`, `install add`). Its files, under the server's claim
-//! ([`ServerRoot`]):
+//! token, and listens on a Unix socket only nginx reaches ([`serve`]):
+//! `POST /admin/v1/ensure` and `POST /admin/v1/revoke`, each with an install
+//! login it checks itself. The operator runs its other commands in that
+//! container (`list`, `install add`, `install rotate`). Its files, under the
+//! server's claim ([`ServerRoot`]):
 //!
-//! - `repos/<install>/<volume>.git`: the repositories, served by git
-//!   http-backend; each one's config holds its audit fields
-//!   (`agentfs.volumeId`, `agentfs.createdBy`, `agentfs.createdAt`,
-//!   `agentfs.generation`, and `agentfs.changedBy`, `agentfs.changedAt`
-//!   after a rotation);
-//! - `logins/<install>/<volume>`: each repository's nginx login line
-//!   (mode 0640, read by nginx's group);
-//! - `admin/key`: the key every login is derived from (mode 0600), and
-//!   `admin/installs/<install>`: each install's login generation (moved by
-//!   `install rotate`), with `admin/installs/<install>.setup` marking the
-//!   install the chart's setup added; nginx reads neither.
+//! - `repos/<install>/<id>.git`: the repositories, served by git
+//!   http-backend; each one's config holds what it is
+//!   (`agentfs.volume`, `agentfs.volumeId`, `agentfs.role`) and its audit
+//!   fields (`agentfs.createdBy`, `agentfs.createdAt`, and
+//!   `agentfs.changedBy`, `agentfs.changedAt` once its logins change);
+//! - `logins/<install>/<id>`: its writers' nginx lines, and
+//!   `logins/<install>/<id>.producer` its producers' (mode 0640, read by
+//!   nginx's group), one `<user>:{SSHA}..` line per login: hashes only,
+//!   sent by the provisioner, which made the logins;
+//! - `admin/installs/<install>`: each install login's hash, with
+//!   `admin/installs/<install>.setup` marking the install the chart's setup
+//!   added; nginx reads neither.
 //!
 //! One lock per repository orders the requests on it. A create makes the
 //! repository in a temporary directory with its config, renames it in, then
-//! writes its login file: a crash leaves no repository, or one with no ref
-//! that a retry completes.
+//! writes its login files: a crash leaves no repository, or one whose
+//! logins a retry adds.
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
@@ -33,13 +35,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use agentfs_contracts::replication::{CarriedRef, Prefix};
-use agentfs_contracts::volume::VolumeId;
+use agentfs_contracts::identity::{InstallId, LoginKind, LoginUser, Role, ServerPath};
+use agentfs_contracts::name::VolumeName;
 use base64::Engine as _;
 
 use crate::server_home::{
-    ENSURE_PATH, EnsureRequest, EnsureResult, InstallId, Login, LoginKey, ServerRepository,
-    htpasswd_line,
+    ENSURE_PATH, EnsureRequest, EnsureResult, Login, LoginHash, REVOKE_PATH, RevokeRequest,
+    RevokeResult, htpasswd_line, random_password,
 };
 
 /// What the operator's commands and the service's setup can fail with.
@@ -74,9 +76,6 @@ impl ServerRoot {
     pub fn admin(&self) -> PathBuf {
         self.0.join("admin")
     }
-    pub fn key(&self) -> PathBuf {
-        self.admin().join("key")
-    }
     pub fn installs(&self) -> PathBuf {
         self.admin().join("installs")
     }
@@ -86,6 +85,23 @@ impl ServerRoot {
     /// The default certificate's files (`tls.crt`, `tls.key`, `ca.crt`).
     pub fn tls(&self) -> PathBuf {
         self.0.join("tls")
+    }
+
+    /// The repository `path`'s directory.
+    pub fn repo(&self, path: &ServerPath) -> PathBuf {
+        self.repos().join(path.to_string())
+    }
+
+    /// The login file nginx checks `kind`'s logins of `path` against:
+    /// `<install>/<id>` for writers, `<install>/<id>.producer` for
+    /// producers.
+    pub fn login_file(&self, path: &ServerPath, kind: LoginKind) -> PathBuf {
+        let id = path.volume().0.hyphenated().to_string();
+        let dir = self.logins().join(path.install().as_str());
+        match kind {
+            LoginKind::Writer => dir.join(id),
+            LoginKind::Producer => dir.join(format!("{id}.producer")),
+        }
     }
 
     /// The directories, each made when missing with its mode: the
@@ -106,38 +122,6 @@ impl ServerRoot {
             make_dir(&dir, mode)?;
         }
         Ok(())
-    }
-
-    /// The server's key, made once.
-    ///
-    /// # Errors
-    ///
-    /// [`AdminError`].
-    pub fn key_or_make(&self) -> Result<LoginKey, AdminError> {
-        let path = self.key();
-        match fs::read(&path) {
-            Ok(bytes) => LoginKey::from_bytes(&bytes).map_err(AdminError::Refused),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let key = LoginKey::generate().map_err(AdminError::Refused)?;
-                write_atomic(&path, key.bytes(), 0o600)?;
-                Ok(key)
-            }
-            Err(e) => Err(io_error(format!("reading {}", path.display()))(e)),
-        }
-    }
-
-    /// The server's key, which the setup made.
-    ///
-    /// # Errors
-    ///
-    /// [`AdminError`].
-    pub fn read_key(&self) -> Result<LoginKey, AdminError> {
-        let path = self.key();
-        let bytes = fs::read(&path).map_err(io_error(format!(
-            "reading the server's key {} (the setup makes it)",
-            path.display()
-        )))?;
-        LoginKey::from_bytes(&bytes).map_err(AdminError::Refused)
     }
 }
 
@@ -187,57 +171,94 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), AdminErr
         file.sync_all().map_err(io_error(what()))?;
     }
     fs::rename(&tmp, path).map_err(io_error(what()))?;
+    sync_dir(dir)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), AdminError> {
     fs::File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(io_error(what()))
+        .map_err(io_error(format!("syncing {}", dir.display())))
+}
+
+fn remove_file(path: &Path) -> Result<bool, AdminError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_error(format!("removing {}", path.display()))(e)),
+    }
+}
+
+/// The lines of a login file: each user and its hash, in file order.
+fn read_logins(path: &Path) -> Result<Vec<(String, String)>, AdminError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(user, hash)| (user.to_owned(), hash.to_owned()))
+            .collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(io_error(format!("reading {}", path.display()))(e)),
+    }
 }
 
 /// One repository as `list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
-    pub repo: ServerRepository,
-    pub volume_id: Option<String>,
-    pub born: bool,
-    pub generation: u64,
+    pub path: ServerPath,
+    pub volume: Option<String>,
+    pub role: Option<String>,
+    /// Every login user it holds, writers first.
+    pub users: Vec<String>,
 }
 
 /// The admin service over the server's files.
 pub struct Admin {
     root: ServerRoot,
-    key: LoginKey,
     git: PathBuf,
 }
 
-/// What a repository's config says of it.
-struct Held {
-    id: String,
-    generation: u64,
+/// A parsed ensure request.
+struct Asked {
+    path: ServerPath,
+    role: Role,
+    volume: VolumeName,
+    logins: Vec<(LoginUser, LoginHash)>,
+}
+
+/// The time an audit field records.
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 impl Admin {
-    /// The service over `root`, whose key the setup made, running `git`.
+    /// The service over `root`, running `git`.
     ///
     /// # Errors
     ///
     /// [`AdminError`].
     pub fn open(root: ServerRoot, git: PathBuf) -> Result<Self, AdminError> {
         root.prepare()?;
-        let key = root.read_key()?;
-        Ok(Self { root, key, git })
+        Ok(Self { root, git })
     }
 
     pub fn root(&self) -> &ServerRoot {
         &self.root
     }
 
-    fn git(&self, git_dir: &Path, args: &[&str]) -> Result<Output, AdminError> {
-        Command::new(&self.git)
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.git);
+        command
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", "/nonexistent")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        command
+    }
+
+    fn git(&self, git_dir: &Path, args: &[&str]) -> Result<Output, AdminError> {
+        self.command()
             .arg("--git-dir")
             .arg(git_dir)
             .args(args)
@@ -259,89 +280,70 @@ impl Admin {
         }
     }
 
-    fn lock(&self, repo: &ServerRepository) -> Result<agentfs_os::file_lock::FileLock, AdminError> {
-        let dir = self.root.locks().join(repo.install().as_str());
-        make_dir(&dir, 0o700)?;
-        let path = dir.join(format!("{}.lock", repo.volume().as_str()));
-        let file = agentfs_os::file_lock::FileLock::open(&path)
-            .map_err(io_error(format!("opening {}", path.display())))?;
-        agentfs_os::file_lock::FileLock::wait(file, agentfs_os::file_lock::Mode::Exclusive)
-            .map_err(io_error(format!("locking {}", path.display())))
-    }
-
-    fn repo_dir(&self, repo: &ServerRepository) -> PathBuf {
-        self.root.repos().join(repo.path())
-    }
-
-    fn held(&self, dir: &Path) -> Result<Held, AdminError> {
-        let id = self.git_ok(dir, &["config", "--get", "agentfs.volumeId"])?;
-        let generation = self
-            .git_ok(dir, &["config", "--get", "agentfs.generation"])?
-            .parse()
-            .map_err(|_| {
-                AdminError::Refused(format!(
-                    "{}: agentfs.generation is no number",
-                    dir.display()
-                ))
-            })?;
-        Ok(Held { id, generation })
-    }
-
-    /// Whether `repo`'s repository at `dir` holds its root: born, by an
-    /// init's atomic push. Any other ref (a save) leaves it unborn.
-    fn born(&self, dir: &Path, repo: &ServerRepository) -> Result<bool, AdminError> {
-        let root = Prefix::of(repo.volume()).carried(CarriedRef::Root);
-        Ok(!self
-            .git_ok(
-                dir,
-                &[
-                    "for-each-ref",
-                    "--count=1",
-                    "--format=%(refname)",
-                    root.as_str(),
-                ],
-            )?
-            .is_empty())
-    }
-
-    fn write_login(&self, repo: &ServerRepository, login: &Login) -> Result<(), AdminError> {
-        let path = self.root.logins().join(repo.login_file());
-        if let Some(dir) = path.parent() {
-            make_dir(dir, 0o2750)?;
+    /// A key of the repository's config; none when unset.
+    fn config(&self, dir: &Path, key: &str) -> Result<Option<String>, AdminError> {
+        let out = self.git(dir, &["config", "--get", key])?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+            Some(1) => Ok(None),
+            _ => Err(AdminError::Refused(format!(
+                "git config --get {key} in {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
         }
-        let line = htpasswd_line(login).map_err(AdminError::Refused)?;
-        write_atomic(&path, line.as_bytes(), 0o640)
     }
 
-    /// An install's login generation; none for an install never added.
-    fn install_generation(&self, install: &InstallId) -> Result<Option<u64>, AdminError> {
+    fn lock(&self, path: &ServerPath) -> Result<agentfs_os::file_lock::FileLock, AdminError> {
+        let dir = self.root.locks().join(path.install().as_str());
+        make_dir(&dir, 0o700)?;
+        let file = dir.join(format!("{}.lock", path.volume().0.hyphenated()));
+        let lock = agentfs_os::file_lock::FileLock::open(&file)
+            .map_err(io_error(format!("opening {}", file.display())))?;
+        agentfs_os::file_lock::FileLock::wait(lock, agentfs_os::file_lock::Mode::Exclusive)
+            .map_err(io_error(format!("locking {}", file.display())))
+    }
+
+    /// An install's login hash; none for an install never added.
+    fn install_hash(&self, install: &InstallId) -> Result<Option<String>, AdminError> {
         let path = self.root.installs().join(install.as_str());
         match fs::read_to_string(&path) {
-            Ok(text) => text
-                .trim()
-                .parse()
-                .map(Some)
-                .map_err(|_| AdminError::Refused(format!("{}: no generation", path.display()))),
+            Ok(text) => Ok(Some(text.trim().to_owned())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_error(format!("reading {}", path.display()))(e)),
         }
     }
 
-    /// Adds the install `name` and prints its login: refused when the
-    /// server has an install of that name.
+    /// A new random login for `name`, its hash written: the old one refused
+    /// from now on.
+    fn new_install_login(&self, name: &InstallId) -> Result<Login, AdminError> {
+        let login = Login {
+            username: name.as_str().to_owned(),
+            password: random_password().map_err(AdminError::Refused)?,
+        };
+        write_atomic(
+            &self.root.installs().join(name.as_str()),
+            format!("{}\n", LoginHash::of(&login).as_str()).as_bytes(),
+            0o600,
+        )?;
+        Ok(login)
+    }
+
+    /// Adds the install `name` and prints its login, random: refused when
+    /// the server has an install of that name. The server keeps only its
+    /// hash.
     ///
     /// # Errors
     ///
     /// [`AdminError::Refused`] for a name taken.
     pub fn install_add(&self, name: &InstallId) -> Result<Login, AdminError> {
-        if self.install_generation(name)?.is_some() {
+        if self.install_hash(name)?.is_some() {
             return Err(AdminError::Refused(format!(
                 "the server has an install named {name} already: give the new install another \
                  name (an install's name keeps its volumes apart from every other's)"
             )));
         }
-        write_atomic(&self.root.installs().join(name.as_str()), b"1\n", 0o600)?;
-        Ok(self.key.install_login(name, 1))
+        self.new_install_login(name)
     }
 
     /// The mark of an install the setup added, `installs/<name>.setup`
@@ -350,54 +352,57 @@ impl Admin {
         self.root.installs().join(format!("{name}.setup"))
     }
 
-    /// The setup's own install `name`'s login, the install added (and
-    /// marked the setup's) when missing. An install `install add` made is
-    /// another cluster's, never taken over: two clusters under one install
-    /// name would share every repository name.
+    /// The setup's own install `name`'s login: `current` (its Secret's, as
+    /// the setup read it) while the server holds its hash, else a new one,
+    /// the install added (and marked the setup's) when missing. An install
+    /// `install add` made is another cluster's, never taken over: two
+    /// clusters under one install name would share every repository.
     ///
     /// # Errors
     ///
     /// [`AdminError::Refused`] for an install `install add` made.
-    pub fn setup_install_login(&self, name: &InstallId) -> Result<Login, AdminError> {
+    pub fn setup_install_login(
+        &self,
+        name: &InstallId,
+        current: Option<&Login>,
+    ) -> Result<Login, AdminError> {
         let mark = self.setup_mark(name);
-        match self.install_generation(name)? {
-            Some(generation) if mark.exists() => Ok(self.key.install_login(name, generation)),
-            Some(_) => Err(AdminError::Refused(format!(
+        let hash = self.install_hash(name)?;
+        if hash.is_some() && !mark.exists() {
+            return Err(AdminError::Refused(format!(
                 "the server's install {name} was made by `install add` for another cluster: \
                  give this chart another server.install"
-            ))),
-            None => {
-                // Marked first: a setup cut short between the two finds
-                // the install its own.
-                write_atomic(&mark, b"", 0o600)?;
-                self.install_add(name)
-            }
+            )));
         }
+        if let (Some(hash), Some(login)) = (&hash, current)
+            && login.username == name.as_str()
+            && LoginHash::of(login).as_str() == hash
+        {
+            return Ok(login.clone());
+        }
+        // Marked first: a setup cut short between the two finds the
+        // install its own.
+        write_atomic(&mark, b"", 0o600)?;
+        self.new_install_login(name)
     }
 
-    /// A new login for the install `name`, its old one refused at once:
-    /// its generation moved.
+    /// A new random login for the install `name`, its old one refused at
+    /// once.
     ///
     /// # Errors
     ///
     /// [`AdminError::Refused`] for an install never added.
     pub fn install_rotate(&self, name: &InstallId) -> Result<Login, AdminError> {
-        let Some(generation) = self.install_generation(name)? else {
+        if self.install_hash(name)?.is_none() {
             return Err(AdminError::Refused(format!(
                 "the server has no install named {name}"
             )));
-        };
-        let next = generation + 1;
-        write_atomic(
-            &self.root.installs().join(name.as_str()),
-            format!("{next}\n").as_bytes(),
-            0o600,
-        )?;
-        Ok(self.key.install_login(name, next))
+        }
+        self.new_install_login(name)
     }
 
     /// The install a request's `Authorization` header logs in as, when its
-    /// login is the install's current one.
+    /// login's hash is the one the server holds.
     fn authorized(&self, header: Option<&str>) -> Result<Option<InstallId>, AdminError> {
         let Some((user, password)) = header.and_then(basic_auth) else {
             return Ok(None);
@@ -405,15 +410,20 @@ impl Admin {
         let Ok(install) = InstallId::parse(&user) else {
             return Ok(None);
         };
-        Ok(match self.install_generation(&install)? {
-            Some(generation) if self.key.verify_install(&install, generation, &password) => {
-                Some(install)
-            }
+        let given = LoginHash::of(&Login {
+            username: user,
+            password,
+        });
+        Ok(match self.install_hash(&install)? {
+            Some(hash) if given.as_str() == hash => Some(install),
             _ => None,
         })
     }
 
-    /// The answer to one ensure request (the module's docs).
+    /// The answer to one ensure request (the module's docs): the
+    /// repository made, or found for the same volume, and each login's hash
+    /// held; a user the server holds another hash for is `LoginMismatch`,
+    /// never overwritten.
     pub fn ensure(&self, authorization: Option<&str>, body: &[u8]) -> EnsureResult {
         match self.try_ensure(authorization, body) {
             Ok(result) => result,
@@ -445,59 +455,104 @@ impl Admin {
         if request.install != install.as_str() {
             return Ok(EnsureResult::Forbidden);
         }
-        let repo = match ServerRepository::parse(&request.install, &request.volume) {
-            Ok(repo) => repo,
-            Err(e) => {
-                return Ok(EnsureResult::BadRequest { why: e.to_string() });
-            }
+        let asked = match asked(&request) {
+            Ok(asked) => asked,
+            Err(why) => return Ok(EnsureResult::BadRequest { why }),
         };
-        let Ok(id) = uuid::Uuid::parse_str(&request.volume_id).map(VolumeId) else {
-            return Ok(EnsureResult::BadRequest {
-                why: format!("volumeId {:?} is not a UUID", request.volume_id),
-            });
-        };
-        let _lock = self.lock(&repo)?;
-        let dir = self.repo_dir(&repo);
-        if dir.join("HEAD").exists() {
-            let held = self.held(&dir)?;
-            if held.id != id.0.hyphenated().to_string() {
-                return Ok(EnsureResult::OtherVolume { held: held.id });
-            }
-            if self.born(&dir, &repo)? {
-                return Ok(EnsureResult::Born);
-            }
-            let login = self.key.volume_login(&repo, id, held.generation);
-            self.write_login(&repo, &login)?;
-            return Ok(EnsureResult::Unborn { login });
+        if *asked.path.install() != install {
+            return Ok(EnsureResult::Forbidden);
         }
-        self.create(&repo, id, &install)?;
-        let login = self.key.volume_login(&repo, id, 1);
-        self.write_login(&repo, &login)?;
-        Ok(EnsureResult::Created { login })
+        let _lock = self.lock(&asked.path)?;
+        let dir = self.root.repo(&asked.path);
+        let id = asked.path.volume().0.hyphenated().to_string();
+        let created = if dir.join("HEAD").exists() {
+            let held = self.config(&dir, "agentfs.volumeId")?.unwrap_or_default();
+            if held != id {
+                return Ok(EnsureResult::OtherVolume { held });
+            }
+            let role = self.config(&dir, "agentfs.role")?.unwrap_or_default();
+            if role != asked.role.as_str() {
+                return Ok(EnsureResult::BadRequest {
+                    why: format!(
+                        "repository {} was made as a {role} repository, not {}",
+                        asked.path,
+                        asked.role.as_str()
+                    ),
+                });
+            }
+            false
+        } else {
+            self.create(&asked, &install)?;
+            true
+        };
+        if let Some(user) = self.hold_logins(&asked.path, &asked.logins)? {
+            return Ok(EnsureResult::LoginMismatch { user });
+        }
+        Ok(if created {
+            EnsureResult::Created
+        } else {
+            EnsureResult::Exists
+        })
+    }
+
+    /// Adds each login's line to its file; the first user the server holds
+    /// another hash for, with nothing written.
+    fn hold_logins(
+        &self,
+        path: &ServerPath,
+        logins: &[(LoginUser, LoginHash)],
+    ) -> Result<Option<String>, AdminError> {
+        let mut files = Vec::new();
+        for kind in [LoginKind::Writer, LoginKind::Producer] {
+            let file = self.root.login_file(path, kind);
+            let mut lines = read_logins(&file)?;
+            let mut changed = false;
+            for (user, hash) in logins.iter().filter(|(u, _)| u.kind == kind) {
+                let name = user.to_string();
+                match lines.iter().find(|(held, _)| *held == name) {
+                    Some((_, held)) if held == hash.as_str() => {}
+                    Some(_) => return Ok(Some(name)),
+                    None => {
+                        lines.push((name, hash.as_str().to_owned()));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                files.push((file, lines));
+            }
+        }
+        for (file, lines) in files {
+            if let Some(dir) = file.parent() {
+                make_dir(dir, 0o2750)?;
+            }
+            let text: String = lines
+                .iter()
+                .filter_map(|(user, hash)| {
+                    Some(htpasswd_line(
+                        &LoginUser::parse(user).ok()?,
+                        &LoginHash::parse(hash)?,
+                    ))
+                })
+                .collect();
+            write_atomic(&file, text.as_bytes(), 0o640)?;
+        }
+        Ok(None)
     }
 
     /// The repository made in a temporary directory with its config, then
     /// renamed in.
-    fn create(
-        &self,
-        repo: &ServerRepository,
-        id: VolumeId,
-        install: &InstallId,
-    ) -> Result<(), AdminError> {
-        let dir = self.repo_dir(repo);
+    fn create(&self, asked: &Asked, install: &InstallId) -> Result<(), AdminError> {
+        let dir = self.root.repo(&asked.path);
         let parent = dir.parent().unwrap_or(Path::new("/"));
         make_dir(parent, 0o2770)?;
-        let tmp = parent.join(format!(".{}.creating", repo.volume().as_str()));
+        let tmp = parent.join(format!(".{}.creating", asked.path.volume().0.hyphenated()));
         if tmp.exists() {
             fs::remove_dir_all(&tmp).map_err(io_error(format!("removing {}", tmp.display())))?;
         }
         let tmp_text = tmp.display().to_string();
-        let out = Command::new(&self.git)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", "/nonexistent")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        let out = self
+            .command()
             .args(["init", "--quiet", "--bare", "--shared=group", &tmp_text])
             .output()
             .map_err(io_error(format!("running {}", self.git.display())))?;
@@ -507,28 +562,91 @@ impl Admin {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         for (key, value) in [
-            ("agentfs.volumeId", id.0.hyphenated().to_string()),
+            ("agentfs.volume", asked.volume.as_str().to_owned()),
+            (
+                "agentfs.volumeId",
+                asked.path.volume().0.hyphenated().to_string(),
+            ),
+            ("agentfs.role", asked.role.as_str().to_owned()),
             ("agentfs.createdBy", install.as_str().to_owned()),
-            ("agentfs.createdAt", now),
-            ("agentfs.generation", "1".to_owned()),
+            ("agentfs.createdAt", now()),
         ] {
             self.git_ok(&tmp, &["config", key, &value])?;
         }
         fs::rename(&tmp, &dir).map_err(io_error(format!("renaming {tmp_text} in")))?;
-        fs::File::open(parent)
-            .and_then(|d| d.sync_all())
-            .map_err(io_error(format!("syncing {}", parent.display())))
+        sync_dir(parent)
     }
 
-    /// Every repository of `install` whose volume name starts with
-    /// `prefix`, in name order.
+    /// The answer to one revoke request: every login file of the
+    /// repository removed, so nginx refuses each of its logins; the
+    /// repository and its history kept (principle 7), its config recording
+    /// who revoked them and when.
+    pub fn revoke(&self, authorization: Option<&str>, body: &[u8]) -> RevokeResult {
+        match self.try_revoke(authorization, body) {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("server-admin: revoke failed: {e}");
+                RevokeResult::Failed {
+                    why: "the server could not revoke the logins; its log has why".into(),
+                }
+            }
+        }
+    }
+
+    fn try_revoke(
+        &self,
+        authorization: Option<&str>,
+        body: &[u8],
+    ) -> Result<RevokeResult, AdminError> {
+        let Some(install) = self.authorized(authorization)? else {
+            return Ok(RevokeResult::Unauthorized);
+        };
+        let request: RevokeRequest = match serde_json::from_slice(body) {
+            Ok(request) => request,
+            Err(e) => {
+                return Ok(RevokeResult::BadRequest {
+                    why: format!("the request: {e}"),
+                });
+            }
+        };
+        let path = match ServerPath::parse(&request.path) {
+            Ok(path) => path,
+            Err(e) => return Ok(RevokeResult::BadRequest { why: e.to_string() }),
+        };
+        if request.install != install.as_str() || *path.install() != install {
+            return Ok(RevokeResult::Forbidden);
+        }
+        let _lock = self.lock(&path)?;
+        let mut removed = false;
+        for kind in [LoginKind::Writer, LoginKind::Producer] {
+            removed |= remove_file(&self.root.login_file(&path, kind))?;
+        }
+        if let Some(dir) = self.root.login_file(&path, LoginKind::Writer).parent() {
+            sync_dir(dir).ok();
+        }
+        let dir = self.root.repo(&path);
+        if !dir.join("HEAD").exists() {
+            return Ok(RevokeResult::Absent);
+        }
+        if removed {
+            for (key, value) in [
+                ("agentfs.changedBy", install.as_str().to_owned()),
+                ("agentfs.changedAt", now()),
+            ] {
+                self.git_ok(&dir, &["config", key, &value])?;
+            }
+        }
+        Ok(RevokeResult::Revoked)
+    }
+
+    /// Every repository of `install`, in path order: its volume, role and
+    /// login users.
     ///
     /// # Errors
     ///
     /// [`AdminError`].
-    pub fn list(&self, install: &InstallId, prefix: &str) -> Result<Vec<Listed>, AdminError> {
+    pub fn list(&self, install: &InstallId) -> Result<Vec<Listed>, AdminError> {
         let dir = self.root.repos().join(install.as_str());
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -539,75 +657,61 @@ impl Admin {
         for entry in entries {
             let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(volume) = name.strip_suffix(".git") else {
+            let Ok(path) = ServerPath::parse(&format!("{install}/{name}")) else {
                 continue;
             };
-            if !volume.starts_with(prefix) {
-                continue;
+            let repo = entry.path();
+            let mut users = Vec::new();
+            for kind in [LoginKind::Writer, LoginKind::Producer] {
+                users.extend(
+                    read_logins(&self.root.login_file(&path, kind))?
+                        .into_iter()
+                        .map(|(user, _)| user),
+                );
             }
-            let Ok(repo) = ServerRepository::parse(install.as_str(), volume) else {
-                continue;
-            };
-            let path = entry.path();
-            let held = self.held(&path).ok();
             found.push(Listed {
-                volume_id: held.as_ref().map(|h| h.id.clone()),
-                generation: held.map_or(0, |h| h.generation),
-                born: self.born(&path, &repo)?,
-                repo,
+                volume: self.config(&repo, "agentfs.volume").ok().flatten(),
+                role: self.config(&repo, "agentfs.role").ok().flatten(),
+                users,
+                path,
             });
         }
-        found.sort_by(|a, b| a.repo.cmp(&b.repo));
+        found.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(found)
     }
+}
 
-    /// `repo`'s current login, its login file written again; with
-    /// `rotate`, the generation moved first (the old login stops working
-    /// at once), recorded with `actor` and the time.
-    ///
-    /// # Errors
-    ///
-    /// [`AdminError::Refused`] for no such repository.
-    pub fn login(
-        &self,
-        repo: &ServerRepository,
-        rotate: bool,
-        actor: &str,
-    ) -> Result<Login, AdminError> {
-        let _lock = self.lock(repo)?;
-        let dir = self.repo_dir(repo);
-        if !dir.join("HEAD").exists() {
-            return Err(AdminError::Refused(format!(
-                "the server has no repository {repo}"
-            )));
-        }
-        let held = self.held(&dir)?;
-        let id = uuid::Uuid::parse_str(&held.id).map(VolumeId).map_err(|_| {
-            AdminError::Refused(format!("{}: agentfs.volumeId is no UUID", dir.display()))
-        })?;
-        let mut generation = held.generation;
-        if rotate && !self.born(&dir, repo)? {
-            return Err(AdminError::Refused(format!(
-                "{repo} is unborn: its volume's CreateVolume may still be making it with its \
-                 login, whose Secret a rotation would not reach. Rotate it once it holds its \
-                 root"
-            )));
-        }
-        if rotate {
-            generation += 1;
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            for (key, value) in [
-                ("agentfs.generation", generation.to_string()),
-                ("agentfs.changedBy", actor.to_owned()),
-                ("agentfs.changedAt", now),
-            ] {
-                self.git_ok(&dir, &["config", key, &value])?;
-            }
-        }
-        let login = self.key.volume_login(repo, id, generation);
-        self.write_login(repo, &login)?;
-        Ok(login)
+/// An ensure request's fields parsed: every login a login of the path's
+/// volume, each user once.
+fn asked(request: &EnsureRequest) -> Result<Asked, String> {
+    let path = ServerPath::parse(&request.path).map_err(|e| e.to_string())?;
+    let role = Role::parse(&request.role).map_err(|e| e.to_string())?;
+    let volume = VolumeName::parse(&request.volume).map_err(|e| e.to_string())?;
+    if request.volume_id != path.volume().0.hyphenated().to_string() {
+        return Err(format!(
+            "volumeId {:?} is not the id of repository {path}",
+            request.volume_id
+        ));
     }
+    let mut logins: Vec<(LoginUser, LoginHash)> = Vec::new();
+    for login in &request.logins {
+        let user = LoginUser::parse(&login.user).map_err(|e| e.to_string())?;
+        if user.volume != path.volume() {
+            return Err(format!("login {user} is not of repository {path}"));
+        }
+        if logins.iter().any(|(u, _)| *u == user) {
+            return Err(format!("login {user} is named twice"));
+        }
+        let hash = LoginHash::parse(&login.hash)
+            .ok_or_else(|| format!("login {user}'s hash is not an {{SSHA}} hash"))?;
+        logins.push((user, hash));
+    }
+    Ok(Asked {
+        path,
+        role,
+        volume,
+        logins,
+    })
 }
 
 /// A `Basic` header's username and password.
@@ -621,7 +725,7 @@ fn basic_auth(header: &str) -> Option<(String, String)> {
     Some((user.to_owned(), password.to_owned()))
 }
 
-/// Serves [`Admin::ensure`] on the Unix socket `socket` (mode 0660, for
+/// Serves [`Admin::ensure`] and [`Admin::revoke`] on the Unix socket `socket` (mode 0660, for
 /// nginx's group) until `shutdown`.
 ///
 /// # Errors
@@ -700,7 +804,8 @@ async fn handle(
         );
         Ok(response)
     };
-    if req.method() != hyper::Method::POST || req.uri().path() != ENSURE_PATH {
+    let path = req.uri().path().to_owned();
+    if req.method() != hyper::Method::POST || (path != ENSURE_PATH && path != REVOKE_PATH) {
         return respond(404, b"{}".to_vec());
     }
     let authorization = req
@@ -715,28 +820,48 @@ async fn handle(
         Ok(body) => body.to_bytes(),
         Err(_) => return respond(413, b"{}".to_vec()),
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let result = admin.ensure(authorization.as_deref(), &body);
-        let asked = serde_json::from_slice::<EnsureRequest>(&body)
-            .map(|r| format!("{}/{}", r.install, r.volume))
-            .unwrap_or_default();
-        let kind = serde_json::to_value(&result)
+    let answered = tokio::task::spawn_blocking(move || {
+        let asked = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
-            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+            .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_owned))
             .unwrap_or_default();
-        eprintln!("server-admin: ensure {asked}: {kind}");
-        result
+        let (status, json) = if path == ENSURE_PATH {
+            let result = admin.ensure(authorization.as_deref(), &body);
+            (result.status(), serde_json::to_value(&result))
+        } else {
+            let result = admin.revoke(authorization.as_deref(), &body);
+            (result.status(), serde_json::to_value(&result))
+        };
+        let json = json.unwrap_or_default();
+        let kind = json
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or_default();
+        eprintln!(
+            "server-admin: {} {asked}: {kind}",
+            path.trim_start_matches("/admin/v1/")
+        );
+        (status, json.to_string().into_bytes())
     })
     .await
-    .unwrap_or_else(|e| EnsureResult::Failed {
-        why: format!("the request's task: {e}"),
+    .unwrap_or_else(|e| {
+        (
+            500,
+            serde_json::json!({"kind": "failed", "why": format!("the request's task: {e}")})
+                .to_string()
+                .into_bytes(),
+        )
     });
-    let status = result.status();
-    respond(status, serde_json::to_vec(&result).unwrap_or_default())
+    respond(answered.0, answered.1)
 }
 
 #[cfg(test)]
 mod tests {
+    use agentfs_contracts::identity::claim_id;
+    use agentfs_contracts::volume::VolumeId;
+
+    use crate::server_home::{EnsureLogin, VolumeLogins};
+
     use super::*;
 
     struct Fixture {
@@ -748,8 +873,6 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = ServerRoot(dir.path().to_path_buf());
-        root.prepare().unwrap();
-        root.key_or_make().unwrap();
         let admin = Admin::open(root, PathBuf::from("git")).unwrap();
         let east = admin
             .install_add(&InstallId::parse("east").unwrap())
@@ -769,108 +892,178 @@ mod tests {
         )
     }
 
-    fn body(install: &str, volume: &str, id: u128) -> Vec<u8> {
-        serde_json::to_vec(&EnsureRequest {
+    fn path(install: &str, id: VolumeId) -> ServerPath {
+        ServerPath::of(InstallId::parse(install).unwrap(), id)
+    }
+
+    fn request(install: &str, id: VolumeId, logins: &VolumeLogins) -> EnsureRequest {
+        EnsureRequest {
             install: install.into(),
-            volume: volume.into(),
-            volume_id: uuid::Uuid::from_u128(id).hyphenated().to_string(),
-        })
-        .unwrap()
+            path: path(install, id).to_string(),
+            role: "home".into(),
+            volume: "apps.data.pvc-1".into(),
+            volume_id: id.0.hyphenated().to_string(),
+            logins: logins.hashes().unwrap(),
+        }
+    }
+
+    fn body(request: &EnsureRequest) -> Vec<u8> {
+        serde_json::to_vec(request).unwrap()
     }
 
     #[test]
-    fn a_create_then_a_retry_get_one_login_until_the_repository_is_born() {
+    fn a_create_then_a_retry_hold_the_same_hashes() {
         let f = fixture();
         let auth = header(&f.east);
-        let EnsureResult::Created { login } = f.admin.ensure(Some(&auth), &body("east", "v", 1))
-        else {
-            panic!("not created")
-        };
-        assert_eq!(login.username, "east/v");
-        let repo = ServerRepository::parse("east", "v").unwrap();
-        let dir = f.admin.root().repos().join(repo.path());
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
+        let asked = request("east", id, &logins);
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&asked)),
+            EnsureResult::Created
+        );
+        let p = path("east", id);
+        let dir = f.admin.root().repo(&p);
         assert!(dir.join("HEAD").exists());
-        let line = fs::read_to_string(f.admin.root().logins().join(repo.login_file())).unwrap();
-        assert!(line.starts_with("east/v:{SSHA}"), "{line}");
+        let writers = fs::read_to_string(f.admin.root().login_file(&p, LoginKind::Writer)).unwrap();
+        assert_eq!(
+            writers,
+            htpasswd_line(
+                &logins.writer.user().unwrap(),
+                &LoginHash::of(&logins.writer)
+            )
+        );
+        let producers =
+            fs::read_to_string(f.admin.root().login_file(&p, LoginKind::Producer)).unwrap();
+        assert!(producers.starts_with(&format!("{}:{{SSHA}}", logins.producer.username)));
+        assert!(
+            !writers.contains(&logins.writer.password),
+            "a hash, never the password"
+        );
         let config = |key: &str| f.admin.git_ok(&dir, &["config", "--get", key]).unwrap();
         assert_eq!(config("agentfs.createdBy"), "east");
-        assert_eq!(config("agentfs.generation"), "1");
-        assert_eq!(
-            config("agentfs.volumeId"),
-            uuid::Uuid::from_u128(1).hyphenated().to_string()
-        );
+        assert_eq!(config("agentfs.volume"), "apps.data.pvc-1");
+        assert_eq!(config("agentfs.volumeId"), id.0.hyphenated().to_string());
+        assert_eq!(config("agentfs.role"), "home");
         assert!(!config("agentfs.createdAt").is_empty());
+        // A retry with the same logins: found, nothing changed.
         assert_eq!(
-            f.admin.ensure(Some(&auth), &body("east", "v", 1)),
-            EnsureResult::Unborn {
-                login: login.clone()
+            f.admin.ensure(Some(&auth), &body(&asked)),
+            EnsureResult::Exists
+        );
+        assert_eq!(
+            fs::read_to_string(f.admin.root().login_file(&p, LoginKind::Writer)).unwrap(),
+            writers
+        );
+        // A repository made for one role is never another's.
+        let mut plain = asked.clone();
+        plain.role = "plain".into();
+        assert!(matches!(
+            f.admin.ensure(Some(&auth), &body(&plain)),
+            EnsureResult::BadRequest { .. }
+        ));
+    }
+
+    /// Mutation: overwrite the line.
+    #[test]
+    fn ensure_mismatch_is_refused() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let first = VolumeLogins::generate(id).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &first))),
+            EnsureResult::Created
+        );
+        let other = VolumeLogins::generate(id).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &other))),
+            EnsureResult::LoginMismatch {
+                user: first.writer.username.clone()
             }
         );
-        // Another volume's id is refused, never adopted.
-        assert_eq!(
-            f.admin.ensure(Some(&auth), &body("east", "v", 2)),
-            EnsureResult::OtherVolume {
-                held: uuid::Uuid::from_u128(1).hyphenated().to_string()
-            }
+        let p = path("east", id);
+        let writers = fs::read_to_string(f.admin.root().login_file(&p, LoginKind::Writer)).unwrap();
+        assert!(
+            writers.contains(LoginHash::of(&first.writer).as_str()),
+            "the held line is kept: {writers}"
         );
-        // Refs other than its root (a save a holder of its login pushed)
-        // leave it unborn: born is a root, which only an init pushes.
-        f.admin
-            .git_ok(
-                &dir,
-                &[
-                    "update-ref",
-                    "refs/agentfs/v/v0/fenced/h/root",
-                    &empty_commit(&f.admin, &dir),
-                ],
-            )
-            .unwrap();
+        assert!(!writers.contains(LoginHash::of(&other.writer).as_str()));
         assert_eq!(
-            f.admin.ensure(Some(&auth), &body("east", "v", 1)),
-            EnsureResult::Unborn {
-                login: login.clone()
-            }
-        );
-        // Born: adopted, and no login crosses the network again.
-        f.admin
-            .git_ok(
-                &dir,
-                &[
-                    "update-ref",
-                    "refs/agentfs/v/v0/root",
-                    &empty_commit(&f.admin, &dir),
-                ],
-            )
-            .unwrap();
-        assert_eq!(
-            f.admin.ensure(Some(&auth), &body("east", "v", 1)),
-            EnsureResult::Born
+            EnsureResult::LoginMismatch { user: "u".into() }.status(),
+            409
         );
     }
 
-    fn empty_commit(admin: &Admin, dir: &Path) -> String {
-        let tree = admin
-            .git_ok(dir, &["mktree", "--missing"])
-            .unwrap_or_else(|_| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into());
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-            .arg("--git-dir")
-            .arg(dir)
-            .args(["commit-tree", &tree, "-m", "root"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    /// Mutation: remove the repository with its logins.
+    #[test]
+    fn revoke_keeps_the_repository() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
+        f.admin
+            .ensure(Some(&auth), &body(&request("east", id, &logins)));
+        let p = path("east", id);
+        let revoke = |install: &str, path: &str| {
+            serde_json::to_vec(&RevokeRequest {
+                install: install.into(),
+                path: path.into(),
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            f.admin.revoke(Some(&auth), &revoke("east", &p.to_string())),
+            RevokeResult::Revoked
+        );
+        assert!(f.admin.root().repo(&p).join("HEAD").exists(), "kept");
+        for kind in [LoginKind::Writer, LoginKind::Producer] {
+            assert!(!f.admin.root().login_file(&p, kind).exists(), "{kind:?}");
+        }
+        assert_eq!(
+            f.admin
+                .git_ok(
+                    &f.admin.root().repo(&p),
+                    &["config", "--get", "agentfs.changedBy"]
+                )
+                .unwrap(),
+            "east"
+        );
+        assert_eq!(
+            f.admin.revoke(Some(&auth), &revoke("east", &p.to_string())),
+            RevokeResult::Revoked,
+            "again: still kept, nothing to remove"
+        );
+        let absent = path("east", claim_id("pvc-2"));
+        assert_eq!(
+            f.admin
+                .revoke(Some(&auth), &revoke("east", &absent.to_string())),
+            RevokeResult::Absent
+        );
+        assert_eq!(
+            f.admin
+                .revoke(Some(&auth), &revoke("west", &path("west", id).to_string())),
+            RevokeResult::Forbidden
+        );
+        assert_eq!(
+            f.admin.revoke(Some(&auth), &revoke("east", "east/v.git")),
+            RevokeResult::BadRequest {
+                why: "\"east/v.git\" is not a repository of the chart's git server \
+                      (<install>/<volume id>.git)"
+                    .into()
+            }
+        );
+        assert_eq!(
+            f.admin.revoke(None, &revoke("east", &p.to_string())),
+            RevokeResult::Unauthorized
+        );
     }
 
     /// An install login creates only under its own install, a wrong one
-    /// is unauthorized, and a name that is no volume name never reaches a
-    /// path.
+    /// is unauthorized, and a request whose names do not parse never
+    /// reaches a path.
     #[test]
     fn the_install_login_reaches_only_its_install() {
         let f = fixture();
@@ -878,48 +1071,80 @@ mod tests {
             .admin
             .install_add(&InstallId::parse("west").unwrap())
             .unwrap();
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
         assert_eq!(
             f.admin
-                .ensure(Some(&header(&f.east)), &body("west", "v", 1)),
+                .ensure(Some(&header(&f.east)), &body(&request("west", id, &logins))),
             EnsureResult::Forbidden
         );
-        assert!(matches!(
-            f.admin.ensure(Some(&header(&west)), &body("west", "v", 1)),
-            EnsureResult::Created { .. }
-        ));
+        let mut crossed = request("east", id, &logins);
+        crossed.path = path("west", id).to_string();
+        assert_eq!(
+            f.admin.ensure(Some(&header(&f.east)), &body(&crossed)),
+            EnsureResult::Forbidden
+        );
+        assert_eq!(
+            f.admin
+                .ensure(Some(&header(&west)), &body(&request("west", id, &logins))),
+            EnsureResult::Created
+        );
         let wrong = Login {
             username: "east".into(),
             password: west.password.clone(),
         };
         assert_eq!(
-            f.admin.ensure(Some(&header(&wrong)), &body("east", "v", 1)),
+            f.admin
+                .ensure(Some(&header(&wrong)), &body(&request("east", id, &logins))),
             EnsureResult::Unauthorized
         );
         assert_eq!(
-            f.admin.ensure(None, &body("east", "v", 1)),
+            f.admin.ensure(None, &body(&request("east", id, &logins))),
             EnsureResult::Unauthorized
         );
-        for volume in ["..", "a/b", "%2e%2e"] {
+        let other = VolumeLogins::generate(claim_id("pvc-2")).unwrap();
+        for bad in [
+            EnsureRequest {
+                path: "east/../x.git".into(),
+                ..request("east", id, &logins)
+            },
+            EnsureRequest {
+                volume_id: claim_id("pvc-2").0.hyphenated().to_string(),
+                ..request("east", id, &logins)
+            },
+            EnsureRequest {
+                role: "owner".into(),
+                ..request("east", id, &logins)
+            },
+            EnsureRequest {
+                logins: other.hashes().unwrap(),
+                ..request("east", id, &logins)
+            },
+            EnsureRequest {
+                logins: vec![EnsureLogin {
+                    user: logins.writer.username.clone(),
+                    hash: "plain".into(),
+                }],
+                ..request("east", id, &logins)
+            },
+        ] {
             assert!(
                 matches!(
-                    f.admin
-                        .ensure(Some(&header(&f.east)), &body("east", volume, 1)),
+                    f.admin.ensure(Some(&header(&f.east)), &body(&bad)),
                     EnsureResult::BadRequest { .. }
                 ),
-                "{volume}"
+                "{bad:?}"
             );
         }
-        let mut made: Vec<String> = fs::read_dir(f.admin.root().repos())
+        let made: Vec<String> = fs::read_dir(f.admin.root().repos())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        made.sort();
         assert_eq!(
             made,
             ["west"],
             "nothing made outside an install's own directory"
         );
-        // A second install of a taken name is refused.
         assert!(
             f.admin
                 .install_add(&InstallId::parse("east").unwrap())
@@ -927,52 +1152,23 @@ mod tests {
         );
     }
 
+    /// Another volume's id under the same path is refused, never adopted.
     #[test]
-    fn a_rotation_moves_the_generation_and_the_login() {
+    fn another_volumes_repository_is_never_adopted() {
         let f = fixture();
         let auth = header(&f.east);
-        let EnsureResult::Created { login } = f.admin.ensure(Some(&auth), &body("east", "v", 1))
-        else {
-            panic!("not created")
-        };
-        let repo = ServerRepository::parse("east", "v").unwrap();
-        assert_eq!(f.admin.login(&repo, false, "op").unwrap(), login);
-        let dir = f.admin.root().repos().join(repo.path());
-        // An unborn repository's login is not rotated: CreateVolume's
-        // retry would push with a login its Secret does not hold.
-        assert!(matches!(
-            f.admin.login(&repo, true, "op"),
-            Err(AdminError::Refused(why)) if why.contains("unborn")
-        ));
-        let root = empty_commit(&f.admin, &dir);
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
         f.admin
-            .git_ok(&dir, &["update-ref", "refs/agentfs/v/v0/root", &root])
+            .ensure(Some(&auth), &body(&request("east", id, &logins)));
+        let dir = f.admin.root().repo(&path("east", id));
+        f.admin
+            .git_ok(&dir, &["config", "agentfs.volumeId", "x"])
             .unwrap();
-        let rotated = f.admin.login(&repo, true, "op").unwrap();
-        assert_ne!(rotated.password, login.password);
         assert_eq!(
             f.admin
-                .git_ok(&dir, &["config", "--get", "agentfs.generation"])
-                .unwrap(),
-            "2"
-        );
-        assert_eq!(
-            f.admin
-                .git_ok(&dir, &["config", "--get", "agentfs.changedBy"])
-                .unwrap(),
-            "op"
-        );
-        let listed = f
-            .admin
-            .list(&InstallId::parse("east").unwrap(), "")
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].generation, 2);
-        assert!(listed[0].born);
-        assert!(
-            f.admin
-                .login(&ServerRepository::parse("east", "w").unwrap(), false, "op")
-                .is_err()
+                .ensure(Some(&auth), &body(&request("east", id, &logins))),
+            EnsureResult::OtherVolume { held: "x".into() }
         );
     }
 
@@ -981,69 +1177,105 @@ mod tests {
     #[test]
     fn a_server_fault_is_a_server_error() {
         let f = fixture();
-        fs::create_dir_all(f.admin.root().locks()).unwrap();
         fs::write(f.admin.root().locks().join("east"), b"").unwrap();
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
         let answer = f
             .admin
-            .ensure(Some(&header(&f.east)), &body("east", "v", 1));
+            .ensure(Some(&header(&f.east)), &body(&request("east", id, &logins)));
         assert!(matches!(answer, EnsureResult::Failed { .. }), "{answer:?}");
         assert_eq!(answer.status(), 500);
     }
 
-    /// `install rotate` moves an install's generation: its old login is
-    /// refused at once, the new one served; an install never added is
-    /// refused.
+    /// `install rotate` makes a new random login: its old one is refused at
+    /// once; an install never added is refused.
     #[test]
     fn an_install_rotation_refuses_the_old_login() {
         let f = fixture();
         let east = InstallId::parse("east").unwrap();
         let rotated = f.admin.install_rotate(&east).unwrap();
         assert_ne!(rotated.password, f.east.password);
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
         assert_eq!(
             f.admin
-                .ensure(Some(&header(&f.east)), &body("east", "v", 1)),
+                .ensure(Some(&header(&f.east)), &body(&request("east", id, &logins))),
             EnsureResult::Unauthorized
         );
-        assert!(matches!(
-            f.admin
-                .ensure(Some(&header(&rotated)), &body("east", "v", 1)),
-            EnsureResult::Created { .. }
-        ));
+        assert_eq!(
+            f.admin.ensure(
+                Some(&header(&rotated)),
+                &body(&request("east", id, &logins))
+            ),
+            EnsureResult::Created
+        );
         assert!(
             f.admin
                 .install_rotate(&InstallId::parse("west").unwrap())
                 .is_err()
         );
+        let stored = fs::read_to_string(f.admin.root().installs().join("east")).unwrap();
+        assert!(!stored.contains(&rotated.password), "a hash only");
     }
 
-    /// The setup's own install: added by the setup when missing and its
-    /// login read again at each start, while an install `install add` made
-    /// (another cluster's) is never taken over by a setup.
+    /// The setup's own install: added by the setup when missing, its
+    /// Secret's login kept while the server holds its hash, a new one made
+    /// when the Secret is lost; an install `install add` made (another
+    /// cluster's) is never taken over by a setup.
     #[test]
     fn the_setup_takes_only_its_own_install() {
         let f = fixture();
         let own = InstallId::parse("own").unwrap();
-        let first = f.admin.setup_install_login(&own).unwrap();
-        assert_eq!(f.admin.setup_install_login(&own).unwrap(), first);
-        let rotated = f.admin.install_rotate(&own).unwrap();
-        assert_eq!(f.admin.setup_install_login(&own).unwrap(), rotated);
+        let first = f.admin.setup_install_login(&own, None).unwrap();
+        assert_eq!(
+            f.admin.setup_install_login(&own, Some(&first)).unwrap(),
+            first
+        );
+        let lost = f.admin.setup_install_login(&own, None).unwrap();
+        assert_ne!(lost, first, "a lost Secret: a new login");
+        assert_ne!(
+            f.admin.setup_install_login(&own, Some(&first)).unwrap(),
+            first,
+            "a stale Secret's login is never taken back"
+        );
         let east = InstallId::parse("east").unwrap();
         assert!(matches!(
-            f.admin.setup_install_login(&east),
+            f.admin.setup_install_login(&east, Some(&f.east)),
             Err(AdminError::Refused(why)) if why.contains("install add")
         ));
     }
 
     #[test]
-    fn the_key_and_logins_are_private_to_their_readers() {
+    fn the_logins_are_private_to_their_readers() {
         let f = fixture();
         let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode(f.admin.root().key()), 0o600);
         assert_eq!(mode(f.admin.root().admin()), 0o700);
+        assert_eq!(mode(f.admin.root().installs().join("east")), 0o600);
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
         let _ = f
             .admin
-            .ensure(Some(&header(&f.east)), &body("east", "v", 1));
-        assert_eq!(mode(f.admin.root().logins().join("east/v")), 0o640);
+            .ensure(Some(&header(&f.east)), &body(&request("east", id, &logins)));
+        let p = path("east", id);
+        assert_eq!(
+            mode(f.admin.root().login_file(&p, LoginKind::Writer)),
+            0o640
+        );
+        assert_eq!(
+            mode(f.admin.root().login_file(&p, LoginKind::Producer)),
+            0o640
+        );
+        let listed = f.admin.list(&InstallId::parse("east").unwrap()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, p);
+        assert_eq!(listed[0].role.as_deref(), Some("home"));
+        assert_eq!(
+            listed[0].users,
+            [
+                logins.writer.username.clone(),
+                logins.producer.username.clone()
+            ]
+        );
     }
 
     #[test]

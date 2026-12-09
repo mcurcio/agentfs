@@ -15,12 +15,13 @@ use agentfs_contracts::audit::UnixNanos;
 use agentfs_contracts::host::{
     Envelope, HOST_PROTOCOL, Refusal, RefusalKind, Reply, Request, TreeRef,
 };
+use agentfs_contracts::identity::{ClaimIdentity, IDENTITY_VERSION, claim_id};
 use agentfs_contracts::name::{ClientLabel, ForkKey, Label, RemoteName, VolumeName};
 use agentfs_contracts::phase::{Answer, Blocked, PhaseRecord, PhaseStamp, Writer};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::{ForkSettings, Landing};
-use agentfs_contracts::volume::VolumeId;
+use agentfs_contracts::volume::{VolumeHome, VolumeId, VolumeIdentity};
 use agentfs_csi::error::Error;
 use agentfs_csi::launcher::{Exit, Launcher, ProcessSpec, RecentLog, Spawned, push_line};
 use agentfs_csi::layout::{Layout, target_key};
@@ -735,11 +736,7 @@ async fn release_starts_the_host_and_stops_it() {
 #[tokio::test(start_paused = true)]
 async fn ensure_runs_init_and_installs_the_rules() {
     let n = Node::new();
-    let params = agentfs_csi::params::VolumeParams {
-        profile: "p".into(),
-        name: VolumeName::parse("apps.data.pvc-1").unwrap(),
-        home: None,
-    };
+    let params = node_params("apps.data.pvc-1");
     n.sup.ensure("pvc-1", &params).await.unwrap();
     let spec = n.fake.world.lock().unwrap().specs[0].clone();
     assert_eq!(spec.label, "init pvc-1");
@@ -759,6 +756,23 @@ async fn ensure_runs_init_and_installs_the_rules() {
         n.sup.ensure("pvc-1", &missing).await.unwrap_err(),
         Error::InvalidArgument(_)
     ));
+}
+
+/// The settings of a node-homed volume named `name`, its id the claim id
+/// of that name.
+fn node_params(name: &str) -> agentfs_csi::params::VolumeParams {
+    agentfs_csi::params::VolumeParams {
+        profile: "p".into(),
+        identity: ClaimIdentity {
+            version: IDENTITY_VERSION,
+            volume: VolumeIdentity {
+                name: VolumeName::parse(name).unwrap(),
+                id: claim_id(name),
+            },
+            home: VolumeHome::Node,
+            server_mirror: None,
+        },
+    }
 }
 
 fn key(text: &str) -> ForkKey {
@@ -1537,24 +1551,26 @@ async fn a_home_host_restarts_until_its_cache_settles() {
 }
 
 /// At plugin start each remote-backed cache whose phase record is not
-/// settled gets a host, with no record naming it; a remote-backed claim
-/// whose cache settled and that no record names is forgotten.
+/// settled gets a host, with no record naming it (the claim's handle is
+/// its volume's id, the cache's name); a remote-backed claim whose cache
+/// settled and that no record names is forgotten.
 #[tokio::test(start_paused = true)]
 async fn reconcile_starts_a_host_per_unsettled_cache() {
     let n = Node::new();
-    n.remote("v");
+    n.remote_with(HOME_ID, HOME_ID);
     write_phase(
         &n,
         HOME_ID,
         serde_json::json!({"kind": "fenced", "hold": "uid-1", "view_open": false, "saved": false}),
     );
-    n.remote_with("w", "0123abcd-0000-4000-8000-000000000002");
+    let settled = "0123abcd-0000-4000-8000-000000000002";
+    n.remote_with(settled, settled);
     let report = n.sup.reconcile().await;
     assert_eq!((report.caches, report.hosts), (1, 1), "{report:?}");
-    assert_eq!(n.spec(0).label, "host v");
-    assert!(n.layout.csi_json("v").exists());
+    assert_eq!(n.spec(0).label, format!("host {HOME_ID}"));
+    assert!(n.layout.csi_json(HOME_ID).exists());
     assert!(
-        !n.layout.volume_dir("w").exists(),
+        !n.layout.volume_dir(settled).exists(),
         "a settled claim is forgotten"
     );
 }
@@ -1598,11 +1614,7 @@ async fn a_remote_backed_hosts_log_never_reaches_the_co() {
 #[tokio::test(start_paused = true)]
 async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
     let n = Node::new();
-    let params = agentfs_csi::params::VolumeParams {
-        profile: "p".into(),
-        name: VolumeName::parse("n-v").unwrap(),
-        home: None,
-    };
+    let params = node_params("n-v");
     let home = RemoteName::parse("server").unwrap();
     let id = n
         .sup

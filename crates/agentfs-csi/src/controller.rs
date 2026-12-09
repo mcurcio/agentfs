@@ -2,28 +2,35 @@
 //! pod, with csi-provisioner beside it (`--node-deployment`): each node
 //! provisions and deletes the volumes on its own disk.
 //!
-//! - CreateVolume makes `<base>/<pv-name>/state` a tree volume on this node
-//!   with `agentfs init` (Volume's ensure), which the request's
-//!   accessibility requirements must include (`RESOURCE_EXHAUSTED`
+//! - Every volume's CSI handle is its volume id, `claim_id(<PV name>)`
+//!   ([`agentfs_contracts::identity::claim_id`]), and its volume context is
+//!   `profile` and its identity record, `identity`
+//!   ([`VolumeParams::to_context`]): a retried create names the same
+//!   volume, and a claim made again a new one.
+//! - CreateVolume makes `<base>/<id>/state` a tree volume on this node
+//!   with `agentfs init --volume-id <id>` (Volume's ensure), which the
+//!   request's accessibility requirements must include (`RESOURCE_EXHAUSTED`
 //!   otherwise), installs the profile's rule files, writes `csi.json`, and
 //!   answers with this node's topology. Clones go only into fork classes.
 //! - CreateVolume of a fork class makes a fork claim: a keyed fork, under
-//!   the claim's handle, of its `dataSource` claim's tree, made by Trees on
-//!   the source volume's host on this node. It writes only `csi.json`
-//!   (`ClaimKind::Fork`). A fork of a fork claim and `landing: approval`
-//!   are refused by Trees (`INVALID_ARGUMENT`).
+//!   the claim's handle (its PV name), of its `dataSource` claim's tree,
+//!   made by Trees on the source volume's host on this node. It writes only
+//!   `csi.json` (`ClaimKind::Fork`). A fork of a fork claim and `landing:
+//!   approval` are refused by Trees (`INVALID_ARGUMENT`).
 //! - CreateVolume of a remote-backed class (`homeRemote`) makes the volume
 //!   on its home (`agentfs init --home`, which adopts a prefix whose root
-//!   names the create's own id, `--volume-id`, and refuses another id),
-//!   keeps nothing on the node, and answers the
-//!   volume's id in the context (`volumeId`) and the plugin's topology
-//!   ([`plugin_topology`]): any node running agentfs lays it out. Its CSI volume id is `<pv>.home-<remote>` ([`home_volume_id`]),
-//!   so every node knows a remote-backed volume by its id alone. Only
-//!   ReadWriteOncePod; an unreachable home, or one that does not advertise
-//!   `atomic`, is `FAILED_PRECONDITION`.
-//! - A fork class whose source is a remote-backed volume is refused on
-//!   every node ([`FORK_OF_REMOTE`]): by its id, else by the source's claim
-//!   record.
+//!   names the create's own id and refuses another id), keeps nothing on
+//!   the node, and answers the plugin's topology ([`plugin_topology`]): any
+//!   node running agentfs lays it out. Only ReadWriteOncePod; an
+//!   unreachable home, or one that does not advertise `atomic`, is
+//!   `FAILED_PRECONDITION`.
+//! - On the chart's git server ([`create_on_server`]) the volume's two
+//!   logins are random: its Secret `agentfs-home-<pv>` is written first (a
+//!   retry reads back the one stored), then the server's admin is given
+//!   their hashes (`ensure`), then the volume is made with the writer's.
+//! - A fork class whose source is a remote-backed volume is refused
+//!   ([`FORK_OF_REMOTE`]): by the source's claim record on this node; a
+//!   source no record on this node names is refused naming both causes.
 //! - DeleteVolume refuses a volume in use on this node (any claim's view
 //!   on its host, a fork claim's included), drains the volume through its
 //!   host (Volume releases it) and keeps the directory, renaming
@@ -32,8 +39,11 @@
 //!   directory. A recording-format volume is never served or deleted:
 //!   `FAILED_PRECONDITION`, naming the directory and the moving runbook.
 //!   DeleteVolume of a remote-backed volume removes nothing, on any node:
-//!   its prefix stays on its home, and it logs `kept volume <id> on
-//!   <remote>`. It refuses only while the claim is published on this node.
+//!   its prefix stays on its home. It refuses only while the claim is
+//!   published on this node. With the install login (a class on the
+//!   chart's git server), DeleteVolume revokes the volume's logins there,
+//!   `<install>/<id>.git` named by the handle alone (DeleteVolume carries
+//!   no volume context), and the repository is kept.
 //! - ControllerPublish and ControllerUnpublish are the attach step
 //!   ([`crate::attach`]): Kubernetes attaches a volume to one node at a
 //!   time, so a remote-backed volume's new node waits for the old one's
@@ -49,9 +59,10 @@ use std::fs;
 use std::sync::Arc;
 
 use agentfs_contracts::host::TreeRef;
-use agentfs_contracts::name::{ForkKey, RemoteName};
+use agentfs_contracts::identity::{ClaimIdentity, InstallId, ServerPath, ServerRepo};
+use agentfs_contracts::name::ForkKey;
 use agentfs_contracts::ports::{Found, StateArea as _};
-use agentfs_contracts::volume::VolumeId;
+use agentfs_contracts::volume::{VolumeHome, VolumeId};
 use agentfs_engine::state_area::TreeStateArea;
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
@@ -72,15 +83,12 @@ use crate::csi::v1::{
 use crate::error::Error;
 use crate::identity::{PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
 use crate::kube::{Kube, KubeError, Made};
-use crate::launcher;
 use crate::layout::{Layout, validate_handle};
-use crate::params::{
-    ForkClass, HomeKind, HomeParams, ParamError, VolumeParams, holds_uuid, is_fork_class,
-};
+use crate::params::{ForkClass, ParamError, VolumeParams, is_fork_class, is_server_class};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
 use crate::server_home::{
-    AdminClient, EnsureRequest, EnsureResult, InstallId, Login, REPOSITORY_ANNOTATION,
-    ServerConfig, ServerRepository, Unreached, secret_name,
+    AdminClient, EnsureRequest, EnsureResult, Login, REPOSITORY_ANNOTATION, RevokeRequest,
+    RevokeResult, ServerConfig, Unreached, VolumeLogins, secret_name,
 };
 use crate::supervisor::Supervisor;
 use crate::volume;
@@ -204,20 +212,16 @@ fn check_accessible(req: &CreateVolumeRequest, node_id: &str) -> Result<(), Erro
 /// source's planned stop.
 pub const FORK_OF_REMOTE: &str = "forks of remote-backed volumes are not built";
 
-/// What a remote-backed create whose PV name holds no UUID is told.
-pub const NAME_NEEDS_UUID: &str = "a remote-backed volume's PV name must hold a UUID \
-    (csi-provisioner names each PV pvc-<claim UID>), so its name on its home is unique; got";
-
-/// What a create on the chart's git server without the install login is
-/// told.
+/// What a create or delete on the chart's git server without the install
+/// login is told.
 pub const NO_INSTALL_LOGIN: &str = "a volume on the chart's git server is made with the install \
     login: the class must name the Secret agentfs-git-server-install \
     (csi.storage.k8s.io/provisioner-secret-name and -namespace), and csi-provisioner hands it \
     over";
 
-/// What CreateVolume does on the chart's git server, as ports: the admin
-/// request, the volume's Secret, and `agentfs init --home` with the
-/// volume's login ([`create_on_server`]).
+/// What CreateVolume and DeleteVolume do on the chart's git server, as
+/// ports: the admin's two requests, the volume's Secret, and `agentfs init
+/// --home` with the volume's writer login ([`create_on_server`]).
 #[tonic::async_trait]
 pub trait ServerOps: Send + Sync {
     async fn ensure(
@@ -225,20 +229,42 @@ pub trait ServerOps: Send + Sync {
         install: &Login,
         request: &EnsureRequest,
     ) -> Result<EnsureResult, Unreached>;
-    /// The volume's Secret `agentfs-home-<pv>` with `login`, created once
-    /// (one that exists holds the same login, by construction).
-    async fn store_secret(&self, repo: &ServerRepository, login: &Login) -> Result<(), Error>;
-    /// `agentfs init --home` with `login`: the volume made, or adopted, in
-    /// its repository.
-    async fn init(&self, repo: &ServerRepository, login: &Login) -> Result<VolumeId, Error>;
+    async fn revoke(
+        &self,
+        install: &Login,
+        request: &RevokeRequest,
+    ) -> Result<RevokeResult, Unreached>;
+    /// The Secret `agentfs-home-<pv>` created with `logins`; on AlreadyExists, read back and checked to name `volume`.
+    async fn secret(
+        &self,
+        pv: &str,
+        volume: VolumeId,
+        logins: &VolumeLogins,
+    ) -> Result<VolumeLogins, Error>;
+    async fn init(&self, identity: &ClaimIdentity, writer: &Login) -> Result<VolumeId, Error>;
 }
 
-/// CreateVolume on the chart's git server: the admin request with the
-/// install login; on `created` or `unborn`, the volume's Secret first, then
-/// the init with its login; on `born`, nothing (a born repository's login
-/// never crosses the network again). Another volume's repository, a refused
-/// install login or a refused request is `FAILED_PRECONDITION`; no answer
-/// is `UNAVAILABLE`, and csi-provisioner retries.
+/// The repositories a claim has on the chart's git server: its home's
+/// there, and its server mirror.
+fn server_repos(identity: &ClaimIdentity) -> Vec<&ServerRepo> {
+    let home = match &identity.home {
+        VolumeHome::Server(repo) => Some(repo),
+        VolumeHome::Node | VolumeHome::Remote(_) => None,
+    };
+    home.into_iter()
+        .chain(identity.server_mirror.as_ref())
+        .collect()
+}
+
+/// CreateVolume on the chart's git server, for a claim homed or mirrored
+/// there: the volume's logins generated, then its Secret `agentfs-home-<pv>`
+/// (one that exists is read back and its logins used, so a retry sends the
+/// hashes the server holds), then `ensure` of each of its repositories with
+/// each login's hash, then, for a server-homed claim, the volume made on
+/// its home with the writer login. Another volume's repository, another
+/// hash held for a login (`LoginMismatch`), a refused install login or a
+/// refused request is `FAILED_PRECONDITION`; no answer is `UNAVAILABLE`,
+/// and csi-provisioner retries.
 ///
 /// # Errors
 ///
@@ -246,59 +272,127 @@ pub trait ServerOps: Send + Sync {
 pub async fn create_on_server(
     ops: &dyn ServerOps,
     install: &Login,
-    repo: &ServerRepository,
-    id: VolumeId,
+    identity: &ClaimIdentity,
+    pv: &str,
 ) -> Result<(), Error> {
-    let request = EnsureRequest {
-        install: repo.install().as_str().to_owned(),
-        volume: repo.volume().as_str().to_owned(),
-        volume_id: id.0.hyphenated().to_string(),
-    };
-    let answer = ops
-        .ensure(install, &request)
-        .await
-        .map_err(|e| Error::Unavailable(format!("the chart's git server: {e}; retried")))?;
-    match answer {
-        EnsureResult::Created { login } | EnsureResult::Unborn { login } => {
-            if login.username != repo.username() {
-                return Err(Error::Internal(format!(
-                    "the chart's git server answered a login for {}, not {repo}",
-                    login.username
-                )));
-            }
-            ops.store_secret(repo, &login).await?;
-            let made = ops.init(repo, &login).await?;
-            if made != id {
-                return Err(Error::Internal(format!(
-                    "agentfs init on {repo} named volume id {}, not {}",
-                    made.0.hyphenated(),
+    let id = identity.volume.id;
+    let repos = server_repos(identity);
+    if repos.is_empty() {
+        return Err(Error::Internal(format!(
+            "volume {} has no repository on the chart's git server",
+            id.0.hyphenated()
+        )));
+    }
+    let made = VolumeLogins::generate(id).map_err(Error::Internal)?;
+    let logins = ops.secret(pv, id, &made).await?;
+    let hashes = logins
+        .hashes()
+        .map_err(|e| Error::FailedPrecondition(format!("the Secret {}: {e}", secret_name(pv))))?;
+    for repo in repos {
+        let path = repo.path();
+        let request = EnsureRequest {
+            install: repo.install().as_str().to_owned(),
+            path: path.to_string(),
+            role: repo.role().as_str().to_owned(),
+            volume: identity.volume.name.as_str().to_owned(),
+            volume_id: id.0.hyphenated().to_string(),
+            logins: hashes.clone(),
+        };
+        let answer = ops
+            .ensure(install, &request)
+            .await
+            .map_err(|e| Error::Unavailable(format!("the chart's git server: {e}; retried")))?;
+        match answer {
+            EnsureResult::Created | EnsureResult::Exists => {}
+            EnsureResult::OtherVolume { held } => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server holds repository {path} for volume id {held}, not \
+                     {}: it is another volume's, and is never adopted",
                     id.0.hyphenated()
                 )));
             }
-            Ok(())
+            EnsureResult::LoginMismatch { user } => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server holds another login for {user} of repository {path} \
+                     than the Secret {} does: the Secret is not the one its create made \
+                     (docs/runbooks/home-server.md)",
+                    secret_name(pv)
+                )));
+            }
+            EnsureResult::Unauthorized => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server refused the install login {:?}: the Secret \
+                     agentfs-git-server-install holds a login the server does not know \
+                     (docs/runbooks/home-server.md)",
+                    install.username
+                )));
+            }
+            EnsureResult::Forbidden => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server refused install {:?} a repository of install {}",
+                    install.username,
+                    repo.install()
+                )));
+            }
+            EnsureResult::BadRequest { why } => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server refused the request for {path}: {why}"
+                )));
+            }
+            EnsureResult::Failed { why } => {
+                return Err(Error::Unavailable(format!(
+                    "the chart's git server failed making {path}: {why}; retried"
+                )));
+            }
         }
-        EnsureResult::Born => Ok(()),
-        EnsureResult::OtherVolume { held } => Err(Error::FailedPrecondition(format!(
-            "the chart's git server holds repository {repo} for volume id {held}, not {}: it is \
-             another volume's, and is never adopted",
-            id.0.hyphenated()
+    }
+    if matches!(identity.home, VolumeHome::Server(_)) {
+        let made = ops.init(identity, &logins.writer).await?;
+        if made != id {
+            return Err(Error::Internal(format!(
+                "agentfs init on the chart's git server named volume id {}, not {}",
+                made.0.hyphenated(),
+                id.0.hyphenated()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// DeleteVolume on the chart's git server: the volume's logins revoked,
+/// its repository `<install>/<id>.git` kept. A repository the server does
+/// not have is done; a refusal is `FAILED_PRECONDITION`; no answer is
+/// `UNAVAILABLE`, and csi-provisioner retries.
+///
+/// # Errors
+///
+/// [`Error`] as above.
+pub async fn revoke_on_server(
+    ops: &dyn ServerOps,
+    install: &Login,
+    path: &ServerPath,
+) -> Result<RevokeResult, Error> {
+    let request = RevokeRequest {
+        install: path.install().as_str().to_owned(),
+        path: path.to_string(),
+    };
+    let answer = ops
+        .revoke(install, &request)
+        .await
+        .map_err(|e| Error::Unavailable(format!("the chart's git server: {e}; retried")))?;
+    match answer {
+        RevokeResult::Revoked | RevokeResult::Absent => Ok(answer),
+        RevokeResult::Unauthorized | RevokeResult::Forbidden => {
+            Err(Error::FailedPrecondition(format!(
+                "the chart's git server refused the install login {:?} the revoke of {path}",
+                install.username
+            )))
+        }
+        RevokeResult::BadRequest { why } => Err(Error::FailedPrecondition(format!(
+            "the chart's git server refused the revoke of {path}: {why}"
         ))),
-        EnsureResult::Unauthorized => Err(Error::FailedPrecondition(format!(
-            "the chart's git server refused the install login {:?}: the Secret \
-             agentfs-git-server-install holds a login the server does not know \
-             (docs/runbooks/home-server.md)",
-            install.username
-        ))),
-        EnsureResult::Forbidden => Err(Error::FailedPrecondition(format!(
-            "the chart's git server refused install {:?} a repository of install {}",
-            install.username,
-            repo.install()
-        ))),
-        EnsureResult::BadRequest { why } => Err(Error::FailedPrecondition(format!(
-            "the chart's git server refused the request for {repo}: {why}"
-        ))),
-        EnsureResult::Failed { why } => Err(Error::Unavailable(format!(
-            "the chart's git server failed making {repo}: {why}; retried"
+        RevokeResult::Failed { why } => Err(Error::Unavailable(format!(
+            "the chart's git server failed revoking {path}: {why}; retried"
         ))),
     }
 }
@@ -306,9 +400,10 @@ pub async fn create_on_server(
 /// [`ServerOps`] on the real server, the Kubernetes API and `agentfs init`.
 struct LiveServer<'a> {
     supervisor: &'a Supervisor,
+    /// The volume's handle, its id.
     handle: &'a str,
-    params: &'a VolumeParams,
-    home: &'a RemoteName,
+    /// The claim being created; none for a delete.
+    params: Option<&'a VolumeParams>,
 }
 
 impl LiveServer<'_> {
@@ -321,6 +416,27 @@ impl LiveServer<'_> {
             )
         })
     }
+
+    fn admin(&self) -> Result<AdminClient, Unreached> {
+        let server = self.server().map_err(|e| Unreached(e.to_string()))?;
+        let ca = server.ca_present().map_err(Unreached)?;
+        Ok(AdminClient {
+            server: server.url.clone(),
+            ca: ca.to_path_buf(),
+        })
+    }
+
+    fn params(&self) -> Result<&VolumeParams, Error> {
+        self.params
+            .ok_or_else(|| Error::Internal("a create's port called without its claim".into()))
+    }
+}
+
+fn kube_error(e: KubeError) -> Error {
+    match e {
+        KubeError::Unreached(_) => Error::Unavailable(e.to_string()),
+        KubeError::Refused { .. } => Error::FailedPrecondition(e.to_string()),
+    }
 }
 
 #[tonic::async_trait]
@@ -330,17 +446,23 @@ impl ServerOps for LiveServer<'_> {
         install: &Login,
         request: &EnsureRequest,
     ) -> Result<EnsureResult, Unreached> {
-        let server = self.server().map_err(|e| Unreached(e.to_string()))?;
-        let ca = server.ca_present().map_err(Unreached)?;
-        AdminClient {
-            server: server.url.clone(),
-            ca: ca.to_path_buf(),
-        }
-        .ensure(install, request)
-        .await
+        self.admin()?.ensure(install, request).await
     }
 
-    async fn store_secret(&self, repo: &ServerRepository, login: &Login) -> Result<(), Error> {
+    async fn revoke(
+        &self,
+        install: &Login,
+        request: &RevokeRequest,
+    ) -> Result<RevokeResult, Unreached> {
+        self.admin()?.revoke(install, request).await
+    }
+
+    async fn secret(
+        &self,
+        pv: &str,
+        volume: VolumeId,
+        logins: &VolumeLogins,
+    ) -> Result<VolumeLogins, Error> {
         let namespace = &self.supervisor.config().plugin.namespace;
         if namespace.is_empty() {
             return Err(Error::FailedPrecondition(
@@ -349,34 +471,56 @@ impl ServerOps for LiveServer<'_> {
                     .into(),
             ));
         }
-        let pv = self
-            .handle
-            .split(HOME_ID_MARK)
-            .next()
-            .unwrap_or(self.handle);
+        let repository = server_repos(&self.params()?.identity)
+            .first()
+            .map(|repo| repo.path().to_string())
+            .unwrap_or_default();
         let name = secret_name(pv);
         let kube = Kube::in_cluster().map_err(|e| Error::Unavailable(e.to_string()))?;
         let made = kube
             .create_secret(
                 namespace,
                 &name,
-                &BTreeMap::from([
-                    ("username".to_owned(), login.username.clone()),
-                    ("password".to_owned(), login.password.clone()),
-                ]),
-                &BTreeMap::from([(REPOSITORY_ANNOTATION.to_owned(), repo.username())]),
+                &logins.to_secret().into_iter().collect(),
+                &BTreeMap::from([(REPOSITORY_ANNOTATION.to_owned(), repository.clone())]),
                 &BTreeMap::from([(
                     "app.kubernetes.io/managed-by".to_owned(),
                     "agentfs-csi".to_owned(),
                 )]),
             )
             .await
-            .map_err(|e| match e {
-                KubeError::Unreached(_) => Error::Unavailable(e.to_string()),
-                KubeError::Refused { .. } => Error::FailedPrecondition(e.to_string()),
-            })?;
+            .map_err(kube_error)?;
+        let stored = if made == Made::Created {
+            logins.clone()
+        } else {
+            let data = kube
+                .secret_data(namespace, &name)
+                .await
+                .map_err(kube_error)?
+                .ok_or_else(|| {
+                    Error::Unavailable(format!("the Secret {name} was deleted since it was made"))
+                })?;
+            VolumeLogins::from_secret(&data.into_iter().collect()).ok_or_else(|| {
+                Error::FailedPrecondition(format!(
+                    "the Secret {name} exists without a volume's logins (username, password, \
+                     producerUsername, producerPassword)"
+                ))
+            })?
+        };
+        match stored.volume() {
+            Ok(of) if of == volume => {}
+            _ => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the Secret {name} holds the logins {:?} and {:?}, not volume {}'s: it is \
+                     another volume's",
+                    stored.writer.username,
+                    stored.producer.username,
+                    volume.0.hyphenated()
+                )));
+            }
+        }
         eprintln!(
-            "volume {}: Secret {name} {} for repository {repo}",
+            "volume {}: Secret {name} {} for repository {repository}",
             self.handle,
             if made == Made::Created {
                 "made"
@@ -384,37 +528,21 @@ impl ServerOps for LiveServer<'_> {
                 "found"
             }
         );
-        Ok(())
+        Ok(stored)
     }
 
-    async fn init(&self, repo: &ServerRepository, login: &Login) -> Result<VolumeId, Error> {
+    async fn init(&self, identity: &ClaimIdentity, writer: &Login) -> Result<VolumeId, Error> {
+        let params = self.params()?;
+        let (VolumeHome::Server(repo), Some(home)) = (&identity.home, identity.home.remote())
+        else {
+            return Err(Error::Internal(
+                "an init on the chart's git server of a volume homed elsewhere".into(),
+            ));
+        };
         self.supervisor
-            .create_on_home(self.handle, self.params, self.home, Some((repo, login)))
+            .create_on_home(self.handle, params, &home, Some((repo.path(), writer)))
             .await
     }
-}
-
-/// What a remote-backed volume's CSI id carries between its PV name and its
-/// home: `<pv>.home-<remote>`.
-pub const HOME_ID_MARK: &str = ".home-";
-
-/// The longest CSI volume id the spec allows, in bytes.
-const MAX_VOLUME_ID: usize = 128;
-
-/// A remote-backed volume's CSI id: `<pv>.home-<remote>`. Every node knows
-/// such a volume by its id alone ([`home_of_volume_id`]): DeleteVolume and
-/// a fork class's source carry only the id.
-pub fn home_volume_id(pv: &str, home: &RemoteName) -> String {
-    format!("{pv}{HOME_ID_MARK}{}", home.as_str())
-}
-
-/// The home a remote-backed volume's CSI id names; none for any other id.
-pub fn home_of_volume_id(id: &str) -> Option<RemoteName> {
-    let (pv, home) = id.split_once(HOME_ID_MARK)?;
-    if pv.is_empty() {
-        return None;
-    }
-    RemoteName::parse(home).ok()
 }
 
 /// What a fork class without a `dataSource` is told.
@@ -434,6 +562,19 @@ fn recording_format_exists(layout: &Layout, handle: &str) -> Error {
     ))
 }
 
+/// The install login csi-provisioner hands a class on the chart's git
+/// server (`req.secrets`), and its install.
+fn install_login(
+    secrets: &std::collections::HashMap<String, String>,
+) -> Result<Option<(Login, InstallId)>, Error> {
+    let Some(login) = Login::from_secrets(secrets) else {
+        return Ok(None);
+    };
+    let install = InstallId::parse(&login.username)
+        .map_err(|e| Error::FailedPrecondition(format!("the install login: {e}")))?;
+    Ok(Some((login, install)))
+}
+
 impl ControllerService {
     async fn create_volume(
         &self,
@@ -442,16 +583,6 @@ impl ControllerService {
         let layout = self.layout.as_ref();
         let node_id = &*self.node_id;
         required(&req.name, "the volume name")?;
-        let handle = req.name.as_str();
-        validate_handle(handle).map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        // Every node reads a remote-backed volume from its id alone, so no
-        // name may hold the mark that id carries.
-        if handle.contains(HOME_ID_MARK) {
-            return Err(Error::InvalidArgument(format!(
-                "the volume name {handle} holds {HOME_ID_MARK}, which marks a remote-backed \
-                 volume's id: name the claim's PV without it"
-            )));
-        }
         volume::check_capabilities(&req.volume_capabilities)?;
         let fork_class = is_fork_class(&req.parameters);
         let source = match req.volume_content_source.as_ref().map(|s| &s.r#type) {
@@ -475,16 +606,30 @@ impl ControllerService {
             let source = source.ok_or_else(|| Error::InvalidArgument(FORK_NEEDS_SOURCE.into()))?;
             return self.create_fork(req, source).await;
         }
+        let install = if is_server_class(&req.parameters) {
+            Some(
+                install_login(&req.secrets)?
+                    .ok_or_else(|| Error::FailedPrecondition(NO_INSTALL_LOGIN.to_owned()))?,
+            )
+        } else {
+            None
+        };
         let invalid = |e: ParamError| Error::InvalidArgument(e.to_string());
-        let params = VolumeParams::from_create(handle, &req.parameters).map_err(invalid)?;
+        let params =
+            VolumeParams::from_create(&req.name, &req.parameters, install.as_ref().map(|i| &i.1))
+                .map_err(invalid)?;
+        let handle = params.handle();
+        let handle = handle.as_str();
         let capacity_bytes = capacity(req)?;
-        if params.home.is_some() {
-            return self.create_on_home(req, &params, capacity_bytes).await;
+        if params.is_remote() {
+            return self
+                .create_on_home(req, &params, capacity_bytes, install.map(|i| i.0))
+                .await;
         }
         volume::profile_config(layout, &params.profile)?;
         check_accessible(req, node_id)?;
         let claim = ClaimKind::Volume {
-            name: params.name.clone(),
+            name: params.name().clone(),
             profile: params.profile.clone(),
         };
         let response = |capacity_bytes| CreateVolumeResponse {
@@ -514,8 +659,10 @@ impl ControllerService {
             },
         )?;
         eprintln!(
-            "created volume {handle} on node {node_id} (agentfs volume {}, profile {})",
-            params.name, params.profile
+            "created volume {handle} for claim {} on node {node_id} (agentfs volume {}, profile {})",
+            req.name,
+            params.name(),
+            params.profile
         );
         Ok(response(capacity_bytes))
     }
@@ -524,14 +671,16 @@ impl ControllerService {
     /// ReadWriteOncePod (`FAILED_PRECONDITION`, [`crate::params::HOME_NEEDS_RWOP`]);
     /// `agentfs init --home` on this node (the volume made, or adopted, on
     /// its home, whose prefix is the create's record), its state removed;
-    /// answered with the volume's id in the context and the plugin's topology. An
-    /// unreachable home, or one that does not advertise `atomic`, is
+    /// on the chart's git server, through [`create_on_server`] with the
+    /// install login. Answered with the plugin's topology. An unreachable
+    /// home, or one that does not advertise `atomic`, is
     /// `FAILED_PRECONDITION`.
     async fn create_on_home(
         &self,
         req: &CreateVolumeRequest,
         params: &VolumeParams,
         capacity_bytes: i64,
+        install: Option<Login>,
     ) -> Result<CreateVolumeResponse, Error> {
         for cap in &req.volume_capabilities {
             if volume::check_capability(cap)? != Mode::SingleNodeSingleWriter {
@@ -540,70 +689,53 @@ impl ControllerService {
                 ));
             }
         }
-        let Some(home) = &params.home else {
-            return Err(Error::Internal(
-                "create_on_home of a node-homed class".into(),
-            ));
-        };
-        // The PV name makes the volume's name on its home unique: a name
-        // reused by another claim, or another install, would adopt or
-        // refuse another volume's history.
-        if !holds_uuid(&req.name) {
-            return Err(Error::InvalidArgument(format!(
-                "{} {:?}",
-                NAME_NEEDS_UUID, req.name
-            )));
-        }
-        let volume_id = home_volume_id(&req.name, &home.remote);
-        if volume_id.len() > MAX_VOLUME_ID {
-            return Err(Error::InvalidArgument(format!(
-                "the volume id {volume_id} (the PV name, then {HOME_ID_MARK}<homeRemote>) is \
-                 longer than CSI's {MAX_VOLUME_ID} bytes: name the home with a shorter remote"
-            )));
-        }
-        let (id, install) = match home.kind() {
-            HomeKind::Remote => (
-                self.supervisor
-                    .create_on_home(&req.name, params, &home.remote, None)
-                    .await?,
-                None,
-            ),
-            HomeKind::Server => {
-                let install_login = Login::from_secrets(&req.secrets)
+        let handle = params.handle();
+        match params.home() {
+            VolumeHome::Node => {
+                return Err(Error::Internal(
+                    "create_on_home of a node-homed class".into(),
+                ));
+            }
+            VolumeHome::Remote(remote) => {
+                let made = self
+                    .supervisor
+                    .create_on_home(&handle, params, remote, None)
+                    .await?;
+                if made != params.id() {
+                    return Err(Error::Internal(format!(
+                        "agentfs init on {remote} named volume id {}, not {handle}",
+                        made.0.hyphenated()
+                    )));
+                }
+            }
+            VolumeHome::Server(_) => {
+                let install = install
                     .ok_or_else(|| Error::FailedPrecondition(NO_INSTALL_LOGIN.to_owned()))?;
-                let install = InstallId::parse(&install_login.username)
-                    .map_err(|e| Error::FailedPrecondition(format!("the install login: {e}")))?;
-                let repo = ServerRepository::new(install.clone(), params.name.clone())
-                    .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-                let id = launcher::home_volume_uuid(&req.name);
                 let ops = LiveServer {
                     supervisor: &self.supervisor,
-                    handle: &req.name,
-                    params,
-                    home: &home.remote,
+                    handle: &handle,
+                    params: Some(params),
                 };
-                create_on_server(&ops, &install_login, &repo, id).await?;
-                (id, Some(install))
+                create_on_server(&ops, &install, &params.identity, &req.name).await?;
             }
-        };
-        let mut made = params.clone();
-        made.home = Some(HomeParams {
-            remote: home.remote.clone(),
-            id: Some(id),
-            install,
-        });
+        }
+        let home = params
+            .home()
+            .remote()
+            .map(|r| r.as_str().to_owned())
+            .unwrap_or_default();
         eprintln!(
-            "created volume {volume_id} on its home {} (agentfs volume {}, id {}, profile {})",
-            home.remote,
-            params.name,
-            id.0.hyphenated(),
+            "created volume {handle} for claim {} on its home {home} (agentfs volume {}, profile \
+             {})",
+            req.name,
+            params.name(),
             params.profile
         );
         Ok(CreateVolumeResponse {
             volume: Some(Volume {
                 capacity_bytes,
-                volume_id,
-                volume_context: made.to_context(),
+                volume_id: handle,
+                volume_context: params.to_context(),
                 content_source: None,
                 // Any node running the plugin can lay the volume out
                 // from its home.
@@ -623,23 +755,21 @@ impl ControllerService {
         let layout = self.layout.as_ref();
         let node_id = &*self.node_id;
         let handle = req.name.as_str();
+        validate_handle(handle).map_err(|e| Error::InvalidArgument(e.to_string()))?;
         let invalid = |e: ParamError| Error::InvalidArgument(e.to_string());
         let class = ForkClass::from_create(&req.parameters).map_err(invalid)?;
         let capacity_bytes = capacity(req)?;
         validate_handle(source).map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        // A remote-backed source, known by its id on every node: its claim
-        // record is only on the node that holds its cache.
-        if home_of_volume_id(source).is_some() {
-            return Err(Error::InvalidArgument(FORK_OF_REMOTE.into()));
-        }
         check_accessible(req, node_id)?;
         if inspect(layout, source)? == Found::Other {
             return Err(recording_format(layout, source));
         }
+        // A remote-backed source's claim record is only on the node that
+        // holds its cache, and its id alone does not say it is remote-backed.
         let Some(source_record) = records::load_claim(layout, source)? else {
             return Err(Error::FailedPrecondition(format!(
                 "source volume {source} is not on node {node_id}: a fork claim is made on its \
-                 source's node (give its pod affinity to the source's pods)"
+                 source's node (give its pod affinity to the source's pods), and {FORK_OF_REMOTE}"
             )));
         };
         // The source's tree: a volume's root, or a fork claim's fork (which
@@ -688,25 +818,61 @@ impl ControllerService {
     }
 
     async fn delete_volume(&self, req: &DeleteVolumeRequest) -> Result<(), Error> {
-        let layout = self.layout.as_ref();
         required(&req.volume_id, "the volume id")?;
         let handle = req.volume_id.as_str();
         if validate_handle(handle).is_err() {
             // Not one of ours, so already gone.
             return Ok(());
         }
+        self.delete_here(handle).await?;
+        self.revoke(handle, &req.secrets).await
+    }
+
+    /// With the install login (a class on the chart's git server), the
+    /// volume's logins revoked there: its repository is `<install>/<id>.git`,
+    /// the handle being the id, so no volume context is needed. A handle
+    /// that is no volume id (a fork claim's) has no repository.
+    async fn revoke(
+        &self,
+        handle: &str,
+        secrets: &std::collections::HashMap<String, String>,
+    ) -> Result<(), Error> {
+        let Some((install, install_id)) = install_login(secrets)? else {
+            return Ok(());
+        };
+        let Ok(path) = ServerPath::parse(&format!("{install_id}/{handle}.git")) else {
+            return Ok(());
+        };
+        let ops = LiveServer {
+            supervisor: &self.supervisor,
+            handle,
+            params: None,
+        };
+        let answer = revoke_on_server(&ops, &install, &path).await?;
+        eprintln!(
+            "volume {handle}: its logins on the chart's git server {}; repository {path} kept",
+            match answer {
+                RevokeResult::Absent => "were none (no repository)",
+                _ => "revoked",
+            }
+        );
+        Ok(())
+    }
+
+    /// DeleteVolume's work on this node (the module's docs).
+    async fn delete_here(&self, handle: &str) -> Result<(), Error> {
+        let layout = self.layout.as_ref();
         // The state first: a recording driver's csi.json is no claim record.
         let found = inspect(layout, handle)?;
         if found == Found::Other {
             return Err(recording_format(layout, handle));
         }
-        // The claim record names the volume's kind where there is one: a
-        // node-homed volume whose handle holds the remote-backed mark (a
-        // static PV over a kept volume) is node-homed. The mark decides only
-        // where no record is.
+        // The claim record names the volume's kind where there is one; with
+        // none, a remote-backed volume has nothing on this node, unless a
+        // view of it is still published here (its record forgotten first).
         let Some(record) = records::load_claim(layout, handle)? else {
-            if let Some(home) = home_of_volume_id(handle) {
-                return self.keep_on_home(handle, &home).await;
+            if let Some(published) = self.supervisor.in_use(handle).await {
+                return Err(in_use(handle, &published));
             }
             return Ok(());
         };
@@ -733,7 +899,6 @@ impl ControllerService {
                 eprintln!("ended fork of claim {handle} in volume {source}");
                 Ok(())
             }
-            // A static PV's remote-backed volume, its id unmarked.
             ClaimKind::Remote { home, .. } => self.keep_on_home(handle, &home).await,
             ClaimKind::Volume { .. } => {
                 if let Some(published) = self.supervisor.in_use(handle).await {
@@ -764,7 +929,11 @@ impl ControllerService {
     /// its prefix kept on its home. Refused while the claim is published on
     /// this node; a cache no record names is left for the plugin's start to
     /// settle.
-    async fn keep_on_home(&self, handle: &str, home: &RemoteName) -> Result<(), Error> {
+    async fn keep_on_home(
+        &self,
+        handle: &str,
+        home: &agentfs_contracts::name::RemoteName,
+    ) -> Result<(), Error> {
         if let Some(published) = self.supervisor.in_use(handle).await {
             return Err(in_use(handle, &published));
         }
@@ -832,10 +1001,11 @@ pub(crate) fn validate(
     let not_found = || Error::NotFound(format!("volume {handle} does not exist"));
     validate_handle(handle).map_err(|_| not_found())?;
     // A remote-backed volume is on its home, not on a node: the answer for
-    // a marked id is optimistic, since no node holds a record of it and
-    // the home is not asked (CreateVolume never makes a node-homed id with
-    // the mark).
-    if home_of_volume_id(handle).is_none() && records::load_claim(layout, handle)?.is_none() {
+    // a context naming one is optimistic, since no node holds a record of
+    // it and the home is not asked.
+    let remote = VolumeParams::from_context(handle, &req.volume_context)
+        .is_ok_and(|params| params.is_remote());
+    if !remote && records::load_claim(layout, handle)?.is_none() {
         return Err(not_found());
     }
     Ok(match volume::check_capabilities(&req.volume_capabilities) {
@@ -953,18 +1123,6 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_backed_volumes_id_names_its_home() {
-        let home = RemoteName::parse("origin").unwrap();
-        let id = home_volume_id("pvc-0b1c", &home);
-        assert_eq!(id, "pvc-0b1c.home-origin");
-        assert!(validate_handle(&id).is_ok(), "a directory name");
-        assert_eq!(home_of_volume_id(&id), Some(home));
-        for other in ["pvc-0b1c", ".home-origin", "pvc.home-", "pvc.home-a..b"] {
-            assert_eq!(home_of_volume_id(other), None, "{other}");
-        }
-    }
-
-    #[test]
     fn only_this_nodes_volumes_are_provisioned_here() {
         check_accessible(&request(&[]), "node-a").unwrap();
         check_accessible(&request(&["node-a"]), "node-a").unwrap();
@@ -986,11 +1144,29 @@ mod tests {
         check_accessible(&req, "node-a").unwrap();
     }
 
-    /// A fake server that answers `answer` and records each port's call
-    /// in order.
+    /// A fake server that answers `answer` to every ensure, holds
+    /// `stored` as the volume's Secret when one exists, and records each
+    /// port's call in order.
     struct Fake {
         answer: Result<EnsureResult, Unreached>,
+        stored: Option<VolumeLogins>,
         calls: std::sync::Mutex<Vec<String>>,
+        hashes: std::sync::Mutex<Vec<crate::server_home::EnsureLogin>>,
+    }
+
+    impl Fake {
+        fn new(answer: Result<EnsureResult, Unreached>, stored: Option<VolumeLogins>) -> Self {
+            Self {
+                answer,
+                stored,
+                calls: std::sync::Mutex::new(Vec::new()),
+                hashes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
     }
 
     #[tonic::async_trait]
@@ -1003,93 +1179,167 @@ mod tests {
             self.calls
                 .lock()
                 .unwrap()
-                .push(format!("ensure {}/{}", request.install, request.volume));
+                .push(format!("ensure {} {}", request.path, request.role));
+            *self.hashes.lock().unwrap() = request.logins.clone();
             self.answer.clone()
         }
-        async fn store_secret(&self, repo: &ServerRepository, _: &Login) -> Result<(), Error> {
-            self.calls.lock().unwrap().push(format!("secret {repo}"));
-            Ok(())
+        async fn revoke(
+            &self,
+            _install: &Login,
+            request: &RevokeRequest,
+        ) -> Result<RevokeResult, Unreached> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("revoke {}", request.path));
+            Ok(RevokeResult::Revoked)
         }
-        async fn init(&self, repo: &ServerRepository, _: &Login) -> Result<VolumeId, Error> {
-            self.calls.lock().unwrap().push(format!("init {repo}"));
-            Ok(VolumeId(uuid::Uuid::from_u128(1)))
+        async fn secret(
+            &self,
+            pv: &str,
+            _volume: VolumeId,
+            logins: &VolumeLogins,
+        ) -> Result<VolumeLogins, Error> {
+            self.calls.lock().unwrap().push(format!("secret {pv}"));
+            Ok(self.stored.clone().unwrap_or_else(|| logins.clone()))
+        }
+        async fn init(&self, identity: &ClaimIdentity, writer: &Login) -> Result<VolumeId, Error> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("init {}", writer.username));
+            Ok(identity.volume.id)
         }
     }
 
-    /// Each answer of the server maps to its CSI code: `created` and
-    /// `unborn` store the Secret before the init pushes; `born` writes
-    /// nothing; another volume's repository is never adopted; no answer is
-    /// `UNAVAILABLE`.
-    #[tokio::test]
-    async fn ensure_results_map_to_csi_codes() {
-        let repo = ServerRepository::parse("east", "apps.data.pvc-1").unwrap();
-        let install = Login {
+    fn install() -> Login {
+        Login {
             username: "east".into(),
             password: "p".into(),
-        };
-        let login = Login {
-            username: repo.username(),
-            password: "v".into(),
-        };
-        let id = VolumeId(uuid::Uuid::from_u128(1));
-        let run = |answer| async {
-            let fake = Fake {
-                answer,
-                calls: std::sync::Mutex::new(Vec::new()),
-            };
-            let result = create_on_server(&fake, &install, &repo, id).await;
-            (result, fake.calls.into_inner().unwrap())
-        };
-        let made = [
-            "ensure east/apps.data.pvc-1".to_owned(),
-            "secret east/apps.data.pvc-1".to_owned(),
-            "init east/apps.data.pvc-1".to_owned(),
-        ];
-        for answer in [
-            EnsureResult::Created {
-                login: login.clone(),
-            },
-            EnsureResult::Unborn {
-                login: login.clone(),
-            },
-        ] {
-            let (result, calls) = run(Ok(answer)).await;
-            assert_eq!(result, Ok(()));
-            assert_eq!(calls, made, "the Secret before the init's push");
         }
-        let (result, calls) = run(Ok(EnsureResult::Born)).await;
-        assert_eq!(result, Ok(()));
-        assert_eq!(calls, made[..1], "born: adopted, nothing written");
+    }
+
+    /// The identity a server-homed create of `pv` makes.
+    /// The claim `apps/data` on the server-homed class, provisioned as PV
+    /// `pv` (its volume `apps.data.<pv>`).
+    fn server_claim(pv: &str) -> ClaimIdentity {
+        let parameters = std::collections::HashMap::from([
+            ("profile".to_owned(), "p".to_owned()),
+            ("homeRemote".to_owned(), "agentfs-server".to_owned()),
+            (crate::params::PVC_NAME.to_owned(), "data".to_owned()),
+            (crate::params::PVC_NAMESPACE.to_owned(), "apps".to_owned()),
+        ]);
+        VolumeParams::from_create(pv, &parameters, Some(&InstallId::parse("east").unwrap()))
+            .unwrap()
+            .identity
+    }
+
+    /// Each answer of the server maps to its CSI code: `created` and
+    /// `exists` make the volume with the writer after the Secret; another
+    /// volume's repository, another hash held, or a refusal is never
+    /// adopted; no answer is `UNAVAILABLE`.
+    #[tokio::test]
+    async fn ensure_results_map_to_csi_codes() {
+        let identity = server_claim("pvc-1");
+        let id = identity.volume.id.0.hyphenated().to_string();
+        let ensure = format!("ensure east/{id}.git home");
+        let made = [
+            "secret pvc-1".to_owned(),
+            ensure.clone(),
+            format!("init {id}-writer.1"),
+        ];
+        for answer in [EnsureResult::Created, EnsureResult::Exists] {
+            let fake = Fake::new(Ok(answer), None);
+            assert_eq!(
+                create_on_server(&fake, &install(), &identity, "pvc-1").await,
+                Ok(())
+            );
+            assert_eq!(
+                fake.calls(),
+                made,
+                "the Secret first, then ensure, then the init"
+            );
+        }
         for answer in [
             EnsureResult::OtherVolume { held: "x".into() },
+            EnsureResult::LoginMismatch { user: "u".into() },
             EnsureResult::Unauthorized,
             EnsureResult::Forbidden,
             EnsureResult::BadRequest { why: "w".into() },
         ] {
-            let (result, calls) = run(Ok(answer.clone())).await;
+            let fake = Fake::new(Ok(answer.clone()), None);
+            let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
             assert!(
                 matches!(result, Err(Error::FailedPrecondition(_))),
                 "{answer:?}: {result:?}"
             );
-            assert_eq!(calls, made[..1], "{answer:?}: never adopted or written");
+            assert_eq!(fake.calls(), made[..2], "{answer:?}: never made");
         }
         for answer in [
             Err(Unreached("refused".into())),
             Ok(EnsureResult::Failed { why: "w".into() }),
         ] {
-            let (result, calls) = run(answer).await;
+            let fake = Fake::new(answer, None);
+            let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
             assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
-            assert_eq!(calls, made[..1]);
+            assert_eq!(fake.calls(), made[..2]);
         }
-        // A login for another repository is never stored.
-        let (result, calls) = run(Ok(EnsureResult::Created {
-            login: Login {
-                username: "east/other".into(),
-                password: "v".into(),
-            },
-        }))
-        .await;
-        assert!(matches!(result, Err(Error::Internal(_))), "{result:?}");
-        assert_eq!(calls, made[..1]);
+    }
+
+    /// The claim `apps/data` made, deleted and made again: two PVs, two
+    /// ids, two repositories, each named by its id.
+    ///
+    /// Mutation: name the path by the volume name.
+    #[tokio::test]
+    async fn a_recreated_claim_gets_a_new_repository() {
+        let mut paths = Vec::new();
+        for pv in ["pvc-1", "pvc-2"] {
+            let fake = Fake::new(Ok(EnsureResult::Created), None);
+            create_on_server(&fake, &install(), &server_claim(pv), pv)
+                .await
+                .unwrap();
+            paths.push(fake.calls()[1].clone());
+        }
+        assert_ne!(paths[0], paths[1], "{paths:?}");
+        assert!(
+            paths[0].contains(&server_claim("pvc-1").volume.id.0.hyphenated().to_string()),
+            "{paths:?}"
+        );
+    }
+
+    /// Mutation: generate new logins on AlreadyExists.
+    #[tokio::test]
+    async fn a_secret_that_exists_is_read_back() {
+        let identity = server_claim("pvc-1");
+        let stored = VolumeLogins::generate(identity.volume.id).unwrap();
+        let fake = Fake::new(Ok(EnsureResult::Exists), Some(stored.clone()));
+        create_on_server(&fake, &install(), &identity, "pvc-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.hashes.lock().unwrap(),
+            stored.hashes().unwrap(),
+            "the stored logins' hashes, so the retry matches what the server holds"
+        );
+        assert_eq!(
+            fake.calls()[2],
+            format!("init {}", stored.writer.username),
+            "the init pushes with the stored writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_revokes_and_keeps() {
+        let identity = server_claim("pvc-1");
+        let path = match &identity.home {
+            VolumeHome::Server(repo) => repo.path().clone(),
+            other => panic!("{other:?}"),
+        };
+        let fake = Fake::new(Ok(EnsureResult::Exists), None);
+        assert_eq!(
+            revoke_on_server(&fake, &install(), &path).await,
+            Ok(RevokeResult::Revoked)
+        );
+        assert_eq!(fake.calls(), [format!("revoke {path}")]);
     }
 }

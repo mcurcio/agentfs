@@ -110,11 +110,12 @@ use crate::host_client::{HostClient, HostGone, PhaseReply, StartError};
 use crate::launcher::{self, Exit, HomeHost, Launcher, PluginIdentity, RecentLog, Spawned};
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
-use crate::params::{HomeKind, VolumeParams, kind_of};
+use crate::params::VolumeParams;
 use crate::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
 use crate::server_admin::write_atomic;
-use crate::server_home::{Login, ServerConfig, ServerRepository, home_settings, refuse_reserved};
+use crate::server_home::{Login, ServerConfig, home_settings, refuse_reserved, repo_url};
 use crate::volume;
+use agentfs_contracts::identity::{InstallId, SERVER_REMOTE, ServerPath};
 
 /// Restart delays: `initial`, doubling up to `max`, back to `initial`
 /// once a child has run for `reset_after`.
@@ -603,14 +604,14 @@ impl Supervisor {
     /// `FAILED_PRECONDITION`.
     ///
     /// On the chart's git server (`server`: its repository and the volume's
-    /// login), the scratch area holds the login and the volume's own
+    /// writer login), the scratch area holds the login and the volume's own
     /// settings ([`home_settings`]), included before the profile.
     pub async fn create_on_home(
         &self,
         handle: &str,
         params: &VolumeParams,
         home: &RemoteName,
-        server: Option<(&ServerRepository, &Login)>,
+        server: Option<(&ServerPath, &Login)>,
     ) -> Result<VolumeId, Error> {
         let _start = self.lock_start(handle).await;
         let layout = self.layout();
@@ -655,7 +656,7 @@ impl Supervisor {
                 let settings = dir.join("home.config");
                 write_atomic(
                     &settings,
-                    home_settings(&repo.url(&server.url), &login_file, ca).as_bytes(),
+                    home_settings(&repo_url(&server.url, repo), &login_file, ca).as_bytes(),
                     0o600,
                 )
                 .map_err(|e| Error::Internal(e.to_string()))?;
@@ -775,7 +776,7 @@ impl Supervisor {
     fn server_includes(
         &self,
         volume: &str,
-        name: &agentfs_contracts::name::VolumeName,
+        id: VolumeId,
         install: Option<&str>,
     ) -> Result<PathBuf, Error> {
         let layout = self.layout();
@@ -787,8 +788,10 @@ impl Supervisor {
                  `install`"
             ))
         })?;
-        let repo = ServerRepository::parse(install, name.as_str())
-            .map_err(|e| Error::FailedPrecondition(e.to_string()))?;
+        let repo = ServerPath::of(
+            InstallId::parse(install).map_err(|e| Error::FailedPrecondition(e.to_string()))?,
+            id,
+        );
         let login = layout.login(volume);
         if !login.is_file() {
             return Err(Error::FailedPrecondition(format!(
@@ -807,7 +810,7 @@ impl Supervisor {
         }
         write_atomic(
             &settings,
-            home_settings(&repo.url(&server.url), &login, ca).as_bytes(),
+            home_settings(&repo_url(&server.url, &repo), &login, ca).as_bytes(),
             0o600,
         )
         .map_err(|e| Error::Internal(e.to_string()))?;
@@ -986,8 +989,8 @@ impl Supervisor {
             } = record.claim
         {
             let mut includes = Vec::new();
-            if kind_of(&home) == HomeKind::Server {
-                includes.push(self.server_includes(volume, &name, install.as_deref())?);
+            if home.as_str() == SERVER_REMOTE {
+                includes.push(self.server_includes(volume, id, install.as_deref())?);
             }
             includes.push(self.check_profile(&profile)?);
             let host = HomeHost {
@@ -1897,7 +1900,13 @@ impl Supervisor {
             if self.settled(id) {
                 continue;
             }
-            match records::remote_handles_of(&layout, id).into_iter().next() {
+            // A remote-backed claim's handle is its volume's id.
+            let handle = id.0.hyphenated().to_string();
+            let claimed = records::load_claim(&layout, &handle)
+                .ok()
+                .flatten()
+                .is_some_and(|r| matches!(r.claim, records::ClaimKind::Remote { .. }));
+            match claimed.then_some(handle) {
                 Some(handle) => {
                     eprintln!(
                         "volume {handle}: its cache on this node is not settled; its host is \

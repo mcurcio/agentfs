@@ -29,7 +29,7 @@ pub const RECORD_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClaimKind {
-    /// A tree volume of its own in `<base>/<handle>/state`.
+    /// A tree volume of its own in `<base>/<id>/state`.
     Volume { name: VolumeName, profile: String },
     /// A fork in `source`'s volume under the key `<handle>` (the fork-claim
     /// slice builds it).
@@ -43,14 +43,14 @@ pub enum ClaimKind {
         profile: String,
         home: RemoteName,
         id: VolumeId,
-        /// On the chart's git server, the install whose repository holds
-        /// the volume (`crate::server_home::ServerRepository`).
+        /// On the chart's git server, the install whose repository,
+        /// `<install>/<id>.git`, holds the volume.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         install: Option<String>,
     },
 }
 
-/// `<base>/<handle>/csi.json`.
+/// `<base>/<id>/csi.json` (a fork claim's `<base>/<pv>/csi.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimRecord {
@@ -161,30 +161,6 @@ pub fn load_published(layout: &Layout) -> (Vec<PublishedRecord>, Vec<String>) {
 /// Writes a published record.
 pub fn store_published(layout: &Layout, record: &PublishedRecord) -> Result<(), Error> {
     store(&layout.published(&record.handle), record)
-}
-
-/// Every handle on this node whose claim record is a remote-backed claim of
-/// the volume `id`, by name.
-pub fn remote_handles_of(layout: &Layout, id: VolumeId) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(&layout.base) else {
-        return Vec::new();
-    };
-    let mut handles: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .filter(|handle| crate::layout::validate_handle(handle).is_ok())
-        .filter(|handle| {
-            matches!(
-                load_claim(layout, handle),
-                Ok(Some(ClaimRecord {
-                    claim: ClaimKind::Remote { id: of, .. },
-                    ..
-                })) if of == id
-            )
-        })
-        .collect();
-    handles.sort();
-    handles
 }
 
 /// Removes the published record of `handle`; a missing one is fine.

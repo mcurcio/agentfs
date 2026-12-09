@@ -12,14 +12,13 @@
 //!
 //! Neither call does any work: the order is Kubernetes'.
 //!
-//! - A remote-backed volume is attached to any node: a context with
-//!   `homeRemote`, or this node's claim record of a remote-backed claim;
-//!   in a node plugin's own attach, where there is neither a record nor a
-//!   context naming a volume, its id `<pv>.home-<remote>`. The controller
-//!   Deployment fails closed: a handle with the mark and a context that
-//!   names no volume is `NOT_FOUND`, never attached to any node. A
-//!   node-homed volume whose handle holds the mark is node-homed by its
-//!   record or context.
+//! - A remote-backed volume is attached to any node: a context whose
+//!   identity record names a home, or this node's claim record of a
+//!   remote-backed claim. The context is read by the identity's one parser
+//!   (`VolumeParams::from_context`): a record that does not parse, or whose
+//!   volume id is not the handle, names no volume. The controller
+//!   Deployment fails closed: a context that names no volume is
+//!   `NOT_FOUND`, never attached to any node.
 //! - A node-homed volume, or a fork claim, is attached only to the node
 //!   that holds it. A node plugin knows the volumes on its own disk: it
 //!   refuses another node for a volume it holds, and refuses itself for one
@@ -38,7 +37,6 @@ use std::path::Path;
 
 use tonic::{Request, Response, Status};
 
-use crate::controller::home_of_volume_id;
 use crate::csi::v1::controller_server::Controller;
 use crate::csi::v1::controller_service_capability::{self, rpc};
 use crate::csi::v1::{
@@ -50,7 +48,7 @@ use crate::csi::v1::{
 };
 use crate::error::Error;
 use crate::layout::{Layout, validate_handle};
-use crate::params::{HOME_REMOTE, VolumeParams};
+use crate::params::VolumeParams;
 use crate::records::{self, ClaimKind};
 use crate::volume;
 
@@ -73,16 +71,12 @@ enum Context {
 }
 
 fn context(handle: &str, attributes: &HashMap<String, String>) -> Context {
-    // A static PV of a remote-backed volume, its handle unmarked, is known
-    // by its context alone: NodePublish judges the rest of it.
-    if attributes.contains_key(HOME_REMOTE) {
-        return Context::Remote;
-    }
     // A fork claim's context names its source volume.
     if attributes.contains_key("source") {
         return Context::OnNode;
     }
-    match VolumeParams::from_static(handle, attributes) {
+    match VolumeParams::from_context(handle, attributes) {
+        Ok(params) if params.is_remote() => Context::Remote,
         Ok(_) => Context::OnNode,
         Err(_) => Context::Unknown,
     }
@@ -122,12 +116,11 @@ pub fn publish(
         return Err(Error::NotFound(format!("volume {handle} does not exist")));
     }
     let context = context(handle, &req.volume_context);
-    // This node's claim record names the volume's kind where it has one; a
-    // context that names a volume comes next; the remote-backed mark in
-    // the handle decides only where neither does, and only in a node
-    // plugin's own attach (`held`), which reads the record. The controller
-    // Deployment holds no volume: there the context decides, and a mark
-    // with no context is no volume (it fails closed).
+    // A context whose identity names a home decides; else this node's
+    // claim record names the volume's kind where it has one (only a node
+    // plugin's own attach, `held`, reads it). The controller Deployment
+    // holds no volume: there the context decides, and a context that names
+    // no volume is no volume (it fails closed).
     let recorded = match &held {
         Some(held) => records::load_claim(held.layout, handle)?
             .map(|record| matches!(record.claim, ClaimKind::Remote { .. })),
@@ -137,7 +130,7 @@ pub fn publish(
         (Context::Remote, _) => true,
         (_, Some(remote)) => remote,
         (Context::OnNode, None) => false,
-        (Context::Unknown, None) => held.is_some() && home_of_volume_id(handle).is_some(),
+        (Context::Unknown, None) => false,
     };
     if remote {
         // Any node lays a remote-backed volume out from its home.
@@ -299,96 +292,78 @@ mod tests {
         }
     }
 
-    const NODE_HOMED: &[(&str, &str)] = &[("profile", "p"), ("volume", "v")];
-
-    #[test]
-    fn a_remote_backed_volume_attaches_to_any_node() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = layout(dir.path().into());
-        let held = Held {
-            layout: &layout,
-            node_id: "a",
-        };
-        let ctx = [
-            ("profile", "p"),
-            ("homeRemote", "origin"),
-            ("volumeId", "0b1c2d3e-0000-4000-8000-000000000000"),
-        ];
-        for node in ["a", "b"] {
-            assert_eq!(
-                code(publish(Some(held), &request("pv.home-origin", node, &[]))),
-                "ok"
-            );
-            assert_eq!(
-                code(publish(None, &request("pv.home-origin", node, &ctx))),
-                "ok"
-            );
-            // The controller fails closed: the mark with no context naming
-            // a volume is no volume, never attached to any node.
-            assert_eq!(
-                code(publish(None, &request("pv.home-origin", node, &[]))),
-                "not found"
-            );
-            // A context naming a node-homed volume (a static PV whose
-            // handle happens to hold the mark): its PV's node decides.
-            assert_eq!(
-                code(publish(
-                    None,
-                    &request("pv.home-origin", node, &[("profile", "p")])
-                )),
-                "ok"
-            );
+    /// A claim of `pv`'s identity: node-homed, or homed on `origin`.
+    fn claim(pv: &str, remote: bool) -> (String, Vec<(String, String)>) {
+        let mut parameters = HashMap::from([("profile".to_owned(), "p".to_owned())]);
+        if remote {
+            parameters.insert("homeRemote".into(), "origin".into());
         }
+        let params = VolumeParams::from_create(pv, &parameters, None).unwrap();
+        (params.handle(), params.to_context().into_iter().collect())
+    }
+
+    fn pairs(context: &[(String, String)]) -> Vec<(&str, &str)> {
+        context
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
     }
 
     #[test]
-    fn a_static_remote_backed_pv_attaches_to_any_node() {
-        // Its handle unmarked (no `.home-<remote>`), so only its volume
-        // context says it is remote-backed.
-        let ctx = [
-            ("profile", "p"),
-            ("homeRemote", "origin"),
-            ("volumeId", "0b1c2d3e-0000-4000-8000-000000000000"),
-        ];
+    fn a_remote_backed_volume_attaches_to_any_node() {
         let dir = tempfile::tempdir().unwrap();
         let layout = layout(dir.path().into());
         let on_a = Held {
             layout: &layout,
             node_id: "a",
         };
-        // The same handle without its context is no agentfs volume.
-        assert_eq!(code(publish(None, &request("pv", "b", &[]))), "not found");
+        let (handle, ctx) = claim("pvc-1", true);
+        let ctx = pairs(&ctx);
         for node in ["a", "b"] {
             // The controller Deployment, and a node plugin with no cache.
-            assert_eq!(code(publish(None, &request("pv", node, &ctx))), "ok");
-            assert_eq!(code(publish(Some(on_a), &request("pv", node, &ctx))), "ok");
+            assert_eq!(code(publish(None, &request(&handle, node, &ctx))), "ok");
+            assert_eq!(
+                code(publish(Some(on_a), &request(&handle, node, &ctx))),
+                "ok"
+            );
+            // The controller fails closed: no context naming a volume is no
+            // volume, never attached to any node.
+            assert_eq!(
+                code(publish(None, &request(&handle, node, &[]))),
+                "not found"
+            );
         }
         // A plugin holding its cache does not keep it on its own node: the
         // cache leaves, and the next node lays the volume out from its home.
-        std::fs::create_dir_all(layout.volume_dir("pv")).unwrap();
-        assert_eq!(code(publish(Some(on_a), &request("pv", "b", &ctx))), "ok");
-        // Known by `homeRemote` alone: a context NodePublish will refuse
-        // (no `volumeId`) is still attached, so the refusal names its cause.
-        let partial = [("profile", "p"), ("homeRemote", "origin")];
-        assert_eq!(code(publish(None, &request("pv", "b", &partial))), "ok");
+        std::fs::create_dir_all(layout.volume_dir(&handle)).unwrap();
+        assert_eq!(
+            code(publish(Some(on_a), &request(&handle, "b", &ctx))),
+            "ok"
+        );
+        // One parser: a record whose id is not the handle names no volume.
+        assert_eq!(code(publish(None, &request("pv", "b", &ctx))), "not found");
     }
 
     #[test]
     fn a_node_homed_volume_attaches_only_to_its_node() {
         let dir = tempfile::tempdir().unwrap();
         let layout = layout(dir.path().into());
-        std::fs::create_dir_all(layout.volume_dir("pv")).unwrap();
+        let (pv, ctx) = claim("pvc-1", false);
+        let node_homed = pairs(&ctx);
+        let pv = pv.as_str();
+        let node_homed = node_homed.as_slice();
+        std::fs::create_dir_all(layout.volume_dir(pv)).unwrap();
         let on_a = Held {
             layout: &layout,
             node_id: "a",
         };
         // The plugin that holds it: its own node only.
         assert_eq!(
-            code(publish(Some(on_a), &request("pv", "a", NODE_HOMED))),
+            code(publish(Some(on_a), &request(pv, "a", node_homed))),
             "ok"
         );
         assert_eq!(
-            code(publish(Some(on_a), &request("pv", "c", NODE_HOMED))),
+            code(publish(Some(on_a), &request(pv, "c", node_homed))),
             "not found"
         );
         // A plugin that does not hold it refuses itself.
@@ -399,19 +374,19 @@ mod tests {
             node_id: "b",
         };
         assert_eq!(
-            code(publish(Some(held_b), &request("pv", "b", NODE_HOMED))),
+            code(publish(Some(held_b), &request(pv, "b", node_homed))),
             "not found"
         );
         // ... and defers to the PV's node affinity for another node.
         assert_eq!(
-            code(publish(Some(held_b), &request("pv", "a", NODE_HOMED))),
+            code(publish(Some(held_b), &request(pv, "a", node_homed))),
             "ok"
         );
         // The controller Deployment holds nothing: the PV's node decides.
-        assert_eq!(code(publish(None, &request("pv", "a", NODE_HOMED))), "ok");
+        assert_eq!(code(publish(None, &request(pv, "a", node_homed))), "ok");
         // A fork claim's context.
         assert_eq!(
-            code(publish(None, &request("f", "a", &[("source", "pv")]))),
+            code(publish(None, &request("f", "a", &[("source", pv)]))),
             "ok"
         );
     }
@@ -434,7 +409,7 @@ mod tests {
                 "not found"
             );
             assert_eq!(
-                code(publish(h, &request("../x", "x", NODE_HOMED))),
+                code(publish(h, &request("../x", "x", &[("profile", "p")]))),
                 "not found"
             );
         }
@@ -442,16 +417,16 @@ mod tests {
 
     #[test]
     fn arguments_are_required() {
-        let mut r = request("pv.home-origin", "a", &[]);
+        let mut r = request("pv", "a", &[]);
         r.volume_id.clear();
         assert_eq!(code(publish(None, &r)), "invalid");
-        let mut r = request("pv.home-origin", "a", &[]);
+        let mut r = request("pv", "a", &[]);
         r.node_id.clear();
         assert_eq!(code(publish(None, &r)), "invalid");
-        let mut r = request("pv.home-origin", "a", &[]);
+        let mut r = request("pv", "a", &[]);
         r.volume_capability = None;
         assert_eq!(code(publish(None, &r)), "invalid");
-        let mut r = request("pv.home-origin", "a", &[]);
+        let mut r = request("pv", "a", &[]);
         r.volume_capability.as_mut().unwrap().access_mode = Some(AccessMode {
             mode: Mode::MultiNodeMultiWriter as i32,
         });

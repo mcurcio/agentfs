@@ -4,22 +4,26 @@
 //! server's claim and publishes what the nodes need, so nothing is made by
 //! Helm's `lookup` and a GitOps render stays stable:
 //!
-//! - the server's key ([`crate::server_admin::ServerRoot::key_or_make`]);
 //! - with the default certificate source, a certificate for the Service's
 //!   names and the operator's extra names, signed by a throwaway CA whose
 //!   key is never written: `tls/tls.crt`, `tls/tls.key` and `tls/ca.crt`,
 //!   made again when the names change; the CA is published in the
 //!   ConfigMap `agentfs-git-server-ca` (`ca.crt`), which the nodes mount;
-//! - this install's login, its install added when missing, in the Secret
-//!   `agentfs-git-server-install` (`username`, `password`), which
-//!   csi-provisioner hands to CreateVolume.
+//! - this install's login, random, its install added when missing, in the
+//!   Secret `agentfs-git-server-install` (`username`, `password`), which
+//!   csi-provisioner hands to CreateVolume and DeleteVolume. The server
+//!   keeps only its hash; the Secret's login is kept while the server holds
+//!   its hash, and made again when the Secret is lost
+//!   ([`Admin::setup_install_login`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::kube::Kube;
 use crate::server_admin::{Admin, AdminError, ServerRoot, write_atomic};
-use crate::server_home::{CA_CONFIGMAP, INSTALL_SECRET, InstallId};
+use agentfs_contracts::identity::InstallId;
+
+use crate::server_home::{CA_CONFIGMAP, INSTALL_SECRET, Login};
 
 /// Where the server's certificate comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -149,7 +153,6 @@ fn labels() -> BTreeMap<String, String> {
 /// [`SetupError`].
 pub async fn run(setup: &Setup, kube: &Kube) -> Result<(), SetupError> {
     setup.root.prepare()?;
-    setup.root.key_or_make()?;
     if setup.tls == TlsSource::Generated {
         let ca = certificate(&setup.root, &setup.names)?;
         kube.apply(
@@ -163,7 +166,16 @@ pub async fn run(setup: &Setup, kube: &Kube) -> Result<(), SetupError> {
         eprintln!("server-setup: the CA is in ConfigMap {CA_CONFIGMAP}");
     }
     let admin = Admin::open(setup.root.clone(), setup.git.clone())?;
-    let login = admin.setup_install_login(&setup.install)?;
+    let current = kube
+        .secret_data(&setup.namespace, INSTALL_SECRET)
+        .await?
+        .and_then(|data| {
+            Some(Login {
+                username: data.get("username")?.clone(),
+                password: data.get("password")?.clone(),
+            })
+        });
+    let login = admin.setup_install_login(&setup.install, current.as_ref())?;
     kube.apply(
         "secrets",
         &setup.namespace,

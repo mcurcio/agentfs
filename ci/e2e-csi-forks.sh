@@ -88,6 +88,7 @@ diagnose() {
   # leaf (a member's names its pieces) and pieces at its head (agentfs-l7g).
   local pv pod ref
   pv=$(ka get pvc source -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+  [ -z "$pv" ] || pv=$(kubectl get pv "$pv" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null)
   pod=$(kd get pod -l "$PLUGIN_LABEL" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
   if [ -n "$pv" ] && [ -n "$pod" ]; then
     dgit() { kd exec "$pod" -c agentfs-csi -- git --git-dir "$BASE/$pv/state/history.git" "$@"; }
@@ -133,7 +134,7 @@ in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }
 
 # git on the source's history, in the node plugin.
-hgit() { in_plugin git --git-dir "$BASE/$SOURCE_PV/state/history.git" "$@"; }
+hgit() { in_plugin git --git-dir "$BASE/$SOURCE_ID/state/history.git" "$@"; }
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
 # The message of the newest root commit that recorded <path>.
@@ -230,9 +231,12 @@ kubectl apply -k ci/k8s-csi/forks/apps
 ka wait --for=condition=Ready pod/writer --timeout=300s >/dev/null || fail "the writer never became Ready"
 SOURCE_PV=$(ka get pvc source -o jsonpath='{.spec.volumeName}')
 [ -n "$SOURCE_PV" ] || fail "the source claim is not bound"
+# The source volume's id, its CSI handle, names its directory and its host.
+SOURCE_ID=$(kubectl get pv "$SOURCE_PV" -o jsonpath='{.spec.csi.volumeHandle}')
+[ -n "$SOURCE_ID" ] || fail "the PV $SOURCE_PV has no handle"
 in_pod writer 'printf "from the source" > /data/shared.txt'
 until_ok 120 "the source's history has shared.txt" history_file_is shared.txt "from the source"
-until_ok 60 "the source's host logs its remote as mirrored" not_built_logged "$SOURCE_PV"
+until_ok 60 "the source's host logs its remote as mirrored" not_built_logged "$SOURCE_ID"
 kubectl apply -f "$HERE/k8s-csi/forks/fork.yaml"
 if ! ka wait --for=condition=Ready pod/fork --timeout=240s >/dev/null; then
   ka get events --field-selector involvedObject.name=fork-data -o wide || true

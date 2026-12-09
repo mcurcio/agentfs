@@ -213,7 +213,8 @@ pub struct InitArgs {
     /// The id a created volume is given, in place of a fresh random one;
     /// with `--home`, a prefix whose root names another id is refused, so a
     /// create retried with the same id adopts what the first made. Applies
-    /// only when the volume is created.
+    /// only when the volume is created. The CSI driver passes every claim's
+    /// id, its CSI handle, node-homed or remote-backed.
     #[arg(long, value_name = "UUID")]
     pub volume_id: Option<String>,
     #[command(flatten)]

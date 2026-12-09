@@ -228,9 +228,9 @@ fn identity_args(plugin: &PluginIdentity) -> [OsString; 6] {
     ]
 }
 
-/// `agentfs --state <base>/<h>/state init --volume <name> --include
-/// <profiles>/<p>.config --namespace .. --pod .. --node ..`, label
-/// `init <h>`.
+/// `agentfs --state <base>/<h>/state init --volume <name> --volume-id <id>
+/// --include <profiles>/<p>.config --namespace .. --pod .. --node ..`,
+/// label `init <h>`: every volume is created with its claim's id.
 pub fn init_spec(
     layout: &Layout,
     handle: &str,
@@ -242,7 +242,9 @@ pub fn init_spec(
         layout.state(handle).into_os_string(),
         os("init"),
         os("--volume"),
-        os(params.name.as_str()),
+        os(params.name().as_str()),
+        os("--volume-id"),
+        os(params.handle()),
         os("--include"),
         layout
             .profile_file(&params.profile, "config")
@@ -284,22 +286,10 @@ pub fn host_spec(
     }
 }
 
-/// The namespace of [`home_volume_uuid`]'s name-based ids.
-const HOME_ID_NAMESPACE: uuid::Uuid =
-    uuid::Uuid::from_u128(0xb38a_eb39_4619_4967_b88c_267b_b384_f02b);
-
-/// The volume id a remote-backed volume's create gives it: a name-based
-/// UUID (version 5) of its CSI volume id, so a CreateVolume retried on any
-/// node makes, and adopts, the same volume, and a prefix on the home made
-/// by another id is refused rather than adopted.
-pub fn home_volume_uuid(handle: &str) -> VolumeId {
-    VolumeId(uuid::Uuid::new_v5(&HOME_ID_NAMESPACE, handle.as_bytes()))
-}
-
 /// `init_spec` for a remote-backed volume (`homeRemote`): the same
-/// arguments and `--home <remote> --volume-id <id>` ([`home_volume_uuid`]),
-/// so `agentfs init` makes the volume on its home and prints `home created
-/// <id>` or `home adopted <id>`; the caller removes `<base>/<h>` after it.
+/// arguments (`--volume-id` the claim's id) and `--home <remote>`, so
+/// `agentfs init` makes the volume on its home and prints `home created
+/// <id>`; the caller removes `<base>/<h>` after it.
 ///
 /// `first`, on the chart's git server, is the volume's own settings
 /// (`crate::server_home::home_settings`), included before the profile so
@@ -319,12 +309,7 @@ pub fn home_init_spec(
         spec.args
             .splice(at..at, [os("--include"), first.as_os_str().to_os_string()]);
     }
-    spec.args.extend([
-        os("--home"),
-        os(home.as_str()),
-        os("--volume-id"),
-        os(home_volume_uuid(handle).0.hyphenated().to_string()),
-    ]);
+    spec.args.extend([os("--home"), os(home.as_str())]);
     spec
 }
 
@@ -409,21 +394,33 @@ mod tests {
         }
     }
 
+    /// A claim `pvc-1` of profile `example`, homed on `home`.
+    fn params(home: Option<&str>) -> VolumeParams {
+        let mut parameters = std::collections::HashMap::from([
+            ("profile".to_owned(), "example".to_owned()),
+            ("volumeName".to_owned(), "apps.data.{pvName}".to_owned()),
+        ]);
+        if let Some(home) = home {
+            parameters.insert("homeRemote".into(), home.into());
+        }
+        VolumeParams::from_create("pvc-1", &parameters, None).unwrap()
+    }
+
+    /// Every volume is created with its claim's id.
     #[test]
     fn init_arguments() {
-        let params = VolumeParams {
-            profile: "example".into(),
-            name: VolumeName::parse("apps.data.pvc-1").unwrap(),
-            home: None,
-        };
-        let spec = init_spec(&layout(), "pvc-1", &params, &plugin());
-        assert_eq!(spec.label, "init pvc-1");
+        let params = params(None);
+        let id = params.handle();
+        let spec = init_spec(&layout(), &id, &params, &plugin());
+        assert_eq!(spec.label, format!("init {id}"));
         assert!(!spec.control);
         assert!(spec.env.is_empty());
         assert_eq!(
             strings(&spec).join(" "),
-            "--state /b/pvc-1/state init --volume apps.data.pvc-1 --include /p/example.config \
-             --namespace agentfs-csi --pod agentfs-csi-node-x --node n1"
+            format!(
+                "--state /b/{id}/state init --volume apps.data.pvc-1 --volume-id {id} --include \
+                 /p/example.config --namespace agentfs-csi --pod agentfs-csi-node-x --node n1"
+            )
         );
     }
 
@@ -446,22 +443,15 @@ mod tests {
     #[test]
     fn home_arguments() {
         let name = VolumeName::parse("apps.data.pvc-1").unwrap();
-        let params = VolumeParams {
-            profile: "example".into(),
-            name: name.clone(),
-            home: None,
-        };
+        let params = params(Some("server"));
         let home = RemoteName::parse("server").unwrap();
         let init = home_init_spec(&layout(), "pvc-1", &params, &home, &plugin(), None);
-        let id = home_volume_uuid("pvc-1");
-        assert!(strings(&init).join(" ").ends_with(&format!(
-            "--node n1 --home server --volume-id {}",
-            id.0.hyphenated()
-        )));
-        // The same request names the same id; another, another.
-        assert_eq!(home_volume_uuid("pvc-1"), id);
-        assert_ne!(home_volume_uuid("pvc-2"), id);
-        assert_eq!(id.0.get_version_num(), 5);
+        let args = strings(&init).join(" ");
+        assert!(args.ends_with("--node n1 --home server"), "{args}");
+        assert!(
+            args.contains(&format!("--volume-id {}", params.handle())),
+            "{args}"
+        );
         let mut host = HomeHost {
             home,
             id: VolumeId(uuid::Uuid::from_u128(1)),

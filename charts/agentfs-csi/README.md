@@ -62,7 +62,7 @@ Kubernetes: `>=1.30.0-0`
 | server.image.pullPolicy | string | `""` | The pull policy; empty leaves the Kubernetes default. |
 | server.image.repository | string | `"ghcr.io/mcurcio/agentfs-git-server"` | The server's image (examples/docker/git-server). |
 | server.image.tag | string | `""` | Empty: the chart's appVersion. |
-| server.install | string | `"local"` | This install's name on the server: its install login's username, a DNS label unique on the server. Every repository of this install is `<install>/<volume>.git`. |
+| server.install | string | `"local"` | This install's name on the server: its install login's username, a DNS label unique on the server. Every repository of this install is `<install>/<id>.git`. |
 | server.networkPolicy.enabled | bool | `true` | A NetworkPolicy admitting traffic to the server's pod only from this chart's node plugin pods (the only ones that reach it), on its HTTPS port. It holds only on a CNI that enforces NetworkPolicy. |
 | server.networkPolicy.extraPeers | list | `[]` | More peers admitted to the server's HTTPS port, each a NetworkPolicyPeer (`ipBlock`, `namespaceSelector`, `podSelector`): the nodes or pods of another cluster or install that reach this server. |
 | server.nodeSelector | object | `{}` | The server's node selector. |

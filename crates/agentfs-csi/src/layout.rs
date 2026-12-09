@@ -3,7 +3,7 @@
 //! ```text
 //! <base>/                         --base-path: a directory on this node's own
 //!                                 disk, never a network filesystem
-//!   <handle>/                     a claim's volume directory (the PV name), 0700
+//!   <handle>/                     a claim's volume directory (its id; a fork claim's PV name), 0700
 //!     state/                      the tree state area (history in state/history.git)
 //!     csi.json                    the claim record (CreateVolume, or a static
 //!                                 PV over a kept volume; a remote-backed

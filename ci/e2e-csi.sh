@@ -12,15 +12,15 @@
 #       policy Retain, and the provisioner policy refuses that account
 #       another driver's PV, this driver's without a token naming the
 #       PV's node, and, with a token bound to the node plugin's pod, a PV
-#       that claims to be remote-backed without a handle <pv>.home-<remote>
-#       and a volumeId (every claim below is provisioned and deleted
-#       through it, with the real token);
+#       that claims to be remote-backed without an identity whose home is
+#       a remote and whose id is its handle (every claim below is
+#       provisioned and deleted through it, with the real token);
 #   (d) one restricted writer (uid 10000, primary group 3000, fsGroup 3001)
 #       on a RWO claim, its PV pinned to the node by the driver's topology;
 #       one `agentfs host` runs the volume, and the writer's /data is a view
 #       of it (source agentfs:<volume>) at the kubelet's target;
 #   (e) the writer's files, created through its fsGroup, are in the
-#       volume's history (`<base>/<pv>/state/history.git`, ref root), with
+#       volume's history (`<base>/<id>/state/history.git`, ref root), with
 #       Agentfs-Pod and Agentfs-Namespace trailers naming the pod;
 #   (f) the profile's remote (HTTP with credentials) is mirrored: logged
 #       `(alarms)` at the host's boot, and the runner's git server gets the
@@ -139,7 +139,7 @@ in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
 plugin_log() { kd logs "$(plugin_pod)" -c agentfs-csi; }
 
 # git on the volume's history, in the node plugin.
-hgit() { in_plugin git --git-dir "$BASE/$PV/state/history.git" "$@"; }
+hgit() { in_plugin git --git-dir "$BASE/$HANDLE/state/history.git" "$@"; }
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
 
@@ -216,7 +216,7 @@ node_kill() { # pattern
 }
 
 # The volume's host: `agentfs --state <base>/<pv>/state host ...`.
-host_pattern() { echo "*--state $BASE/$PV/state host *"; }
+host_pattern() { echo "*--state $BASE/$HANDLE/state host *"; }
 host_pids() { node_procs "$(host_pattern)" | cut -d' ' -f1; }
 # Waits until exactly one host of the volume runs, other than pid <old>;
 # sets HOST_PID.
@@ -237,7 +237,7 @@ wait_host() { # [old-pid] [seconds]
 # How many times the plugin's log has the host's line for the profile's
 # mirrored remote: once per boot of the host under this plugin.
 not_built_lines() {
-  plugin_log | grep -cF "[host $PV] not built: remote.origin.url (alarms): " || true
+  plugin_log | grep -cF "[host $HANDLE] not built: remote.origin.url (alarms): " || true
 }
 
 # The node's mounts whose source is the volume's view (agentfs:<volume>).
@@ -413,10 +413,11 @@ assert_contains "$denied" "agentfs-provisioner" "another driver's PV is denied t
 assert_contains "$denied" "PVs of the agentfs driver" "named as another driver's"
 out=$(pv_as_node "$DRIVER") && fail "a PV created with a token naming no node was admitted: $out"
 assert_contains "$out" "pinned to its own node" "this driver's PV needs a token bound to a pod on its node"
-# A remote-backed PV pins no node, so the policy checks that it is one: a
-# handle <pv>.home-<homeRemote> and a volumeId. As the node plugin's
-# account with a token bound to its pod (one that names the node), a
-# server-side dry run.
+# A remote-backed PV pins no node, so the policy checks that it is one: an
+# identity (agentfs_contracts::identity's one JSON form) whose home is a
+# remote or the git server and whose id is the handle. As the node
+# plugin's account with a token bound to its pod (one that names the
+# node), a server-side dry run.
 PLUGIN_POD=$(plugin_pod)
 NODE_TOKEN=$(kd create token agentfs-csi-node --duration 10m --bound-object-kind Pod \
   --bound-object-name "$PLUGIN_POD" --bound-object-uid "$(kd get pod "$PLUGIN_POD" -o jsonpath='{.metadata.uid}')")
@@ -436,13 +437,13 @@ contexts:
   context: { cluster: c, user: u }
 current-context: c
 ' >"$NODE_KUBECONFIG"
-remote_pv_as_node() { # handle homeRemote volumeId [affinity key, which must be "true"]
+remote_pv_as_node() { # handle identity [affinity key, which must be "true"]
   local affinity=
-  [ -z "${4:-}" ] || affinity="  nodeAffinity:
+  [ -z "${3:-}" ] || affinity="  nodeAffinity:
     required:
       nodeSelectorTerms:
         - matchExpressions:
-            - { key: $4, operator: In, values: [\"true\"] }"
+            - { key: $3, operator: In, values: [\"true\"] }"
   kubectl --kubeconfig "$NODE_KUBECONFIG" --token "$NODE_TOKEN" create --dry-run=server -f - 2>&1 <<EOF
 apiVersion: v1
 kind: PersistentVolume
@@ -457,23 +458,29 @@ $affinity
   csi:
     driver: $DRIVER
     volumeHandle: "$1"
-    volumeAttributes: { homeRemote: "$2", volumeId: "$3" }
+    volumeAttributes:
+      profile: ci
+      identity: '$2'
 EOF
 }
+identity() { # id home-json
+  printf '{"version":1,"volume":{"name":"ci.remote.pv-x","id":"%s"},"home":%s,"serverMirror":null}' "$1" "$2"
+}
 ID=0123abcd-0000-4000-8000-000000000001
-out=$(remote_pv_as_node "pv-x.home-server" server "$ID") ||
+OTHER=0123abcd-0000-4000-8000-000000000002
+ORIGIN='{"kind":"remote","remote":"origin"}'
+out=$(remote_pv_as_node "$ID" "$(identity "$ID" "$ORIGIN")") ||
   fail "a remote-backed PV was denied to the node plugin's token: $out"
-pass "a remote-backed PV (pv-x.home-server, a volumeId) is admitted with the node plugin's token"
-out=$(remote_pv_as_node "pv-x.home-server" server "$ID" "$PLUGIN_TOPOLOGY") ||
+pass "a remote-backed PV (its identity's id the handle) is admitted with the node plugin's token"
+out=$(remote_pv_as_node "$ID" "$(identity "$ID" "$ORIGIN")" "$PLUGIN_TOPOLOGY") ||
   fail "a remote-backed PV that selects $PLUGIN_TOPOLOGY was denied: $out"
 pass "a remote-backed PV that selects $PLUGIN_TOPOLOGY is admitted"
-for bad in "pv-x|server|$ID|a node-homed handle" \
-  "pv-x.home-other|server|$ID|another remote's handle" \
-  ".home-server|server|$ID|a handle with no PV name" \
-  "pv-x.home-server|server|not-a-uuid|a volumeId that is no UUID" \
-  "pv-x.home-server||$ID|an empty homeRemote"; do
-  IFS='|' read -r handle remote id what <<<"$bad"
-  out=$(remote_pv_as_node "$handle" "$remote" "$id") &&
+for bad in "$ID|$(identity "$ID" '{"kind":"node"}')|a node-homed identity" \
+  "$ID|$(identity "$OTHER" "$ORIGIN")|an identity of another id" \
+  "pv-x|$(identity pv-x "$ORIGIN")|a handle that is no UUID" \
+  "$ID|$(identity "$ID" "$ORIGIN" | sed 's/"version":1/"version":2/')|an identity of another version"; do
+  IFS='|' read -r handle claim what <<<"$bad"
+  out=$(remote_pv_as_node "$handle" "$claim") &&
     fail "$what was admitted as a remote-backed PV: $out"
   assert_contains "$out" "agentfs-provisioner" "$what is denied as a remote-backed PV"
 done
@@ -486,6 +493,9 @@ ka wait --for=condition=Ready pod/writer --timeout=300s >/dev/null ||
 pass "the writer is Ready (admitted under restricted)"
 PV=$(ka get pvc shared -o jsonpath='{.spec.volumeName}')
 [ -n "$PV" ] || fail "the claim is not bound"
+# The volume's id, its CSI handle, names its directory.
+HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
+[ -n "$HANDLE" ] || fail "the PV $PV has no handle"
 WRITER_UID=$(ka get pod writer -o jsonpath='{.metadata.uid}')
 assert_eq "$TOPOLOGY $NODE_NAME" \
   "$(kubectl get pv "$PV" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].key} {.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')" \
@@ -493,15 +503,15 @@ assert_eq "$TOPOLOGY $NODE_NAME" \
 assert_eq "true $NODE_NAME" \
   "$(kubectl get volumeattachment -o jsonpath="{range .items[?(@.spec.source.persistentVolumeName==\"$PV\")]}{.status.attached} {.spec.nodeName}{end}")" \
   "the volume is attached to its node (a VolumeAttachment, the attach step)"
-created=$(plugin_log | grep -F "created volume $PV on node $NODE_NAME (agentfs volume " || true)
-[ -n "$created" ] || fail "the plugin never logged: created volume $PV on node $NODE_NAME"
+created=$(plugin_log | grep -F "created volume $HANDLE for claim $PV on node $NODE_NAME (agentfs volume " || true)
+[ -n "$created" ] || fail "the plugin never logged: created volume $HANDLE for claim $PV on node $NODE_NAME"
 VOLUME=$(sed -n 's/.*(agentfs volume \([^,]*\), profile ci).*/\1/p' <<<"$created" | sed -n 1p)
 [ -n "$VOLUME" ] || fail "no agentfs volume or profile ci in: $created"
 pass "created volume $PV (agentfs volume $VOLUME, profile ci)"
 echo "volume $PV ($VOLUME), writer $WRITER_UID"
-docker exec "$NODE" test -f "$BASE/$PV/csi.json" || fail "no $BASE/$PV/csi.json on the node"
-docker exec "$NODE" test -d "$BASE/$PV/state/history.git" || fail "no $BASE/$PV/state/history.git on the node"
-pass "the volume is at $BASE/$PV (csi.json, state/history.git)"
+docker exec "$NODE" test -f "$BASE/$HANDLE/csi.json" || fail "no $BASE/$HANDLE/csi.json on the node"
+docker exec "$NODE" test -d "$BASE/$HANDLE/state/history.git" || fail "no $BASE/$HANDLE/state/history.git on the node"
+pass "the volume is at $BASE/$HANDLE (csi.json, state/history.git)"
 wait_host
 assert_contains "$(node_procs "$(host_pattern)")" "host --launcher csi --volume $VOLUME" \
   "the host runs under launcher csi, guarded by the volume's name"
@@ -541,7 +551,7 @@ PREFIX_ROOT=refs/agentfs/$VOLUME/v0/root
 # volume's root commit.
 deadline=$((SECONDS + 120))
 until want=$(hgit rev-parse root) && [ "$(git --git-dir "$REMOTE" rev-parse --verify --quiet "$PREFIX_ROOT" 2>/dev/null)" = "$want" ]; do
-  [ $SECONDS -lt $deadline ] || fail "the runner's git server never held $PREFIX_ROOT at $(hgit rev-parse root): $(git ls-remote "$REMOTE"); $(plugin_log | grep -F "[host $PV] tree Push" || true)"
+  [ $SECONDS -lt $deadline ] || fail "the runner's git server never held $PREFIX_ROOT at $(hgit rev-parse root): $(git ls-remote "$REMOTE"); $(plugin_log | grep -F "[host $HANDLE] tree Push" || true)"
   sleep 1
 done
 pass "the runner's git server holds $PREFIX_ROOT at the volume's root"
@@ -635,14 +645,14 @@ while kubectl get pv "$PV" >/dev/null 2>&1; do
   sleep 1
 done
 pass "DeleteVolume succeeded: the PV $PV is gone"
-docker exec "$NODE" test -f "$BASE/$PV/csi.retained.json" ||
-  fail "$BASE/$PV/csi.retained.json is missing: the volume was not kept"
-if docker exec "$NODE" test -e "$BASE/$PV/csi.json"; then
-  fail "$BASE/$PV/csi.json is still there: the volume is not marked kept"
+docker exec "$NODE" test -f "$BASE/$HANDLE/csi.retained.json" ||
+  fail "$BASE/$HANDLE/csi.retained.json is missing: the volume was not kept"
+if docker exec "$NODE" test -e "$BASE/$HANDLE/csi.json"; then
+  fail "$BASE/$HANDLE/csi.json is still there: the volume is not marked kept"
 fi
-pass "the volume's directory is kept ($BASE/$PV/csi.retained.json)"
+pass "the volume's directory is kept ($BASE/$HANDLE/csi.retained.json)"
 assert_eq final "$(hgit show "$(file_rev final.txt)")" "the kept history has the final write"
-assert_contains "$(plugin_log)" "kept volume $PV at " "the plugin logged the kept volume"
+assert_contains "$(plugin_log)" "kept volume $HANDLE at " "the plugin logged the kept volume"
 assert_eq "$(hgit rev-parse root)" "$(git --git-dir "$REMOTE" rev-parse "$PREFIX_ROOT")" \
   "the runner's git server's prefix root is the kept history's last root commit"
 

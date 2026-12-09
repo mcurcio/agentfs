@@ -52,6 +52,23 @@ pub enum VolumeHome {
     /// A remote-backed volume: its home is this remote of the volume's
     /// operator settings, and a node holds only a cache of it.
     Remote(RemoteName),
+    /// A remote-backed volume whose home is its repository on the chart's
+    /// git server, reached as the remote
+    /// [`crate::identity::SERVER_REMOTE`] of its own settings.
+    Server(crate::identity::ServerRepo),
+}
+
+impl VolumeHome {
+    /// The remote of the volume's settings its history lives on: none for a
+    /// node-homed volume, [`crate::identity::SERVER_REMOTE`] on the chart's
+    /// git server.
+    pub fn remote(&self) -> Option<RemoteName> {
+        match self {
+            Self::Node => None,
+            Self::Remote(remote) => Some(remote.clone()),
+            Self::Server(_) => RemoteName::parse(crate::identity::SERVER_REMOTE).ok(),
+        }
+    }
 }
 
 /// What a launcher asks for, built from its configuration.

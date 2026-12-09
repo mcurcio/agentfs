@@ -22,6 +22,7 @@ use clap::Parser;
 
 use agentfs_contracts::units::duration_arg;
 
+use agentfs_contracts::identity::InstallId;
 use agentfs_csi::controller::ControllerService;
 use agentfs_csi::identity::IdentityService;
 use agentfs_csi::launcher::{AgentfsLauncher, PluginIdentity};
@@ -30,7 +31,7 @@ use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
 use agentfs_csi::server;
 use agentfs_csi::server_admin::{Admin, ServerRoot};
-use agentfs_csi::server_home::{InstallId, ServerConfig, ServerRepository};
+use agentfs_csi::server_home::ServerConfig;
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor};
 
 /// The agentfs CSI driver.
@@ -88,8 +89,8 @@ struct Cli {
 /// The chart's git server's commands, run in its pod.
 #[derive(Debug, clap::Subcommand)]
 enum Command {
-    /// The server's setup, its pod's init step: the key, the default
-    /// certificate and its CA's ConfigMap, and this install's login Secret.
+    /// The server's setup, its pod's init step: the default certificate and
+    /// its CA's ConfigMap, and this install's login Secret.
     ServerSetup(SetupArgs),
     /// The server's admin service (`serve`), and the operator's commands
     /// on its repositories and logins.
@@ -138,20 +139,9 @@ enum AdminCommand {
         #[arg(long, default_value = "/run/git-server/admin/admin.sock")]
         socket: PathBuf,
     },
-    /// The repositories of an install, whose volume names start with
-    /// PREFIX: each one's volume id, generation and whether it holds refs.
-    List {
-        install: String,
-        #[arg(default_value = "")]
-        prefix: String,
-    },
-    /// A repository's login (`<install>/<volume>`), its login file written
-    /// again; with --rotate, a new one, the old one refused at once.
-    Login {
-        repository: String,
-        #[arg(long)]
-        rotate: bool,
-    },
+    /// The repositories of an install: each one's path, volume, role and
+    /// login users.
+    List { install: String },
     /// The installs: `install add <name>` adds one and prints its login;
     /// `install rotate <name>` prints a new one, the old one refused.
     #[command(subcommand)]
@@ -331,25 +321,17 @@ async fn server_admin(args: AdminArgs) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())
         }
-        AdminCommand::List { install, prefix } => {
+        AdminCommand::List { install } => {
             let install = InstallId::parse(&install).map_err(|e| e.to_string())?;
-            for listed in admin.list(&install, &prefix).map_err(|e| e.to_string())? {
+            for listed in admin.list(&install).map_err(|e| e.to_string())? {
                 println!(
-                    "{}\tvolumeId={}\tgeneration={}\t{}",
-                    listed.repo,
-                    listed.volume_id.as_deref().unwrap_or("?"),
-                    listed.generation,
-                    if listed.born { "born" } else { "unborn" }
+                    "{}\tvolume={}\trole={}\tlogins={}",
+                    listed.path,
+                    listed.volume.as_deref().unwrap_or("?"),
+                    listed.role.as_deref().unwrap_or("?"),
+                    listed.users.join(",")
                 );
             }
-            Ok(())
-        }
-        AdminCommand::Login { repository, rotate } => {
-            let repo = ServerRepository::from_username(&repository).map_err(|e| e.to_string())?;
-            let login = admin
-                .login(&repo, rotate, "server-admin")
-                .map_err(|e| e.to_string())?;
-            print!("{}", login.credentials_file());
             Ok(())
         }
         AdminCommand::Install(command) => {
