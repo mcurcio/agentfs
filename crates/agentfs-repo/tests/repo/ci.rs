@@ -1255,6 +1255,77 @@ fn hand_read_formats_are_found() {
     assert!(format_problems(FORMAT_HOMES[0], "b\"Agentfs-Format: envelope-2\"").is_empty());
 }
 
+/// Why `text`, the CI file `name`, creates or removes a device-mapper device
+/// by hand. `ci/lib.sh`'s `dm_create` and `dm_remove` are the one home: they
+/// wait for udev, retry a busy remove and name a busy device's holders,
+/// where a bare `dmsetup remove ... || true` left a snapshot behind and the
+/// next checkpoint's create of its name failed (phase-1 run 48319663547).
+fn device_mapper_problems(name: &str, text: &str) -> Vec<String> {
+    if name == "lib.sh" {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let code = line.trim_start();
+            if code.starts_with('#') {
+                return false;
+            }
+            let words: Vec<&str> = code
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .filter(|w| !w.is_empty())
+                .collect();
+            words.iter().position(|w| *w == "dmsetup").is_some_and(|at| {
+                words[at + 1..]
+                    .iter()
+                    .any(|w| matches!(*w, "create" | "remove" | "remove_all"))
+            })
+        })
+        .map(|(n, _)| {
+            format!(
+                "ci/{name}:{}: a device-mapper device made or removed by hand; use dm_create or dm_remove (ci/lib.sh)",
+                n + 1
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn ci_device_mapper_goes_through_lib() {
+    let mut files = Vec::new();
+    files_under(&root().join("ci"), &mut files);
+    let mut problems = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        problems.extend(device_mapper_problems(&name, &text));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn hand_made_device_mapper_devices_are_found() {
+    for bad in [
+        "dmsetup create \"$ck\" --table \"$t\" || fail x",
+        "  dmsetup remove \"$ck\" 2>/dev/null || true",
+        "dmsetup --retry remove x",
+        "subprocess.run(['dmsetup', 'remove', dev], check=True)",
+    ] {
+        assert!(!device_mapper_problems("x.sh", bad).is_empty(), "{bad}");
+    }
+    for good in [
+        "dm_create \"$lw\" \"0 8 log-writes $a $b\"",
+        "dm_remove \"$ck\" || true",
+        "dmsetup message \"$lw\" 0 mark mkfs",
+        "# dmsetup remove is never called by hand",
+    ] {
+        assert!(device_mapper_problems("x.sh", good).is_empty(), "{good}");
+    }
+    assert!(device_mapper_problems("lib.sh", "dmsetup remove --retry \"$1\"").is_empty());
+}
+
 /// The git server image's directory: its pre-receive hook is the `agentfs`
 /// binary of the agentfs image its build argument `AGENTFS_IMAGE` names.
 const GIT_SERVER: &str = "examples/docker/git-server";

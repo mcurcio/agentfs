@@ -696,6 +696,13 @@ evidence. CI scripts judge the build:
   fallback; Docker Hub's mirror for
   images; and the Python packages of chart-testing. The next refusal
   among them extends this pattern to its host.
+- **Device-mapper devices go through `ci/lib.sh`.** `dm_create` and
+  `dm_remove` wait for udev's event queue (`udevadm settle`), remove with
+  `dmsetup remove --retry`, and on failure print who holds the device and
+  return non-zero. A remove of an open device fails, and the name it
+  leaves makes the next create of it fail, so a teardown that fails fails
+  its own step. A test (`ci_device_mapper_goes_through_lib`) refuses a
+  bare `dmsetup create` or `dmsetup remove` elsewhere in `ci/`.
 - **The image is published after the kind jobs pass.** The `image`
   workflow publishes to `ghcr.io/mcurcio/agentfs` as the commit sha and
   `latest`, only from main and only after both kind end-to-end jobs

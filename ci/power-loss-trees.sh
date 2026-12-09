@@ -47,8 +47,8 @@ cleanup() {
   for m in "$work/main" "$work/sandbox"; do fusermount3 -uz "$m" 2>/dev/null || true; done
   mountpoint -q "$work/check" && umount "$work/check" || true
   mountpoint -q "$work/mnt" && umount "$work/mnt" || true
-  dmsetup remove "$ck" 2>/dev/null || true
-  dmsetup remove "$lw" 2>/dev/null || true
+  dm_remove "$ck" || true
+  dm_remove "$lw" || true
   for dev in "${devices[@]}"; do losetup -d "$dev" 2>/dev/null || true; done
   # Only publish diagnostic files; disk images and mounted state stay private.
   for file in "$work"/*.log "$work"/*.tsv "$work"/external-receipts "$work"/ops "$work"/marks "$work"/count; do
@@ -62,7 +62,7 @@ loop "$work/data.img" 512M; data=$dev
 loop "$work/log.img" 4G; log=$dev
 loop "$work/replay.img" 512M; replay=$dev
 loop "$work/cow.img" 512M; cow=$dev
-dmsetup create "$lw" --table "0 $(blockdev --getsz "$data") log-writes $data $log" || notrun "dm-log-writes device unavailable"
+dm_create "$lw" "0 $(blockdev --getsz "$data") log-writes $data $log" || notrun "dm-log-writes device unavailable"
 case "$fs" in ext4) mkfs.ext4 -q -F "/dev/mapper/$lw" ;; xfs) mkfs.xfs -q -f "/dev/mapper/$lw" ;; esac
 dmsetup message "$lw" 0 mark mkfs
 mount "/dev/mapper/$lw" "$work/mnt" || notrun "cannot mount $fs test filesystem"
@@ -395,7 +395,7 @@ fusermount3 -u "$work/main"
 wait "$pid"; pid=
 fi
 umount "$work/mnt"
-dmsetup remove "$lw"
+dm_remove "$lw"
 export REPLAY_DEV=$replay COW_DEV=$cow CHECK_MNT=$work/check CHECK_DM=$ck CHECK_COUNT=$work/count
 export FS=$fs AGENTFS_BIN RESULTS=$results EXTERNAL_RECEIPTS=$work/external-receipts OPS=$work/ops
 export FORK LEG=$leg
