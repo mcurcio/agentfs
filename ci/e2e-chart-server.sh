@@ -33,7 +33,8 @@
 #   h. a deleted claim: DeleteVolume revokes its logins (refused at once)
 #      and keeps its repository and Secret, and the plugin's eviction
 #      watch removes the volume's settled cache; ensure with the Secret's
-#      hashes gives them back, and a static PV of the same identity
+#      hashes gives them back, a commit (/admin/v1/commit through nginx)
+#      keeps the install login from adding another, and a static PV of the same identity
 #      attaches the kept volume to a new claim whose pod reads the write;
 #   i. a new default certificate is published and a new claim is made
 #      with it; ref locks planted in a repository are gone after the
@@ -193,6 +194,15 @@ ensure() { # login install path volume volumeId [logins-json]
     --data "{\"install\":\"$2\",\"path\":\"$3\",\"role\":\"home\",\"volume\":\"$4\",\"volumeId\":\"$5\",\"logins\":${6:-[]}}" \
     "https://$HOST:$PORT/admin/v1/ensure")
   echo "$status $(cat "$WORK/ensure.json")"
+}
+# POST /admin/v1/commit with <login>: prints `<status> <body>`.
+commit() { # login install path logins-json
+  local status
+  status=$(curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -u "$1" \
+    -o "$WORK/commit.json" -w '%{http_code}' -H 'content-type: application/json' \
+    --data "{\"install\":\"$2\",\"path\":\"$3\",\"logins\":$4}" \
+    "https://$HOST:$PORT/admin/v1/commit")
+  echo "$status $(cat "$WORK/commit.json")"
 }
 port_forward() {
   [ -z "$PF" ] || kill "$PF" 2>/dev/null || true
@@ -493,6 +503,10 @@ said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1" "$(logins_
 assert_eq 200 "${said%% *}" "ensure with the kept Secret's hashes gives its logins back"
 [ -n "$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")" ] || fail "the given-back login does not read the repository"
 pass "the given-back login reads the repository"
+said=$(commit "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$(logins_json "$LOGIN1" "$PRODUCER1")")
+assert_eq 200 "${said%% *}" "commit of the given-back logins answers 200"
+said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1" "$(logins_json "$ID1-writer.9:another-password")")
+assert_eq 409 "${said%% *}" "and the install login adds no login beside committed ones"
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolume

@@ -25,12 +25,14 @@
 //!   unreachable home, or one that does not advertise `atomic`, is
 //!   `FAILED_PRECONDITION`.
 //! - On the chart's git server ([`create_on_server`]) the volume's two
-//!   logins are random, and its Secret `agentfs-home-<pv>` is the create's
-//!   last write, its commit record: a create whose Secret a dry-run create
-//!   finds has finished, and touches nothing. Otherwise new logins are
-//!   made, any the server holds for the repository are revoked, the
-//!   server's admin is given the new hashes (`ensure`), the volume is made
-//!   with the writer's, and the Secret is created. No Secret is ever read.
+//!   logins are random, and the server is the one record of which logins
+//!   its Secret `agentfs-home-<pv>` may name: until a create commits, the
+//!   server's admin only adds each attempt's hashes (`ensure`, a generation
+//!   of its own), so whichever create's Secret the API makes, the server
+//!   holds its logins; that create then commits them (`commit`), removing
+//!   every other attempt's. A create whose Secret a dry-run create finds,
+//!   or whose Secret another create made first, has finished: it seals
+//!   what the server holds and makes nothing. No Secret is ever read.
 //! - A fork class whose source is a remote-backed volume is refused
 //!   ([`FORK_OF_REMOTE`]): by the source's claim record on this node; a
 //!   source no record on this node names is refused naming both causes.
@@ -64,7 +66,7 @@ use std::sync::Arc;
 
 use agentfs_contracts::host::TreeRef;
 use agentfs_contracts::identity::{
-    ClaimIdentity, InstallId, SERVER_REMOTE, ServerPath, ServerRepo,
+    ClaimIdentity, InstallId, LoginUser, SERVER_REMOTE, ServerPath, ServerRepo,
 };
 use agentfs_contracts::name::ForkKey;
 use agentfs_contracts::ports::{Found, StateArea as _};
@@ -93,8 +95,9 @@ use crate::layout::{Layout, validate_handle};
 use crate::params::{ForkClass, ParamError, VolumeParams, is_fork_class, is_server_class};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
 use crate::server_home::{
-    AdminClient, EnsureRequest, EnsureResult, Login, REPOSITORY_ANNOTATION, RevokeRequest,
-    RevokeResult, ServerConfig, Unreached, VolumeLogins, secret_name,
+    AdminClient, CommitRequest, CommitResult, EnsureLogin, EnsureRequest, EnsureResult, Login,
+    REPOSITORY_ANNOTATION, RevokeRequest, RevokeResult, ServerConfig, Unreached, VolumeLogins,
+    secret_name,
 };
 use crate::supervisor::{StartGuard, Supervisor};
 use crate::volume;
@@ -230,7 +233,7 @@ pub const NO_CLAIM_RECORD: &str = "no claim record on this node; nothing removed
     remote-backed volume stays on its home, under its prefix)";
 
 /// What CreateVolume and DeleteVolume do on the chart's git server, as
-/// ports: the volume's start lock, the admin's two requests, the volume's
+/// ports: the volume's start lock, the admin's three requests, the volume's
 /// Secret (probed and created, never read), and `agentfs init --home` with
 /// the volume's writer login ([`create_on_server`]).
 #[tonic::async_trait]
@@ -245,6 +248,11 @@ pub trait ServerOps: Send + Sync {
         install: &Login,
         request: &EnsureRequest,
     ) -> Result<EnsureResult, Unreached>;
+    async fn commit(
+        &self,
+        install: &Login,
+        request: &CommitRequest,
+    ) -> Result<CommitResult, Unreached>;
     async fn revoke(
         &self,
         install: &Login,
@@ -278,17 +286,23 @@ fn server_repos(identity: &ClaimIdentity) -> Vec<&ServerRepo> {
 
 /// CreateVolume on the chart's git server, for a claim homed or mirrored
 /// there, under the volume's start lock from first call to last. The
-/// Secret `agentfs-home-<pv>` is the create's commit record, its last
+/// server is the one record of which logins the volume's Secret
+/// `agentfs-home-<pv>` may name, and the Secret is the create's last
 /// write: one a dry-run create finds is a finished create, answered OK
-/// with nothing touched. Otherwise new logins are generated; each of the
-/// volume's repositories has the logins the server holds revoked (a failed
-/// attempt's), then is ensured with the new logins' hashes; a server-homed
-/// claim's volume is made on its home with the writer login; then the
-/// Secret is created. Another volume's repository, another hash held for a
-/// login (`LoginMismatch`), a refused install login or a refused request
-/// is `FAILED_PRECONDITION`; no answer is `UNAVAILABLE`, and
-/// csi-provisioner retries, with new logins. A Secret made by another
-/// create meanwhile is `INTERNAL`.
+/// once the server's logins are sealed ([`seal`]). Otherwise new logins are
+/// generated, of generation 1, and each of the volume's repositories is
+/// ensured with their hashes, which the server adds beside any it holds
+/// (another attempt's); a generation the server holds for another login
+/// (`LoginMismatch`) is passed over for the next, with new logins. A
+/// server-homed claim's volume is made on its home with the writer login;
+/// then the Secret is created, and the server commits its logins,
+/// removing every other attempt's. A Secret another create made first is
+/// that create's, whose logins the server holds: this create seals and
+/// answers OK. Logins the server holds committed when this create's are not
+/// among them (`Committed`) are another create's finished one: OK when its
+/// Secret exists. Another volume's repository, a refused install login or a
+/// refused request is `FAILED_PRECONDITION`; no answer is `UNAVAILABLE`,
+/// and csi-provisioner retries, with new logins.
 ///
 /// # Errors
 ///
@@ -309,25 +323,100 @@ pub async fn create_on_server<O: ServerOps>(
     }
     let start = ops.hold_start().await;
     if ops.secret_exists(pv).await? {
-        return Ok(());
+        return seal(ops, install, &repos).await;
     }
-    let logins = VolumeLogins::generate(id).map_err(Error::Internal)?;
-    let hashes = logins.hashes().map_err(|e| {
-        Error::Internal(format!(
-            "the logins made for volume {}: {e}",
-            id.0.hyphenated()
-        ))
-    })?;
+    let mut generation = 1;
+    let logins = loop {
+        let logins = VolumeLogins::generate_at(id, generation).map_err(Error::Internal)?;
+        let hashes = logins.hashes().map_err(|e| {
+            Error::Internal(format!(
+                "the logins made for volume {}: {e}",
+                id.0.hyphenated()
+            ))
+        })?;
+        match ensure_repos(ops, install, identity, &repos, &hashes).await? {
+            Ensured::Held => break logins,
+            Ensured::Taken { user } => {
+                let taken = LoginUser::parse(&user).map_err(|e| {
+                    Error::Internal(format!("the chart's git server named login {user:?}: {e}"))
+                })?;
+                if taken.generation < generation || taken.generation == u32::MAX {
+                    return Err(Error::Internal(format!(
+                        "the chart's git server refused login generation {generation} of volume                          {} for {user}",
+                        id.0.hyphenated()
+                    )));
+                }
+                generation = taken.generation + 1;
+            }
+            Ensured::Committed => {
+                return if ops.secret_exists(pv).await? {
+                    Ok(())
+                } else {
+                    Err(Error::FailedPrecondition(format!(
+                        "the chart's git server holds the logins of volume {} committed, and                          their Secret {} is gone: no password is kept anywhere else                          (docs/runbooks/home-server.md)",
+                        id.0.hyphenated(),
+                        secret_name(pv)
+                    )))
+                };
+            }
+        }
+    };
+    if matches!(identity.home, VolumeHome::Server(_)) {
+        let made = ops.init(&start, identity, &logins.writer).await?;
+        if made != id {
+            return Err(Error::Internal(format!(
+                "agentfs init on the chart's git server named volume id {}, not {}",
+                made.0.hyphenated(),
+                id.0.hyphenated()
+            )));
+        }
+    }
+    match ops.create_secret(pv, &logins).await? {
+        Made::Created => {
+            let hashes = logins
+                .hashes()
+                .map_err(|e| Error::Internal(e.to_string()))?;
+            commit_repos(ops, install, &repos, &hashes).await
+        }
+        Made::AlreadyExists => {
+            eprintln!(
+                "volume {}: Secret {} was made by another create of the volume, whose logins \
+                 the chart's git server holds; this create's are removed at its commit",
+                id.0.hyphenated(),
+                secret_name(pv)
+            );
+            seal(ops, install, &repos).await
+        }
+    }
+}
+
+/// How the ensures of one generation of logins went.
+enum Ensured {
+    /// Every repository holds them.
+    Held,
+    /// A repository holds `user` with another hash: another attempt's.
+    Taken { user: String },
+    /// A repository's logins are committed without them.
+    Committed,
+}
+
+/// Each of `repos` ensured with `hashes`.
+async fn ensure_repos<O: ServerOps>(
+    ops: &O,
+    install: &Login,
+    identity: &ClaimIdentity,
+    repos: &[&ServerRepo],
+    hashes: &[EnsureLogin],
+) -> Result<Ensured, Error> {
     for repo in repos {
         let path = repo.path();
-        revoke_on_server(ops, install, path).await?;
         let request = EnsureRequest {
             install: repo.install().as_str().to_owned(),
             path: path.to_string(),
             role: repo.role().as_str().to_owned(),
             volume: identity.volume.name.as_str().to_owned(),
-            volume_id: id.0.hyphenated().to_string(),
-            logins: hashes.clone(),
+            volume_id: identity.volume.id.0.hyphenated().to_string(),
+            logins: hashes.to_vec(),
         };
         let answer = ops
             .ensure(install, &request)
@@ -335,30 +424,16 @@ pub async fn create_on_server<O: ServerOps>(
             .map_err(|e| Error::Unavailable(format!("the chart's git server: {e}; retried")))?;
         match answer {
             EnsureResult::Created | EnsureResult::Exists => {}
+            EnsureResult::LoginMismatch { user } => return Ok(Ensured::Taken { user }),
+            EnsureResult::Committed => return Ok(Ensured::Committed),
             EnsureResult::OtherVolume { held } => {
                 return Err(Error::FailedPrecondition(format!(
                     "the chart's git server holds repository {path} for volume id {held}, not \
                      {}: it is another volume's, and is never adopted",
-                    id.0.hyphenated()
+                    identity.volume.id.0.hyphenated()
                 )));
             }
-            EnsureResult::LoginMismatch { user } => {
-                return Err(Error::FailedPrecondition(format!(
-                    "the chart's git server holds another login for {user} of repository {path} \
-                     than this create of the Secret {} gave it, after revoking its logins: \
-                     another create of the volume ran at once; retried \
-                     (docs/runbooks/home-server.md)",
-                    secret_name(pv)
-                )));
-            }
-            EnsureResult::Unauthorized => {
-                return Err(Error::FailedPrecondition(format!(
-                    "the chart's git server refused the install login {:?}: the Secret \
-                     agentfs-git-server-install holds a login the server does not know \
-                     (docs/runbooks/home-server.md)",
-                    install.username
-                )));
-            }
+            EnsureResult::Unauthorized => return Err(install_refused(install)),
             EnsureResult::Forbidden => {
                 return Err(Error::FailedPrecondition(format!(
                     "the chart's git server refused install {:?} a repository of install {}",
@@ -378,26 +453,71 @@ pub async fn create_on_server<O: ServerOps>(
             }
         }
     }
-    if matches!(identity.home, VolumeHome::Server(_)) {
-        let made = ops.init(&start, identity, &logins.writer).await?;
-        if made != id {
-            return Err(Error::Internal(format!(
-                "agentfs init on the chart's git server named volume id {}, not {}",
-                made.0.hyphenated(),
-                id.0.hyphenated()
-            )));
+    Ok(Ensured::Held)
+}
+
+/// What a refused install login is told.
+fn install_refused(install: &Login) -> Error {
+    Error::FailedPrecondition(format!(
+        "the chart's git server refused the install login {:?}: the Secret \
+         agentfs-git-server-install holds a login the server does not know \
+         (docs/runbooks/home-server.md)",
+        install.username
+    ))
+}
+
+/// A finished create's seal: each of `repos` commits the logins it holds,
+/// removing none, so no ensure adds one beside the logins the Secret names.
+async fn seal<O: ServerOps>(ops: &O, install: &Login, repos: &[&ServerRepo]) -> Result<(), Error> {
+    commit_repos(ops, install, repos, &[]).await
+}
+
+/// Each of `repos` commits `hashes` (none: a seal).
+async fn commit_repos<O: ServerOps>(
+    ops: &O,
+    install: &Login,
+    repos: &[&ServerRepo],
+    hashes: &[EnsureLogin],
+) -> Result<(), Error> {
+    for repo in repos {
+        let path = repo.path();
+        let request = CommitRequest {
+            install: repo.install().as_str().to_owned(),
+            path: path.to_string(),
+            logins: hashes.to_vec(),
+        };
+        let answer = ops
+            .commit(install, &request)
+            .await
+            .map_err(|e| Error::Unavailable(format!("the chart's git server: {e}; retried")))?;
+        match answer {
+            CommitResult::Committed => {}
+            CommitResult::Unauthorized => return Err(install_refused(install)),
+            CommitResult::Absent => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server has no repository {path} to commit the logins of"
+                )));
+            }
+            CommitResult::NotHeld { user } => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server does not hold login {user} of repository {path}, \
+                     which this create's Secret names: its logins were revoked meanwhile \
+                     (docs/runbooks/home-server.md)"
+                )));
+            }
+            CommitResult::Forbidden | CommitResult::BadRequest { .. } => {
+                return Err(Error::FailedPrecondition(format!(
+                    "the chart's git server refused the commit of {path}: {answer:?}"
+                )));
+            }
+            CommitResult::Failed { why } => {
+                return Err(Error::Unavailable(format!(
+                    "the chart's git server failed committing {path}: {why}; retried"
+                )));
+            }
         }
     }
-    match ops.create_secret(pv, &logins).await? {
-        Made::Created => Ok(()),
-        Made::AlreadyExists => Err(Error::Internal(format!(
-            "the Secret {} was made by another create of volume {} while this one ran: its \
-             logins are not the ones the chart's git server holds now \
-             (docs/runbooks/home-server.md)",
-            secret_name(pv),
-            id.0.hyphenated()
-        ))),
-    }
+    Ok(())
 }
 
 /// DeleteVolume on the chart's git server: the volume's logins revoked,
@@ -535,6 +655,14 @@ impl ServerOps for LiveServer<'_> {
         request: &EnsureRequest,
     ) -> Result<EnsureResult, Unreached> {
         self.admin()?.ensure(install, request).await
+    }
+
+    async fn commit(
+        &self,
+        install: &Login,
+        request: &CommitRequest,
+    ) -> Result<CommitResult, Unreached> {
+        self.admin()?.commit(install, request).await
     }
 
     async fn revoke(
@@ -1306,6 +1434,14 @@ mod tests {
             self.hashes.lock().unwrap().push(request.logins.clone());
             self.answer.clone()
         }
+        async fn commit(
+            &self,
+            _install: &Login,
+            request: &CommitRequest,
+        ) -> Result<CommitResult, Unreached> {
+            self.call(format!("commit {} {}", request.path, request.logins.len()));
+            Ok(CommitResult::Committed)
+        }
         async fn revoke(
             &self,
             _install: &Login,
@@ -1360,16 +1496,16 @@ mod tests {
     }
 
     /// A server-homed create's calls, all of them: the start lock held
-    /// from the probe to the Secret.
+    /// from the probe to the commit of the Secret's two logins.
     fn made(identity: &ClaimIdentity, pv: &str) -> Vec<String> {
         let id = identity.volume.id.0.hyphenated().to_string();
         vec![
             "lock".to_owned(),
             format!("probe {pv}"),
-            format!("revoke east/{id}.git"),
             format!("ensure east/{id}.git home"),
             format!("init {id}-writer.1"),
             format!("secret {pv} {id}-writer.1"),
+            format!("commit east/{id}.git 2"),
             "unlock".to_owned(),
         ]
     }
@@ -1382,8 +1518,8 @@ mod tests {
     }
 
     /// A server mirror (`serverMirror: "true"`) beside a node home is a
-    /// plain follower: one plain repository, then its Secret, and no init,
-    /// so its home stays where the class put it.
+    /// plain follower: one plain repository, then its Secret and its
+    /// commit, and no init, so its home stays where the class put it.
     #[tokio::test]
     async fn a_server_mirror_is_a_plain_follower() {
         let parameters = std::collections::HashMap::from([
@@ -1408,9 +1544,9 @@ mod tests {
             [
                 "lock".to_owned(),
                 "probe pvc-1".to_owned(),
-                format!("revoke east/{id}.git"),
                 format!("ensure east/{id}.git plain"),
                 format!("secret pvc-1 {id}-writer.1"),
+                format!("commit east/{id}.git 2"),
                 "unlock".to_owned(),
             ]
         );
@@ -1418,8 +1554,8 @@ mod tests {
 
     /// Each answer of the server maps to its CSI code: `created` and
     /// `exists` make the volume with the writer, then the Secret; another
-    /// volume's repository, another hash held, or a refusal is never
-    /// adopted; no answer is `UNAVAILABLE`.
+    /// volume's repository or a refusal is never adopted; no answer is
+    /// `UNAVAILABLE`.
     #[tokio::test]
     async fn ensure_results_map_to_csi_codes() {
         let identity = server_claim("pvc-1");
@@ -1434,7 +1570,6 @@ mod tests {
         }
         for answer in [
             EnsureResult::OtherVolume { held: "x".into() },
-            EnsureResult::LoginMismatch { user: "u".into() },
             EnsureResult::Unauthorized,
             EnsureResult::Forbidden,
             EnsureResult::BadRequest { why: "w".into() },
@@ -1445,7 +1580,7 @@ mod tests {
                 matches!(result, Err(Error::FailedPrecondition(_))),
                 "{answer:?}: {result:?}"
             );
-            assert_eq!(fake.calls(), cut(&made, 4), "{answer:?}: never made");
+            assert_eq!(fake.calls(), cut(&made, 3), "{answer:?}: never made");
         }
         for answer in [
             Err(Unreached("refused".into())),
@@ -1454,7 +1589,7 @@ mod tests {
             let fake = Fake::new(answer);
             let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
             assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
-            assert_eq!(fake.calls(), cut(&made, 4));
+            assert_eq!(fake.calls(), cut(&made, 3));
         }
     }
 
@@ -1485,28 +1620,36 @@ mod tests {
     }
 
     /// A Secret the probe finds is a create that finished: OK, and nothing
-    /// is touched (no login revoked, sent or made, no init), so the logins
-    /// the Secret holds stay the ones the server holds.
+    /// is made (no login sent or made, no init); the server's logins are
+    /// sealed, none removed, so the logins the Secret holds stay held.
     ///
     /// Mutation: go on past a found Secret.
     #[tokio::test]
     async fn a_finished_create_is_not_redone() {
         let identity = server_claim("pvc-1");
+        let id = identity.volume.id.0.hyphenated().to_string();
         let mut fake = Fake::new(Ok(EnsureResult::Exists));
         fake.exists = true;
         assert_eq!(
             create_on_server(&fake, &install(), &identity, "pvc-1").await,
             Ok(())
         );
-        assert_eq!(fake.calls(), ["lock", "probe pvc-1", "unlock"]);
+        assert_eq!(
+            fake.calls(),
+            [
+                "lock".to_owned(),
+                "probe pvc-1".to_owned(),
+                format!("commit east/{id}.git 0"),
+                "unlock".to_owned()
+            ]
+        );
     }
 
     /// A create whose init failed left the server holding its logins'
-    /// hashes and no Secret: the retry makes new logins, revokes the old
-    /// before it sends the new (so the server holds no other hash), and
-    /// makes the Secret with the new ones.
+    /// hashes and no Secret: the retry makes new logins, and makes the
+    /// Secret with them, then commits them.
     ///
-    /// Mutation: skip the revoke, or reuse the first attempt's logins.
+    /// Mutation: reuse the first attempt's logins.
     #[tokio::test]
     async fn a_retry_after_a_failed_init_makes_new_logins() {
         let identity = server_claim("pvc-1");
@@ -1529,29 +1672,246 @@ mod tests {
         assert_eq!(hashes.len(), 2, "{hashes:?}");
         assert_ne!(hashes[0], hashes[1], "the retry made new logins");
         let retry = &fake.calls()[first.len()..];
-        assert_eq!(retry, made(&identity, "pvc-1"), "revoked before ensured");
+        assert_eq!(retry, made(&identity, "pvc-1"));
     }
 
-    /// The Secret is the create's last write, its commit record: after
-    /// every repository's ensure and the init, under the start lock, with
-    /// the logins the server was given. One a racing create made first is
-    /// `INTERNAL`: its logins are not the ones the server holds now.
+    /// The Secret is the create's last write to the API: after every
+    /// repository's ensure and the init, under the start lock, with the
+    /// logins the server was given, then committed. One a racing create
+    /// made first is that create's, whose logins the server holds: OK, and
+    /// this create seals, committing none of its own.
     ///
-    /// Mutation: create the Secret before the init, or answer OK to a 409.
+    /// Mutation: create the Secret before the init, or commit this create's
+    /// logins over a Secret another create made.
     #[tokio::test]
     async fn the_secret_is_the_last_write() {
         let identity = server_claim("pvc-1");
+        let id = identity.volume.id.0.hyphenated().to_string();
         let fake = Fake::new(Ok(EnsureResult::Created));
         create_on_server(&fake, &install(), &identity, "pvc-1")
             .await
             .unwrap();
-        let calls = fake.calls();
-        assert_eq!(calls[calls.len() - 2], made(&identity, "pvc-1")[5]);
-        assert_eq!(calls.last().map(String::as_str), Some("unlock"));
+        assert_eq!(fake.calls(), made(&identity, "pvc-1"));
         let mut fake = Fake::new(Ok(EnsureResult::Created));
         fake.made = Made::AlreadyExists;
         let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
-        assert!(matches!(result, Err(Error::Internal(_))), "{result:?}");
+        assert_eq!(result, Ok(()));
+        let calls = fake.calls();
+        assert_eq!(calls[calls.len() - 2], format!("commit east/{id}.git 0"));
+    }
+
+    /// Two node plugins' creates of one claim on the real admin service:
+    /// one server, one Secret store that creates only what is absent and
+    /// is never read.
+    struct Node<'a> {
+        admin: &'a crate::server_admin::Admin,
+        install: Login,
+        secrets: &'a std::sync::Mutex<std::collections::HashMap<String, VolumeLogins>>,
+        /// Waited on before the node's first request to the server.
+        before_server: Option<Arc<tokio::sync::Notify>>,
+        /// Notified after each ensure the server answered.
+        ensured: Arc<tokio::sync::Notify>,
+        /// Waited on before the node creates the Secret.
+        before_secret: Option<Arc<tokio::sync::Notify>>,
+        asked: std::sync::Mutex<bool>,
+    }
+
+    impl Node<'_> {
+        fn header(&self) -> String {
+            use base64::Engine as _;
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!(
+                    "{}:{}",
+                    self.install.username, self.install.password
+                ))
+            )
+        }
+
+        async fn first_request(&self) {
+            let asked = std::mem::replace(&mut *self.asked.lock().unwrap(), true);
+            if !asked && let Some(gate) = &self.before_server {
+                gate.notified().await;
+            }
+        }
+    }
+
+    /// Whether `login`'s hash is held for `path` on the server.
+    fn held(admin: &crate::server_admin::Admin, path: &ServerPath, login: &Login) -> bool {
+        let kind = login.user().unwrap().kind;
+        let line = format!(
+            "{}:{}",
+            login.username,
+            crate::server_home::LoginHash::of(login).as_str()
+        );
+        std::fs::read_to_string(admin.root().login_file(path, kind))
+            .unwrap_or_default()
+            .lines()
+            .any(|held| held == line)
+    }
+
+    /// Every user held for `path`, writers first.
+    fn users(admin: &crate::server_admin::Admin, path: &ServerPath) -> Vec<String> {
+        use agentfs_contracts::identity::LoginKind;
+        [LoginKind::Writer, LoginKind::Producer]
+            .into_iter()
+            .flat_map(|kind| {
+                std::fs::read_to_string(admin.root().login_file(path, kind))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| line.split_once(':').map(|(user, _)| user.to_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tonic::async_trait]
+    impl ServerOps for Node<'_> {
+        type Start = ();
+
+        async fn hold_start(&self) {}
+        async fn ensure(
+            &self,
+            _install: &Login,
+            request: &EnsureRequest,
+        ) -> Result<EnsureResult, Unreached> {
+            self.first_request().await;
+            let body = serde_json::to_vec(request).unwrap();
+            let answer = self.admin.ensure(Some(&self.header()), &body);
+            self.ensured.notify_one();
+            Ok(answer)
+        }
+        async fn commit(
+            &self,
+            _install: &Login,
+            request: &CommitRequest,
+        ) -> Result<CommitResult, Unreached> {
+            let body = serde_json::to_vec(request).unwrap();
+            Ok(self.admin.commit(Some(&self.header()), &body))
+        }
+        async fn revoke(
+            &self,
+            _install: &Login,
+            request: &RevokeRequest,
+        ) -> Result<RevokeResult, Unreached> {
+            self.first_request().await;
+            let body = serde_json::to_vec(request).unwrap();
+            Ok(self.admin.revoke(Some(&self.header()), &body))
+        }
+        async fn secret_exists(&self, pv: &str) -> Result<bool, Error> {
+            Ok(self.secrets.lock().unwrap().contains_key(pv))
+        }
+        async fn create_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error> {
+            if let Some(gate) = &self.before_secret {
+                gate.notified().await;
+            }
+            let mut secrets = self.secrets.lock().unwrap();
+            if secrets.contains_key(pv) {
+                return Ok(Made::AlreadyExists);
+            }
+            secrets.insert(pv.to_owned(), logins.clone());
+            Ok(Made::Created)
+        }
+        /// The init reaches the home only with a writer login it holds.
+        async fn init(
+            &self,
+            _start: &(),
+            identity: &ClaimIdentity,
+            writer: &Login,
+        ) -> Result<VolumeId, Error> {
+            let VolumeHome::Server(repo) = &identity.home else {
+                panic!("{:?}", identity.home);
+            };
+            if !held(self.admin, repo.path(), writer) {
+                return Err(Error::FailedPrecondition(
+                    "the home refused the writer login".into(),
+                ));
+            }
+            Ok(identity.volume.id)
+        }
+    }
+
+    /// Two creates of one claim on two nodes at once (a claim rescheduled
+    /// while a cancelled create still runs), in the order that once left
+    /// the PV bound to logins the server did not hold: B ensures, A
+    /// ensures, B creates the Secret, A finds it. The server holds the
+    /// logins the Secret names, and once the create that made the Secret
+    /// has finished, only them; A's retry answers OK.
+    ///
+    /// Mutation: revoke a repository's logins before an ensure, let ensure
+    /// replace a held login, or never prune a create's leftovers.
+    #[tokio::test]
+    async fn two_creates_of_one_claim_leave_the_secrets_logins_on_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = crate::server_admin::Admin::open(
+            crate::server_admin::ServerRoot(dir.path().to_path_buf()),
+            std::path::PathBuf::from("git"),
+        )
+        .unwrap();
+        let install = admin
+            .install_add(&InstallId::parse("east").unwrap())
+            .unwrap();
+        let identity = server_claim("pvc-1");
+        let VolumeHome::Server(repo) = &identity.home else {
+            panic!("{:?}", identity.home);
+        };
+        let path = repo.path().clone();
+        let secrets = std::sync::Mutex::new(std::collections::HashMap::new());
+        let b_ensured = Arc::new(tokio::sync::Notify::new());
+        let a_ensured = Arc::new(tokio::sync::Notify::new());
+        let b_done = Arc::new(tokio::sync::Notify::new());
+        let a = Node {
+            admin: &admin,
+            install: install.clone(),
+            secrets: &secrets,
+            before_server: Some(b_ensured.clone()),
+            ensured: a_ensured.clone(),
+            before_secret: Some(b_done.clone()),
+            asked: std::sync::Mutex::new(false),
+        };
+        let b = Node {
+            admin: &admin,
+            install: install.clone(),
+            secrets: &secrets,
+            before_server: None,
+            ensured: b_ensured,
+            before_secret: Some(a_ensured),
+            asked: std::sync::Mutex::new(false),
+        };
+        let (first_a, first_b) =
+            tokio::join!(create_on_server(&a, &install, &identity, "pvc-1"), async {
+                let made = create_on_server(&b, &install, &identity, "pvc-1").await;
+                b_done.notify_one();
+                made
+            });
+        assert_eq!(first_b, Ok(()), "B made the Secret");
+        eprintln!("A's first create: {first_a:?}");
+        // A's retry (csi-provisioner's).
+        let retry = Node {
+            before_secret: None,
+            ..a
+        };
+        assert_eq!(
+            create_on_server(&retry, &install, &identity, "pvc-1").await,
+            Ok(())
+        );
+        let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
+        for login in [&secret.writer, &secret.producer] {
+            assert!(
+                held(&admin, &path, login),
+                "the server holds the Secret's {}: {:?}",
+                login.username,
+                users(&admin, &path)
+            );
+        }
+        assert_eq!(
+            users(&admin, &path),
+            [
+                secret.writer.username.clone(),
+                secret.producer.username.clone()
+            ],
+            "and only them"
+        );
     }
 
     #[tokio::test]

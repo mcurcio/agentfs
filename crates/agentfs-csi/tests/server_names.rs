@@ -15,8 +15,8 @@ use agentfs_contracts::name::{RemoteName, VolumeName};
 use agentfs_contracts::volume::{VolumeHome, VolumeIdentity};
 use agentfs_csi::server_admin::ServerRoot;
 use agentfs_csi::server_home::{
-    CA_CONFIGMAP, ENSURE_PATH, INSTALL_SECRET, REPOSITORY_ANNOTATION, SECRET_PREFIX, repo_url,
-    secret_name,
+    CA_CONFIGMAP, COMMIT_PATH, ENSURE_PATH, INSTALL_SECRET, REPOSITORY_ANNOTATION, REVOKE_PATH,
+    SECRET_PREFIX, repo_url, secret_name,
 };
 
 fn read(path: &str) -> String {
@@ -158,11 +158,15 @@ fn server_names_match_chart_and_cel() {
         &nginx,
         "fastcgi_param PATH_INFO /$install/$id.git$rest;",
     );
-    assert_has(
-        "nginx-homes.conf",
-        &nginx,
-        &format!("location = {ENSURE_PATH}"),
-    );
+    for path in [ENSURE_PATH, COMMIT_PATH, REVOKE_PATH] {
+        assert_has(
+            "nginx-homes.conf",
+            &nginx,
+            &format!(
+                "location = {path} {{\n      proxy_pass http://unix:/run/git-server/admin/admin.sock:{path};"
+            ),
+        );
+    }
     assert_has(
         "nginx-homes.conf",
         &nginx,
