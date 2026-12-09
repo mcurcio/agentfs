@@ -31,7 +31,7 @@ use agentfs_contracts::remote::{
     RemoteFailure,
 };
 use agentfs_contracts::replication::line::{
-    LineCommit, LineKind, LineSeen, LineState, LineValue, PendingLine,
+    LineCommit, LineKind, LineSeen, LineState, LineValue, PendingLine, parents,
 };
 use agentfs_contracts::replication::{
     Carried, CarriedRef, CommitId, Divergence, Prefix, RemoteRef,
@@ -136,6 +136,9 @@ pub enum TakeRefused {
     OtherVolume {
         found: VolumeId,
     },
+    /// The home's history, fetched for a parent the cache lacks, was not
+    /// read: retried.
+    Remote(RemoteFailure),
     Local(LocalFailure),
 }
 
@@ -197,10 +200,11 @@ impl<R: Remote + LineObjects> HomeLease<R> {
             return Err(CreateRefused::Unmarked);
         }
         let line = LineCommit::create(self.volume.id, tips.clone());
-        let value = self
-            .remote
-            .write_line(&line)
-            .map_err(CreateRefused::Local)?;
+        let value = self.write(&line).map_err(|e| match e {
+            LeaseError::Remote(failure) => CreateRefused::Remote(failure),
+            LeaseError::Local(failure) => CreateRefused::Local(failure),
+            LeaseError::OtherVolume { found } => CreateRefused::OtherVolume { found },
+        })?;
         let mut updates: Vec<RefUpdate> = tip_refs(&self.prefix, tips)
             .into_iter()
             .map(|tip| RefUpdate::create(tip.name, tip.commit))
@@ -311,7 +315,11 @@ impl<R: Remote + LineObjects> HomeLease<R> {
             held_by,
             seen.line.tips().clone(),
         );
-        let value = self.remote.write_line(&line).map_err(TakeRefused::Local)?;
+        let value = self.write(&line).map_err(|e| match e {
+            LeaseError::Remote(failure) => TakeRefused::Remote(failure),
+            LeaseError::Local(failure) => TakeRefused::Local(failure),
+            LeaseError::OtherVolume { found } => TakeRefused::OtherVolume { found },
+        })?;
         Ok(PendingLine { line, value })
     }
 
@@ -320,14 +328,15 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// # Errors
     ///
-    /// [`LocalFailure`]: it could not be written.
+    /// [`LeaseError`]: the home's history a tip needs was not fetched, or
+    /// the line could not be written.
     pub fn prepare_stage(
         &mut self,
         from: &Landed,
         tips: &Carried,
-    ) -> Result<PendingLine, LocalFailure> {
+    ) -> Result<PendingLine, LeaseError> {
         let line = LineCommit::stage(self.volume.id, self.hold.clone(), from.value, tips.clone());
-        let value = self.remote.write_line(&line)?;
+        let value = self.write(&line)?;
         Ok(PendingLine { line, value })
     }
 
@@ -336,14 +345,15 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// # Errors
     ///
-    /// [`LocalFailure`]: it could not be written.
+    /// [`LeaseError`]: the home's history a tip needs was not fetched, or
+    /// the line could not be written.
     pub fn prepare_release(
         &mut self,
         from: &Landed,
         tips: &Carried,
-    ) -> Result<PendingLine, LocalFailure> {
+    ) -> Result<PendingLine, LeaseError> {
         let line = LineCommit::release(self.volume.id, self.hold.clone(), from.value, tips.clone());
-        let value = self.remote.write_line(&line)?;
+        let value = self.write(&line)?;
         Ok(PendingLine { line, value })
     }
 
@@ -591,6 +601,46 @@ impl<R: Remote + LineObjects> HomeLease<R> {
             })
             .filter_map(|name| self.prefix.under(name))
             .collect())
+    }
+
+    /// `line` written in the kept repository, the one way a line commit is
+    /// made: every parent it names held first. A parent the cache lacks (a
+    /// tip only the home's history holds, as a take's are until its
+    /// lay-out's fetch) is fetched with the line's full history, only what
+    /// the cache lacks; a fetch that reaches no result is a remote failure,
+    /// retried, never a line commit written over a missing object.
+    ///
+    /// # Errors
+    ///
+    /// [`LeaseError`]: the fetch reached no result, the fetched history
+    /// still lacks a parent, or the commit could not be written.
+    fn write(&mut self, line: &LineCommit) -> Result<LineValue, LeaseError> {
+        if self.lacks_a_parent(line)? {
+            self.remote
+                .fetch(&[self.prefix.line()], Depth::Full)
+                .map_err(LeaseError::Remote)?;
+            if self.lacks_a_parent(line)? {
+                return Err(LeaseError::Local(local(
+                    "the home's history lacks a commit the line names",
+                )));
+            }
+        }
+        self.remote.write_line(line).map_err(LeaseError::Local)
+    }
+
+    /// Whether the cache lacks a parent of `line` (a commit is its own
+    /// ancestor only where it is held).
+    fn lacks_a_parent(&mut self, line: &LineCommit) -> Result<bool, LeaseError> {
+        for parent in parents(line) {
+            if !self
+                .remote
+                .reaches(parent, parent)
+                .map_err(LeaseError::Local)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Every ref under the prefix, its refs and its notes refs.

@@ -1308,3 +1308,56 @@ fn an_unpublish_before_the_lay_out_keeps_no_cache() {
     node.write_staged(&made, "a.txt", b"one\n");
     node.settle();
 }
+
+/// A take that lands while the home goes down before the lay-out's fetch
+/// leaves the cache with none of the line's tips: an Unpublish then
+/// releases the line over tips only the home's history holds. The release
+/// is retried while the home is down, survives a crash, and once the home
+/// is back fetches the history its line commit names before writing it:
+/// the line is released at the take's tips and no cache is kept (the
+/// model's seed 22). Mutation: write the line commit without fetching the
+/// parents the cache lacks → red (`<root> is not a valid object` ends the
+/// host).
+#[test]
+fn a_release_over_unfetched_tips_fetches_them() {
+    let made = made("");
+    let (_, created) = made.line();
+    let mut node = Node::new(&made, "pod-a");
+    assert_eq!(node.publish(), Answer::Unavailable(None));
+    // The take's send answer is held until the home is down: the lay-out's
+    // fetch of the line's history then fails.
+    let deadline = Instant::now() + WAIT;
+    let taken = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = node.events.recv_timeout(left).expect("the take's answer");
+        if matches!(&event, HomeEvent::Woke(woke) if woke.is_send_answer()) {
+            break event;
+        }
+        let turn = node.host().on(event).unwrap();
+        node.handle(turn);
+    };
+    let away = Node::home_away(&made);
+    let turn = node.host().on(taken).unwrap();
+    node.handle(turn);
+    node.until_a_call_failed();
+    assert!(!node.cache(&made).history().exists(), "nothing laid out");
+    let (answer, _) = node.unpublish();
+    assert_eq!(answer, Answer::Aborted(Some(Blocked::Building)));
+    // Several of the release's retries fail while the home is down.
+    node.handle_for(Duration::from_millis(600));
+    assert!(!node.ended);
+    assert!(
+        matches!(node.phase(), Some(Phase::Leaving { .. })),
+        "{:?}",
+        node.phase()
+    );
+    // A crash; the host opened again, and the home back.
+    drop(node.host.take());
+    node.open(&made);
+    Node::home_back(&made, &away);
+    node.until("ended", |n| n.ended);
+    let line = made.line().1;
+    assert_eq!(line.kind(), LineKind::Release);
+    assert_eq!(line.tips(), created.tips(), "released at the take's tips");
+    assert_eq!(node.phase(), None, "no cache is kept");
+}
