@@ -252,6 +252,26 @@ pub struct PatchesRow {
     pub stopped: Option<QueueStop>,
 }
 
+/// A `row.json` that is not the Patches row: why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not the patches row: {0}")]
+pub struct NotARow(pub String);
+
+impl PatchesRow {
+    /// The row a commit of the chain `rows/patches` holds in its
+    /// `row.json`, stamped as every row is (`Audited`): what a remote's
+    /// hook reads the verdicts from, where no state area is.
+    ///
+    /// # Errors
+    ///
+    /// [`NotARow`]: the text is not that row's JSON.
+    pub fn from_row_json(text: &str) -> Result<Self, NotARow> {
+        serde_json::from_str::<crate::audit::Audited<Self>>(text)
+            .map(|row| row.value)
+            .map_err(|e| NotARow(e.to_string()))
+    }
+}
+
 /// How the queue stands after a run, what the gauges
 /// `agentfs.patch.queue_depth`, `agentfs.patch.held` and
 /// `agentfs.patch.blocked` read (docs/telemetry.md).

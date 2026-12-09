@@ -2,8 +2,9 @@
 StorageClasses of the driver. `parameters` go to the driver as written
 (docs/configuration.md "The CSI driver"): every setting of a volume is the
 operator's, and pod authors only choose the class. A class with
-`homeRemote: agentfs-server` gets the four secret parameters of the
-chart's git server (agentfs-csi.homeSecretParameters).
+`homeRemote: agentfs-server` or `serverMirror: "true"` gets the four
+secret parameters of the chart's git server
+(agentfs-csi.homeSecretParameters).
 */}}
 {{- range .Values.storageClasses }}
 ---
@@ -21,7 +22,7 @@ provisioner: {{ include "agentfs-csi.driverName" $ }}
 {{- with .parameters }}
 parameters:
   {{- toYaml . | nindent 2 }}
-  {{- if eq (toString .homeRemote) "agentfs-server" }}
+  {{- if or (eq (toString .homeRemote) "agentfs-server") (eq (toString .serverMirror) "true") }}
   # On the chart's git server: the install login and each volume's own.
   {{- include "agentfs-csi.homeSecretParameters" $ | nindent 2 }}
   {{- end }}

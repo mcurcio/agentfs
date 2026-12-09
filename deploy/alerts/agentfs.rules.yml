@@ -288,3 +288,21 @@ groups:
             Exports of {{ $labels.signal }} to the collector failed; alarm
             logs or spans may be missing. Telemetry never stops agentfs.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/operator-guide.md#15-troubleshooting
+      - alert: AgentfsGitServerDiskLow
+        expr: |
+          kubelet_volume_stats_available_bytes{persistentvolumeclaim=~"repos-agentfs-git-server-[0-9]+"}
+            / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"repos-agentfs-git-server-[0-9]+"}
+            < 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the chart's git server has {{ $value | humanizePercentage }} of its disk free ({{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }})"
+          description: >-
+            The claim {{ $labels.persistentvolumeclaim }} of the chart's git
+            server, which holds every repository homed or mirrored there, has
+            less than a tenth of its space free. A full disk refuses pushes:
+            volumes keep recording and retry, but nothing reaches the server.
+            The claim's size is fixed at install; see
+            docs/runbooks/home-server.md.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/home-server.md

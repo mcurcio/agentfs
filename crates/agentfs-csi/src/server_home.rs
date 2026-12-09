@@ -663,10 +663,11 @@ impl ServerConfig {
 }
 
 /// Why a profile cannot serve a volume: it names a remote `agentfs-server`
-/// (the reserved name, which only the driver's own settings define), or
-/// makes it its patch remote (no producer holds a volume's login). `remotes`
-/// are the profile's remote names, `patch_remote` its
-/// `agentfs.patchRemote`.
+/// (the reserved name, which only the driver's own settings define).
+/// `remotes` are the profile's remote names; its `agentfs.patchRemote`
+/// (the second argument) may name `agentfs-server`: a server-homed
+/// volume's patch remote may be its home, whose inbox its producer login
+/// writes.
 ///
 /// # Errors
 ///
@@ -674,7 +675,7 @@ impl ServerConfig {
 pub fn refuse_reserved<'a>(
     profile: &str,
     remotes: impl IntoIterator<Item = &'a str>,
-    patch_remote: Option<&str>,
+    _patch_remote: Option<&str>,
 ) -> Result<(), String> {
     if remotes.into_iter().any(|r| r == SERVER_REMOTE) {
         return Err(format!(
@@ -682,24 +683,18 @@ pub fn refuse_reserved<'a>(
              git server: rename it (the driver defines that remote for each server-homed volume)"
         ));
     }
-    if patch_remote == Some(SERVER_REMOTE) {
-        return Err(format!(
-            "profile {profile:?} makes {SERVER_REMOTE} its patch remote: a volume's repository on \
-             the chart's git server takes only the volume's own pushes; queue patches on another \
-             remote and name it in agentfs.patchRemote"
-        ));
-    }
     Ok(())
 }
 
 /// The settings file a server-homed volume's host and create include
 /// first: the remote `agentfs-server` at the repository's URL, with the
-/// volume's login file and the server's CA, and `agentfs.patchRemote =
-/// none` (the volume's patch remote, if any, is another remote the
-/// profile names: no producer holds the volume's login).
+/// volume's login file and the server's CA. It names no patch remote, so
+/// with no remote in the profile the home is the patch remote: the queue
+/// reads the inbox its producers push to (`/inbox/<install>/<id>.git`)
+/// while laying out.
 pub fn home_settings(url: &str, login: &Path, ca: &Path) -> String {
     format!(
-        "[agentfs]\n\tpatchRemote = none\n[remote \"{SERVER_REMOTE}\"]\n\turl = {url}\n\t\
+        "[remote \"{SERVER_REMOTE}\"]\n\turl = {url}\n\t\
          agentfsCredentials = {}\n\tagentfsCAInfo = {}\n",
         login.display(),
         ca.display()
@@ -858,19 +853,21 @@ mod tests {
         assert!(text.contains("url = https://s:8443/git/east/v.git"));
         assert!(text.contains("agentfsCredentials = /n/logins/pvc-1"));
         assert!(text.contains("agentfsCAInfo = /etc/ca/ca.crt"));
-        assert!(text.contains("patchRemote = none"));
+        assert!(
+            !text.contains("patchRemote"),
+            "the home may be the patch remote: {text}"
+        );
     }
 
-    /// `agentfs-server` is never a mirror or a patch remote: the profile
-    /// that names it is refused.
+    /// `agentfs-server` is never a profile's remote; it may be its patch
+    /// remote (a server home's inbox).
     #[test]
-    fn server_kind_is_refused_as_mirror_or_patch_remote() {
+    fn server_kind_is_refused_as_a_profiles_remote() {
         assert!(refuse_reserved("p", ["origin", "backup"], None).is_ok());
         assert!(refuse_reserved("p", ["origin"], Some("origin")).is_ok());
         let named = refuse_reserved("p", ["origin", "agentfs-server"], None).unwrap_err();
         assert!(named.contains("reserved name"), "{named}");
-        let patches = refuse_reserved("p", ["origin"], Some("agentfs-server")).unwrap_err();
-        assert!(patches.contains("patch remote"), "{patches}");
+        assert!(refuse_reserved("p", ["origin"], Some("agentfs-server")).is_ok());
     }
 
     #[test]

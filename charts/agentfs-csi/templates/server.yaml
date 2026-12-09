@@ -229,6 +229,8 @@ spec:
               value: {{ if $tlsSecret }}/etc/git-server/tls{{ else }}/srv/git/tls{{ end }}
             - name: GIT_SERVER_TLS_WATCH
               value: {{ if $tlsSecret }}"true"{{ else }}"false"{{ end }}
+            - name: GIT_SERVER_PRODUCER_MAX_BYTES
+              value: {{ .Values.server.producerMaxBytes | int64 | quote }}
           ports:
             - { name: https, containerPort: {{ $port }} }
           readinessProbe:

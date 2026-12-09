@@ -6,18 +6,29 @@
 # (compose.remote.yaml, docs/docker.md) and of the CSI chart's `server:`
 # values (docs/helm.md), published as ghcr.io/mcurcio/agentfs-git-server.
 # A git remote, not a forge: no web UI. `serve-homes` is the CSI chart's
-# home of remote-backed volumes: HTTPS only, one repository and one login
-# per volume, an update hook keeping each repository to its volume's refs
-# (nginx-homes.conf, homes.gitconfig, hooks/update).
+# home of remote-backed volumes: HTTPS only, one repository per volume
+# with its writers' and producers' logins, agentfs's pre-receive hook
+# judging each push (nginx-homes.conf, homes.gitconfig, fsck.gitconfig,
+# hooks/pre-receive). The hook is the `agentfs` binary, copied from the
+# agentfs image AGENTFS_IMAGE names (image.yml builds both from one
+# commit); the build fails when it does not run, or when this image's git
+# is not the release fsck.gitconfig's list was taken from.
 # It runs as root (dropping to www-data), or as any user with a read-only
 # root filesystem and a writable /run/git-server (entrypoint.sh).
 
+ARG AGENTFS_IMAGE=ghcr.io/mcurcio/agentfs:latest
+FROM ${AGENTFS_IMAGE} AS agentfs
+
 FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f
+# libssl3t64: the agentfs binary links OpenSSL.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git nginx fcgiwrap openssl inotify-tools \
+ && apt-get install -y --no-install-recommends git nginx fcgiwrap openssl libssl3t64 inotify-tools \
  && rm -rf /var/lib/apt/lists/*
-COPY nginx.conf nginx-homes.conf homes.gitconfig /etc/git-server/
-COPY hooks/update /etc/git-server/hooks/update
+COPY --from=agentfs /usr/local/bin/agentfs /usr/local/bin/agentfs
+COPY nginx.conf nginx-homes.conf homes.gitconfig fsck.gitconfig /etc/git-server/
+COPY hooks/pre-receive /etc/git-server/hooks/pre-receive
+RUN agentfs --version \
+ && test "$(git --version)" = "git version $(sed -n '1s/^# git //p' /etc/git-server/fsck.gitconfig)"
 COPY entrypoint.sh /usr/local/bin/git-server
 EXPOSE 8080 8443
 ENTRYPOINT ["/usr/local/bin/git-server"]

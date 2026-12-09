@@ -536,7 +536,7 @@ async fn create_volume_refuses_what_it_does_not_support() {
         create_req("v", &[("profile", "p"), ("x", "y")]),
         Some(
             "unknown StorageClass parameter \"x\" (known: profile, volumeName, onDelete, fork, \
-             homeRemote)",
+             homeRemote, serverMirror)",
         ),
     ));
     cases.push((
@@ -1140,23 +1140,18 @@ async fn a_remote_backed_class_whose_home_publishes_a_branch_is_refused() {
 }
 
 /// A remote-backed class whose profile names the chart's git server's
-/// reserved remote, `agentfs-server`, as a remote of its own or as its
-/// patch remote is refused at CreateVolume, INVALID_ARGUMENT, before any
-/// init runs: the driver defines that remote for each server-homed volume.
+/// reserved remote, `agentfs-server`, as a remote of its own is refused at
+/// CreateVolume, INVALID_ARGUMENT, before any init runs: the driver defines
+/// that remote for each server-homed volume. (It may be the patch remote:
+/// a server home's inbox.)
 #[tokio::test]
 async fn a_profile_naming_the_chart_servers_remote_is_refused_at_create() {
     let d = Driver::start_with(Some(FAKE_INIT)).await;
     let mut c = d.controller();
-    for (config, why) in [
-        (
-            "[remote \"agentfs-server\"]\n\turl = /srv/git/r.git\n",
-            "names a remote agentfs-server",
-        ),
-        (
-            "[agentfs]\n\tpatchRemote = agentfs-server\n",
-            "its patch remote",
-        ),
-    ] {
+    for (config, why) in [(
+        "[remote \"agentfs-server\"]\n\turl = /srv/git/r.git\n",
+        "names a remote agentfs-server",
+    )] {
         fs::write(d.layout.profiles.join("p.config"), config).unwrap();
         let mut r = create_req(HOME_PV, &[("profile", "p"), ("homeRemote", "server")]);
         r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];

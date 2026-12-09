@@ -125,13 +125,28 @@ fn server_names_match_chart_and_cel() {
     let root = ServerRoot("/srv/git".into());
     assert_eq!(
         root.login_file(&path, LoginKind::Writer),
-        Path::new(&format!("/srv/git/logins/east/{id}")),
-        "the writers' login file is <install>/<id>"
+        Path::new(&format!("/srv/git/logins/east/{id}.writer")),
+        "the writers' login file is <install>/<id>.writer"
+    );
+    assert_eq!(
+        root.login_file(&path, LoginKind::Producer),
+        Path::new(&format!("/srv/git/logins/east/{id}.producer")),
+        "the producers' login file is <install>/<id>.producer"
     );
     assert_has(
         "nginx-homes.conf",
         &nginx,
-        "auth_basic_user_file /srv/git/logins/$install/$volume;",
+        "auth_basic_user_file /srv/git/logins/$install/$id.writer;",
+    );
+    assert_has(
+        "nginx-homes.conf",
+        &nginx,
+        "auth_basic_user_file /srv/git/logins/$install/$id.producer;",
+    );
+    assert_has(
+        "nginx-homes.conf",
+        &nginx,
+        "location ~ ^/inbox/([a-z0-9][a-z0-9-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)\\.git(/.*)?$",
     );
     assert_has(
         "nginx-homes.conf",
@@ -141,7 +156,7 @@ fn server_names_match_chart_and_cel() {
     assert_has(
         "nginx-homes.conf",
         &nginx,
-        "fastcgi_param PATH_INFO /$install/$volume.git$rest;",
+        "fastcgi_param PATH_INFO /$install/$id.git$rest;",
     );
     assert_has(
         "nginx-homes.conf",

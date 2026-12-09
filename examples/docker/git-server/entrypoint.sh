@@ -16,9 +16,12 @@
 #                      else (the Docker example with a remote)
 #   git-server serve-homes
 #                      the CSI chart's server: /srv/git/repos over HTTPS on
-#                      8443, one login file per repository under
-#                      /srv/git/logins, the admin service's socket at
+#                      8443, two login files per repository under
+#                      /srv/git/logins (its writers' and its producers'),
+#                      the admin service's socket at
 #                      /run/git-server/admin/admin.sock (nginx-homes.conf).
+#                      A producer's push is bounded by
+#                      $GIT_SERVER_PRODUCER_MAX_BYTES (default 64 MiB).
 #                      The certificate's directory is $GIT_SERVER_TLS_DIR
 #                      (default /srv/git/tls, the setup's); with
 #                      GIT_SERVER_TLS_WATCH=true nginx reloads when the
@@ -59,7 +62,7 @@ init() {
   # GIT_SERVER_DENY_DELETES=true refuses a branch's deletion over the
   # network. git applies receive.denyDeletes to refs/heads/ only: a
   # volume's refs under refs/agentfs/ stay deletable (serve-homes refuses
-  # those in its update hook).
+  # those in agentfs's pre-receive hook).
   git --git-dir "$repo" config receive.denyDeletes "${GIT_SERVER_DENY_DELETES:-false}"
   if $root; then chown -R www-data:www-data /srv/git; fi
   echo "git-server: $repo is ready"
@@ -161,6 +164,17 @@ serve_homes() {
   [ -s "$tls/tls.crt" ] && [ -s "$tls/tls.key" ] ||
     die "$tls holds no tls.crt and tls.key (the setup makes them, or mount a Secret there)"
   ln -sfn "$tls" "$run/tls"
+  # A producer's push is bounded, a writer's is not (nginx-homes.conf).
+  max=${GIT_SERVER_PRODUCER_MAX_BYTES:-67108864}
+  case "$max" in
+  '' | *[!0-9]*) die "GIT_SERVER_PRODUCER_MAX_BYTES must be a number of bytes, not $max" ;;
+  esac
+  cat >"$run/producer.conf" <<CONF
+client_max_body_size $max;
+fastcgi_param GIT_CONFIG_COUNT 1;
+fastcgi_param GIT_CONFIG_KEY_0 receive.maxInputSize;
+fastcgi_param GIT_CONFIG_VALUE_0 $max;
+CONF
   fcgiwrap -s "unix:$run/fcgiwrap.sock" &
   i=0
   until [ -S "$run/fcgiwrap.sock" ]; do

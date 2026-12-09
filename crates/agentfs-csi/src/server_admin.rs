@@ -7,18 +7,22 @@
 //! token, and listens on a Unix socket only nginx reaches ([`serve`]):
 //! `POST /admin/v1/ensure` and `POST /admin/v1/revoke`, each with an install
 //! login it checks itself. The operator runs its other commands in that
-//! container (`list`, `install add`, `install rotate`). Its files, under the
-//! server's claim ([`ServerRoot`]):
+//! container (`list`, `install add`, `install rotate`, `rotate begin`,
+//! `rotate finish`, `resolve`). Its files, under the server's claim
+//! ([`ServerRoot`]):
 //!
 //! - `repos/<install>/<id>.git`: the repositories, served by git
 //!   http-backend; each one's config holds what it is
 //!   (`agentfs.volume`, `agentfs.volumeId`, `agentfs.role`) and its audit
 //!   fields (`agentfs.createdBy`, `agentfs.createdAt`, and
 //!   `agentfs.changedBy`, `agentfs.changedAt` once its logins change);
-//! - `logins/<install>/<id>`: its writers' nginx lines, and
+//! - `logins/<install>/<id>.writer`: its writers' nginx lines, and
 //!   `logins/<install>/<id>.producer` its producers' (mode 0640, read by
 //!   nginx's group), one `<user>:{SSHA}..` line per login: hashes only,
-//!   sent by the provisioner, which made the logins;
+//!   sent by the provisioner, which made the logins. A rotation adds a
+//!   login's next generation (`rotate begin`), and both are valid until
+//!   `rotate finish` removes the older once the home holds nothing the old
+//!   login wrote last;
 //! - `admin/installs/<install>`: each install login's hash, with
 //!   `admin/installs/<install>.setup` marking the install the chart's setup
 //!   added; nginx reads neither.
@@ -26,7 +30,9 @@
 //! One lock per repository orders the requests on it. A create makes the
 //! repository in a temporary directory with its config, renames it in, then
 //! writes its login files: a crash leaves no repository, or one whose
-//! logins a retry adds.
+//! logins a retry adds. At the server's start, before it serves, the setup
+//! removes every ref lock a killed receive-pack left
+//! ([`ServerRoot::clear_stale_locks`]): one replica, so none is live then.
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
@@ -37,6 +43,8 @@ use std::sync::Arc;
 
 use agentfs_contracts::identity::{InstallId, LoginKind, LoginUser, Role, ServerPath};
 use agentfs_contracts::name::VolumeName;
+use agentfs_contracts::replication::line::{self, LineState};
+use agentfs_contracts::replication::{CommitId, HomeName, Prefix};
 use base64::Engine as _;
 
 use crate::server_home::{
@@ -55,6 +63,21 @@ pub enum AdminError {
     },
     #[error("{0}")]
     Refused(String),
+    /// A rotation's finish before the home allows it: the operator runs it
+    /// again (exit 75).
+    #[error("the rotation is not finished yet: {why}")]
+    RotationPending { why: String },
+    /// `resolve` of a ref that is not one of the volume's `fenced/*` or
+    /// `diverged/*` saves.
+    #[error("{name} is not a fenced/ or diverged/ save of this repository's volume")]
+    NotResolvable { name: String },
+}
+
+/// A rotation finished: the login kept, and the older ones removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rotated {
+    pub user: LoginUser,
+    pub removed: Vec<LoginUser>,
 }
 
 fn io_error(what: impl Into<String>) -> impl FnOnce(io::Error) -> AdminError {
@@ -93,15 +116,77 @@ impl ServerRoot {
     }
 
     /// The login file nginx checks `kind`'s logins of `path` against:
-    /// `<install>/<id>` for writers, `<install>/<id>.producer` for
-    /// producers.
+    /// `<install>/<id>.writer` for writers (the location `/git/`),
+    /// `<install>/<id>.producer` for producers (`/inbox/`).
     pub fn login_file(&self, path: &ServerPath, kind: LoginKind) -> PathBuf {
-        let id = path.volume().0.hyphenated().to_string();
-        let dir = self.logins().join(path.install().as_str());
-        match kind {
-            LoginKind::Writer => dir.join(id),
-            LoginKind::Producer => dir.join(format!("{id}.producer")),
+        let id = path.volume().0.hyphenated();
+        self.logins()
+            .join(path.install().as_str())
+            .join(format!("{id}.{}", kind.as_str()))
+    }
+
+    /// Removes every ref lock a killed receive-pack left in a repository
+    /// (each `*.lock` under its `refs/`, and its `packed-refs.lock`), which
+    /// would refuse every later write: run at the server's start, before it
+    /// serves, when no receive-pack runs (one replica). The paths removed.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError::Io`].
+    pub fn clear_stale_locks(&self) -> Result<Vec<PathBuf>, AdminError> {
+        fn locks_under(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), AdminError> {
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_error(format!("reading {}", dir.display()))(e)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+                let path = entry.path();
+                let kind = entry
+                    .file_type()
+                    .map_err(io_error(format!("reading {}", path.display())))?;
+                if kind.is_dir() {
+                    locks_under(&path, found)?;
+                } else if path.extension().is_some_and(|e| e == "lock") {
+                    found.push(path);
+                }
+            }
+            Ok(())
         }
+        let mut found = Vec::new();
+        let installs = match fs::read_dir(self.repos()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+            Err(e) => return Err(io_error(format!("reading {}", self.repos().display()))(e)),
+        };
+        for install in installs {
+            let install = install
+                .map_err(io_error("reading the repositories"))?
+                .path();
+            if !install.is_dir() {
+                continue;
+            }
+            for repo in fs::read_dir(&install)
+                .map_err(io_error(format!("reading {}", install.display())))?
+            {
+                let repo = repo
+                    .map_err(io_error(format!("reading {}", install.display())))?
+                    .path();
+                if !repo.join("HEAD").exists() {
+                    continue;
+                }
+                locks_under(&repo.join("refs"), &mut found)?;
+                let packed = repo.join("packed-refs.lock");
+                if packed.exists() {
+                    found.push(packed);
+                }
+            }
+        }
+        for lock in &found {
+            remove_file(lock)?;
+        }
+        Ok(found)
     }
 
     /// The directories, each made when missing with its mode: the
@@ -189,7 +274,10 @@ fn remove_file(path: &Path) -> Result<bool, AdminError> {
 }
 
 /// The lines of a login file: each user and its hash, in file order.
-fn read_logins(path: &Path) -> Result<Vec<(String, String)>, AdminError> {
+/// A login file's lines, each a user and its hash.
+type LoginLines = Vec<(String, String)>;
+
+fn read_logins(path: &Path) -> Result<LoginLines, AdminError> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text
             .lines()
@@ -282,16 +370,7 @@ impl Admin {
 
     /// A key of the repository's config; none when unset.
     fn config(&self, dir: &Path, key: &str) -> Result<Option<String>, AdminError> {
-        let out = self.git(dir, &["config", "--get", key])?;
-        match out.status.code() {
-            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
-            Some(1) => Ok(None),
-            _ => Err(AdminError::Refused(format!(
-                "git config --get {key} in {}: {}",
-                dir.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))),
-        }
+        self.read_opt(dir, &["config", "--get", key])
     }
 
     fn lock(&self, path: &ServerPath) -> Result<agentfs_os::file_lock::FileLock, AdminError> {
@@ -523,19 +602,7 @@ impl Admin {
             }
         }
         for (file, lines) in files {
-            if let Some(dir) = file.parent() {
-                make_dir(dir, 0o2750)?;
-            }
-            let text: String = lines
-                .iter()
-                .filter_map(|(user, hash)| {
-                    Some(htpasswd_line(
-                        &LoginUser::parse(user).ok()?,
-                        &LoginHash::parse(hash)?,
-                    ))
-                })
-                .collect();
-            write_atomic(&file, text.as_bytes(), 0o640)?;
+            self.write_logins(&file, &lines)?;
         }
         Ok(None)
     }
@@ -638,6 +705,254 @@ impl Admin {
             }
         }
         Ok(RevokeResult::Revoked)
+    }
+
+    /// The repository `path`, which must exist, with its volume's prefix
+    /// and role.
+    fn existing(&self, path: &ServerPath) -> Result<(PathBuf, Prefix, Role), AdminError> {
+        let dir = self.root.repo(path);
+        if !dir.join("HEAD").exists() {
+            return Err(AdminError::Refused(format!(
+                "the server has no repository {path}"
+            )));
+        }
+        let get = |key: &str| -> Result<String, AdminError> {
+            self.config(&dir, key)?
+                .ok_or_else(|| AdminError::Refused(format!("repository {path} names no {key}")))
+        };
+        let volume = get("agentfs.volume")?;
+        let volume = VolumeName::parse(&volume)
+            .map_err(|e| AdminError::Refused(format!("agentfs.volume {volume:?}: {e}")))?;
+        let role =
+            Role::parse(&get("agentfs.role")?).map_err(|e| AdminError::Refused(e.to_string()))?;
+        Ok((dir, Prefix::of(&volume), role))
+    }
+
+    /// The audit fields of a change to the repository's logins or refs.
+    fn changed(&self, dir: &Path, by: &str) -> Result<(), AdminError> {
+        for (key, value) in [
+            ("agentfs.changedBy", by.to_owned()),
+            ("agentfs.changedAt", now()),
+        ] {
+            self.git_ok(dir, &["config", key, &value])?;
+        }
+        Ok(())
+    }
+
+    /// The users of `kind` in `path`'s login file, oldest generation
+    /// first, with every line of the file.
+    fn generations(
+        &self,
+        path: &ServerPath,
+        kind: LoginKind,
+    ) -> Result<(Vec<LoginUser>, LoginLines), AdminError> {
+        let lines = read_logins(&self.root.login_file(path, kind))?;
+        let mut users: Vec<LoginUser> = lines
+            .iter()
+            .filter_map(|(user, _)| LoginUser::parse(user).ok())
+            .filter(|user| user.kind == kind && user.volume == path.volume())
+            .collect();
+        users.sort_by_key(|user| user.generation);
+        Ok((users, lines))
+    }
+
+    /// `rotate begin`: a new random login of `kind` for `path`, its
+    /// generation one past the newest held, added beside the logins held,
+    /// so both are valid until [`Admin::rotate_finish`]. The login is
+    /// returned once; the server keeps only its hash.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError::Refused`] for a repository the server lacks, or whose
+    /// logins of `kind` are revoked.
+    pub fn rotate_begin(&self, path: &ServerPath, kind: LoginKind) -> Result<Login, AdminError> {
+        let _lock = self.lock(path)?;
+        let (dir, _, _) = self.existing(path)?;
+        let (users, mut lines) = self.generations(path, kind)?;
+        let newest = users.last().ok_or_else(|| {
+            AdminError::Refused(format!(
+                "repository {path} holds no {} login: it was revoked",
+                kind.as_str()
+            ))
+        })?;
+        let login = Login::generate(newest.next()).map_err(AdminError::Refused)?;
+        lines.push((
+            login.username.clone(),
+            LoginHash::of(&login).as_str().to_owned(),
+        ));
+        self.write_logins(&self.root.login_file(path, kind), &lines)?;
+        self.changed(&dir, "server-admin rotate begin")?;
+        Ok(login)
+    }
+
+    /// `rotate finish`: the logins of `kind` older than the newest removed,
+    /// once the home holds nothing an older writer login could still need
+    /// (R1): its `line` released, or last moved by the newest login (its
+    /// reflog's committer, which git http-backend names after the login),
+    /// and no `fenced/*` save left. It waits on nothing: until then it is
+    /// [`AdminError::RotationPending`], and the operator runs it again. A
+    /// producer login's older generations are removed at once.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError::RotationPending`]; [`AdminError::Refused`] for a
+    /// repository the server lacks or a login revoked.
+    pub fn rotate_finish(&self, path: &ServerPath, kind: LoginKind) -> Result<Rotated, AdminError> {
+        let _lock = self.lock(path)?;
+        let (dir, prefix, role) = self.existing(path)?;
+        let (users, lines) = self.generations(path, kind)?;
+        let newest = *users.last().ok_or_else(|| {
+            AdminError::Refused(format!(
+                "repository {path} holds no {} login: it was revoked",
+                kind.as_str()
+            ))
+        })?;
+        let removed: Vec<LoginUser> = users[..users.len() - 1].to_vec();
+        if removed.is_empty() {
+            return Ok(Rotated {
+                user: newest,
+                removed,
+            });
+        }
+        if kind == LoginKind::Writer && role == Role::Home {
+            self.home_allows_finish(&dir, &prefix, &newest)?;
+        }
+        let old: Vec<String> = removed.iter().map(ToString::to_string).collect();
+        let kept: Vec<(String, String)> = lines
+            .into_iter()
+            .filter(|(user, _)| !old.contains(user))
+            .collect();
+        self.write_logins(&self.root.login_file(path, kind), &kept)?;
+        self.changed(&dir, "server-admin rotate finish")?;
+        Ok(Rotated {
+            user: newest,
+            removed,
+        })
+    }
+
+    /// Whether the home in `dir` lets a writer rotation to `newest` finish
+    /// (the method above); [`AdminError::RotationPending`] naming why not.
+    fn home_allows_finish(
+        &self,
+        dir: &Path,
+        prefix: &Prefix,
+        newest: &LoginUser,
+    ) -> Result<(), AdminError> {
+        let pending = |why: String| AdminError::RotationPending { why };
+        let fenced = self.git_ok(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("{}fenced/", prefix.refs()),
+                &format!("{}fenced/", prefix.notes()),
+            ],
+        )?;
+        if let Some(first) = fenced.lines().next() {
+            return Err(pending(format!(
+                "{first} is a fenced writer's save: resolve it first (`resolve --ref`)"
+            )));
+        }
+        let line_ref = prefix.line();
+        let Some(value) = self.read_opt(
+            dir,
+            &["rev-parse", "--verify", "--quiet", line_ref.as_str()],
+        )?
+        else {
+            return Ok(());
+        };
+        let message = self.git_ok(dir, &["log", "-1", "--format=%B", &value])?;
+        let state = line::decode(&message)
+            .map_err(|e| AdminError::Refused(format!("{}: {e}", line_ref.as_str())))?
+            .state();
+        if state == LineState::Released {
+            return Ok(());
+        }
+        let mover = self.git_ok(dir, &["log", "-g", "-1", "--format=%gn", line_ref.as_str()])?;
+        if mover == newest.to_string() {
+            return Ok(());
+        }
+        Err(pending(format!(
+            "{} is held and was last moved by {}, not {newest}: restart the volume's pod with \
+             the new login, then run this again",
+            line_ref.as_str(),
+            if mover.is_empty() {
+                "an unknown login"
+            } else {
+                mover.as_str()
+            }
+        )))
+    }
+
+    /// `args`' output, trimmed; none when git exits 1 (a key or a ref
+    /// that is not there).
+    fn read_opt(&self, dir: &Path, args: &[&str]) -> Result<Option<String>, AdminError> {
+        let out = self.git(dir, args)?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+            Some(1) => Ok(None),
+            _ => Err(AdminError::Refused(format!(
+                "git {} in {}: {}",
+                args.join(" "),
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    }
+
+    /// `resolve`: one `fenced/*` or `diverged/*` save of the volume's
+    /// prefix deleted at the operator's request, once the operator has
+    /// kept what it holds (docs/runbooks/home-server.md); its value
+    /// returned. Any other ref is never deleted (principle 7).
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError::NotResolvable`] for any other ref, or one the
+    /// repository lacks.
+    pub fn resolve(&self, path: &ServerPath, name: &str) -> Result<CommitId, AdminError> {
+        let _lock = self.lock(path)?;
+        let (dir, prefix, _) = self.existing(path)?;
+        let not = || AdminError::NotResolvable {
+            name: name.to_owned(),
+        };
+        let rest = name
+            .strip_prefix(prefix.refs().as_str())
+            .or_else(|| name.strip_prefix(prefix.notes().as_str()))
+            .ok_or_else(not)?;
+        let save = match prefix.classify(name) {
+            Some(HomeName::Fenced) => true,
+            Some(HomeName::Other) => rest.starts_with("diverged/"),
+            _ => false,
+        };
+        if !save {
+            return Err(not());
+        }
+        let value = self
+            .read_opt(&dir, &["rev-parse", "--verify", "--quiet", name])?
+            .ok_or_else(not)?;
+        let commit: CommitId = value
+            .parse()
+            .map_err(|e| AdminError::Refused(format!("{name}: {e}")))?;
+        self.git_ok(&dir, &["update-ref", "-d", name, &value])?;
+        self.changed(&dir, "server-admin resolve")?;
+        Ok(commit)
+    }
+
+    /// `lines` written as the login file `file`, its hashes in nginx's form.
+    fn write_logins(&self, file: &Path, lines: &[(String, String)]) -> Result<(), AdminError> {
+        if let Some(dir) = file.parent() {
+            make_dir(dir, 0o2750)?;
+        }
+        let text: String = lines
+            .iter()
+            .filter_map(|(user, hash)| {
+                Some(htpasswd_line(
+                    &LoginUser::parse(user).ok()?,
+                    &LoginHash::parse(hash)?,
+                ))
+            })
+            .collect();
+        write_atomic(file, text.as_bytes(), 0o640)
     }
 
     /// Every repository of `install`, in path order: its volume, role and
@@ -1286,5 +1601,213 @@ mod tests {
         );
         assert_eq!(basic_auth("Bearer x"), None);
         assert_eq!(basic_auth("Basic !!!"), None);
+    }
+
+    /// A repository made through `ensure` with generation 1 of each login,
+    /// reflogs on, and git run in it as `who`.
+    struct Home {
+        f: Fixture,
+        path: ServerPath,
+        dir: PathBuf,
+        logins: VolumeLogins,
+    }
+
+    fn home() -> Home {
+        let f = fixture();
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&header(&f.east)), &body(&request("east", id, &logins))),
+            EnsureResult::Created
+        );
+        let path = path("east", id);
+        let dir = f.admin.root().repo(&path);
+        f.admin
+            .git_ok(&dir, &["config", "core.logAllRefUpdates", "always"])
+            .unwrap();
+        Home {
+            f,
+            path,
+            dir,
+            logins,
+        }
+    }
+
+    impl Home {
+        fn git(&self, who: &str, args: &[&str]) -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", who)
+                .env("GIT_AUTHOR_EMAIL", "a@example.invalid")
+                .env("GIT_COMMITTER_NAME", who)
+                .env("GIT_COMMITTER_EMAIL", "a@example.invalid")
+                .arg("--git-dir")
+                .arg(&self.dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+
+        fn prefix(&self) -> Prefix {
+            Prefix::of(&VolumeName::parse("apps.data.pvc-1").unwrap())
+        }
+
+        fn commit(&self, message: &str) -> CommitId {
+            let tree = self.git("t", &["mktree"]);
+            self.git("t", &["commit-tree", &tree, "-m", message])
+                .parse()
+                .unwrap()
+        }
+
+        /// `line` moved by the login `who` to a new line commit, held or
+        /// released.
+        fn move_line(&self, who: &LoginUser, held: bool) {
+            use agentfs_contracts::name::Label;
+            use agentfs_contracts::replication::line::{LineCommit, LineValue, encode};
+            use agentfs_contracts::replication::{BuiltPoint, Carried};
+            let tips = Carried {
+                at: BuiltPoint(1),
+                root: self.commit("root"),
+                collisions: Vec::new(),
+                rows: Vec::new(),
+                verify: None,
+                evidence: None,
+            };
+            let created = LineCommit::create(self.path.volume(), tips.clone());
+            let previous = LineValue::decoded(self.commit(&encode(&created)), &encode(&created))
+                .unwrap()
+                .0;
+            let hold = Label::parse("pod-a").unwrap();
+            let line = if held {
+                LineCommit::stage(self.path.volume(), hold, previous, tips)
+            } else {
+                LineCommit::release(self.path.volume(), hold, previous, tips)
+            };
+            let value = self.commit(&encode(&line));
+            self.git(
+                &who.to_string(),
+                &[
+                    "update-ref",
+                    self.prefix().line().as_str(),
+                    &value.to_string(),
+                ],
+            );
+        }
+    }
+
+    /// Mutation: skip `packed-refs.lock` → red.
+    #[test]
+    fn stale_locks_cleared_at_start() {
+        let h = home();
+        let lock = h.dir.join("refs/agentfs/apps.data.pvc-1/v0/line.lock");
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(&lock, "").unwrap();
+        let packed = h.dir.join("packed-refs.lock");
+        fs::write(&packed, "").unwrap();
+        let root = h.commit("root");
+        h.git("t", &["update-ref", "refs/heads/main", &root.to_string()]);
+        let mut cleared = h.f.admin.root().clear_stale_locks().unwrap();
+        cleared.sort();
+        let mut expected = vec![lock.clone(), packed.clone()];
+        expected.sort();
+        assert_eq!(cleared, expected);
+        assert!(!lock.exists() && !packed.exists());
+        assert!(h.dir.join("refs/heads/main").exists(), "refs are kept");
+        assert!(h.f.admin.root().clear_stale_locks().unwrap().is_empty());
+    }
+
+    /// A writer rotation finishes only once the home needs nothing the old
+    /// login may still write: pending while `line` was last moved by
+    /// generation 1 and while a `fenced/*` save remains; done after a
+    /// release by generation 2, which alone is kept.
+    /// Mutation: finish at once → red.
+    #[test]
+    fn rotation_finishes_only_on_the_new_generation() {
+        let h = home();
+        let admin = &h.f.admin;
+        let first = h.logins.writer.user().unwrap();
+        let new = admin.rotate_begin(&h.path, LoginKind::Writer).unwrap();
+        let second = new.user().unwrap();
+        assert_eq!(second, first.next());
+        let file = fs::read_to_string(admin.root().login_file(&h.path, LoginKind::Writer)).unwrap();
+        assert!(file.contains(&first.to_string()) && file.contains(&second.to_string()));
+        assert!(file.contains(LoginHash::of(&new).as_str()));
+        h.move_line(&first, true);
+        assert!(matches!(
+            admin.rotate_finish(&h.path, LoginKind::Writer),
+            Err(AdminError::RotationPending { .. })
+        ));
+        h.move_line(&second, true);
+        let fenced = h.prefix().fenced(
+            &agentfs_contracts::name::Label::parse("pod-a").unwrap(),
+            agentfs_contracts::replication::CarriedRef::Root,
+        );
+        let save = h.commit("save");
+        h.git("t", &["update-ref", fenced.as_str(), &save.to_string()]);
+        assert!(matches!(
+            admin.rotate_finish(&h.path, LoginKind::Writer),
+            Err(AdminError::RotationPending { .. })
+        ));
+        admin.resolve(&h.path, fenced.as_str()).unwrap();
+        h.move_line(&second, false);
+        let rotated = admin.rotate_finish(&h.path, LoginKind::Writer).unwrap();
+        assert_eq!(
+            rotated,
+            Rotated {
+                user: second,
+                removed: vec![first]
+            }
+        );
+        let file = fs::read_to_string(admin.root().login_file(&h.path, LoginKind::Writer)).unwrap();
+        assert!(!file.contains(&first.to_string()) && file.contains(&second.to_string()));
+        // Run again: nothing older is left.
+        assert_eq!(
+            admin
+                .rotate_finish(&h.path, LoginKind::Writer)
+                .unwrap()
+                .removed,
+            Vec::<LoginUser>::new()
+        );
+    }
+
+    /// Only a `fenced/*` or `diverged/*` save of the volume's prefix is
+    /// deleted, its value returned.
+    /// Mutation: delete any ref named → red.
+    #[test]
+    fn resolve_takes_only_saves() {
+        use agentfs_contracts::replication::CarriedRef;
+        let h = home();
+        let admin = &h.f.admin;
+        let value = h.commit("save");
+        let prefix = h.prefix();
+        let hold = agentfs_contracts::name::Label::parse("pod-a").unwrap();
+        let fenced = prefix.fenced(&hold, CarriedRef::Root);
+        let diverged = prefix.diverged(CarriedRef::Verify, value);
+        let root = prefix.carried(CarriedRef::Root);
+        let other = Prefix::of(&VolumeName::parse("apps.other.pvc-2").unwrap())
+            .fenced(&hold, CarriedRef::Root);
+        for name in [&fenced, &diverged, &root, &other] {
+            h.git("t", &["update-ref", name.as_str(), &value.to_string()]);
+        }
+        assert_eq!(admin.resolve(&h.path, fenced.as_str()).unwrap(), value);
+        assert_eq!(admin.resolve(&h.path, diverged.as_str()).unwrap(), value);
+        for name in [&root, &other, &fenced] {
+            assert!(
+                matches!(
+                    admin.resolve(&h.path, name.as_str()),
+                    Err(AdminError::NotResolvable { .. })
+                ),
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            h.git("t", &["rev-parse", root.as_str()]),
+            value.to_string(),
+            "the root is kept"
+        );
     }
 }

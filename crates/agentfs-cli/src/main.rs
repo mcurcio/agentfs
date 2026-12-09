@@ -219,6 +219,15 @@ enum Command {
         #[command(subcommand)]
         hook: Option<ServeGitHook>,
     },
+    /// The chart's git server's hook (`pre-receive`), which git runs in a
+    /// volume's repository: it reads the login from `REMOTE_USER` and the
+    /// repository's volume and role from its config, and needs no state
+    /// area.
+    #[command(hide = true)]
+    ServerHook {
+        #[command(subcommand)]
+        hook: ServerHookCommand,
+    },
     /// Push the volume's refs to its remotes once. With a daemon running
     /// (`run`, `serve-history`), asks it to commit and push now
     /// over its control socket; otherwise pushes directly. Exits 1 unless
@@ -309,6 +318,15 @@ enum Command {
         #[command(subcommand)]
         command: start_cmd::StartCommand,
     },
+}
+
+/// The chart's git server's hooks, run by `git receive-pack` in a volume's
+/// repository on the server.
+#[derive(Subcommand)]
+enum ServerHookCommand {
+    /// `pre-receive`: admit the whole push by its login and the
+    /// repository's role, or refuse it (exit 1, the reason on stderr).
+    PreReceive,
 }
 
 /// `serve-git`'s git hook, run by `git receive-pack` in the inbox.
@@ -603,6 +621,14 @@ fn real_main() -> Result<ExitCode> {
                 Some(ServeGitHook::Admit) => serve_git::admit_hook(&cli.state),
             };
         }
+        Command::ServerHook {
+            hook: ServerHookCommand::PreReceive,
+        } => {
+            // git runs the hook in the repository, `GIT_DIR` naming it.
+            let git_dir =
+                std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+            return server_hook::pre_receive(&git_dir);
+        }
         Command::Push {
             remotes,
             timeout,
@@ -716,6 +742,7 @@ fn recording_command(command: &Command) -> Option<&'static str> {
         | Command::Revert(_)
         | Command::Patch { .. }
         | Command::ServeGit { .. }
+        | Command::ServerHook { .. }
         | Command::Probe { .. } => None,
         Command::Fork {
             command: fork_cmd::ForkCommand::End(_),

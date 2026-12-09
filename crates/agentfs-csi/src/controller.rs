@@ -648,6 +648,8 @@ impl ControllerService {
         if existing(layout, handle, capacity_bytes, &claim)? {
             return Ok(response(capacity_bytes));
         }
+        self.mirror_on_server(req, &params, install.map(|i| i.0))
+            .await?;
         self.supervisor.ensure(handle, &params).await?;
         records::store_claim(
             layout,
@@ -665,6 +667,30 @@ impl ControllerService {
             params.profile
         );
         Ok(response(capacity_bytes))
+    }
+
+    /// A claim's server mirror (`serverMirror: "true"`), beside a node or
+    /// remote home: its plain repository and logins on the chart's git
+    /// server, through [`create_on_server`] with the install login. A claim
+    /// without one does nothing.
+    async fn mirror_on_server(
+        &self,
+        req: &CreateVolumeRequest,
+        params: &VolumeParams,
+        install: Option<Login>,
+    ) -> Result<(), Error> {
+        if params.identity.server_mirror.is_none() {
+            return Ok(());
+        }
+        let install =
+            install.ok_or_else(|| Error::FailedPrecondition(NO_INSTALL_LOGIN.to_owned()))?;
+        let handle = params.handle();
+        let ops = LiveServer {
+            supervisor: &self.supervisor,
+            handle: &handle,
+            params: Some(params),
+        };
+        create_on_server(&ops, &install, &params.identity, &req.name).await
     }
 
     /// CreateVolume of a remote-backed class (`homeRemote`): only
@@ -707,6 +733,7 @@ impl ControllerService {
                         made.0.hyphenated()
                     )));
                 }
+                self.mirror_on_server(req, params, install).await?;
             }
             VolumeHome::Server(_) => {
                 let install = install
@@ -1232,6 +1259,37 @@ mod tests {
         VolumeParams::from_create(pv, &parameters, Some(&InstallId::parse("east").unwrap()))
             .unwrap()
             .identity
+    }
+
+    /// A server mirror (`serverMirror: "true"`) beside a node home is a
+    /// plain follower: its Secret, then one plain repository, and no init,
+    /// so its home stays where the class put it.
+    #[tokio::test]
+    async fn a_server_mirror_is_a_plain_follower() {
+        let parameters = std::collections::HashMap::from([
+            ("profile".to_owned(), "p".to_owned()),
+            (crate::params::SERVER_MIRROR.to_owned(), "true".to_owned()),
+        ]);
+        let identity = VolumeParams::from_create(
+            "pvc-1",
+            &parameters,
+            Some(&InstallId::parse("east").unwrap()),
+        )
+        .unwrap()
+        .identity;
+        let id = identity.volume.id.0.hyphenated().to_string();
+        let fake = Fake::new(Ok(EnsureResult::Created), None);
+        assert_eq!(
+            create_on_server(&fake, &install(), &identity, "pvc-1").await,
+            Ok(())
+        );
+        assert_eq!(
+            fake.calls(),
+            [
+                "secret pvc-1".to_owned(),
+                format!("ensure east/{id}.git plain")
+            ]
+        );
     }
 
     /// Each answer of the server maps to its CSI code: `created` and

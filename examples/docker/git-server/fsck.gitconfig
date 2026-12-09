@@ -1,0 +1,127 @@
+# git 2.47.3
+# The fsck checks the chart's git server ignores (homes.gitconfig): every
+# message id of the git release named on the first line, which a test
+# (agentfs-csi's tests/server_git.rs) and the image's build hold to the git
+# the image runs, but `hasDotgit`. agentfs's tree history writes names
+# git's default fsck refuses (a `lines/` leaf of a `.gitattributes`, a
+# directory named `.gitattributes`); a tree entry `.git` stays refused.
+# The list is every id that release lets a repository demote to `ignore`
+# (its fatal ids, `nulInHeader` and `unterminatedHeader`, it does not); an
+# upgrade of git takes it again, and the test refuses an id git does not
+# know.
+[receive]
+	fsckObjects = true
+[receive "fsck"]
+	badDate = ignore
+[receive "fsck"]
+	badDateOverflow = ignore
+[receive "fsck"]
+	badEmail = ignore
+[receive "fsck"]
+	badFilemode = ignore
+[receive "fsck"]
+	badName = ignore
+[receive "fsck"]
+	badObjectSha1 = ignore
+[receive "fsck"]
+	badParentSha1 = ignore
+[receive "fsck"]
+	badRefFiletype = ignore
+[receive "fsck"]
+	badRefName = ignore
+[receive "fsck"]
+	badTagName = ignore
+[receive "fsck"]
+	badTimezone = ignore
+[receive "fsck"]
+	badTree = ignore
+[receive "fsck"]
+	badTreeSha1 = ignore
+[receive "fsck"]
+	badType = ignore
+[receive "fsck"]
+	duplicateEntries = ignore
+[receive "fsck"]
+	emptyName = ignore
+[receive "fsck"]
+	extraHeaderEntry = ignore
+[receive "fsck"]
+	fullPathname = ignore
+[receive "fsck"]
+	gitattributesBlob = ignore
+[receive "fsck"]
+	gitattributesLarge = ignore
+[receive "fsck"]
+	gitattributesLineLength = ignore
+[receive "fsck"]
+	gitattributesMissing = ignore
+[receive "fsck"]
+	gitattributesSymlink = ignore
+[receive "fsck"]
+	gitignoreSymlink = ignore
+[receive "fsck"]
+	gitmodulesBlob = ignore
+[receive "fsck"]
+	gitmodulesLarge = ignore
+[receive "fsck"]
+	gitmodulesMissing = ignore
+[receive "fsck"]
+	gitmodulesName = ignore
+[receive "fsck"]
+	gitmodulesParse = ignore
+[receive "fsck"]
+	gitmodulesPath = ignore
+[receive "fsck"]
+	gitmodulesSymlink = ignore
+[receive "fsck"]
+	gitmodulesUpdate = ignore
+[receive "fsck"]
+	gitmodulesUrl = ignore
+[receive "fsck"]
+	hasDot = ignore
+[receive "fsck"]
+	hasDotdot = ignore
+[receive "fsck"]
+	largePathname = ignore
+[receive "fsck"]
+	mailmapSymlink = ignore
+[receive "fsck"]
+	missingAuthor = ignore
+[receive "fsck"]
+	missingCommitter = ignore
+[receive "fsck"]
+	missingEmail = ignore
+[receive "fsck"]
+	missingNameBeforeEmail = ignore
+[receive "fsck"]
+	missingObject = ignore
+[receive "fsck"]
+	missingSpaceBeforeDate = ignore
+[receive "fsck"]
+	missingSpaceBeforeEmail = ignore
+[receive "fsck"]
+	missingTag = ignore
+[receive "fsck"]
+	missingTagEntry = ignore
+[receive "fsck"]
+	missingTaggerEntry = ignore
+[receive "fsck"]
+	missingTree = ignore
+[receive "fsck"]
+	missingType = ignore
+[receive "fsck"]
+	missingTypeEntry = ignore
+[receive "fsck"]
+	multipleAuthors = ignore
+[receive "fsck"]
+	nulInCommit = ignore
+[receive "fsck"]
+	nullSha1 = ignore
+[receive "fsck"]
+	treeNotSorted = ignore
+[receive "fsck"]
+	unknownType = ignore
+[receive "fsck"]
+	zeroPaddedDate = ignore
+[receive "fsck"]
+	zeroPaddedFilemode = ignore

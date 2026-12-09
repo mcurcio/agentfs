@@ -17,6 +17,8 @@ server:
     pullPolicy: IfNotPresent
   storage:
     size: 1Gi
+  # Low, so ci/e2e-chart-server.sh's writer stage of 8 MiB is over it.
+  producerMaxBytes: 1048576
 profiles:
   server:
     config: |

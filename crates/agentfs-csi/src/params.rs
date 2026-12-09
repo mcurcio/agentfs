@@ -13,6 +13,7 @@
 //! | `onDelete` | `retain` only: DeleteVolume keeps the volume |
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
 //! | `homeRemote` | a remote-backed volume: the remote of the profile that is its home, or `agentfs-server`, the chart's git server (`VolumeHome::Server`); its claims are ReadWriteOncePod only |
+//! | `serverMirror` | `"true"`: a plain repository for the claim on the chart's git server, `<install>/<id>.git`, beside any home but the server, with its own logins; `"false"` or absent: none |
 //!
 //! `startFrom`, `workloadMounts` and `onDelete: delete` are refused: they
 //! are not built on tree volumes. A node-homed volume never moves
@@ -101,7 +102,7 @@ pub enum ParamError {
     )]
     BadProfile(String),
     #[error(
-        "unknown StorageClass parameter {0:?} (known: profile, volumeName, onDelete, fork, homeRemote)"
+        "unknown StorageClass parameter {0:?} (known: profile, volumeName, onDelete, fork, homeRemote, serverMirror)"
     )]
     UnknownKey(String),
     #[error("unknown volume attribute {0:?} (known: profile, identity)")]
@@ -114,6 +115,15 @@ pub enum ParamError {
          and CreateVolume was given none (its repository is <install>/<volume id>.git)"
     )]
     ServerWithoutInstall,
+    /// `serverMirror` is `"true"` or `"false"`.
+    #[error("serverMirror {0:?}: expected \"true\" or \"false\"")]
+    BadServerMirror(String),
+    /// A server mirror of a volume whose home is the server.
+    #[error(
+        "serverMirror: \"true\" mirrors a volume to the chart's git server, and homeRemote \
+         agentfs-server already makes its home there"
+    )]
+    MirrorOfServerHome,
     /// The volume context's identity record.
     #[error("{0}")]
     Identity(#[from] IdentityError),
@@ -171,11 +181,17 @@ pub struct VolumeParams {
     pub identity: ClaimIdentity,
 }
 
-/// Whether the class's `homeRemote` is the chart's git server.
+/// The StorageClass parameter that mirrors a claim to the chart's git
+/// server: a plain repository beside its home, with its own logins.
+pub const SERVER_MIRROR: &str = "serverMirror";
+
+/// Whether the class makes a repository on the chart's git server: its
+/// `homeRemote` is the server, or it has `serverMirror: "true"`.
 pub fn is_server_class(parameters: &HashMap<String, String>) -> bool {
     parameters
         .get(HOME_REMOTE)
         .is_some_and(|home| home == SERVER_REMOTE)
+        || parameters.get(SERVER_MIRROR).is_some_and(|m| m == "true")
 }
 
 /// `onDelete`: only `retain` is built.
@@ -201,6 +217,7 @@ impl VolumeParams {
         let mut profile = None;
         let mut template = None;
         let mut remote = None;
+        let mut mirror = false;
         // Refusals in a fixed order, so a class with several gets the same
         // answer every time.
         let mut keys: Vec<&String> = parameters.keys().collect();
@@ -214,6 +231,13 @@ impl VolumeParams {
                 "startFrom" => return Err(ParamError::StartFromNotBuilt),
                 "workloadMounts" => return Err(ParamError::WorkloadMountsNotBuilt),
                 HOME_REMOTE => remote = Some(remote_name(value)?),
+                SERVER_MIRROR => {
+                    mirror = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        other => return Err(ParamError::BadServerMirror(other.to_owned())),
+                    }
+                }
                 "fork" if value == "false" => {}
                 "fork" if value == "true" => return Err(ParamError::ForkClass),
                 "fork" => return Err(ParamError::BadFork(value.clone())),
@@ -239,13 +263,24 @@ impl VolumeParams {
             }
             Some(remote) => VolumeHome::Remote(remote),
         };
+        let server_mirror = match (mirror, &home) {
+            (false, _) => None,
+            (true, VolumeHome::Server(_)) => return Err(ParamError::MirrorOfServerHome),
+            (true, VolumeHome::Node | VolumeHome::Remote(_)) => {
+                let install = install.ok_or(ParamError::ServerWithoutInstall)?;
+                Some(ServerRepo::new(
+                    ServerPath::of(install.clone(), id),
+                    Role::Plain,
+                ))
+            }
+        };
         Ok(Self {
             profile,
             identity: ClaimIdentity {
                 version: IDENTITY_VERSION,
                 volume: VolumeIdentity { name, id },
                 home,
-                server_mirror: None,
+                server_mirror,
             },
         })
     }
@@ -598,7 +633,7 @@ mod tests {
         assert_eq!(
             refused(&[("branch", "main")]),
             "unknown StorageClass parameter \"branch\" (known: profile, volumeName, onDelete, \
-             fork, homeRemote)"
+             fork, homeRemote, serverMirror)"
         );
         assert_eq!(
             refused(&[("link", "linked")]),
@@ -850,6 +885,48 @@ mod tests {
         assert_eq!(
             VolumeParams::from_context(&p.handle(), &p.to_context()),
             Ok(p)
+        );
+    }
+
+    /// `serverMirror: "true"` makes a plain repository on the chart's git
+    /// server beside a node or remote home, under the install login's
+    /// install; a server home has none.
+    #[test]
+    fn a_server_mirror_is_plain() {
+        let east = InstallId::parse("east").unwrap();
+        let class = with_meta(&[("profile", "p"), (SERVER_MIRROR, "true")]);
+        assert!(is_server_class(&class));
+        assert!(!is_server_class(&map(&[(SERVER_MIRROR, "false")])));
+        assert_eq!(
+            create("pvc-1", &class),
+            Err(ParamError::ServerWithoutInstall)
+        );
+        let p = VolumeParams::from_create("pvc-1", &class, Some(&east)).unwrap();
+        assert_eq!(p.home(), &VolumeHome::Node);
+        let mirror = p.identity.server_mirror.as_ref().unwrap();
+        assert_eq!(
+            mirror.path().to_string(),
+            format!("east/{}.git", p.handle())
+        );
+        assert_eq!(mirror.role(), Role::Plain);
+        assert_eq!(
+            VolumeParams::from_context(&p.handle(), &p.to_context()),
+            Ok(p)
+        );
+        let off = with_meta(&[("profile", "p"), (SERVER_MIRROR, "false")]);
+        assert_eq!(create("pvc-1", &off).unwrap().identity.server_mirror, None);
+        assert_eq!(
+            create("pvc-1", &map(&[("profile", "p"), (SERVER_MIRROR, "yes")])),
+            Err(ParamError::BadServerMirror("yes".into()))
+        );
+        let both = with_meta(&[
+            ("profile", "p"),
+            (HOME_REMOTE, "agentfs-server"),
+            (SERVER_MIRROR, "true"),
+        ]);
+        assert_eq!(
+            VolumeParams::from_create("pvc-1", &both, Some(&east)),
+            Err(ParamError::MirrorOfServerHome)
         );
     }
 }

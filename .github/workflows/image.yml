@@ -309,20 +309,28 @@ jobs:
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
 
   # The chart's git server image (examples/docker/git-server, docs/helm.md
-  # "The git server"): built, then a push and a refused password in its
+  # "The git server"): built on the agentfs image the build job made (its
+  # `agentfs`, the server's pre-receive hook, from AGENTFS_IMAGE), then a push and a refused password in its
   # `serve` mode as a non-root user (uid 33, read-only root filesystem,
   # htpasswd from a file). The chart's `serve-homes` on kind is f8.yml's
   # e2e-chart-server.
   git-server:
     name: git server image
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/docker-hub-mirror
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentfs-image
+          path: ${{ runner.temp }}
       - name: build
         run: |
+          docker load -i "$RUNNER_TEMP/agentfs-image.tar"
           docker build -t agentfs-git-server:ci \
+            --build-arg AGENTFS_IMAGE=agentfs:ci \
             --label org.opencontainers.image.source=https://github.com/mcurcio/agentfs \
             --label "org.opencontainers.image.description=The agentfs CSI chart's minimal git server" \
             examples/docker/git-server

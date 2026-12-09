@@ -107,7 +107,8 @@ fn claim(handle: &str, context: &HashMap<String, String>) -> Result<Option<Volum
 }
 
 impl NodeService {
-    /// On the chart's git server, the volume's writer login as the kubelet
+    /// For a volume homed or mirrored on the chart's git server
+    /// (`serverMirror`), the volume's writer login as the kubelet
     /// brought it from the Secret the PV names (`nodePublishSecretRef`),
     /// stored before the host starts: `FAILED_PRECONDITION` when it is
     /// missing, or its user is not the writer of this claim's volume id
@@ -119,7 +120,9 @@ impl NodeService {
         params: &VolumeParams,
         secrets: &HashMap<String, String>,
     ) -> Result<(), Error> {
-        if !matches!(params.home(), VolumeHome::Server(_)) {
+        if !matches!(params.home(), VolumeHome::Server(_))
+            && params.identity.server_mirror.is_none()
+        {
             return Ok(());
         }
         let login = Login::from_secrets(secrets).ok_or_else(|| {

@@ -22,7 +22,7 @@ use clap::Parser;
 
 use agentfs_contracts::units::duration_arg;
 
-use agentfs_contracts::identity::InstallId;
+use agentfs_contracts::identity::{InstallId, ServerPath};
 use agentfs_csi::controller::ControllerService;
 use agentfs_csi::identity::IdentityService;
 use agentfs_csi::launcher::{AgentfsLauncher, PluginIdentity};
@@ -146,7 +146,63 @@ enum AdminCommand {
     /// `install rotate <name>` prints a new one, the old one refused.
     #[command(subcommand)]
     Install(InstallCommand),
+    /// A volume's login rotated in two steps: `rotate begin` adds the next
+    /// generation and prints its credentials file once; `rotate finish`
+    /// removes the older generations once the home allows it, else exits
+    /// 75 and is run again.
+    #[command(subcommand)]
+    Rotate(RotateCommand),
+    /// Delete one `fenced/*` or `diverged/*` save of a volume's repository,
+    /// once its contents are kept elsewhere; prints the commit it named.
+    /// Any other ref is refused.
+    Resolve {
+        /// The repository, `<install>/<id>.git`.
+        #[arg(long)]
+        repository: String,
+        /// The save's full ref name.
+        #[arg(long = "ref")]
+        name: String,
+    },
 }
+
+#[derive(Debug, clap::Subcommand)]
+enum RotateCommand {
+    /// Add the login's next generation; prints its credentials file.
+    Begin(RotateArgs),
+    /// Remove the login's older generations, or exit 75 while the home
+    /// still needs them.
+    Finish(RotateArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct RotateArgs {
+    /// The repository, `<install>/<id>.git`.
+    #[arg(long)]
+    repository: String,
+    /// Which login: `writer` (the volume's host) or `producer`.
+    #[arg(long, value_enum)]
+    kind: Kind,
+}
+
+/// A login's kind, as the operator names it.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Kind {
+    Writer,
+    Producer,
+}
+
+impl From<Kind> for agentfs_contracts::identity::LoginKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Writer => Self::Writer,
+            Kind::Producer => Self::Producer,
+        }
+    }
+}
+
+/// `rotate finish`'s exit status while the home still needs an older login
+/// (EX_TEMPFAIL): run it again later.
+const ROTATION_PENDING: i32 = 75;
 
 #[derive(Debug, clap::Subcommand)]
 enum InstallCommand {
@@ -347,6 +403,37 @@ async fn server_admin(args: AdminArgs) -> Result<(), String> {
             }
             .map_err(|e| e.to_string())?;
             print!("{}", login.credentials_file());
+            Ok(())
+        }
+        AdminCommand::Rotate(RotateCommand::Begin(args)) => {
+            let path = ServerPath::parse(&args.repository).map_err(|e| e.to_string())?;
+            let login = admin
+                .rotate_begin(&path, args.kind.into())
+                .map_err(|e| e.to_string())?;
+            print!("{}", login.credentials_file());
+            Ok(())
+        }
+        AdminCommand::Rotate(RotateCommand::Finish(args)) => {
+            let path = ServerPath::parse(&args.repository).map_err(|e| e.to_string())?;
+            match admin.rotate_finish(&path, args.kind.into()) {
+                Ok(rotated) => {
+                    for user in &rotated.removed {
+                        println!("removed {user}");
+                    }
+                    println!("kept {}", rotated.user);
+                    Ok(())
+                }
+                Err(e @ agentfs_csi::server_admin::AdminError::RotationPending { .. }) => {
+                    eprintln!("agentfs-csi: {e}");
+                    std::process::exit(ROTATION_PENDING);
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        AdminCommand::Resolve { repository, name } => {
+            let path = ServerPath::parse(&repository).map_err(|e| e.to_string())?;
+            let value = admin.resolve(&path, &name).map_err(|e| e.to_string())?;
+            println!("{value}");
             Ok(())
         }
     }

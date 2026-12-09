@@ -6,20 +6,28 @@
 //! `agentfs_service::server_pre_receive` and refuses the whole push (exit 1,
 //! the reason on its standard error, which git relays) when the service
 //! does. The judges are the domains', reached only through the service.
-//!
-//! The interface is frozen by milestone 2's interface commit; slice S5 writes
-//! the body and its subcommand.
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "milestone 2's interface commit froze the interface; slice S5 writes the body"
-)]
 
+use std::io::Read as _;
 use std::path::Path;
 use std::process::ExitCode;
+
+use anyhow::Context as _;
 
 /// The hook, run by `git receive-pack` in the repository `git_dir`: exit 0
 /// admits the push, 1 refuses it whole.
 pub(crate) fn pre_receive(git_dir: &Path) -> anyhow::Result<ExitCode> {
-    todo!()
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("reading the hook's input")?;
+    let user = std::env::var("REMOTE_USER").ok();
+    Ok(
+        match agentfs_service::server_pre_receive(git_dir, user.as_deref(), &input) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("agentfs: push refused: {why}");
+                ExitCode::FAILURE
+            }
+        },
+    )
 }

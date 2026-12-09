@@ -237,6 +237,11 @@ server:
   service:
     # -- The Service's port (HTTPS).
     port: 8443
+  # -- The largest push a producer may send to a volume's inbox
+  # (`/inbox/<install>/<id>.git`), in bytes: nginx's `client_max_body_size`
+  # and git's `receive.maxInputSize` there. A volume's own writer has no
+  # bound.
+  producerMaxBytes: 67108864
   networkPolicy:
     # -- A NetworkPolicy admitting traffic to the server's pod only from this
     # chart's node plugin pods (the only ones that reach it), on its HTTPS
@@ -271,4 +276,7 @@ server:
 # volume on that remote, its home, and its claims (ReadWriteOncePod) on any
 # node; `homeRemote: agentfs-server` keeps it on the chart's git server
 # (homeServer), and the chart adds the class's four secret parameters.
+# `serverMirror: "true"` on a class with any other home adds a plain
+# repository for each claim on the chart's git server, with its own logins,
+# and the same four secret parameters.
 storageClasses: []

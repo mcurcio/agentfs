@@ -40,13 +40,16 @@
 //! - **Admit before keeping.** `git receive-pack` runs with
 //!   `core.hooksPath` set to agentfs's own hooks in the state area
 //!   (`serve-git/hooks`, `0700`, written at each start): `pre-receive` is
-//!   [`admit_hook`], which refuses the whole push unless every update is a
+//!   [`admit_hook`], which finds the pusher and its rights and hands the
+//!   push to the inbox's one judge (`agentfs_service::inbox_pre_receive`,
+//!   over `agentfs_patches::admit::inbox`, which the chart's git server's
+//!   hook runs too): the whole push is refused unless every update is a
 //!   create of `inbox/<n>`, or an update of one not landed, by a pusher
 //!   with `offer` (and `barrier` for a barrier), whose tip reads as a patch
-//!   ([`InboxRepo::read_patch`] with no unfit reason). It reads the pushed
-//!   objects while git still holds them in quarantine; a refused push's
-//!   objects are discarded. It judges and lands nothing: the next patch run
-//!   does (`agentfs patch apply`, or a boot).
+//!   with no unfit reason. It reads the pushed objects while git still
+//!   holds them in quarantine; a refused push's objects are discarded. It
+//!   judges and lands nothing: the next patch run does (`agentfs patch
+//!   apply`, or a boot).
 //!
 //! Costs: plain HTTP only (TLS belongs to a fronting proxy), one volume per
 //! process, no SSH transport. Request bodies are spooled to a file under
@@ -65,12 +68,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-use agentfs_contracts::patches::{HoldReason, InboxPatch, PatchNumber, Unfit, Verdict};
+use agentfs_contracts::patches::ProducerRights;
 use agentfs_contracts::replication::{CommitId, Prefix};
 use agentfs_core::patch::admit::{self, Pusher, Right};
 use agentfs_engine::inbox::{self, InboxRepo};
 use agentfs_engine::operator_settings::{self, OperatorSettings};
-use agentfs_engine::patch_store;
 use agentfs_git::git_cli;
 use agentfs_os::file_lock::{FileLock, Mode};
 
@@ -90,9 +92,6 @@ const HOOKS: &str = "hooks";
 /// The volume's history repository in the state area, whose objects
 /// fetches read.
 const HISTORY: &str = "history.git";
-
-/// The all-zero object id git gives a created or deleted ref's other side.
-const ZERO: &str = "0000000000000000000000000000000000000000";
 
 /// One repository `serve-git` hands to `git http-backend`.
 struct Repo {
@@ -574,33 +573,8 @@ pub(crate) fn admit_hook(state: &Path) -> Result<ExitCode> {
     })
 }
 
-/// One line of the hook's input, `<old> <new> <ref>`; `None` for the
-/// all-zero id of a created ref's old side or a deleted ref's new side.
-#[derive(Debug, PartialEq, Eq)]
-struct RefUpdate {
-    old: Option<CommitId>,
-    new: Option<CommitId>,
-    name: String,
-}
-
-impl RefUpdate {
-    fn parse(line: &str) -> Option<Self> {
-        let side = |word: &str| -> Option<Option<CommitId>> {
-            if word == ZERO {
-                Some(None)
-            } else {
-                word.parse().ok().map(Some)
-            }
-        };
-        let mut words = line.split_whitespace();
-        let old = side(words.next()?)?;
-        let new = side(words.next()?)?;
-        let name = words.next()?.to_owned();
-        words.next().is_none().then_some(Self { old, new, name })
-    }
-}
-
-/// Judges a whole push (all or nothing; see the module docs).
+/// Judges a whole push (all or nothing; see the module docs): the pusher
+/// named by `REMOTE_USER` with its rights, then the inbox's one judge.
 fn admit_push(state: &Path, input: &str) -> Result<(), String> {
     let user = std::env::var("REMOTE_USER")
         .map_err(|_| "no authenticated pusher (REMOTE_USER is not set)".to_owned())?;
@@ -609,123 +583,11 @@ fn admit_push(state: &Path, input: &str) -> Result<(), String> {
         .iter()
         .find(|p| p.name == user)
         .ok_or_else(|| format!("{user} is not a pusher of this volume"))?;
-    let identity = match launcher::found(state) {
-        Ok(Ok(identity)) => identity,
-        Ok(Err(_)) => return Err(format!("{} holds no tree volume", state.display())),
-        Err(e) => return Err(format!("{e:#}")),
+    let rights = ProducerRights {
+        offer: pusher.rights.contains(&Right::Offer),
+        barrier: pusher.rights.contains(&Right::Barrier),
     };
-    let prefix = Prefix::of(&identity.name);
-    let updates = input
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| RefUpdate::parse(l).ok_or_else(|| format!("bad hook input {l:?}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let landed = patch_store::read_built(state)
-        .map_err(|e| format!("reading the patch queue's row: {e}"))?
-        .map(|row| row.value)
-        .unwrap_or_default();
-    let mut pushed: Option<(Scratch, InboxRepo)> = None;
-    for update in &updates {
-        let Some(new) = update.new else {
-            return Err(format!("deleting {} is not allowed", update.name));
-        };
-        let Some(number) = update
-            .name
-            .strip_prefix(prefix.inbox_refs().as_str())
-            .and_then(|n| n.parse::<PatchNumber>().ok())
-        else {
-            return Err(format!(
-                "{} is not a ref pushers write: only {}<n>, ten digits from 0000000001",
-                update.name,
-                prefix.inbox_refs()
-            ));
-        };
-        need(pusher, Right::Offer, &format!("offer patch {number}"))?;
-        if landed
-            .patches
-            .get(&number)
-            .is_some_and(|record| matches!(record.verdict, Verdict::Landed { .. }))
-        {
-            return Err(format!(
-                "patch {number} has landed: its number is not used again"
-            ));
-        }
-        let reader = match &pushed {
-            Some(reader) => reader,
-            None => {
-                let scratch = Scratch::pushed(state)?;
-                let inbox = InboxRepo::reading(scratch.path(), &prefix);
-                pushed.insert((scratch, inbox))
-            }
-        };
-        let patch = reader
-            .1
-            .read_patch(number, new)
-            .map_err(|e| format!("patch {number}: its tip cannot be read as a commit: {e}"))?;
-        if let Some(unfit) = &patch.unfit {
-            return Err(format!("patch {number}: {}", unfit_reason(unfit)));
-        }
-        if patch.barrier {
-            need(
-                pusher,
-                Right::Barrier,
-                &format!("offer barrier patch {number}"),
-            )?;
-        }
-        // Replacing a barrier, whatever with, removes it; a tip that cannot
-        // be read counts as one.
-        if let Some(old) = update.old
-            && reader
-                .1
-                .read_patch(number, old)
-                .map_or(true, |old: InboxPatch| old.barrier)
-        {
-            need(
-                pusher,
-                Right::Barrier,
-                &format!("replace barrier patch {number}"),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// `Ok` when `pusher` holds `right`, else why the push is refused.
-fn need(pusher: &Pusher, right: Right, what: &str) -> Result<(), String> {
-    if pusher.rights.contains(&right) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} may not {what} (the `{}` right is needed)",
-            pusher.name,
-            right.as_str()
-        ))
-    }
-}
-
-/// Why an unfit tip is refused, in the queue's words (the hold it would
-/// get).
-fn unfit_reason(unfit: &Unfit) -> String {
-    match unfit {
-        Unfit::MergeCommit => format!(
-            "{}: a patch has one parent",
-            HoldReason::MergeCommit.as_str()
-        ),
-        Unfit::TooLarge { paths } => format!(
-            "{}: {paths} paths differ from its parent, more than {}",
-            HoldReason::TooLarge.as_str(),
-            agentfs_contracts::patches::MAX_PATCH_PATHS
-        ),
-        Unfit::Unsupported { paths } if paths.is_empty() => format!(
-            "{}: a patch has a parent on the root's line",
-            HoldReason::Unsupported.as_str()
-        ),
-        Unfit::Unsupported { paths } => format!(
-            "{}: outside the volume's layout: {}",
-            HoldReason::Unsupported.as_str(),
-            paths.join(", ")
-        ),
-    }
+    agentfs_service::inbox_pre_receive(state, rights, input).map_err(|why| why.to_string())
 }
 
 /// The kinds of scratch [`Scratch`] makes under `serve-git/`, and the
@@ -791,29 +653,6 @@ impl Scratch {
 
     fn path(&self) -> &Path {
         self.dir.path()
-    }
-
-    /// The repository a push's tips are read through: its alternates are
-    /// the push's quarantined objects (`GIT_QUARANTINE_PATH`), the inbox's
-    /// objects and `history.git`'s, so [`InboxRepo::read_patch`] reads a tip
-    /// git has not kept yet.
-    fn pushed(state: &Path) -> Result<Self, String> {
-        let mut alternates = Vec::new();
-        if let Some(quarantine) = std::env::var_os("GIT_QUARANTINE_PATH")
-            .or_else(|| std::env::var_os("GIT_OBJECT_DIRECTORY"))
-        {
-            let quarantine = PathBuf::from(quarantine);
-            alternates.push(if quarantine.is_absolute() {
-                quarantine
-            } else {
-                // receive-pack runs its hooks in the inbox.
-                state.join("inbox.git").join(quarantine)
-            });
-        }
-        alternates.push(state.join("inbox.git").join("objects"));
-        alternates.push(state.join(HISTORY).join("objects"));
-        Self::make(state, "admit", &alternates)
-            .map_err(|e| format!("reading the pushed objects: {e}"))
     }
 
     /// What one fetch request is served from: the refs a producer reads
@@ -962,20 +801,6 @@ mod tests {
         let push = push_config(Path::new("/h"));
         assert!(push.contains(&"core.hooksPath=/h".to_owned()));
         assert!(push.contains(&"http.uploadpack=false".to_owned()));
-    }
-
-    #[test]
-    fn hook_input_parses() {
-        let tip = "1".repeat(40);
-        let created = RefUpdate::parse(&format!("{ZERO} {tip} refs/x")).unwrap();
-        assert_eq!(created.old, None);
-        assert_eq!(created.new, Some(tip.parse().unwrap()));
-        assert_eq!(created.name, "refs/x");
-        let deleted = RefUpdate::parse(&format!("{tip} {ZERO} refs/x")).unwrap();
-        assert_eq!(deleted.new, None);
-        assert!(RefUpdate::parse(&format!("{tip} {tip}")).is_none());
-        assert!(RefUpdate::parse(&format!("{tip} {tip} refs/x extra")).is_none());
-        assert!(RefUpdate::parse("nothex nothex refs/x").is_none());
     }
 
     /// A start sweeps only the scratch entries it can lock: a live scratch

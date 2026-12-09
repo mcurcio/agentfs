@@ -24,8 +24,9 @@
 #      ensure answers an existing repository 200 with no login, refuses a
 #      login it holds with another hash (409) and a volumeId that is not
 #      the path's (400), and is forbidden under another install;
-#   f. the hook: a non-fast-forward root, a deletion, an inbox ref and refs
-#      outside the volume's prefix are refused, and the root is unchanged;
+#   f. the hook (agentfs server-hook pre-receive): a root moved without
+#      `line`, a deletion, a writer's inbox ref and refs outside the
+#      volume's prefix are refused, and the root is unchanged;
 #   g. a move: a new pod on the claim reads the old pod's write (the
 #      host's leased line updates are accepted); the volume's login and
 #      settings leave the node with it;
@@ -34,14 +35,22 @@
 #      hashes gives them back, and a static PV of the same identity
 #      attaches the kept volume to a new claim whose pod reads the write;
 #   i. a new default certificate is published and a new claim is made
-#      with it;
+#      with it; ref locks planted in a repository are gone after the
+#      server's restart, and its setup names each;
 #   j. admission: a class without its secret parameters is refused, and
 #      the node plugin's account may create no Secret but a home's;
 #   k. a second install (`install add`): its login creates only under its
 #      own name, with the hash of a login made here, and that login
 #      reaches nothing of the first's; `install rotate` refuses its old
 #      login and serves the new one;
-#   l. the NetworkPolicy: on by default, admitting the node plugin alone
+#   l. a writer's login rotated: `rotate finish` exits 75 while the pod
+#      serves with generation 1, and finishes once the restarted pod
+#      serves with generation 2 from the Secret, generation 1 then
+#      refused; many blobs, more than server.producerMaxBytes together,
+#      land in one stage of the writer's; a producer's patch, pushed to
+#      /inbox with the volume's producer login, lands with the restarted
+#      pod's stage, and the producer may not write the root;
+#   m. the NetworkPolicy: on by default, admitting the node plugin alone
 #      (every step above runs through it); a pod outside the
 #      chart cannot connect to the server until it is one of
 #      server.networkPolicy.extraPeers. kindnet, kind's CNI, enforces it.
@@ -151,6 +160,7 @@ g() { # login git-args...
     -c "http.extraHeader=Authorization: Basic $(printf %s "$login" | base64 -w0)" "$@"
 }
 repo_url() { echo "https://$HOST:$PORT/git/$1.git"; } # <install>/<id>
+inbox_url() { echo "https://$HOST:$PORT/inbox/$1.git"; } # <install>/<id>
 # A ref's value on the server, read with <login>.
 remote_ref() { # login repo ref
   local said
@@ -431,7 +441,7 @@ refused "a non-fast-forward root is refused" push1 "+HEAD:refs/agentfs/$VOL1/v0/
 refused "a deletion is refused" push1 ":refs/agentfs/$VOL1/v0/line"
 refused "an inbox ref is refused" push1 "HEAD:refs/agentfs/$VOL1/v0/inbox/0000000001"
 refused "another volume's prefix is refused" push1 "HEAD:refs/agentfs/$VOL2/v0/root"
-refused "a branch is refused" push1 "HEAD:refs/heads/main"
+grep -q "agentfs: push refused:" "$WORK/refused.log" || fail "the refusal is not the hook's: $(cat "$WORK/refused.log")"
 assert_eq "$ROOT1" "$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")" "the root is unchanged"
 
 step "(g) a move: a new pod reads the old pod's write"
@@ -499,8 +509,18 @@ step "(i) a new default certificate"
 # A new default certificate: its names' record removed, the pod restarted.
 OLD_CA=$(cat "$CA")
 kd exec "$SERVER-0" -c admin -- rm /srv/git/tls/names
+# Ref locks a push cut short by a stop would leave: the restart's setup
+# removes them before the server serves.
+LOCKS="/srv/git/repos/$REPO2.git/refs/agentfs/$VOL2/v0/root.lock /srv/git/repos/$REPO2.git/packed-refs.lock"
+kd exec "$SERVER-0" -c admin -- sh -c "touch $LOCKS"
 kd delete pod "$SERVER-0" --wait=true
 kd wait --for=condition=Ready "pod/$SERVER-0" --timeout=180s >/dev/null || fail "the server never came back"
+kd exec "$SERVER-0" -c admin -- sh -c "for l in $LOCKS; do test ! -e \$l || exit 1; done" ||
+  fail "a planted ref lock outlived the server's restart"
+setup_log=$(kd logs "$SERVER-0" -c setup)
+for lock in $LOCKS; do
+  assert_contains "$setup_log" "server-setup: removed $lock" "the setup removed and named $lock"
+done
 fetch_ca
 [ "$(cat "$CA")" != "$OLD_CA" ] || fail "the setup did not publish a new CA"
 pass "the setup made a new certificate and published its CA"
@@ -552,7 +572,62 @@ assert_eq 401 "${said%% *}" "a rotated install login refuses the old one"
 said=$(ensure "$ROT_LOGIN" east "east/$PROBE.git" probe "$PROBE")
 assert_eq 200 "${said%% *}" "and serves the new one"
 
-step "(l) the NetworkPolicy"
+step "(l) a rotation, a stage of many blobs, and a producer's patch"
+# Generation 2 of volume 2's writer begins while its pod serves with 1.
+ROTATED=$(kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate begin --repository "$REPO2.git" --kind writer)
+NEW2="$(sed -n 's/^username=//p' <<<"$ROTATED"):$(sed -n 's/^password=//p' <<<"$ROTATED")"
+assert_eq "$ID2-writer.2" "${NEW2%%:*}" "rotate begin prints generation 2's login"
+finish2() { kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate finish --repository "$REPO2.git" --kind writer; }
+status=0
+finish2 || status=$?
+assert_eq 75 "$status" "rotate finish is pending while the pod serves with generation 1"
+# The operator's step: the new login in the Secret, for the next pod.
+kd patch secret "agentfs-home-$PV2" --type merge \
+  -p "{\"stringData\":{\"username\":\"${NEW2%%:*}\",\"password\":\"${NEW2#*:}\"}}"
+# Many blobs, each under server.producerMaxBytes (1 MiB here) and 8 MiB
+# together, written at once: the writer's location has no body bound.
+ka exec two-writer -- sh -c 'mkdir /data/blobs && for i in $(seq 64); do head -c 131072 /dev/urandom >/data/blobs/$i.bin; done'
+leave two "$ID2"
+rm -rf "$WORK/read.git"
+git init -q --bare "$WORK/read.git"
+g "$NEW2" --git-dir "$WORK/read.git" fetch -q "$(repo_url "$REPO2")" "refs/agentfs/$VOL2/v0/root:refs/read" ||
+  fail "generation 2's login does not read the repository"
+blobs=$(git --git-dir "$WORK/read.git" ls-tree -r --name-only refs/read files)
+assert_eq 64 "$(grep -c '/blobs/[0-9]*\.bin$' <<<"$blobs" || true)" "the server holds all 64 blobs"
+# A producer's patch, built with plain git on the root and pushed to the
+# inbox with the volume's producer login.
+PRODUCER2="$(kd get secret "agentfs-home-$PV2" -o jsonpath='{.data.producerUsername}' | base64 -d):$(kd get secret "agentfs-home-$PV2" -o jsonpath='{.data.producerPassword}' | base64 -d)"
+refused "the producer login is refused on the writers' location" g "$PRODUCER2" ls-remote "$(repo_url "$REPO2")"
+PG="$WORK/producer.git"
+rm -rf "$PG"
+git init -q --bare "$PG"
+g "$PRODUCER2" --git-dir "$PG" fetch -q "$(inbox_url "$REPO2")" "refs/agentfs/$VOL2/v0/root:refs/root" ||
+  fail "the producer login does not read the inbox's repository"
+blob=$(printf patched | git --git-dir "$PG" hash-object -w --stdin)
+export GIT_INDEX_FILE="$WORK/producer.index"
+git --git-dir "$PG" read-tree refs/root
+git --git-dir "$PG" update-index --add --cacheinfo "100644,$blob,files/$(tree_git_fanned patched.txt)"
+tree=$(git --git-dir "$PG" write-tree)
+unset GIT_INDEX_FILE
+patch=$(git --git-dir "$PG" -c user.name=producer -c user.email=producer@example.invalid \
+  commit-tree "$tree" -p refs/root -m "a producer's patch")
+refused "a producer may not write the root" \
+  g "$PRODUCER2" --git-dir "$PG" push "$(inbox_url "$REPO2")" "$patch:refs/agentfs/$VOL2/v0/root"
+g "$PRODUCER2" --git-dir "$PG" push -q "$(inbox_url "$REPO2")" "$patch:refs/agentfs/$VOL2/v0/inbox/0000000001" ||
+  fail "the producer's patch was refused"
+pass "the producer's patch is queued in the inbox"
+# The restarted pod: generation 2 from the Secret, the patch landed by
+# its lay-out, before its view opens.
+pod two
+assert_eq patched "$(ka exec two-writer -- cat /data/patched.txt)" "the restarted pod reads the producer's patch"
+assert_eq 64 "$(ka exec two-writer -- ls /data/blobs | wc -l)" "and the 64 blobs"
+until_ok 60 "rotate finish completes once the restarted pod moved the line" finish2
+refused "generation 1's login is removed" g "$LOGIN2" ls-remote "$(repo_url "$REPO2")"
+LOGIN2=$NEW2
+[ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "generation 2's login does not read the root"
+pass "generation 2 serves the volume"
+
+step "(m) the NetworkPolicy"
 ka apply -f - <<EOF
 apiVersion: v1
 kind: Pod

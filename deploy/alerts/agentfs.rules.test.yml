@@ -388,3 +388,31 @@ tests:
       - eval_time: 12m
         alertname: AgentfsTakeFailing
         exp_alerts: []
+
+  # The git server's disk fires after 10 minutes below a tenth free, only
+  # on the server's own claim: another claim as full never fires.
+  - interval: 1m
+    input_series:
+      - series: 'kubelet_volume_stats_available_bytes{namespace="agentfs",persistentvolumeclaim="repos-agentfs-git-server-0"}'
+        values: '5x15 50x5'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="agentfs",persistentvolumeclaim="repos-agentfs-git-server-0"}'
+        values: '100x20'
+      - series: 'kubelet_volume_stats_available_bytes{namespace="apps",persistentvolumeclaim="data"}'
+        values: '5x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="apps",persistentvolumeclaim="data"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AgentfsGitServerDiskLow
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: AgentfsGitServerDiskLow
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: agentfs, persistentvolumeclaim: repos-agentfs-git-server-0}
+            exp_annotations:
+              summary: "the chart's git server has 5% of its disk free (agentfs/repos-agentfs-git-server-0)"
+              description: "The claim repos-agentfs-git-server-0 of the chart's git server, which holds every repository homed or mirrored there, has less than a tenth of its space free. A full disk refuses pushes: volumes keep recording and retry, but nothing reaches the server. The claim's size is fixed at install; see docs/runbooks/home-server.md."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/home-server.md
+      - eval_time: 18m
+        alertname: AgentfsGitServerDiskLow
+        exp_alerts: []

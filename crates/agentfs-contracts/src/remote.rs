@@ -257,7 +257,7 @@ pub trait LineObjects {
 /// id: a created ref's old side, a deleted ref's new side. What the chart's
 /// git server's hook (`agentfs server-hook pre-receive`) and `agentfs
 /// serve-git`'s hook judge (`agentfs_replication::admit`,
-/// `agentfs_patches::admit`). Slice S5 writes the body of [`ProposedUpdate::parse`].
+/// `agentfs_patches::admit`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposedUpdate {
     pub name: String,
@@ -269,8 +269,15 @@ impl ProposedUpdate {
     /// One line of the hook's input; `None` for anything but three words,
     /// two of them commit ids (the all-zero id read as `None`).
     pub fn parse(line: &str) -> Option<Self> {
-        let _ = line;
-        todo!()
+        let side = |word: &str| -> Option<Option<CommitId>> {
+            let id: CommitId = word.parse().ok()?;
+            Some((id != CommitId::from_bytes([0; 20])).then_some(id))
+        };
+        let mut words = line.split_whitespace();
+        let old = side(words.next()?)?;
+        let new = side(words.next()?)?;
+        let name = words.next()?.to_owned();
+        words.next().is_none().then_some(Self { name, old, new })
     }
 }
 
@@ -281,6 +288,35 @@ mod tests {
     use crate::replication::line::{LineCommit, encode};
     use crate::replication::{BuiltPoint, Carried};
     use crate::volume::VolumeId;
+
+    /// A hook's input line: two ids, the all-zero one read as none, and a
+    /// name; anything else is no update.
+    /// Mutation: read the all-zero id as a commit → red.
+    #[test]
+    fn a_hook_line_parses() {
+        let a = "1".repeat(40);
+        let zero = "0".repeat(40);
+        let id = CommitId::from_bytes([0x11; 20]);
+        let created = ProposedUpdate::parse(&format!("{zero} {a} refs/heads/main")).unwrap();
+        assert_eq!(
+            created,
+            ProposedUpdate {
+                name: "refs/heads/main".to_owned(),
+                old: None,
+                new: Some(id),
+            }
+        );
+        let deleted = ProposedUpdate::parse(&format!("{a} {zero} refs/x")).unwrap();
+        assert_eq!((deleted.old, deleted.new), (Some(id), None));
+        for bad in [
+            String::new(),
+            format!("{a} {a}"),
+            format!("{a} {a} refs/x extra"),
+            format!("{a} nothex refs/x"),
+        ] {
+            assert_eq!(ProposedUpdate::parse(&bad), None, "{bad:?}");
+        }
+    }
 
     /// The one lease names the prefix's line; the other updates carry none.
     /// Mutation: build `line`'s update with `Expect::Forward` → red.

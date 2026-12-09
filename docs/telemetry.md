@@ -403,3 +403,11 @@ when they fire. The other
 rules but `AgentfsTelemetryExportFailing` are on the recording engine's
 metrics, which no launcher emits any more; promtool's unit tests check
 them.
+
+`AgentfsGitServerDiskLow` is for the chart's git server, which exports no
+metric of its own: it reads the kubelet's
+`kubelet_volume_stats_available_bytes` over
+`kubelet_volume_stats_capacity_bytes` for the server's claim
+(`repos-agentfs-git-server-<n>`), warns once that has been under a tenth
+for 10 minutes, and links [home-server.md](runbooks/home-server.md).
+promtool's unit tests check that it fires only on that claim.
