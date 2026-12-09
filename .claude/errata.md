@@ -3431,3 +3431,84 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   `REGRESSION` in `tests/home.rs`. S10's `wip/s10` moves `REGRESSION` into `src/home.rs`: it must carry 22.
 - **The frozen page's tables** ("eleven planted bugs" in S9's test table) now have twelve home bugs in the corpus;
   left for the page's owner, not edited here.
+
+## 2026-12-09, PR 54, S10 (after the re-cut): the regression seeds disagree past the first restart
+
+- **The spec** (remote-backed-rework.md §13, S10, re-cut): done when `home_regression_seeds_replay` replays every
+  regression seed "with no disagreement until its end or a power cut that lost records"; PluginRestart and Crash "drop
+  the host and open it again on the same root"; a push the model does not count as a flight "is delivered at once".
+- **The probe** (`wip/s10` at this entry, on 782a2a4): the held front, `lost()`, `scope(action, after)` and
+  `step(action, after)` are built; the six scenarios replay green; seeds 5 and 10 replay green (5 ends at its lossy cut,
+  step 32). The two re-cut fixes hold (no Lose or PowerCut failure remains). Two replay gaps were fixed in the replay:
+  the patch queue now runs at `RunPatches` (it was answered without running, so a stage never carried a patch and the
+  model's `diverged/root/*` was missing, seed 2 step 29), and the producer's patch is a real one (a ten-digit
+  `inbox/<n>`, its file under history's `files/<aa>/<bb>/` layout). Ten seeds still disagree, in four classes:
+  1. **A restart's confirm dropped by a phase change: the host errors.** Seeds 2 (step 45), 7 (34), 9 (46): a host
+     reopened on a `Serving` record queues `Confirm`; an Unpublish before its answer moves it to `Leaving` (the kind
+     change clears the queue and the answer's epoch is stale), so `landed` is never set and the next `Release` hits
+     `refuse` ("the phase machine refused Failed(Refused) in Leaving: a bug in the host"). The model keeps
+     `host.confirm` across the phase change. Reached by Crash as well as PluginRestart (seeds 7 and 9 fail the same
+     way with PluginRestart made a no-op).
+  2. **The model's view is open before a restarted host confirms.** Seeds 1 (step 45), 4 (70): after a Crash with the
+     home down, the model enables Record (`view_open` is any `Serving`); the real host opens no view until its confirm
+     reaches the home, so there is nothing to record in.
+  3. **PluginRestart: the model's host keeps running, the spec's replay restarts it.** Seeds 6 (42), 8 (57), 13 (12):
+     the model's PluginRestart is a no-op (no confirm), so its next Attempt stages; the reopened real host must
+     confirm first, and a record built across the restart is not staged at that Attempt. Seeds 8 and 13 replay past
+     these steps when PluginRestart is made a no-op; seed 6 does not (a Crash then a Return precede it).
+  4. **The real side runs ahead of the model's step granularity.** Seed 3 (65): an overtaken serving host goes to
+     `Fenced` in the step where the model only sends its stage (the model judges at a later Attempt). Seed 17 (69): a
+     fenced save the model has not made yet is pushed by the worker and, not counted as a flight, "delivered at once",
+     so the home holds `fenced/pod-2/root` before the model does (seed 17 replays green with PluginRestart a no-op;
+     seed 3 does not).
+- **Why it stops S10:** classes 1 and 2 are differences between the model's rules and `agentfs-service`/`agentfs-volume`
+  (one is a host error), class 3 is the page against the model (`PluginRestart`), and class 4 is the page's arrival
+  rule against the model's step granularity. None is in S10's files; changing the model's rules needs the ledger and
+  the full sweep, changing the host is another slice's.
+- **Options for the coordinator:** (a) fix class 1 in the host (keep a pending confirm across a phase change, or set
+  `landed` before Unpublish is taken) and decide class 2 (the model's `view_open` waits for the confirm, or the host
+  opens the view before it); (b) make the replay's PluginRestart a no-op, as the model's comment says ("The host keeps
+  running"), and re-cut the page; (c) hold every push the model does not yet show until the step that shows it, rather
+  than delivering it at once; (d) scope the done condition to each seed's first restart (a weaker per-seed rule).
+
+## 2026-12-09, S10 class 4 (replay): built; three seeds still disagree, none in S10's files
+
+- **Built** (conformance and test-home only): every push is held at the front; a line push is a flight only once the
+  model sends it (`early` until then); a fenced save is applied in the first step whose world shows each ref it writes
+  (`HeldPush::updates`, `shows`); a push still held at a trace's end is a disagreement (`HomeReplay::finish`); a send
+  `git` refused on the advertisement stands for the model's flight when the model has one more in flight. PluginRestart
+  is replayed as Crash (loses the node's held pushes). One gap of the replay itself was closed too: it never observed
+  its domains' takes, so a patch's fork was never settled and every leaving cache that had run a patch was blocked
+  `ForksLive` (seeds 1, 6, 17 at steps 86, 85, 24); it now settles each landed or failed take and feeds `ForkEnded`, as
+  the binary's host does (`launcher/serving.rs`, `Trigger::Took`).
+- **Where the class-4 plan was wrong:** "a send the client refused ... stands for the model's flight" holds only when
+  the model sends in that step. A restarted host judges at its open, before the model's Apply of a lost push; it reads
+  NotLanded and sends again, `git` refuses that send, and the model (judging after the Apply) sends nothing (seed 10,
+  step 12). Such a refusal's answer is handed straight to the host. The page now says so.
+- **Seeds 1-7, 9, 13 and 17 replay green; 8, 10 and 22 do not.** Each was reduced to a scenario on the replay
+  (`HomeReplay` + `HomeWorld` stepped together, as `tests/home.rs` does):
+  1. **Seed 10, step 25 (host): a restarted host never stages what it built before it stopped.** Serve N0; Record,
+     Build, Crash, Attempt (the confirm), Attempt: the model stages (tip is not the line's root), the real host stays
+     `Serving` with no pending. Also with the records unbuilt at the stop (Record, Crash or Die, ..., Build). A second
+     record after the restart stages both. Cause: `home_host.rs`'s built-points watch takes its first read
+     (`refs.carried()`) as its baseline and wakes only on a later point, so points built before the watch started
+     (before the stop, or from the journal at the reopen) never wake `Built`. R1 is at stake: those records reach the
+     home only at the next write or the release.
+  2. **Seed 8, step 67 (host): a lay-out cut short by an Unpublish is kept with no history, and its reopen is
+     refused.** Publish N0, Attempt, Apply, Attempt (the take judged landed; the host's `FetchHistory` answer still
+     held), Unpublish, then N0's host to the end (the release lands, `CacheKept`), Unpublish, Publish, Attempt, Apply,
+     Attempt: `PhaseRefused` ("the phase machine refused Failed(Refused) in LayingOut { line: Some, kept: Some }: a bug
+     in the host"). `reopen` refuses because `cache.history()` does not exist: the cache settled as kept though it was
+     never laid out. The model lays the cache out in the take's own step, so it has nothing to say here; the host
+     should keep only a laid-out cache (or lay out from the line when the kept one has no history).
+  3. **Seed 22, step 68 (model): the model's fenced save writes a tip the home's line already reaches.**
+     `HomeWorld::save_fenced` pushes the cache's tip to `fenced/<hold>/root` unconditionally; its own doc and the real
+     `HomeLease::save_fenced` save only "what the home lacks" (a tip the line reaches is skipped). Seed 22: N1 served
+     with nothing after its last stage, died, N2 took the line; N1, back and overtaken, saves: the model writes
+     `fenced/pod-2/root`, the real host writes nothing there. Fix in `agentfs-model/src/home.rs` (skip the push when the
+     line's root reaches the tip, then re-measure the regression seeds and the corpus: it changes the enabled list).
+- **Observed, not reproduced since:** seed 22 failed three times at step 18 with "the cache's own objects: writing a
+  line commit: fatal: <id> is not a valid object" (node 2), the last with pushes already held; since takes are settled
+  it has not recurred in three runs. Not explained.
+- **Why it stops S10:** classes 1 and 2 above are `agentfs-service` (home_host.rs) and 3 is `agentfs-model/src/home.rs`;
+  none is S10's. The done condition is not weakened: `home_regression_seeds_replay` stays red on seeds 8, 10 and 22.
