@@ -218,17 +218,25 @@ no ref lock there.
 **A stale ref lock.** A receive-pack killed inside its ref update (a power
 cut, `kill -9` of the whole process group, a server's crash) leaves
 `<ref>.lock` in the remote's repository, and git refuses every later push
-of that ref (`File exists`). agentfs removes none: only the remote's owner
-knows that no push runs. A refused ref is not retried on the schedule: the
-next attempt comes when the root or a collision ref moves, and is refused
-again while the lock stays. Make sure nothing writes the remote at that
-moment (no volume's host or mount pushing to it), then remove the lock the
-error names; the next attempt goes through:
+of that ref (`File exists`). On a path or `file://` remote the
+receive-pack runs beside the volume's host or mount, so killing that
+(`docker kill`, a node's crash) inside a push can leave one too. agentfs
+removes none: only the remote's owner knows that no push runs. A refused
+ref is not retried on the schedule: the next attempt comes when the root or
+a collision ref moves, and is refused again while the lock stays. Make sure
+nothing writes the remote at that moment (no volume's host or mount pushing
+to it). Then, with `REMOTE` the remote's repository and `LOCK` the lock the
+error names, relative to it (`refs/agentfs/<volume>/v0/root.lock`), list the
+locks and remove that one:
 
+<!-- ci: stale-ref-lock -->
 ```sh
-find <remote>/refs -name '*.lock'; ls <remote>/packed-refs.lock
-rm <the lock the error names>
+find "$REMOTE/refs" -name '*.lock'; find "$REMOTE" -maxdepth 1 -name packed-refs.lock
+rm "$REMOTE/$LOCK"
 ```
+
+The next attempt goes through: when the root moves, or at the volume's
+next start.
 
 The chart's git server removes every ref lock at its start, before it
 serves ([helm](../helm.md#the-git-server)): restart its pod instead.

@@ -157,9 +157,10 @@ remote never delays a save, a landing or another remote.
   its ref update leaves, refuses every write of that ref (`File exists`):
   the attempt fails labelled `ref_locked`
   ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)).
-  agentfs never leaves one on a path remote, whose push runs to its end
-  even at a stop, and removes none: an operator does, or the chart's git
-  server at its start.
+  At a stop agentfs leaves none on a path remote, whose push runs to its
+  end; a host or mount killed inside a push to a path remote can, because
+  the remote's receive-pack runs beside it and dies with it. agentfs removes
+  none: an operator does, or the chart's git server at its start.
 - **An attempt is due** as soon as the volume starts, with whatever is
   built, and then whenever the root, the collision refs or the volume row
   changed since the last attempt. The other rows and the notes go with the
