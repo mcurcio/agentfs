@@ -50,7 +50,7 @@ the server:
 ```sh
 REPO=$(kubectl -n agentfs-csi get secret "agentfs-home-$PV" \
   -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')
-INSTALL=${REPO%%/*} VOLUME=${REPO#*/}
+INSTALL=${REPO%%/*} VOLUME=${REPO#*/} VOLUME=${VOLUME%.git}   # REPO is <install>/<id>.git
 ID=$(admin list "$INSTALL" "$VOLUME" | awk -v r="$REPO" '$1 == r { sub(/^volumeId=/, "", $2); print $2 }')
 echo "$REPO $ID"
 ```
@@ -114,15 +114,18 @@ This deletes history: copy the repository elsewhere first if in doubt.
 
 ## Re-issuing or rotating a login
 
-**Re-issue** (the Secret was lost; the login is unchanged): print the login
-and write the Secret again, with `PV` and `REPO` as above.
+**Re-issue** (the Secret `agentfs-home-$PV` holds the volume's logins, and
+the server does not: a deleted claim's, whose logins its DeleteVolume
+revoked). The server keeps only each login's hash, so the Secret is the one
+copy of the passwords, and no CSI call reads it. Give its two logins back
+with the install login: a `POST /admin/v1/ensure` of the repository naming
+the volume and its id, with the Secret's `username` and `producerUsername`
+each paired with its password's hash. The server adds a hash it lacks and
+refuses one that differs from a hash it holds (`LoginMismatch`). A lost
+Secret cannot be re-issued, since no password is kept anywhere else: give the
+volume new logins by rotating them (below).
 
-<!-- ci: reissue -->
-```sh
-admin login "$REPO" >/tmp/login && write_secret
-```
-
-where `write_secret` (re)creates the Secret from the printed lines:
+`write_secret` (re)creates the Secret from a printed login:
 
 <!-- ci: write-secret -->
 ```sh

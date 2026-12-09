@@ -269,6 +269,30 @@ type Using = HashMap<String, BTreeSet<String>>;
 /// One async lock per name, made on first use.
 type Locks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
 
+/// A volume's start lock, held ([`Supervisor::hold_start`]): what a
+/// create on its home runs under. A create on the chart's git server holds
+/// it from its Secret's probe to its Secret's create, and hands it to the
+/// init, so the lock is taken once.
+pub struct StartGuard {
+    volume: String,
+    _held: OwnedMutexGuard<()>,
+}
+
+impl StartGuard {
+    /// The volume whose start lock this is.
+    pub fn volume(&self) -> &str {
+        &self.volume
+    }
+}
+
+impl std::fmt::Debug for StartGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartGuard")
+            .field("volume", &self.volume)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct Supervisor {
     cfg: NodeConfig,
     launcher: Arc<dyn Launcher>,
@@ -455,6 +479,15 @@ impl Supervisor {
         lock_of(&self.starts, volume).lock_owned().await
     }
 
+    /// The volume's start lock, held for a create on its home
+    /// ([`Self::create_on_home`]).
+    pub async fn hold_start(&self, volume: &str) -> StartGuard {
+        StartGuard {
+            volume: volume.to_owned(),
+            _held: self.lock_start(volume).await,
+        }
+    }
+
     /// Each volume's claims whose open is in flight. Taken before `hosts`
     /// when both are, and never held across an await.
     fn using(&self) -> MutexGuard<'_, Using> {
@@ -606,14 +639,17 @@ impl Supervisor {
     /// On the chart's git server (`server`: its repository and the volume's
     /// writer login), the scratch area holds the login and the volume's own
     /// settings ([`home_settings`]), included before the profile.
+    ///
+    /// The volume is `start`'s, whose start lock its caller holds
+    /// ([`Self::hold_start`]).
     pub async fn create_on_home(
         &self,
-        handle: &str,
+        start: &StartGuard,
         params: &VolumeParams,
         home: &RemoteName,
         server: Option<(&ServerPath, &Login)>,
     ) -> Result<VolumeId, Error> {
-        let _start = self.lock_start(handle).await;
+        let handle = start.volume();
         let layout = self.layout();
         let config = self.check_profile(&params.profile)?;
         let published = OperatorSettings::read_file(&config)

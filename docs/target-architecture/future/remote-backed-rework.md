@@ -237,8 +237,11 @@ is `agentfs server-hook pre-receive` (the git-server image carries the binary) a
   the version the list was taken from.
 - **A stale ref lock** (F15) is removed at the server's start, before it serves: one replica (Q1), so no
   receive-pack runs then. On a path home an operator removes it (runbook).
-- **Logins** are random 256-bit tokens. The provisioner writes the Secret first (on `AlreadyExists` it reads it and
-  checks its volume), then `ensure` gives the server the hash; a different hash is `LoginMismatch`. Each volume has a
+- **Logins** are random 256-bit tokens. The Secret is the create's last write, its commit record, and is never read
+  (RBAC cannot grant `get` on the dynamic `agentfs-home-<pv>` names; erratum 2026-12-09). Under the volume's start
+  lock: a dry-run create (`dryRun=All`) probes the Secret, and one that exists is a finished create, answered OK
+  with nothing touched; otherwise new logins, `revoke` (a failed attempt's hashes), `ensure` with the new hashes,
+  `init`, then the Secret's create (`AlreadyExists` there is `INTERNAL`); a different hash is `LoginMismatch`. Each volume has a
   writer login and a producer login (Q2). NodePublish refuses a Secret whose user names another volume.
 - **Rotation by generation:** both generations are valid until `finish`, which waits on the home (R1): `line`
   released or last moved by the new generation (F16), and no `fenced/*` unresolved.
@@ -999,11 +1002,16 @@ impl Admin {
 pub trait ServerOps: Send + Sync {
     async fn ensure(&self, install: &Login, request: &EnsureRequest) -> Result<EnsureResult, Unreached>;
     async fn revoke(&self, install: &Login, request: &RevokeRequest) -> Result<RevokeResult, Unreached>;
-    /// The Secret `agentfs-home-<pv>` created with `logins`; on AlreadyExists, read back and checked to name `volume`.
-    async fn secret(&self, pv: &str, volume: VolumeId, logins: &VolumeLogins) -> Result<VolumeLogins, Error>;
-    async fn init(&self, identity: &ClaimIdentity, writer: &Login) -> Result<VolumeId, Error>;
+    // Erratum 2026-12-09: no read-back. The start lock is held by the create and handed to `init`.
+    type Start: Send + Sync;
+    async fn hold_start(&self) -> Self::Start;
+    /// A dry-run create of the Secret `agentfs-home-<pv>`: whether it exists, never read.
+    async fn secret_exists(&self, pv: &str) -> Result<bool, Error>;
+    /// The Secret `agentfs-home-<pv>` created with `logins`: the create's last write.
+    async fn create_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error>;
+    async fn init(&self, start: &Self::Start, identity: &ClaimIdentity, writer: &Login) -> Result<VolumeId, Error>;
 }
-pub async fn create_on_server(ops: &dyn ServerOps, install: &Login, identity: &ClaimIdentity, pv: &str)
+pub async fn create_on_server<O: ServerOps>(ops: &O, install: &Login, identity: &ClaimIdentity, pv: &str)
     -> Result<(), Error>;
 ```
 
@@ -1018,9 +1026,10 @@ Contract points:
   `agentfs_contracts::identity::parse`; nothing else reads a context key but `profile`. The handle of every volume,
   node-homed included, is `claim_id(request name)`; a node-homed volume's directory is `volumes/<id>` and its
   `agentfs init` gets `--volume-id`.
-- **Logins** (§7). CreateVolume of a server-homed or server-mirrored claim: `VolumeLogins::generate`, then
-  `ServerOps::secret` (the Secret first; on AlreadyExists the stored logins are used, so a retry sends the same
-  hashes), then `ensure` with each login's `LoginHash`, then `init` with the writer. `LoginMismatch` (the server
+- **Logins** (§7; erratum 2026-12-09). CreateVolume of a server-homed or server-mirrored claim, under the start
+  lock: `ServerOps::secret_exists` (one that exists is a finished create: OK, nothing touched), then
+  `VolumeLogins::generate`, then per repository `revoke` and `ensure` with each login's `LoginHash`, then `init`
+  with the writer, then `ServerOps::create_secret` last (`AlreadyExists` is `INTERNAL`). A retry makes new logins. `LoginMismatch` (the server
   holds another hash for the user) is `FAILED_PRECONDITION`. The install login is random too: `server-setup` makes
   it once, stores its Secret, and gives the server its hash (`installs/<install>`).
 - **NodePublish** refuses (`FAILED_PRECONDITION`) a Secret whose `username` is not the writer of the claim's
@@ -1038,7 +1047,9 @@ Contract points:
 | `every_handle_is_the_volume_id` (`agentfs-csi` grpc): a node-homed and a remote-backed create answer `claim_id(name)`; the node-homed volume's directory is `volumes/<id>` | answer the PV name as the handle |
 | `a_retried_create_keeps_its_id` (grpc): two CreateVolume calls of one name make one volume | derive the id from a random value |
 | `a_recreated_claim_gets_a_new_repository` (controller unit, fake `ServerOps`): two request names, two paths | name the path by the volume name |
-| `a_secret_that_exists_is_read_back` (controller unit): AlreadyExists, then `ensure` gets the stored logins' hashes | generate new logins on AlreadyExists |
+| `a_finished_create_is_not_redone` (controller unit): the probe finds the Secret; nothing else is called | go on past a found Secret |
+| `a_retry_after_a_failed_init_makes_new_logins` (controller unit): the retry revokes, then ensures new hashes | skip the revoke, or reuse the first logins |
+| `the_secret_is_the_last_write` (controller unit): no Secret after a failed init; a 409 on it is `INTERNAL` | create the Secret before `init` |
 | `another_volumes_secret_is_refused` (grpc NodePublish) | skip the user's volume check |
 | `ensure_mismatch_is_refused` (server_admin unit): a login file holding another hash for the user | overwrite the line |
 | `revoke_keeps_the_repository` (server_admin unit) | remove the repository with its logins |

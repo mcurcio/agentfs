@@ -518,8 +518,14 @@ until_ok 300 "the app's pod has left (its home holds every recorded change)" gon
 ka delete pvc data --wait=true --timeout=120s
 pv_gone() { ! kubectl get pv "$PV" >/dev/null 2>&1; }
 until_ok 180 "the PV is deleted (DeleteVolume answered OK)" pv_gone
-kept() { for node in "$NODE_A" "$NODE_B"; do plugin_log "$node"; done | grep -F "kept volume $HANDLE on origin"; }
-until_ok 30 "a node plugin kept the volume on its home" kept
+# The volume left its node with its pod, taking its claim record: the node
+# that takes the delete holds none, and says it removed nothing. Its home's
+# refs and the nodes' directories, checked below, are the proof it is kept.
+kept() {
+  for node in "$NODE_A" "$NODE_B"; do plugin_log "$node"; done |
+    grep -F "volume $HANDLE: no claim record on this node; nothing removed (a remote-backed volume stays on its home, under its prefix)"
+}
+until_ok 30 "a node plugin answered the delete, removing nothing" kept
 for node in "$NODE_A" "$NODE_B"; do
   docker exec "$node" test ! -e "$BASE/$HANDLE" || fail "$node still holds $BASE/$HANDLE"
   docker exec "$node" test ! -e "$NODE_STATE/caches/$ID" || fail "$node still holds a cache of the volume"

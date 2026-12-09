@@ -1616,9 +1616,10 @@ async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
     let n = Node::new();
     let params = node_params("n-v");
     let home = RemoteName::parse("server").unwrap();
+    let start = n.sup.hold_start("v").await;
     let id = n
         .sup
-        .create_on_home("v", &params, &home, None)
+        .create_on_home(&start, &params, &home, None)
         .await
         .unwrap();
     assert_eq!(id, HOME_ID.parse::<VolumeId>().unwrap());

@@ -176,7 +176,7 @@ pub async fn run(setup: &Setup, kube: &Kube) -> Result<(), SetupError> {
     }
     let admin = Admin::open(setup.root.clone(), setup.git.clone())?;
     let current = kube
-        .secret_data(&setup.namespace, INSTALL_SECRET)
+        .install_secret_data(&setup.namespace)
         .await?
         .and_then(|data| {
             Some(Login {

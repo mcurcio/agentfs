@@ -3346,3 +3346,16 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   fixed host key), so `ssh_transport::test_server` moves to core as `remote::ssh::test_server` under
   `#[cfg(test)]`, unchanged. The library pages are `docs/library/transport.md` and `docs/library/core.md`, both
   S7's. No owner question: the frame (Q3 "A") is unchanged.
+
+## 2026-12-09, PR 54, S4 logins (remote-backed-rework.md §7 "Logins" and S4's contract points): the Secret's read-back cannot be granted
+
+- **Wrong in the page:** "The provisioner writes the Secret first (on `AlreadyExists` it reads it and checks its
+  volume)". The node plugin's account holds `create` on secrets and `get` on `agentfs-git-server-install` alone;
+  RBAC cannot grant `get` on the dynamic `agentfs-home-<pv>` names, so every retry after a failure past the Secret
+  answered 403 and the claim never bound (f8 `ci/e2e-chart-server.sh` step (c)).
+- **Built instead (page edited in place):** the Secret is the create's last write and is never read. Under the
+  volume's start lock, held once and handed to `init`: a dry-run create (`dryRun=All`) probes it (found: OK, nothing
+  touched); otherwise new logins, `revoke`, `ensure`, `init`, then the Secret (409 there: `INTERNAL`). The probe
+  carries the Secret's annotations and labels without its data: the admission policy `agentfs-home-secrets` judges
+  dry runs too, and refuses a node-account Secret without the repository annotation, so a metadata-only probe
+  (name alone) would be refused on every first create. No RBAC change.

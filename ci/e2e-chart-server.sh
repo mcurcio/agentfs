@@ -60,7 +60,7 @@
 # with the images agentfs:ci and agentfs-git-server:ci loaded, and FUSE on
 # the host. Locally:
 #
-#   docker build -t agentfs:ci . && docker build -t agentfs-git-server:ci examples/docker/git-server
+#   docker build -t agentfs:ci . && docker build -t agentfs-git-server:ci --build-arg AGENTFS_IMAGE=agentfs:ci examples/docker/git-server
 #   kind create cluster --name agentfs-server --config ci/kind/cluster.yaml --image "$KIND_NODE_IMAGE"
 #   kind load docker-image agentfs:ci agentfs-git-server:ci --name agentfs-server
 #   ci/e2e-chart-server.sh        # ci/e2e-chart-server.sh diagnose after a failure
@@ -204,6 +204,10 @@ fetch_ca() { kd get configmap agentfs-git-server-ca -o jsonpath='{.data.ca\.crt}
 
 # A claim on <class> and a pod `<claim>-writer` using it.
 claim_and_pod() { # claim class
+  claim "$1" "$2"
+  pod "$1"
+}
+claim() { # claim class
   ka apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -214,9 +218,12 @@ spec:
   accessModes: [ReadWriteOncePod]
   resources: { requests: { storage: 1Gi } }
 EOF
-  pod "$1"
 }
 pod() { # claim
+  pod_apply "$1"
+  pod_ready "$1"
+}
+pod_apply() { # claim
   ka apply -f - <<EOF
 apiVersion: v1
 kind: Pod
@@ -246,6 +253,8 @@ spec:
     - name: data
       persistentVolumeClaim: { claimName: $1 }
 EOF
+}
+pod_ready() { # claim
   ka wait --for=condition=Ready "pod/$1-writer" --timeout=300s >/dev/null ||
     fail "the pod on claim $1 never became Ready"
 }
@@ -381,7 +390,7 @@ assert_eq "agentfs-home-$PV1" "$(kubectl get pv "$PV1" -o jsonpath='{.spec.csi.n
   "the PV names its own login, agentfs-home-<pv>"
 LOGIN1=$(secret_login "agentfs-home-$PV1")
 assert_eq "$ID1-writer.1" "${LOGIN1%%:*}" "Secret agentfs-home-$PV1 holds the volume's writer login"
-assert_eq "$REPO1" "$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')" \
+assert_eq "$REPO1.git" "$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')" \
   "and names its repository"
 kd exec "$SERVER-0" -c admin -- test -d "/srv/git/repos/$REPO1.git" || fail "the server has no repository $REPO1.git"
 pass "the server has the repository $REPO1.git"
@@ -460,6 +469,8 @@ pass "a volume that left the node took its login and settings with it"
 step "(h) a deleted claim: its logins revoked, its repository kept and attached again"
 ka delete pvc one --wait=true
 until_ok 120 "the PV $PV1 is gone" sh -c "! kubectl get pv $PV1"
+kept_line() { plugin_log | grep -F "kept volume $ID1 on agentfs-server: repository $REPO1.git kept, its logins revoked"; }
+until_ok 30 "the plugin logs the volume kept on agentfs-server, its logins revoked" kept_line
 kd get secret "agentfs-home-$PV1" >/dev/null || fail "the claim's deletion removed its Secret"
 kd exec "$SERVER-0" -c admin -- test -d "/srv/git/repos/$REPO1.git" || fail "the claim's deletion removed its repository"
 pass "the deleted claim's repository and Secret are kept"
@@ -545,6 +556,8 @@ parameters:
 EOF
 grep -q "must name the install login" "$WORK/refused.log" || fail "the refusal is not the class policy's: $(cat "$WORK/refused.log")"
 AS_NODE=(--as "system:serviceaccount:$DNS:agentfs-csi-node")
+assert_eq no "$(kd auth can-i get secrets "${AS_NODE[@]}" || true)" \
+  "the node plugin's account may not read a Secret: a create never reads a volume's login back"
 refused "the node plugin's account may not create another Secret" \
   kd create secret generic not-a-home --from-literal=a=b "${AS_NODE[@]}"
 refused "nor a home's Secret that names no repository" \
@@ -659,9 +672,31 @@ helm upgrade agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --wait --timeo
   --set-json "server.networkPolicy.extraPeers=$peers"
 until_ok 60 "its namespace one of server.networkPolicy.extraPeers, the pod connects" reach
 
+step "(n) a claim made while the server is down binds once it is back"
+# Its creates fail before the Secret, the create's last write, and each
+# retry makes new logins; none is ever read back.
+kd scale "statefulset/$SERVER" --replicas=0
+kd wait --for=delete "pod/$SERVER-0" --timeout=120s
+claim down agentfs-server-home
+pod_apply down
+failed_down() {
+  ka get events --field-selector involvedObject.name=down,reason=ProvisioningFailed -o name | grep . >/dev/null
+}
+until_ok 180 "the claim's create fails while the server is down" failed_down
+assert_eq Pending "$(ka get pvc down -o jsonpath='{.status.phase}')" "the claim stays Pending while the server is down"
+kd scale "statefulset/$SERVER" --replicas=1
+kd rollout status "statefulset/$SERVER" --timeout=180s
+bound_down() { [ "$(ka get pvc down -o jsonpath='{.status.phase}')" = Bound ]; }
+until_ok 300 "the claim binds once the server is back" bound_down
+PV4=$(pv_of down)
+LOGIN4=$(secret_login "agentfs-home-$PV4")
+assert_eq "$(handle_of "$PV4")-writer.1" "${LOGIN4%%:*}" "its Secret holds the volume's writer login"
+pod_ready down
+pass "the pod on the claim made while the server was down is Ready"
+
 step "clean up"
-ka delete pod probe two-writer --wait=true
-ka delete pvc two again three --wait=true
+ka delete pod probe two-writer down-writer --wait=true
+ka delete pvc two again three down --wait=true
 kubectl delete pv "$PV1-again" --wait=true
-echo "kept: $PV2 $PV3 on the server"
+echo "kept: $PV2 $PV3 $PV4 on the server"
 pass "the chart's git server as a home works"

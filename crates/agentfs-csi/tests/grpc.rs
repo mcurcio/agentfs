@@ -1295,6 +1295,64 @@ async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
     d.stop().await;
 }
 
+/// DeleteVolume on a node with no claim record of the volume (a
+/// remote-backed volume another node laid out, or a claim already
+/// deleted): the `agentfs-csi` binary answers OK, removes and makes
+/// nothing, and says so in its log, which an operator reads to find which
+/// node took the delete.
+///
+/// Mutation: answer OK without the log line.
+#[tokio::test]
+async fn a_delete_without_a_claim_record_says_nothing_was_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = dir.path().join("profiles");
+    fs::create_dir(&profiles).unwrap();
+    let base = dir.path().join("volumes");
+    let socket = dir.path().join("csi.sock");
+    let log = dir.path().join("plugin.log");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
+        .arg(format!("--endpoint=unix://{}", socket.display()))
+        .arg("--node-id=node-1")
+        .arg("--profiles-dir")
+        .arg(&profiles)
+        .arg("--base-path")
+        .arg(&base)
+        .arg("--node-state")
+        .arg(dir.path().join("node"))
+        .arg("--agentfs-bin=/bin/false")
+        .env_remove("NODE_NAME")
+        .env_remove("CSI_ENDPOINT")
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !socket.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("it exited {status}: {}", fs::read_to_string(&log).unwrap());
+        }
+        assert!(Instant::now() < deadline, "no socket after 30s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (handle, _) = claim_of("pvc-1", &[("profile", "p"), ("homeRemote", "server")]);
+    let answered = ControllerClient::new(connect(&socket).await)
+        .delete_volume(delete_req(&handle))
+        .await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let log = fs::read_to_string(&log).unwrap();
+    answered.unwrap_or_else(|e| panic!("{e:?}: {log}"));
+    let line = format!(
+        "volume {handle}: no claim record on this node; nothing removed (a remote-backed volume \
+         stays on its home, under its prefix)"
+    );
+    assert!(log.contains(&line), "{log}");
+    assert!(
+        !base.join(&handle).exists(),
+        "nothing is made for the volume"
+    );
+}
+
 /// A fork class whose source is a remote-backed claim is refused:
 /// INVALID_ARGUMENT, nothing made.
 #[tokio::test]

@@ -1,7 +1,9 @@
 //! The few Kubernetes API calls the driver makes itself (docs/csi.md
-//! "Security"): a volume's login Secret created (or read back) by
-//! CreateVolume on the chart's git server, and the server's setup reading
-//! and publishing its own install's login and publishing its CA. REST over HTTPS with the pod's projected token and
+//! "Security"): a volume's login Secret probed (a dry-run create of it
+//! without its data) and
+//! created by CreateVolume on the chart's git server, which never reads
+//! one, and the server's setup reading and publishing its own install's
+//! login and publishing its CA. REST over HTTPS with the pod's projected token and
 //! the cluster's CA, both read at each call (a projected token rotates).
 //! Every other call is csi-provisioner's.
 
@@ -11,7 +13,7 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::server_home::{Unreached, https_request};
+use crate::server_home::{INSTALL_SECRET, Unreached, https_request};
 
 /// Where an in-cluster pod finds its token and the cluster's CA.
 pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -122,17 +124,25 @@ impl Kube {
     }
 
     /// Creates `object` at `collection` (`/api/v1/namespaces/<ns>/secrets`);
-    /// one that exists is left as it is.
+    /// one that exists is left as it is. A dry run (`dryRun=All`) persists
+    /// nothing and answers what a create would find: a probe of an
+    /// object's existence that needs only the create permission.
     ///
     /// # Errors
     ///
     /// [`KubeError`].
-    pub async fn create(&self, collection: &str, object: &Value) -> Result<Made, KubeError> {
-        let (status, body) = self.call("POST", collection, Some(object)).await?;
+    pub async fn create(
+        &self,
+        collection: &str,
+        object: &Value,
+        dry_run: bool,
+    ) -> Result<Made, KubeError> {
+        let path = create_path(collection, dry_run);
+        let (status, body) = self.call("POST", &path, Some(object)).await?;
         match status {
             200..=202 => Ok(Made::Created),
             409 => Ok(Made::AlreadyExists),
-            _ => Err(Self::refused(&format!("POST {collection}"), status, &body)),
+            _ => Err(Self::refused(&format!("POST {path}"), status, &body)),
         }
     }
 
@@ -150,19 +160,21 @@ impl Kube {
         }
     }
 
-    /// The data of the Secret `name` in `namespace`, decoded; none when it
-    /// does not exist.
+    /// The data of the install's own login Secret ([`INSTALL_SECRET`]) in
+    /// `namespace`, decoded; none when it does not exist. The server's
+    /// setup reads it; no other Secret is read.
     ///
     /// # Errors
     ///
     /// [`KubeError`].
-    pub async fn secret_data(
+    pub async fn install_secret_data(
         &self,
         namespace: &str,
-        name: &str,
     ) -> Result<Option<BTreeMap<String, String>>, KubeError> {
         Ok(self
-            .get(&format!("/api/v1/namespaces/{namespace}/secrets/{name}"))
+            .get(&format!(
+                "/api/v1/namespaces/{namespace}/secrets/{INSTALL_SECRET}"
+            ))
             .await?
             .map(|secret| data_of(&secret, true)))
     }
@@ -183,7 +195,9 @@ impl Kube {
 
     /// The Secret `name` in `namespace` made with `data` and
     /// `annotations`, left as it is when it exists: a volume's login
-    /// Secret is created once.
+    /// Secret is created once. A dry run makes nothing and answers whether
+    /// it exists, without reading it: the probe a volume's create starts
+    /// with, sent with no data.
     ///
     /// # Errors
     ///
@@ -195,10 +209,12 @@ impl Kube {
         data: &BTreeMap<String, String>,
         annotations: &BTreeMap<String, String>,
         labels: &BTreeMap<String, String>,
+        dry_run: bool,
     ) -> Result<Made, KubeError> {
         self.create(
             &format!("/api/v1/namespaces/{namespace}/secrets"),
             &secret(namespace, name, data, annotations, labels),
+            dry_run,
         )
         .await
     }
@@ -235,7 +251,7 @@ impl Kube {
         };
         match self.get(&path).await? {
             None => {
-                if self.create(&collection, &made(labels)).await? == Made::AlreadyExists {
+                if self.create(&collection, &made(labels), false).await? == Made::AlreadyExists {
                     return Err(KubeError::Refused {
                         what: format!("POST {collection}"),
                         status: 409,
@@ -253,6 +269,15 @@ impl Kube {
                 self.replace(&path, &replaced).await
             }
         }
+    }
+}
+
+/// The path a create POSTs to: a dry run asks for `dryRun=All`.
+fn create_path(collection: &str, dry_run: bool) -> String {
+    if dry_run {
+        format!("{collection}?dryRun=All")
+    } else {
+        collection.to_owned()
     }
 }
 
@@ -327,5 +352,24 @@ mod tests {
         assert_eq!(s["metadata"]["annotations"]["a"], "b");
         assert_eq!(s["data"]["password"], "cCB3");
         assert_eq!(data_of(&s, true), data);
+    }
+
+    /// A dry run asks the API server for `dryRun=All`, which persists
+    /// nothing; a create asks for nothing.
+    ///
+    /// Mutation: drop the query, or send `dryRun=true`.
+    #[test]
+    fn a_dry_run_create_asks_for_dry_run_all() {
+        let collection = "/api/v1/namespaces/ns/secrets";
+        assert_eq!(
+            create_path(collection, true),
+            "/api/v1/namespaces/ns/secrets?dryRun=All"
+        );
+        assert_eq!(create_path(collection, false), collection);
+        // The probe: the Secret's metadata, which admission judges, and no data.
+        let annotations = BTreeMap::from([("r".to_owned(), "east/x.git".to_owned())]);
+        let probe = secret("ns", "n", &BTreeMap::new(), &annotations, &BTreeMap::new());
+        assert_eq!(probe["metadata"]["annotations"]["r"], "east/x.git");
+        assert_eq!(probe["data"], json!({}));
     }
 }
