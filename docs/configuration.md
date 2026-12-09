@@ -1411,7 +1411,7 @@ in the server's `admin` container ([home-server.md](runbooks/home-server.md)):
 
 | Subcommand | Does |
 |---|---|
-| `serve [--socket PATH]` | serves `/admin/v1/ensure` (make a volume's repository and hold its logins' hashes; a login the server holds with another hash is refused, never overwritten) and `/admin/v1/revoke` (remove a volume's logins, the repository kept) on a Unix socket (default `/run/git-server/admin/admin.sock`), for nginx |
+| `serve [--socket PATH]` | serves `/admin/v1/ensure` (make a volume's repository and add its logins' hashes beside the ones held; a login the server holds with another hash is refused, never overwritten, and none is added once the logins are committed), `/admin/v1/commit` (commit the logins a volume's Secret names, removing every other login of the repository; with none named, a seal that removes nothing) and `/admin/v1/revoke` (remove a volume's logins and uncommit them, the repository kept) on a Unix socket (default `/run/git-server/admin/admin.sock`), for nginx |
 | `list <install>` | the install's repositories: each one's path, volume, role and login users |
 | `install add <name>` | adds an install and prints its login; a taken name is refused |
 | `install rotate <name>` | prints a new login for an install, the old one refused at once; an install never added is refused |

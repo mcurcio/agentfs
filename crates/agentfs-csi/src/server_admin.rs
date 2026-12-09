@@ -5,8 +5,8 @@
 //!
 //! It runs in its own container of the server pod, holds no Kubernetes
 //! token, and listens on a Unix socket only nginx reaches ([`serve`]):
-//! `POST /admin/v1/ensure` and `POST /admin/v1/revoke`, each with an install
-//! login it checks itself. The operator runs its other commands in that
+//! `POST /admin/v1/ensure`, `POST /admin/v1/commit` and `POST
+//! /admin/v1/revoke`, each with an install login it checks itself. The operator runs its other commands in that
 //! container (`list`, `install add`, `install rotate`, `rotate begin`,
 //! `rotate finish`, `resolve`). Its files, under the server's claim
 //! ([`ServerRoot`]):
@@ -15,7 +15,8 @@
 //!   http-backend; each one's config holds what it is
 //!   (`agentfs.volume`, `agentfs.volumeId`, `agentfs.role`) and its audit
 //!   fields (`agentfs.createdBy`, `agentfs.createdAt`, and
-//!   `agentfs.changedBy`, `agentfs.changedAt` once its logins change);
+//!   `agentfs.changedBy`, `agentfs.changedAt` once its logins change), and
+//!   `agentfs.loginsCommitted` once a create's Secret names its logins;
 //! - `logins/<install>/<id>.writer`: its writers' nginx lines, and
 //!   `logins/<install>/<id>.producer` its producers' (mode 0640, read by
 //!   nginx's group), one `<user>:{SSHA}..` line per login: hashes only,
@@ -30,7 +31,15 @@
 //! One lock per repository orders the requests on it. A create makes the
 //! repository in a temporary directory with its config, renames it in, then
 //! writes its login files: a crash leaves no repository, or one whose
-//! logins a retry adds. At the server's start, before it serves, the setup
+//! logins a retry adds.
+//!
+//! The server is the one record of which logins a volume's Secret may
+//! name, without reading the Secret: until a create commits, ensure only
+//! adds (each attempt's logins of its own generation, a held user never
+//! overwritten), so whichever create's Secret the Kubernetes API makes,
+//! the server holds its logins. That create's commit then removes every
+//! other attempt's, and from then on ensure adds none; only a revoke (the
+//! claim deleted) uncommits. At the server's start, before it serves, the setup
 //! removes every ref lock a killed receive-pack left
 //! ([`ServerRoot::clear_stale_locks`]): one replica, so none is live then.
 
@@ -48,9 +57,13 @@ use agentfs_contracts::replication::{CommitId, HomeName, Prefix};
 use base64::Engine as _;
 
 use crate::server_home::{
-    ENSURE_PATH, EnsureRequest, EnsureResult, Login, LoginHash, REVOKE_PATH, RevokeRequest,
-    RevokeResult, htpasswd_line, random_password,
+    COMMIT_PATH, CommitRequest, CommitResult, ENSURE_PATH, EnsureLogin, EnsureRequest,
+    EnsureResult, Login, LoginHash, REVOKE_PATH, RevokeRequest, RevokeResult, htpasswd_line,
+    random_password,
 };
+
+/// The repository config key set once a create's Secret names its logins.
+const COMMITTED: &str = "agentfs.loginsCommitted";
 
 /// What the operator's commands and the service's setup can fail with.
 #[derive(Debug, thiserror::Error)]
@@ -501,9 +514,9 @@ impl Admin {
 
     /// The answer to one ensure request (the module's docs): the
     /// repository made, or found for the same volume, and each login's hash
-    /// held; a user the server holds another hash for, or a login the
-    /// request would add beside ones it holds, is `LoginMismatch`, never
-    /// overwritten. An ensure that adds no login is idempotent.
+    /// held beside the ones held; a user the server holds another hash for
+    /// is `LoginMismatch`, never overwritten, and a login not held of a
+    /// repository whose logins are committed is `Committed`.
     pub fn ensure(&self, authorization: Option<&str>, body: &[u8]) -> EnsureResult {
         match self.try_ensure(authorization, body) {
             Ok(result) => result,
@@ -545,6 +558,7 @@ impl Admin {
         let _lock = self.lock(&asked.path)?;
         let dir = self.root.repo(&asked.path);
         let id = asked.path.volume().0.hyphenated().to_string();
+        let mut committed = false;
         let created = if dir.join("HEAD").exists() {
             let held = self.config(&dir, "agentfs.volumeId")?.unwrap_or_default();
             if held != id {
@@ -560,13 +574,20 @@ impl Admin {
                     ),
                 });
             }
+            committed = self.config(&dir, COMMITTED)?.is_some();
             false
         } else {
             self.create(&asked, &install)?;
             true
         };
-        if let Some(user) = self.hold_logins(&asked.path, &asked.logins)? {
-            return Ok(EnsureResult::LoginMismatch { user });
+        match self.hold_logins(&asked.path, &asked.logins, committed)? {
+            Held::All { added } => {
+                if added && !created {
+                    self.changed(&dir, install.as_str())?;
+                }
+            }
+            Held::Mismatch { user } => return Ok(EnsureResult::LoginMismatch { user }),
+            Held::Committed => return Ok(EnsureResult::Committed),
         }
         Ok(if created {
             EnsureResult::Created
@@ -575,29 +596,27 @@ impl Admin {
         })
     }
 
-    /// Adds each login's line to its file; the first user the server holds
-    /// another hash for, or a held user of a file the request would add a
-    /// line to, with nothing written. A login is never added beside held
-    /// ones: a create revokes first, and only the admin's `rotate` adds a
-    /// generation. A request that adds nothing (no logins, or only held
-    /// ones) writes nothing and is no mismatch.
+    /// Adds each login's line to its file beside the lines held, with
+    /// nothing written unless every login is held or added: a user held
+    /// with another hash is never overwritten (`Mismatch`), and nothing is
+    /// added once the logins are `committed`.
     fn hold_logins(
         &self,
         path: &ServerPath,
         logins: &[(LoginUser, LoginHash)],
-    ) -> Result<Option<String>, AdminError> {
+        committed: bool,
+    ) -> Result<Held, AdminError> {
         let mut files = Vec::new();
         for kind in [LoginKind::Writer, LoginKind::Producer] {
             let file = self.root.login_file(path, kind);
             let mut lines = read_logins(&file)?;
-            let first_held = lines.first().map(|(held, _)| held.clone());
             let mut changed = false;
             for (user, hash) in logins.iter().filter(|(u, _)| u.kind == kind) {
                 let name = user.to_string();
                 match lines.iter().find(|(held, _)| *held == name) {
                     Some((_, held)) if held == hash.as_str() => {}
-                    Some(_) => return Ok(Some(name)),
-                    None if first_held.is_some() => return Ok(first_held),
+                    Some(_) => return Ok(Held::Mismatch { user: name }),
+                    None if committed => return Ok(Held::Committed),
                     None => {
                         lines.push((name, hash.as_str().to_owned()));
                         changed = true;
@@ -608,10 +627,93 @@ impl Admin {
                 files.push((file, lines));
             }
         }
+        let added = !files.is_empty();
         for (file, lines) in files {
             self.write_logins(&file, &lines)?;
         }
-        Ok(None)
+        Ok(Held::All { added })
+    }
+
+    /// The answer to one commit request ([`CommitRequest`]): every login it
+    /// names must be held with its hash; on logins not yet committed every
+    /// other login is removed and the logins are committed; on committed
+    /// ones nothing is removed.
+    pub fn commit(&self, authorization: Option<&str>, body: &[u8]) -> CommitResult {
+        match self.try_commit(authorization, body) {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("server-admin: commit failed: {e}");
+                CommitResult::Failed {
+                    why: "the server could not commit the logins; its log has why".into(),
+                }
+            }
+        }
+    }
+
+    fn try_commit(
+        &self,
+        authorization: Option<&str>,
+        body: &[u8],
+    ) -> Result<CommitResult, AdminError> {
+        let Some(install) = self.authorized(authorization)? else {
+            return Ok(CommitResult::Unauthorized);
+        };
+        let request: CommitRequest = match serde_json::from_slice(body) {
+            Ok(request) => request,
+            Err(e) => {
+                return Ok(CommitResult::BadRequest {
+                    why: format!("the request: {e}"),
+                });
+            }
+        };
+        let path = match ServerPath::parse(&request.path) {
+            Ok(path) => path,
+            Err(e) => return Ok(CommitResult::BadRequest { why: e.to_string() }),
+        };
+        if request.install != install.as_str() || *path.install() != install {
+            return Ok(CommitResult::Forbidden);
+        }
+        let named = match logins_of(&path, &request.logins) {
+            Ok(named) => named,
+            Err(why) => return Ok(CommitResult::BadRequest { why }),
+        };
+        let names: Vec<String> = named.iter().map(|(user, _)| user.to_string()).collect();
+        let _lock = self.lock(&path)?;
+        let dir = self.root.repo(&path);
+        if !dir.join("HEAD").exists() {
+            return Ok(CommitResult::Absent);
+        }
+        let committed = self.config(&dir, COMMITTED)?.is_some();
+        let mut pruned = Vec::new();
+        for kind in [LoginKind::Writer, LoginKind::Producer] {
+            let file = self.root.login_file(&path, kind);
+            let lines = read_logins(&file)?;
+            for (user, hash) in named.iter().filter(|(u, _)| u.kind == kind) {
+                let name = user.to_string();
+                if !lines.iter().any(|(u, h)| *u == name && h == hash.as_str()) {
+                    return Ok(CommitResult::NotHeld { user: name });
+                }
+            }
+            if committed || named.is_empty() {
+                continue;
+            }
+            let mine: LoginLines = lines
+                .iter()
+                .filter(|(user, _)| names.contains(user))
+                .cloned()
+                .collect();
+            if mine.len() < lines.len() {
+                pruned.push((file, mine));
+            }
+        }
+        for (file, lines) in pruned {
+            self.write_logins(&file, &lines)?;
+        }
+        if !committed {
+            self.git_ok(&dir, &["config", COMMITTED, "true"])?;
+            self.changed(&dir, install.as_str())?;
+        }
+        Ok(CommitResult::Committed)
     }
 
     /// The repository made in a temporary directory with its config, then
@@ -702,6 +804,10 @@ impl Admin {
         let dir = self.root.repo(&path);
         if !dir.join("HEAD").exists() {
             return Ok(RevokeResult::Absent);
+        }
+        if self.config(&dir, COMMITTED)?.is_some() {
+            self.git_ok(&dir, &["config", "--unset", COMMITTED])?;
+            removed = true;
         }
         if removed {
             for (key, value) in [
@@ -1003,6 +1109,38 @@ impl Admin {
     }
 }
 
+/// What [`Admin::hold_logins`] did.
+enum Held {
+    /// Every login held, `added` whether any line was written.
+    All { added: bool },
+    /// A user held with another hash.
+    Mismatch { user: String },
+    /// A login not held, of committed logins.
+    Committed,
+}
+
+/// A request's logins parsed: each a login of `path`'s volume, named once,
+/// with a hash of [`LoginHash::of`]'s form.
+fn logins_of(
+    path: &ServerPath,
+    logins: &[EnsureLogin],
+) -> Result<Vec<(LoginUser, LoginHash)>, String> {
+    let mut parsed: Vec<(LoginUser, LoginHash)> = Vec::new();
+    for login in logins {
+        let user = LoginUser::parse(&login.user).map_err(|e| e.to_string())?;
+        if user.volume != path.volume() {
+            return Err(format!("login {user} is not of repository {path}"));
+        }
+        if parsed.iter().any(|(u, _)| *u == user) {
+            return Err(format!("login {user} is named twice"));
+        }
+        let hash = LoginHash::parse(&login.hash)
+            .ok_or_else(|| format!("login {user}'s hash is not an {{SSHA}} hash"))?;
+        parsed.push((user, hash));
+    }
+    Ok(parsed)
+}
+
 /// An ensure request's fields parsed: every login a login of the path's
 /// volume, each user once.
 fn asked(request: &EnsureRequest) -> Result<Asked, String> {
@@ -1015,19 +1153,7 @@ fn asked(request: &EnsureRequest) -> Result<Asked, String> {
             request.volume_id
         ));
     }
-    let mut logins: Vec<(LoginUser, LoginHash)> = Vec::new();
-    for login in &request.logins {
-        let user = LoginUser::parse(&login.user).map_err(|e| e.to_string())?;
-        if user.volume != path.volume() {
-            return Err(format!("login {user} is not of repository {path}"));
-        }
-        if logins.iter().any(|(u, _)| *u == user) {
-            return Err(format!("login {user} is named twice"));
-        }
-        let hash = LoginHash::parse(&login.hash)
-            .ok_or_else(|| format!("login {user}'s hash is not an {{SSHA}} hash"))?;
-        logins.push((user, hash));
-    }
+    let logins = logins_of(&path, &request.logins)?;
     Ok(Asked {
         path,
         role,
@@ -1047,8 +1173,8 @@ fn basic_auth(header: &str) -> Option<(String, String)> {
     Some((user.to_owned(), password.to_owned()))
 }
 
-/// Serves [`Admin::ensure`] and [`Admin::revoke`] on the Unix socket `socket` (mode 0660, for
-/// nginx's group) until `shutdown`.
+/// Serves [`Admin::ensure`], [`Admin::commit`] and [`Admin::revoke`] on the
+/// Unix socket `socket` (mode 0660, for nginx's group) until `shutdown`.
 ///
 /// # Errors
 ///
@@ -1127,7 +1253,9 @@ async fn handle(
         Ok(response)
     };
     let path = req.uri().path().to_owned();
-    if req.method() != hyper::Method::POST || (path != ENSURE_PATH && path != REVOKE_PATH) {
+    if req.method() != hyper::Method::POST
+        || ![ENSURE_PATH, COMMIT_PATH, REVOKE_PATH].contains(&path.as_str())
+    {
         return respond(404, b"{}".to_vec());
     }
     let authorization = req
@@ -1149,6 +1277,9 @@ async fn handle(
             .unwrap_or_default();
         let (status, json) = if path == ENSURE_PATH {
             let result = admin.ensure(authorization.as_deref(), &body);
+            (result.status(), serde_json::to_value(&result))
+        } else if path == COMMIT_PATH {
+            let result = admin.commit(authorization.as_deref(), &body);
             (result.status(), serde_json::to_value(&result))
         } else {
             let result = admin.revoke(authorization.as_deref(), &body);
@@ -1319,43 +1450,100 @@ mod tests {
         );
     }
 
-    /// The install login never adds a login beside the ones a repository
-    /// holds: a create revokes first, and a rotation is the admin's own.
-    /// Mutation: add every login not held.
+    /// Until a create commits, ensure adds each attempt's logins beside the
+    /// ones held; the commit of the logins a Secret names removes every
+    /// other, and from then on ensure adds none, a seal removes nothing,
+    /// and a login not held is refused; a revoke uncommits.
+    ///
+    /// Mutation: refuse an add before a commit, add after one, keep
+    /// another attempt's login at the commit, or leave a revoked
+    /// repository committed.
     #[test]
-    fn ensure_adds_no_login_beside_held_ones() {
+    fn ensure_adds_beside_until_a_commit() {
         let f = fixture();
         let auth = header(&f.east);
         let id = claim_id("pvc-1");
+        let p = path("east", id);
+        let users = || -> Vec<String> {
+            [LoginKind::Writer, LoginKind::Producer]
+                .into_iter()
+                .flat_map(|kind| read_logins(&f.admin.root().login_file(&p, kind)).unwrap())
+                .map(|(user, _)| user)
+                .collect()
+        };
+        let commit = |logins: Option<&VolumeLogins>| {
+            let request = CommitRequest {
+                install: "east".into(),
+                path: p.to_string(),
+                logins: logins.map(|l| l.hashes().unwrap()).unwrap_or_default(),
+            };
+            f.admin
+                .commit(Some(&auth), &serde_json::to_vec(&request).unwrap())
+        };
         let first = VolumeLogins::generate(id).unwrap();
         assert_eq!(
             f.admin
                 .ensure(Some(&auth), &body(&request("east", id, &first))),
             EnsureResult::Created
         );
-        let ninth = |kind| {
-            let user = LoginUser {
-                generation: 9,
-                ..LoginUser::first(id, kind)
-            };
-            crate::server_home::Login::generate(user).unwrap()
-        };
-        let other = VolumeLogins {
-            writer: ninth(LoginKind::Writer),
-            producer: ninth(LoginKind::Producer),
+        let second = VolumeLogins::generate_at(id, 2).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &second))),
+            EnsureResult::Exists
+        );
+        assert_eq!(users().len(), 4, "beside: {:?}", users());
+        assert_eq!(commit(Some(&second)), CommitResult::Committed);
+        assert_eq!(
+            users(),
+            [
+                second.writer.username.clone(),
+                second.producer.username.clone()
+            ],
+            "the other attempt's removed"
+        );
+        let dir = f.admin.root().repo(&p);
+        assert_eq!(
+            f.admin.config(&dir, COMMITTED).unwrap().as_deref(),
+            Some("true")
+        );
+        let third = VolumeLogins::generate_at(id, 3).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &third))),
+            EnsureResult::Committed
+        );
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &second))),
+            EnsureResult::Exists,
+            "the committed logins themselves are held"
+        );
+        assert_eq!(commit(None), CommitResult::Committed, "a seal");
+        assert_eq!(users().len(), 2);
+        assert_eq!(
+            commit(Some(&third)),
+            CommitResult::NotHeld {
+                user: third.writer.username.clone()
+            }
+        );
+        let revoke = RevokeRequest {
+            install: "east".into(),
+            path: p.to_string(),
         };
         assert_eq!(
             f.admin
-                .ensure(Some(&auth), &body(&request("east", id, &other))),
-            EnsureResult::LoginMismatch {
-                user: first.writer.username.clone()
-            }
+                .revoke(Some(&auth), &serde_json::to_vec(&revoke).unwrap()),
+            RevokeResult::Revoked
         );
-        let p = path("east", id);
-        for kind in [LoginKind::Writer, LoginKind::Producer] {
-            let held = fs::read_to_string(f.admin.root().login_file(&p, kind)).unwrap();
-            assert_eq!(held.lines().count(), 1, "{kind:?}: {held}");
-        }
+        assert_eq!(f.admin.config(&dir, COMMITTED).unwrap(), None);
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &second))),
+            EnsureResult::Exists,
+            "a revoked repository takes its kept Secret's logins back"
+        );
+        assert_eq!(users().len(), 2);
     }
 
     /// An ensure that adds no login, with none named or only the held ones,

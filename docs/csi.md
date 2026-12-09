@@ -380,7 +380,7 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 
 | Call | Does | Fails with |
 |---|---|---|
-| CreateVolume | Validates the parameters and capabilities; runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <profiles>/<profile>.config`, the id the version 5 UUID of the PV name (Volume's ensure: it creates the tree volume or finds it under the same name), installs `<profile>.exclude` and `.attributes` as `state/history.git/info/{exclude,attributes}`, writes `csi.json`, and answers the handle `<id>`, the context `profile` and `identity`, and this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14). A remote-backed class (`homeRemote`, §15): runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area it removes after, so the volume is made (or a prefix its own id made, adopted) on the home and the node keeps nothing; answers the handle `<id>`, the identity naming the home, and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`). On the chart's git server, or with `serverMirror`, it first makes the volume's repositories and logins there (§15) | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot; a fork class whose source is remote-backed: `forks of remote-backed volumes are not built`; a remote-backed class whose profile's home sets `agentfsRootBranch`), `FailedPrecondition` (a remote-backed claim other than ReadWriteOncePod; a home that is unreachable or does not advertise `atomic`; a prefix on the home whose root names another volume id; on the chart's git server, a repository of another volume id, another hash held for a login, a refused install login; the message gives the reason in words, and the node plugin's log has `agentfs init`'s own lines), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory), `Unavailable` (the chart's git server not answering; retried with new logins), `Internal` (a volume's Secret another create made meanwhile) |
+| CreateVolume | Validates the parameters and capabilities; runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <profiles>/<profile>.config`, the id the version 5 UUID of the PV name (Volume's ensure: it creates the tree volume or finds it under the same name), installs `<profile>.exclude` and `.attributes` as `state/history.git/info/{exclude,attributes}`, writes `csi.json`, and answers the handle `<id>`, the context `profile` and `identity`, and this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14). A remote-backed class (`homeRemote`, §15): runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area it removes after, so the volume is made (or a prefix its own id made, adopted) on the home and the node keeps nothing; answers the handle `<id>`, the identity naming the home, and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`). On the chart's git server, or with `serverMirror`, it first makes the volume's repositories and logins there (§15) | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot; a fork class whose source is remote-backed: `forks of remote-backed volumes are not built`; a remote-backed class whose profile's home sets `agentfsRootBranch`), `FailedPrecondition` (a remote-backed claim other than ReadWriteOncePod; a home that is unreachable or does not advertise `atomic`; a prefix on the home whose root names another volume id; on the chart's git server, a repository of another volume id, a refused install login, logins committed whose Secret is gone; the message gives the reason in words, and the node plugin's log has `agentfs init`'s own lines), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory), `Unavailable` (the chart's git server not answering; retried with new logins) |
 | DeleteVolume | A remote-backed volume (§15), its handle the volume's id: removes nothing on any node. A node holding its claim record (its `csi.json`, kind `remote`) logs `kept volume <id> on <remote>: ...`; one with no claim record (the volume left every node with its pod, taking its record) answers OK and logs `volume <id>: no claim record on this node; nothing removed (a remote-backed volume stays on its home, under its prefix)`. On the chart's git server the volume's logins are revoked there, and the node logs `kept volume <id> on agentfs-server: repository <install>/<id>.git kept, its logins revoked` (or `no repository <install>/<id>.git`). A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
 | ControllerPublish | The attach step (`attachRequired: true`), answered by the controller Deployment (`agentfs-csi --controller-only`, beside csi-attacher). No work and no publish context: a remote-backed volume is attached to any node, a node-homed volume or fork claim to the node its PV names. A node plugin (csi-sanity calls it there) attaches a volume on its own disk only to itself. Kubernetes attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time | `InvalidArgument` (no volume id, node id or capability; a multi-node mode), `NotFound` (a volume no context names; on a node plugin, a volume it holds asked for another node, or one it does not hold asked for itself) |
 | ControllerUnpublish | Always done: attaching did nothing. Kubernetes calls it only once the old node's kubelet has unpublished the volume, or when it detaches by force: at once from a node tainted out of service, or from a node that is not Ready once six minutes have passed since the detach was asked for; never from a Ready node that carries no such taint (§15) | `InvalidArgument` (no volume id) |
@@ -605,9 +605,9 @@ anyone who holds a login:
 |---|---|---|
 | a volume's host | the volume's writer login, from `agentfs-home-<pv>`, in a file under the node state (0600) while the volume is on the node | fetch and push its one repository, `/git/<install>/<id>.git`, as the repository's role admits |
 | a patch producer | the volume's producer login, from the same Secret (never written on a node) | push only `inbox/<n>` of the volume, through `/inbox/<install>/<id>.git`, bounded by `server.producerMaxBytes` |
-| the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and DeleteVolume and never stored | ensure a repository of its install with the hashes of new logins (never beside logins it holds), and revoke a repository's logins. It fetches and pushes nothing itself, but revoking a volume's logins and ensuring its own gives it that volume's writer login: it is as strong as every writer login of its install, and every node's plugin account can read it |
+| the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and DeleteVolume and never stored | ensure a repository of its install with the hashes of new logins (beside the logins it holds until a create commits them, never after), commit a repository's logins, and revoke them. It fetches and pushes nothing itself, but adding a login to a volume not yet committed, or revoking a volume's logins and ensuring its own, gives it that volume's writer login: it is as strong as every writer login of its install, and every node's plugin account can read it |
 | the server's `setup` | the pod's token | create or update the CA ConfigMap and the install Secret, nothing else (admission policy `agentfs-git-server-writes`) |
-| the server's `admin` | the logins' hashes, never a password | answer `ensure` and `revoke` on a unix socket |
+| the server's `admin` | the logins' hashes, never a password | answer `ensure`, `commit` and `revoke` on a unix socket |
 
 Every push runs the repository's `pre-receive` hook, `agentfs server-hook
 pre-receive`, which judges the push whole by the login nginx passed and the
@@ -843,7 +843,9 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   remote-backed context, another volume's Secret refused at NodePublish);
   the create on the chart's git server (`controller`'s unit tests: a
   finished create not redone, a retry after a failed `init` making new
-  logins, the Secret the last write, a server mirror a plain repository);
+  logins, the Secret the last write, a server mirror a plain repository,
+  and two creates of one claim on two nodes against the real admin service
+  leaving the server holding the Secret's logins and only them);
   the server's hook through the real `agentfs` (`crates/agentfs-cli/tests/server_hook.rs`)
   and its admission by role (`agentfs-replication`'s and `agentfs-patches`'
   `admit` tests); the eviction watch (`evict`'s unit tests); the host of a cache in the service
@@ -971,31 +973,46 @@ own ([helm](helm.md#the-git-server)). The repository's role is `home`: its
 
 1. takes the volume's start lock on this node, held to the last step;
 2. asks whether the Secret `agentfs-home-<pv>` exists, with a dry-run
-   create; one that exists is a create that finished, answered OK with
-   nothing touched;
-3. makes the volume's two logins, random: a writer, `<id>-writer.1`, and a
-   producer, `<id>-producer.1`;
+   create; one that exists is a create that finished: it seals the
+   repository's logins (`/admin/v1/commit` naming none, below) and answers
+   OK, with nothing made;
+3. makes the volume's two logins, random: a writer, `<id>-writer.<n>`, and a
+   producer, `<id>-producer.<n>`, of generation 1;
 4. asks the server, over HTTPS with the install login csi-provisioner hands
-   it from `agentfs-git-server-install`, to revoke any logins the
-   repository holds (`/admin/v1/revoke`), then to ensure the repository
-   with the new logins' hashes (`/admin/v1/ensure`): a new one is made
-   empty, naming the volume's id and its role in its config;
+   it from `agentfs-git-server-install`, to ensure the repository with the
+   new logins' hashes (`/admin/v1/ensure`): a new one is made empty, naming
+   the volume's id and its role in its config, and the hashes are added
+   beside any logins it holds. A generation the server holds with another
+   hash (another attempt's, `LoginMismatch`) is passed over: the create
+   makes new logins of the next generation and asks again;
 5. runs `agentfs init --home agentfs-server --volume-id <id>` with the
    writer login, as for any home;
 6. creates the Secret `agentfs-home-<pv>` with both logins (`username` and
    `password`, `producerUsername` and `producerPassword`), annotated with
-   its repository: the create's last write, its record that the create
-   finished.
+   its repository: the create's last write to the Kubernetes API;
+7. commits the Secret's logins on the server (`/admin/v1/commit`): the
+   server removes every other login it holds for the repository, and from
+   then on adds none (`Committed`, 409) until a revoke.
 
-A retry after a failure before the Secret (a server not ready, a failed
-`init`, a crash) starts again at step 2 with new logins: the revoke clears
-the failed attempt's, so the server never holds two. A Secret another
-create made meanwhile is `Internal`. A repository whose id is another
-volume's is refused (`FailedPrecondition`), as are a login the server holds
-with another hash, or a repository holding a login the create did not give
-(`LoginMismatch`), a wrong or old install login and a
-path of another install. An unreachable server, or a fault on its side
-(HTTP 500), is `Unavailable`, and retried. At NodePublish the kubelet hands
+The server, not a lock, keeps the Secret and the server in step, and no
+Secret is read. The start lock is the node's own, so two node plugins can
+run one claim's create at once (a claim rescheduled while a cancelled
+create still runs). Until a commit the server only adds, so whichever
+create's Secret the Kubernetes API makes (it creates a name once), the
+server holds its logins; that create's commit removes the others. A create
+whose Secret another create made first answers OK and seals, as does one
+whose ensure finds the logins committed while the Secret exists. A retry
+after a failure before the Secret (a server not ready, a failed `init`, a
+crash) starts again at step 2 with new logins, of the next generation; the
+failed attempt's are removed at the commit. A crash between the Secret and
+the commit leaves them: the retry finds the Secret and seals, removing
+nothing. They are logins whose passwords no one holds, listed by `admin
+list`, and a rotation removes them
+([home-server.md](runbooks/home-server.md#a-creates-leftover-logins)). A
+repository whose id is another volume's is refused (`FailedPrecondition`),
+as are a wrong or old install login, a path of another install, and logins
+committed whose Secret is gone. An unreachable server, or a fault on its
+side (HTTP 500), is `Unavailable`, and retried. At NodePublish the kubelet hands
 the driver the volume's Secret: the driver refuses one whose `username` is
 not the writer of the claim's volume id, stores the writer login under the
 node state (0600), and names it, with the server's URL and CA, in a
@@ -1022,8 +1039,8 @@ mirror ([remotes](remotes.md#tree-volumes)). Its hook admits the prefix's
 refs created or moved forward. The class carries the same four secret
 parameters (§5).
 
-Deleting a claim revokes its logins on the server and keeps the repository
-and its Secret.
+Deleting a claim revokes its logins on the server, which uncommits them,
+and keeps the repository and its Secret.
 **A recreated claim** gets a new PV, so a new volume: it never reaches the
 old history by itself. To attach a kept volume, follow
 [home-server.md](runbooks/home-server.md#attaching-a-kept-volume). Two

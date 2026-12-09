@@ -133,8 +133,8 @@ chart, and off by default.
     its build argument `AGENTFS_IMAGE`.
   - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
     65532: it creates repositories and holds their logins' hashes, on a unix
-    socket that nginx serves at `/admin/v1/ensure` and `/admin/v1/revoke` to
-    the install login.
+    socket that nginx serves at `/admin/v1/ensure`, `/admin/v1/commit` and
+    `/admin/v1/revoke` to the install login.
   The Service serves it at
   `https://agentfs-git-server.<namespace>.svc:<server.service.port>` (port
   8443 by default). It does not answer plain HTTP.

@@ -85,8 +85,23 @@ curl -sS --cacert ca.crt \
 ```
 
 The server answers 200 and adds each hash it lacks; it refuses one that
-differs from a hash it holds, and a login beside other logins it holds (409,
-`LoginMismatch`). A lost Secret cannot be
+differs from a hash it holds (409, `LoginMismatch`), and any login while
+the repository's logins are committed (409, `Committed`): the claim's
+deletion revoked and uncommitted them, so a kept volume takes its logins
+back. Then commit them, so the install login adds none beside them, with
+the same `logins`:
+
+```sh
+curl -sS --cacert ca.crt \
+  -u "$(secret agentfs-git-server-install username):$(secret agentfs-git-server-install password)" \
+  -H 'content-type: application/json' --data "{\"install\":\"$INSTALL\",\"path\":\"$REPO\",\"logins\":[\
+{\"user\":\"$(secret "$S" username)\",\"hash\":\"$(ssha "$(secret "$S" password)")\"},\
+{\"user\":\"$(secret "$S" producerUsername)\",\"hash\":\"$(ssha "$(secret "$S" producerPassword)")\"}]}" \
+  https://agentfs-git-server.agentfs-csi.svc:8443/admin/v1/commit
+```
+
+It answers 200 (`committed`), having removed every other login of the
+repository. A lost Secret cannot be
 given back, since no password is kept anywhere else: give the volume new
 logins by rotating them (below), with `rotate begin` for each kind.
 
@@ -180,6 +195,37 @@ reflog names the login of each update), and no `fenced/*` save is left
 (below). Until then it removes nothing and exits 75: run it again once the
 restarted pod serves. A producer's older logins are removed at once, as are
 a server mirror's.
+
+## A create's leftover logins
+
+`admin list` can show a volume's repository holding more logins of a kind
+than its Secret names (`<id>-writer.1` and `<id>-writer.2`, say). Each
+attempt of a CreateVolume adds its own generation of logins, and the
+attempt that made the Secret removes the others when it commits them
+([csi](../csi.md#15-remote-backed-volumes)). A node plugin that stopped
+between the Secret and the commit leaves them: logins whose passwords no
+one holds, since a failed attempt never wrote them anywhere. The Secret's
+own logins work. To remove the others, read which generation the Secret
+names, then rotate that kind as above: `rotate finish` keeps only the
+newest.
+
+```sh
+kubectl -n agentfs-csi get secret "agentfs-home-$PV" -o jsonpath='{.data.username}' | base64 -d
+```
+
+**A create refused with "logins committed ... their Secret is gone".** The
+repository's logins were committed by a create whose Secret
+`agentfs-home-<pv>` was then deleted by hand, while the claim was still
+being made. No password is kept anywhere else. Revoke the repository's
+logins, which uncommits them, with the install login, as for giving logins
+back (above); csi-provisioner's next attempt makes new ones:
+
+```sh
+curl -sS --cacert ca.crt \
+  -u "$(secret agentfs-git-server-install username):$(secret agentfs-git-server-install password)" \
+  -H 'content-type: application/json' --data "{\"install\":\"$INSTALL\",\"path\":\"$REPO\"}" \
+  https://agentfs-git-server.agentfs-csi.svc:8443/admin/v1/revoke
+```
 
 ## Resolving saves
 

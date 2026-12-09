@@ -12,8 +12,9 @@
 //! `agentfs-home-<pv>` ([`VolumeLogins`]); the server holds its hash
 //! ([`LoginHash`]), one `{SSHA}` line per user in its nginx login file
 //! ([`htpasswd_line`]). The admin service (`crate::server_admin`) answers
-//! [`EnsureRequest`] with an [`EnsureResult`] and [`RevokeRequest`] with a
-//! [`RevokeResult`]; the provisioner asks through [`AdminClient`], over
+//! [`EnsureRequest`] with an [`EnsureResult`], [`CommitRequest`] with a
+//! [`CommitResult`] and [`RevokeRequest`] with a [`RevokeResult`]; the
+//! provisioner asks through [`AdminClient`], over
 //! HTTPS with the server's CA read at each request. No login crosses the
 //! network: only hashes do.
 
@@ -49,6 +50,9 @@ pub const ENSURE_PATH: &str = "/admin/v1/ensure";
 
 /// The revoke request's path, on the server's URL.
 pub const REVOKE_PATH: &str = "/admin/v1/revoke";
+
+/// The commit request's path, on the server's URL.
+pub const COMMIT_PATH: &str = "/admin/v1/commit";
 
 /// A repository's URL on the server at `server` (`https://host:port`):
 /// `<server>/git/<install>/<id>.git`.
@@ -190,9 +194,24 @@ impl VolumeLogins {
     ///
     /// When the system's random source fails.
     pub fn generate(volume: VolumeId) -> Result<Self, String> {
+        Self::generate_at(volume, 1)
+    }
+
+    /// Generation `generation` (from 1) of each kind, random: a create
+    /// whose generation the server holds for another attempt takes the
+    /// next.
+    ///
+    /// # Errors
+    ///
+    /// When the system's random source fails.
+    pub fn generate_at(volume: VolumeId, generation: u32) -> Result<Self, String> {
+        let user = |kind| LoginUser {
+            generation,
+            ..LoginUser::first(volume, kind)
+        };
         Ok(Self {
-            writer: Login::generate(LoginUser::first(volume, LoginKind::Writer))?,
-            producer: Login::generate(LoginUser::first(volume, LoginKind::Producer))?,
+            writer: Login::generate(user(LoginKind::Writer))?,
+            producer: Login::generate(user(LoginKind::Producer))?,
         })
     }
 
@@ -266,7 +285,8 @@ impl VolumeLogins {
 
 /// The ensure request: make, or find, the repository `path` of the volume
 /// `volume` (its name) with id `volumeId`, in `role`, and hold each login's
-/// hash. No password: only hashes cross the network.
+/// hash beside the ones held, until a commit. No password: only hashes
+/// cross the network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnsureRequest {
@@ -297,10 +317,14 @@ pub enum EnsureResult {
     /// 409: the repository is another volume's.
     #[serde(rename_all = "camelCase")]
     OtherVolume { held: String },
-    /// 409: the server holds another hash for this user, or holds this
-    /// user and the request does not name it.
+    /// 409: the server holds another hash for this user (another
+    /// attempt's login of the same generation).
     #[serde(rename_all = "camelCase")]
     LoginMismatch { user: String },
+    /// 409: the repository's logins are committed (a create's Secret names
+    /// them), and the request names a login they do not hold: nothing is
+    /// added until a revoke.
+    Committed,
     /// 401: no install login, or a wrong one.
     Unauthorized,
     /// 403: an install login asking for another install's repository.
@@ -319,7 +343,59 @@ impl EnsureResult {
         match self {
             Self::Created => 201,
             Self::Exists => 200,
-            Self::OtherVolume { .. } | Self::LoginMismatch { .. } => 409,
+            Self::OtherVolume { .. } | Self::LoginMismatch { .. } | Self::Committed => 409,
+            Self::Unauthorized => 401,
+            Self::Forbidden => 403,
+            Self::BadRequest { .. } => 400,
+            Self::Failed { .. } => 500,
+        }
+    }
+}
+
+/// The commit request, sent by the create whose Secret now names `logins`:
+/// the repository `path`'s logins committed, so no ensure adds one beside
+/// them. On logins not yet committed it removes every login held but
+/// `logins` (other attempts'); on committed ones it removes nothing. With no
+/// logins it is a seal: sent by a create that found the Secret made, it
+/// commits what is held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitRequest {
+    pub install: String,
+    pub path: String,
+    pub logins: Vec<EnsureLogin>,
+}
+
+/// The commit answer, one per HTTP status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CommitResult {
+    /// 200: the logins committed, `logins` among them.
+    Committed,
+    /// 404: no repository of that path.
+    Absent,
+    /// 409: a login of the request the server does not hold with its hash.
+    #[serde(rename_all = "camelCase")]
+    NotHeld { user: String },
+    /// 401.
+    Unauthorized,
+    /// 403.
+    Forbidden,
+    /// 400.
+    #[serde(rename_all = "camelCase")]
+    BadRequest { why: String },
+    /// 500.
+    #[serde(rename_all = "camelCase")]
+    Failed { why: String },
+}
+
+impl CommitResult {
+    /// Its HTTP status.
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::Committed => 200,
+            Self::Absent => 404,
+            Self::NotHeld { .. } => 409,
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::BadRequest { .. } => 400,
@@ -329,7 +405,7 @@ impl EnsureResult {
 }
 
 /// The revoke request: every login of the repository `path` refused from
-/// now on; the repository kept.
+/// now on, and its logins no longer committed; the repository kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeRequest {
@@ -509,8 +585,8 @@ pub struct AdminClient {
     pub ca: PathBuf,
 }
 
-/// An admin answer: its HTTP status, as [`EnsureResult::status`] and
-/// [`RevokeResult::status`] give it.
+/// An admin answer: its HTTP status, as [`EnsureResult::status`],
+/// [`CommitResult::status`] and [`RevokeResult::status`] give it.
 trait Answer: serde::de::DeserializeOwned {
     const UNAUTHORIZED: Self;
     const FORBIDDEN: Self;
@@ -523,6 +599,20 @@ impl Answer for EnsureResult {
     const FORBIDDEN: Self = Self::Forbidden;
     fn status(&self) -> u16 {
         EnsureResult::status(self)
+    }
+    fn failed(&self) -> Option<&str> {
+        match self {
+            Self::Failed { why } => Some(why),
+            _ => None,
+        }
+    }
+}
+
+impl Answer for CommitResult {
+    const UNAUTHORIZED: Self = Self::Unauthorized;
+    const FORBIDDEN: Self = Self::Forbidden;
+    fn status(&self) -> u16 {
+        CommitResult::status(self)
     }
     fn failed(&self) -> Option<&str> {
         match self {
@@ -559,6 +649,19 @@ impl AdminClient {
         request: &EnsureRequest,
     ) -> Result<EnsureResult, Unreached> {
         self.post(ENSURE_PATH, install, request).await
+    }
+
+    /// The server's answer to `request`.
+    ///
+    /// # Errors
+    ///
+    /// [`Unreached`], as [`AdminClient::ensure`].
+    pub async fn commit(
+        &self,
+        install: &Login,
+        request: &CommitRequest,
+    ) -> Result<CommitResult, Unreached> {
+        self.post(COMMIT_PATH, install, request).await
     }
 
     /// The server's answer to `request`.
@@ -789,6 +892,7 @@ mod tests {
             (EnsureResult::Exists, 200),
             (EnsureResult::OtherVolume { held: "x".into() }, 409),
             (EnsureResult::LoginMismatch { user: "u".into() }, 409),
+            (EnsureResult::Committed, 409),
             (EnsureResult::Unauthorized, 401),
             (EnsureResult::Forbidden, 403),
             (EnsureResult::BadRequest { why: "w".into() }, 400),
@@ -809,6 +913,19 @@ mod tests {
             assert_eq!(result.status(), status);
             let json = serde_json::to_string(&result).unwrap();
             assert_eq!(serde_json::from_str::<RevokeResult>(&json).unwrap(), result);
+        }
+        for (result, status) in [
+            (CommitResult::Committed, 200),
+            (CommitResult::Absent, 404),
+            (CommitResult::NotHeld { user: "u".into() }, 409),
+            (CommitResult::Unauthorized, 401),
+            (CommitResult::Forbidden, 403),
+            (CommitResult::BadRequest { why: "w".into() }, 400),
+            (CommitResult::Failed { why: "w".into() }, 500),
+        ] {
+            assert_eq!(result.status(), status);
+            let json = serde_json::to_string(&result).unwrap();
+            assert_eq!(serde_json::from_str::<CommitResult>(&json).unwrap(), result);
         }
         let request = EnsureRequest {
             install: "east".into(),

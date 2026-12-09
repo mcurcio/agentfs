@@ -3472,6 +3472,22 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   salt, so it would need a check by password); (c) the server records which create's logins it holds, and
   `ensure` refuses a revoke-and-replace once a Secret names them. (b) widens what every node reads.
 
+## 2026-12-09, milestone 2 closing round 2: SEC-4 resolved, the server as the record of a Secret's logins
+
+- **The spec:** the entry above ("the volume Secret as CreateVolume's commit record") left three options open.
+- **Where it was wrong:** none of (a) to (c) as written closes the class. (a) A Lease is a timer: a holder paused
+  past its expiry (the erratum's own case, a cancelled create still running) writes on, and neither the server nor
+  the Secret create can check a fencing token. (c) as worded ("refuse a revoke-and-replace once a Secret names
+  them") still lets a loser's revoke land before the winner's Secret, because the Secret and the server are two
+  stores and the Secret is never read. The revoke itself was the defect.
+- **Resolved by:** the server only adds until a commit. Each attempt ensures its own generation of logins beside
+  the held ones (a held user is never overwritten; a taken generation is passed over); the Secret's create-once
+  is the one arbiter; the create that made it commits its logins (`/admin/v1/commit`, removing the others), and a
+  create that finds the Secret seals (commit naming none). A committed repository takes no new login until a
+  revoke. No RBAC change; nothing reads a Secret. Cost: a crash between the Secret and the commit leaves other
+  attempts' logins (no password anywhere) until a rotation (docs/runbooks/home-server.md, "A create's leftover
+  logins").
+
 ## 2026-12-09, milestone 2 closing round 2, item 4: the brief's fact count
 
 - **What the brief says:** docs/library/transport.md names 15 of the design's 23 git facts; F6, F9, F13, F16, D5 and
