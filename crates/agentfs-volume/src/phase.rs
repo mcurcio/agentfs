@@ -83,7 +83,10 @@ pub enum PhaseEvent {
     ForkEnded,
     /// [`Effect::SaveFenced`] saved every recorded change under `fenced/`.
     Saved,
-    /// The plugin evicts a settled cache.
+    /// The plugin evicts a settled cache; or its host does, at once, when
+    /// the cache settled at a line with no state area laid out (an
+    /// Unpublish after the take landed, before the lay-out finished), so
+    /// there is nothing to reopen.
     Evict,
 }
 

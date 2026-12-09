@@ -269,6 +269,16 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
+    /// A record a landing compares (a file's metadata, a directory's
+    /// record) could not be read in `commit`: the error names which, so a
+    /// take that fails on it says where (docs/trees.md, "Takes").
+    #[error("reading {record} in commit {commit}: {source}")]
+    RecordUnread {
+        record: String,
+        commit: Oid,
+        #[source]
+        source: Box<Error>,
+    },
     #[error(transparent)]
     Durable(#[from] DurableError),
     /// History could not be built through what a reader waited for.
@@ -349,6 +359,7 @@ impl Error {
             Self::Untracked { .. } => libc::EXDEV,
             Self::Rules(_) => libc::EINVAL,
             Self::Durable(e) => e.errno(),
+            Self::RecordUnread { source, .. } => source.errno(),
             Self::TreeGit(crate::tree_git::Error::NoSpace(_)) => libc::ENOSPC,
             Self::Io(e)
             | Self::TreeGit(crate::tree_git::Error::Io(e))

@@ -10,7 +10,11 @@
 //! (the host ends; a later Publish reopens it when the home's line is still
 //! the one it settled at, else lays it out over its kept history, so only
 //! the difference is fetched), or removed once fenced and saved. Only
-//! [`evict`] removes a settled cache, once its volume is gone. Three effects
+//! [`evict`] removes a settled cache, once its volume is gone, but for one
+//! settled before its lay-out finished: it has no state area to reopen, so
+//! its host removes it at once. A served cache's new built points are
+//! those past the last stage the home holds, so a point built before a
+//! restart is staged by the next host. Three effects
 //! are the caller's (`HostWork`): the patch queue's run and the views'
 //! open and close. The plugin's Publish and Unpublish are named methods; the
 //! engine's notifications and the host's own wakes come through
@@ -49,7 +53,7 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{StateArea as _, StoreError};
 use agentfs_contracts::remote::{AlarmLabel, LocalFailure, RemoteFailure};
 use agentfs_contracts::replication::line::{LineKind, LineSeen, LineValue, PendingLine};
-use agentfs_contracts::replication::{Carried, RemoteRef, RemoteSpec, RetrySchedule};
+use agentfs_contracts::replication::{BuiltPoint, Carried, RemoteRef, RemoteSpec, RetrySchedule};
 use agentfs_contracts::volume::{Cache as _, VolumeError, VolumeIdentity};
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::cache::{self, CacheDir, CacheError, CacheLock};
@@ -148,9 +152,19 @@ pub enum HomeEvent {
     Woke(HomeWoke),
 }
 
-/// One of the host's own wakes, opaque to its caller.
+/// One of the host's own wakes, opaque to its caller but for
+/// [`HomeWoke::is_send_answer`].
 #[derive(Debug)]
 pub struct HomeWoke(Wake);
+
+impl HomeWoke {
+    /// Whether this wake is the home's answer to a send (a take's, a
+    /// stage's or a release's push), whatever it answered: landed, or to be
+    /// judged.
+    pub fn is_send_answer(&self) -> bool {
+        matches!(&self.0, Wake::Done { answered, .. } if matches!(**answered, Answered::Sent(_)))
+    }
+}
 
 /// What woke the host.
 #[derive(Debug)]
@@ -462,6 +476,10 @@ impl HomeHost {
         let mut turn = HomeTurn::default();
         if host.record.is_some() {
             host.apply(PhaseEvent::Resumed, &mut turn)?;
+            // A host stopped between the settle and its keep.
+            if host.nothing_to_reopen() {
+                host.not_kept(&mut turn)?;
+            }
             host.drive(&mut turn)?;
         }
         Ok((host, turn))
@@ -753,8 +771,24 @@ impl HomeHost {
         if self.watch.is_none()
             && let Some(domains) = &self.domains
         {
+            // The baseline is what the home holds of this cache's points,
+            // not the watch's first read: a point built before a restart,
+            // or built from the journal as the cache reopened, is past the
+            // last stage and wakes the host at once.
+            let from = self
+                .landed
+                .as_ref()
+                .filter(|landed| {
+                    matches!(landed.line().kind(), LineKind::Stage | LineKind::Release)
+                })
+                .map(|landed| landed.line().tips().at);
             let refs = BuiltRefs::new(domains.sessions().recording());
-            match Watch::start(refs, Arc::clone(&self.notify), self.retry, false) {
+            match Watch::start(
+                refs,
+                Arc::clone(&self.notify),
+                self.retry,
+                Since::Point(from),
+            ) {
                 Ok(watch) => self.watch = Some(watch),
                 Err(e) => eprintln!("tree HomeWatchFailed: the built points' watch: {e}"),
             }
@@ -903,6 +937,10 @@ impl HomeHost {
                 self.remove(turn)?;
                 return Ok(Flow::Next);
             }
+            Effect::Keep if self.nothing_to_reopen() => {
+                self.not_kept(turn)?;
+                return Ok(Flow::Next);
+            }
             Effect::Keep => {
                 self.keep(turn);
                 return Ok(Flow::Next);
@@ -1030,7 +1068,7 @@ impl HomeHost {
         };
         domains.takes.stop(true);
         let refs = BuiltRefs::new(domains.sessions().recording());
-        match Watch::start(refs, Arc::clone(&self.notify), self.retry, true) {
+        match Watch::start(refs, Arc::clone(&self.notify), self.retry, Since::All) {
             Ok(wait) => self.leaving = Some(wait),
             Err(e) => {
                 eprintln!("tree HomeWatchFailed: the wait for every record built: {e}");
@@ -1530,6 +1568,27 @@ impl HomeHost {
         );
     }
 
+    /// Settled at a line with no state area laid out (an Unpublish after
+    /// the take landed and before the lay-out finished): no cache can be
+    /// reopened at that line, so none is kept.
+    fn nothing_to_reopen(&self) -> bool {
+        matches!(self.phase(), Some(Phase::Settled { line: Some(_) }))
+            && !self.cache.history().exists()
+    }
+
+    /// A cache settled with nothing to reopen removed at once, as an
+    /// eviction removes it (`PhaseEvent::Evict`): the home holds everything
+    /// it recorded, and the next Publish lays it out anew.
+    fn not_kept(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        eprintln!(
+            "tree CacheNotKept: {}: settled before its lay-out finished; nothing to reopen, so \
+             the cache is removed",
+            self.volume.identity.name
+        );
+        self.apply(PhaseEvent::Evict, turn)?;
+        Ok(())
+    }
+
     /// The cache removed: the host ended, then the cache's files removed
     /// with the record last.
     fn remove(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
@@ -1720,8 +1779,18 @@ fn remote_text(failure: &RemoteFailure) -> String {
     }
 }
 
-/// A thread waiting on the journal's built points: each new one (`all`:
-/// the one wait for every record appended) handed to the host as a wake.
+/// What a [`Watch`] waits for.
+#[derive(Debug, Clone, Copy)]
+enum Since {
+    /// The one wait for every record appended.
+    All,
+    /// Each point built past this one, the first at once when the journal
+    /// is already past it; with none, past the watch's first read.
+    Point(Option<BuiltPoint>),
+}
+
+/// A thread waiting on the journal's built points: each new one, or the
+/// one wait for every record appended, handed to the host as a wake.
 struct Watch {
     refs: Arc<BuiltRefs>,
     thread: Option<JoinHandle<()>>,
@@ -1732,13 +1801,13 @@ impl Watch {
         refs: BuiltRefs,
         notify: HomeNotify,
         retry: RetrySchedule,
-        all: bool,
+        since: Since,
     ) -> std::io::Result<Self> {
         let refs = Arc::new(refs);
         let waiting = Arc::clone(&refs);
         let thread = std::thread::Builder::new()
             .name("tree-home-built".to_owned())
-            .spawn(move || watch(&waiting, &notify, retry, all))?;
+            .spawn(move || watch(&waiting, &notify, retry, since))?;
         Ok(Self {
             refs,
             thread: Some(thread),
@@ -1756,9 +1825,12 @@ impl Watch {
 
 /// The watch's thread: a failed read is retried on the schedule; the stop
 /// ends it.
-fn watch(refs: &BuiltRefs, notify: &HomeNotify, retry: RetrySchedule, all: bool) {
+fn watch(refs: &BuiltRefs, notify: &HomeNotify, retry: RetrySchedule, since: Since) {
     let mut failures = 0u32;
-    let mut after = None;
+    let (all, mut after) = match since {
+        Since::All => (true, None),
+        Since::Point(from) => (false, from),
+    };
     loop {
         let read = match (all, after) {
             (true, _) => refs.built_all(),
