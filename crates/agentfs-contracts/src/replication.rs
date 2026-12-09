@@ -1,6 +1,6 @@
 //! Replication's contract (docs/remotes.md): how a volume's record is named on a
-//! remote, the one port a remote is reached through, and what one attempt
-//! settled. Every remote gets the volume's carried refs under its prefix,
+//! remote and what one attempt settled. A remote is reached through the ports
+//! in [`crate::remote`]. Every remote gets the volume's carried refs under its prefix,
 //! `refs/agentfs/<volume>/v<MAJOR>/` and `refs/notes/agentfs/<volume>/v<MAJOR>/`;
 //! a remote with a published name also gets the root as the plain branch
 //! `refs/heads/<published name>`. A ref is only created or fast-forwarded: no
@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::name::{Label, PublishedName, RemoteName, VolumeName};
+use crate::remote::AlarmLabel;
 use crate::tree::{ForkId, TreeId};
 use crate::volume::VolumeId;
 
@@ -344,56 +345,8 @@ impl RemoteRef {
     }
 }
 
-/// How a remote ref may move: the only two. There is no deletion and no force.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Rule {
-    /// Created if absent; left if it holds the commit already; else the
-    /// claim fails. Collision refs.
-    CreateOnly,
-    /// Created if absent, or moved from a commit on this volume's history
-    /// (the value or an ancestor of it) to the value; else the claim fails.
-    FastForward,
-}
-
-/// One ref a push sends. `new` is always a commit, so no push deletes (the
-/// tree engine's own `RefUpdate`, which may delete, is a local ref write and
-/// never reaches a remote).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RefPush {
-    pub name: RemoteRef,
-    pub new: CommitId,
-    pub rule: Rule,
-}
-
-/// What a remote did with one sent update.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Applied {
-    Created,
-    FastForwarded {
-        from: CommitId,
-    },
-    /// It held the commit already.
-    UpToDate,
-    /// The remote refused this ref (a hook, a protected branch): its message.
-    Refused(String),
-}
-
-/// What one push did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PushReport {
-    /// Every claim held, judged on the values the remote reported in the
-    /// push's own connection: each update with what the remote did.
-    Sent(Vec<(RemoteRef, Applied)>),
-    /// At least one claim failed: each such ref with the commit the remote
-    /// held. Nothing was sent. On a local or `file://` remote the claims are
-    /// judged in the negotiation but the update does not compare and swap
-    /// (libgit2's local transport), so a writer racing between the two is
-    /// overwritten there; a smart HTTP or SSH server compares, and a lost
-    /// race is that ref's [`Applied::Refused`].
-    Stopped(Vec<(RemoteRef, CommitId)>),
-}
-
-/// Who made a remote's commit, from its [`crate::volume::VOLUME_ID_TRAILER`].
+/// Who made a remote's commit, from its [`crate::volume::VOLUME_ID_TRAILER`]
+/// ([`crate::remote::LineObjects::owner`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TipOwner {
     Volume(VolumeId),
@@ -456,49 +409,6 @@ impl std::fmt::Display for PushFailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// Why a call on a [`Remote`] reached no result.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum RemoteError {
-    /// No result was read. Before the update starts nothing changed; a
-    /// connection lost after a smart server applied the update may have
-    /// moved refs, which the next attempt reads from what the remote then
-    /// holds. `message` is scrubbed of any userinfo in the remote's URL.
-    #[error("{message}")]
-    Failed {
-        kind: PushFailureKind,
-        message: String,
-    },
-    /// The stop cancelled the call before it sent anything. Not a failure.
-    #[error("cancelled by the stop")]
-    Cancelled,
-}
-
-/// Replication's port to one remote; `agentfs-transport` implements it over
-/// git's smart protocols and local paths.
-pub trait Remote {
-    /// One push of `updates`: connect, read what the remote holds of each in
-    /// this connection, judge each by its [`Rule`] against this volume's
-    /// history (a commit the volume's store lacks is not on it), and send
-    /// only if every claim holds. Never forces, never deletes.
-    ///
-    /// # Errors
-    ///
-    /// [`RemoteError`]: no result reached (unreachable, refused credentials,
-    /// an untrusted host, a refused push), or cancelled.
-    fn push(&mut self, pushes: &[RefPush]) -> Result<PushReport, RemoteError>;
-
-    /// Whose commit `tip` is, the commit the remote's `at` held in a stopped
-    /// push: read from the volume's store when it holds it; from a local or
-    /// `file://` remote read in place, opened read-only; else fetched alone
-    /// (depth 1) from the remote into scratch space, never into the volume's
-    /// store. A stop cancels the fetch.
-    ///
-    /// # Errors
-    ///
-    /// As [`Remote::push`].
-    fn owner_of(&mut self, at: &RemoteRef, tip: CommitId) -> Result<TipOwner, RemoteError>;
 }
 
 /// The counters a laid-out cache's journal continues past: the highest each
@@ -578,7 +488,7 @@ pub struct Carried {
 }
 
 /// One remote as the operator configured it and the transport admitted
-/// (`agentfs_transport::git_remote::check`): where pushes go, the published
+/// (`agentfs_transport::program::check`): where pushes go, the published
 /// name, and where its secrets lie. Paths only, and a URL with no password
 /// and no token: no secret byte is held here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -694,8 +604,9 @@ pub enum Outcome {
     /// nothing was sent.
     HeldBy { holder: VolumeId },
     /// No push reached a result; the next attempt waits `retry_in`.
+    /// `label` is the alarm's, from what the remote or this side said.
     Failed {
-        kind: PushFailureKind,
+        label: AlarmLabel,
         message: String,
         retry_in: Duration,
     },

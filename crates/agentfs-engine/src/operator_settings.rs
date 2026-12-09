@@ -17,7 +17,7 @@ use agentfs_contracts::patches::PatchAccept;
 use agentfs_contracts::replication::{CredentialFiles, RemoteSpec};
 use agentfs_contracts::settings;
 use agentfs_os::fsutil::sync_dir;
-use agentfs_transport::git_remote::{self, BindError};
+use agentfs_transport::program;
 
 /// The operator settings file's name in the state area.
 pub const FILE: &str = "config";
@@ -384,7 +384,7 @@ impl OperatorSettings {
     /// `url`), `agentfsRootBranch`, the five credential paths (absolute),
     /// `proxy` (else `http.proxy`; empty: none; through
     /// `agentfs_transport::proxy::for_remote`, the recording engine's rule),
-    /// then `agentfs_transport::git_remote::check`. `agentfsForkRemote =
+    /// then `agentfs_transport::program::check`. `agentfsForkRemote =
     /// true`, `agentfsPush` other than `branch`, a bad name, relative path,
     /// root branch or proxy, or a refused check: left out.
     /// Each value is the last set (git's rule). The one decision of which
@@ -591,13 +591,8 @@ fn remote_spec(
             why,
         }
     };
-    git_remote::check_keyed(&spec, &url_key).map_err(|e| {
-        let key = match &e {
-            BindError::Connection(e) => e.key().to_owned(),
-            BindError::Userinfo { .. } => url_key.clone(),
-        };
-        refused(key, e.reason())
-    })?;
+    program::check_keyed(&spec, &url_key)
+        .map_err(|e| refused(e.key(&url_key).to_owned(), e.reason()))?;
     Ok(spec)
 }
 
@@ -877,12 +872,11 @@ mod tests {
     }
 
     /// An http remote's file keys reach their own fields: the login file
-    /// `credentials`, and `agentfsCAInfo` as `ca_info` (no other field;
-    /// the ssh keys need the `ssh` feature, tested with it).
+    /// `credentials`, and `agentfsCAInfo` as `ca_info` (no other field).
     #[test]
     fn an_http_remotes_file_keys_reach_their_own_fields() {
         let remotes = settings_of(
-            "[remote \"a\"]\n\turl = http://git.example/a.git\n\
+            "[remote \"a\"]\n\turl = https://git.example/a.git\n\
              \tagentfsCredentials = /run/credentials\n\tagentfsCAInfo = /run/ca\n",
         )
         .remotes();
@@ -918,6 +912,8 @@ mod tests {
              [remote \"tls\"]\n\turl = https://git.example/t.git\n\
              [remote \"ssh\"]\n\turl = ssh://git@git.example/s.git\n\tagentfsSshKey = /run/k\n\
              [remote \"sshid\"]\n\turl = ssh://git@git.example/i.git\n\tagentfsKnownHosts = /run/kh\n\
+             [remote \"sshok\"]\n\turl = git@git.example:o.git\n\tagentfsKnownHosts = /run/kh\n\
+             \tagentfsSshKey = /run/k\n\
              [remote \"cl\"]\n\turl = /srv/cl.git\n\tagentfsPush = changeLine\n\
              [remote \"pushodd\"]\n\turl = /srv/o.git\n\tagentfsPush = everything\n\
              [remote \"pushbranch\"]\n\turl = /srv/p.git\n\tagentfsPush = branch\n\
@@ -939,28 +935,28 @@ mod tests {
                 )
             })
             .collect();
-        // An https remote needs the `https` feature: without it, left out.
-        let https = agentfs_transport::connection::HTTPS;
-        let mut want = vec![
+        // https and ssh need no build feature: the `git` program reaches
+        // them.
+        let want = vec![
             ("alpha", "/srv/a.git", None),
-            ("creds", "http://git.example/c.git", None),
             ("pushbranch", "/srv/p.git", None),
             ("pxbare", "http://git.example/b.git", None),
+            ("sshok", "git@git.example:o.git", None),
+            ("tls", "https://git.example/t.git", None),
+            ("zed", "/srv/z.git", Some("main")),
         ];
-        if https {
-            want.push(("tls", "https://git.example/t.git", None));
-        }
-        want.push(("zed", "/srv/z.git", Some("main")));
         assert_eq!(mirrored, want);
         let left: Vec<(&str, &str)> = remotes
             .left_out
             .iter()
             .map(|l| (l.remote.as_str(), l.key.as_str()))
             .collect();
-        let mut want_left = vec![
+        let want_left = vec![
             ("bad branch", "remote.bad branch"),
             ("branch", "remote.branch.agentfsRootBranch"),
             ("cl", "remote.cl.agentfsPush"),
+            // A login is never sent over http://.
+            ("creds", "remote.creds.url"),
             ("fork", "remote.fork.agentfsForkRemote"),
             ("pushodd", "remote.pushodd.agentfsPush"),
             ("pxpass", "remote.pxpass.proxy"),
@@ -969,11 +965,8 @@ mod tests {
             ("relative", "remote.relative.agentfsCredentials"),
             ("ssh", "remote.ssh.agentfsKnownHosts"),
             ("sshid", "remote.sshid.agentfsSshKey"),
+            ("token", "remote.token.url"),
         ];
-        if !https {
-            want_left.push(("tls", "remote.tls.url"));
-        }
-        want_left.push(("token", "remote.token.url"));
         assert_eq!(left, want_left);
         // The warning names the key once (docs/remotes.md): why never repeats it.
         for l in &remotes.left_out {
@@ -989,11 +982,16 @@ mod tests {
             sshid.why,
             "must be set for an ssh remote, or else remote.sshid.agentfsSshAgent: an absolute path"
         );
-        if !https {
-            let tls = remotes.left_out.iter().find(|l| l.remote == "tls").unwrap();
-            assert!(tls.why.contains("`https` cargo feature"), "{}", tls.why);
-            assert_eq!(tls.value, "https://git.example/t.git");
-        }
+        let creds = remotes
+            .left_out
+            .iter()
+            .find(|l| l.remote == "creds")
+            .unwrap();
+        assert!(
+            creds.why.contains("never sent over http://"),
+            "{}",
+            creds.why
+        );
         let token = remotes
             .left_out
             .iter()

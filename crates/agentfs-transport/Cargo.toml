@@ -56,12 +56,13 @@ tempfile = "3.27.0"
 tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "net", "process", "io-util", "time", "macros"] }
 
 [features]
-# Push to https:// remotes: libgit2 with TLS (OpenSSL and the system trust
-# store).
+# The recording engine's https:// remotes: libgit2 with TLS (OpenSSL and
+# the system trust store). Tree remotes need no feature: the git program
+# serves every transport.
 https = ["git2/https"]
-# Push to ssh:// and scp-like remotes through agentfs's own libgit2
-# subtransport on russh (ring for crypto; no OpenSSL or libssh2). Without
-# it an ssh remote is refused by `connection::check`.
+# The recording engine's ssh:// and scp-like remotes through agentfs's own
+# libgit2 subtransport on russh (ring for crypto; no OpenSSL or libssh2).
+# Without it `connection::check` refuses an ssh remote of that engine.
 ssh = ["dep:russh", "dep:tokio"]
 # Test builds only: the in-process SSH server that runs the real git
 # (`ssh_transport::test_server`, with `ssh`), for other crates' tests over

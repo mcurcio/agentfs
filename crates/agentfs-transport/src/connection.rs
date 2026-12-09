@@ -124,16 +124,37 @@ pub fn check(spec: &RemoteSpec) -> Result<(), ConnectionError> {
     check_keyed(spec, &format!("remote.{}.url", spec.name.as_str()))
 }
 
+/// [`check_rules`], then the recording engine's build: an `https` remote
+/// needs the `https` feature and an ssh remote the `ssh` feature; `url_key`
+/// is the key that set the push URL (`remote.<name>.pushurl` or
+/// `remote.<name>.url`), which the URL's messages name.
+///
+/// # Errors
+///
+/// [`check_rules`]'s, then `HttpsUnsupported` or `SshUnsupported`.
+pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionError> {
+    check_rules(spec, url_key)?;
+    match remote_url::transport(&spec.push_url) {
+        Transport::Https if !HTTPS => Err(ConnectionError::HttpsUnsupported {
+            key: url_key.to_owned(),
+        }),
+        Transport::Ssh if !cfg!(feature = "ssh") => Err(ConnectionError::SshUnsupported {
+            key: url_key.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Checks `spec`'s credential files and keys against its push URL's
-/// transport; `url_key` is the key that set the push URL
-/// (`remote.<name>.pushurl` or `remote.<name>.url`), which the URL's
-/// messages name.
+/// transport, whatever this build's features: the rules the `git` program
+/// ([`crate::program::check`]) and the recording engine share. `url_key`
+/// is as [`check_keyed`]'s.
 ///
 /// # Errors
 ///
 /// [`ConnectionError`]: the first rule `spec` breaks, in the order the
 /// variants are listed for an ssh remote, else `SshOnly`.
-pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionError> {
+pub fn check_rules(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionError> {
     let key = |k: &str| format!("remote.{}.{k}", spec.name.as_str());
     let url = spec.push_url.as_str();
     let files = &spec.files;
@@ -151,11 +172,6 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
             if set {
                 return Err(ConnectionError::SshOnly { key: key(k) });
             }
-        }
-        if transport == Transport::Https && !HTTPS {
-            return Err(ConnectionError::HttpsUnsupported {
-                key: url_key.to_owned(),
-            });
         }
         return Ok(());
     }
@@ -200,9 +216,6 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
         return Err(ConnectionError::SshNeeds {
             key: key("agentfsKnownHosts"),
         });
-    }
-    if !cfg!(feature = "ssh") {
-        return Err(ConnectionError::SshUnsupported { key: url_key });
     }
     Ok(())
 }

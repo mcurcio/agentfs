@@ -24,7 +24,8 @@ agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
 agentfs-patches = { version = "0.1.0", path = "../agentfs-patches" }
 # The Replication domain: each remote's mirror.
 agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }
-# Each mirror's remote, over libgit2, and the stop that cancels it.
+# Each mirror's remote and the patch fetch, through the `git` program, and
+# the stop that cancels them.
 agentfs-transport = { version = "0.1.0", path = "../agentfs-transport" }
 agentfs-trees = { version = "0.1.0", path = "../agentfs-trees" }
 agentfs-volume = { version = "0.1.0", path = "../agentfs-volume" }
@@ -42,8 +43,3 @@ tiny_http = "0.12.0"
 # Test builds only: the engine's and the service's failpoints, and the take
 # worker's gate (`AGENTFS_TAKE_GATE`). Never in a release or image.
 failpoints = ["agentfs-engine/failpoints", "agentfs-failpoints/failpoints"]
-# Mirror to https:// remotes: agentfs-transport's `https` (OpenSSL).
-https = ["agentfs-transport/https"]
-# Mirror to ssh:// and scp-like remotes: agentfs-transport's `ssh` (russh
-# with ring; no OpenSSL).
-ssh = ["agentfs-transport/ssh"]

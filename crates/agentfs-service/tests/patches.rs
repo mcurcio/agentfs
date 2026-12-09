@@ -874,3 +874,54 @@ fn the_inbox_is_fetched_from_the_patch_remote_and_a_failed_fetch_goes_on() {
     assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
     assert_eq!(root_file(&v, "b").unwrap(), b"b\n");
 }
+
+/// A patch remote over HTTPS is fetched with the remote's
+/// `agentfsCAInfo`, and without it the fetch fails: the CA reaches the
+/// fetch, not only a mirror's push (mutation: pass `http.sslCAInfo` on
+/// pushes only).
+#[test]
+fn a_patch_fetch_from_an_https_home_reads_its_ca() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let home = agentfs_test_home::TestHome::new().unwrap();
+    let pushed = Command::new("git")
+        .arg("-C")
+        .arg(v.dir().join("history.git"))
+        .args(["push", "--quiet", "--mirror"])
+        .arg(home.path())
+        .output()
+        .unwrap();
+    assert!(pushed.status.success(), "{pushed:?}");
+    let tip = patch(home.path(), heads[0], &[("b", b"b\n")], "fetched");
+    queue(home.path(), 1, tip);
+    let https = home.https(None).unwrap();
+    let settings_with = |ca: Option<&Path>| {
+        let ca = ca.map_or(String::new(), |ca| {
+            format!("\tagentfsCAInfo = {}\n", ca.display())
+        });
+        std::fs::write(
+            v.dir().join("config"),
+            format!(
+                "[remote \"origin\"]\n\turl = {}\n\tagentfsRootBranch = main\n{ca}",
+                https.url()
+            ),
+        )
+        .unwrap();
+        OperatorSettings::read(v.dir()).unwrap().patches().unwrap()
+    };
+
+    let untrusted = run(&v, &settings_with(None));
+    assert!(matches!(untrusted.fetch, Fetch::Failed(_)), "{untrusted:?}");
+    assert!(untrusted.verdicts.is_empty());
+
+    let trusted = run(&v, &settings_with(Some(https.ca_file())));
+    let Fetch::Fetched(fetched) = &trusted.fetch else {
+        panic!("{trusted:?}");
+    };
+    assert_eq!(fetched.updated, [(number(1), tip)]);
+    assert!(
+        landed(&trusted) && trusted.verdicts.len() == 1,
+        "{trusted:?}"
+    );
+    assert_eq!(root_file(&v, "b").unwrap(), b"b\n");
+}

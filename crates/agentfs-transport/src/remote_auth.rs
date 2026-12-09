@@ -1,6 +1,6 @@
-//! Authenticating to one remote, shared by the recording engine's pushes
-//! and patch-queue fetches and the tree volumes' mirrors
-//! ([`crate::git_remote::GitRemote`]).
+//! Authenticating to one remote over libgit2: the recording engine's pushes
+//! and patch-queue fetches. Tree volumes reach remotes through the `git`
+//! program ([`crate::program`]).
 //!
 //! HTTP(S) remotes authenticate through libgit2's credentials callback,
 //! which gives one username and password (token) per connection from

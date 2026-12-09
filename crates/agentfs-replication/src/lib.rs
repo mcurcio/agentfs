@@ -1,7 +1,7 @@
 //! The Replication domain (docs/remotes.md): when a volume's carried refs
 //! are due at a remote, what one attempt sends, and how it judges what the
-//! remote answers. Pure, over the `Remote` port in
-//! `agentfs_contracts::replication`; the transport (`agentfs-transport`)
+//! remote answers. Pure, over the ports `Remote` and `LineObjects` in
+//! `agentfs_contracts::remote`; the transport (`agentfs-transport`)
 //! talks to the remote, and the service runs one mirror per remote on its
 //! own thread, which only waits and offers. A remote-backed volume's home
 //! is written by Rule L (`HomeLease`): every write moves the home's `line`,
@@ -18,7 +18,8 @@ pub use lease::{CreateRefused, HomeLease, Judged, Landed, LeaseError, TakeRefuse
 pub use mirror::{Mirror, Offered, Wait, Woke, settles};
 
 use agentfs_contracts::name::RemoteName;
-use agentfs_contracts::replication::{BuiltPoint, Carried, PushSettled, Remote};
+use agentfs_contracts::remote::{LineObjects, Remote};
+use agentfs_contracts::replication::{BuiltPoint, Carried, PushSettled};
 
 /// What the service's driver asks of one remote's mirror: it waits as the
 /// mirror says and offers what is built.
@@ -42,8 +43,8 @@ pub trait Replica {
 }
 
 macro_rules! replica {
-    ($mirror:ident, $port:ident) => {
-        impl<R: $port> Replica for $mirror<R> {
+    ($mirror:ident, $($port:path),+) => {
+        impl<R: $($port +)+> Replica for $mirror<R> {
             fn wait(&self) -> Wait {
                 $mirror::wait(self)
             }
@@ -72,4 +73,4 @@ macro_rules! replica {
     };
 }
 
-replica!(Mirror, Remote);
+replica!(Mirror, Remote, LineObjects);

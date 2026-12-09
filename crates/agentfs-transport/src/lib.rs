@@ -1,21 +1,21 @@
-//! Git remotes for agentfs (docs/remotes.md): libgit2's smart HTTP(S) and
-//! local transports and agentfs's own SSH transport, the credentials and host
-//! keys bound to each remote, and the fast-forward claim judged in each
-//! push's own connection. [`git_remote::GitRemote`] implements Replication's
-//! `Remote` port (`agentfs_contracts::replication::Remote`) for the tree
-//! engine's mirrors, and [`program::GitProgram`] reaches a remote-backed
-//! volume's home through the `git` program's leased, atomic pushes; the
-//! recording engine (`agentfs-core`) pushes, fetches
-//! and authenticates through the same code until it is deleted.
+//! Git remotes for agentfs (docs/remotes.md). Every tree-volume remote, a
+//! remote-backed volume's home and each mirror alike, is reached through
+//! the `git` program: [`program::GitProgram`] implements the ports of
+//! `agentfs_contracts::remote` (`Remote`, `LineObjects`) over git's smart
+//! HTTP(S), OpenSSH and local paths, and [`program::check`] is its verdict
+//! on whether a configured remote can be bound. The recording engine
+//! (`agentfs-core`) still pushes, fetches and authenticates through
+//! libgit2, agentfs's own SSH transport and the fast-forward claim here
+//! ([`remote_auth`], [`claim`], `ssh_transport`) until it is deleted.
 //!
-//! [`connection::check`] holds the rules one remote's URL, credential files
-//! and keys must meet, for both engines.
+//! [`connection::check_rules`] holds the rules one remote's URL, credential
+//! files and keys must meet, for both engines; [`connection::check`] adds
+//! the recording engine's build features.
 
 pub mod claim;
 pub mod connection;
 pub mod credentials;
 pub mod failure;
-pub mod git_remote;
 pub mod known_hosts;
 pub mod program;
 pub mod proxy;

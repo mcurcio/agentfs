@@ -18,7 +18,8 @@ use agentfs_contracts::clients::{Access, FileOwner, SessionId};
 use agentfs_contracts::meta::{Attrs, Perm};
 use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
 use agentfs_contracts::pod::PodContext;
-use agentfs_contracts::replication::{MAJOR, Outcome, PushFailureKind, RetrySchedule};
+use agentfs_contracts::remote::AlarmLabel;
+use agentfs_contracts::replication::{MAJOR, Outcome, RetrySchedule};
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::{StartPoint, VolumeId, VolumeSpec};
 use agentfs_engine::operator_settings::OperatorSettings;
@@ -501,10 +502,20 @@ fn a_reused_name_is_held_over_smart_http() {
     staged.save("b.txt", b"again\n");
     assert_eq!(staged.outcome(), Outcome::HeldBy { holder: first.id });
     assert_eq!(refs(&served), before);
-    assert!(
-        !vols.join("again/replication/origin.git").exists(),
-        "the fetch is removed"
-    );
+    // The found commit was fetched alone into the mirror's kept
+    // repository, never into the volume's store.
+    let found = &before[&prefixed("vol-a", "root")];
+    let holds = |repo: &Path| {
+        Command::new("git")
+            .args(["--git-dir", repo.to_str().unwrap(), "cat-file", "-e", found])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(holds(&vols.join("again/replication/origin.git")));
+    assert!(!holds(&again.store()), "the store never holds it");
 }
 
 #[test]
@@ -789,7 +800,7 @@ fn a_failing_remote_never_delays_a_save() {
         // The attempt that carried this save: its retry offered the point.
         match staged.outcome() {
             Outcome::Failed {
-                kind: PushFailureKind::Unreachable,
+                label: AlarmLabel::Unreachable,
                 retry_in,
                 ..
             } => waits.push(retry_in),
@@ -1005,8 +1016,11 @@ fn only_a_moved_root_or_collision_makes_an_attempt_due() {
     assert_eq!(server.push_connections(), connections + 1);
 }
 
+/// Another writer moves the root while the push runs: the attempt fails
+/// as `NonFastForward` and is retried, and the retry saves this volume's
+/// root beside the writer's, never over it.
 #[test]
-fn a_lost_race_on_a_smart_remote_is_refused_not_overwritten() {
+fn a_lost_race_on_a_smart_remote_is_retried_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let served = bare(&dir.path().join("served").join("remote.git"));
     let server = GitHttp::serve(&dir.path().join("served"));
@@ -1026,17 +1040,31 @@ fn a_lost_race_on_a_smart_remote_is_refused_not_overwritten() {
     let moved = served.clone();
     let moving = outside.clone();
     let name = root.clone();
+    let once = Arc::new(Mutex::new(true));
     server.before_receive_pack(move || {
-        git(&moved, &["update-ref", &name, &moving]);
+        if std::mem::replace(&mut *once.lock().unwrap(), false) {
+            git(&moved, &["update-ref", &name, &moving]);
+        }
     });
     staged.save("a.txt", b"2\n");
-    match staged.outcome() {
-        Outcome::Pushed {
-            root_held: false,
-            refused,
-            ..
-        } => assert_eq!(refused[0].0.as_str(), root, "{refused:?}"),
-        other => panic!("{other:?}"),
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        match staged.outcome() {
+            Outcome::Failed {
+                label: AlarmLabel::NonFastForward,
+                ..
+            } if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Outcome::Pushed {
+                root_held: false,
+                diverged,
+                refused,
+            } => {
+                assert!(refused.is_empty(), "{refused:?}");
+                assert_eq!(diverged[0].at.as_str(), root, "{diverged:?}");
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
     }
     assert_eq!(refs(&served)[&root], outside, "the outside commit is kept");
 }
@@ -1051,6 +1079,8 @@ fn a_lost_race_on_a_smart_remote_is_refused_not_overwritten() {
 fn collide(staged: &mut Staged, held: impl FnOnce(&str, &str)) -> (String, String) {
     staged.save("a.txt", b"base\n");
     let base = staged.head();
+    // The base reached the remote: `held` may name it there.
+    staged.settle();
     let key = ForkKey::parse("pvc-1").unwrap();
     let fork = staged
         .domains
@@ -1186,8 +1216,8 @@ fn notes_are_pushed_per_volume() {
     assert!(!on_remote.contains_key("refs/notes/agentfs-verify"));
 }
 
-/// A ref lock in `remote` for `name`, as libgit2's local transport leaves
-/// one when its process is killed inside the ref update.
+/// A ref lock in `remote` for `name`, as a receive-pack killed inside its
+/// ref update leaves one.
 fn plant_lock(remote: &Path, name: &str) -> PathBuf {
     let lock = remote.join(format!("{name}.lock"));
     std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
@@ -1205,54 +1235,67 @@ fn pushed_once(root: &Path, remote: &Path) -> Volume {
     volume
 }
 
+/// A stale lock left in the remote refuses its ref, which is reported and
+/// left for an operator (docs/runbooks/stuck-pushes.md): no mirror removes
+/// a lock, its own or another writer's, and the rest still land.
+/// Mutation: drop the relisting and take the push's report → the root
+/// counted as held, red.
 #[test]
-fn a_stale_lock_under_the_prefix_is_removed_at_the_mirrors_start() {
-    let name = "a_stale_lock_under_the_prefix_is_removed_at_the_mirrors_start";
-    let Some(stderr) = in_child(name) else {
-        let dir = tempfile::tempdir().unwrap();
-        let remote = bare(&dir.path().join("remote.git"));
-        let volume = pushed_once(dir.path(), &remote);
-        let root = plant_lock(&remote, &prefixed("vol-a", "root"));
-        let verify = plant_lock(&remote, &notes("vol-a", "verify"));
-        let mut staged = volume.stage(QUICK);
-        staged.save("a.txt", b"2\n");
-        assert_eq!(staged.outcome(), clean(), "the root was pushed again");
-        staged.unstage();
-        staged.domains.stop_mirrors(Duration::from_secs(5));
-        let head = staged.head();
-        drop(staged);
-        assert_eq!(refs(&remote)[&prefixed("vol-a", "root")], head);
-        assert!(!root.exists(), "{root:?}");
-        assert!(!verify.exists(), "{verify:?}");
-        return;
-    };
-    for name in [prefixed("vol-a", "root"), notes("vol-a", "verify")] {
-        let line = format!("tree RefLockRemoved: origin: {name}.lock");
-        assert!(
-            stderr.lines().any(|l| l.starts_with(&line)),
-            "{line}: {stderr}"
-        );
-    }
-    assert!(!stderr.contains("tree PushRefused"), "{stderr}");
-}
-
-#[test]
-fn only_the_volumes_own_locks_are_removed() {
+fn a_stale_lock_refuses_its_ref_and_is_left() {
     let dir = tempfile::tempdir().unwrap();
     let remote = bare(&dir.path().join("remote.git"));
     let volume = pushed_once(dir.path(), &remote);
-    let others = [
+    let before = refs(&remote)[&prefixed("vol-a", "root")].clone();
+    let locks = [
+        plant_lock(&remote, &prefixed("vol-a", "root")),
         plant_lock(&remote, &prefixed("vol-b", "root")),
-        plant_lock(&remote, &notes("vol-b", "verify")),
         plant_lock(&remote, "refs/heads/main"),
-        plant_lock(&remote, "packed-refs"),
     ];
     let mut staged = volume.stage(QUICK);
     staged.save("a.txt", b"2\n");
-    assert_eq!(staged.outcome(), clean());
-    assert_eq!(refs(&remote)[&prefixed("vol-a", "root")], staged.head());
-    drop(staged);
-    for lock in &others {
-        assert!(lock.exists(), "{lock:?} is not this volume's");
+    match staged.outcome() {
+        Outcome::Pushed {
+            root_held: false,
+            refused,
+            ..
+        } => {
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0].0.as_str(), prefixed("vol-a", "root"));
+            assert!(refused[0].1.contains("lock"), "{refused:?}");
+        }
+        other => panic!("{other:?}"),
     }
+    let head = staged.head();
+    drop(staged);
+    assert_eq!(refs(&remote)[&prefixed("vol-a", "root")], before);
+    assert_ne!(before, head);
+    for lock in &locks {
+        assert!(lock.exists(), "{lock:?} is left");
+    }
+}
+
+/// A mirror over SSH (OpenSSH, through the `git` program) lands the
+/// volume's refs. Mutation: drop `ssh` from `protocol.allow` → git refuses
+/// the transport, red.
+#[test]
+fn a_mirror_over_ssh_lands() {
+    use agentfs_test_home::TestHome;
+    use agentfs_test_home::ssh::SshClient;
+    let dir = tempfile::tempdir().unwrap();
+    let home = TestHome::new().unwrap();
+    let client = SshClient::new(None).unwrap();
+    let front = home.ssh(&client).unwrap();
+    let known_hosts = dir.path().join("known_hosts");
+    std::fs::write(&known_hosts, format!("{}\n", front.known_hosts_line())).unwrap();
+    let config = format!(
+        "[remote \"origin\"]\n\turl = {}\n\tagentfsSshKey = {}\n\tagentfsKnownHosts = {}\n",
+        front.url(),
+        client.key_file().display(),
+        known_hosts.display()
+    );
+    let volume = Volume::create(dir.path(), "v", "vol-a", &config);
+    let mut staged = volume.stage(QUICK);
+    staged.save("a.txt", b"over ssh\n");
+    assert_eq!(staged.outcome(), clean());
+    assert_eq!(refs(home.path())[&prefixed("vol-a", "root")], staged.head());
 }

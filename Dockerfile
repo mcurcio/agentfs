@@ -102,10 +102,11 @@ FROM ${RUNTIME_IMAGE}
 # the `https` and `ssh` transports link OpenSSL; ca-certificates: the TLS
 # trust store; git: the daemon repacks the history with it,
 # and operators follow the runbooks (git log, show) with kubectl exec;
+# openssh-client: ssh, which git runs for a tree volume's SSH remotes;
 # tini: PID 1 of the CSI node plugin, reaping the orphans its children
 # leave; mergiraf: see its stage above.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends fuse3 libssl3t64 ca-certificates git tini \
+ && apt-get install -y --no-install-recommends fuse3 libssl3t64 ca-certificates git openssh-client tini \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/agentfs /usr/local/bin/agentfs-csi /usr/local/bin/
 COPY --from=mergiraf /out/bin/mergiraf /usr/local/bin/

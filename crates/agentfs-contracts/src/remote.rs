@@ -1,7 +1,8 @@
 //! The ports a remote-backed volume reaches its home through
 //! (docs/target-architecture/future/remote-backed-rework.md, "One transport"):
 //! [`Remote`], the network, and [`LineObjects`], the kept repository the
-//! line commits are written in and read from. `agentfs-transport`'s
+//! line commits are written in and read from. A tree volume's mirrors reach
+//! every other remote through the same two. `agentfs-transport`'s
 //! `GitProgram` implements both over the `git` program. A push's answer is an
 //! alarm label, never a verdict: whether a write to a home landed is judged
 //! by reading `line` again.
@@ -10,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::replication::line::{LineCommit, LineValue, NotALine};
-use crate::replication::{CommitId, Prefix, RemoteRef};
+use crate::replication::{CommitId, Prefix, RemoteRef, TipOwner};
 
 /// What a remote's answer says went wrong, for an alarm and a log line.
 /// Never read to decide whether a write landed.
@@ -239,6 +240,16 @@ pub trait LineObjects {
     ///
     /// [`LocalFailure`]: the repositories could not be read.
     fn reaches(&mut self, tip: CommitId, of: CommitId) -> Result<bool, LocalFailure>;
+
+    /// Whose commit `commit` is, by its last
+    /// [`crate::volume::VOLUME_ID_TRAILER`]: read from what the kept
+    /// repository and the state area hold, so a commit of a remote is
+    /// fetched first ([`Remote::fetch`] at [`Depth::One`]).
+    ///
+    /// # Errors
+    ///
+    /// [`LocalFailure`]: neither holds the commit, or it could not be read.
+    fn owner(&mut self, commit: CommitId) -> Result<TipOwner, LocalFailure>;
 }
 
 /// One ref a push asks a server to change, as git's `pre-receive` hook reads

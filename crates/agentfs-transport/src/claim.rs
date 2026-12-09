@@ -54,8 +54,7 @@ impl Claim {
 ///
 /// Callers: the recording engine's `RemotePusher` (its branch push, in
 /// libgit2's push negotiation from each update's old value, its queue push,
-/// its divergence save, and the fork finisher through it), and
-/// [`crate::git_remote::GitRemote`]'s pushes for tree volumes' mirrors.
+/// its divergence save, and the fork finisher through it).
 pub fn claim(advertised: Option<Oid>, head: Oid, on_history: impl Fn(Oid) -> bool) -> Claim {
     match advertised {
         None => Claim::Create,

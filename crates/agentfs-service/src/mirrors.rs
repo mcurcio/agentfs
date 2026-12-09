@@ -2,14 +2,16 @@
 //! remote the operator settings mirror (`OperatorSettings::remotes`), named
 //! `tree-mirror-<remote>`, that only waits for what its domain object asks
 //! (`agentfs_replication::Mirror::wait`) and offers what is built; every
-//! decision is the domain's. Before its first push a mirror removes the ref
-//! locks a killed push left under the volume's prefix on a local remote
-//! (`GitRemote::clear_stale_locks`). Mirrors read only built values, so a
-//! remote never delays a save. The stop reuses the recording engine's shutdown: the
+//! decision is the domain's. Each mirror reaches its remote through the
+//! `git` program (`agentfs_transport::program::GitProgram`), its kept
+//! repository `<state>/replication/<remote>.git` borrowing the volume's
+//! store's objects. Mirrors read only built values, so a remote never
+//! delays a save. The stop reuses the recording engine's shutdown: the
 //! records appended are built, each mirror not settled through them gets
 //! one last attempt within the grace, then every attempt is cancelled; a
-//! local update past its negotiation is waited for at most
-//! `LOCAL_UPDATE_CAP`, and a network attempt is left on its thread. A
+//! push to a path remote runs to its end and is waited for at most
+//! `LOCAL_UPDATE_CAP`, and a network call is killed with its process
+//! group. A
 //! remote-backed volume's home is no mirror: its host
 //! ([`crate::HomeHost`]) writes it by Rule L, and the volume's mirrors are
 //! sent only values at or before the home's last landed write, and nothing
@@ -23,15 +25,15 @@ use std::time::{Duration, Instant};
 
 use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
+use agentfs_contracts::remote::AlarmLabel;
 use agentfs_contracts::replication::{
-    BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushFailureKind, PushSettled, RemoteSpec,
-    RetrySchedule,
+    BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushSettled, RemoteSpec, RetrySchedule,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::tree_actor::Recording;
 use agentfs_replication::{Mirror, Offered, Replica, Wait, Woke};
-use agentfs_transport::git_remote::{GitRemote, StaleLocks};
+use agentfs_transport::program::GitProgram;
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
 use crate::domains::Domains;
@@ -255,7 +257,7 @@ impl Mirrors {
             gate: gate.clone(),
             ..Self::default()
         };
-        let scratch = state.join("replication");
+        let replication = state.join("replication");
         for spec in remotes {
             if home == Some(&spec.name) {
                 continue;
@@ -265,33 +267,32 @@ impl Mirrors {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
             });
-            if spec.files.ca_info.is_some() {
-                // libgit2 reads no CA file of a remote: only a home (the
-                // `git` program) does (docs/remotes.md "Homes").
-                eprintln!(
-                    "tree CAInfoIgnored: {}: agentfsCAInfo is read only by a home; this \
-                     mirror checks the server's certificate against the system's",
-                    spec.name
-                );
-            }
-            // An invariant: `OperatorSettings::remotes` mirrors only specs
-            // the transport's `check` admitted, and `bind` refuses nothing
-            // else.
-            let remote = GitRemote::bind(&source.store(), &scratch, &spec)
-                .expect("a mirrored remote binds (OperatorSettings::remotes checked it)");
-            let stop = remote.stop_handle();
+            let stop = Arc::new(PushStop::default());
+            let kept = replication.join(format!("{}.git", spec.name));
             let driver = {
                 let (source, stop, shared) =
                     (Arc::clone(&source), Arc::clone(&stop), Arc::clone(&shared));
-                let (name, published) = (spec.name.clone(), spec.published.clone());
+                let spec = spec.clone();
                 let identity = identity.clone();
                 let prefix = Prefix::of(&identity.name);
                 let gate = gate.clone();
                 move || {
-                    // Before the first push, on the mirror's thread: a
-                    // remote's disk never delays a stage.
-                    report_stale_locks(&name, &remote.clear_stale_locks(&prefix));
-                    let mirror = Mirror::new(name, published, identity, retry, remote);
+                    // The first offer is of what is built as the mirror
+                    // starts, read before the bind's own calls.
+                    let first = source.carried();
+                    // Bound on the mirror's thread, retried on its
+                    // schedule: a remote's files never delay a stage.
+                    let Some(remote) = bind(&spec, &kept, &source, &stop, retry, &shared) else {
+                        shared.update(|state| state.done = true);
+                        return;
+                    };
+                    let mirror = Mirror::new(
+                        spec.name.clone(),
+                        spec.published.clone(),
+                        identity,
+                        retry,
+                        remote,
+                    );
                     Driver {
                         mirror,
                         source,
@@ -301,7 +302,7 @@ impl Mirrors {
                         retry,
                         gate,
                     }
-                    .run();
+                    .run(first);
                 }
             };
             let thread = std::thread::Builder::new()
@@ -513,7 +514,7 @@ enum End {
     /// A network attempt still running at the grace's end: left on its
     /// thread.
     StillRunning,
-    /// A local update past the cap: a ref lock may remain in the remote.
+    /// A push to a path remote past the cap: left to run to its end.
     StillUpdating,
 }
 
@@ -535,7 +536,7 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
         End::StillUpdating => {
             return format!(
                 "still updating the local remote {LOCAL_UPDATE_CAP:?} after the push grace's \
-                 end; abandoned, and a ref lock may remain in the remote"
+                 end; left to run to its end"
             );
         }
         End::Ended => {}
@@ -551,7 +552,7 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
             } if diverged.is_empty() && refused.is_empty() => "pushed".to_owned(),
             Outcome::Pushed { .. } => "pushed, with refs diverged or refused".to_owned(),
             Outcome::HeldBy { holder } => format!("held by volume {}", holder.0),
-            Outcome::Failed { kind, message, .. } => format!("failed: {kind}: {message}"),
+            Outcome::Failed { label, message, .. } => format!("failed: {label}: {message}"),
             Outcome::Cancelled => "cancelled at the push grace's end; nothing was sent".to_owned(),
         },
     }
@@ -584,14 +585,38 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
-/// A line for each ref lock a killed push left under the volume's prefix on
-/// a local remote, removed at the mirror's start, and for each not removed.
-fn report_stale_locks(remote: &RemoteName, locks: &StaleLocks) {
-    for lock in &locks.removed {
-        eprintln!("tree RefLockRemoved: {remote}: {lock}: left by a push that was killed; removed");
-    }
-    for failed in &locks.not_removed {
-        eprintln!("tree RefLockNotRemoved: {remote}: {failed}");
+/// `spec` bound to the `git` program, its kept repository at `kept`
+/// borrowing the volume's store: a failure (no `git` or `ssh`, an
+/// unreadable login or key, the kept repository not made) is printed and
+/// shared as the mirror's unread values, and retried on `retry`; none once
+/// the volume stops.
+fn bind(
+    spec: &RemoteSpec,
+    kept: &Path,
+    source: &BuiltRefs,
+    stop: &Arc<PushStop>,
+    retry: RetrySchedule,
+    shared: &Shared,
+) -> Option<GitProgram> {
+    let mut failures = 0u32;
+    loop {
+        match GitProgram::bind(spec, kept, &source.store(), Arc::clone(stop)) {
+            Ok(remote) => return Some(remote),
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                let delay = retry.delay(failures);
+                let why = format!("the remote not bound: {e}");
+                eprintln!(
+                    "tree PushFailed: {}: {}: {why}; retry in {delay:?}",
+                    spec.name,
+                    AlarmLabel::Local
+                );
+                shared.update(|state| state.unread = Some(why));
+                if source.rest(delay).is_err() {
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -610,9 +635,10 @@ struct Driver<M> {
 }
 
 impl<M: Replica> Driver<M> {
-    fn run(mut self) {
-        // The first offer, at once: whatever is built.
-        let mut next = self.source.carried().map(|carried| (carried, Woke::Built));
+    /// Offers `first`, what was built as the mirror started, at once,
+    /// then waits as the mirror asks.
+    fn run(mut self, first: Result<Carried, StoreError>) {
+        let mut next = first.map(|carried| (carried, Woke::Built));
         // Consecutive reads of the built values that failed.
         let mut read_failures = 0u32;
         loop {
@@ -628,7 +654,7 @@ impl<M: Replica> Driver<M> {
                     eprintln!(
                         "tree PushFailed: {}: {}: {why}; retry in {delay:?}",
                         self.mirror.remote(),
-                        PushFailureKind::Local
+                        AlarmLabel::Local
                     );
                     self.shared.update(|state| state.unread = Some(why));
                     let woke = match self.mirror.wait() {
@@ -786,10 +812,10 @@ impl<M: Replica> Driver<M> {
                 holder.0
             ),
             Outcome::Failed {
-                kind,
+                label,
                 message,
                 retry_in,
-            } => eprintln!("tree PushFailed: {remote}: {kind}: {message}; retry in {retry_in:?}"),
+            } => eprintln!("tree PushFailed: {remote}: {label}: {message}; retry in {retry_in:?}"),
             Outcome::Cancelled => {}
         }
     }

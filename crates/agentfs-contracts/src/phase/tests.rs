@@ -177,6 +177,10 @@ impl LineObjects for Objects {
     fn reaches(&mut self, _: CommitId, _: CommitId) -> Result<bool, LocalFailure> {
         unreachable!("not asked here")
     }
+
+    fn owner(&mut self, _: CommitId) -> Result<crate::replication::TipOwner, LocalFailure> {
+        unreachable!("not asked here")
+    }
 }
 
 /// A pending line is recorded only by a phase that holds it, and a

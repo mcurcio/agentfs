@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 
 /// The bare repository's name under the home's directory, and the path an
 /// [`HttpHome`] serves it at.
-const REPO: &str = "home.git";
+pub(crate) const REPO: &str = "home.git";
 
 /// `O_NONBLOCK` on Linux: a FIFO opened for writing with it fails at once
 /// when no one reads it, instead of blocking.
@@ -237,14 +237,20 @@ impl TestHome {
     ///
     /// The listener could not be bound.
     pub fn http(&self, login: Option<(&str, &str)>) -> io::Result<HttpHome> {
+        HttpHome::serve(self.backend(login))
+    }
+
+    /// What a front over this home serves: `git http-backend`, requiring
+    /// `login` when given.
+    pub(crate) fn backend(&self, login: Option<(&str, &str)>) -> Serve {
         let login = login.map(|(user, password)| Login {
             user: user.to_owned(),
             header: format!("Basic {}", base64(format!("{user}:{password}").as_bytes())),
         });
-        HttpHome::serve(Serve::Backend {
+        Serve::Backend {
             root: self.dir.path().to_path_buf(),
             login,
-        })
+        }
     }
 }
 
@@ -309,7 +315,7 @@ impl Drop for Pause {
 
 /// The login an [`HttpHome`] requires.
 #[derive(Clone)]
-struct Login {
+pub(crate) struct Login {
     user: String,
     /// The `Authorization` header's value it accepts.
     header: String,
@@ -317,7 +323,7 @@ struct Login {
 
 /// What a front does with each request.
 #[derive(Clone)]
-enum Serve {
+pub(crate) enum Serve {
     /// `git http-backend` over the repositories under `root`.
     Backend { root: PathBuf, login: Option<Login> },
     /// A redirect to the same path under `to`.
@@ -326,7 +332,7 @@ enum Serve {
 
 /// What a front saw.
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     logins: Vec<String>,
     requests: usize,
 }
@@ -377,8 +383,17 @@ impl HttpHome {
     }
 
     fn serve(serve: Serve) -> io::Result<HttpHome> {
+        Self::serve_over(serve, None)
+    }
+
+    /// A front for `serve`, over TLS with `tls` when given (`https://`).
+    pub(crate) fn serve_over(
+        serve: Serve,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> io::Result<HttpHome> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
+        let scheme = if tls.is_some() { "https" } else { "http" };
         let seen = Arc::new(Mutex::new(Seen::default()));
         let stopping = Arc::new(AtomicBool::new(false));
         let accept = {
@@ -392,14 +407,18 @@ impl HttpHome {
                     let Ok(stream) = stream else { continue };
                     let serve = serve.clone();
                     let seen = Arc::clone(&seen);
+                    let tls = tls.clone();
                     std::thread::spawn(move || {
-                        let _ = answer(stream, &serve, &seen);
+                        let _ = match tls {
+                            None => answer(stream, &serve, &seen),
+                            Some(tls) => tls::answer(tls, stream, &serve, &seen),
+                        };
                     });
                 }
             })
         };
         Ok(HttpHome {
-            url: format!("http://127.0.0.1:{port}/{REPO}"),
+            url: format!("{scheme}://127.0.0.1:{port}/{REPO}"),
             seen,
             stopping,
             port,
@@ -439,9 +458,20 @@ impl Request {
 
 /// One connection's one request answered; the connection is closed after.
 fn answer(stream: TcpStream, serve: &Serve, seen: &Mutex<Seen>) -> io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut out = stream;
-    let Some(request) = read_request(&mut reader, &mut out)? else {
+    let mut reader = BufReader::new(stream);
+    answer_on(&mut reader, serve, seen)?;
+    let out = reader.get_mut();
+    out.flush()?;
+    out.shutdown(Shutdown::Both)
+}
+
+/// One request read from `reader` and answered on its stream.
+pub(crate) fn answer_on<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    serve: &Serve,
+    seen: &Mutex<Seen>,
+) -> io::Result<()> {
+    let Some(request) = read_request(reader)? else {
         return Ok(());
     };
     {
@@ -451,6 +481,7 @@ fn answer(stream: TcpStream, serve: &Serve, seen: &Mutex<Seen>) -> io::Result<()
             seen.logins.push(auth.to_owned());
         }
     }
+    let out = reader.get_mut();
     match serve {
         Serve::Redirect { to } => {
             let location = format!("{to}{}", request.target);
@@ -471,20 +502,16 @@ fn answer(stream: TcpStream, serve: &Serve, seen: &Mutex<Seen>) -> io::Result<()
                 )?;
             } else {
                 let user = login.as_ref().map_or("anonymous", |l| l.user.as_str());
-                backend(&request, root, user, &mut out)?;
+                backend(&request, root, user, out)?;
             }
         }
     }
-    out.flush()?;
-    out.shutdown(Shutdown::Both)
+    out.flush()
 }
 
 /// The request on `reader`, or none at end of input. A `100-continue` is
-/// answered on `out` before the body is read.
-fn read_request(
-    reader: &mut BufReader<TcpStream>,
-    out: &mut TcpStream,
-) -> io::Result<Option<Request>> {
+/// answered on its stream before the body is read.
+fn read_request<S: Read + Write>(reader: &mut BufReader<S>) -> io::Result<Option<Request>> {
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -516,7 +543,9 @@ fn read_request(
         .header("expect")
         .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
     {
-        out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
     if request
         .header("transfer-encoding")
@@ -535,7 +564,7 @@ fn read_request(
 }
 
 /// A chunked body, de-chunked.
-fn chunked(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+fn chunked<S: Read>(reader: &mut BufReader<S>) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let mut size = String::new();
@@ -562,7 +591,7 @@ fn chunked(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
 
 /// `request` run through `git http-backend` as a CGI over the repositories
 /// under `root`, as `user`, its answer written to `out`.
-fn backend(request: &Request, root: &Path, user: &str, out: &mut TcpStream) -> io::Result<()> {
+fn backend(request: &Request, root: &Path, user: &str, out: &mut impl Write) -> io::Result<()> {
     let (path, query) = request
         .target
         .split_once('?')

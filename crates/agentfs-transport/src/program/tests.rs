@@ -58,6 +58,31 @@ impl Node {
     }
 }
 
+/// A commit of `program`'s kept repository (the empty tree), to push.
+fn a_commit(program: &GitProgram, message: &str) -> CommitId {
+    let tree = program
+        .checked(
+            &program.kept,
+            &["hash-object", "-t", "tree", "-w", "--stdin"],
+        )
+        .unwrap();
+    let out = program
+        .run_with(
+            &program.kept,
+            &["commit-tree", &tree, "-m", message],
+            &[
+                ("GIT_AUTHOR_NAME", AUTHOR.0),
+                ("GIT_AUTHOR_EMAIL", AUTHOR.1),
+                ("GIT_COMMITTER_NAME", AUTHOR.0),
+                ("GIT_COMMITTER_EMAIL", AUTHOR.1),
+            ],
+            true,
+        )
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
 /// `user:password`'s `Basic` header.
 fn basic(user: &str, password: &str) -> String {
     use base64::Engine as _;
@@ -68,8 +93,8 @@ fn basic(user: &str, password: &str) -> String {
 }
 
 /// A login on an `http://` URL is refused at bind; on `https://` and on a
-/// path it is not, and SSH is not the git program's yet. Mutation: drop
-/// bind's check → red.
+/// path it is not; an ssh remote needs its known hosts and a key, and
+/// `git://` is not served. Mutation: drop bind's check → red.
 #[test]
 fn login_over_http_refused() {
     let node = Node::new();
@@ -89,7 +114,15 @@ fn login_over_http_refused() {
     assert!(bind("https://127.0.0.1:1/home.git", true).is_ok());
     assert!(matches!(
         bind("ssh://git@127.0.0.1/home.git", false),
+        Err(BindError::Connection(_))
+    ));
+    assert!(matches!(
+        bind("git://127.0.0.1/home.git", false),
         Err(BindError::Protocol { .. })
+    ));
+    assert!(matches!(
+        bind("https://agent@127.0.0.1:1/home.git", false),
+        Err(BindError::Userinfo { .. })
     ));
 }
 
@@ -234,8 +267,7 @@ fn a_login_is_percent_encoded_in_its_store() {
     assert_eq!(percent_encode("Az09-._~"), "Az09-._~");
 }
 
-/// Only `file`, `https` and `http` are served; a listing's names are the
-/// patterns' exactly.
+/// A listing's names are the patterns' exactly.
 #[test]
 fn patterns_match_exactly_or_under() {
     assert!(matches("refs/a/*", "refs/a/b/c"));
@@ -243,3 +275,7 @@ fn patterns_match_exactly_or_under() {
     assert!(matches("refs/a/line", "refs/a/line"));
     assert!(!matches("refs/a/line", "refs/x/refs/a/line"));
 }
+
+mod inbox;
+mod ssh;
+mod stop;

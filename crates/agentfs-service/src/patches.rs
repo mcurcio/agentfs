@@ -30,7 +30,8 @@ use agentfs_engine::patch_store::read_built;
 use agentfs_engine::store::TreeStore;
 use agentfs_engine::tree_actor::{ForkOutcome, PlanError, PlanRefusal};
 use agentfs_patches::{Next, PatchRun, Take, counts, fork_key};
-use agentfs_transport::git_remote::{FetchedInbox, GitRemote};
+use agentfs_transport::program::{FetchedInbox, GitProgram};
+use agentfs_transport::stop::PushStop;
 
 use crate::domains::Domains;
 use crate::error::ServiceError;
@@ -506,13 +507,20 @@ fn fetch(
     let (Some(spec), Some(timeout)) = (&settings.remote, settings.fetch_timeout) else {
         return Fetch::Skipped;
     };
-    let fetched = GitRemote::bind(
-        &BuiltRefs::new(recording).store(),
-        &state.join("replication"),
+    // A kept repository of its own: a mirror of the same remote may be
+    // running.
+    let kept = state
+        .join("replication")
+        .join("patches")
+        .join(format!("{}.git", spec.name));
+    let fetched = GitProgram::bind(
         spec,
+        &kept,
+        &BuiltRefs::new(recording).store(),
+        std::sync::Arc::new(PushStop::default()),
     )
     .map_err(|e| e.to_string())
-    .and_then(|remote| {
+    .and_then(|mut remote| {
         remote
             .fetch_inbox(inbox.path(), inbox.prefix(), timeout)
             .map_err(|e| e.to_string())

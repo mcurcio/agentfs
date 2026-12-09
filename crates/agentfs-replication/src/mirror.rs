@@ -3,7 +3,9 @@
 //! published branch where one is set), how it judges what the remote holds
 //! (another volume's prefix, a moved ref) and what its driver waits for next
 //! (docs/remotes.md). The driver, a thread of the service, only waits and
-//! offers: every decision is here.
+//! offers: every decision is here. The remote is reached through the ports
+//! of `agentfs_contracts::remote`: what it holds is read by listing it, never
+//! from a push's text.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -11,10 +13,12 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use agentfs_contracts::name::{PublishedName, RemoteName};
+use agentfs_contracts::remote::{
+    AlarmLabel, Depth, LineObjects, LocalFailure, Pushed, RefUpdate, Remote, RemoteFailure,
+};
 use agentfs_contracts::replication::{
-    Applied, BuiltPoint, Carried, CarriedRef, CommitId, Divergence, Outcome, Prefix,
-    PushFailureKind, PushReport, PushSettled, RefPush, Remote, RemoteError, RemoteRef,
-    RetrySchedule, RowRef, Rule, TipOwner,
+    BuiltPoint, Carried, CarriedRef, CommitId, Divergence, Outcome, Prefix, PushSettled, RemoteRef,
+    RetrySchedule, RowRef, TipOwner,
 };
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 
@@ -44,7 +48,53 @@ pub struct Offered {
     pub changed: bool,
 }
 
-/// One remote's mirror of one volume, over the port `R`.
+/// Why an attempt reached no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The stop cancelled a call before it started.
+    Cancelled,
+    /// No result was read: the alarm's label and what was said.
+    Failed { label: AlarmLabel, message: String },
+}
+
+impl From<RemoteFailure> for Failure {
+    fn from(failure: RemoteFailure) -> Self {
+        match failure {
+            RemoteFailure::Cancelled => Self::Cancelled,
+            RemoteFailure::NotSent { label, message }
+            | RemoteFailure::Unknown { label, message } => Self::Failed { label, message },
+        }
+    }
+}
+
+impl From<LocalFailure> for Failure {
+    fn from(failure: LocalFailure) -> Self {
+        Self::Failed {
+            label: AlarmLabel::Local,
+            message: failure.message,
+        }
+    }
+}
+
+/// What a carried ref is to an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A fast-forward ref of the prefix.
+    Carried(CarriedRef),
+    /// The published branch: outside the prefix, never an owner read.
+    Published,
+    /// A collision ref: created once.
+    Collision,
+}
+
+/// One ref an attempt wants the remote to hold.
+struct Wanted {
+    name: RemoteRef,
+    to: CommitId,
+    kind: Kind,
+}
+
+/// One remote's mirror of one volume, over the ports `R`.
 pub struct Mirror<R> {
     published: Option<PublishedName>,
     volume: VolumeIdentity,
@@ -56,7 +106,7 @@ pub struct Mirror<R> {
     owners: BTreeMap<CommitId, TipOwner>,
 }
 
-impl<R: Remote> Mirror<R> {
+impl<R: Remote + LineObjects> Mirror<R> {
     /// A mirror of `volume` on `remote_name`, reached through `remote`, its
     /// root also published as `published` there, failing attempts retried
     /// on `retry`.
@@ -93,22 +143,25 @@ impl<R: Remote> Mirror<R> {
     /// stage reaches every remote at once (docs/remotes.md, "When a push is
     /// due").
     ///
-    /// An attempt is at most three pushes; the owner reads follow the first.
-    /// The first sends the root to the prefix's root and, where set, to the
-    /// published branch, every row chain and notes ref (`FastForward`) and
-    /// every collision ref (`CreateOnly`). `Sent` ends it as `Pushed`.
-    /// `Stopped`: the owner of each stopped ref's found commit under the
-    /// prefix is read (memoized); another volume's ends it as `HeldBy` (the
-    /// root's holder first) with nothing sent. Otherwise a second push sends
-    /// the rest, each stopped fast-forward ref of the prefix saved under
-    /// [`Prefix::diverged`], the stopped published branch and collision refs
-    /// only reported. A save that itself diverged (the second push
-    /// stopped on saves alone) is only reported, its `saved_as` none, and a
-    /// third push sends the rest. A later push stopped on any other ref (the
-    /// remote moved between the pushes) ends as `Failed` (`NonFastForward`),
-    /// retried on the schedule. A call that reaches no result is `Failed`,
-    /// its `retry_in` from `retry` and the consecutive failures; any result
-    /// resets them. `RemoteError::Cancelled` is `Cancelled`.
+    /// An attempt lists the prefix and the published branch, then judges
+    /// each carried ref (the root, also sent to the published branch where
+    /// one is set, every row chain and notes ref, every collision ref): an
+    /// absent ref is created (a collision ref) or forwarded; an equal one
+    /// is left; a value its history reaches (`LineObjects::reaches`) is
+    /// forwarded. Any other found commit under the prefix is read for its
+    /// owner (memoized; fetched at depth 1 when the kept repository and
+    /// the state area lack it): another volume's ends the attempt as
+    /// `HeldBy` (the root's holder first) with nothing sent; else each such
+    /// fast-forward ref is saved under [`Prefix::diverged`] (created or
+    /// forwarded), the published branch and collision refs only reported.
+    /// A save that itself diverged is only reported, its `saved_as` none.
+    /// The rest go in one push, not atomic, and each ref's result is read
+    /// by listing again, never from the push's text: a ref that holds its
+    /// value landed; one another writer moved meanwhile ends the attempt as
+    /// `Failed` (`NonFastForward`), retried on the schedule; any other is
+    /// refused, with what the push said. A call that reaches no result is
+    /// `Failed`, its `retry_in` from `retry` and the consecutive failures;
+    /// any result resets them. A cancel by the stop is `Cancelled`.
     pub fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered> {
         self.book.due(carried, woke).then(|| self.attempt(carried))
     }
@@ -135,171 +188,204 @@ impl<R: Remote> Mirror<R> {
         self.book.record(carried, judged)
     }
 
-    /// The attempt's pushes and what the remote's answers settle: at most
-    /// three pushes, the owner reads after the first.
-    fn judge(&mut self, carried: &Carried) -> Result<Outcome, RemoteError> {
-        let carried_refs = carried_refs(carried);
-        let published = self.published.as_ref().map(RemoteRef::published);
-        let mut pushes: Vec<RefPush> = carried_refs
-            .iter()
-            .map(|(of, new)| RefPush {
-                name: self.prefix.carried(*of),
-                new: *new,
-                rule: Rule::FastForward,
-            })
-            .collect();
-        if let Some(name) = &published {
-            pushes.insert(
-                1,
-                RefPush {
-                    name: name.clone(),
-                    new: carried.root,
-                    rule: Rule::FastForward,
-                },
-            );
+    /// The attempt: the listing, the owner reads, one push and the
+    /// listing that judges it.
+    fn judge(&mut self, carried: &Carried) -> Result<Outcome, Failure> {
+        let wanted = self.wanted(carried);
+        let patterns = self.patterns();
+        let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        let listed = self.remote.list(&patterns)?;
+        let mut updates = Vec::new();
+        let mut strays = Vec::new();
+        for want in &wanted {
+            match listed.get(want.name.as_str()) {
+                None if want.kind == Kind::Collision => {
+                    updates.push(RefUpdate::create(want.name.clone(), want.to));
+                }
+                None => updates.push(RefUpdate::forward(want.name.clone(), want.to)),
+                Some(found) if *found == want.to => {}
+                Some(found)
+                    if want.kind != Kind::Collision && self.remote.reaches(want.to, *found)? =>
+                {
+                    updates.push(RefUpdate::forward(want.name.clone(), want.to));
+                }
+                Some(found) => strays.push((want, *found)),
+            }
         }
-        pushes.extend(carried.collisions.iter().map(|(tree, loser)| RefPush {
-            name: self.prefix.collision(*tree, *loser),
-            new: *loser,
-            rule: Rule::CreateOnly,
-        }));
-        let stopped = match self.remote.push(&pushes)? {
-            PushReport::Sent(sent) => return Ok(self.pushed(&sent, Vec::new())),
-            PushReport::Stopped(stopped) => stopped,
-        };
-        if let Some(holder) = self.holder(&stopped, published.as_ref())? {
+        if let Some(holder) = self.holder(&strays)? {
             return Ok(Outcome::HeldBy { holder });
         }
-        let (mut second, mut diverged) = self.saves(pushes, &carried_refs, &stopped);
-        // A save that itself diverged is only reported: its value stays
-        // unsent and the rest go in a third push. A stop of any other ref,
-        // or of the third push, is a ref that moved between the pushes.
-        let moved = match self.remote.push(&second)? {
-            PushReport::Sent(sent) => return Ok(self.pushed(&sent, diverged)),
-            PushReport::Stopped(moved) => moved,
-        };
-        let saves_only = moved
-            .iter()
-            .all(|(at, _)| diverged.iter().any(|d| d.saved_as.as_ref() == Some(at)));
-        if !saves_only {
-            return Err(Self::moved(&moved));
-        }
-        for divergence in &mut diverged {
-            if moved
-                .iter()
-                .any(|(at, _)| divergence.saved_as.as_ref() == Some(at))
-            {
-                divergence.saved_as = None;
-            }
-        }
-        second.retain(|push| !moved.iter().any(|(at, _)| *at == push.name));
-        match self.remote.push(&second)? {
-            PushReport::Sent(sent) => Ok(self.pushed(&sent, diverged)),
-            PushReport::Stopped(moved) => Err(Self::moved(&moved)),
-        }
-    }
-
-    /// The second push of an attempt whose first stopped: the rest as they
-    /// are, each stopped fast-forward ref
-    /// of the prefix as its save, the stopped published branch and
-    /// collision refs only reported.
-    fn saves(
-        &self,
-        pushes: Vec<RefPush>,
-        carried_refs: &[(CarriedRef, CommitId)],
-        stopped: &[(RemoteRef, CommitId)],
-    ) -> (Vec<RefPush>, Vec<Divergence>) {
-        let mut second = Vec::new();
         let mut diverged = Vec::new();
-        for push in pushes {
-            let Some((_, found)) = stopped.iter().find(|(at, _)| *at == push.name) else {
-                second.push(push);
-                continue;
+        for (want, found) in strays {
+            let saved_as = match want.kind {
+                Kind::Carried(of) => {
+                    let save = self.prefix.diverged(of, found);
+                    match listed.get(save.as_str()) {
+                        None => {
+                            updates.push(RefUpdate::forward(save.clone(), want.to));
+                            Some(save)
+                        }
+                        Some(held) if *held == want.to => Some(save),
+                        Some(held) if self.remote.reaches(want.to, *held)? => {
+                            updates.push(RefUpdate::forward(save.clone(), want.to));
+                            Some(save)
+                        }
+                        // A save that itself diverged: left as it is.
+                        Some(_) => None,
+                    }
+                }
+                Kind::Published | Kind::Collision => None,
             };
-            let of = carried_refs
-                .iter()
-                .map(|(of, _)| *of)
-                .find(|of| self.prefix.carried(*of) == push.name);
-            let saved_as = of.map(|of| self.prefix.diverged(of, *found));
-            if let Some(save) = &saved_as {
-                second.push(RefPush {
-                    name: save.clone(),
-                    new: push.new,
-                    rule: Rule::FastForward,
-                });
-            }
             diverged.push(Divergence {
-                at: push.name,
-                found: *found,
+                at: want.name.clone(),
+                found,
                 saved_as,
             });
         }
-        (second, diverged)
+        let root = self.prefix.carried(CarriedRef::Root);
+        if updates.is_empty() {
+            return Ok(Outcome::Pushed {
+                root_held: listed.get(root.as_str()) == Some(&carried.root),
+                diverged,
+                refused: Vec::new(),
+            });
+        }
+        let said = match self.remote.push(&updates, false)? {
+            Pushed::Landed => None,
+            Pushed::NotLanded { message, .. } => Some(message),
+        };
+        let held = self.remote.list(&patterns)?;
+        let mut refused = Vec::new();
+        let mut moved = Vec::new();
+        for update in &updates {
+            let name = update.name().as_str();
+            let now = held.get(name);
+            if now == Some(&update.to()) {
+                continue;
+            }
+            if now != listed.get(name) {
+                moved.push((update.name().clone(), now.copied()));
+            } else {
+                let message = said
+                    .clone()
+                    .unwrap_or_else(|| String::from("the remote does not hold it"));
+                refused.push((update.name().clone(), message));
+            }
+        }
+        if !moved.is_empty() {
+            return Err(Self::moved(&moved));
+        }
+        Ok(Outcome::Pushed {
+            root_held: held.get(root.as_str()) == Some(&carried.root),
+            diverged,
+            refused,
+        })
     }
 
-    /// The failure of an attempt whose later push found `moved` refs moved
-    /// since its first.
-    fn moved(moved: &[(RemoteRef, CommitId)]) -> RemoteError {
-        RemoteError::Failed {
-            kind: PushFailureKind::NonFastForward,
+    /// Every ref the attempt wants the remote to hold, in the order sent:
+    /// the root, the published branch, the rows and notes refs, then the
+    /// collision refs.
+    fn wanted(&self, carried: &Carried) -> Vec<Wanted> {
+        let mut wanted: Vec<Wanted> = carried_refs(carried)
+            .into_iter()
+            .map(|(of, to)| Wanted {
+                name: self.prefix.carried(of),
+                to,
+                kind: Kind::Carried(of),
+            })
+            .collect();
+        if let Some(name) = &self.published {
+            wanted.insert(
+                1,
+                Wanted {
+                    name: RemoteRef::published(name),
+                    to: carried.root,
+                    kind: Kind::Published,
+                },
+            );
+        }
+        wanted.extend(carried.collisions.iter().map(|(tree, loser)| Wanted {
+            name: self.prefix.collision(*tree, *loser),
+            to: *loser,
+            kind: Kind::Collision,
+        }));
+        wanted
+    }
+
+    /// What an attempt lists: the prefix's refs and notes refs, and the
+    /// published branch.
+    fn patterns(&self) -> Vec<String> {
+        let mut patterns = alloc::vec![
+            alloc::format!("{}*", self.prefix.refs()),
+            alloc::format!("{}*", self.prefix.notes()),
+        ];
+        if let Some(name) = &self.published {
+            patterns.push(String::from(RemoteRef::published(name).as_str()));
+        }
+        patterns
+    }
+
+    /// The failure of an attempt whose refs another writer `moved` during
+    /// it (none: deleted).
+    fn moved(moved: &[(RemoteRef, Option<CommitId>)]) -> Failure {
+        Failure::Failed {
+            label: AlarmLabel::NonFastForward,
             message: moved.iter().fold(
                 String::from("moved on the remote during the attempt:"),
                 |mut text, (at, found)| {
                     text.push(' ');
                     text.push_str(at.as_str());
                     text.push('=');
-                    text.push_str(&alloc::format!("{found}"));
+                    match found {
+                        Some(found) => text.push_str(&alloc::format!("{found}")),
+                        None => text.push_str("absent"),
+                    }
                     text
                 },
             ),
         }
     }
 
-    /// `Pushed` from a sent push's answers: the root held unless the root's
-    /// claim failed (`diverged`) or the remote refused it.
-    fn pushed(&self, sent: &[(RemoteRef, Applied)], diverged: Vec<Divergence>) -> Outcome {
-        let root = self.prefix.carried(CarriedRef::Root);
-        let refused: Vec<(RemoteRef, String)> = sent
+    /// Another volume whose commit one of the prefix's `strays` holds: the
+    /// root's first. Each found commit's owner is read once: from the kept
+    /// repository or the state area, else fetched at depth 1 first.
+    fn holder(&mut self, strays: &[(&Wanted, CommitId)]) -> Result<Option<VolumeId>, Failure> {
+        let under: Vec<&(&Wanted, CommitId)> = strays
             .iter()
-            .filter_map(|(at, applied)| match applied {
-                Applied::Refused(message) => Some((at.clone(), message.clone())),
-                _ => None,
+            .filter(|(want, found)| {
+                want.kind != Kind::Published && !self.owners.contains_key(found)
             })
             .collect();
-        let root_held =
-            sent.iter().any(|(at, _)| *at == root) && !refused.iter().any(|(at, _)| *at == root);
-        Outcome::Pushed {
-            root_held,
-            diverged,
-            refused,
+        let mut unread = Vec::new();
+        for (want, found) in &under {
+            match self.remote.owner(*found) {
+                Ok(owner) => {
+                    self.owners.insert(*found, owner);
+                }
+                Err(_) => unread.push((want.name.clone(), *found)),
+            }
         }
-    }
-
-    /// Another volume whose commit one of the prefix's stopped refs holds:
-    /// the root's first. Each found commit's owner is read once.
-    fn holder(
-        &mut self,
-        stopped: &[(RemoteRef, CommitId)],
-        published: Option<&RemoteRef>,
-    ) -> Result<Option<VolumeId>, RemoteError> {
+        if !unread.is_empty() {
+            let refs: Vec<RemoteRef> = unread.iter().map(|(name, _)| name.clone()).collect();
+            self.remote.fetch(&refs, Depth::One)?;
+            for (name, found) in unread {
+                let owner = self.remote.owner(found).map_err(|_| Failure::Failed {
+                    label: AlarmLabel::NonFastForward,
+                    message: alloc::format!("{} moved again on the remote", name.as_str()),
+                })?;
+                self.owners.insert(found, owner);
+            }
+        }
         let root = self.prefix.carried(CarriedRef::Root);
         let mut holders = Vec::new();
-        for (at, found) in stopped {
-            if Some(at) == published {
+        for (want, found) in strays {
+            if want.kind == Kind::Published {
                 continue;
             }
-            let owner = match self.owners.get(found) {
-                Some(owner) => *owner,
-                None => {
-                    let owner = self.remote.owner_of(at, *found)?;
-                    self.owners.insert(*found, owner);
-                    owner
-                }
-            };
-            if let TipOwner::Volume(holder) = owner
-                && holder != self.volume.id
+            if let Some(TipOwner::Volume(holder)) = self.owners.get(found)
+                && *holder != self.volume.id
             {
-                holders.push((*at != root, holder));
+                holders.push((want.name != root, *holder));
             }
         }
         holders.sort_by_key(|(not_root, _)| *not_root);
@@ -415,23 +501,23 @@ impl Book {
 
     /// One attempt at `carried` that `judged`, recorded as the last: a call
     /// that reached no result is `Failed`, its `retry_in` from the schedule
-    /// and the consecutive failures; any result resets them.
-    /// `RemoteError::Cancelled` is `Cancelled`.
+    /// and the consecutive failures; any result resets them. A cancel is
+    /// `Cancelled`.
     pub(crate) fn record(
         &mut self,
         carried: &Carried,
-        judged: Result<Outcome, RemoteError>,
+        judged: Result<Outcome, Failure>,
     ) -> Offered {
         let outcome = match judged {
             Ok(outcome) => {
                 self.failures = 0;
                 outcome
             }
-            Err(RemoteError::Cancelled) => Outcome::Cancelled,
-            Err(RemoteError::Failed { kind, message }) => {
+            Err(Failure::Cancelled) => Outcome::Cancelled,
+            Err(Failure::Failed { label, message }) => {
                 self.failures = self.failures.saturating_add(1);
                 Outcome::Failed {
-                    kind,
+                    label,
                     message,
                     retry_in: self.retry.delay(self.failures),
                 }
@@ -521,7 +607,7 @@ enum View {
     },
     HeldBy(VolumeId),
     Failed {
-        kind: PushFailureKind,
+        label: AlarmLabel,
         message: String,
     },
 }
@@ -539,8 +625,8 @@ impl View {
                 refused: refused.clone(),
             },
             Outcome::HeldBy { holder } => Self::HeldBy(*holder),
-            Outcome::Failed { kind, message, .. } => Self::Failed {
-                kind: *kind,
+            Outcome::Failed { label, message, .. } => Self::Failed {
+                label: *label,
                 message: message.clone(),
             },
             Outcome::Cancelled => return None,

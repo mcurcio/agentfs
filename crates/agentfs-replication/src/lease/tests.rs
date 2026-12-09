@@ -91,6 +91,13 @@ impl LineObjects for Fake {
     fn reaches(&mut self, tip: CommitId, of: CommitId) -> Result<bool, LocalFailure> {
         Ok(tip == of)
     }
+
+    fn owner(
+        &mut self,
+        _: CommitId,
+    ) -> Result<agentfs_contracts::replication::TipOwner, LocalFailure> {
+        unreachable!("the lease reads owners from its line")
+    }
 }
 
 /// A phase record in memory: the only way to a [`Recorded`].

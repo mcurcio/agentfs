@@ -4,31 +4,40 @@
 //! update either completes or never starts. A push over the network
 //! updates the remote's refs on the server, so a client that exits mid
 //! push leaves the remote whole. A push to a path or `file://` remote runs
-//! libgit2's local transport in this process: it writes the pack and then
-//! takes `<remote>/refs/...lock` to move each ref. A process that exits
-//! inside that step leaves the lock, and every later push of the ref is
-//! refused (`Applied::Refused`, "failed to lock file") until the lock is
-//! removed. A tree volume's mirror removes those under the volume's own
-//! prefix when it next starts (`GitRemote::clear_stale_locks`); one on the
-//! published branch or `packed-refs.lock`, which other writers share, stays
-//! for an operator (docs/runbooks/stuck-pushes.md).
+//! the update on this machine: it writes the pack and then takes
+//! `<remote>/refs/...lock` to move each ref. A process killed inside that
+//! step leaves the lock, and every later push of the ref is refused ("File
+//! exists": `AlarmLabel::RefLocked` for a tree volume) until an operator
+//! removes it (docs/runbooks/stuck-pushes.md). So such a push is never
+//! killed by the stop: it runs to its end.
 //!
 //! So a shutdown (the recording engine's `Service::shutdown`, a tree
 //! volume's `Domains::stop_mirrors`) cancels each push at the grace's end. A
-//! push that has not finished its negotiation stops there with nothing sent,
-//! and its outcome is a cancel (`PushOutcome::Cancelled`,
-//! `RemoteError::Cancelled`), not a failure. A local push past its negotiation has no
-//! point left where libgit2 can stop it, so [`PushStop::cancel`] says so
-//! and the shutdown waits for it, through the bookkeeping after its update
-//! until the push thread says the attempt is over.
+//! push that has not started stops there with nothing sent, and its outcome
+//! is a cancel (`PushOutcome::Cancelled`, `RemoteFailure::Cancelled`), not a
+//! failure. A local push past its start has no point left where it can
+//! stop, so [`PushStop::cancel`] says so and the shutdown waits for it,
+//! through the bookkeeping after its update until the push thread says the
+//! attempt is over.
 //!
 //! One [`PushPhase`] under one lock: a cancel and a push changing phase never
 //! interleave, and no moment of an attempt is in no phase.
+//!
+//! The `git` program's children ([`crate::program::GitProgram`]) all run
+//! through [`PushStop::run`]: each in its own process group, its exit waited
+//! for by the calling thread. A cancel refuses every child not yet started
+//! (`ChildError::Cancelled`) and kills each running network child with its
+//! whole group, so no `git-remote-https` or `ssh` is left; a child run as
+//! `local` (a push to a path remote, a write to the kept repository) runs to
+//! its end, so it leaves no ref lock.
 
+use std::io::Read as _;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use git2::Error as GitError;
+use rustix::process::{Pid, Signal, WaitIdOptions};
 
 /// How long past the push grace a shutdown (the recording engine's
 /// `Service::shutdown`, a tree volume's `Domains::stop_mirrors`) still waits
@@ -80,6 +89,20 @@ struct State {
     phase: PushPhase,
     /// How many times [`PushStop::cancel`] was called.
     cancels: u64,
+    /// Each running child of [`PushStop::run`]: its process group, and
+    /// whether it runs to its end.
+    children: Vec<(Pid, bool)>,
+}
+
+/// Why [`PushStop::run`] returned no output.
+#[derive(Debug, thiserror::Error)]
+pub enum ChildError {
+    /// The stop was cancelled before the child started: nothing ran.
+    #[error("cancelled by the stop before it started")]
+    Cancelled,
+    /// The child could not be started or waited for.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 impl PushStop {
@@ -98,14 +121,120 @@ impl PushStop {
         self.lock().phase
     }
 
-    /// Stops every attempt from sending anything from now on, and says
-    /// where the push thread is: if [`PushPhase::must_wait`], the process must
-    /// not exit yet.
+    /// Stops every attempt from sending anything from now on, kills each
+    /// running child of [`PushStop::run`] that is not `local` with its
+    /// process group, and says where the push thread is: if
+    /// [`PushPhase::must_wait`], the process must not exit yet.
     pub fn cancel(&self) -> PushPhase {
         let mut state = self.lock();
         state.cancelled = true;
         state.cancels += 1;
+        for (group, local) in &state.children {
+            if !local {
+                // A group already gone has nothing left to kill.
+                let _ = rustix::process::kill_process_group(*group, Signal::KILL);
+            }
+        }
         state.phase
+    }
+
+    /// `command` run in its own process group to its exit, its standard
+    /// output and error read whole, reported by the calling thread, which
+    /// waits. Refused once cancelled; a cancel kills a running child's group
+    /// unless `local` (a path remote's push runs to its end). A `local`
+    /// child inside an attempt is the attempt's update
+    /// ([`PushPhase::Updating`]) until it exits.
+    ///
+    /// # Errors
+    ///
+    /// [`ChildError::Cancelled`] when the stop was cancelled before the
+    /// child started; [`ChildError::Io`] when it could not be started or
+    /// waited for.
+    pub fn run(&self, command: Command, local: bool) -> Result<Output, ChildError> {
+        self.run_within(command, local, None)
+    }
+
+    /// [`PushStop::run`], the child also killed with its group once it has
+    /// run `limit` (a caller's deadline, such as the patch fetch's
+    /// timeout). Its output then reports the signal.
+    ///
+    /// # Errors
+    ///
+    /// As [`PushStop::run`].
+    pub fn run_within(
+        &self,
+        mut command: Command,
+        local: bool,
+        limit: Option<Duration>,
+    ) -> Result<Output, ChildError> {
+        use std::os::unix::process::CommandExt as _;
+        command
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = {
+            let mut state = self.lock();
+            if state.cancelled {
+                state.stopped = true;
+                return Err(ChildError::Cancelled);
+            }
+            // Started under the lock, so a cancel either refuses it or
+            // finds it registered.
+            let child = command.spawn()?;
+            state.children.push((Pid::from_child(&child), local));
+            if local && state.phase == PushPhase::Attempting {
+                state.phase = PushPhase::Updating;
+            }
+            child
+        };
+        let group = Pid::from_child(&child);
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let errors = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_end(&mut bytes);
+            }
+            bytes
+        });
+        // The limit's watch: it kills the group unless the child's exit
+        // came first (the sender dropped below).
+        let (exited, watch) = std::sync::mpsc::channel::<()>();
+        let watcher = limit.map(|limit| {
+            std::thread::spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = watch.recv_timeout(limit) {
+                    let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                }
+            })
+        });
+        let mut out = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_end(&mut out);
+        }
+        // Exited but not reaped: its group id cannot be reused until the
+        // cancel's list no longer names it.
+        while let Err(rustix::io::Errno::INTR) = rustix::process::waitid(
+            rustix::process::WaitId::Pid(group),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {}
+        drop(exited);
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
+        }
+        {
+            let mut state = self.lock();
+            state.children.retain(|(pid, _)| *pid != group);
+            if local && state.phase == PushPhase::Updating {
+                state.phase = PushPhase::Finishing;
+            }
+        }
+        let status = child.wait()?;
+        let err = errors.join().unwrap_or_default();
+        Ok(Output {
+            status,
+            stdout: out,
+            stderr: err,
+        })
     }
 
     /// At the end of a push's negotiation: an error if the push was
