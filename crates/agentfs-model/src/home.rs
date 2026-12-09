@@ -64,7 +64,8 @@ pub enum Action {
     MirrorAttempt(NodeId, u8),
     /// The kubelet unpublishes on `node`.
     Unpublish(NodeId),
-    /// `node`'s CSI plugin restarts; its host keeps running.
+    /// `node`'s CSI plugin restarts: its host, the plugin's child, ends, and
+    /// the new plugin starts one from the record, as after a crash.
     PluginRestart(NodeId),
     /// `node`'s host is killed and restarted.
     Crash(NodeId),
@@ -488,11 +489,12 @@ impl HomeWorld {
             if self.kube.attached() == Some(n) || !settled(node.phase.as_ref()) {
                 out.push(Action::Unpublish(n));
             }
-            out.push(Action::PluginRestart(n));
             // Faults only where a cache is: a fault on an idle node shows
-            // nothing.
+            // nothing. A plugin restart ends the host as a crash does, and
+            // shares its bound.
             let cache = !matches!(node.phase, None | Some(Phase::Removing));
             if cache && self.crashes < CRASHES {
+                out.push(Action::PluginRestart(n));
                 out.push(Action::Crash(n));
                 out.push(Action::PowerCut(n));
             }
@@ -537,10 +539,9 @@ impl HomeWorld {
             }
             Action::MirrorAttempt(n, m) => self.mirror_attempt(n, m),
             Action::Unpublish(n) => self.unpublish(n),
-            // The host keeps running, and the plugin's start gives a host to
-            // every record not settled: this one already has it.
-            Action::PluginRestart(_) => {}
-            Action::Crash(n) => {
+            // A plugin restart ends its host, and the new plugin's start gives
+            // a host to every record not settled: a restart from the record.
+            Action::Crash(n) | Action::PluginRestart(n) => {
                 self.crashes += 1;
                 self.restart(n);
             }

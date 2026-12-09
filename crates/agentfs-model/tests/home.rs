@@ -15,8 +15,11 @@ const N0: NodeId = NodeId(0);
 const N1: NodeId = NodeId(1);
 const N2: NodeId = NodeId(2);
 
-/// The random runs' regression seeds, and the sweep's last seed.
-const REGRESSION: &[u64] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 17];
+/// The random runs' regression seeds, and the sweep's last seed. Measured
+/// at seeds 1..=200 on 2026-12-09, after a plugin restart became a restart
+/// of the host: every seed reaches a leaving cache, and only 3, 9, 22, 27
+/// and 25 more reach a fenced one, so 22 joins for the floor's third.
+const REGRESSION: &[u64] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 17, 22];
 const SWEEP: u64 = 200;
 /// Steps of one random run before its fair finish.
 const STEPS: usize = 80;
@@ -218,6 +221,39 @@ fn a_lost_reply_is_sent_again_and_lands_once() {
     finish(&mut w);
 }
 
+/// A plugin restart ends its hosts (the host is the plugin's child), and the
+/// new plugin starts one from each unsettled record: with nothing pending,
+/// it reads `line` before it writes, so its first attempt stages nothing.
+#[test]
+fn a_plugin_restart_restarts_the_host_which_confirms_before_it_stages() {
+    let mut w = world();
+    serve(&mut w, N0);
+    steps(
+        &mut w,
+        &[
+            Action::Record(N0),
+            Action::Build(N0),
+            Action::PluginRestart(N0),
+            Action::Attempt(N0),
+        ],
+    );
+    assert!(
+        !w.enabled().contains(&Action::Apply(N0)),
+        "the restarted host staged before reading the line: {:?}",
+        w.enabled()
+    );
+    assert_eq!(w.phase_name(N0), "serving");
+    // Its next attempt stages the record.
+    steps(&mut w, &[Action::Attempt(N0)]);
+    assert!(
+        w.enabled().contains(&Action::Apply(N0)),
+        "{:?}",
+        w.enabled()
+    );
+    host(&mut w, N0);
+    finish(&mut w);
+}
+
 #[test]
 fn a_plugin_restart_and_host_crashes_resume_from_the_record() {
     let mut w = world();
@@ -228,6 +264,8 @@ fn a_plugin_restart_and_host_crashes_resume_from_the_record() {
             Action::PluginRestart(N0),
             Action::Record(N0),
             Action::Build(N0),
+            // The restarted host reads the line, then stages.
+            Action::Attempt(N0),
             Action::Attempt(N0),
             // The host dies with its stage in flight; the push lands later.
             Action::Crash(N0),
