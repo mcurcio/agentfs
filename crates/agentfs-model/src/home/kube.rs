@@ -1,6 +1,5 @@
 //! Kubernetes' attach-detach as the home protocol sees it
-//! (docs/target-architecture/future/remote-backed-rework.md, "Facts the design
-//! rests on", F9): one attachment per volume handle; a detach only after the
+//! (docs/csi.md): one attachment per volume handle; a detach only after the
 //! node's unpublish answered OK, or a forced detach of a node unhealthy at
 //! that instant; a publish only on the attached node. Each attachment runs a
 //! pod of its own, whose uid is the label a take holds the line with.

@@ -526,13 +526,17 @@ pod's node, or a deleted pod, moves it: nothing is cordoned or pinned.
   host has pushed every recorded change to the home, with no deadline. The
   attach step (`attachRequired: true`, the controller Deployment) holds the
   new pod in `ContainerCreating` with a `FailedAttachVolume` event until
-  then, and the new node lays its cache out from the home.
+  then, and the new node lays its cache out from the home. The old node
+  keeps its settled cache until the claim is deleted, so a pod that comes
+  back fetches only the difference. The home may be the chart's git server
+  (`homeRemote: agentfs-server`), each volume in a repository of its own
+  with logins of its own ([helm](helm.md#the-git-server)).
 - **Limits:** a home that does not take the pushes holds the drain. A
   Ready node is never detached by force, but a move held more than six
   minutes after the old pod left becomes a forced one if the node turns
   unready, and the old node's tail then lands only as saves under
   `fenced/<its pod uid>/` ([divergence](runbooks/divergence.md#a-dead-nodes-tail)).
-  SSH homes and forks of remote-backed volumes are refused.
+  Forks of remote-backed volumes are refused.
 - **A node-homed volume** (no `homeRemote`) stays on the node that created
   it. A class with `startFrom` is refused at CreateVolume (`startFrom is
   not built on tree volumes: ...`), and the claim stays Pending with a

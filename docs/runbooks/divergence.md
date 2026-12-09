@@ -322,9 +322,12 @@ git --git-dir "$SCRATCH" diff \
 ```
 
 Keep the saves as the record of what the dead pod did. Delete them only
-when that record is not wanted, on the server itself, since a home's server
-may refuse deletes over the network (the chart's git server's update hook
-refuses every deletion; git's `receive.denyDeletes` guards only branches):
+when that record is not wanted. On the chart's git server, whose hook
+refuses every deletion over the network, run `server-admin resolve` for
+each save ([home-server](home-server.md#resolving-saves)). On another
+server, which may refuse deletes over the network too (git's
+`receive.denyDeletes` guards only branches), delete them on the server
+itself:
 
 ```sh
 # On the git server, in the home's repository:
@@ -375,7 +378,7 @@ git --git-dir "$SCRATCH" push -q "$URL" \
 ```
 
 A home that refuses deletes over the network (the chart's git server, by its
-update hook) takes the same two steps with `git update-ref` on the
+`pre-receive` hook) takes the same two steps with `git update-ref` on the
 server instead. The next write lands (`tree HomeLanded`). A rewrite of a
 volume's history on its home is not built
 ([history-rewrite.md](history-rewrite.md)).

@@ -1,5 +1,5 @@
 //! The one transport of tree-volume remotes: the `git` program
-//! (docs/target-architecture/future/remote-backed-rework.md, "One transport").
+//! (docs/library/transport.md).
 //! [`GitProgram`] implements the network port [`Remote`] and the kept
 //! repository's [`LineObjects`] for a remote-backed volume's home and for
 //! every mirror alike. git runs as `agentfs_git::git_cli::command` runs it

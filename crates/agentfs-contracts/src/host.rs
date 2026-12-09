@@ -17,7 +17,7 @@
 //! soon as it holds its cache's lock, before anything is laid out, and
 //! answers the plugin's [`Request::Publish`] and [`Request::Unpublish`] with
 //! [`Reply::Phase`]: the cache's phase record and the CSI answer it gives
-//! (docs/target-architecture/future/remote-backed-rework.md). It holds
+//! (docs/csi.md). It holds
 //! `open`, `reconcile` and the fork requests until it serves, and refuses
 //! them [`RefusalKind::NotServing`] once it cannot. A node-homed host
 //! refuses `publish` and `unpublish` [`RefusalKind::NotHome`].

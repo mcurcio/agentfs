@@ -26,12 +26,21 @@ leased instead ([Homes](#homes)).
 ### Which remotes a tree volume mirrors
 
 - **Every section with a `url`** is mirrored, `pushurl` winning as in git:
-  a path, `file://`, `http://`, `https://` or SSH URL (the last two need the
-  binary's `https` and `ssh` features). Credentials, SSH keys, known_hosts
-  and proxies are the recording engine's keys with the same rules
-  ([Credentials and transports](#credentials-and-transports)): a credential
-  is given only to the push URL's host, a host key is checked before any
-  key is offered, and a file is re-read when it changes.
+  a path, `file://`, `http://`, `https://` or SSH URL. Every tree remote, a
+  home, a mirror or a patch remote, is reached through the `git` program,
+  each call a child process in its own process group, with no system or
+  global git configuration ([transport](library/transport.md)). Credentials,
+  SSH keys, known_hosts, CA files and proxies are the recording engine's
+  keys ([Credentials and transports](#credentials-and-transports)): a
+  credential reaches git only through a credential helper scoped to the
+  remote's URL, a redirect is never followed, a login over plain `http://`
+  is refused, and a file is re-read when it changes. SSH is OpenSSH with
+  `-F /dev/null`: `agentfsKnownHosts` the only known hosts, with strict
+  host key checking, so the host is checked before any key is offered
+  (host certificates by the file's own `@cert-authority` lines);
+  `agentfsSshKey` the only identity or `agentfsSshAgent` the only agent;
+  a key's passphrase only through `SSH_ASKPASS`; no password or
+  keyboard prompt.
 - **A section that cannot be pushed to is left out**, never stopping the
   volume. The boot warns `warning: remote <name> is left out: <key> =
   "<value>": <why>` for a bad remote name, a relative credential path, a bad
@@ -41,8 +50,8 @@ leased instead ([Homes](#homes)).
   pushed to), a URL with a password or an `http(s)` URL with a user (a
   token belongs in `agentfsCredentials`), a proxy with a user or password,
   an `https://` or SOCKS proxy (a bad `http.proxy` leaves out every
-  remote), or a URL or credential the transport refuses, an `https://` or
-  SSH URL in a binary built without its feature among them. The URL and
+  remote), or a URL or credential the transport refuses, a protocol the
+  `git` program is not let serve (`git://`) among them. The URL and
   proxy are shown without their password. A section missing a key it needs
   prints `<key>: <why>`, with no value: an SSH remote with neither identity
   names `remote.<name>.agentfsSshKey`, its why naming
@@ -144,17 +153,13 @@ Each mirrored remote has one thread (`tree-mirror-<remote>`), which waits
 on the volume's built events: it reads only what history has built, so a
 remote never delays a save, a landing or another remote.
 
-- **At its start**, before its first attempt, a mirror on a path or
-  `file://` remote removes every ref lock (`*.lock`) under the volume's own
-  prefix, `refs/agentfs/<volume>/v0/` and `refs/notes/agentfs/<volume>/v0/`.
-  Only a push killed inside its ref update leaves one there
-  ([At a tree volume's stop](#at-a-tree-volumes-stop)), because only this
-  volume writes its prefix and its state lock admits one process. Each
-  removal is a `tree RefLockRemoved` line. Locks on the published branch,
-  under another volume's prefix and `packed-refs.lock` are other writers'
-  too, and stay for an operator
+- **A stale ref lock** on a remote, which only a receive-pack killed inside
+  its ref update leaves, refuses every write of that ref (`File exists`):
+  the attempt fails labelled `ref_locked`
   ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)).
-  A network remote's server updates its refs whole and leaves none.
+  agentfs never leaves one on a path remote, whose push runs to its end
+  even at a stop, and removes none: an operator does, or the chart's git
+  server at its start.
 - **An attempt is due** as soon as the volume starts, with whatever is
   built, and then whenever the root, the collision refs or the volume row
   changed since the last attempt. The other rows and the notes go with the
@@ -174,16 +179,18 @@ remote never delays a save, a landing or another remote.
 - Network timeouts are the recording engine's: 30 s to connect, 5 min for a
   stalled transfer.
 
-An attempt is one push, two or three. The first sends every ref. If each
-claim holds, it is the whole attempt. If any claim fails, nothing was sent,
-and the commit each stopped ref of the prefix holds is checked for whose it
-is (next section): another volume's ends the attempt with nothing sent;
-otherwise a second push sends the rest, each stopped ref saved under
-`diverged/` instead. A second push stopped only on saves (a save that
-itself diverged) reports them left as they are, and a third push sends the
-rest. A later push stopped on any other ref, because the remote moved
-between the pushes, is a failure (`non_fast_forward`), retried on the
-schedule.
+An attempt lists the prefix and the published branch, then judges each
+carried ref: an absent one is created (a collision ref) or sent; one equal
+to the volume's value is left; one the volume's history reaches is moved
+forward. Any other commit found under the prefix is read for its owner
+(next section): another volume's ends the attempt with nothing sent;
+otherwise each such ref is saved under `diverged/` instead. The rest go in
+one push, each ref a plain fast-forward (a collision ref expected absent),
+and each ref's result is read by listing the remote again, never from
+git's text: a ref that holds
+its value landed; one another writer moved meanwhile fails the attempt
+(`non_fast_forward`), retried on the schedule; any other was refused, with
+what the push said.
 
 ### Held by another volume
 
@@ -206,10 +213,10 @@ The other volume's refs are never overwritten. Resolve it with
 [runbooks/divergence.md](runbooks/divergence.md#tree-volumes).
 
 The check reads the commit's trailer where it is cheapest: from the volume's
-own store when it holds the commit, in place from a local or `file://`
-remote (opened read-only), else fetched alone, at depth 1, into
-`<state>/replication/<remote>.git`, which is removed after, never into the
-volume's store. Each commit's owner is read once per run.
+store or the remote's kept repository, `<state>/replication/<remote>.git`,
+when either holds the commit, else fetched alone, at depth 1, into the kept
+repository, never into the volume's store. Each commit's owner is read once
+per run.
 
 ### A diverged ref
 
@@ -252,13 +259,12 @@ push (next), and records that miss it reach a remote at a later start.
 engine's [shutdown](#when-pushes-run) does: every record appended is built,
 then each remote not settled through it gets one last attempt, all within
 `--push-grace` (default 5 s; `0s` skips it), never retried. At the deadline
-every attempt is cancelled: one still negotiating sends nothing, and a push
-to a local path or `file://` remote already updating it is waited for up to
-10 s more, because exiting inside it leaves a ref lock: one under the
-volume's prefix is removed at the next start, any other stays for an operator
+every attempt is cancelled: one not started sends nothing, a network call is
+killed with its process group, and a push to a local path or `file://`
+remote runs to its end, waited for up to 10 s more, because a push killed
+inside its ref update leaves a ref lock
 ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)).
-A network attempt still sending is left on its thread, which touches nothing
-of the volume. Each remote's result is printed:
+Each remote's result is printed:
 
 ```text
 final push: origin: pushed
@@ -270,17 +276,16 @@ volume <uuid>`, `failed: <kind>: <message>`, `nothing to push: the remote
 holds what is built`, `not attempted within the push grace`, `cancelled at
 the push grace's end; nothing was sent`, `still running at the push grace's
 end; abandoned`, `still updating the local remote 10s after the push
-grace's end; abandoned, and a ref lock may remain in the remote` and
+grace's end; left to run to its end` and
 `skipped (stopped without a last push)`. The last is every remote's line
 at a stop with no grace, whatever its mirror was doing: `--push-grace 0`,
 or a start refused after the volume was staged (a fork key already ended,
 a fork taken, for two); a library caller that drops its `Domains` without
 `stop_mirrors` gets it too. No last attempt is made, but a mirror runs
 from the stage, so an attempt may have begun before the stop. The stop
-cancels it as at any stop: one still negotiating sends nothing, a local
-update is waited for at most 10 s, and a network attempt already sending
-is left on its thread and may still reach the remote before the process
-exits. A view refused for a credential under its mount point is
+cancels it as at any stop: one not started sends nothing, a local
+update runs to its end, waited for at most 10 s, and a network call is
+killed with its process group. A view refused for a credential under its mount point is
 refused before the volume is staged: `mount` starts no mirror, attempts no
 push and prints no `final push:` line. A stop takes at most the last build, plus
 `--push-grace`, plus 10 s; a pod's `terminationGracePeriodSeconds` should
@@ -307,9 +312,11 @@ A cache is laid out from a landed take's tips, never from the refs a
 listing shows, so a push in flight cannot tear what a node reads.
 
 - **One atomic push per write**, run by the `git` program: `git push
-  --atomic --porcelain` with explicit refspecs, every ref leased with
-  `--force-with-lease=<ref>:<value>` (absent: expected absent). The home
-  applies all of them or none. Each line value is recorded in the cache's
+  --atomic --porcelain` with explicit refspecs: `line` leased with
+  `--force-with-lease=<its ref>:<value>` (absent at the create), each tip sent
+  plain, as a fast-forward, and each ref it creates expected absent. The
+  home applies all of them or none, and its compare-and-swap of `line` is
+  the lock. Each line value is recorded in the cache's
   phase record before it is sent, and at most one is pending: a write whose
   result is unknown (a lost reply, a refusal) is judged by reading `line`
   back (`tree HomeWriteUnresolved`), never sent again blindly, so one write
@@ -342,11 +349,13 @@ listing shows, so a push in flight cannot tear what a node reads.
 - **A home must advertise `atomic`** and accept leased updates of `line`
   that are not fast-forwards. `git receive-pack` does unless
   `receive.advertiseAtomic` is false or `receive.denyNonFastForwards` is
-  set; a home that does not advertise `atomic` is refused at create. SSH
-  homes are not built. HTTP(S) and local homes take the remote's
-  credentials file, handed to git only through a credential helper scoped
-  to the home's URL; a home that redirects is refused (`redirected`), and a
-  login over plain `http://` is refused.
+  set; a home that does not advertise `atomic` is refused at create. A
+  home is reached as any tree remote is ([Which remotes a tree volume
+  mirrors](#which-remotes-a-tree-volume-mirrors)): over HTTP(S) its
+  credentials file is handed to git only through a credential helper
+  scoped to the home's URL, a home that redirects is refused
+  (`redirected`), and a login over plain `http://` is refused; over SSH by
+  OpenSSH with the remote's own key and known hosts.
 - **Publish lays the cache out.** The host reads `line`, takes it for the
   pod, fetches the take's tips with their full history, lays the cache out,
   stages the volume for the pod (`VolumeStaged`), runs the patch queue, and
@@ -360,7 +369,11 @@ listing shows, so a push in flight cannot tear what a node reads.
   recorded change, in one push. It answers `aborted` until the release
   lands, with no deadline, retrying a failing home on its schedule. Then
   the followers get their last push within `--push-grace`, the cache is
-  removed, and the host exits 0. Only `unpublish` releases the line: a
+  kept on the node, settled (`tree CacheKept`), and the host exits 0. A
+  later publish on that node reopens it with nothing fetched while the
+  line is still the one it released, else lays it out over its kept
+  history, fetching only the difference; it is removed once no PV names
+  the volume (`agentfs evict`, [csi](csi.md#15-remote-backed-volumes)). Only `unpublish` releases the line: a
   host's end of input or a signal leaves the record and the line for the
   next host, which resumes from the record.
 - **Forks do not move.** A leaving cache with a fork that is not dropped
@@ -379,16 +392,31 @@ listing shows, so a push in flight cannot tear what a node reads.
   left on the home, and `agentfs.home.ref_locked` writes a stale ref lock
   refused.
 
+**What the protocol holds.** Six invariants, each checked after every step
+of the home protocol's model on the real `git` program
+(`crates/agentfs-model/src/home/check.rs`, with planted mutants that each
+must break one; the rules are H1 to H4 of the
+[rules ledger](target-architecture/rules-ledger.md#14-homes)):
+
+| | Invariant | Held by |
+|---|---|---|
+| I1 | One writer on the line: each `line` value names the one before it, and only a take changes the hold | the home's compare-and-swap of `line` in one atomic push; no write omits `line`; one pending at a time, each built from a landed value; on the chart's git server, its `pre-receive` hook too |
+| I2 | Nothing reaches a follower (a mirror, the published branch) that the home did not take | followers are sent only landed values, and never hold a stop |
+| I3 | A planned stop never frees the node before the home holds everything (the owner, 2026-12-07, an absolute requirement) | `settled` only from a landed release whose tips are the cache's, or an overtaken, built cache the line reaches; the NodeUnpublish table ([csi](csi.md#15-remote-backed-volumes)) |
+| I4 | Recording is never lost silently: every recorded commit is reached from `line`, `fenced/` or `diverged/`, or is in a cache not being removed | a cache is removed only once settled, or fenced with its view closed and saved; saves alarm until an operator resolves them. A dead node's unpushed tail is the one loss |
+| I5 | A cache writes only to its identity's home, as its volume | one parser of the identity; a login names its volume, checked at NodePublish; a take refuses a line of another id |
+| I6 | Only a granted pod takes | a take grant is minted only from a Publish or an operator's command; Kubernetes attaches a handle to one node at a time |
+
 ### The log lines
 
 Until alarms are built for tree volumes, each mirror prints a stderr line
 when an attempt's result differs from the last one's in what an operator
 sees (another outcome, a new divergence or refusal), never at every
-attempt, and one for each stale lock it handles at its start:
+attempt:
 
 | Line | Means |
 |---|---|
-| `tree PushFailed: <remote>: <kind>: <message>; retry in <delay>` | No result; `kind` is `unreachable`, `auth`, `untrusted_host`, `refused`, `local` or `non_fast_forward` (as for the [recording engine](#when-a-push-is-rejected)) |
+| `tree PushFailed: <remote>: <label>: <message>; retry in <delay>` | No result; `label` says what the remote's answer said went wrong, for an alarm, never a verdict: `unreachable`, `auth`, `untrusted_host`, `redirected`, `non_fast_forward`, `hook_refused`, `ref_locked`, `too_large` or `local` (`no_atomic`, `swap_lost` and `atomic_failed` are a home's) |
 | `tree PushDiverged: <remote>: <ref> holds <found>; saved as <save>` | Another writer moved `<ref>` ([A diverged ref](#a-diverged-ref)); `; left as it is` for one only reported |
 | `tree PushFenced: <home>: another start holds the volume's line; <n> value(s) it lacks are saved under fenced/` | A home's writer [no longer holds the line](#homes) |
 | `tree HomeLanded: <volume>: the home <home>'s line is <kind> at <value>` | A home's take, stage or release landed on its `line` ([Homes](#homes)) |
@@ -397,8 +425,6 @@ attempt, and one for each stale lock it handles at its start:
 | `tree MirrorHeldBack: <remote>: held back: <why>` | A remote-backed volume's other mirror is sent nothing more: its home found this hold fenced ([Homes](#homes)) |
 | `tree PushHeldBy: <remote>: <ref> holds volume <uuid>'s history; nothing is pushed there` | [Held by another volume](#held-by-another-volume) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again, after any of the others |
-| `tree RefLockRemoved: <remote>: <lock>: left by a push that was killed; removed` | At the mirror's start, a ref lock under the volume's prefix on a path or `file://` remote was removed (`<lock>` under the remote's git directory, such as `refs/agentfs/<volume>/v0/root.lock`) |
-| `tree RefLockNotRemoved: <remote>: <path>: <error>` | That removal, or listing the prefix's directories, failed; the ref's pushes stay refused ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#a-tree-volumes-remotes)) |
 
 ### What tree volumes' pushes do not do
 
@@ -746,14 +772,15 @@ else `x-access-token`.
 - It gets one attempt per connection: a rejected credential is an authentication
   failure, not a retry loop.
 - `front` refuses a credential file under the backing tree or the mount point.
-- HTTPS needs the `https` cargo feature (OpenSSL).
+- The recording engine's HTTPS needs the `https` cargo feature (OpenSSL);
+  tree volumes' remotes need none.
 
 `remote.<name>.agentfsCAInfo` is an absolute path to a PEM file of the CAs a
-home's server certificate is checked against, in place of the system's. A
-home's `git` gets it as `http.<url>.sslCAInfo` through its environment,
-read at each call, so a rotated file is used at the next push. Only homes
-read it: a mirror (libgit2) ignores it and logs `tree CAInfoIgnored`. It
-travels with `agentfsCredentials` and is refused under the tree as they are.
+tree remote's server certificate is checked against, in place of the
+system's: a home's, a mirror's or the patch remote's. Its `git` gets it as
+`http.<url>.sslCAInfo` through its environment, read at each call, so a
+rotated file is used at the next push or fetch. It travels with
+`agentfsCredentials` and is refused under the tree as they are.
 
 ### Proxies
 

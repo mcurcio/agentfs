@@ -84,10 +84,13 @@ difference.
 ## What a push does
 
 `Remote::push(&updates, atomic)` is one `git push --porcelain --no-verify`
-of explicit `<commit>:<ref>` refspecs, each leased
-(`--force-with-lease=<ref>:<value>`) at the value listed in the same
-attempt, or at none for a create, so a ref another writer moved, created or
-deleted lands nothing. A home's write is `--atomic`; a mirror's is not.
+of explicit `<commit>:<ref>` refspecs, one per `RefUpdate`: `create` is
+leased at none (`--force-with-lease=<ref>:`), so it lands only where the ref
+is absent; `forward` is a plain refspec, which git refuses on the client
+when it is not a fast-forward of the advertised value and the server
+compares and swaps from that value; `line` is leased at the value its writer
+last landed (`--force-with-lease=<ref>:<value>`), the one ref a lease moves
+that may not be a fast-forward. A home's write is `--atomic`; a mirror's is not.
 There is no force and no deletion: `RefUpdate` has only `create`, `forward`
 and `line`. Whether a ref landed is never read from git's text: the caller
 lists the remote again (`Remote::list`) and judges by what it holds. git's
@@ -150,8 +153,8 @@ The recording engine's `Service::shutdown` and the service's
 
 A remote-backed volume's home ([remotes](../remotes.md#homes)) is a
 `GitProgram` that Replication's `HomeLease` drives. Each write is one
-`git push --atomic` with every ref leased, and the lease judges it by
-reading `line` back. A home's receive-pack must advertise `atomic`
+`git push --atomic` that leases `line` and sends each tip as a plain
+fast-forward, and the lease judges it by reading `line` back. A home's receive-pack must advertise `atomic`
 (`no_atomic` otherwise), and a stale ref lock refusing its writes is
 `ref_locked`. A fetch of `line` at depth 1 lands in the kept repository; a
 fetch of its full history in the cache's state area.
@@ -168,6 +171,33 @@ which URLs libgit2 sends through it. `failure::redact_url` and
 engine's libgit2 callbacks over these are `agentfs_core::remote`
 ([core](core.md#remotes)). [Remotes](../remotes.md#credentials-and-transports)
 gives every rule.
+
+## Facts of git it rests on
+
+A home's lease and the mirrors rest on what the `git` program does, each a
+test on the real `git` (`tests/home/facts.rs`; F8 and D7 in `program`'s own tests),
+whose mutation is its own negation:
+
+| | What git does |
+|---|---|
+| F1 | receive-pack checks each command's old value inside its ref transaction (`cannot lock ref ... expected`), even for a push held in `pre-receive` while the ref moves |
+| F2 | With `--atomic`, one failed command fails them all |
+| F3 | A ref pushed at the value the server holds sends no command: no hook and no lock sees it. So every home write moves `line`: an unchanged ref proves nothing |
+| F4 | A lease (`--force-with-lease`) is a force: a leased non-fast-forward lands |
+| F5 | A plain refspec in an `--atomic` push: the client refuses a non-fast-forward and sends nothing; the server compares and swaps from the advertised value |
+| F8 | `http.followRedirects=false` stops a redirect before a request reaches the target; a credential helper scoped to a URL is never asked for another |
+| F10 | A push whose reply the client lost can land later; the same commit sent again at the same lease lands exactly once, in either order |
+| F11 | A commit whose one parent is a `line` value fetched at depth 1 can be pushed, leased, from the shallow repository |
+| F12 | A save sent create-or-forward is forwarded by each later write; sent create-only, it refuses the next write whole |
+| F15 | A ref lock a killed receive-pack left refuses every later write (`File exists`), unlike a lost swap (`but expected`); once removed, the same push lands |
+| D1 | A push held in `pre-receive` loses to one that lands meanwhile |
+| D3 | A repository that fetched a ref fetches only the difference next |
+| D7 | A get-only `credential-store` helper answers its URL, refuses another, and survives a `reject` |
+| E1 | A `pre-receive` hook reads the pushed objects with `git cat-file` while they are in quarantine |
+| E2 | git accepts `core.fsync=objects,reference` |
+| E3 | git's text marks each refusal (`(stale info)`, `(non-fast-forward)`, `(atomic push failed)`, a hook's message, `File exists`, `but expected`); `label_of` names an alarm from it, never a verdict |
+
+The chart's git server's own facts are `agentfs-csi`'s tests: its fsck list lands a tree history's names and refuses `.git` (`tests/server_git.rs`), and its reflog names the login of each update, which a rotation's finish reads (`server_admin`). Not checked: GitHub's and GitLab's `atomic`.
 
 ## What this layer does not do
 

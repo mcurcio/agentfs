@@ -2,11 +2,13 @@
 
 The chart's git server (`server.enabled`, [helm](../helm.md#the-git-server))
 keeps each remote-backed volume of a class with `homeRemote: agentfs-server`
-in a repository of its own, `<install>/<volume>.git`, with a login of its own
-in the Secret `agentfs-home-<pv>` ([csi](../csi.md#15-remote-backed-volumes)).
-This page covers what an operator does by hand: reading what the server
-holds, attaching or removing a kept volume, logins, the certificate, and
-another install.
+in a repository of its own, `<install>/<id>.git`, `<id>` the volume's id,
+with two logins of its own, a writer and a producer, in the Secret
+`agentfs-home-<pv>` ([csi](../csi.md#15-remote-backed-volumes)). A class
+with `serverMirror: "true"` gets the same for each claim's mirror. This page
+covers what an operator does by hand: reading what the server holds,
+attaching or removing a kept volume, logins, saves left under `fenced/` and
+`diverged/`, the disk, the certificate, and another install.
 
 Every server command runs in the server pod's `admin` container:
 
@@ -22,18 +24,20 @@ Do not paste them into a ticket or a log.
 
 ```sh
 admin list local            # every repository of install `local`
-admin list local apps.      # those whose volume starts with `apps.`
 ```
 
-Each line is `<install>/<volume>`, the volume's id, the login's generation,
-and `born` (the repository holds refs) or `unborn`.
+Each line is `<install>/<id>.git`, then `volume=<name>`, `role=home` (a
+volume's home) or `role=plain` (a server mirror), and `logins=` with the
+users the server holds, `<id>-writer.<n>` and `<id>-producer.<n>`. A
+repository whose logins were revoked (its claim deleted) lists none.
 
 ## Attaching a kept volume
 
-Deleting a claim keeps its repository, login file and Secret. A claim made
-again gets a new PV, so a new, empty volume. To give a claim the kept
-history, bind it to a static PV that names the kept volume. Set, for the
-kept volume and the claim to make:
+Deleting a claim keeps its repository and Secret and revokes its logins on
+the server. A claim made again gets a new PV, so a new, empty volume. To
+give a claim the kept history, give the kept Secret's logins back to the
+server, then bind the claim to a static PV that names the kept volume. Set,
+for the kept volume and the claim to make:
 
 ```sh
 PV=pvc-...                 # the old PV's name: its Secret is agentfs-home-$PV
@@ -42,30 +46,60 @@ NS=... CLAIM=...           # the claim to make
 ```
 
 Make sure no claim uses the volume: a volume has one PV
-([csi](../csi.md#15-remote-backed-volumes), "One PV per volume"). Then read
-the repository from the kept Secret's annotation, and the volume's id from
-the server:
+([csi](../csi.md#15-remote-backed-volumes), "One PV per volume"). Read the
+repository from the kept Secret's annotation; the volume's id is its name:
 
 <!-- ci: kept-volume -->
 ```sh
 REPO=$(kubectl -n agentfs-csi get secret "agentfs-home-$PV" \
   -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')
-INSTALL=${REPO%%/*} VOLUME=${REPO#*/} VOLUME=${VOLUME%.git}   # REPO is <install>/<id>.git
-ID=$(admin list "$INSTALL" "$VOLUME" | awk -v r="$REPO" '$1 == r { sub(/^volumeId=/, "", $2); print $2 }')
-echo "$REPO $ID"
+INSTALL=${REPO%%/*} ID=${REPO#*/} ID=${ID%.git}   # REPO is <install>/<id>.git
+NAME=$(admin list "$INSTALL" | awk -v r="$REPO" '$1 == r { sub(/^volume=/, "", $2); print $2 }')
+echo "$REPO $ID $NAME"
 ```
 
-Create the PV under the old PV's name (the Secret's name follows it), with
-the five attributes and the Secret, and the claim bound to it. Its pod lays
+**Give the logins back.** The server keeps only each login's hash, so the
+Secret is the one copy of the passwords, and no CSI call reads it. Send the
+server, with the install login (the Secret `agentfs-git-server-install`), an
+ensure of the repository naming the volume, its id and the Secret's two
+users, each with its password's hash: nginx's `{SSHA}`, SHA-1 of the
+password and an 8-byte salt, then the salt, the salt the first 8 bytes of
+SHA-256 of `agentfs login salt` and the password. From a pod the server's
+NetworkPolicy admits (or a port-forward), with its CA in `ca.crt`:
+
+<!-- ci: give-back -->
+```sh
+secret() { kubectl -n agentfs-csi get secret "$1" -o jsonpath="{.data.$2}" | base64 -d; }
+ssha() { python3 -c 'import base64, hashlib, sys
+p = sys.argv[1].encode(); salt = hashlib.sha256(b"agentfs login salt" + p).digest()[:8]
+print("{SSHA}" + base64.b64encode(hashlib.sha1(p + salt).digest() + salt).decode())' "$1"; }
+S=agentfs-home-$PV
+curl -sS --cacert ca.crt \
+  -u "$(secret agentfs-git-server-install username):$(secret agentfs-git-server-install password)" \
+  -H 'content-type: application/json' --data "{\"install\":\"$INSTALL\",\"path\":\"$REPO\",\
+\"role\":\"home\",\"volume\":\"$NAME\",\"volumeId\":\"$ID\",\"logins\":[\
+{\"user\":\"$(secret "$S" username)\",\"hash\":\"$(ssha "$(secret "$S" password)")\"},\
+{\"user\":\"$(secret "$S" producerUsername)\",\"hash\":\"$(ssha "$(secret "$S" producerPassword)")\"}]}" \
+  https://agentfs-git-server.agentfs-csi.svc:8443/admin/v1/ensure
+```
+
+The server answers 200 and adds each hash it lacks; it refuses one that
+differs from a hash it holds (409, `LoginMismatch`). A lost Secret cannot be
+given back, since no password is kept anywhere else: give the volume new
+logins by rotating them (below), with `rotate begin` for each kind.
+
+**Bind the claim.** Create the PV with the kept volume's handle and
+identity, naming the kept Secret, and the claim bound to it. Its pod lays
 the cache out from the server.
 
 <!-- ci: attach -->
 ```sh
+IDENTITY="{\"version\":1,\"volume\":{\"name\":\"$NAME\",\"id\":\"$ID\"},\"home\":{\"kind\":\"server\",\"install\":\"$INSTALL\",\"path\":\"$REPO\",\"role\":\"home\"},\"serverMirror\":null}"
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: $PV
+  name: $PV-again
 spec:
   capacity: { storage: 1Gi }
   accessModes: [ReadWriteOncePod]
@@ -74,13 +108,10 @@ spec:
   claimRef: { namespace: $NS, name: $CLAIM }
   csi:
     driver: agentfs.mcurcio.github.io
-    volumeHandle: $PV.home-agentfs-server
+    volumeHandle: $ID
     volumeAttributes:
       profile: $PROFILE
-      volume: $VOLUME
-      homeRemote: agentfs-server
-      volumeId: $ID
-      install: $INSTALL
+      identity: '$IDENTITY'
     nodePublishSecretRef: { name: agentfs-home-$PV, namespace: agentfs-csi }
 ---
 apiVersion: v1
@@ -90,68 +121,96 @@ metadata:
   namespace: $NS
 spec:
   storageClassName: ""
-  volumeName: $PV
+  volumeName: $PV-again
   accessModes: [ReadWriteOncePod]
   resources: { requests: { storage: 1Gi } }
 EOF
 ```
 
-A Secret whose username is not `<install>/<volume>` of the PV is refused at
+The identity must be the record's one fixed form, fields in this order
+([configuration](../configuration.md#the-csi-driver-agentfs-csi)). A Secret
+whose `username` is not the writer of the identity's id is refused at
 NodePublish (`FailedPrecondition`, "another volume's Secret").
 
 ## Removing a kept volume
 
 Once its history is no longer wanted, and no PV names it (with `PV`,
-`INSTALL` and `VOLUME` as above):
+`INSTALL` and `ID` as above):
 
 ```sh
 kubectl -n agentfs-csi exec agentfs-git-server-0 -c admin -- \
-  rm -rf "/srv/git/repos/$INSTALL/$VOLUME.git" "/srv/git/logins/$INSTALL/$VOLUME"
+  rm -rf "/srv/git/repos/$INSTALL/$ID.git" \
+    "/srv/git/logins/$INSTALL/$ID.writer" "/srv/git/logins/$INSTALL/$ID.producer"
 kubectl -n agentfs-csi delete secret "agentfs-home-$PV"
 ```
 
 This deletes history: copy the repository elsewhere first if in doubt.
 
-## Re-issuing or rotating a login
+## Rotating a volume's login
 
-**Re-issue** (the Secret `agentfs-home-$PV` holds the volume's logins, and
-the server does not: a deleted claim's, whose logins its DeleteVolume
-revoked). The server keeps only each login's hash, so the Secret is the one
-copy of the passwords, and no CSI call reads it. Give its two logins back
-with the install login: a `POST /admin/v1/ensure` of the repository naming
-the volume and its id, with the Secret's `username` and `producerUsername`
-each paired with its password's hash. The server adds a hash it lacks and
-refuses one that differs from a hash it holds (`LoginMismatch`). A lost
-Secret cannot be re-issued, since no password is kept anywhere else: give the
-volume new logins by rotating them (below).
-
-`write_secret` (re)creates the Secret from a printed login:
-
-<!-- ci: write-secret -->
-```sh
-write_secret() {
-  kubectl -n agentfs-csi delete secret "agentfs-home-$PV" --ignore-not-found
-  kubectl -n agentfs-csi create secret generic "agentfs-home-$PV" \
-    --from-literal=username="$(sed -n 's/^username=//p' /tmp/login)" \
-    --from-literal=password="$(sed -n 's/^password=//p' /tmp/login)"
-  kubectl -n agentfs-csi annotate secret "agentfs-home-$PV" \
-    "agentfs.mcurcio.github.io/repository=$REPO"
-  rm -f /tmp/login
-}
-```
-
-**Rotate** (the login leaked): the old login is refused at once, so rotate
-only while no pod uses the volume. A repository that holds no root yet
-(`unborn` in `admin list`) is refused: its CreateVolume may still be making
-it with the login its Secret holds. Stop its workload and wait for its
-leaving to settle (the old pod is gone), then:
+A rotation adds the next generation of one login, writer or producer, beside
+the older ones, which keep working until it finishes, so a pod that serves
+the volume is never cut off. With `REPO` as above:
 
 <!-- ci: rotate -->
 ```sh
-admin login "$REPO" --rotate >/tmp/login && write_secret
+admin rotate begin --repository "$REPO" --kind writer >/tmp/login
+kubectl -n agentfs-csi patch secret "agentfs-home-$PV" --type merge -p "{\"stringData\":{\
+\"username\":\"$(sed -n 's/^username=//p' /tmp/login)\",\
+\"password\":\"$(sed -n 's/^password=//p' /tmp/login)\"}}"
+rm -f /tmp/login
 ```
 
-Start the workload again: NodePublish reads the new Secret.
+For the producer's login use `--kind producer` and the Secret's keys
+`producerUsername` and `producerPassword`, and give the new login to the
+producer. A writer's new login reaches a pod only at its next NodePublish:
+restart the volume's workload (a planned move, as for any restart). Then
+finish:
+
+```sh
+admin rotate finish --repository "$REPO" --kind writer
+```
+
+It prints the users it removed and the one it kept. On a home it removes the
+older writer logins only once the home needs none of them: the line is
+released, or its last move was made by the new generation (the server's
+reflog names the login of each update), and no `fenced/*` save is left
+(below). Until then it removes nothing and exits 75: run it again once the
+restarted pod serves. A producer's older logins are removed at once, as are
+a server mirror's.
+
+## Resolving saves
+
+A volume's prefix on its home may hold saves: `fenced/<hold>/*`, what a pod
+recorded after another pod took the line (a forced move), and
+`diverged/<ref>/<found>`, a value another writer's change kept off a ref.
+Read and recover them with [divergence.md](divergence.md#a-dead-nodes-tail).
+Once one is recovered or not wanted, delete it:
+
+```sh
+admin resolve --repository "$REPO" --ref "refs/agentfs/$NAME/v0/fenced/<hold>/root"
+```
+
+It prints the ref's value and records who resolved it and when in the
+repository's config. Only a `fenced/` or `diverged/` ref under the volume's
+prefix is resolved; any other is refused.
+
+## The server's disk
+
+`AgentfsGitServerDiskLow` fires when the server's claim
+(`repos-agentfs-git-server-0`) has had under a tenth of its space free for
+10 minutes. A volume's writer has no bound on a push, so a workload that
+writes much fills it; while it is full, every server-homed write fails and
+every planned move of its volumes waits
+([stuck-pushes](stuck-pushes.md#homes)). Find the largest repositories:
+
+```sh
+kubectl -n agentfs-csi exec agentfs-git-server-0 -c admin -- du -s /srv/git/repos/local/* | sort -n | tail
+```
+
+Grow the claim where its StorageClass allows expansion, or remove kept
+volumes no longer wanted (above). A producer's push is bounded by
+`server.producerMaxBytes`.
 
 ## Rotating the certificate
 

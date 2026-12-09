@@ -281,7 +281,10 @@ unready, and the old node's tail then lands only as saves under
 `fenced/<its pod uid>/`, recovered by hand
 ([divergence](runbooks/divergence.md#a-dead-nodes-tail)).
 kube-controller-manager's `--disable-force-detach-on-timeout` keeps the
-order then too. A move loses what history never holds: the
+order then too. Only the pod that holds the volume's `line` moves its
+history on the home: every write moves `line`, leased at the value its
+writer last landed, so a pod whose line another took lands nothing there
+but saves under `fenced/` ([remotes](remotes.md#homes)). A move loses what history never holds: the
 untracked area, file times and inode numbers. A node's death loses what the
 home did not hold yet ([csi](csi.md#15-remote-backed-volumes)).
 

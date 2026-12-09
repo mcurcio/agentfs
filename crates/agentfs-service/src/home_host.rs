@@ -1,6 +1,5 @@
 //! The host of one remote-backed volume's cache on one node
-//! (docs/target-architecture/future/remote-backed-rework.md, "The phase of one
-//! cache on one node"): the phase record kept through the cache's
+//! (docs/csi.md): the phase record kept through the cache's
 //! `PhaseStore`, each event fed to the Volume domain's `phase::step`, and the
 //! effects it answers carried out in order: the home's reads and writes by
 //! Rule L (`agentfs_replication::HomeLease` over the transport's

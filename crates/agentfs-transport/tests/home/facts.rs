@@ -1,6 +1,5 @@
 //! The facts of git a home's lease rests on, each checked on the real
-//! `git` program (docs/target-architecture/future/remote-backed-rework.md,
-//! "Facts the design rests on"). Each test's mutation is its own negation:
+//! `git` program (docs/library/transport.md). Each test's mutation is its own negation:
 //! asserting the opposite turns it red. D7 is `program::tests`', where the
 //! program's own credential helper is in reach.
 

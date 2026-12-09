@@ -603,9 +603,9 @@ not judged: it writes a commit's files whole on a stopped volume.
 A remote-backed volume's history lives on a git remote, its *home*, and a node holds only a cache of it. Its one
 lock is the ref `line` under the volume's prefix on the home: one commit naming the pod that holds the volume (its
 *hold*), the value it replaced, and the tips it carries. A *take* moves `line` to a new hold; a *stage* sends new
-tips; a *release* frees the line at a planned stop. The design is
-[the remote-backed rework](future/remote-backed-rework.md), which the owner approved with its slice plan on
-2026-12-09 ("Approved", `OWNER-GUIDANCE.md`); the model of it is `crates/agentfs-model/src/home.rs`, on the real
+tips; a *release* frees the line at a planned stop. What is built is in [remotes](../remotes.md#homes) and
+[csi](../csi.md#15-remote-backed-volumes); the owner approved its design and slice plan on 2026-12-09 ("Approved",
+`OWNER-GUIDANCE.md`); the model of it is `crates/agentfs-model/src/home.rs`, on the real
 `git` program, its tests `crates/agentfs-model/tests/home.rs`.
 
 - **H1** · owner · R1 of the rework: a planned move (a drain) waits until the home holds everything. A cache answers

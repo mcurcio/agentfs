@@ -65,7 +65,7 @@ Smaller slices, one page each:
 | The integrator's checkpoint and the patch queue's notices | [Checkpoints and patch notices](future/integrator-hooks.md) |
 | Recording, committing and pushing with no mount | [Recording without a mount](future/recording-without-a-mount.md) |
 | A state area on NFS | [State on NFS](future/state-on-nfs.md) |
-| Remote-backed volumes reworked around one lease: rule L, the phase record, one transport, the chart's git server as a full remote, the identity record, and the slices with their frozen pages | [Remote-backed rework](future/remote-backed-rework.md) |
+| The remote-backed rework's last slice: the home model's traces replayed on the service, through a front that holds each push and its reply | [Remote-backed rework](future/remote-backed-rework.md) |
 
 ## How to read a page
 

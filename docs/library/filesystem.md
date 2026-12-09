@@ -821,7 +821,12 @@ host takes the home's `line` for it, lays the cache out, runs the patch
 queue and opens the views, answering `unavailable` until it serves.
 `unpublish` closes the views and releases the line once every record is
 built and no fork is live, answering `aborted` until the cache has settled;
-then the cache is removed and the host exits 0. `open`, `reconcile` and the
+then the cache is kept, its record `settled`, and the host exits 0. A later
+host's `publish` reopens a kept cache while the home's line is the one it
+settled at, else lays it out over its kept history. `agentfs evict --cache
+ROOT --volume-id UUID` removes a settled cache, its record last (exit 75
+while a host holds it; refused for a cache not settled); the node plugin runs
+it once no PV names the volume. `open`, `reconcile` and the
 fork requests wait until the cache serves, then are answered in arrival
 order. End of input or a signal leaves the record and the line for the next
 host: exit 3 while the node holds a cache, 0 when it holds none. Only

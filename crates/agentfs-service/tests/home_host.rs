@@ -5,7 +5,7 @@
 //! keeps the cache, settled, on its node (a later Publish reopens it or
 //! fetches only the difference), an eviction removes it, and the home's
 //! line, read with `git`, is the judge of what landed
-//! (docs/target-architecture/future/remote-backed-rework.md, "Rule L").
+//! (docs/remotes.md).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};

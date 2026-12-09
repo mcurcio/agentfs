@@ -874,7 +874,7 @@ consumer's `main` is its composition root and mints.
   patch queue's settings (`OperatorSettings::patches`) and what they carry
   (`built_refs::BuiltRefs`); the service's mirrors push
   ([service](service.md#mirrors)), and the transport fetches the inbox
-  (`GitRemote::fetch_inbox`, [transport](transport.md#the-inbox-fetch)).
+  (`GitProgram::fetch_inbox`, [transport](transport.md#the-inbox-fetch)).
 - It does not share the recording engine's state format, and neither engine
   depends on the other.
 - Its public types may change between versions; the Rust API is not

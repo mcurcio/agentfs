@@ -1,7 +1,6 @@
 //! The two `pre-receive` hooks a volume's repository runs, each judging a
 //! whole push before git keeps it (docs/patches.md, "Serving the queue over
-//! git"; docs/target-architecture/future/remote-backed-rework.md, "The
-//! chart's git server as a full remote"). The judges are the domains'
+//! git"; docs/csi.md). The judges are the domains'
 //! (`agentfs_replication::admit`, `agentfs_patches::admit`); this module
 //! reads what they judge: the hook's input (`ProposedUpdate`), the pushed
 //! objects in quarantine with `git cat-file` (fact E1), the repository's

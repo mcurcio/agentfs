@@ -1,6 +1,5 @@
 //! One remote-backed volume's cache on a node, on disk
-//! (docs/target-architecture/future/remote-backed-rework.md, "The cache on the
-//! node and the plugin"): `<root>/locks/<id>`, the lock one host or one
+//! (docs/csi.md): `<root>/locks/<id>`, the lock one host or one
 //! eviction holds, never removed; `<root>/caches/<id>/`, holding
 //! `phase.json`, a lay-out's fetches `fetch.git` (until the state area
 //! exists), the state area `state/` and each home's kept repository

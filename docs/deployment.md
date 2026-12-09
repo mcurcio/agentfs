@@ -780,7 +780,7 @@ liveness probe then restarts it onto the new mount.
 
 ### How it is tested
 
-Upstream Hermes is tested in four configurations, with the checks of
+Upstream Hermes is tested in five configurations, with the checks of
 [`ci/hermes/lib.sh`](../ci/hermes/lib.sh). The `docker` workflow runs
 this setup under Docker Compose: [`ci/e2e-hermes.sh`](../ci/e2e-hermes.sh) with
 [`ci/hermes/compose.yaml`](../ci/hermes/compose.yaml) over the compose
@@ -846,6 +846,21 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   passes `integrity_check`; scaled back up, a new host serves the volume,
   where Hermes reads what it had and records a new skill. The claim is `ReadWriteOncePod` with `strategy:
   Recreate`: one pod per claim.
+- **csi-home**: Hermes on a remote-backed claim whose home is the CSI
+  chart's git server ([csi.md](csi.md#15-remote-backed-volumes)), on two
+  workers, with a chat loop writing Hermes' session store the whole time.
+  A drain of its node while the home is down: NodeUnpublish answers
+  `ABORTED` until the home is back and the release lands, and the pod on
+  the other worker lays out at the last point, where `state.db` passes
+  `integrity_check` and holds every turn answered before the drain. A
+  restart of that node's plugin, which interrupts the node's mounts as any
+  plugin restart does ([csi.md](csi.md#8-recovery)): the line stays held by
+  the pod, and the new plugin sends no publish and no unpublish. A forced
+  detach (the worker stopped and tainted `out-of-service`): the pod starts
+  on the first worker, which takes the line and saves the old hold's value
+  under `fenced/`; the stopped worker, started again, saves its tail under
+  `fenced/` and removes its cache, and its host's
+  `agentfs.home.fenced_saves` is above zero.
 
 Not tested: a profile's files, a profile's databases, a real model, tool
 containers given only part of the volume, docker-in-docker without the

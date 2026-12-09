@@ -1,5 +1,4 @@
-//! A claim's identity record (docs/target-architecture/future/remote-backed-rework.md,
-//! "The identity record"): the one volume-context key, `identity`, that
+//! A claim's identity record (docs/configuration.md, the CSI driver): the one volume-context key, `identity`, that
 //! CreateVolume (or an operator's static PV) writes and every node call
 //! reads back through one parser, [`parse`]. The CSI handle is the volume id
 //! for every volume, node-homed or remote-backed. Also the names the chart's

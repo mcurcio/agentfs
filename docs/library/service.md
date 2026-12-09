@@ -216,16 +216,13 @@ first have to make the fork's create and its Apply one journal step.
 
 `stage` starts one mirror per remote the operator settings mirror
 (`OperatorSettings::remotes()`, [the engine](engine.md#operator-settings)),
-each on its own thread, `tree-mirror-<remote>`, with a `GitRemote`
-([transport](transport.md)) bound to the volume's `history.git` and the
-scratch directory `<state>/replication/`. Zero remotes start none. Each
+each on its own thread, `tree-mirror-<remote>`, with a `GitProgram`
+([transport](transport.md)) bound to the volume's `history.git` and its kept
+repository `<state>/replication/<remote>.git`. Zero remotes start none. Each
 thread only waits as its Replication `Mirror` asks and offers it what is
 built, read from History's built pointers
 (`agentfs_engine::built_refs::BuiltRefs`), never the store's refs; every
-decision is the domain's ([domains](domains.md#replication)). Before its
-first offer the thread removes the ref locks a killed push left under the
-volume's prefix on a local remote (`GitRemote::clear_stale_locks`), a
-`tree RefLockRemoved` line each. Mirrors read
+decision is the domain's ([domains](domains.md#replication)). Mirrors read
 only built values, so a remote never delays a save. When an attempt's
 result changes what an operator sees, the thread prints a `tree Push...`
 line ([remotes](../remotes.md#the-log-lines)).
@@ -280,7 +277,7 @@ the `PublishCap` and steps the phase: the line taken, the cache laid out
 from the landed take, the domains staged, the patch queue run and the views
 opened, each in turn. `unpublish()` steps the stop: the views closed, the
 release written once every record is built and no fork is live, then the
-cache removed. Each answers at once with the cache's phase and its CSI
+cache kept, settled (removed only once fenced and saved, or by `evict`). Each answers at once with the cache's phase and its CSI
 answer (`PhaseAnswer`), and returns the caller's work (`HostWork`:
 `RunPatches`, `OpenViews`, `CloseViews`). The home's reads and writes run
 on the host's worker thread; their results, and the host's own wakes (a new

@@ -1,6 +1,5 @@
 //! The phase of one remote-backed volume's cache on one node
-//! (docs/target-architecture/future/remote-backed-rework.md, "The phase of one
-//! cache on one node"): the phase record beside the cache, the one port it is
+//! (docs/csi.md): the phase record beside the cache, the one port it is
 //! kept through ([`PhaseStore`]), the answer a host gives the CSI plugin, and
 //! the summaries of what a write to the home did that the Volume domain's
 //! transition function reads. Only the host holding the cache's lock writes

@@ -174,7 +174,8 @@ home). To bind the old volume to a claim again, write a static PV for it.
 This procedure is not tested on kind.
 
 1. Find the prefix on the home. The class's default `volumeName` is
-   `<namespace>.<claim>.<pv>`:
+   `<namespace>.<claim>.<pv>` (on the chart's git server, follow
+   [home-server.md](home-server.md#attaching-a-kept-volume) instead):
 
    ```sh
    git ls-remote "$HOME_URL" 'refs/agentfs/<namespace>.<claim>.*/v0/root'
@@ -190,7 +191,7 @@ This procedure is not tested on kind.
    ```
 
 3. Make sure no node serves it (`kubectl get volumeattachment` names no
-   `<pv>.home-<remote>`), then create the PV, bound to the new claim, and
+   handle `<id>`), then create the PV, bound to the new claim, and
    the claim, which names the PV:
 
    ```yaml
@@ -213,12 +214,10 @@ This procedure is not tested on kind.
                  values: ["true"]
      csi:
        driver: agentfs.mcurcio.github.io
-       volumeHandle: <pv>.home-<remote>
+       volumeHandle: <the id from step 2>
        volumeAttributes:
          profile: <the class's profile>
-         volumeName: <namespace>.<claim>.<pv>
-         homeRemote: <remote>
-         volumeId: <the id from step 2>
+         identity: '{"version":1,"volume":{"name":"<namespace>.<claim>.<pv>","id":"<the id from step 2>"},"home":{"kind":"remote","remote":"<remote>"},"serverMirror":null}'
    ---
    apiVersion: v1
    kind: PersistentVolumeClaim
@@ -230,8 +229,9 @@ This procedure is not tested on kind.
      resources: { requests: { storage: 1Gi } }
    ```
 
-   The handle must be `<pv>.home-<remote>`, as every node knows a
-   remote-backed volume from it ([csi](../csi.md#15-remote-backed-volumes)).
+   The handle must be the identity's id, and the identity the record's one
+   fixed form, fields in this order
+   ([configuration](../configuration.md#the-csi-driver-agentfs-csi)).
    The first pod takes the line and lays the volume out with its whole
    history. Deleting this claim again removes nothing from the home.
 

@@ -100,8 +100,10 @@ the running pods without a restart (csi.md §4).
 
 ### The git server
 
-`server.enabled=true` runs the chart's minimal git server, the home of the
-remote-backed volumes whose class says `homeRemote: agentfs-server`
+`server.enabled=true` runs the chart's minimal git server, a full remote:
+the home of the remote-backed volumes whose class says `homeRemote:
+agentfs-server`, a mirror of each claim of a class with `serverMirror:
+"true"`, and the patch inbox of the volumes it homes
 ([csi](csi.md#15-remote-backed-volumes)). It is an optional part of the one
 chart, and off by default.
 
@@ -109,21 +111,30 @@ chart, and off by default.
   containers, all with a read-only root filesystem:
   - `setup`, an init container of the agentfs image (`agentfs-csi
     server-setup`), the only one holding the pod's Kubernetes token. It makes
-    the admin key once, the default certificate when no other is given, and
-    publishes the server's CA in the ConfigMap `agentfs-git-server-ca` and the
-    install login in the Secret `agentfs-git-server-install`.
+    the install's random login once (the server keeps only its hash), the
+    default certificate when no other is given, removes every ref lock a
+    push the last pod's stop cut short left in a repository, and publishes
+    the server's CA in the ConfigMap `agentfs-git-server-ca` and the install
+    login in the Secret `agentfs-git-server-install`.
   - `git-server`, the image `ghcr.io/mcurcio/agentfs-git-server`
     ([`examples/docker/git-server`](../examples/docker/git-server), mode
     `serve-homes`): nginx on HTTPS port 8443 and `git http-backend`, as uid 33.
-    Each repository `/git/<install>/<volume>.git` takes only its own login.
-    Its system git config sets `core.fsync committed` and
-    `core.sharedRepository group`, and its update hook takes only the
-    volume's own prefix, `refs/agentfs/<volume>/v0/`, refuses `inbox/*` and
-    every deletion, and moves every ref but `line` and `holder` only
-    forward.
+    Each repository has two locations: `/git/<install>/<id>.git` takes only
+    the volume's writer logins, with no bound on a push, and
+    `/inbox/<install>/<id>.git` only its producer logins, each push bounded
+    by `server.producerMaxBytes` (64 MiB by default). Its system git config
+    sets `core.fsync committed`, `core.sharedRepository group` and
+    `core.logAllRefUpdates always` (the reflog names the login of each
+    update), checks every pushed object with fsck (every message id ignored
+    but `hasDotgit`), and runs one `pre-receive` hook, `agentfs server-hook
+    pre-receive`, which judges each push whole by its login and the
+    repository's role and refuses every deletion ([csi](csi.md#10-security)).
+    The image takes the `agentfs` binary from the agentfs image named by
+    its build argument `AGENTFS_IMAGE`.
   - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
-    65532: it creates repositories and hands out their logins, on a unix
-    socket that nginx serves at `/admin/v1/ensure` to the install login.
+    65532: it creates repositories and holds their logins' hashes, on a unix
+    socket that nginx serves at `/admin/v1/ensure` and `/admin/v1/revoke` to
+    the install login.
   The Service serves it at
   `https://agentfs-git-server.<namespace>.svc:<server.service.port>` (port
   8443 by default). It does not answer plain HTTP.
@@ -134,7 +145,9 @@ chart, and off by default.
   drain of its node must reschedule it, and every volume's drain waits until
   it serves again ([csi](csi.md#15-remote-backed-volumes)). The claim template
   is fixed at install, since a StatefulSet's cannot change, and `helm
-  uninstall` keeps the claim, its repositories, logins and admin key.
+  uninstall` keeps the claim, its repositories and logins.
+  `AgentfsGitServerDiskLow` warns when its free space stays under a tenth
+  ([runbook](runbooks/home-server.md#the-servers-disk)).
 - **TLS**, from one of three sources:
   - the default: `setup` makes a CA, signs the server's certificate for the
     Service's names and `server.tls.extraNames`, and drops the CA's key. It
@@ -150,10 +163,13 @@ chart, and off by default.
 - **Logins, made at run time.** Nothing is made by Helm's `lookup`, so `helm
   template` and GitOps render the same objects every time. The install's
   name, `server.install` (default `local`), is in every name on the server.
-  The install login may only create repositories of its install and take the
-  login of one that holds no root yet. Each volume's login reaches its one
-  repository and lives in the Secret `agentfs-home-<pv>`, written by the
-  node plugin at CreateVolume ([csi](csi.md#15-remote-backed-volumes)). An
+  The install login may only ensure repositories of its install with the
+  hashes of new logins, and revoke their logins; it never reads a login.
+  Each volume's logins, a writer and a producer, random, reach its one
+  repository and live in the Secret `agentfs-home-<pv>`, written by the
+  node plugin at CreateVolume ([csi](csi.md#15-remote-backed-volumes)); the
+  server holds only their hashes. Logins are rotated by generation
+  ([runbook](runbooks/home-server.md#rotating-a-volumes-login)). An
   admission policy lets the node plugin create only Secrets of that name,
   and the server only its two objects.
 - **Network.** `server.networkPolicy.enabled` (on by default) adds a
@@ -172,11 +188,11 @@ chart, and off by default.
 Node plugins already running when `homeServer` is first set reach the server
 only after their pod is deleted (`OnDelete`, above).
 
-What it does not do: there is one replica and no fencing. If its node is lost
-and its claim is on that node's disk, every volume homed on it stops until the
-node returns. It has no login for patch producers: a
-volume homed on it takes patches from another remote. Pull requests and the
-like come from adding another remote, such as GitHub, to the profile.
+What it does not do: there is one replica. If its node is lost and its claim
+is on that node's disk, every volume homed on it stops until the node
+returns. It bounds no writer's push, so a workload can fill its disk. Pull
+requests and the like come from adding another remote, such as GitHub, to
+the profile.
 
 ## 3. Values
 

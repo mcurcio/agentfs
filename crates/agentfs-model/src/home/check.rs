@@ -1,6 +1,5 @@
 //! The home protocol's invariants, read from the home's refs and each node's
-//! phase record after every step (docs/target-architecture/future/remote-backed-rework.md,
-//! "Invariants and who enforces each"), and its liveness under a fair
+//! phase record after every step (docs/remotes.md), and its liveness under a fair
 //! schedule ([`HomeWorld::finish`]).
 //!
 //! Each violation prints as `home_<invariant>: <what was found>`, the name

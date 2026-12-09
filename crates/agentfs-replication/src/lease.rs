@@ -1,5 +1,5 @@
 //! Rule L on a remote-backed volume's home, one plain method per question
-//! (docs/target-architecture/future/remote-backed-rework.md, "Rule L"): every
+//! (docs/remotes.md): every
 //! write moves `line`, leased at the value this writer last landed, in one
 //! atomic push with every tip it changes, each sent plain. One pending at a
 //! time: a send takes only a [`Recorded`] pending, durable before it goes,

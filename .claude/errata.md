@@ -3445,3 +3445,13 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
 - **For the page's owner:** §5 (or S8's contract points) should say so. `docs/configuration.md` (`--home`,
   `homeRemote`) says a settled cache "is kept on the node", which this case now qualifies. That file was outside
   this slice's scope and was not edited.
+
+## 2026-12-09, D4 docs step: S11's plugin-restart step and the built restart disagree
+
+- **The spec:** S11's frozen page, step 2: "A plugin restart on the serving node: Hermes keeps writing".
+- **What is built:** a node plugin's restart ends its hosts with views open (exit 3), leaving each view's mount
+  stale until the new plugin's host replays it (`docs/csi.md`, "Recovery", "The node plugin restarts"): the pod's
+  mounts answer `ENOTCONN` meanwhile and open files on them fail. A serving remote-backed cache serves its views
+  again at once, whatever its home, but the gap is there.
+- **Docs:** describe the built behaviour (`docs/deployment.md`, csi-home; `docs/csi.md`). Whether Hermes must keep
+  writing through a plugin restart is the owner's call; the design page's S11 text went with S11's landing.

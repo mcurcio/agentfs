@@ -1,5 +1,5 @@
 //! The ports a remote-backed volume reaches its home through
-//! (docs/target-architecture/future/remote-backed-rework.md, "One transport"):
+//! (docs/library/transport.md):
 //! [`Remote`], the network, and [`LineObjects`], the kept repository the
 //! line commits are written in and read from. A tree volume's mirrors reach
 //! every other remote through the same two. `agentfs-transport`'s

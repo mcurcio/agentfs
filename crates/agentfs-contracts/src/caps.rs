@@ -126,7 +126,7 @@ impl ClientCap {
 }
 
 /// A host's right to turn the plugin's Publish requests into take grants
-/// (docs/target-architecture/future/remote-backed-rework.md, "Rule L"):
+/// (docs/remotes.md):
 /// minted once by the host's composition root, beside its launcher's, and
 /// handed to the one host of a remote-backed volume's cache, which mints a
 /// [`TakeGrant::attached`] on each Publish it receives. Neither `Clone` nor
@@ -148,7 +148,7 @@ impl PublishCap {
 }
 
 /// The right to take a remote-backed volume's line
-/// (docs/target-architecture/future/remote-backed-rework.md, "Rule L"). Minted
+/// (docs/remotes.md). Minted
 /// only from an event: the host mints one on the plugin's Publish message
 /// (with its [`PublishCap`]), and an operator's command mints one naming the
 /// hold it takes from. Never serialised, so it is never read back from disk

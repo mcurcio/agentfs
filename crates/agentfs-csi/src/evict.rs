@@ -1,5 +1,4 @@
-//! The node plugin's eviction watch (docs/target-architecture/future/remote-backed-rework.md,
-//! "The cache on the node and the plugin"): a remote-backed volume's cache is
+//! The node plugin's eviction watch (docs/csi.md): a remote-backed volume's cache is
 //! kept on a node after it settles, so a pod that comes back lays out only
 //! the difference; it is evicted once the volume's PersistentVolume is gone.
 //! The watch lists this driver's PersistentVolumes, then watches them from

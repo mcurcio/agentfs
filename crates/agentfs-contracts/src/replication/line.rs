@@ -1,5 +1,4 @@
-//! A home's `line` as a commit (docs/target-architecture/future/remote-backed-rework.md,
-//! "Rule L"): the lock every write to a home moves, leased, and the snapshot
+//! A home's `line` as a commit (docs/remotes.md): the lock every write to a home moves, leased, and the snapshot
 //! of the volume's tips. One commit with the empty tree, its fields in
 //! trailers; its parents are the tips' commits, but a take's one parent is
 //! the value it replaced, so a take can be built from a line fetched at

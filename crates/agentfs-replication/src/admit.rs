@@ -1,6 +1,5 @@
 //! What a writer's push may change on the chart's git server
-//! (docs/target-architecture/future/remote-backed-rework.md, "The chart's git
-//! server as a full remote"): the judge `agentfs server-hook pre-receive`
+//! (docs/csi.md): the judge `agentfs server-hook pre-receive`
 //! runs over a whole push, before git keeps anything, by the repository's
 //! role. A home ([`home`]) takes Rule L: every changed tip is the new line's,
 //! `line` moves only to a commit whose `previous` is its old value, and

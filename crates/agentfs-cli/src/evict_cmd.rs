@@ -1,7 +1,6 @@
 //! `agentfs evict --cache ROOT --volume-id UUID`: a settled cache of a
 //! remote-backed volume removed from this node, its phase record last
-//! (docs/target-architecture/future/remote-backed-rework.md, "The cache on the
-//! node and the plugin"). The node plugin runs it once the volume's
+//! (docs/csi.md). The node plugin runs it once the volume's
 //! PersistentVolume is gone. A composition root of its own: it takes the
 //! cache's lock (exit 75 while a host holds it) and calls
 //! `agentfs_service::evict`; a cache that is not settled is refused (exit 1,

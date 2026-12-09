@@ -1,6 +1,5 @@
 //! The phase machine of one remote-backed volume's cache on one node, pure
-//! (docs/target-architecture/future/remote-backed-rework.md, "The phase of one
-//! cache on one node"): [`step`] takes the phase the record holds and one
+//! (docs/csi.md): [`step`] takes the phase the record holds and one
 //! event, and answers the next phase, the effects the host carries out in
 //! order, and the answer the plugin gets. The host feeds each effect's
 //! result back as an event, so this crate never depends on Replication:

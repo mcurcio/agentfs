@@ -1,6 +1,5 @@
 //! The inbox's one judge (docs/patches.md, "Serving the queue over git";
-//! docs/target-architecture/future/remote-backed-rework.md, "The chart's git
-//! server as a full remote"): whether a producer's push may add or replace
+//! docs/csi.md): whether a producer's push may add or replace
 //! patches in a volume's inbox, judged whole before git keeps anything. Both
 //! `agentfs serve-git`'s `pre-receive` and the chart's git server's
 //! (`agentfs server-hook pre-receive`, for a producer login) run it; each

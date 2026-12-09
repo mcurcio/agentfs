@@ -190,8 +190,8 @@ changes:
 | Seen | What it means | Do |
 |---|---|---|
 | `warning: remote <name> is left out: <key> = "<value>": <why>` at boot | The section cannot be pushed to (a relative credential path, a bad `agentfsRootBranch`, `agentfsForkRemote = true`, an `agentfsPush` other than `branch`, a proxy with a user or password, an `https://` or SOCKS proxy, a password or token in the URL, a URL or key the transport refuses); its `url` is logged `not built: ... (push)` | Fix `<key>` in the operator settings; it takes effect at the next start |
-| `tree PushFailed: <remote>: <kind>: <message>; retry in <delay>` | No result; retried at 1, 2, 4, 8, then every 15 minutes, a success resetting it | By kind, as in [Diagnose by kind](#diagnose-by-kind): `unreachable`, `auth`, `untrusted_host` and `refused` read the same. `local` is this side: the volume's `history.git` unreadable, or a pack the repack removed under a long push (retried with a fresh handle). `non_fast_forward` here means a ref other than a save moved on the remote between an attempt's pushes: it clears at the next attempt (a save that itself diverged is a `tree PushDiverged` line, left as it is). Credential and key files are re-read at the next attempt; a changed URL or key needs a restart |
-| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused one ref: a hook, a protected branch, a forge rule; on a path or `file://` remote, `failed to lock file`: a ref lock a killed push left | The message says why; a lock is handled as under **At a stop** below. A host that refuses every ref outside `refs/heads/` refuses each `refs/agentfs/<volume>/v0/...` ref, so the remote is never settled while the published branch updates: allow `refs/agentfs/*` there (a rule or a hook), or use another host. No forge is tested |
+| `tree PushFailed: <remote>: <label>: <message>; retry in <delay>` | No result; retried at 1, 2, 4, 8, then every 15 minutes, a success resetting it | By label, as in [Diagnose by kind](#diagnose-by-kind): `unreachable`, `auth` and `untrusted_host` read the same; `redirected` is a remote that answered with a redirect, never followed: set the URL to where it points. `local` is this side: the volume's `history.git` or the remote's kept repository unreadable. `non_fast_forward` here means another writer moved a ref between the attempt's listing and its push: it clears at the next attempt (a save that itself diverged is a `tree PushDiverged` line, left as it is). Credential and key files are re-read at the next attempt; a changed URL or key needs a restart |
+| `tree PushRefused: <remote>: <ref>: <message>` | The remote refused one ref: a hook, a protected branch, a forge rule; `File exists` (`ref_locked`): a ref lock a receive-pack killed inside its update left | The message says why; a lock is handled as under **A stale ref lock** below. A host that refuses every ref outside `refs/heads/` refuses each `refs/agentfs/<volume>/v0/...` ref, so the remote is never settled while the published branch updates: allow `refs/agentfs/*` there (a rule or a hook), or use another host. No forge is tested |
 | `tree PushDiverged`, `tree PushHeldBy` | Another writer, or another volume, holds one of the volume's refs | [divergence.md](divergence.md#tree-volumes) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again | Nothing |
 
@@ -210,39 +210,28 @@ an attempt is due; it catches up at the next attempt.
 **At a stop**, `agentfs mount` and `agentfs host` print one `final push:
 <remote>: <outcome>` line per remote ([remotes](../remotes.md#at-a-tree-volumes-stop)).
 Records a failed or abandoned final push missed go out at the next start.
-A push to a path or `file://` remote still updating it 10 s after
-`--push-grace` is abandoned with `final push: <remote>: still updating the
-local remote 10s after the push grace's end; abandoned, and a ref lock may
-remain in the remote`, and a kill inside such an update leaves a lock with
-no line at all. Every later push of that ref is then refused:
+A push to a path or `file://` remote runs to its end even at a stop (`final
+push: <remote>: still updating the local remote 10s after the push grace's
+end; left to run to its end` when it outlasts the grace), so agentfs leaves
+no ref lock there.
 
-```
-tree PushRefused: <remote>: <ref>: failed to lock file '<remote>/<ref>.lock' for writing
-final push: <remote>: pushed, with refs diverged or refused
-```
-
-A refused ref is not retried on the schedule: the next attempt comes when
-the root or a collision ref moves, and is refused again while the lock
-stays.
-
-- **A lock under the volume's own prefix** (`refs/agentfs/<volume>/v0/` or
-  `refs/notes/agentfs/<volume>/v0/`) is removed when the volume next starts,
-  before its first push, with a line `tree RefLockRemoved: <remote>:
-  <lock>: left by a push that was killed; removed`
-  ([remotes](../remotes.md#when-a-tree-volume-pushes)). Restart the volume
-  (`agentfs mount` or `agentfs host`; a pod restart). A `tree
-  RefLockNotRemoved` line instead says why it could not be: fix that (the
-  remote's permissions) and restart, or remove it as below.
-- **A lock other writers share**, on the published branch
-  (`refs/heads/<agentfsRootBranch>`) or `packed-refs.lock`, stays. Make sure
-  nothing else writes the remote (no other volume's host or mount pushing to
-  it at that moment), then remove the lock the error names; the next
-  attempt goes through:
+**A stale ref lock.** A receive-pack killed inside its ref update (a power
+cut, `kill -9` of the whole process group, a server's crash) leaves
+`<ref>.lock` in the remote's repository, and git refuses every later push
+of that ref (`File exists`). agentfs removes none: only the remote's owner
+knows that no push runs. A refused ref is not retried on the schedule: the
+next attempt comes when the root or a collision ref moves, and is refused
+again while the lock stays. Make sure nothing writes the remote at that
+moment (no volume's host or mount pushing to it), then remove the lock the
+error names; the next attempt goes through:
 
 ```sh
-find <remote>/refs/heads -name '*.lock'; ls <remote>/packed-refs.lock
+find <remote>/refs -name '*.lock'; ls <remote>/packed-refs.lock
 rm <the lock the error names>
 ```
+
+The chart's git server removes every ref lock at its start, before it
+serves ([helm](../helm.md#the-git-server)): restart its pod instead.
 
 ## Homes
 
@@ -307,7 +296,7 @@ cat /var/lib/agentfs-csi/node/caches/<id>/phase.json   # "kind": "leaving"
 `leaving` is a planned stop that has not released the line yet. While the
 record says so, every NodeUnpublish answers `ABORTED`, and the volume's host
 writes to the home, with no deadline, until the release lands; then the
-cache is removed (`tree CacheRemoved`), the host exits 0, and the next
+cache settles and is kept on the node (`tree CacheKept`), the host exits 0, and the next
 NodeUnpublish answers OK (`volume <handle> left this node: ...`). A host
 that stops short is started again on the plugin's backoff, and a restarted
 plugin starts a host for every cache whose record is not `settled`. Until
@@ -354,7 +343,9 @@ cache.
 1. Make sure no push to the home runs: no host of the volume on any node
    is mid-write (its node plugin's log shows no `tree HomeLanded` for a
    minute), and no operator push runs.
-2. Remove the lock the line names, on the home's machine:
+2. Remove the lock the line names, on the home's machine (on the chart's
+   git server, restart its pod instead: its setup removes every ref lock
+   before it serves):
 
    ```sh
    ls "$HOME_REPO"/refs/agentfs/<volume>/v0/*.lock
