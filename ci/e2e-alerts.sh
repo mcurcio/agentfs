@@ -12,7 +12,10 @@
 #   failures are only logged);
 # - a remote-backed volume's host whose home refuses its release exports
 #   agentfs_home_unsettled_age_seconds, labelled with its home, above zero
-#   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test).
+#   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test);
+#   once the home takes the release, the cache is kept, settled, until
+#   `agentfs evict` (the node plugin's, once no PersistentVolume names the
+#   volume) removes it.
 #
 # Needs PROMETHEUS (the prometheus binary, ci/install-prometheus.sh), curl,
 # jq, python3, git, /dev/fuse and fusermount3. Runs as any user: the mount
@@ -145,7 +148,7 @@ while True:
     time.sleep(0.2)
 open(sys.argv[2], "w").close()  # the home refuses from here
 # The kubelet's NodeUnpublish, asked again until it is answered `ok`, or
-# the host ends once its cache is removed.
+# the host ends once its cache is settled.
 while True:
     reply = ask({"op": "unpublish"})
     if reply is None or reply.get("phase", {}).get("answer") == "ok":
@@ -202,10 +205,16 @@ pass "AgentfsNotBuilt"
 kill -TERM "$MOUNT"
 wait "$MOUNT" || { cat "$MOUNT_LOG"; fail "the mount did not exit cleanly"; }
 # The home takes pushes again: the host's retry of its release lands, the
-# cache is removed and the host ends cleanly.
+# cache settles and is kept on the node, and the host ends cleanly. Only
+# `agentfs evict`, which the node plugin runs once no PersistentVolume names
+# the volume, removes it.
 rm "$HOME_GIT/hooks/pre-receive"
 wait_for 150 sh -c "! kill -0 $HOLDER 2>/dev/null" || { cat "$HOST_LOG"; fail "the host did not end once its home took the pushes"; }
 wait "$HOLDER" || { cat "$HOST_LOG"; fail "the host did not end cleanly once its home took the pushes"; }
-[ ! -e "$WORK/node/caches/$HOME_ID" ] || fail "the settled cache was not removed"
+assert_eq settled "$(jq -r '.phase.kind' "$PHASE")" "the released cache is kept on the node, settled"
+evicted=$("$AGENTFS_BIN" evict --cache "$WORK/node" --volume-id "$HOME_ID" --node node-a) ||
+  fail "agentfs evict did not remove the settled cache: $evicted"
+assert_eq "evicted $HOME_ID" "$evicted" "agentfs evict removes the settled cache"
+[ ! -e "$WORK/node/caches/$HOME_ID" ] || fail "the evicted cache is still on the node"
 on_exit 'kill "$PROM_PID" 2>/dev/null || true'
 pass "the mount drained"

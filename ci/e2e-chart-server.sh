@@ -29,9 +29,10 @@
 #      volume's prefix are refused, and the root is unchanged;
 #   g. a move: a new pod on the claim reads the old pod's write (the
 #      host's leased line updates are accepted); the volume's login and
-#      settings leave the node with it;
+#      settings leave the node with it, and its cache stays there, settled;
 #   h. a deleted claim: DeleteVolume revokes its logins (refused at once)
-#      and keeps its repository and Secret; ensure with the Secret's
+#      and keeps its repository and Secret, and the plugin's eviction
+#      watch removes the volume's settled cache; ensure with the Secret's
 #      hashes gives them back, and a static PV of the same identity
 #      attaches the kept volume to a new claim whose pod reads the write;
 #   i. a new default certificate is published and a new claim is made
@@ -55,7 +56,7 @@
 #      chart cannot connect to the server until it is one of
 #      server.networkPolicy.extraPeers. kindnet, kind's CNI, enforces it.
 #
-# Needs docker, kind, kubectl, helm, curl and git, a kind cluster
+# Needs docker, kind, kubectl, helm, curl, git and jq, a kind cluster
 # $KIND_CLUSTER (default agentfs-server) made from ci/kind/cluster.yaml
 # with the images agentfs:ci and agentfs-git-server:ci loaded, and FUSE on
 # the host. Locally:
@@ -279,6 +280,12 @@ server_file() { # login repo ref path
   g "$1" --git-dir "$WORK/read.git" fetch -q "$(repo_url "$2")" "$3:refs/read" || return 1
   git --git-dir "$WORK/read.git" show "refs/read:files/$(tree_git_fanned "$4")"
 }
+# The phase of <id>'s cache on the plugin's node (as lib.sh's cache_phase,
+# through the plugin pod); nothing when the node holds no cache of it.
+server_cache_phase() { # id
+  kd exec "$(plugin)" -c agentfs-csi -- cat "$NODE_STATE/caches/$1/phase.json" 2>/dev/null |
+    jq -r '.phase.kind' 2>/dev/null || true
+}
 pv_of() { ka get pvc "$1" -o jsonpath='{.spec.volumeName}'; }
 handle_of() { kubectl get pv "$1" -o jsonpath='{.spec.csi.volumeHandle}'; } # pv
 
@@ -407,8 +414,7 @@ ka exec one-writer -- sh -c 'printf homed > /data/homed.txt'
 leave one "$ID1"
 assert_eq homed "$(server_file "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root" homed.txt)" \
   "the server holds the pod's write after its leaving"
-kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/caches/$ID1" ||
-  fail "the volume left the node, and its cache stayed there"
+assert_eq settled "$(server_cache_phase "$ID1")" "the volume left the node, its cache kept there, settled"
 
 step "(d) two claims: one volume's login reaches only its repository"
 claim_and_pod two agentfs-server-home
@@ -469,6 +475,11 @@ pass "a volume that left the node took its login and settings with it"
 step "(h) a deleted claim: its logins revoked, its repository kept and attached again"
 ka delete pvc one --wait=true
 until_ok 120 "the PV $PV1 is gone" sh -c "! kubectl get pv $PV1"
+# No PersistentVolume names the volume: the plugin's eviction watch removes
+# its settled cache (`agentfs evict`), before the static PV below names it
+# again.
+no_cache1() { kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/caches/$ID1"; }
+until_ok 120 "the plugin's eviction watch evicts the deleted volume's settled cache" no_cache1
 kept_line() { plugin_log | grep -F "kept volume $ID1 on agentfs-server: repository $REPO1.git kept, its logins revoked"; }
 until_ok 30 "the plugin logs the volume kept on agentfs-server, its logins revoked" kept_line
 kd get secret "agentfs-home-$PV1" >/dev/null || fail "the claim's deletion removed its Secret"
