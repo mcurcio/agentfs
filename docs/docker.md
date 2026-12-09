@@ -153,10 +153,15 @@ adds a throwaway git server (nginx and `git http-backend`, built from
 [`git-server/`](../examples/docker/git-server)), binds
 [`config/remote`](../examples/docker/config/remote) as the operator
 settings instead (the remote `origin` at
-`http://git-server:8080/git/history.git`), and passes the credentials
+`https://git-server:8443/git/history.git`), and passes the credentials
 file [`secrets/origin`](../examples/docker/secrets/origin) as a Compose
 secret at `/run/secrets/origin`, which the server also reads for its own
-password. The mount pushes the volume's history there, in the background,
+password. The server speaks HTTPS, because agentfs never sends a login
+over `http://` ([remotes](remotes.md#http-and-https)): on the first run
+the one-shot `git-server-tls` makes a throwaway CA and a certificate it
+signs for the name `git-server`, and agentfs trusts that CA alone through
+`agentfsCAInfo` (`/etc/agentfs/git-server-ca/ca.crt`, from the volume
+`git-server-ca`). The mount pushes the volume's history there, in the background,
 under `refs/agentfs/<volume>/v0/` (the volume is `example` unless
 `VOLUME` is set), and its root as `main` (`agentfsRootBranch` in
 `config/remote`). A failed push is a `tree PushFailed` line, retried; at
@@ -183,21 +188,27 @@ docker compose -f compose.yaml -f compose.remote.yaml down
 
 For a real
 remote, put its URL in `config/remote`, your token in the secret (never
-committed), and drop the `git-server` service. The keys of each kind of
+committed), and drop the `git-server` and `git-server-tls` services, and
+`agentfsCAInfo` unless your host's certificate needs a CA of your own. The keys of each kind of
 remote are in
 [configuration.md](configuration.md#ssh-remotes).
 
 The same image, published as `ghcr.io/mcurcio/agentfs-git-server`, is the
 CSI chart's git server ([helm.md](helm.md#the-git-server)). Its entrypoint
 takes `init` (create `/srv/git/history.git` if it is missing, then exit),
-`serve`, or nothing (both, as here). Started as root, as here, it runs
+`serve` (HTTPS on port 8443 with the `tls.crt` and `tls.key` in
+`GIT_SERVER_TLS_DIR` when it is set, as here, else HTTP on port 8080),
+nothing (both, as here), or `tls` (make a throwaway CA's `ca.crt` in
+`GIT_SERVER_CA_DIR` and a certificate it signs for the names in
+`GIT_SERVER_TLS_NAMES` in `GIT_SERVER_TLS_DIR`, unless they exist, then
+exit). Started as root, as here, it runs
 nginx's workers and `git http-backend` as `www-data`; started as another
 user it can have a read-only root filesystem, and needs `/srv/git` and
 `/run/git-server` writable. `GIT_SERVER_HTPASSWD` names an htpasswd file to
 use instead of `/run/secrets/origin`, `GIT_REPO` another repository name,
 and `GIT_SERVER_DENY_DELETES=true` refuses a branch's deletion over the
 network (git's `receive.denyDeletes`, which guards `refs/heads/` only, never
-a volume's refs under `refs/agentfs/`). The chart runs a fourth mode, `serve-homes`, never as root: HTTPS
+a volume's refs under `refs/agentfs/`). The chart runs a fifth mode, `serve-homes`, never as root: HTTPS
 on port 8443 with the certificate in `GIT_SERVER_TLS_DIR` (reloaded on a
 change when `GIT_SERVER_TLS_WATCH=true`), a repository per volume under
 `/srv/git/repos`, each taking only its own login from

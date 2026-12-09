@@ -9,7 +9,11 @@
 #
 #   not built: remote.origin.url (alarms): pushes run; a failed, diverged or refused push is logged on stderr (tree Push... lines), never alarmed
 [remote "origin"]
-	url = http://git-server:8080/git/history.git
+	# HTTPS: agentfs never sends a login over http://.
+	url = https://git-server:8443/git/history.git
 	# The Compose secret `origin` (secrets/origin), at /run/secrets/origin.
 	agentfsCredentials = /run/secrets/origin
+	# The CA git-server-tls made, which signed the server's certificate
+	# (compose.remote.yaml). A host with a public certificate needs none.
+	agentfsCAInfo = /etc/agentfs/git-server-ca/ca.crt
 	agentfsRootBranch = main

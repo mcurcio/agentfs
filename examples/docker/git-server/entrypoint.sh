@@ -3,8 +3,17 @@
 #
 #   git-server init    create the bare repository /srv/git/$GIT_REPO.git
 #                      (default history) if it is missing, and exit
-#   git-server serve   serve /srv/git with basic auth
+#   git-server serve   serve /srv/git with basic auth: over HTTPS on 8443
+#                      when $GIT_SERVER_TLS_DIR is set (its tls.crt and
+#                      tls.key), else over HTTP on 8080
 #   git-server         both (the Docker examples)
+#   git-server tls     make a throwaway CA and a certificate signed by it
+#                      for the names in $GIT_SERVER_TLS_NAMES (default
+#                      git-server), unless they exist, and exit:
+#                      tls.crt and tls.key in $GIT_SERVER_TLS_DIR, the
+#                      CA's ca.crt in $GIT_SERVER_CA_DIR (default the
+#                      same). The CA's key is discarded: it signs nothing
+#                      else (the Docker example with a remote)
 #   git-server serve-homes
 #                      the CSI chart's server: /srv/git/repos over HTTPS on
 #                      8443, one login file per repository under
@@ -72,6 +81,53 @@ users() {
   echo "git-server: user $user from $credentials"
 }
 
+tls() {
+  dir=${GIT_SERVER_TLS_DIR:?set GIT_SERVER_TLS_DIR}
+  ca=${GIT_SERVER_CA_DIR:-$dir}
+  names=${GIT_SERVER_TLS_NAMES:-git-server}
+  if [ -s "$dir/tls.crt" ] && [ -s "$dir/tls.key" ] && [ -s "$ca/ca.crt" ]; then
+    echo "git-server: $dir/tls.crt and $ca/ca.crt exist"
+    return
+  fi
+  mkdir -p "$dir" "$ca"
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2086 # one DNS name per word
+  san=$(printf 'DNS:%s,' $names)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=git-server example CA" \
+    -keyout "$tmp/ca.key" -out "$tmp/ca.crt" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=${names%% *}" \
+    -keyout "$tmp/tls.key" -out "$tmp/tls.csr" 2>/dev/null
+  printf 'subjectAltName=%s\n' "${san%,}" >"$tmp/san.ext"
+  openssl x509 -req -in "$tmp/tls.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" \
+    -CAcreateserial -days 825 -extfile "$tmp/san.ext" -out "$tmp/tls.crt" 2>/dev/null
+  install -m 600 "$tmp/tls.key" "$dir/tls.key"
+  install -m 644 "$tmp/tls.crt" "$dir/tls.crt"
+  install -m 644 "$tmp/ca.crt" "$ca/ca.crt"
+  rm -rf "$tmp"
+  echo "git-server: a certificate for $names in $dir, its CA in $ca/ca.crt"
+}
+
+# Where `serve` listens (nginx.conf includes it): HTTPS with
+# $GIT_SERVER_TLS_DIR's certificate, else HTTP.
+listen() {
+  if [ -n "${GIT_SERVER_TLS_DIR:-}" ]; then
+    tls=$GIT_SERVER_TLS_DIR
+    [ -s "$tls/tls.crt" ] && [ -s "$tls/tls.key" ] ||
+      die "$tls (GIT_SERVER_TLS_DIR) holds no tls.crt and tls.key (git-server tls makes them)"
+    ln -sfn "$tls" "$run/tls"
+    cat >"$run/listen.conf" <<'CONF'
+listen 8443 ssl;
+ssl_certificate /run/git-server/tls/tls.crt;
+ssl_certificate_key /run/git-server/tls/tls.key;
+ssl_protocols TLSv1.2 TLSv1.3;
+CONF
+    echo "git-server: HTTPS on 8443 with $tls/tls.crt"
+  else
+    echo 'listen 8080;' >"$run/listen.conf"
+    echo "git-server: HTTP on 8080"
+  fi
+}
+
 serve() {
   if $root; then
     install -d -o www-data -g www-data "$run"
@@ -79,6 +135,7 @@ serve() {
     mkdir -p "$run" || die "$run must be writable"
   fi
   users
+  listen
   if $root; then
     setpriv --reuid=www-data --regid=www-data --init-groups \
       fcgiwrap -s "unix:$run/fcgiwrap.sock" &
@@ -126,6 +183,7 @@ case "${1:-}" in
 init) init ;;
 serve) serve ;;
 serve-homes) serve_homes ;;
+tls) tls ;;
 "") init && serve ;;
-*) die "usage: git-server [init|serve|serve-homes]" ;;
+*) die "usage: git-server [init|serve|serve-homes|tls]" ;;
 esac
