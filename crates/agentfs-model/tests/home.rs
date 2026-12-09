@@ -1,7 +1,7 @@
 //! The home protocol of remote-backed volumes on the real `git`
-//! (`agentfs_model::home`; docs/target-architecture/future/remote-backed-rework.md,
-//! "Verification"): scenarios for each way a volume moves, then seeded random
-//! runs. Every step checks invariants I1 to I6, and each test ends with
+//! (`agentfs_model::home`; docs/remotes.md): scenarios for each way a volume
+//! moves, then seeded random runs. Every step checks invariants I1 to I6,
+//! and each test ends with
 //! [`HomeWorld::finish`], liveness under a fair schedule. A failure panics with
 //! the check's name (`home_i3: ...`), which the planted corpus counts.
 //!

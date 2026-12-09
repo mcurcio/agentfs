@@ -297,7 +297,8 @@ pub enum EnsureResult {
     /// 409: the repository is another volume's.
     #[serde(rename_all = "camelCase")]
     OtherVolume { held: String },
-    /// 409: the server holds another hash for this user.
+    /// 409: the server holds another hash for this user, or holds this
+    /// user and the request does not name it.
     #[serde(rename_all = "camelCase")]
     LoginMismatch { user: String },
     /// 401: no install login, or a wrong one.

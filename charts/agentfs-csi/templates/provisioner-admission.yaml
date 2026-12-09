@@ -2,9 +2,10 @@
 # create, change and delete only this driver's PVs pinned to its own node
 # (the node its pod-bound token names) or remote-backed volumes' PVs, which
 # no node holds, and update only this driver's claims; a PV on the chart's
-# git server names its own login Secret, agentfs-home-<pv>. Without it one
-# compromised node could delete any PV in the cluster, or point a volume at
-# another volume's login. The rules read a PV's `identity` attribute by
+# git server names its own login Secret, agentfs-home-<pv>, and no PV it
+# writes names any other Secret. Without it one compromised node could
+# delete any PV in the cluster, or have its kubelet fetch another volume's
+# login through a PV that names it. The rules read a PV's `identity` attribute by
 # `matches` on its one JSON form (agentfs_contracts::identity), never by
 # parsing it; tests/server_names.rs holds the patterns to that form.
 apiVersion: admissionregistration.k8s.io/v1
@@ -78,6 +79,17 @@ spec:
         a volume on the chart's git server, its home or its mirror, must name
         its own login: nodePublishSecretRef agentfs-home-<pv> in namespace
         {{ .Release.Namespace }}
+    - expression: >-
+        variables.pvs.all(pv, !has(pv.spec.csi.controllerPublishSecretRef) &&
+        !has(pv.spec.csi.nodeStageSecretRef) && !has(pv.spec.csi.nodeExpandSecretRef) &&
+        !has(pv.spec.csi.controllerExpandSecretRef) &&
+        (!has(pv.spec.csi.nodePublishSecretRef) ||
+        pv.spec.csi.nodePublishSecretRef.name == 'agentfs-home-' + pv.metadata.name &&
+        pv.spec.csi.nodePublishSecretRef.namespace == '{{ .Release.Namespace }}'))
+      message: >-
+        the node plugin's account may name no Secret on a PV but the PV's own
+        login, nodePublishSecretRef agentfs-home-<pv> in namespace {{ .Release.Namespace }}, whatever
+        the PV's identity says
     - expression: >-
         request.resource.resource != 'persistentvolumeclaims' ||
         (has(oldObject.metadata.annotations) &&

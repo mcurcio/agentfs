@@ -580,6 +580,7 @@ requests from the node plugin's account:
 | create, change or delete a PV | the PV (before and after) is this driver's (`spec.csi.driver`), the token is bound to a pod on a node (`authentication.kubernetes.io/node-name`, Kubernetes 1.30 and later), and either its node affinity pins it with `topology.agentfs.mcurcio.github.io/node In [<node>]`, where `<node>` is that node, or it is a remote-backed volume's PV, which no node holds |
 | (a remote-backed volume's PV) | its handle is a UUID, its `identity` attribute is the record's fixed form with that id and a home of kind `remote` or `server` (read by matching its text, never parsed), and it has no node affinity or one whose every term is only `topology.agentfs.mcurcio.github.io/plugin In [true]` (no `matchFields`). The policy does not tie the id to the PV's own name |
 | (a PV on the chart's git server, its home or its mirror) | its `nodePublishSecretRef` is `agentfs-home-<pv>` of its own name, in the driver's namespace |
+| (every PV) | it names no Secret but that one: no `nodePublishSecretRef` other than `agentfs-home-<pv>` of its own name in the driver's namespace, and no controller-publish, node-stage, node-expand or controller-expand Secret, whatever its `identity` says, so the kubelet never fetches another volume's login for it |
 | update a claim | its `volume.kubernetes.io/storage-provisioner` (or the beta) annotation names this driver |
 
 What is left: a compromised node can still create and delete this driver's PVs
@@ -604,7 +605,7 @@ anyone who holds a login:
 |---|---|---|
 | a volume's host | the volume's writer login, from `agentfs-home-<pv>`, in a file under the node state (0600) while the volume is on the node | fetch and push its one repository, `/git/<install>/<id>.git`, as the repository's role admits |
 | a patch producer | the volume's producer login, from the same Secret (never written on a node) | push only `inbox/<n>` of the volume, through `/inbox/<install>/<id>.git`, bounded by `server.producerMaxBytes` |
-| the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and DeleteVolume and never stored | ensure a repository of its install with the hashes of new logins, and revoke a repository's logins; never fetch or push |
+| the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and DeleteVolume and never stored | ensure a repository of its install with the hashes of new logins (never beside logins it holds), and revoke a repository's logins. It fetches and pushes nothing itself, but revoking a volume's logins and ensuring its own gives it that volume's writer login: it is as strong as every writer login of its install, and every node's plugin account can read it |
 | the server's `setup` | the pod's token | create or update the CA ConfigMap and the install Secret, nothing else (admission policy `agentfs-git-server-writes`) |
 | the server's `admin` | the logins' hashes, never a password | answer `ensure` and `revoke` on a unix socket |
 
@@ -991,7 +992,8 @@ A retry after a failure before the Secret (a server not ready, a failed
 the failed attempt's, so the server never holds two. A Secret another
 create made meanwhile is `Internal`. A repository whose id is another
 volume's is refused (`FailedPrecondition`), as are a login the server holds
-with another hash (`LoginMismatch`), a wrong or old install login and a
+with another hash, or a repository holding a login the create did not give
+(`LoginMismatch`), a wrong or old install login and a
 path of another install. An unreachable server, or a fault on its side
 (HTTP 500), is `Unavailable`, and retried. At NodePublish the kubelet hands
 the driver the volume's Secret: the driver refuses one whose `username` is

@@ -1,7 +1,7 @@
 //! The home protocol of remote-backed volumes, modelled on the real `git`
-//! program (docs/target-architecture/future/remote-backed-rework.md,
-//! "Verification"): a bare home, nodes with caches and phase records, two
-//! mirrors, a producer, and Kubernetes' attach-detach ([`kube`]). Each push
+//! program (docs/remotes.md, whose invariants I1 to I6 it checks): a bare
+//! home, nodes with caches and phase records, two mirrors, a producer, and
+//! Kubernetes' attach-detach ([`kube`]). Each push
 //! is split into Send and Apply so any action can run between them, and Lose
 //! drops a reply. After every step [`check`] reads the home's refs and each
 //! node's record and judges invariants I1 to I6. It shares no code with the

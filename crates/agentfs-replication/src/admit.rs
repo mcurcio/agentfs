@@ -1,8 +1,8 @@
 //! What a writer's push may change on the chart's git server
 //! (docs/csi.md): the judge `agentfs server-hook pre-receive`
 //! runs over a whole push, before git keeps anything, by the repository's
-//! role. A home ([`home`]) takes Rule L: every changed tip is the new line's,
-//! `line` moves only to a commit whose `previous` is its old value, and
+//! role. A home ([`home`]) takes Rule L: every changed tip is the new line's
+//! and a fast-forward, `line` moves only to a commit whose `previous` is its old value, and
 //! `fenced/<hold>/*` and `diverged/*` are created or moved forward. A plain
 //! repository ([`plain`]) takes the volume's refs and its published branch,
 //! created or moved forward. Nothing is ever deleted, and nothing outside the
@@ -245,6 +245,9 @@ pub fn home(
                 {
                     return Err(Refusal::TipOffLine { name: name() });
                 }
+                // The line's tips are fast-forwards (docs/remotes.md): a
+                // rewound tip loses the history it reached.
+                forward(update, new, objects)?;
             }
             Named::Forward => forward(update, new, objects)?,
             Named::Outside => return Err(Refusal::Outside { name: name() }),
@@ -422,6 +425,42 @@ mod tests {
                 update(&root(), Some(1), Some(1 + 3)),
             ]),
             Err(Refusal::TipOffLine { name: root() })
+        );
+    }
+
+    /// A tip the line carries moves only forward, even to the value a new
+    /// line names: a writer never rewinds the history it recorded.
+    /// Mutation: drop the tip's fast-forward check → red.
+    #[test]
+    fn a_tip_is_never_rewound() {
+        let mut objects = home();
+        let create = objects.lines[&id(10)].clone();
+        let hold = Label::parse("pod-b").unwrap();
+        // A stage after the create naming root 4, which does not reach 1.
+        objects.lines.insert(
+            id(14),
+            LineCommit::stage(volume().id, hold, value(id(10), &create), tips(4, None)),
+        );
+        assert_eq!(
+            home_judged(
+                &[
+                    update(&line(), Some(10), Some(14)),
+                    update(&root(), Some(1), Some(4)),
+                ],
+                &mut objects
+            ),
+            Err(Refusal::NotForward { name: root() })
+        );
+        // Created by the line, a tip has nothing to rewind.
+        assert_eq!(
+            home_judged(
+                &[
+                    update(&line(), Some(10), Some(14)),
+                    update(&root(), None, Some(4)),
+                ],
+                &mut objects
+            ),
+            Ok(())
         );
     }
 

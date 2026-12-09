@@ -868,7 +868,12 @@ mount, the fence pod across a restart of the sidecar alone, Hermes' file
 tools under the fence's `HERMES_WRITE_SAFE_ROOT`, adopting the databases of
 a volume migrated under older rules, and a database put back from history
 into Hermes' volume. A fork's database landing whole is tested on a plain
-source volume (`ci/e2e-csi-forks.sh`), not on Hermes.
+source volume (`ci/e2e-csi-forks.sh`), not on Hermes. The csi-home job's
+plugin restart and forced detach have not passed under Hermes: the job
+expects Hermes to keep answering through the restart, which drops the node's
+mounts until the new plugin's host serves them again
+([csi.md](csi.md#8-recovery)), so its run stops there. The forced detach is
+tested without Hermes (`ci/e2e-csi-node-death.sh`).
 
 ## 11. Limitations
 

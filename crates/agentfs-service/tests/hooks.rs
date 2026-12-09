@@ -265,6 +265,31 @@ fn a_producer_writes_only_the_inbox() {
     );
 }
 
+/// A volume's producer login offers patches but never a barrier: on the
+/// chart's git server it holds the offer right only.
+/// Mutation: give the server's producer the barrier right → red.
+#[test]
+fn a_producer_offers_no_barrier() {
+    let s = Server::new("home");
+    let producer = user(id(1), LoginKind::Producer);
+    let base = s.commit("base", &[]);
+    let tip = patch_support::patch(
+        &s.work,
+        base,
+        &[("a.txt", b"one\n")],
+        "one\n\nagentfs-barrier: yes",
+    );
+    let inbox = prefix().inbox(PatchNumber::FIRST);
+    let out = s.push(Some(&producer), &[format!("{tip}:{}", inbox.as_str())]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("the barrier right is needed"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!s.has(inbox.as_str()));
+}
+
 /// A writer's push to a home keeps Rule L: a tip without the line is
 /// refused, its objects read in quarantine; a plain repository takes the
 /// root moved forward.

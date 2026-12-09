@@ -461,17 +461,13 @@ impl LiveServer<'_> {
         Ok(namespace)
     }
 
-    /// The Secret `agentfs-home-<pv>` created with `data`, or a dry run of
-    /// that create (the probe, with no data): the same annotations and
-    /// labels either way, so the admission policy on the node plugin's
-    /// Secrets (deploy/csi/home-admission.yaml) judges the probe as it
-    /// judges the create.
-    async fn put_secret(
-        &self,
-        pv: &str,
-        data: &BTreeMap<String, String>,
-        dry_run: bool,
-    ) -> Result<Made, Error> {
+    /// The Secret `agentfs-home-<pv>` created with `logins`, or with none
+    /// a dry run of that create (the probe, with no data): the same
+    /// annotations and labels either way, so the admission policy on the
+    /// node plugin's Secrets (deploy/csi/home-admission.yaml) judges the
+    /// probe as it judges the create ([`secret_write`]).
+    async fn put_secret(&self, pv: &str, logins: Option<&VolumeLogins>) -> Result<Made, Error> {
+        let (data, dry_run) = secret_write(logins);
         let namespace = self.namespace()?;
         let repository = server_repos(&self.params()?.identity)
             .first()
@@ -481,7 +477,7 @@ impl LiveServer<'_> {
         kube.create_secret(
             namespace,
             &secret_name(pv),
-            data,
+            &data,
             &BTreeMap::from([(REPOSITORY_ANNOTATION.to_owned(), repository)]),
             &BTreeMap::from([(
                 "app.kubernetes.io/managed-by".to_owned(),
@@ -550,7 +546,7 @@ impl ServerOps for LiveServer<'_> {
     }
 
     async fn secret_exists(&self, pv: &str) -> Result<bool, Error> {
-        let exists = self.put_secret(pv, &BTreeMap::new(), true).await? == Made::AlreadyExists;
+        let exists = self.put_secret(pv, None).await? == Made::AlreadyExists;
         if exists {
             eprintln!(
                 "volume {}: Secret {} exists, so its create finished; nothing redone",
@@ -562,9 +558,7 @@ impl ServerOps for LiveServer<'_> {
     }
 
     async fn create_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error> {
-        let made = self
-            .put_secret(pv, &logins.to_secret().into_iter().collect(), false)
-            .await?;
+        let made = self.put_secret(pv, Some(logins)).await?;
         if made == Made::Created {
             eprintln!(
                 "volume {}: Secret {} made, its create's last write",
@@ -591,6 +585,16 @@ impl ServerOps for LiveServer<'_> {
         self.supervisor
             .create_on_home(start, params, &home, Some((repo.path(), writer)))
             .await
+    }
+}
+
+/// A volume Secret's write: with `logins`, their data, created; with none,
+/// no data and a dry run, the probe of whether the Secret exists. A write
+/// with no logins is never a real create, so no empty Secret is ever made.
+fn secret_write(logins: Option<&VolumeLogins>) -> (BTreeMap<String, String>, bool) {
+    match logins {
+        Some(logins) => (logins.to_secret().into_iter().collect(), false),
+        None => (BTreeMap::new(), true),
     }
 }
 
@@ -1179,6 +1183,19 @@ impl Controller for ControllerService {
 
 #[cfg(test)]
 mod tests {
+    /// The probe is a dry run with no data; a create carries the logins
+    /// and persists. Mutation: send the probe without `dryRun`, which makes
+    /// an empty Secret every later create finds → red.
+    #[test]
+    fn the_probe_is_a_dry_run_and_a_create_is_not() {
+        assert_eq!(super::secret_write(None), (BTreeMap::new(), true));
+        let logins =
+            VolumeLogins::generate(agentfs_contracts::identity::claim_id("pvc-1")).unwrap();
+        let (data, dry_run) = super::secret_write(Some(&logins));
+        assert!(!dry_run);
+        assert_eq!(data, logins.to_secret().into_iter().collect());
+    }
+
     use super::*;
     use crate::csi::v1::TopologyRequirement;
     use crate::csi::v1::VolumeCapability;

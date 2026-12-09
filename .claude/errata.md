@@ -3455,3 +3455,19 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   again at once, whatever its home, but the gap is there.
 - **Docs:** describe the built behaviour (`docs/deployment.md`, csi-home; `docs/csi.md`). Whether Hermes must keep
   writing through a plugin restart is the owner's call; the design page's S11 text went with S11's landing.
+
+## 2026-12-09, milestone 2 fix round: the volume Secret as CreateVolume's commit record
+
+- **The spec:** S4 makes the Secret `agentfs-home-<pv>` CreateVolume's commit record, its last write: a Secret a
+  dry-run create finds is a finished create, answered OK with nothing touched (`create_on_server`).
+- **Where it is wrong:** the start lock that serialises a create is the node plugin's own (`hold_start`), so two
+  node plugins can run one claim's create at once (a claim rescheduled while a cancelled create still runs). Each
+  revokes the server's logins first, so the order B ensures, A ensures, B creates the Secret, A finds it
+  (`AlreadyExists`, `INTERNAL`) leaves the server holding A's logins and the Secret B's. A's retry finds the
+  Secret and answers OK: the PV is bound to a writer login the server does not hold, and every NodePublish fails
+  authentication with nothing re-checking it.
+- **Not fixed in this round:** every fix needs a choice the page does not make: (a) a cluster-wide start lock (a
+  `coordination.k8s.io` Lease per volume) so two creates never interleave; (b) the node plugin's account may `get`
+  `agentfs-home-*`, and a found Secret's logins are checked against the server (`ensure` compares hashes with a
+  salt, so it would need a check by password); (c) the server records which create's logins it holds, and
+  `ensure` refuses a revoke-and-replace once a Secret names them. (b) widens what every node reads.

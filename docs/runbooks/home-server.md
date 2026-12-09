@@ -84,7 +84,8 @@ curl -sS --cacert ca.crt \
 ```
 
 The server answers 200 and adds each hash it lacks; it refuses one that
-differs from a hash it holds (409, `LoginMismatch`). A lost Secret cannot be
+differs from a hash it holds, and a login beside other logins it holds (409,
+`LoginMismatch`). A lost Secret cannot be
 given back, since no password is kept anywhere else: give the volume new
 logins by rotating them (below), with `rotate begin` for each kind.
 

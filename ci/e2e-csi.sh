@@ -447,8 +447,9 @@ contexts:
   context: { cluster: c, user: u }
 current-context: c
 ' >"$NODE_KUBECONFIG"
-remote_pv_as_node() { # handle identity [affinity key, which must be "true"]
-  local affinity=
+remote_pv_as_node() { # handle identity [affinity key, which must be "true"] [Secret the PV names]
+  local affinity='' secret=''
+  [ -z "${4:-}" ] || secret="    nodePublishSecretRef: { name: $4, namespace: $DNS }"
   [ -z "${3:-}" ] || affinity="  nodeAffinity:
     required:
       nodeSelectorTerms:
@@ -471,6 +472,7 @@ $affinity
     volumeAttributes:
       profile: ci
       identity: '$2'
+$secret
 EOF
 }
 identity() { # id home-json
@@ -494,6 +496,11 @@ for bad in "$ID|$(identity "$ID" '{"kind":"node"}')|a node-homed identity" \
     fail "$what was admitted as a remote-backed PV: $out"
   assert_contains "$out" "agentfs-provisioner" "$what is denied as a remote-backed PV"
 done
+# Whatever its identity says, a PV the node plugin's account writes names
+# no Secret but its own login, so no kubelet fetches another volume's.
+out=$(remote_pv_as_node "$ID" "$(identity "$ID" "$ORIGIN")" "" agentfs-home-pv-victim) &&
+  fail "a remote-backed PV naming another volume's login Secret was admitted: $out"
+assert_contains "$out" "no Secret on a PV but the PV's own" "a PV naming another volume's login is denied"
 rm -f "$NODE_KUBECONFIG"
 
 step "(d) one restricted writer on a claim"

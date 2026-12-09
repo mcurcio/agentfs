@@ -369,7 +369,9 @@ listing shows, so a push in flight cannot tear what a node reads.
   recorded change, in one push. It answers `aborted` until the release
   lands, with no deadline, retrying a failing home on its schedule. Then
   the followers get their last push within `--push-grace`, the cache is
-  kept on the node, settled (`tree CacheKept`), and the host exits 0. A
+  kept on the node, settled (`tree CacheKept`), and the host exits 0; a
+  cache settled before its lay-out finished has nothing to reopen and is
+  removed. A
   later publish on that node reopens it with nothing fetched while the
   line is still the one it released, else lays it out over its kept
   history, fetching only the difference; it is removed once no PV names

@@ -501,8 +501,8 @@ impl Admin {
 
     /// The answer to one ensure request (the module's docs): the
     /// repository made, or found for the same volume, and each login's hash
-    /// held; a user the server holds another hash for is `LoginMismatch`,
-    /// never overwritten.
+    /// held; a user the server holds another hash for, or holds and the
+    /// request does not name, is `LoginMismatch`, never overwritten.
     pub fn ensure(&self, authorization: Option<&str>, body: &[u8]) -> EnsureResult {
         match self.try_ensure(authorization, body) {
             Ok(result) => result,
@@ -575,7 +575,9 @@ impl Admin {
     }
 
     /// Adds each login's line to its file; the first user the server holds
-    /// another hash for, with nothing written.
+    /// another hash for, or holds and the request does not name, with
+    /// nothing written. A login is never added beside held ones: a create
+    /// revokes first, and only the admin's `rotate` adds a generation.
     fn hold_logins(
         &self,
         path: &ServerPath,
@@ -585,6 +587,12 @@ impl Admin {
         for kind in [LoginKind::Writer, LoginKind::Producer] {
             let file = self.root.login_file(path, kind);
             let mut lines = read_logins(&file)?;
+            if let Some((held, _)) = lines
+                .iter()
+                .find(|(held, _)| !logins.iter().any(|(u, _)| u.to_string() == *held))
+            {
+                return Ok(Some(held.clone()));
+            }
             let mut changed = false;
             for (user, hash) in logins.iter().filter(|(u, _)| u.kind == kind) {
                 let name = user.to_string();
@@ -1310,6 +1318,45 @@ mod tests {
             EnsureResult::LoginMismatch { user: "u".into() }.status(),
             409
         );
+    }
+
+    /// The install login never adds a login beside the ones a repository
+    /// holds: a create revokes first, and a rotation is the admin's own.
+    /// Mutation: add every login not held.
+    #[test]
+    fn ensure_adds_no_login_beside_held_ones() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let first = VolumeLogins::generate(id).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &first))),
+            EnsureResult::Created
+        );
+        let ninth = |kind| {
+            let user = LoginUser {
+                generation: 9,
+                ..LoginUser::first(id, kind)
+            };
+            crate::server_home::Login::generate(user).unwrap()
+        };
+        let other = VolumeLogins {
+            writer: ninth(LoginKind::Writer),
+            producer: ninth(LoginKind::Producer),
+        };
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &other))),
+            EnsureResult::LoginMismatch {
+                user: first.writer.username.clone()
+            }
+        );
+        let p = path("east", id);
+        for kind in [LoginKind::Writer, LoginKind::Producer] {
+            let held = fs::read_to_string(f.admin.root().login_file(&p, kind)).unwrap();
+            assert_eq!(held.lines().count(), 1, "{kind:?}: {held}");
+        }
     }
 
     /// Mutation: remove the repository with its logins.

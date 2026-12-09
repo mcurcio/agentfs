@@ -1,7 +1,7 @@
 //! Tests only: a home on real git for the tests of the lease and the
-//! transport (docs/target-architecture/future/remote-backed-rework.md,
-//! "Verification"). A bare repository that advertises `atomic` (or not), a
-//! `pre-receive` hook that pauses a push on a FIFO until the test releases
+//! transport (docs/remotes.md). A bare repository that advertises `atomic`
+//! (or not), a `pre-receive` hook that pauses a push on a FIFO until the
+//! test releases
 //! it, a client killed with its push half sent, a stale ref lock planted, an
 //! operator's write, an HTTP front over `git http-backend` that can
 //! redirect and logs each login it is sent, and a front that holds each

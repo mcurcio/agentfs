@@ -1656,8 +1656,20 @@ pub fn evict(cache: &CacheDir, lock: CacheLock) -> Result<Evicted, ServiceError>
 }
 
 /// The phase's kind, whatever its fields.
-fn kind(phase: Option<&Phase>) -> Option<std::mem::Discriminant<Phase>> {
-    phase.map(std::mem::discriminant)
+/// A phase's kind, a fenced cache's open view and closed view told apart:
+/// a save begun while a view was open cannot count as the save of what the
+/// views recorded until they closed, so its answer is of a phase since left.
+fn kind(phase: Option<&Phase>) -> Option<(std::mem::Discriminant<Phase>, bool)> {
+    phase.map(|phase| {
+        let view_open = matches!(
+            phase,
+            Phase::Fenced {
+                view_open: true,
+                ..
+            }
+        );
+        (std::mem::discriminant(phase), view_open)
+    })
 }
 
 /// The hold a phase writes the line as.

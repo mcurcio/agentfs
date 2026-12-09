@@ -651,6 +651,36 @@ fn fenced_unpublish_waits_for_save() {
     );
 }
 
+/// A save begun before the views closed does not remove the cache: what the
+/// draining views recorded after it took its tips is saved first, by the
+/// save begun once they closed.
+#[test]
+fn a_save_begun_before_the_close_does_not_remove() {
+    let made = made("");
+    let (mut a, _b) = fenced_writer(&made);
+    a.hold_close = true;
+    let (answer, _) = a.unpublish();
+    assert_eq!(answer, Answer::Aborted(None));
+    let pause = made.home.pause_in_pre_receive().unwrap();
+    a.write("b.txt", b"before the close\n");
+    a.until("a save under way", |n| {
+        matches!(n.phase(), Some(Phase::Fenced { saved: false, .. }))
+    });
+    pause.arrived().unwrap();
+    // Recorded while the views drain, after the first save took its tips.
+    a.write("c.txt", b"while draining\n");
+    let head = a.root_head();
+    a.closed();
+    pause.release().unwrap();
+    a.until("removed", |n| n.ended);
+    assert_eq!(
+        made.refs()
+            .get(prefix().fenced(&label("pod-a"), CarriedRef::Root).as_str()),
+        Some(&hex(head)),
+        "the records of the drain are saved before the cache is removed"
+    );
+}
+
 /// A Publish while leaving answers `Unavailable` and changes nothing: the
 /// home is not read and no lay-out begins.
 #[test]

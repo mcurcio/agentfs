@@ -41,6 +41,44 @@ fn volume_of(pv: &Value) -> Option<VolumeId> {
     csi.get("volumeHandle")?.as_str()?.parse().ok()
 }
 
+/// Whether the watch goes on after an event, or lists again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watching {
+    On,
+    /// The version is gone, or the watch failed: list again.
+    Relist,
+}
+
+/// One watch event followed: the volumes `live` names and the `version` to
+/// watch from, as the event leaves them. Pure: the watch's other decision.
+fn follow(
+    live: &mut BTreeSet<VolumeId>,
+    version: &mut String,
+    event: Result<WatchEvent, crate::kube::KubeError>,
+) -> Watching {
+    let pv = match event {
+        Ok(WatchEvent::Added(pv) | WatchEvent::Modified(pv)) => {
+            live.extend(volume_of(&pv));
+            pv
+        }
+        Ok(WatchEvent::Deleted(pv)) => {
+            if let Some(id) = volume_of(&pv) {
+                live.remove(&id);
+            }
+            pv
+        }
+        Ok(WatchEvent::Gone) => return Watching::Relist,
+        Err(e) => {
+            eprintln!("the eviction watch: {e}; listing again");
+            return Watching::Relist;
+        }
+    };
+    if let Some(at) = version_of(&pv) {
+        *version = at;
+    }
+    Watching::On
+}
+
 /// The resource version an object carries.
 fn version_of(object: &Value) -> Option<String> {
     Some(
@@ -91,30 +129,17 @@ impl EvictWatch {
             let (items, mut version) = self.kube.list(PVS).await.map_err(unavailable)?;
             let mut live: BTreeSet<VolumeId> = items.iter().filter_map(volume_of).collect();
             self.evict(&live).await;
-            'watching: loop {
+            loop {
                 let mut events =
                     Box::pin(self.kube.watch(PVS, &version).await.map_err(unavailable)?);
-                while let Some(event) = events.next().await {
-                    let pv = match event {
-                        Ok(WatchEvent::Added(pv) | WatchEvent::Modified(pv)) => {
-                            live.extend(volume_of(&pv));
-                            pv
-                        }
-                        Ok(WatchEvent::Deleted(pv)) => {
-                            if let Some(id) = volume_of(&pv) {
-                                live.remove(&id);
-                            }
-                            pv
-                        }
-                        Ok(WatchEvent::Gone) => break 'watching,
-                        Err(e) => {
-                            eprintln!("the eviction watch: {e}; listing again");
-                            break 'watching;
-                        }
-                    };
-                    if let Some(at) = version_of(&pv) {
-                        version = at;
-                    }
+                let mut watching = Watching::On;
+                while watching == Watching::On
+                    && let Some(event) = events.next().await
+                {
+                    watching = follow(&mut live, &mut version, event);
+                }
+                if watching == Watching::Relist {
+                    break;
                 }
                 self.evict(&live).await;
             }
@@ -180,6 +205,40 @@ mod tests {
         assert_eq!(gone(&cached, &live), BTreeSet::from([id(1), id(3)]));
         assert!(gone(&cached, &cached).is_empty());
         assert!(gone(&BTreeSet::new(), &live).is_empty());
+    }
+
+    /// An added volume is live, a deleted one is not, and the watch goes on
+    /// from the last event's version; a gone version or a failure lists
+    /// again. Mutation: ignore a deletion → red.
+    #[test]
+    fn a_deleted_volume_is_no_longer_live() {
+        let pv = |n: u8, version: &str| {
+            json!({"metadata": {"resourceVersion": version},
+                   "spec": {"csi": {"driver": DRIVER_NAME,
+                                    "volumeHandle": id(n).0.hyphenated().to_string()}}})
+        };
+        let mut live = BTreeSet::from([id(1)]);
+        let mut version = "1".to_owned();
+        let added = follow(&mut live, &mut version, Ok(WatchEvent::Added(pv(2, "2"))));
+        assert_eq!(added, Watching::On);
+        assert_eq!(live, BTreeSet::from([id(1), id(2)]));
+        let deleted = follow(&mut live, &mut version, Ok(WatchEvent::Deleted(pv(1, "3"))));
+        assert_eq!(deleted, Watching::On);
+        assert_eq!(live, BTreeSet::from([id(2)]));
+        assert_eq!(version, "3");
+        assert_eq!(
+            follow(&mut live, &mut version, Ok(WatchEvent::Gone)),
+            Watching::Relist
+        );
+        assert_eq!(
+            follow(
+                &mut live,
+                &mut version,
+                Err(crate::kube::KubeError::Unreached("down".into()))
+            ),
+            Watching::Relist
+        );
+        assert_eq!(version, "3");
     }
 
     /// A PersistentVolume names a volume by its handle, and only this
