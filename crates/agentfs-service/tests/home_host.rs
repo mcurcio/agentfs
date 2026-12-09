@@ -1186,3 +1186,95 @@ fn a_restarts_confirm_survives_an_unpublish() {
     );
     assert_eq!(node.closes, 1, "the views are closed once");
 }
+
+/// A record built before the host stopped, and never staged, is staged by
+/// the next host: it compares its built points with what the home holds of
+/// them, not with the first point it reads (R1: a planned move waits until
+/// the home holds everything). Mutation: the built points' watch takes its
+/// first read as its baseline → red. A point the restart itself builds
+/// after that first read hides the mutation in about one round in five, so
+/// the test stops and restarts three times.
+#[test]
+fn a_restart_stages_what_was_built_before_it_stopped() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write_staged(&made, "a.txt", b"one\n");
+    for round in 0..3 {
+        node.write(&format!("b{round}.txt"), b"two\n");
+        let built = {
+            let domains = node.host().domains().unwrap();
+            BuiltRefs::new(domains.sessions().recording())
+                .built_all()
+                .unwrap()
+        };
+        // The host stops before its loop hears of the new point.
+        drop(node.host.take());
+        assert!(made.line().1.tips().at < built.at, "nothing staged yet");
+        node.open(&made);
+        node.until("what was built before the stop staged", |n| {
+            n.serving() && made.line().1.tips().at >= built.at
+        });
+        assert_eq!(made.line().1.kind(), LineKind::Stage);
+    }
+}
+
+/// A lay-out sends twice, its take and its stage: `is_send_answer` names
+/// those two wakes and no other. Mutation: answer `true` for every done
+/// call → red.
+#[test]
+fn a_send_answer_is_told_apart() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    assert_eq!(node.publish(), Answer::Unavailable(None));
+    let (mut sends, mut others) = (0, 0);
+    let deadline = Instant::now() + WAIT;
+    while !node.serving() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = node.events.recv_timeout(left).expect("a wake");
+        match &event {
+            HomeEvent::Woke(woke) if woke.is_send_answer() => sends += 1,
+            _ => others += 1,
+        }
+        let turn = node.host().on(event).unwrap();
+        node.handle(turn);
+    }
+    assert_eq!(sends, 2, "the take's and the stage's");
+    assert!(
+        others >= 2,
+        "the read and the fetch are not sends: {others}"
+    );
+}
+
+/// An Unpublish after the take landed but before the lay-out finished
+/// releases the line and leaves no cache kept: nothing was laid out, so
+/// there is no state area to reopen. The next Publish lays the cache out
+/// anew and serves. Mutation: keep such a cache, settled at its release →
+/// red (its reopen is refused).
+#[test]
+fn an_unpublish_before_the_lay_out_keeps_no_cache() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    assert_eq!(node.publish(), Answer::Unavailable(None));
+    node.until("the take landed", |n| {
+        matches!(
+            n.phase(),
+            Some(Phase::LayingOut {
+                line: Some(_),
+                pending: None,
+                ..
+            })
+        )
+    });
+    assert!(!node.cache(&made).history().exists(), "nothing laid out");
+    let (answer, _) = node.unpublish();
+    assert_eq!(answer, Answer::Aborted(Some(Blocked::Building)));
+    node.until("ended", |n| n.ended);
+    assert_eq!(made.line().1.kind(), LineKind::Release);
+    assert_eq!(node.phase(), None, "no cache is kept");
+    node.restart(&made);
+    assert_eq!(node.unpublish().0, Answer::Ok);
+    node.serve();
+    node.write_staged(&made, "a.txt", b"one\n");
+    node.settle();
+}

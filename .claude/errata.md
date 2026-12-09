@@ -3431,3 +3431,17 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   `REGRESSION` in `tests/home.rs`. S10's `wip/s10` moves `REGRESSION` into `src/home.rs`: it must carry 22.
 - **The frozen page's tables** ("eleven planted bugs" in S9's test table) now have twelve home bugs in the corpus;
   left for the page's owner, not edited here.
+
+## 2026-12-09, S10 host bugs (seed 8): §5 and S8 settle a cache at a line it cannot reopen
+
+- **The gap:** §5's table takes `LayingOut`, unpublished after a take landed, to `Leaving`, and `Leaving` settles at its
+  release. S8 reads `Settled { line: Some(l) }` as "a cache kept at `l`", and a Publish whose take follows `l` emits
+  `Reopen`. When the Unpublish came before the lay-out finished, no state area exists, so that reopen is refused
+  (`PhaseRefused`). The pure machine cannot tell the two `Leaving`s apart: `LaidOut` changes no field of the phase.
+- **Built:** the host (`home_host.rs`), at `Effect::Keep` and when it resumes such a record, steps `PhaseEvent::Evict`
+  for a cache settled at a line with no `state/history.git`: it is removed, and the next Publish lays out anew.
+  This follows the table's own words for `Settled`: "evicted (at once while no cache is kept)". The cost: a
+  `fetch.git` the lay-out had begun is removed with it, so the next lay-out fetches in full.
+- **For the page's owner:** §5 (or S8's contract points) should say so. `docs/configuration.md` (`--home`,
+  `homeRemote`) says a settled cache "is kept on the node", which this case now qualifies. That file was outside
+  this slice's scope and was not edited.
