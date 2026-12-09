@@ -501,8 +501,9 @@ impl Admin {
 
     /// The answer to one ensure request (the module's docs): the
     /// repository made, or found for the same volume, and each login's hash
-    /// held; a user the server holds another hash for, or holds and the
-    /// request does not name, is `LoginMismatch`, never overwritten.
+    /// held; a user the server holds another hash for, or a login the
+    /// request would add beside ones it holds, is `LoginMismatch`, never
+    /// overwritten. An ensure that adds no login is idempotent.
     pub fn ensure(&self, authorization: Option<&str>, body: &[u8]) -> EnsureResult {
         match self.try_ensure(authorization, body) {
             Ok(result) => result,
@@ -575,9 +576,11 @@ impl Admin {
     }
 
     /// Adds each login's line to its file; the first user the server holds
-    /// another hash for, or holds and the request does not name, with
-    /// nothing written. A login is never added beside held ones: a create
-    /// revokes first, and only the admin's `rotate` adds a generation.
+    /// another hash for, or a held user of a file the request would add a
+    /// line to, with nothing written. A login is never added beside held
+    /// ones: a create revokes first, and only the admin's `rotate` adds a
+    /// generation. A request that adds nothing (no logins, or only held
+    /// ones) writes nothing and is no mismatch.
     fn hold_logins(
         &self,
         path: &ServerPath,
@@ -587,18 +590,14 @@ impl Admin {
         for kind in [LoginKind::Writer, LoginKind::Producer] {
             let file = self.root.login_file(path, kind);
             let mut lines = read_logins(&file)?;
-            if let Some((held, _)) = lines
-                .iter()
-                .find(|(held, _)| !logins.iter().any(|(u, _)| u.to_string() == *held))
-            {
-                return Ok(Some(held.clone()));
-            }
+            let first_held = lines.first().map(|(held, _)| held.clone());
             let mut changed = false;
             for (user, hash) in logins.iter().filter(|(u, _)| u.kind == kind) {
                 let name = user.to_string();
                 match lines.iter().find(|(held, _)| *held == name) {
                     Some((_, held)) if held == hash.as_str() => {}
                     Some(_) => return Ok(Some(name)),
+                    None if first_held.is_some() => return Ok(first_held),
                     None => {
                         lines.push((name, hash.as_str().to_owned()));
                         changed = true;
@@ -1357,6 +1356,41 @@ mod tests {
             let held = fs::read_to_string(f.admin.root().login_file(&p, kind)).unwrap();
             assert_eq!(held.lines().count(), 1, "{kind:?}: {held}");
         }
+    }
+
+    /// An ensure that adds no login, with none named or only the held ones,
+    /// finds the repository and writes nothing.
+    /// Mutation: refuse every held login the request does not name.
+    #[test]
+    fn ensure_naming_no_login_finds_the_repository() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let first = VolumeLogins::generate(id).unwrap();
+        let held = request("east", id, &first);
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&held)),
+            EnsureResult::Created
+        );
+        let p = path("east", id);
+        let files = || {
+            [LoginKind::Writer, LoginKind::Producer]
+                .map(|kind| fs::read_to_string(f.admin.root().login_file(&p, kind)).unwrap())
+        };
+        let before = files();
+        let mut none = held.clone();
+        none.logins.clear();
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&none)),
+            EnsureResult::Exists
+        );
+        let mut writer_only = held.clone();
+        writer_only.logins.truncate(1);
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&writer_only)),
+            EnsureResult::Exists
+        );
+        assert_eq!(files(), before, "nothing written");
     }
 
     /// Mutation: remove the repository with its logins.
