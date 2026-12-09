@@ -95,9 +95,8 @@ prefix on the home.
 ```rust
 pub struct LineCommit {           // replication::line; fields private, one constructor per kind
     volume: VolumeId,             // a line naming another id is refused at a take (I5)
-    kind: LineKind,               // Create | Take | Stage | Release
+    kind: LineKind,               // Create | Take | Stage | Release; Held after a take or a stage, else Released
     hold: Option<Label>,          // the pod uid holding; none only at create
-    state: LineState,             // Held | Released
     previous: Option<LineValue>,  // the value this one replaced
     from: Option<Label>,          // a take: the hold it replaced
     tips: Carried,                // root, rows, collisions, verify notes: the one `Carried`
@@ -323,12 +322,12 @@ Few large slices, each green alone. Each owns every test, CI script, alert rule,
 change breaks; a file passes from a slice to a later one, never between parallel ones. **Order:** S1a; **S1b ∥ S2 ∥
 S9**; S3; **S4 ∥ S6**; **S5 ∥ S7 ∥ S8 ∥ S10**; S11. S3 crosses four packages, the tracer's exception: the new
 requests and their consumers are one compile unit. A docs slice per milestone (after S3, S5, S7, S11) carries the
-prose pages and runbooks. Slices S1a, S1b, S2, S9 and S3 have frozen pages below; the others get theirs when they
+prose pages and runbooks. Slices S1a, S1b, S2, S9 and S3 have frozen pages (section 13); the others get theirs when they
 are cut.
 
 | Slice | Owns | Done when | Status |
 |---|---|---|---|
-| **S1a shared types** | `agentfs-contracts` (`remote`, `phase`, `replication::line`, `caps`); the skeletons of S1b's, S2's and S9's modules and the test crate `agentfs-test-home`; their rows in `docs/architecture.md`; `Cargo.toml`, `Cargo.lock` | the codec round-trips; a take's parents are its `previous`; `PhaseRecord::settled` follows the table; no grant without a `Minter`; the workspace is green | not built |
+| **S1a shared types** | `agentfs-contracts` (`remote`, `phase`, `replication::line`, `caps`); the skeletons of S1b's, S2's and S9's modules and the test crate `agentfs-test-home`; their rows in `docs/architecture.md`, `AGENTS.md`, `Dockerfile`; `Cargo.toml`, `Cargo.lock` | the codec round-trips; a take's parents are its `previous`; `PhaseRecord::settled` follows the table; no grant without a `Minter`; the workspace is green | built |
 | **S1b lease on real git** | `crates/agentfs-replication`, `crates/agentfs-transport`, `agentfs-test-home` | Rule L, the one pending, overtaken by content, divergence, take from depth 1, create needs `atomic`, redirects and login scope, each proved on real git with its mutation | not built |
 | **S2 phase machine** | `crates/agentfs-volume`, `crates/agentfs-engine` | `step` decides every pair; the NodeUnpublish table; the record on disk survives a failpoint; the lock outlives the cache | not built |
 | **S9 model** | `crates/agentfs-model`, the rules ledger | I1 to I6 and liveness checked each step; the eleven mutants planted and red; the ledger green | not built |
@@ -347,7 +346,375 @@ Fenced, LineMoved}`; `HomeMirror`; `HomeRemote` and its `extraHeader`; libgit2 r
 handle form; derived logins and the admin key; the shell `update` hook. **Migration: none**: the feature is
 unreleased, and test clusters re-create their volumes.
 
-## 13. Costs
+## 13. Frozen pages
+
+A frozen page is the exact surface a slice introduces or changes, its owned files, its tests with the mutation that
+turns each red, and its land command. An implementer who finds a frozen signature wrong appends to
+`.claude/errata.md` and stops: the change comes back through an erratum, never a local edit. Private items, test
+helpers and the bodies are the implementer's.
+
+**Rules for S1b, S2 and S9, which run at once in one checkout.** Each touches only its owned paths. None edits
+`Cargo.toml`, `Cargo.lock`, `Dockerfile` or `docs/architecture.md`: S1a added every dependency and module row they
+need, and S3 rewrites the rows' "interface only" words. A new module file beyond the skeletons needs a row, so new
+code goes in the skeleton files or a `tests.rs` beside them (the module map does not list `tests.rs`); anything else
+is an erratum. Format with `cargo fmt -p <own crate>`; `cargo fmt --all --check` may fail on a sibling's work in
+progress. `agentfs-engine` builds `agentfs-transport`, which S1b changes: S1b keeps `agentfs-transport` compiling at
+every save, and S2 retries a build that fails in a crate it does not own, never editing it. Each slice removes the
+`#![allow(unused_variables, ...)]` its skeletons carry.
+
+### S1a: shared types (landed)
+
+Owned and landed: `crates/agentfs-contracts` (`remote.rs`, `phase.rs`, `replication/line.rs`, `caps.rs`), the
+skeletons below, the crate `agentfs-test-home`, and their rows in `Cargo.toml`, `Cargo.lock`, `Dockerfile`,
+`AGENTS.md` and `docs/architecture.md`. Its surface, as committed:
+
+```rust
+// agentfs_contracts::replication::line
+pub struct LineValue(CommitId);              // Copy, Ord, serde as the commit's hex
+impl LineValue { pub fn decoded(at: CommitId, message: &str) -> Result<(Self, LineCommit), NotALine>;
+                 pub fn commit(&self) -> CommitId; }
+pub enum LineKind { Create, Take, Stage, Release }   // fn as_str(self), fn state(self) -> LineState
+pub enum LineState { Held, Released }
+impl LineCommit {                            // fields private
+    pub fn create(volume: VolumeId, tips: Carried) -> Self;
+    pub fn take(volume: VolumeId, hold: Label, previous: LineValue, from: Option<Label>, tips: Carried) -> Self;
+    pub fn stage(volume: VolumeId, hold: Label, previous: LineValue, tips: Carried) -> Self;
+    pub fn release(volume: VolumeId, hold: Label, previous: LineValue, tips: Carried) -> Self;
+    // volume(), kind(), state(), hold(), previous(), from(), tips()
+}
+pub struct LineSeen { pub value: LineValue, pub line: LineCommit }
+pub struct PendingLine { pub line: LineCommit, pub value: LineValue }
+pub struct NotALine(pub String);
+pub fn encode(line: &LineCommit) -> String;  // subject `agentfs line <kind>`, then the trailers
+pub fn decode(message: &str) -> Result<LineCommit, NotALine>;
+pub fn parents(line: &LineCommit) -> Vec<CommitId>;  // a take: its previous alone (F11)
+
+// agentfs_contracts::caps
+pub struct TakeGrant(GrantKind);             // no serde; compile_fail doctest without a Minter
+pub enum GrantKind { Attached { pod: Label }, Operator { from: Label } }
+impl TakeGrant { pub fn attached(_: &Minter, pod: Label) -> Self;
+                 pub fn operator(_: &Minter, from: Label) -> Self; pub fn kind(&self) -> &GrantKind; }
+
+// agentfs_contracts::remote
+pub enum AlarmLabel { Unreachable, Auth, UntrustedHost, Redirected, NoAtomic, SwapLost, NonFastForward,
+                      AtomicFailed, HookRefused, RefLocked, TooLarge, Local }
+pub enum Expect { Absent, Forward, Lease(LineValue) }
+impl RefUpdate {                             // fields private: only `line` builds a lease
+    pub fn create(name: RemoteRef, to: CommitId) -> Self;
+    pub fn forward(name: RemoteRef, to: CommitId) -> Self;
+    pub fn line(prefix: &Prefix, to: &LineValue, was: Option<&LineValue>) -> Self;
+}
+pub enum Depth { One, Full }
+pub enum Pushed { Landed, NotLanded { label: AlarmLabel, message: String } }
+pub enum RemoteFailure { NotSent { label: AlarmLabel, message: String },
+                         Unknown { label: AlarmLabel, message: String }, Cancelled }
+pub struct LocalFailure { pub message: String }
+pub enum LineReadError { NotALine(NotALine), Local(LocalFailure) }
+pub trait Remote {
+    fn list(&mut self, patterns: &[&str]) -> Result<BTreeMap<String, CommitId>, RemoteFailure>;
+    fn fetch(&mut self, refs: &[RemoteRef], depth: Depth) -> Result<(), RemoteFailure>;
+    fn push(&mut self, updates: &[RefUpdate], atomic: bool) -> Result<Pushed, RemoteFailure>;
+}
+pub trait LineObjects {
+    fn write_line(&mut self, line: &LineCommit) -> Result<LineValue, LocalFailure>; // durable on return
+    fn read_line(&mut self, at: CommitId) -> Result<(LineValue, LineCommit), LineReadError>;
+    fn reaches(&mut self, tip: CommitId, of: CommitId) -> Result<bool, LocalFailure>;
+}
+
+// agentfs_contracts::phase
+pub enum Phase { /* section 5 */ }           // fn pending(&self) -> Option<&LineValue>; serde tag "kind"
+pub enum Blocked { Building, ForksLive, HomeUnreachable, Refused }
+pub enum Writer { Host, Evict, Operator }
+pub struct PhaseStamp { pub at: UnixNanos, pub node: Label, pub pid: u32, pub by: Writer }
+pub struct PhaseRecord { pub version: u32, pub volume: VolumeId, pub phase: Phase,
+                         pub created: PhaseStamp, pub changed: PhaseStamp }
+impl PhaseRecord { pub const VERSION: u32 = 1; pub fn settled(record: Option<&Self>) -> bool; }
+pub enum Answer { Ok, Aborted(Option<Blocked>), Unavailable(Option<Blocked>) }
+pub struct Recorded<T>(T);                   // fn get, fn into_inner; made only by PhaseStore's provided methods
+pub enum StoreError { Io { message: String }, Unreadable { message: String }, OtherVolume { found: VolumeId },
+                      NotPending, Line(LineReadError) }
+pub trait PhaseStore {
+    type Lock;
+    fn read(&self) -> Result<Option<PhaseRecord>, StoreError>;
+    fn write(&mut self, phase: Phase, by: Writer, lock: &Self::Lock) -> Result<PhaseRecord, StoreError>;
+    fn record(&mut self, phase: Phase, pending: PendingLine, lock: &Self::Lock)
+        -> Result<Recorded<PendingLine>, StoreError>;           // provided: refuses a phase not holding it
+    fn recorded(&self, objects: &mut dyn LineObjects)
+        -> Result<Option<Recorded<PendingLine>>, StoreError>;   // provided: a restart's pending, read back
+}
+pub struct LineSummary { pub value: LineValue, pub hold: Option<Label>, pub state: LineState } // fn of(&LineSeen)
+pub enum WriteOutcome { Landed { line: LineValue, diverged: usize }, JudgeNext }
+pub enum Judgment { Landed(LineValue), NotLanded, Overtaken { by: Option<Label> } }
+```
+
+Tests (each red under its mutation, checked once): `codec_round_trips_every_kind` (drop the `from` trailer);
+`a_takes_one_parent_is_its_previous` (a take's parents are its tips); `decode_refuses_what_disagrees_with_the_kind`
+(skip the state check); `settled_follows_the_unpublish_table` (a `LayingOut` whose take landed counts as settled);
+`a_pending_line_is_recorded_only_with_its_phase` (drop `record`'s check); `only_the_line_is_leased` (build the
+line's update as a plain forward); the `compile_fail` doctest on `TakeGrant` (make its field public). Pinned wire
+forms: `the_message_is_pinned`, `the_record_is_pinned`.
+
+### S1b: the lease on real git
+
+Owns `crates/agentfs-replication`, `crates/agentfs-transport`, `crates/agentfs-test-home`. Writes the bodies of the
+skeletons `agentfs-replication/src/lease.rs`, `agentfs-transport/src/program.rs` and `agentfs-test-home/src/lib.rs`;
+the old `HomeMirror` and `HomeRemote` stay untouched until S3 deletes them.
+
+```rust
+// agentfs_replication (re-exported from the private module `lease`)
+pub struct Landed { /* private */ }          // fn value(&self) -> &LineValue; fn line(&self) -> &LineCommit
+pub enum WriteResult { Landed { line: Landed, diverged: Vec<Divergence> },
+                       JudgeNext { label: AlarmLabel, message: String } }
+pub enum Judged { Landed(Landed), NotLanded, Overtaken { by: Option<Label> } }
+pub enum CreateRefused { NoAtomic, OtherVolume { found: VolumeId }, Unmarked, Remote(RemoteFailure), Local(LocalFailure) }
+pub enum TakeRefused { NotGranted { held_by: Label }, OtherPod { granted: Label },
+                       OtherVolume { found: VolumeId }, Local(LocalFailure) }
+pub enum LeaseError { Remote(RemoteFailure), Local(LocalFailure), OtherVolume { found: VolumeId } }
+impl<R: Remote + LineObjects> HomeLease<R> {
+    pub fn new(remote: R, volume: VolumeIdentity, hold: Label) -> Self;
+    pub fn hold(&self) -> &Label;
+    pub fn remote(&mut self) -> &mut R;
+    pub fn create(&mut self, tips: &Carried) -> Result<Landed, CreateRefused>;
+    pub fn read(&mut self) -> Result<Option<LineSeen>, LeaseError>;
+    pub fn prepare_take(&mut self, seen: &LineSeen, grant: &TakeGrant) -> Result<PendingLine, TakeRefused>;
+    pub fn prepare_stage(&mut self, from: &Landed, tips: &Carried) -> Result<PendingLine, LocalFailure>;
+    pub fn prepare_release(&mut self, from: &Landed, tips: &Carried) -> Result<PendingLine, LocalFailure>;
+    pub fn send(&mut self, pending: &Recorded<PendingLine>) -> WriteResult;
+    pub fn judge(&mut self, pending: &Recorded<PendingLine>) -> Result<Judged, LeaseError>;
+    pub fn confirm(&mut self, last: &LineValue) -> Result<Judged, LeaseError>;  // never NotLanded
+    pub fn reaches_all(&mut self, tips: &Carried) -> Result<bool, LeaseError>;
+    pub fn fetch_history(&mut self, at: &Landed) -> Result<(), LeaseError>;
+    pub fn save_fenced(&mut self, tips: &Carried) -> Result<Vec<RemoteRef>, LeaseError>;
+    pub fn exceptions(&mut self) -> Result<Vec<RemoteRef>, LeaseError>;
+}
+
+// agentfs_transport::program
+pub enum BindError { LoginOverHttp { remote: String }, Protocol { remote: String, protocol: String },
+                     Credentials { remote: String, source: io::Error }, NoGit, Kept { path: PathBuf, source: io::Error } }
+impl GitProgram { pub fn bind(spec: &RemoteSpec, kept: &Path, state: &Path, stop: Arc<PushStop>) -> Result<Self, BindError>;
+                  pub fn spec(&self) -> &RemoteSpec; }
+impl Remote for GitProgram {}  impl LineObjects for GitProgram {}
+pub fn label_of(git_says: &str) -> AlarmLabel;
+
+// agentfs_test_home (tests only; S1b may add helpers)
+impl TestHome { pub fn new() -> io::Result<Self>; pub fn without_atomic() -> io::Result<Self>;
+    pub fn path(&self) -> &Path; pub fn url(&self) -> String; pub fn refs(&self) -> io::Result<BTreeMap<String, String>>;
+    pub fn operator_write(&self, name: &str, to: &str) -> io::Result<()>; pub fn plant_ref_lock(&self, name: &str) -> io::Result<()>;
+    pub fn pause_in_pre_receive(&self) -> io::Result<Pause>; pub fn kill_client_keep_server(&self) -> io::Result<()>;
+    pub fn http(&self, login: Option<(&str, &str)>) -> io::Result<HttpHome>; }
+impl Pause { pub fn arrived(&self) -> io::Result<()>; pub fn release(self) -> io::Result<()>; }
+impl HttpHome { pub fn redirecting_to(to: &HttpHome) -> io::Result<HttpHome>; pub fn url(&self) -> &str;
+                pub fn logins_seen(&self) -> Vec<String>; }
+```
+
+Contract points: `send` lists the prefix afresh, leases `line` at the pending's `previous` and sends every changed
+tip plain; a tip another writer moved is kept and this value saved under `diverged/`, create or forward; a take
+from a held line whose value is not a take also creates `fenced/<that hold>/line`. `judge` decides only from a read
+of `line`. `prepare_take` refuses a line of another volume. git runs through `agentfs_git::git_cli::command` with
+`protocol.allow` for `file`, `http`, `https`, `http.followRedirects=false`, the login through a get-only
+`credential.<url>.helper` (`useHttpPath`), `core.fsync=objects,reference` in the kept repository.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `stale_writer_refused_while_paused`: A's stage paused in `pre-receive` while B takes; A's stage refused | send a stage without `line` |
+| `lost_reply_sent_again`: the client killed after the server applied; `judge` says landed | build a new pending after `NotLanded` |
+| `swap_lost_is_judged_by_reading_line` | take git's text as the verdict |
+| `stale_lock_is_its_own_label` (F15) | label a ref lock `SwapLost` |
+| `overtaken_by_content`: an overtaken cache whose tips the line reaches is told so | judge by the line's chain of holds |
+| `divergence_converges` (F12): a moved tip saved, the next two writes land | save the divergence create-only |
+| `take_from_depth_one` (F11) | give a take its tips as parents |
+| `create_needs_atomic` | push the create without `--atomic` |
+| `redirect_is_a_failure` (F8): the target never sees the login | follow redirects |
+| `login_only_for_its_url` (F8, D7) | an unscoped credential helper |
+| `login_over_http_refused` | drop `bind`'s check |
+| `one_pending_at_a_time` (unit, fakes): `send` after `NotLanded` sends the same value | prepare a new pending |
+| `take_needs_its_grant` (unit, fakes): every grant against released, held by A, held by another | let an `Operator` grant naming A take from C |
+| `facts::*`: F1 to F5, F10 to F12, F15, D1, D3, D7, E1 to E3 each as a test on real git | the probe's own negation |
+
+Run: `cargo clippy -p agentfs-replication -p agentfs-transport -p agentfs-test-home --all-targets -- -D warnings`;
+`cargo nextest run -p agentfs-replication -p agentfs-transport -p agentfs-test-home`. Land:
+
+```sh
+git add -A -- crates/agentfs-replication crates/agentfs-transport crates/agentfs-test-home \
+ && git commit -m "feat(replication): rule L on real git through the git program" -- \
+    crates/agentfs-replication crates/agentfs-transport crates/agentfs-test-home \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S2: the phase machine and the cache on disk
+
+Owns `crates/agentfs-volume` and `crates/agentfs-engine`. Writes the bodies of `agentfs-volume/src/phase.rs` and
+`agentfs-engine/src/cache.rs`; `decide_start` stays until S3 deletes it.
+
+```rust
+// agentfs_volume::phase
+pub enum PhaseEvent { Published { pod: Label, grant: TakeGrant }, Unpublished, Resumed, Read(Option<LineSummary>),
+    Written(WriteOutcome), Judged(Judgment), Reached(bool), Failed(Blocked), LaidOut, PatchesRun, ViewOpened,
+    ViewClosed, Built, ForkEnded, Saved, Evict }
+pub enum Effect { Read, Take, Send, Judge, Confirm, Reach, FetchHistory, LayOut, Reopen, RunPatches, Stage,
+    OpenView, Release, SaveFenced, CloseView, Remove }
+pub struct Stepped { pub next: Option<Phase>, pub effects: Vec<Effect>, pub answer: Option<Answer> }
+pub struct Refused { pub phase: Option<Box<Phase>>, pub event: Box<PhaseEvent> }
+pub fn step(now: Option<&Phase>, event: PhaseEvent) -> Result<Stepped, Refused>;
+
+// agentfs_engine::cache
+pub enum CacheError { Io { path: PathBuf, source: io::Error }, Store(StoreError) }
+pub struct CacheLock { /* agentfs_os::file_lock::FileLock on <root>/locks/<id> */ }
+impl CacheDir {
+    pub fn at(root: &Path, volume: VolumeId, node: Label) -> Self;
+    pub fn read_phase(root: &Path, volume: VolumeId) -> Result<Option<PhaseRecord>, CacheError>; // no lock
+    pub fn lock(&self) -> Result<CacheLock, CacheError>;
+    pub fn try_lock(&self) -> Result<Option<CacheLock>, CacheError>;
+    pub fn dir(&self) -> PathBuf;                       // <root>/caches/<id>/
+    pub fn state(&self) -> PathBuf;                     // <dir>/state/
+    pub fn kept(&self, remote: &RemoteName) -> PathBuf; // <dir>/remotes/<remote>.git
+    pub fn remove(&self, lock: &CacheLock) -> Result<(), CacheError>; // only from Removing; phase.json last
+}
+impl PhaseStore for CacheDir { type Lock = CacheLock; }  // writes through agentfs_os::fsutil::write_json_atomic
+```
+
+Contract points: `step` implements section 5's table exactly and decides every pair (an impossible pair is
+`Refused`, never a silent no-op). `Unpublished` answers per the NodeUnpublish table; `Published` while `Leaving`
+answers `Unavailable` and changes nothing. `Resumed` with a pending emits `Judge`, with none `Confirm`; it never
+emits `Take`, and a `LayingOut` with no take landed or pending settles. `Release` is emitted only after `Built` with
+no fork live. `Removing` is entered only from `Settled` or `Fenced { view_open: false, saved: true }`. `Overtaken`
+in `Leaving` emits `Reach`; `Reached(true)` with the journal built settles, anything else fences. Until S8, `Settled`
+emits `Remove` at once. The store keeps `created` from the first write and stamps `changed` on each.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `every_pair_is_decided`: every phase kind against every event, each `Ok` or the expected `Refused` | a catch-all arm that answers unchanged |
+| `unpublish_answer_is_the_table` | answer OK at `Serving`, or at `Fenced` unsaved |
+| `laying_out_after_take_leaves` | settle a `LayingOut` whose take landed |
+| `overtaken_unbuilt_leaving_fences` | settle on `Reached(true)` before `Built` |
+| `settled_goes_to_removing` | stay `Settled` with no kept cache |
+| `restart_never_takes` | emit `Take` on `Resumed` |
+| `removing_only_from_settled_or_saved_fence` | remove a fence with its view open |
+| `publish_while_leaving_waits` | start a lay-out from `Leaving` |
+| `lock_outlives_cache` (engine) | remove the lock file with the cache |
+| `record_removed_last` (engine) | remove `phase.json` first |
+| `pending_survives_failpoint` (engine, `--features failpoints`, `state.json.before_rename`) | write the record in place |
+| `created_is_kept` (engine) | stamp `created` on every write |
+
+Run: `cargo clippy -p agentfs-volume -p agentfs-engine --all-targets -- -D warnings`;
+`cargo nextest run -p agentfs-volume -p agentfs-engine --features agentfs-engine/failpoints`. Land:
+
+```sh
+git add -A -- crates/agentfs-volume crates/agentfs-engine \
+ && git commit -m "feat(volume): the phase machine and the cache's phase record" -- \
+    crates/agentfs-volume crates/agentfs-engine \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S9: the home protocol in the model
+
+Owns `crates/agentfs-model` and `docs/target-architecture/rules-ledger.md`. Writes the bodies of
+`agentfs-model/src/home.rs`, `home/check.rs` and `home/kube.rs`, and adds a test program `home` under the model's `tests/`. The model
+shares no code with the service; it depends on nothing new.
+
+```rust
+// agentfs_model::home
+pub struct NodeId(pub u8);
+pub enum Action { Publish(NodeId), Record(NodeId), Build(NodeId), Attempt(NodeId), Apply(NodeId), Lose(NodeId),
+    MirrorAttempt(NodeId, u8), Unpublish(NodeId), PluginRestart(NodeId), Crash(NodeId), PowerCut(NodeId),
+    Die(NodeId), Return(NodeId), ForcedDetach(NodeId), OperatorWrite, ProducerPush, HomeDown, HomeUp }
+impl HomeWorld { pub fn new(nodes: u8) -> io::Result<Self>; pub fn enabled(&self) -> Vec<Action>;
+                 pub fn step(&mut self, action: &Action) -> Result<(), check::Violation>; }
+// agentfs_model::home::check
+pub enum Invariant { I1, I2, I3, I4, I5, I6, Liveness }
+pub struct Violation { pub invariant: Invariant, pub detail: String }
+pub fn check(world: &HomeWorld) -> Result<(), Violation>;
+// agentfs_model::home::kube
+impl Kube { pub fn attached(&self) -> Option<NodeId>; pub fn may_attach(&self, node: NodeId) -> bool;
+            pub fn detached(&mut self, node: NodeId); pub fn force_detach(&mut self, node: NodeId, healthy: bool) -> bool; }
+```
+
+Contract points: pushes are the real `git` program to a local bare home, `Attempt` stopping before the receive
+and `Apply` running it, so any action can run between; `Lose` drops a reply after `Apply`. Checks run after every
+step, read from the home's refs and each node's record; liveness under a fair schedule with nodes and home up.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `tests/home.rs` scenarios: a planned move, a drain under a live writer, a forced detach and a return, a lost reply, a plugin restart, a producer patch | each mutant below |
+| seeded random runs at the regression seeds | each mutant below |
+| eleven planted bugs in `planted/corpus.toml`: lease the hold unchanged; feed a follower the built point; resume a take from the record; take a held line without a grant; mint a new pending while one is unresolved; unpublish OK at `Serving`; unpublish OK at `Fenced` before the save; remove a fence with its view open; save a divergence create-only; settle with line tips short of the cache's; settle an overtaken leaving cache whose journal is unbuilt | the planted bug itself, each red |
+| `ledger`: a "Homes" section with Rule L, the one pending and the NodeUnpublish table as `approved` (2026-12-09, "Approved") and R1 as `owner`, each naming its tests | a rule naming a test that does not exist |
+
+Run: `cargo clippy -p agentfs-model --all-targets -- -D warnings`; `cargo nextest run -p agentfs-model` (the
+regression tier; the full sweep runs once, at the end of the milestone, by a manual `phase-1.yml`). Land:
+
+```sh
+git add -A -- crates/agentfs-model docs/target-architecture/rules-ledger.md \
+ && git commit -m "test(model): the home protocol, its invariants and mutants" -- \
+    crates/agentfs-model docs/target-architecture/rules-ledger.md \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S3: the tracer, the cutover
+
+Runs alone, after S1b, S2 and S9. Owns every file its change breaks. On paper: the host protocol and its two ends;
+the service's home; the CLI's host; the CSI node side; the deletion of the built protocol (`holder`, `HomeMirror`,
+`HomeRemote`, `decide_start`, `StartFor`, `CacheFacts`, `StartDecision`, `StartBlocked`, `HomeStart`,
+`.laying-out`, `state.settled`, the log-text waits); the e2e scripts that read layout paths, host flags or the
+plugin's log lines (`ci/e2e-csi.sh`, `ci/e2e-csi-home.sh`, `ci/e2e-csi-move.sh`, `ci/e2e-csi-forks.sh`,
+`ci/e2e-csi-fork-of-fork.sh`, `ci/e2e-csi-node-death.sh`, `ci/e2e-chart-server.sh`, `ci/e2e-hermes-kind.sh`,
+`ci/e2e-alerts.sh`, `ci/lib.sh`); the alert rules (`deploy/alerts/agentfs.rules.yml`, its tests and
+`deploy/alerts/prometheusrule.yaml`, with `AgentfsHomeRefLocked` added); the tested doc rows
+(`docs/architecture.md`, `docs/configuration.md`, `docs/telemetry.md`). The handle form and the identity record stay
+as they are (S4). The prose pages and runbooks go to the docs slice after S3.
+
+```rust
+// agentfs_contracts::host
+pub const HOST_PROTOCOL: u32 = 3;
+pub enum Request { /* ... */ Publish { pod: PodContext }, Unpublish }   // only the CSI node's handlers send them
+pub enum Reply { /* ... */ Phase { record: Option<PhaseRecord>, answer: Answer } }
+
+// agentfs_service::home: `init_on_home` keeps its signature and creates through HomeLease::create;
+// HomeHost replaces Domains::start_from_home and Domains::stop_settled
+pub struct HomeHost { /* step over HomeLease<GitProgram>, the phase record, the view */ }
+impl HomeHost {
+    pub fn open(cache: CacheDir, lock: CacheLock, volume: VolumeIdentity, home: RemoteSpec,
+                settings: OperatorSettings) -> Result<Self, ServiceError>;
+    pub fn publish(&mut self, pod: PodContext, grant: TakeGrant) -> Result<(Option<PhaseRecord>, Answer), ServiceError>;
+    pub fn unpublish(&mut self) -> Result<(Option<PhaseRecord>, Answer), ServiceError>;
+    pub fn resume(&mut self) -> Result<(Option<PhaseRecord>, Answer), ServiceError>;
+}
+```
+
+The CLI: `agentfs host --cache ROOT --volume-id ID --home REMOTE [--resume]`; `--staged-for` and `--leaving` go.
+The host mints a `TakeGrant` with its `Minter` on each `Publish` request, never from a flag or a file. The CSI node:
+a private `PublishEvent { pod }` made only in NodePublish's handler; NodeUnpublish sends `Unpublish` and maps
+`Answer::Ok` to OK, `Aborted` to `ABORTED`, `Unavailable` to `UNAVAILABLE`; with no host running it reads
+`CacheDir::read_phase` and answers OK when `PhaseRecord::settled`, else starts a host with `--resume`. End of input
+on the host's channel never releases a line.
+
+| Test | Mutation that turns it red |
+|---|---|
+| **the tracer**: one remote-backed volume on a `file://` `TestHome` through the real plugin code on the supervisor harness: NodePublish, Publish, take, stage, `phase.json`, NodeUnpublish `Aborted`, release, OK | answer NodeUnpublish OK at `Serving` |
+| `stale_writer_refused_under_a_paused_push` (end to end) | send a stage without `line` |
+| `lost_reply_sent_again` (end to end) | mint a new pending after `NotLanded` |
+| `unpublish_aborts_until_settled` | settle before the release lands |
+| `fenced_unpublish_waits_for_save` | answer OK at `Fenced` unsaved |
+| `plugin_restart_keeps_line` | treat end of input as an unpublish |
+| `replay_never_publishes` | send `Publish` on a plugin restart's replay |
+| `publish_while_leaving_waits` | lay out while leaving |
+| `followers_see_only_landed` | feed a mirror the built point |
+| `settled_cache_removed_record_last` | remove the record first |
+| `AgentfsHomeRefLocked` promtool test | drop the rule's label match |
+
+Run: clippy and nextest for every package it changes (`agentfs-contracts`, `agentfs-volume`,
+`agentfs-replication`, `agentfs-transport`, `agentfs-service`, `agentfs-cli`, `agentfs-csi`, `agentfs-repo`),
+with the reference tests of AGENTS.md for `docs/configuration.md`. FUSE, kind and the e2e scripts run only on CI.
+Two passes on one `wip/s3` branch, landed as one commit:
+
+```sh
+git add -A -- crates ci deploy charts docs/architecture.md docs/configuration.md docs/telemetry.md \
+ && git commit -m "feat(service): homes cut over to rule L and the phase record" -- \
+    crates ci deploy charts docs/architecture.md docs/configuration.md docs/telemetry.md \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+## 14. Costs
 
 - **A drain with a timeout, or a node gone six minutes before its pods stop,** is a node death: a forced take. A
   fenced pod's node drains once its copy is saved under `fenced/`.
