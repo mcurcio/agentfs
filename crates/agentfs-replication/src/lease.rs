@@ -608,14 +608,23 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     /// tip only the home's history holds, as a take's are until its
     /// lay-out's fetch) is fetched with the line's full history, only what
     /// the cache lacks; a fetch that reaches no result is a remote failure,
-    /// retried, never a line commit written over a missing object.
+    /// retried, never a line commit written over a missing object. With no
+    /// line on the home there is nothing to fetch it from: the cache lost a
+    /// commit of its own (a create's tips), a local failure.
     ///
     /// # Errors
     ///
-    /// [`LeaseError`]: the fetch reached no result, the fetched history
-    /// still lacks a parent, or the commit could not be written.
+    /// [`LeaseError`]: the listing or the fetch reached no result, the home
+    /// has no line, the fetched history still lacks a parent, or the commit
+    /// could not be written.
     fn write(&mut self, line: &LineCommit) -> Result<LineValue, LeaseError> {
         if self.lacks_a_parent(line)? {
+            if self.line_now()?.is_none() {
+                return Err(LeaseError::Local(local(
+                    "the cache lacks a commit the line names, and the home has no line to fetch \
+                     it from",
+                )));
+            }
             self.remote
                 .fetch(&[self.prefix.line()], Depth::Full)
                 .map_err(LeaseError::Remote)?;

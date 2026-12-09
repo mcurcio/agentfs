@@ -16,7 +16,8 @@
 //!   (`agentfs.volume`, `agentfs.volumeId`, `agentfs.role`) and its audit
 //!   fields (`agentfs.createdBy`, `agentfs.createdAt`, and
 //!   `agentfs.changedBy`, `agentfs.changedAt` once its logins change), and
-//!   `agentfs.loginsCommitted` once a create's Secret names its logins;
+//!   `agentfs.loginsCommitted` once a create's Secret names its logins
+//!   (`sealed`, or `true` once the Secret's commit removed every other);
 //! - `logins/<install>/<id>.writer`: its writers' nginx lines, and
 //!   `logins/<install>/<id>.producer` its producers' (mode 0640, read by
 //!   nginx's group), one `<user>:{SSHA}..` line per login: hashes only,
@@ -38,8 +39,10 @@
 //! adds (each attempt's logins of its own generation, a held user never
 //! overwritten), so whichever create's Secret the Kubernetes API makes,
 //! the server holds its logins. That create's commit then removes every
-//! other attempt's, and from then on ensure adds none; only a revoke (the
-//! claim deleted) uncommits. At the server's start, before it serves, the setup
+//! other attempt's, and from then on ensure adds none; so does a seal, by a
+//! create that found the Secret made, which removes nothing and leaves the
+//! removal to the Secret's own commit, whichever comes first. Only a revoke
+//! (the claim deleted) uncommits. At the server's start, before it serves, the setup
 //! removes every ref lock a killed receive-pack left
 //! ([`ServerRoot::clear_stale_locks`]): one replica, so none is live then.
 
@@ -62,8 +65,15 @@ use crate::server_home::{
     random_password,
 };
 
-/// The repository config key set once a create's Secret names its logins.
+/// The repository config key set once a create's Secret names its logins:
+/// [`SEALED`] by a create that found the Secret made, [`PRUNED`] by the
+/// commit of the create that made it, which removed every other login.
 const COMMITTED: &str = "agentfs.loginsCommitted";
+/// [`COMMITTED`]'s value after a seal: no ensure adds a login, and the
+/// Secret's own commit still removes the others.
+const SEALED: &str = "sealed";
+/// [`COMMITTED`]'s value once the Secret's logins alone are held.
+const PRUNED: &str = "true";
 
 /// What the operator's commands and the service's setup can fail with.
 #[derive(Debug, thiserror::Error)]
@@ -635,9 +645,10 @@ impl Admin {
     }
 
     /// The answer to one commit request ([`CommitRequest`]): every login it
-    /// names must be held with its hash; on logins not yet committed every
-    /// other login is removed and the logins are committed; on committed
-    /// ones nothing is removed.
+    /// names must be held with its hash, and the logins are committed. The
+    /// first commit that names logins (the Secret's) removes every other
+    /// login, even after a seal; a seal, and any commit after that first,
+    /// removes nothing.
     pub fn commit(&self, authorization: Option<&str>, body: &[u8]) -> CommitResult {
         match self.try_commit(authorization, body) {
             Ok(result) => result,
@@ -683,7 +694,8 @@ impl Admin {
         if !dir.join("HEAD").exists() {
             return Ok(CommitResult::Absent);
         }
-        let committed = self.config(&dir, COMMITTED)?.is_some();
+        let held = self.config(&dir, COMMITTED)?;
+        let done = held.as_deref() == Some(PRUNED);
         let mut pruned = Vec::new();
         for kind in [LoginKind::Writer, LoginKind::Producer] {
             let file = self.root.login_file(&path, kind);
@@ -694,7 +706,7 @@ impl Admin {
                     return Ok(CommitResult::NotHeld { user: name });
                 }
             }
-            if committed || named.is_empty() {
+            if done || named.is_empty() {
                 continue;
             }
             let mine: LoginLines = lines
@@ -709,8 +721,13 @@ impl Admin {
         for (file, lines) in pruned {
             self.write_logins(&file, &lines)?;
         }
-        if !committed {
-            self.git_ok(&dir, &["config", COMMITTED, "true"])?;
+        let value = match held.as_deref() {
+            Some(PRUNED) => PRUNED,
+            _ if !named.is_empty() => PRUNED,
+            _ => SEALED,
+        };
+        if held.as_deref() != Some(value) {
+            self.git_ok(&dir, &["config", COMMITTED, value])?;
             self.changed(&dir, install.as_str())?;
         }
         Ok(CommitResult::Committed)
@@ -1544,6 +1561,78 @@ mod tests {
             "a revoked repository takes its kept Secret's logins back"
         );
         assert_eq!(users().len(), 2);
+    }
+
+    /// A seal that comes before the Secret's own commit (two creates racing,
+    /// the loser's seal first) refuses further ensures and removes nothing;
+    /// the Secret's commit still removes the other attempt's logins; a
+    /// commit after that removes nothing.
+    ///
+    /// Mutation: let a seal mark the logins pruned → red.
+    #[test]
+    fn a_seal_leaves_the_removal_to_the_secrets_commit() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let p = path("east", id);
+        let dir = f.admin.root().repo(&p);
+        let users = || -> Vec<String> {
+            [LoginKind::Writer, LoginKind::Producer]
+                .into_iter()
+                .flat_map(|kind| read_logins(&f.admin.root().login_file(&p, kind)).unwrap())
+                .map(|(user, _)| user)
+                .collect()
+        };
+        let commit = |logins: Option<&VolumeLogins>| {
+            let request = CommitRequest {
+                install: "east".into(),
+                path: p.to_string(),
+                logins: logins.map(|l| l.hashes().unwrap()).unwrap_or_default(),
+            };
+            f.admin
+                .commit(Some(&auth), &serde_json::to_vec(&request).unwrap())
+        };
+        let secrets = VolumeLogins::generate(id).unwrap();
+        let other = VolumeLogins::generate_at(id, 2).unwrap();
+        for logins in [&secrets, &other] {
+            assert!(matches!(
+                f.admin
+                    .ensure(Some(&auth), &body(&request("east", id, logins))),
+                EnsureResult::Created | EnsureResult::Exists
+            ));
+        }
+        assert_eq!(commit(None), CommitResult::Committed, "the loser's seal");
+        assert_eq!(users().len(), 4, "a seal removes nothing");
+        assert_eq!(
+            f.admin.config(&dir, COMMITTED).unwrap().as_deref(),
+            Some(SEALED)
+        );
+        let third = VolumeLogins::generate_at(id, 3).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &third))),
+            EnsureResult::Committed,
+            "and adds none"
+        );
+        assert_eq!(commit(Some(&secrets)), CommitResult::Committed);
+        assert_eq!(
+            users(),
+            [
+                secrets.writer.username.clone(),
+                secrets.producer.username.clone()
+            ],
+            "the Secret's commit removes the other attempt's"
+        );
+        assert_eq!(
+            f.admin.config(&dir, COMMITTED).unwrap().as_deref(),
+            Some(PRUNED)
+        );
+        assert_eq!(commit(None), CommitResult::Committed);
+        assert_eq!(
+            f.admin.config(&dir, COMMITTED).unwrap().as_deref(),
+            Some(PRUNED),
+            "a later seal leaves it pruned"
+        );
     }
 
     /// An ensure that adds no login, with none named or only the held ones,

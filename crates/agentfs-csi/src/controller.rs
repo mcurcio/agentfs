@@ -32,7 +32,8 @@
 //!   holds its logins; that create then commits them (`commit`), removing
 //!   every other attempt's. A create whose Secret a dry-run create finds,
 //!   or whose Secret another create made first, has finished: it seals
-//!   what the server holds and makes nothing. No Secret is ever read.
+//!   what the server holds, removing nothing and leaving the removal to the
+//!   Secret's own commit, and makes nothing. No Secret is ever read.
 //! - A fork class whose source is a remote-backed volume is refused
 //!   ([`FORK_OF_REMOTE`]): by the source's claim record on this node; a
 //!   source no record on this node names is refused naming both causes.
@@ -296,9 +297,9 @@ fn server_repos(identity: &ClaimIdentity) -> Vec<&ServerRepo> {
 /// (`LoginMismatch`) is passed over for the next, with new logins. A
 /// server-homed claim's volume is made on its home with the writer login;
 /// then the Secret is created, and the server commits its logins,
-/// removing every other attempt's. A Secret another create made first is
-/// that create's, whose logins the server holds: this create seals and
-/// answers OK. Logins the server holds committed when this create's are not
+/// removing every other attempt's, even when another create's seal came
+/// first. A Secret another create made first is that create's, whose
+/// logins the server holds: this create seals and answers OK. Logins the server holds committed when this create's are not
 /// among them (`Committed`) are another create's finished one: OK when its
 /// Secret exists. Another volume's repository, a refused install login or a
 /// refused request is `FAILED_PRECONDITION`; no answer is `UNAVAILABLE`,
@@ -342,7 +343,8 @@ pub async fn create_on_server<O: ServerOps>(
                 })?;
                 if taken.generation < generation || taken.generation == u32::MAX {
                     return Err(Error::Internal(format!(
-                        "the chart's git server refused login generation {generation} of volume                          {} for {user}",
+                        "the chart's git server refused login generation {generation} of volume \
+                         {} for {user}",
                         id.0.hyphenated()
                     )));
                 }
@@ -353,7 +355,9 @@ pub async fn create_on_server<O: ServerOps>(
                     Ok(())
                 } else {
                     Err(Error::FailedPrecondition(format!(
-                        "the chart's git server holds the logins of volume {} committed, and                          their Secret {} is gone: no password is kept anywhere else                          (docs/runbooks/home-server.md)",
+                        "the chart's git server holds the logins of volume {} committed, and \
+                         their Secret {} is gone: no password is kept anywhere else \
+                         (docs/runbooks/home-server.md)",
                         id.0.hyphenated(),
                         secret_name(pv)
                     )))
@@ -467,7 +471,8 @@ fn install_refused(install: &Login) -> Error {
 }
 
 /// A finished create's seal: each of `repos` commits the logins it holds,
-/// removing none, so no ensure adds one beside the logins the Secret names.
+/// removing none, so no ensure adds one beside the logins the Secret names;
+/// the Secret's own commit, if it comes later, still removes the others.
 async fn seal<O: ServerOps>(ops: &O, install: &Login, repos: &[&ServerRepo]) -> Result<(), Error> {
     commit_repos(ops, install, repos, &[]).await
 }
@@ -1377,6 +1382,8 @@ mod tests {
         answer: Result<EnsureResult, Unreached>,
         exists: bool,
         made: Made,
+        /// Each commit answered this.
+        commit: Result<CommitResult, Unreached>,
         init_failures: std::sync::Mutex<usize>,
         calls: Arc<std::sync::Mutex<Vec<String>>>,
         hashes: std::sync::Mutex<Vec<Vec<crate::server_home::EnsureLogin>>>,
@@ -1397,6 +1404,7 @@ mod tests {
                 answer,
                 exists: false,
                 made: Made::Created,
+                commit: Ok(CommitResult::Committed),
                 init_failures: std::sync::Mutex::new(0),
                 calls: Arc::new(std::sync::Mutex::new(Vec::new())),
                 hashes: std::sync::Mutex::new(Vec::new()),
@@ -1440,7 +1448,7 @@ mod tests {
             request: &CommitRequest,
         ) -> Result<CommitResult, Unreached> {
             self.call(format!("commit {} {}", request.path, request.logins.len()));
-            Ok(CommitResult::Committed)
+            self.commit.clone()
         }
         async fn revoke(
             &self,
@@ -1713,7 +1721,35 @@ mod tests {
         ensured: Arc<tokio::sync::Notify>,
         /// Waited on before the node creates the Secret.
         before_secret: Option<Arc<tokio::sync::Notify>>,
+        /// Notified once the node's Secret create was answered.
+        after_secret: Option<Arc<tokio::sync::Notify>>,
+        /// Waited on before a commit naming logins (not a seal).
+        before_commit: Option<Arc<tokio::sync::Notify>>,
+        /// Notified after each commit the server answered.
+        committed: Option<Arc<tokio::sync::Notify>>,
         asked: std::sync::Mutex<bool>,
+    }
+
+    impl<'a> Node<'a> {
+        /// A node with no gates.
+        fn plain(
+            admin: &'a crate::server_admin::Admin,
+            install: &Login,
+            secrets: &'a std::sync::Mutex<std::collections::HashMap<String, VolumeLogins>>,
+        ) -> Self {
+            Node {
+                admin,
+                install: install.clone(),
+                secrets,
+                before_server: None,
+                ensured: Arc::new(tokio::sync::Notify::new()),
+                before_secret: None,
+                after_secret: None,
+                before_commit: None,
+                committed: None,
+                asked: std::sync::Mutex::new(false),
+            }
+        }
     }
 
     impl Node<'_> {
@@ -1786,8 +1822,17 @@ mod tests {
             _install: &Login,
             request: &CommitRequest,
         ) -> Result<CommitResult, Unreached> {
+            if !request.logins.is_empty()
+                && let Some(gate) = &self.before_commit
+            {
+                gate.notified().await;
+            }
             let body = serde_json::to_vec(request).unwrap();
-            Ok(self.admin.commit(Some(&self.header()), &body))
+            let answer = self.admin.commit(Some(&self.header()), &body);
+            if let Some(done) = &self.committed {
+                done.notify_one();
+            }
+            Ok(answer)
         }
         async fn revoke(
             &self,
@@ -1805,12 +1850,19 @@ mod tests {
             if let Some(gate) = &self.before_secret {
                 gate.notified().await;
             }
-            let mut secrets = self.secrets.lock().unwrap();
-            if secrets.contains_key(pv) {
-                return Ok(Made::AlreadyExists);
+            let made = {
+                let mut secrets = self.secrets.lock().unwrap();
+                if secrets.contains_key(pv) {
+                    Made::AlreadyExists
+                } else {
+                    secrets.insert(pv.to_owned(), logins.clone());
+                    Made::Created
+                }
+            };
+            if let Some(done) = &self.after_secret {
+                done.notify_one();
             }
-            secrets.insert(pv.to_owned(), logins.clone());
-            Ok(Made::Created)
+            Ok(made)
         }
         /// The init reaches the home only with a writer login it holds.
         async fn init(
@@ -1839,7 +1891,8 @@ mod tests {
     /// has finished, only them; A's retry answers OK.
     ///
     /// Mutation: revoke a repository's logins before an ensure, let ensure
-    /// replace a held login, or never prune a create's leftovers.
+    /// replace a held login, never prune a create's leftovers, or give up
+    /// on a generation the server holds for another login.
     #[tokio::test]
     async fn two_creates_of_one_claim_leave_the_secrets_logins_on_the_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -1861,31 +1914,30 @@ mod tests {
         let a_ensured = Arc::new(tokio::sync::Notify::new());
         let b_done = Arc::new(tokio::sync::Notify::new());
         let a = Node {
-            admin: &admin,
-            install: install.clone(),
-            secrets: &secrets,
             before_server: Some(b_ensured.clone()),
             ensured: a_ensured.clone(),
             before_secret: Some(b_done.clone()),
-            asked: std::sync::Mutex::new(false),
+            ..Node::plain(&admin, &install, &secrets)
         };
         let b = Node {
-            admin: &admin,
-            install: install.clone(),
-            secrets: &secrets,
-            before_server: None,
             ensured: b_ensured,
             before_secret: Some(a_ensured),
-            asked: std::sync::Mutex::new(false),
+            ..Node::plain(&admin, &install, &secrets)
         };
-        let (first_a, first_b) =
+        let (first_a, first_b) = bounded(async {
             tokio::join!(create_on_server(&a, &install, &identity, "pvc-1"), async {
                 let made = create_on_server(&b, &install, &identity, "pvc-1").await;
                 b_done.notify_one();
                 made
-            });
+            })
+        })
+        .await;
         assert_eq!(first_b, Ok(()), "B made the Secret");
-        eprintln!("A's first create: {first_a:?}");
+        assert_eq!(
+            first_a,
+            Ok(()),
+            "A passed over B's generation, found B's Secret and sealed"
+        );
         // A's retry (csi-provisioner's).
         let retry = Node {
             before_secret: None,
@@ -1912,6 +1964,212 @@ mod tests {
             ],
             "and only them"
         );
+    }
+
+    /// `creates` run to their end, or a panic naming a gate that waited on
+    /// a step that never came (a create that ended early under a mutation).
+    async fn bounded<F: std::future::Future>(creates: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(30), creates)
+            .await
+            .expect("every create ended: a gate waited on a step that never came")
+    }
+
+    /// A real admin service on a new claim, with install `east`'s login.
+    fn server() -> (tempfile::TempDir, crate::server_admin::Admin, Login) {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = crate::server_admin::Admin::open(
+            crate::server_admin::ServerRoot(dir.path().to_path_buf()),
+            std::path::PathBuf::from("git"),
+        )
+        .unwrap();
+        let install = admin
+            .install_add(&InstallId::parse("east").unwrap())
+            .unwrap();
+        (dir, admin, install)
+    }
+
+    /// The repository `identity` is homed in on the server.
+    fn home_path(identity: &ClaimIdentity) -> ServerPath {
+        let VolumeHome::Server(repo) = &identity.home else {
+            panic!("{:?}", identity.home);
+        };
+        repo.path().clone()
+    }
+
+    /// The server holds the logins `pv`'s Secret names, and only them.
+    fn only_the_secrets(
+        admin: &crate::server_admin::Admin,
+        path: &ServerPath,
+        secrets: &std::sync::Mutex<std::collections::HashMap<String, VolumeLogins>>,
+        pv: &str,
+    ) {
+        let secret = secrets.lock().unwrap().get(pv).cloned().unwrap();
+        for login in [&secret.writer, &secret.producer] {
+            assert!(
+                held(admin, path, login),
+                "the server holds the Secret's {}: {:?}",
+                login.username,
+                users(admin, path)
+            );
+        }
+        assert_eq!(
+            users(admin, path),
+            [
+                secret.writer.username.clone(),
+                secret.producer.username.clone()
+            ],
+            "and only them"
+        );
+    }
+
+    /// The other order of two creates of one claim: B creates the Secret,
+    /// A finds it and seals before B's commit. B's commit still removes A's
+    /// logins, which no Secret names: a seal blocks further ensures but
+    /// leaves the prune to the create that made the Secret.
+    ///
+    /// Mutation: let a seal mark the logins pruned (B's commit then removes
+    /// nothing) → red.
+    #[tokio::test]
+    async fn a_seal_before_the_secrets_commit_leaves_only_the_secrets_logins() {
+        let (_dir, admin, install) = server();
+        let identity = server_claim("pvc-1");
+        let path = home_path(&identity);
+        let secrets = std::sync::Mutex::new(std::collections::HashMap::new());
+        let b_ensured = Arc::new(tokio::sync::Notify::new());
+        let a_ensured = Arc::new(tokio::sync::Notify::new());
+        let b_secret = Arc::new(tokio::sync::Notify::new());
+        let a_sealed = Arc::new(tokio::sync::Notify::new());
+        let a = Node {
+            before_server: Some(b_ensured.clone()),
+            ensured: a_ensured.clone(),
+            before_secret: Some(b_secret.clone()),
+            committed: Some(a_sealed.clone()),
+            ..Node::plain(&admin, &install, &secrets)
+        };
+        let b = Node {
+            ensured: b_ensured,
+            before_secret: Some(a_ensured),
+            after_secret: Some(b_secret),
+            before_commit: Some(a_sealed),
+            ..Node::plain(&admin, &install, &secrets)
+        };
+        let (made_a, made_b) = bounded(async {
+            tokio::join!(
+                create_on_server(&a, &install, &identity, "pvc-1"),
+                create_on_server(&b, &install, &identity, "pvc-1")
+            )
+        })
+        .await;
+        assert_eq!(made_b, Ok(()), "B made the Secret");
+        assert_eq!(made_a, Ok(()), "A found it and sealed");
+        let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
+        assert!(secret.writer.username.ends_with("-writer.1"), "B's");
+        only_the_secrets(&admin, &path, &secrets, "pvc-1");
+    }
+
+    /// A create that stopped before its Secret left logins of generation 1
+    /// on the server: the next create passes over that generation, makes
+    /// the Secret with generation 2 and its commit removes the stopped
+    /// create's.
+    ///
+    /// Mutation: give up on a generation the server holds for another
+    /// login, or never prune → red.
+    #[tokio::test]
+    async fn a_stopped_creates_logins_are_passed_over_and_removed() {
+        let (_dir, admin, install) = server();
+        let identity = server_claim("pvc-1");
+        let path = home_path(&identity);
+        let secrets = std::sync::Mutex::new(std::collections::HashMap::new());
+        let stopped = Node::plain(&admin, &install, &secrets);
+        let logins = VolumeLogins::generate_at(identity.volume.id, 1).unwrap();
+        let hashes = logins.hashes().unwrap();
+        let repos = server_repos(&identity);
+        assert!(matches!(
+            ensure_repos(&stopped, &install, &identity, &repos, &hashes).await,
+            Ok(Ensured::Held)
+        ));
+        let node = Node::plain(&admin, &install, &secrets);
+        assert_eq!(
+            create_on_server(&node, &install, &identity, "pvc-1").await,
+            Ok(())
+        );
+        let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
+        assert!(secret.writer.username.ends_with("-writer.2"), "{secret:?}");
+        only_the_secrets(&admin, &path, &secrets, "pvc-1");
+    }
+
+    /// Logins the server holds committed without this create's: OK while
+    /// their Secret exists (a create that finished after this one's probe),
+    /// `FAILED_PRECONDITION` once it is gone, since no password is kept
+    /// anywhere else.
+    ///
+    /// Mutation: answer OK whatever the Secret → red.
+    #[tokio::test]
+    async fn committed_logins_answer_by_their_secret() {
+        let (_dir, admin, install) = server();
+        let identity = server_claim("pvc-1");
+        let path = home_path(&identity);
+        let secrets = std::sync::Mutex::new(std::collections::HashMap::new());
+        let b_done = Arc::new(tokio::sync::Notify::new());
+        let a = Node {
+            before_server: Some(b_done.clone()),
+            ..Node::plain(&admin, &install, &secrets)
+        };
+        let b = Node::plain(&admin, &install, &secrets);
+        let (made_a, made_b) = bounded(async {
+            tokio::join!(create_on_server(&a, &install, &identity, "pvc-1"), async {
+                let made = create_on_server(&b, &install, &identity, "pvc-1").await;
+                b_done.notify_one();
+                made
+            })
+        })
+        .await;
+        assert_eq!(made_b, Ok(()));
+        assert_eq!(
+            made_a,
+            Ok(()),
+            "A's probe missed B's Secret; its ensure found it"
+        );
+        only_the_secrets(&admin, &path, &secrets, "pvc-1");
+        secrets.lock().unwrap().clear();
+        let c = Node::plain(&admin, &install, &secrets);
+        let made_c = create_on_server(&c, &install, &identity, "pvc-1").await;
+        assert!(
+            matches!(&made_c, Err(Error::FailedPrecondition(why)) if why.contains("is gone")),
+            "{made_c:?}"
+        );
+    }
+
+    /// Each commit answer maps to its CSI code: a repository or login the
+    /// server lost, or a refusal, is `FAILED_PRECONDITION`; no answer or a
+    /// fault on the server's side is `UNAVAILABLE`, retried.
+    #[tokio::test]
+    async fn commit_results_map_to_csi_codes() {
+        let identity = server_claim("pvc-1");
+        for (answer, precondition) in [
+            (Ok(CommitResult::Absent), true),
+            (Ok(CommitResult::NotHeld { user: "u".into() }), true),
+            (Ok(CommitResult::Forbidden), true),
+            (Ok(CommitResult::BadRequest { why: "w".into() }), true),
+            (Ok(CommitResult::Unauthorized), true),
+            (Ok(CommitResult::Failed { why: "w".into() }), false),
+            (Err(Unreached("refused".into())), false),
+        ] {
+            let mut fake = Fake::new(Ok(EnsureResult::Created));
+            fake.commit = answer.clone();
+            let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
+            if precondition {
+                assert!(
+                    matches!(result, Err(Error::FailedPrecondition(_))),
+                    "{answer:?}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Unavailable(_))),
+                    "{answer:?}: {result:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

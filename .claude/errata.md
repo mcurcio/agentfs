@@ -3604,3 +3604,28 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   no page; left as it is (not a docs file of this item).
 - **Done:** F6, F7, F13, D5 and D6 are tests in `crates/agentfs-transport/tests/home/facts.rs`; F9, F14 and F16
   are named in transport.md with the tests that check them where they run (CI scripts, `agentfs-csi`).
+
+## 2026-12-09, milestone 2 closing round 2, fix round: SEC-4's prune and seed 22's guard
+
+- **SEC-4, the docs' claim:** csi.md, the admin module and the runbook said the create that made the Secret
+  "removes every other attempt's" logins at its commit, and that only a crash between the Secret and the commit
+  leaves them. A loser's seal could land first and mark the repository committed, so the winner's commit then
+  removed nothing (reproduced red by `controller::tests::a_seal_before_the_secrets_commit_leaves_only_the_secrets_logins`
+  on the real admin). Fixed: `agentfs.loginsCommitted` is `sealed` after a seal (adds refused, nothing removed) and
+  `true` once a commit naming logins removed the others; the first such commit prunes even after a seal. Still left
+  by design: a create that stops between the Secret and its commit (a crash, a lost reply to the Secret's create,
+  a commit failed on one of two repositories) leaves the other attempts' logins, which the runbook's rotation
+  removes; the docs now name all three.
+- **SEC-4, repositories made before the commit record (review finding 2):** not a defect. `server_admin.rs` is not
+  on main; no repository the old code made exists outside this unmerged branch, and the owner's rule is no
+  backwards compatibility. A setup step marking uncommitted repositories would also seal a create interrupted by a
+  server restart, which then fails with "Secret is gone".
+- **Seed 22's guard:** the brief's "red 5/5" overstates the replay as a guard. Under the S22-1 mutation the
+  replay alone was red 2 of 4 runs (verifier). Unmutated it is green; the deterministic guards are the service test
+  `a_release_over_unfetched_tips_fetches_them` and the lease tests `a_line_over_missing_tips_fetches_them_first`
+  and `a_missing_parent_with_no_line_to_fetch_is_local`. Why the replay reaches the window only sometimes is not
+  found yet.
+- **Seed 22, a take's `TakeRefused::Remote` from the fetch (verifier probe S22-4):** unreachable through a real
+  take: a take's line commit names one parent, the previous line commit (`parents` in
+  `agentfs-contracts/src/replication/line.rs`), which `read()` fetched just before. The host's arm stays as a guard;
+  the lease's classification is tested at the lease.

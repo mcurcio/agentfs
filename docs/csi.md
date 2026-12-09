@@ -997,7 +997,9 @@ own ([helm](helm.md#the-git-server)). The repository's role is `home`: its
    its repository: the create's last write to the Kubernetes API;
 7. commits the Secret's logins on the server (`/admin/v1/commit`): the
    server removes every other login it holds for the repository, and from
-   then on adds none (`Committed`, 409) until a revoke.
+   then on adds none (`Committed`, 409) until a revoke. A seal (a commit
+   naming none) also stops the adds, but removes nothing, so this commit
+   removes the others even when another create's seal came first.
 
 The server, not a lock, keeps the Secret and the server in step, and no
 Secret is read. The start lock is the node's own, so two node plugins can
@@ -1009,9 +1011,11 @@ whose Secret another create made first answers OK and seals, as does one
 whose ensure finds the logins committed while the Secret exists. A retry
 after a failure before the Secret (a server not ready, a failed `init`, a
 crash) starts again at step 2 with new logins, of the next generation; the
-failed attempt's are removed at the commit. A crash between the Secret and
-the commit leaves them: the retry finds the Secret and seals, removing
-nothing. They are logins whose passwords no one holds, listed by `admin
+failed attempt's are removed at the commit. A create that stops between
+the Secret and its commit leaves them: a crash, a Secret create the API
+applied whose answer was lost, or a commit that failed on one of a
+volume's two repositories (a server home and a server mirror). The retry
+finds the Secret and seals, removing nothing. They are logins whose passwords no one holds, listed by `admin
 list`, and a rotation removes them
 ([home-server.md](runbooks/home-server.md#a-creates-leftover-logins)). A
 repository whose id is another volume's is refused (`FailedPrecondition`),

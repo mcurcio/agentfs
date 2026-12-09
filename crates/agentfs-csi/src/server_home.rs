@@ -354,10 +354,10 @@ impl EnsureResult {
 
 /// The commit request, sent by the create whose Secret now names `logins`:
 /// the repository `path`'s logins committed, so no ensure adds one beside
-/// them. On logins not yet committed it removes every login held but
-/// `logins` (other attempts'); on committed ones it removes nothing. With no
-/// logins it is a seal: sent by a create that found the Secret made, it
-/// commits what is held.
+/// them. The first commit naming logins removes every login held but
+/// `logins` (other attempts'), even after a seal; later ones remove
+/// nothing. With no logins it is a seal: sent by a create that found the
+/// Secret made, it commits what is held and removes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommitRequest {

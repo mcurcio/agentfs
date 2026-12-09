@@ -202,9 +202,11 @@ a server mirror's.
 than its Secret names (`<id>-writer.1` and `<id>-writer.2`, say). Each
 attempt of a CreateVolume adds its own generation of logins, and the
 attempt that made the Secret removes the others when it commits them
-([csi](../csi.md#15-remote-backed-volumes)). A node plugin that stopped
-between the Secret and the commit leaves them: logins whose passwords no
-one holds, since a failed attempt never wrote them anywhere. The Secret's
+([csi](../csi.md#15-remote-backed-volumes)). A create that stopped
+between the Secret and its commit leaves them (its node plugin stopped,
+the Secret's create answered with no reply, or the commit failed on one of
+two repositories): logins whose passwords no one holds, since a failed
+attempt never wrote them anywhere. The Secret's
 own logins work. To remove the others, read which generation the Secret
 names, then rotate that kind as above: `rotate finish` keeps only the
 newest.

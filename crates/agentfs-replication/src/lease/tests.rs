@@ -23,6 +23,14 @@ struct Fake {
     pushes: Vec<Vec<RefUpdate>>,
     /// Each push answers this, and changes nothing, while set.
     refuse: Option<Pushed>,
+    /// Commits the kept repository lacks: a line commit naming one is
+    /// refused, as `git commit-tree` refuses a missing parent.
+    missing: std::collections::BTreeSet<CommitId>,
+    /// Each fetch fails with this while set (the home down).
+    fetch_fails: Option<RemoteFailure>,
+    /// Whether a fetch brings the `missing` commits (the home holds them).
+    home_holds: bool,
+    fetches: usize,
 }
 
 impl Remote for Fake {
@@ -40,7 +48,21 @@ impl Remote for Fake {
             .collect())
     }
 
-    fn fetch(&mut self, _: &[RemoteRef], _: Depth) -> Result<(), RemoteFailure> {
+    /// As git's: a ref the home lacks is refused.
+    fn fetch(&mut self, refs: &[RemoteRef], _: Depth) -> Result<(), RemoteFailure> {
+        self.fetches += 1;
+        if let Some(failure) = &self.fetch_fails {
+            return Err(failure.clone());
+        }
+        if let Some(absent) = refs.iter().find(|r| !self.refs.contains_key(r.as_str())) {
+            return Err(RemoteFailure::NotSent {
+                label: AlarmLabel::Unreachable,
+                message: format!("couldn't find remote ref {}", absent.as_str()),
+            });
+        }
+        if self.home_holds {
+            self.missing.clear();
+        }
         Ok(())
     }
 
@@ -73,6 +95,11 @@ impl Remote for Fake {
 
 impl LineObjects for Fake {
     fn write_line(&mut self, line: &LineCommit) -> Result<LineValue, LocalFailure> {
+        if let Some(absent) = parents(line).iter().find(|p| self.missing.contains(p)) {
+            return Err(LocalFailure {
+                message: format!("fatal: {absent:?} is not a valid object"),
+            });
+        }
         self.next += 1;
         let at = CommitId::from_bytes([self.next; 20]);
         self.lines.insert(at, line.clone());
@@ -89,7 +116,7 @@ impl LineObjects for Fake {
     }
 
     fn reaches(&mut self, tip: CommitId, of: CommitId) -> Result<bool, LocalFailure> {
-        Ok(tip == of)
+        Ok(tip == of && !self.missing.contains(&tip))
     }
 
     fn owner(
@@ -307,4 +334,64 @@ fn a_landed_value_reads_back_from_its_objects() {
     let (absent, _) =
         LineValue::decoded(CommitId::from_bytes([99; 20]), &encode(first.line())).unwrap();
     assert!(Landed::read_back(lease.remote(), &absent).is_err());
+}
+
+/// A release over tips the cache lacks (a take's, before its lay-out's
+/// fetch) fetches the line's history first: written once the home holds
+/// them; a fetch that fails (the home down) is a remote failure, retried;
+/// one that brings nothing is local. Never a line commit written over a
+/// missing parent. Mutation: write without fetching → red.
+#[test]
+fn a_line_over_missing_tips_fetches_them_first() {
+    let down = RemoteFailure::NotSent {
+        label: AlarmLabel::Unreachable,
+        message: "down".into(),
+    };
+    for (fails, holds) in [(true, true), (false, false), (false, true)] {
+        let (mut lease, first) = created("pod-a");
+        lease.remote().missing.insert(tips(2).root);
+        lease.remote().home_holds = holds;
+        lease.remote().fetch_fails = fails.then(|| down.clone());
+        let released = lease.prepare_release(&first, &tips(2));
+        match (fails, holds) {
+            (true, _) => assert_eq!(released.unwrap_err(), LeaseError::Remote(down.clone())),
+            (false, false) => assert!(
+                matches!(released, Err(LeaseError::Local(_))),
+                "{released:?}"
+            ),
+            (false, true) => {
+                let pending = released.unwrap();
+                assert_eq!(pending.line.tips(), &tips(2));
+            }
+        }
+        assert_eq!(lease.remote().fetches, 1, "fails {fails}, holds {holds}");
+    }
+}
+
+/// A line commit over a commit the cache lacks while the home has no line
+/// to fetch it from (a create's own tips missing, a line deleted on the
+/// home) is a local failure, the cache's own, and nothing is fetched: never
+/// a remote failure retried for good. Mutation: fetch whatever the home
+/// lacks → red (a remote failure).
+#[test]
+fn a_missing_parent_with_no_line_to_fetch_is_local() {
+    let mut lease = HomeLease::new(Fake::default(), identity(), label("pod-a"));
+    lease.remote().missing.insert(tips(1).root);
+    assert!(
+        matches!(lease.create(&tips(1)), Err(CreateRefused::Local(_))),
+        "a create over a tip the cache lost"
+    );
+    assert_eq!(lease.remote().fetches, 0);
+    let (mut lease, first) = created("pod-a");
+    let line = lease.prefix.line();
+    lease.remote().refs.remove(line.as_str());
+    lease.remote().missing.insert(tips(2).root);
+    assert!(
+        matches!(
+            lease.prepare_release(&first, &tips(2)),
+            Err(LeaseError::Local(_))
+        ),
+        "a release once the home's line is gone"
+    );
+    assert_eq!(lease.remote().fetches, 0);
 }
