@@ -20,8 +20,8 @@ agentfs-model = { version = "0.0.0", path = "../agentfs-model" }
 agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }
 # The home replay (home.rs): each node's host of a cache, `HomeHost`.
 agentfs-service = { version = "0.1.0", path = "../agentfs-service" }
-# The home replay (home.rs): a home on real git that pauses a push in
-# `pre-receive` and loses a reply.
+# The home replay (home.rs): a home on real git, each node reaching it
+# through a front that holds its pushes and loses their replies.
 agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 # The home replay (home.rs): the git program a host reaches its home through.
 agentfs-transport = { version = "0.1.0", path = "../agentfs-transport" }
