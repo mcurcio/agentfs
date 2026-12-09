@@ -3593,3 +3593,14 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   from a cache with no history, or treat missing tip objects as a home failure to retry. That is not S10's file. The
   replay could wait for `FetchHistory` in the take's step, since the model lays out in that step, and seed 22 alone
   would then pass. That would hide this host bug, so it was not done. The done condition is not weakened.
+
+## 2026-12-09, milestone 2 closing round 2, item 4: the brief's fact count
+
+- **What the brief says:** docs/library/transport.md names 15 of the design's 23 git facts; F6, F9, F13, F16, D5 and
+  D6 are unnamed, and "F7 only in agentfs-os".
+- **Where it is wrong:** the design's table (8f793d9, the removed page's fact list) has 24 rows (transport.md named 16), and F14 was also
+  unnamed by its id (transport.md said only "its fsck list"). The `F7` in `crates/agentfs-os/src/shared_fs.rs` is
+  not the design's F7 ("only `pre-receive` sees every command"): it is an older decision's label, a reference to
+  no page; left as it is (not a docs file of this item).
+- **Done:** F6, F7, F13, D5 and D6 are tests in `crates/agentfs-transport/tests/home/facts.rs`; F9, F14 and F16
+  are named in transport.md with the tests that check them where they run (CI scripts, `agentfs-csi`).
