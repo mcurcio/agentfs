@@ -120,7 +120,7 @@ diagnose) diagnose; exit 0 ;;
 *) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
 esac
 
-: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}"
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
 REMOTE=$GIT_SERVER_REPOS/history.git
 
 set_password() { # user password
@@ -277,11 +277,17 @@ ports:
   - name: http
     port: 8080
     protocol: TCP
+  - name: https
+    port: 8443
+    protocol: TCP
 endpoints:
   - addresses: ["$GW"]
 EOF
 case "${CSI_INSTALL:-kustomize}" in
-kustomize) kubectl apply -k ci/k8s-csi/driver ;;
+kustomize)
+  runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
+  kubectl apply -k ci/k8s-csi/driver
+  ;;
 chart) helm status agentfs-csi -n "$DNS" >/dev/null || fail "no agentfs-csi release (ci/helm-csi-install.sh)" ;;
 *) fail "CSI_INSTALL is kustomize or chart, not $CSI_INSTALL" ;;
 esac

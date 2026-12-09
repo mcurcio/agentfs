@@ -26,7 +26,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use agentfs_contracts::host::{Envelope, Reply, Request};
+use agentfs_contracts::identity::{self, claim_id};
 use agentfs_contracts::ports::{Found, StateArea as _};
+use agentfs_contracts::volume::VolumeHome;
 use agentfs_csi::controller::ControllerService;
 use agentfs_csi::csi::v1::controller_client::ControllerClient;
 use agentfs_csi::csi::v1::node_client::NodeClient;
@@ -268,6 +270,11 @@ impl Driver {
     }
 }
 
+/// The CSI handle of the claim whose PV is `pv`: its volume id.
+fn handle_of(pv: &str) -> String {
+    claim_id(pv).0.hyphenated().to_string()
+}
+
 fn mount_cap() -> VolumeCapability {
     VolumeCapability {
         access_mode: Some(AccessMode {
@@ -332,7 +339,7 @@ fn fork_req(name: &str, source: &str, extra: &[(&str, &str)]) -> CreateVolumeReq
 }
 
 fn publish_req(target: &Path, context: HashMap<String, String>) -> NodePublishVolumeRequest {
-    publish_claim_req("pvc-1", target, context)
+    publish_claim_req(&handle_of("pvc-1"), target, context)
 }
 
 fn publish_claim_req(
@@ -350,7 +357,7 @@ fn publish_claim_req(
 }
 
 fn unpublish_req(target: &Path) -> NodeUnpublishVolumeRequest {
-    unpublish_claim_req("pvc-1", target)
+    unpublish_claim_req(&handle_of("pvc-1"), target)
 }
 
 fn unpublish_claim_req(claim: &str, target: &Path) -> NodeUnpublishVolumeRequest {
@@ -361,7 +368,7 @@ fn unpublish_claim_req(claim: &str, target: &Path) -> NodeUnpublishVolumeRequest
 }
 
 fn delete_req() -> DeleteVolumeRequest {
-    delete_claim_req("pvc-1")
+    delete_claim_req(&handle_of("pvc-1"))
 }
 
 fn delete_claim_req(claim: &str) -> DeleteVolumeRequest {
@@ -374,10 +381,18 @@ fn delete_claim_req(claim: &str) -> DeleteVolumeRequest {
 /// The trees the source's hosts answered fork creates with, in order
 /// (`fork/<n>`).
 fn forked_trees(d: &Driver) -> Vec<String> {
-    let prefix = "line host pvc-1 {\"forked\":{\"tree\":\"";
+    let prefix = format!(
+        "line host {} {{\"forked\":{{\"tree\":\"",
+        handle_of("pvc-1")
+    );
     d.events()
         .iter()
-        .filter_map(|e| e.strip_prefix(prefix)?.split('"').next().map(str::to_owned))
+        .filter_map(|e| {
+            e.strip_prefix(&prefix)?
+                .split('"')
+                .next()
+                .map(str::to_owned)
+        })
         .collect()
 }
 
@@ -526,15 +541,14 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
         .into_inner()
         .volume
         .unwrap();
-    assert_eq!(created.volume_id, "pvc-1");
-    assert_eq!(
-        created.volume_context,
-        HashMap::from([
-            ("profile".to_owned(), "p".to_owned()),
-            ("volume".to_owned(), "apps.data.pvc-1".to_owned())
-        ])
-    );
-    let state = d.layout.state("pvc-1");
+    let v1 = handle_of("pvc-1");
+    assert_eq!(created.volume_id, v1);
+    assert_eq!(created.volume_context["profile"], "p");
+    let claim =
+        identity::parse(&v1, &created.volume_context.clone().into_iter().collect()).unwrap();
+    assert_eq!(claim.volume.name.as_str(), "apps.data.pvc-1");
+    assert_eq!(claim.home, VolumeHome::Node);
+    let state = d.layout.state(&v1);
     let Found::Volume(identity) = TreeStateArea::at(&state).inspect().unwrap() else {
         panic!("no tree volume at {}", state.display());
     };
@@ -546,8 +560,8 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
     );
     let installed = state.join("history.git/info/exclude");
     assert_eq!(fs::read_to_string(&installed).unwrap(), EXCLUDE);
-    assert!(d.layout.csi_json("pvc-1").exists());
-    assert_eq!(d.count("spawn init pvc-1"), 1);
+    assert!(d.layout.csi_json(&v1).exists());
+    assert_eq!(d.count(&format!("spawn init {v1}")), 1);
 
     // Idempotent; another capacity is ALREADY_EXISTS.
     let again = c
@@ -565,24 +579,24 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
     // installs the rules again before it opens the volume.
     fs::write(d.layout.profiles.join("p.exclude"), "*.log\n").unwrap();
     c.delete_volume(delete_req()).await.unwrap();
-    assert_eq!(d.count("spawn host pvc-1"), 1, "{:?}", d.events());
-    d.until("exit host pvc-1 exit code 0", 1).await;
+    assert_eq!(d.count(&format!("spawn host {v1}")), 1, "{:?}", d.events());
+    d.until(&format!("exit host {v1} exit code 0"), 1).await;
     assert_eq!(
-        d.count("exit host pvc-1 exit code 0"),
+        d.count(&format!("exit host {v1} exit code 0")),
         1,
         "the host drained and Volume released the volume: {:?}",
         d.events()
     );
     assert_eq!(fs::read_to_string(&installed).unwrap(), "*.log\n");
-    assert!(!d.layout.csi_json("pvc-1").exists());
-    assert!(d.layout.retained_json("pvc-1").exists());
+    assert!(!d.layout.csi_json(&v1).exists());
+    assert!(d.layout.retained_json(&v1).exists());
     assert!(matches!(
         TreeStateArea::at(&state).inspect().unwrap(),
         Found::Volume(_)
     ));
     // Gone already: done.
     c.delete_volume(delete_req()).await.unwrap();
-    assert_eq!(d.count("spawn host pvc-1"), 1);
+    assert_eq!(d.count(&format!("spawn host {v1}")), 1);
     d.stop().await;
 }
 
@@ -593,12 +607,13 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_claim_is_a_keyed_fork_and_delete_ends_it() {
     let d = Driver::start().await;
+    let v1 = handle_of("pvc-1");
     let mut c = d.controller();
     c.create_volume(create_req(1 << 30)).await.unwrap();
-    let state = d.layout.state("pvc-1");
+    let state = d.layout.state(&v1);
     let req = fork_req(
         "pvc-2",
-        "pvc-1",
+        &v1,
         &[("landing", "automatic"), ("link", "linked")],
     );
     let created = c
@@ -611,24 +626,27 @@ async fn a_fork_claim_is_a_keyed_fork_and_delete_ends_it() {
     assert_eq!(created.volume_id, "pvc-2");
     assert_eq!(
         created.volume_context,
-        HashMap::from([("source".to_owned(), "pvc-1".to_owned())])
+        HashMap::from([("source".to_owned(), v1.clone())])
     );
     assert_eq!(created.content_source, req.volume_content_source);
     let trees = forked_trees(&d);
     assert_eq!(trees.len(), 1, "{:?}", d.events());
     let fork_ref = format!("refs/agentfs/trees/{}", trees[0]);
     assert_eq!(refs(&state, &fork_ref), vec![fork_ref.clone()]);
-    assert_eq!(d.count("spawn host pvc-1"), 1);
-    d.until("exit host pvc-1 exit code 0", 1).await;
+    assert_eq!(d.count(&format!("spawn host {v1}")), 1);
+    d.until(&format!("exit host {v1} exit code 0"), 1).await;
     assert_eq!(
-        d.count("exit host pvc-1 exit code 0"),
+        d.count(&format!("exit host {v1} exit code 0")),
         1,
         "the host started for the call stopped after it: {:?}",
         d.events()
     );
     let record = fs::read_to_string(d.layout.csi_json("pvc-2")).unwrap();
     assert!(record.contains("\"kind\": \"fork\""), "{record}");
-    assert!(record.contains("\"source\": \"pvc-1\""), "{record}");
+    assert!(
+        record.contains(&format!("\"source\": \"{v1}\"")),
+        "{record}"
+    );
     assert!(
         !d.layout.state("pvc-2").exists(),
         "a fork claim has no state"
@@ -643,7 +661,7 @@ async fn a_fork_claim_is_a_keyed_fork_and_delete_ends_it() {
         .volume
         .unwrap();
     assert_eq!(again, created);
-    assert_eq!(d.count("spawn host pvc-1"), 1);
+    assert_eq!(d.count(&format!("spawn host {v1}")), 1);
 
     c.delete_volume(delete_claim_req("pvc-2")).await.unwrap();
     assert!(!d.layout.volume_dir("pvc-2").exists());
@@ -653,11 +671,15 @@ async fn a_fork_claim_is_a_keyed_fork_and_delete_ends_it() {
     assert!(err.message().contains("ended"), "{}", err.message());
     assert!(!d.layout.csi_json("pvc-2").exists());
     // A host for each call, each stopped after it.
-    assert_eq!(d.count("spawn host pvc-1"), 3);
-    d.until("exit host pvc-1 exit code 0", 3).await;
-    assert_eq!(d.count("exit host pvc-1 exit code 0"), 3);
+    assert_eq!(d.count(&format!("spawn host {v1}")), 3);
+    d.until(&format!("exit host {v1} exit code 0"), 3).await;
+    assert_eq!(d.count(&format!("exit host {v1} exit code 0")), 3);
     c.delete_volume(delete_claim_req("pvc-2")).await.unwrap();
-    assert_eq!(d.count("spawn host pvc-1"), 3, "gone already: no host");
+    assert_eq!(
+        d.count(&format!("spawn host {v1}")),
+        3,
+        "gone already: no host"
+    );
     d.stop().await;
 }
 
@@ -666,12 +688,13 @@ async fn a_fork_claim_is_a_keyed_fork_and_delete_ends_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approvals_and_forks_of_forks_are_refused_by_trees() {
     let d = Driver::start().await;
+    let v1 = handle_of("pvc-1");
     let mut c = d.controller();
     c.create_volume(create_req(1 << 30)).await.unwrap();
-    let state = d.layout.state("pvc-1");
+    let state = d.layout.state(&v1);
     let before = refs(&state, "refs/agentfs/trees/");
     let err = c
-        .create_volume(fork_req("pvc-2", "pvc-1", &[("landing", "approval")]))
+        .create_volume(fork_req("pvc-2", &v1, &[("landing", "approval")]))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
@@ -684,9 +707,7 @@ async fn approvals_and_forks_of_forks_are_refused_by_trees() {
     assert_eq!(refs(&state, "refs/agentfs/trees/"), before, "no fork made");
     assert!(forked_trees(&d).is_empty(), "{:?}", d.events());
 
-    c.create_volume(fork_req("pvc-3", "pvc-1", &[]))
-        .await
-        .unwrap();
+    c.create_volume(fork_req("pvc-3", &v1, &[])).await.unwrap();
     assert_eq!(forked_trees(&d).len(), 1, "{:?}", d.events());
     assert_eq!(refs(&state, "refs/agentfs/trees/").len(), before.len() + 1);
 
@@ -709,7 +730,8 @@ async fn approvals_and_forks_of_forks_are_refused_by_trees() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recording_format_volume_is_not_published() {
     let d = Driver::start().await;
-    let state = d.layout.state("pvc-1");
+    let v1 = handle_of("pvc-1");
+    let state = d.layout.state(&v1);
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("journal"), "recording\n").unwrap();
     let target = d.target("p0");
@@ -756,6 +778,7 @@ fn root_and_fuse() -> bool {
 /// DeleteVolume keeps the volume.
 async fn a_pod_view_at_the_kubelet_target() {
     let d = Driver::start().await;
+    let v1 = handle_of("pvc-1");
     let created = d
         .controller()
         .create_volume(create_req(1 << 30))
@@ -765,7 +788,7 @@ async fn a_pod_view_at_the_kubelet_target() {
         .volume
         .unwrap();
     let context = pod_info(&created.volume_context);
-    let state = d.layout.state("pvc-1");
+    let state = d.layout.state(&v1);
     let target = d.target("p0");
     // The operator edits the profile: the host the publish starts installs
     // the rules again before it opens the volume.
@@ -802,7 +825,7 @@ async fn a_pod_view_at_the_kubelet_target() {
     n.node_publish_volume(publish_req(&target, context.clone()))
         .await
         .unwrap();
-    assert_eq!(d.count("spawn host pvc-1"), 1);
+    assert_eq!(d.count(&format!("spawn host {v1}")), 1);
 
     // A killed host comes back: its view opened again over the stale mount.
     let pids = host_pids(&state);
@@ -812,9 +835,11 @@ async fn a_pod_view_at_the_kubelet_target() {
         .status()
         .unwrap();
     assert!(killed.success());
-    d.until("exit host pvc-1 killed by SIGKILL", 1).await;
-    d.until("line host pvc-1 {\"reconciled\"", 2).await;
-    assert_eq!(d.count("spawn host pvc-1"), 2);
+    d.until(&format!("exit host {v1} killed by SIGKILL"), 1)
+        .await;
+    d.until(&format!("line host {v1} {{\"reconciled\""), 2)
+        .await;
+    assert_eq!(d.count(&format!("spawn host {v1}")), 2);
     assert!(
         matches!(mount_state(&target).unwrap(), MountState::Live { .. }),
         "{:?}",
@@ -835,9 +860,9 @@ async fn a_pod_view_at_the_kubelet_target() {
         0,
         "no agentfs mount is left"
     );
-    d.until("exit host pvc-1 exit code 0", 1).await;
+    d.until(&format!("exit host {v1} exit code 0"), 1).await;
     assert_eq!(
-        d.count("exit host pvc-1 exit code 0"),
+        d.count(&format!("exit host {v1} exit code 0")),
         1,
         "the host stopped after its last view: {:?}",
         d.events()
@@ -851,9 +876,9 @@ async fn a_pod_view_at_the_kubelet_target() {
     );
 
     d.controller().delete_volume(delete_req()).await.unwrap();
-    assert!(d.layout.retained_json("pvc-1").exists());
-    d.until("exit host pvc-1 exit code 0", 2).await;
-    assert_eq!(d.count("exit host pvc-1 exit code 0"), 2);
+    assert!(d.layout.retained_json(&v1).exists());
+    d.until(&format!("exit host {v1} exit code 0"), 2).await;
+    assert_eq!(d.count(&format!("exit host {v1} exit code 0")), 2);
     let _ = &d.dir;
     d.stop().await;
 }
@@ -864,6 +889,7 @@ async fn a_pod_view_at_the_kubelet_target() {
 /// fork has had its writer.
 async fn a_fork_claims_view_beside_its_source() {
     let d = Driver::start().await;
+    let v1 = handle_of("pvc-1");
     let mut c = d.controller();
     let source = c
         .create_volume(create_req(1 << 30))
@@ -873,14 +899,14 @@ async fn a_fork_claims_view_beside_its_source() {
         .volume
         .unwrap();
     let fork = c
-        .create_volume(fork_req("pvc-2", "pvc-1", &[]))
+        .create_volume(fork_req("pvc-2", &v1, &[]))
         .await
         .unwrap()
         .into_inner()
         .volume
         .unwrap();
     let tree = forked_trees(&d).pop().unwrap();
-    let state = d.layout.state("pvc-1");
+    let state = d.layout.state(&v1);
     let (a, b) = (d.target("a"), d.target("b"));
     let mut n = d.node();
     n.node_publish_volume(publish_req(&a, pod_info(&source.volume_context)))
@@ -898,7 +924,7 @@ async fn a_fork_claims_view_beside_its_source() {
         .await
         .unwrap();
     // CreateVolume's host, then one host for both views.
-    assert_eq!(d.count("spawn host pvc-1"), 2, "{:?}", d.events());
+    assert_eq!(d.count(&format!("spawn host {v1}")), 2, "{:?}", d.events());
     assert_eq!(
         mount_state(&b).unwrap(),
         MountState::Live {
@@ -915,8 +941,10 @@ async fn a_fork_claims_view_beside_its_source() {
         .status()
         .unwrap();
     assert!(killed.success());
-    d.until("exit host pvc-1 killed by SIGKILL", 1).await;
-    d.until("line host pvc-1 {\"reconciled\"", 3).await;
+    d.until(&format!("exit host {v1} killed by SIGKILL"), 1)
+        .await;
+    d.until(&format!("line host {v1} {{\"reconciled\""), 3)
+        .await;
     for at in [&a, &b] {
         assert!(
             matches!(mount_state(at).unwrap(), MountState::Live { .. }),
@@ -969,11 +997,11 @@ async fn a_fork_claims_view_beside_its_source() {
     assert_eq!(
         err.message(),
         format!(
-            "volume pvc-1 is in use on this node (published at {}); nothing deleted",
+            "volume {v1} is in use on this node (published at {}); nothing deleted",
             b.display()
         )
     );
-    assert!(d.layout.csi_json("pvc-1").exists(), "nothing deleted");
+    assert!(d.layout.csi_json(&v1).exists(), "nothing deleted");
 
     // The last view closed: the host drains, and Volume releases only with
     // every queue empty, so its exit is the landing's event.
@@ -981,9 +1009,9 @@ async fn a_fork_claims_view_beside_its_source() {
         .await
         .unwrap();
     // This plugin's log starts at the restart: its one host has exited.
-    d.until("exit host pvc-1 exit code 0", 1).await;
+    d.until(&format!("exit host {v1} exit code 0"), 1).await;
     assert_eq!(
-        d.count("exit host pvc-1 exit code 0"),
+        d.count(&format!("exit host {v1} exit code 0")),
         1,
         "{:?}",
         d.events()
@@ -1015,7 +1043,7 @@ async fn a_fork_claims_view_beside_its_source() {
     n.node_unpublish_volume(unpublish_req(&a)).await.unwrap();
     c.delete_volume(delete_claim_req("pvc-2")).await.unwrap();
     c.delete_volume(delete_req()).await.unwrap();
-    assert!(d.layout.retained_json("pvc-1").exists());
+    assert!(d.layout.retained_json(&v1).exists());
     d.stop().await;
 }
 
@@ -1026,6 +1054,7 @@ async fn a_fork_claims_view_beside_its_source() {
 /// completes A's NodeUnpublish.
 async fn a_held_close_stalls_only_its_claim() {
     let d = Driver::start().await;
+    let v1 = handle_of("pvc-1");
     let mut c = d.controller();
     let source = c
         .create_volume(create_req(1 << 30))
@@ -1035,7 +1064,7 @@ async fn a_held_close_stalls_only_its_claim() {
         .volume
         .unwrap();
     let fork = c
-        .create_volume(fork_req("pvc-2", "pvc-1", &[]))
+        .create_volume(fork_req("pvc-2", &v1, &[]))
         .await
         .unwrap()
         .into_inner()
@@ -1053,7 +1082,8 @@ async fn a_held_close_stalls_only_its_claim() {
         let a = a.clone();
         async move { n.node_unpublish_volume(unpublish_req(&a)).await }
     });
-    d.until("send host pvc-1 {\"op\":\"close\"", 1).await;
+    d.until(&format!("send host {v1} {{\"op\":\"close\""), 1)
+        .await;
     let err = n
         .node_unpublish_volume(unpublish_req(&a))
         .await
@@ -1084,7 +1114,7 @@ async fn a_held_close_stalls_only_its_claim() {
     n.node_unpublish_volume(unpublish_claim_req("pvc-2", &b))
         .await
         .unwrap();
-    d.until("exit host pvc-1 exit code 0", 2).await;
+    d.until(&format!("exit host {v1} exit code 0"), 2).await;
     c.delete_volume(delete_claim_req("pvc-2")).await.unwrap();
     c.delete_volume(delete_req()).await.unwrap();
     d.stop().await;
@@ -1145,8 +1175,13 @@ async fn the_tracer_through_the_plugin() {
         .volume
         .unwrap();
     let handle = created.volume_id.clone();
-    let id = created.volume_context["volumeId"].clone();
-    let volume = created.volume_context["volume"].clone();
+    let claim = identity::parse(
+        &handle,
+        &created.volume_context.clone().into_iter().collect(),
+    )
+    .unwrap();
+    let id = claim.volume.id.0.hyphenated().to_string();
+    let volume = claim.volume.name.as_str().to_owned();
     let line = format!("refs/agentfs/{volume}/v0/line");
     let cache = d.layout.node_state.join("caches").join(&id);
     let target = d.target("home-0");

@@ -179,3 +179,13 @@ cache_phase() { # node node-state id
 pv_identity() { # pv jq-path
   kubectl get pv "$1" -o jsonpath='{.spec.csi.volumeAttributes.identity}' | jq -r "$2"
 }
+
+# Creates the Secret <name> in <namespace> holding the runner's git server's
+# CA ($GIT_SERVER_DIR/tls/ca.crt, ci/git-http-server.sh) as <key>, before
+# the kustomization that names the Secret applies its other keys: apply
+# keeps a key it never managed. A remote's login goes over https:// only
+# (docs/remotes.md), so every CI remote with a login names that CA.
+runner_ca_secret() { # namespace name key
+  : "${GIT_SERVER_DIR:?start ci/git-http-server.sh first}"
+  kubectl -n "$1" create secret generic "$2" --from-file="$3=$GIT_SERVER_DIR/tls/ca.crt"
+}

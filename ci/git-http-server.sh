@@ -23,9 +23,11 @@
 # GIT_SERVER_EXTRA_LISTEN=<ip> also serves http on <ip>:8080 and https on
 # <ip>:8443, for clients that cannot reach the runner's loopback (pods in a
 # kind cluster reach the kind network's gateway). The certificate is also
-# valid for git-server.agentfs-csi.svc.cluster.local, the Service
-# ci/k8s-csi/driver/git-server.yaml gives the server in the cluster: a home
-# takes a login over https:// only (docs/remotes.md). The CA is
+# valid for git-server.agentfs-csi.svc.cluster.local and
+# git-server.agentfs-e2e.svc.cluster.local, the Services
+# ci/k8s-csi/driver/git-server.yaml and ci/k8s/git-server.yaml give the
+# server in the cluster: a login goes over https:// only (docs/remotes.md),
+# runner_ca_secret (ci/lib.sh) hands pods the CA. The CA is
 # $GIT_SERVER_DIR/tls/ca.crt. 127.0.0.1 is always served.
 #
 # GIT_SERVER_LFS=1 adds Git LFS routes for ci/lfs-server.sh:
@@ -70,7 +72,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=agentfs CI CA" \
   -keyout "$dir/tls/ca.key" -out "$dir/tls/ca.crt" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
   -keyout "$dir/tls/server.key" -out "$dir/tls/server.csr" 2>/dev/null
-printf 'subjectAltName=DNS:localhost,DNS:git-server.agentfs-csi.svc.cluster.local\n' \
+printf 'subjectAltName=DNS:localhost,DNS:git-server.agentfs-csi.svc.cluster.local,DNS:git-server.agentfs-e2e.svc.cluster.local\n' \
   >"$dir/tls/san.ext"
 openssl x509 -req -in "$dir/tls/server.csr" -CA "$dir/tls/ca.crt" \
   -CAkey "$dir/tls/ca.key" -CAcreateserial -days 2 -extfile "$dir/tls/san.ext" \

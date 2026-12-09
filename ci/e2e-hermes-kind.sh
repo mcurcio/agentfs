@@ -101,9 +101,10 @@ dind_exec() { k exec "$POD" -c dind -- "$@"; }
 model_exec() { k exec deploy/model -- "$@"; }
 if [ "$MODE" = csi ]; then
   # The volume's state area on the node, and the plugin's log, which
-  # carries its hosts' output (each line `[host <pv>] ...`): its previous
-  # container's, if any, then this one's.
-  history() { in_plugin git --git-dir "$BASE/$PV/state/history.git" "$@"; }
+  # carries its hosts' output (each line `[host <handle>] ...`): its
+  # previous container's, if any, then this one's. A volume's directory is
+  # its CSI handle, the volume id, never its PV name.
+  history() { in_plugin git --git-dir "$BASE/$HANDLE/state/history.git" "$@"; }
   agentfs_logs() {
     kd logs "$(plugin_pod)" -c agentfs-csi --previous 2>/dev/null || true
     kd logs "$(plugin_pod)" -c agentfs-csi
@@ -138,7 +139,10 @@ if [ "${1:-}" = diagnose ]; then
     done
   fi
   POD=$(k get pod -l "$APP" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
-  [ "$MODE" != csi ] || PV=$(k get pvc hermes -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+  if [ "$MODE" = csi ]; then
+    PV=$(k get pvc hermes -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+    [ -z "$PV" ] || HANDLE=$(k get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null)
+  fi
   if [ -n "$POD" ]; then
     step "diagnose: the volume's history"
     history log --stat -5 root
@@ -219,7 +223,7 @@ pins_agree() {
 database_at_its_last_point() { # db
   local db=$1 dir area member said deadline=$((SECONDS + 120))
   dir=$(mktemp -d)
-  area=$BASE/$PV/state/untracked/root
+  area=$BASE/$HANDLE/state/untracked/root
   # The host's stop drains, so its last point is built once the pod is
   # gone; the loop only absorbs the unpublish's end.
   until said=$(group_differs "$db" "$dir" "$area") && [ -z "$said" ]; do
@@ -267,7 +271,9 @@ if [ "$MODE" = csi ]; then
   wait_ready
   PV=$(k get pvc hermes -o jsonpath='{.spec.volumeName}')
   [ -n "$PV" ] || fail "the claim is not bound"
-  echo "volume $PV, history $BASE/$PV/state/history.git"
+  HANDLE=$(k get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
+  [ -n "$HANDLE" ] || fail "the volume $PV has no handle"
+  echo "volume $PV, handle $HANDLE, history $BASE/$HANDLE/state/history.git"
   hermes_check_startup
 else
   step "deploy ci/hermes/k8s/$MODE"
