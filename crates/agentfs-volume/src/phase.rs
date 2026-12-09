@@ -19,6 +19,9 @@
 //!   while a take or a stage is pending answers `Aborted` and changes
 //!   nothing, and the kubelet's retry finds the write resolved. So a
 //!   `Leaving` cache's pending is always its release.
+//! - A restarted `Serving` cache opens its views before its line is judged
+//!   or confirmed: its record proves the stage landed, so a home that is
+//!   down holds no view.
 //! - [`Effect::CloseView`] and [`Effect::OpenView`] are idempotent. A
 //!   `Leaving` cache waits on [`PhaseEvent::Built`], which the host feeds
 //!   once the view is closed and the journal built through its last record;
@@ -394,8 +397,11 @@ fn serving(
             Some(Answer::Aborted(Some(Blocked::Building))),
         ),
         (PhaseEvent::Unpublished, Some(_)) => stay(now, vec![], Some(Answer::Aborted(None))),
-        (PhaseEvent::Resumed, Some(_)) => stay(now, vec![Effect::Judge], None),
-        (PhaseEvent::Resumed, None) => stay(now, vec![Effect::Confirm], None),
+        // The record proves the stage landed: the views are served at once,
+        // whatever the home, and the line is judged meanwhile (overtaken, the
+        // cache is fenced and keeps recording under `fenced/`).
+        (PhaseEvent::Resumed, Some(_)) => stay(now, vec![Effect::OpenView, Effect::Judge], None),
+        (PhaseEvent::Resumed, None) => stay(now, vec![Effect::OpenView, Effect::Confirm], None),
         (PhaseEvent::Written(WriteOutcome::Landed { line: value, .. }), Some(p)) if value == p => {
             staged(value, vec![])
         }

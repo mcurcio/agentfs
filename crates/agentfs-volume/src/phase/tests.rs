@@ -553,6 +553,28 @@ fn a_moved_line_lays_out_over_the_kept_history() {
     assert_eq!(overtaken.effects, vec![Effect::Keep]);
 }
 
+/// A restarted serving cache serves its views before the home answers: the
+/// record proves its stage landed, so a home that is down holds no view. Its
+/// confirm judges the line meanwhile; overtaken, the cache is fenced with its
+/// view open and keeps recording under `fenced/`. Mutation: drop `OpenView`
+/// from a resumed `Serving` → red.
+#[test]
+fn a_resumed_serving_cache_serves_at_once() {
+    let resumed = run(Some(&serving(None)), PhaseEvent::Resumed);
+    assert_eq!(resumed.next, Some(serving(None)));
+    assert_eq!(resumed.effects, vec![Effect::OpenView, Effect::Confirm]);
+    let resumed = run(Some(&serving(Some(p()))), PhaseEvent::Resumed);
+    assert_eq!(resumed.effects, vec![Effect::OpenView, Effect::Judge]);
+    let overtaken = run(
+        Some(&serving(None)),
+        PhaseEvent::Judged(Judgment::Overtaken {
+            by: Some(label("pod-b")),
+        }),
+    );
+    assert_eq!(overtaken.next, Some(fenced(true, false)));
+    assert_eq!(overtaken.effects, vec![Effect::SaveFenced]);
+}
+
 #[test]
 fn restart_never_takes() {
     for (name, phase) in phases() {
@@ -563,10 +585,20 @@ fn restart_never_takes() {
             phase,
             Phase::LayingOut { line: Some(_), .. } | Phase::Serving { .. } | Phase::Leaving { .. }
         );
+        // A serving record proves its stage landed: its views open at once.
+        let open: &[Effect] = if matches!(phase, Phase::Serving { .. }) {
+            &[Effect::OpenView]
+        } else {
+            &[]
+        };
         if phase.pending().is_some() {
-            assert_eq!(resumed.effects, vec![Effect::Judge], "{name}");
+            assert_eq!(resumed.effects, [open, &[Effect::Judge]].concat(), "{name}");
         } else if landed {
-            assert_eq!(resumed.effects, vec![Effect::Confirm], "{name}");
+            assert_eq!(
+                resumed.effects,
+                [open, &[Effect::Confirm]].concat(),
+                "{name}"
+            );
         }
     }
     let settled = run(Some(&laying_out(None, None)), PhaseEvent::Resumed);

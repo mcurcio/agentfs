@@ -219,6 +219,8 @@ struct Node {
     /// `CloseViews` is left to the test.
     hold_close: bool,
     closes: usize,
+    /// How many times the host asked for its views served.
+    opens: usize,
 }
 
 impl Node {
@@ -235,6 +237,7 @@ impl Node {
             client: None,
             hold_close: false,
             closes: 0,
+            opens: 0,
         };
         node.open(made);
         node
@@ -297,7 +300,10 @@ impl Node {
         while let Some(next) = work.pop_front() {
             let event = match next {
                 HostWork::RunPatches => HomeEvent::PatchesRun,
-                HostWork::OpenViews => HomeEvent::ViewOpened,
+                HostWork::OpenViews => {
+                    self.opens += 1;
+                    HomeEvent::ViewOpened
+                }
                 HostWork::CloseViews => {
                     self.closes += 1;
                     if self.hold_close {
@@ -359,6 +365,17 @@ impl Node {
                 .unwrap_or_else(|_| panic!("waiting for {what}: the phase is {:?}", self.phase()));
             let turn = self.host().on(event).unwrap();
             self.handle(turn);
+        }
+    }
+
+    /// The host's wakes handed to it for `span`, whatever they do.
+    fn handle_for(&mut self, span: Duration) {
+        let deadline = Instant::now() + span;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            if let Ok(event) = self.events.recv_timeout(left) {
+                let turn = self.host().on(event).unwrap();
+                self.handle(turn);
+            }
         }
     }
 
@@ -794,13 +811,7 @@ fn a_failing_home_retries_on_its_schedule() {
         )
     });
     // Several of the schedule's retries fail.
-    let deadline = Instant::now() + Duration::from_millis(600);
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        if let Ok(event) = node.events.recv_timeout(left) {
-            let turn = node.host().on(event).unwrap();
-            node.handle(turn);
-        }
-    }
+    node.handle_for(Duration::from_millis(600));
     assert!(matches!(
         node.phase(),
         Some(Phase::Serving {
@@ -1050,4 +1061,128 @@ fn evict_removes_only_a_settled_cache() {
         evict(&cache, cache.lock().unwrap()).unwrap(),
         Evicted::Absent
     );
+}
+
+impl Node {
+    /// The home moved away: every call on it fails until [`Node::home_back`].
+    fn home_away(made: &Made) -> PathBuf {
+        let away = made.dir.path().join("away.git");
+        std::fs::rename(made.home.path(), &away).unwrap();
+        away
+    }
+
+    fn home_back(made: &Made, away: &Path) {
+        std::fs::rename(away, made.home.path()).unwrap();
+    }
+
+    /// The host's wakes handed to it until a call on the home failed.
+    fn until_a_call_failed(&mut self) {
+        self.until("a call on the home failed", |n| {
+            n.host
+                .as_ref()
+                .is_some_and(|host| host.watch().unsettled_for() > Duration::ZERO)
+        });
+    }
+}
+
+/// A host stopped while serving and opened again while its home is down
+/// serves its views at once: the record proves the stage landed. What the
+/// pod writes meanwhile is staged once the home is back. Mutation: drop
+/// `OpenView` from a resumed `Serving` → red.
+#[test]
+fn a_restart_serves_while_the_home_is_down() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write_staged(&made, "a.txt", b"one\n");
+    drop(node.host.take());
+    let away = Node::home_away(&made);
+    node.opens = 0;
+    node.open(&made);
+    assert_eq!(node.opens, 1, "the views are served at the restart");
+    node.until_a_call_failed();
+    assert!(node.serving(), "{:?}", node.phase());
+    node.write("b.txt", b"two\n");
+    Node::home_back(&made, &away);
+    let head = node.root_head();
+    node.until("the write staged", |n| {
+        n.serving() && made.line().1.tips().root == head
+    });
+    assert_eq!(made.line().1.hold(), Some(&label("pod-a")));
+}
+
+/// A restart whose line another pod took meanwhile serves at once, keeps
+/// recording, and is fenced once its confirm reads the line: what it
+/// recorded is saved under `fenced/<its hold>/`, the other pod's line
+/// untouched. Mutation: drop `OpenView` from a resumed `Serving` → red.
+#[test]
+fn a_restart_overtaken_keeps_recording_and_fences() {
+    let made = made("");
+    let mut a = Node::new(&made, "pod-a");
+    a.serve();
+    drop(a.host.take());
+    let mut b = Node::new(&made, "pod-b");
+    b.serve();
+    let (b_line, _) = made.line();
+    a.opens = 0;
+    a.open(&made);
+    assert_eq!(a.opens, 1, "the views are served at the restart");
+    a.write("a.txt", b"kept\n");
+    let head = a.root_head();
+    let fenced = prefix().fenced(&label("pod-a"), CarriedRef::Root);
+    a.until("fenced and saved", |n| {
+        matches!(
+            n.phase(),
+            Some(Phase::Fenced {
+                view_open: true,
+                saved: true,
+                ..
+            })
+        ) && made.refs().get(fenced.as_str()) == Some(&hex(head))
+    });
+    assert_eq!(made.line().0, b_line, "B's line is untouched");
+}
+
+/// A restart's confirm, owed while the home is down, survives an
+/// Unpublish: the leaving cache waits for its answer, then releases the
+/// line with every recorded change and settles, its views closed once.
+/// Mutations, each red: drop the confirm's retry once the phase changed
+/// kind (the turn never ends); step the journal's built wait while the
+/// confirm is owed (a release before the answer); ask the views closed
+/// again at the confirm's answer.
+#[test]
+fn a_restarts_confirm_survives_an_unpublish() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write_staged(&made, "a.txt", b"one\n");
+    drop(node.host.take());
+    let away = Node::home_away(&made);
+    node.open(&made);
+    node.until_a_call_failed();
+    node.write("b.txt", b"two\n");
+    let head = node.root_head();
+    let (answer, work) = node.unpublish();
+    assert_eq!(answer, Answer::Aborted(Some(Blocked::Building)));
+    assert_eq!(work, vec![HostWork::CloseViews]);
+    // Several of the confirm's retries fail; meanwhile the journal is built,
+    // and the release waits for the confirm's answer.
+    node.handle_for(Duration::from_millis(600));
+    assert!(
+        matches!(node.phase(), Some(Phase::Leaving { pending: None, .. })),
+        "no release before the confirm's answer: {:?}",
+        node.phase()
+    );
+    Node::home_back(&made, &away);
+    node.until("settled", |n| n.ended);
+    let (released, line) = made.line();
+    assert_eq!(line.kind(), LineKind::Release);
+    assert_eq!(line.tips().root, head);
+    assert_eq!(
+        node.phase(),
+        Some(Phase::Settled {
+            line: Some(line_value(&made, &released)),
+        })
+    );
+    assert_eq!(node.closes, 1, "the views are closed once");
 }
