@@ -199,7 +199,7 @@ enum Answered {
 #[derive(Debug)]
 enum Prep {
     Take(TakeRefused),
-    Local(LocalFailure),
+    Lease(LeaseError),
     /// The home could not be bound again (its hold or objects changed).
     Unbound(String),
 }
@@ -1113,8 +1113,10 @@ impl HomeHost {
                 self.failures = 0;
                 self.record_pending(pending)?;
             }
-            Answered::Prepared(Err(Prep::Local(failure))) => {
-                return Err(ServiceError::HomeLocal(failure));
+            // A tip's history not fetched: tried again on the schedule.
+            Answered::Prepared(Err(Prep::Lease(e))) => self.failed(effect, e, turn)?,
+            Answered::Prepared(Err(Prep::Take(TakeRefused::Remote(failure)))) => {
+                self.failed(effect, LeaseError::Remote(failure), turn)?;
             }
             Answered::Prepared(Err(Prep::Take(refused))) => {
                 eprintln!("tree HomeTakeRefused: {name}: the home {home}'s line: {refused:?}");
@@ -2024,10 +2026,10 @@ impl Bound {
                 Answered::Prepared(lease.prepare_take(&seen, &grant).map_err(Prep::Take))
             }
             Call::Stage(from, tips) => {
-                Answered::Prepared(lease.prepare_stage(&from, &tips).map_err(Prep::Local))
+                Answered::Prepared(lease.prepare_stage(&from, &tips).map_err(Prep::Lease))
             }
             Call::Release(from, tips) => {
-                Answered::Prepared(lease.prepare_release(&from, &tips).map_err(Prep::Local))
+                Answered::Prepared(lease.prepare_release(&from, &tips).map_err(Prep::Lease))
             }
             Call::Send(pending) => Answered::Sent(lease.send(&pending)),
             Call::Judge(pending) => Answered::Judged(lease.judge(&pending)),

@@ -1546,6 +1546,41 @@ mod tests {
         assert_eq!(users().len(), 2);
     }
 
+    /// An ensure that adds no login, with none named or only the held ones,
+    /// finds the repository and writes nothing.
+    /// Mutation: refuse every held login the request does not name.
+    #[test]
+    fn ensure_naming_no_login_finds_the_repository() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let first = VolumeLogins::generate(id).unwrap();
+        let held = request("east", id, &first);
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&held)),
+            EnsureResult::Created
+        );
+        let p = path("east", id);
+        let files = || {
+            [LoginKind::Writer, LoginKind::Producer]
+                .map(|kind| fs::read_to_string(f.admin.root().login_file(&p, kind)).unwrap())
+        };
+        let before = files();
+        let mut none = held.clone();
+        none.logins.clear();
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&none)),
+            EnsureResult::Exists
+        );
+        let mut writer_only = held.clone();
+        writer_only.logins.truncate(1);
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&writer_only)),
+            EnsureResult::Exists
+        );
+        assert_eq!(files(), before, "nothing written");
+    }
+
     /// Mutation: remove the repository with its logins.
     #[test]
     fn revoke_keeps_the_repository() {

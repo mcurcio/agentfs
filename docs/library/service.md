@@ -307,7 +307,9 @@ line stay for the next host.
 - `PhaseRefused`: the cache's phase machine refused an event.
 - `NoPod`: a `publish` named no pod uid.
 - `HomeLocal`: the cache's own objects failed a write to the home; the host
-  ends, and the next one resumes from the record.
+  ends, and the next one resumes from the record. A commit the cache lacks
+  is never this: the lease fetches it, and a fetch that fails is retried on
+  the schedule like any unreachable home.
 
 `bind`, `fork` and `end_keyed` answer their domain's error. `integrate`
 and `finish_integrations` answer `IntegrateError` (`NotOnLine`,

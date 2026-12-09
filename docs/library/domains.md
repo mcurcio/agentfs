@@ -148,7 +148,7 @@ over Replication's `Remote` and `LineObjects` ports (the transport's `GitProgram
 |---|---|
 | `create(&tips)` | Makes the volume there: its tips and a released `line` naming them, every ref expected absent, in one atomic push. A prefix whose line names this volume's id is adopted (`CreateRefused` otherwise) |
 | `read()` | The `line` as the home holds it (`LineSeen`), or none |
-| `prepare_take`, `prepare_stage`, `prepare_release` | The next line value built from a landed one: a take under a `TakeGrant`, a stage of new tips, the release of the last ones. The caller records it (`PhaseStore::record`) before it is sent |
+| `prepare_take`, `prepare_stage`, `prepare_release` | The next line value built from a landed one: a take under a `TakeGrant`, a stage of new tips, the release of the last ones. The caller records it (`PhaseStore::record`) before it is sent. No line commit is written over a parent the cache lacks (a take's tips before its lay-out fetched them): the line's full history is fetched first, and a fetch with no result is a `Remote` failure, retried |
 | `send(&pending)` | One atomic push of the changed refs and the new `line`, every ref leased: `WriteResult::Landed`, or a result to judge |
 | `judge(&pending)`, `confirm(&last)` | Whether a sent value landed, read back from the line: landed, overtaken by another hold, or not landed |
 | `reaches_all(&tips)`, `fetch_history(&at)` | Whether the line's history holds every tip; the line's full history fetched into the cache's objects |
