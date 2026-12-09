@@ -188,6 +188,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
         "overtaken",
         "failed",
         "built",
+        "fork ended",
     ];
     const LEAVING: &[&str] = &[
         "published",
@@ -222,6 +223,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
             "read none",
             "failed",
             "built",
+            "fork ended",
         ],
         "laying out, take pending" | "laying out, stage pending" => PENDING,
         "laying out, take landed" => &[
@@ -235,6 +237,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
             "laid out",
             "patches run",
             "view opened",
+            "fork ended",
         ],
         "serving" => &[
             "published",
@@ -564,4 +567,20 @@ fn a_cache_walks_from_publish_to_removal() {
         None,
     );
     assert_eq!(walk(PhaseEvent::Unpublished, &[], None), Some(Answer::Ok));
+}
+
+/// A fork's end while a cache lays out (a settle after a take, a `fork
+/// end`) changes nothing: the host feeds it after any call that may end a
+/// fork, before the cache serves too.
+#[test]
+fn fork_ended_while_laying_out_stays() {
+    for (name, phase) in phases() {
+        if !name.starts_with("laying out") {
+            continue;
+        }
+        let stepped = run(phase.as_ref(), PhaseEvent::ForkEnded);
+        assert_eq!(stepped.next, phase, "{name}");
+        assert!(stepped.effects.is_empty(), "{name}");
+        assert_eq!(stepped.answer, None, "{name}");
+    }
 }

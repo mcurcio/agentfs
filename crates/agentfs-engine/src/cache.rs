@@ -2,11 +2,14 @@
 //! (docs/target-architecture/future/remote-backed-rework.md, "The cache on the
 //! node and the plugin"): `<root>/locks/<id>`, the lock one host or one
 //! eviction holds, never removed; `<root>/caches/<id>/`, holding
-//! `phase.json`, the state area `state/` and each home's kept repository
+//! `phase.json`, a lay-out's fetches `fetch.git` (until the state area
+//! exists), the state area `state/` and each home's kept repository
 //! `remotes/<name>.git`. [`CacheDir`] is the adapter of the phase record's
 //! port ([`PhaseStore`]): each write a temporary file, fsync and rename, so a
 //! read needs no lock; it stamps the audit fields. Removal goes through
 //! `Removing` only, and the record is the last file removed.
+//! [`line_snapshot`] reads a landed line's lay-out input from the commits a
+//! lay-out fetched.
 
 use std::fs;
 use std::io;
@@ -14,7 +17,11 @@ use std::path::{Path, PathBuf};
 
 use agentfs_contracts::name::{Label, RemoteName};
 use agentfs_contracts::phase::{Phase, PhaseRecord, PhaseStamp, PhaseStore, StoreError, Writer};
-use agentfs_contracts::volume::VolumeId;
+use agentfs_contracts::replication::line::LineValue;
+use agentfs_contracts::replication::{
+    Carried, CarriedRef, CommitId, Floors, LineSnapshot, Prefix, RemoteRef, TipOwner,
+};
+use agentfs_contracts::volume::{VOLUME_ID_TRAILER, VolumeId, VolumeIdentity};
 use agentfs_os::file_lock::{FileLock, Mode};
 use agentfs_os::fsutil;
 
@@ -34,6 +41,10 @@ pub enum CacheError {
     },
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// A landed line's lay-out input not read: a tip it names is not among
+    /// the fetched objects, or not a commit.
+    #[error("the line's lay-out input: {message}")]
+    LineUnread { message: String },
 }
 
 /// The cache's lock: held by its one writer, the host or an eviction.
@@ -154,6 +165,19 @@ impl CacheDir {
         self.dir().join("state")
     }
 
+    /// A lay-out's fetches, before the state area exists: `<dir>/fetch.git`,
+    /// a bare repository the lay-out copies its objects from, removed once
+    /// laid out.
+    pub fn fetched(&self) -> PathBuf {
+        self.dir().join("fetch.git")
+    }
+
+    /// The state area's repository: `<dir>/state/history.git`, where every
+    /// fetch lands once the cache is laid out.
+    pub fn history(&self) -> PathBuf {
+        self.state().join("history.git")
+    }
+
     /// `remote`'s kept repository: `<dir>/remotes/<remote>.git`.
     pub fn kept(&self, remote: &RemoteName) -> PathBuf {
         self.dir()
@@ -245,10 +269,120 @@ fn id(volume: VolumeId) -> String {
 fn store_error(e: CacheError) -> StoreError {
     match e {
         CacheError::Store(e) => e,
-        e @ CacheError::Io { .. } => StoreError::Io {
+        e @ (CacheError::Io { .. } | CacheError::LineUnread { .. }) => StoreError::Io {
             message: e.to_string(),
         },
     }
+}
+
+/// The engine's trailer naming a commit's event number.
+const EVENT_TRAILER: &str = "Agentfs-Event: ";
+/// The engine's trailer naming the highest open number a root commit
+/// carries.
+const OPEN_TRAILER: &str = "Agentfs-Open: ";
+
+/// A landed line's lay-out input, read from the commits in `objects` (a
+/// bare repository holding the line's full history): each tip of `tips`
+/// as its ref under `volume`'s prefix (`Prefix::carried`,
+/// `Prefix::collision`), the root's owner from its
+/// [`VOLUME_ID_TRAILER`], and the journal's floors from the engine's own
+/// `Agentfs-Event` trailers of every tip (the clients' rows apart) and the
+/// root's `Agentfs-Open`, so a laid-out journal never hands out a number
+/// the home's history holds. `value` is the line commit the snapshot is
+/// of.
+///
+/// # Errors
+///
+/// [`CacheError::LineUnread`]: `objects` cannot be opened, or lacks a tip.
+pub fn line_snapshot(
+    objects: &Path,
+    volume: &VolumeIdentity,
+    value: &LineValue,
+    tips: &Carried,
+) -> Result<LineSnapshot, CacheError> {
+    agentfs_git::init();
+    let unread = |message: String| CacheError::LineUnread { message };
+    let repo = git2::Repository::open_bare(objects)
+        .map_err(|e| unread(format!("{}: {}", objects.display(), e.message())))?;
+    let message = |tip: CommitId| -> Result<String, CacheError> {
+        let oid = git2::Oid::from_bytes(tip.as_bytes()).map_err(|e| unread(e.message().into()))?;
+        let commit = repo.find_commit(oid).map_err(|_| {
+            unread(format!(
+                "line {value} names {tip}, which {} does not hold",
+                objects.display()
+            ))
+        })?;
+        Ok(String::from_utf8_lossy(commit.message_bytes()).into_owned())
+    };
+    let prefix = Prefix::of(&volume.name);
+    let mut carried: Vec<(RemoteRef, CommitId)> =
+        vec![(prefix.carried(CarriedRef::Root), tips.root)];
+    carried.extend(
+        tips.rows
+            .iter()
+            .map(|(row, tip)| (prefix.carried(CarriedRef::Row(*row)), *tip)),
+    );
+    carried.extend(
+        tips.collisions
+            .iter()
+            .map(|(tree, loser)| (prefix.collision(*tree, *loser), *loser)),
+    );
+    carried.extend(
+        tips.verify
+            .map(|tip| (prefix.carried(CarriedRef::Verify), tip)),
+    );
+    carried.extend(
+        tips.evidence
+            .map(|tip| (prefix.carried(CarriedRef::Evidence), tip)),
+    );
+    let root = message(tips.root)?;
+    let mut floors = Floors {
+        opens: highest(&root, OPEN_TRAILER),
+        ..Floors::default()
+    };
+    let (clients, forks) = (prefix.client_rows(), prefix.fork_rows());
+    for (name, tip) in &carried {
+        let event = highest(&message(*tip)?, EVENT_TRAILER);
+        floors.events = floors.events.max(event);
+        if name.as_str().starts_with(&clients) {
+            floors.clients = floors.clients.max(event);
+        }
+        if let Some(n) = name
+            .as_str()
+            .strip_prefix(&forks)
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            floors.forks = floors.forks.max(n);
+        }
+    }
+    Ok(LineSnapshot {
+        value: value.commit(),
+        root: tips.root,
+        owner: owner_in(&root),
+        carried,
+        floors,
+    })
+}
+
+/// The highest number `trailer` names in `message`; zero for none.
+fn highest(message: &str, trailer: &str) -> u64 {
+    message
+        .lines()
+        .filter_map(|line| line.strip_prefix(trailer)?.trim().parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The volume a commit's last [`VOLUME_ID_TRAILER`] names.
+fn owner_in(message: &str) -> TipOwner {
+    message
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let value = line.strip_prefix(VOLUME_ID_TRAILER)?.strip_prefix(':')?;
+            value.trim().parse::<VolumeId>().ok()
+        })
+        .map_or(TipOwner::Unmarked, TipOwner::Volume)
 }
 
 impl PhaseStore for CacheDir {

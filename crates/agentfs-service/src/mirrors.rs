@@ -212,6 +212,17 @@ impl HomeGate {
         self.changed.notify_all();
     }
 
+    /// A host that leads the home (`crate::HomeHost`): its line holds this
+    /// cache's values through `through`, the last landed write's built
+    /// point, and once `fenced` nothing more is sent.
+    fn lead(&self, through: Option<BuiltPoint>, fenced: bool) {
+        let mut state = self.lock();
+        state.closed |= fenced;
+        state.through = state.through.max(through);
+        drop(state);
+        self.changed.notify_all();
+    }
+
     /// The stop has begun.
     fn stop(&self) {
         self.lock().stopping = true;
@@ -354,19 +365,35 @@ pub(crate) struct HomeBind<'a> {
     pub(crate) line: Option<LineSnapshot>,
 }
 
+/// How a remote-backed volume's home is reached at a stage.
+pub(crate) enum HomeOf<'a> {
+    /// The home is one of the volume's mirrors (`HomeMirror`), and its
+    /// outcomes open the other mirrors' gate.
+    Mirror(HomeBind<'a>),
+    /// A [`crate::HomeHost`] leads the home: the home is no mirror, and the
+    /// host opens the other mirrors' gate at each landed write
+    /// ([`Mirrors::lead`]).
+    Led(&'a RemoteName),
+}
+
 impl Mirrors {
     /// One mirror per spec of `remotes`, each on its own thread; the spec
     /// `home` names, a remote-backed volume's home, its `HomeMirror` over
-    /// `HomeRemote`.
+    /// `HomeRemote`, or, led by a host, no mirror at all.
     pub(crate) fn start(
         state: &Path,
         recording: &Recording,
         identity: &VolumeIdentity,
         remotes: Vec<RemoteSpec>,
         retry: RetrySchedule,
-        mut home: Option<HomeBind<'_>>,
+        home: Option<HomeOf<'_>>,
     ) -> Result<Self, ServiceError> {
         let gate = home.as_ref().map(|_| Arc::new(HomeGate::new()));
+        let (mut home, led) = match home {
+            Some(HomeOf::Mirror(bind)) => (Some(bind), None),
+            Some(HomeOf::Led(remote)) => (None, Some(remote)),
+            None => (None, None),
+        };
         let mut mirrors = Self {
             retry: Some(retry),
             gate: gate.clone(),
@@ -379,6 +406,9 @@ impl Mirrors {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
             });
+            if led.is_some_and(|remote| *remote == spec.name) {
+                continue;
+            }
             let bound = home.take_if(|bind| *bind.remote == spec.name);
             if let Some(bind) = bound {
                 let prefix = Prefix::of(&identity.name);
@@ -682,6 +712,14 @@ impl Mirrors {
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// A led home's line holds this cache's values through `through`, and,
+    /// once `fenced`, nothing more is sent to the other mirrors.
+    pub(crate) fn lead(&self, through: Option<BuiltPoint>, fenced: bool) {
+        if let Some(gate) = &self.gate {
+            gate.lead(through, fenced);
         }
     }
 

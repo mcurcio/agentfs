@@ -18,6 +18,8 @@ agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
 # `service.integrate_applied`, `service.patch_integrated`) and a settling
 # stop's (`service.settle_history_stopped`); a no-op without `failpoints`.
 agentfs-failpoints = { version = "0.1.0", path = "../agentfs-failpoints" }
+# The `git` program, run once to make a lay-out's `fetch.git` (home_host).
+agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
 # The Patches domain: the queue's order and verdicts at a run.
 agentfs-patches = { version = "0.1.0", path = "../agentfs-patches" }
 # The Replication domain: each remote's mirror.
@@ -29,6 +31,8 @@ agentfs-volume = { version = "0.1.0", path = "../agentfs-volume" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+# A home on real git for the host of a cache's tests (tests/home_host.rs).
+agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 tempfile = "3.27.0"
 # The mirrors' tests' smart HTTP git server (tests/support/git_http.rs), as
 # `agentfs serve-git` runs `git http-backend`.

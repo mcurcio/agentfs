@@ -74,6 +74,11 @@ impl Launcher {
         Self { upkeep, ..self }
     }
 
+    /// The schedule a failing remote is retried on.
+    pub(crate) fn retry(&self) -> RetrySchedule {
+        self.retry
+    }
+
     /// The state area at `state`, served with this launcher's upkeep.
     pub(crate) fn area(&self, state: &Path) -> TreeStateArea {
         TreeStateArea::at(state).with_upkeep(self.upkeep.clone())

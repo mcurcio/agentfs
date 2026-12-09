@@ -389,10 +389,11 @@ impl<R: Remote + LineObjects> HomeLease<R> {
         if let (LineKind::Take, Some(from), Some(before), Some(previous)) =
             (pending.line.kind(), pending.line.from(), &before, previous)
             && before.kind() != LineKind::Take
-            && let Some(name) = self.fenced_line(from)
-            && !listed.contains_key(name.as_str())
         {
-            updates.push(RefUpdate::create(name, previous.commit()));
+            let name = self.prefix.fenced_line(from);
+            if !listed.contains_key(name.as_str()) {
+                updates.push(RefUpdate::create(name, previous.commit()));
+            }
         }
         updates.push(RefUpdate::line(
             &self.prefix,
@@ -590,13 +591,6 @@ impl<R: Remote + LineObjects> HomeLease<R> {
             .list(&[line.as_str()])
             .map_err(LeaseError::Remote)?;
         Ok(listed.get(line.as_str()).copied())
-    }
-
-    /// `fenced/<hold>/line` under the prefix: where a take saves the line
-    /// value it replaced.
-    fn fenced_line(&self, hold: &Label) -> Option<RemoteRef> {
-        self.prefix
-            .under(&format!("{}fenced/{hold}/line", self.prefix.refs()))
     }
 }
 

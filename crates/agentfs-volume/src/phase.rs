@@ -313,7 +313,11 @@ fn laying_out(
         (PhaseEvent::Judged(Judgment::Overtaken { .. }), l, p) if l.is_some() || p.is_some() => {
             settle(None)
         }
-        (PhaseEvent::Failed(_) | PhaseEvent::Built, _, _) => stay(now, vec![], None),
+        // A fork ended (a settle after a take, a `fork end`) changes
+        // nothing until the cache serves: it stays, as `Built` does.
+        (PhaseEvent::Failed(_) | PhaseEvent::Built | PhaseEvent::ForkEnded, _, _) => {
+            stay(now, vec![], None)
+        }
         (PhaseEvent::LaidOut, Some(_), None) => stay(now, vec![Effect::RunPatches], None),
         (PhaseEvent::PatchesRun, Some(_), None) => {
             stay(now, vec![Effect::Stage, Effect::Send], None)

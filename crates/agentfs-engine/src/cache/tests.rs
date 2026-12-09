@@ -181,3 +181,77 @@ fn pending_survives_failpoint() {
     assert_eq!(read.phase, pending);
     assert_eq!(read.phase.pending(), Some(&value(2)));
 }
+
+/// A commit of `message` in the bare repository `repo`, with no parent.
+fn commit_in(repo: &git2::Repository, message: &str) -> CommitId {
+    let tree = repo.treebuilder(None).unwrap().write().unwrap();
+    let tree = repo.find_tree(tree).unwrap();
+    let who = git2::Signature::now("t", "t@example.invalid").unwrap();
+    let oid = repo.commit(None, &who, &who, message, &tree, &[]).unwrap();
+    let mut bytes = [0u8; 20];
+    bytes.copy_from_slice(oid.as_bytes());
+    CommitId::from_bytes(bytes)
+}
+
+/// The floors are read from every tip's own `Agentfs-Event` (the clients'
+/// rows kept apart) and the root's `Agentfs-Open`; the forks' from the
+/// highest fork row; the owner from the root's trailer. A tip the objects
+/// lack is `LineUnread`.
+#[test]
+fn line_snapshot_reads_the_floors() {
+    use agentfs_contracts::TreeId;
+    use agentfs_contracts::name::VolumeName;
+    use agentfs_contracts::replication::RowRef;
+    use agentfs_contracts::tree::ForkId;
+    use agentfs_contracts::volume::VolumeIdentity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init_bare(dir.path()).unwrap();
+    let identity = VolumeIdentity {
+        name: VolumeName::parse("vol").unwrap(),
+        id: volume(),
+    };
+    let root = commit_in(
+        &repo,
+        &format!(
+            "Root\n\nAgentfs-Event: 3\nAgentfs-Volume-Id: {}\nAgentfs-Open: 5\n",
+            volume().0
+        ),
+    );
+    let row = commit_in(&repo, "VolumeStaged\n\nAgentfs-Event: 4\n");
+    let clients = commit_in(&repo, "Attached\n\nAgentfs-Event: 9\n");
+    let fork = commit_in(&repo, "ForkCreated\n\nAgentfs-Event: 6\n");
+    let mut tips = Carried {
+        at: BuiltPoint(9),
+        root,
+        collisions: Vec::new(),
+        rows: vec![
+            (RowRef::Volume, row),
+            (RowRef::Clients(TreeId::Root), clients),
+            (RowRef::Trees(ForkId(2)), fork),
+        ],
+        verify: None,
+        evidence: None,
+    };
+    let snapshot = line_snapshot(dir.path(), &identity, &value(7), &tips).unwrap();
+    assert_eq!(snapshot.value, value(7).commit());
+    assert_eq!(snapshot.root, root);
+    assert_eq!(snapshot.owner, TipOwner::Volume(volume()));
+    assert_eq!(snapshot.carried.len(), 4);
+    let prefix = Prefix::of(&identity.name);
+    assert_eq!(snapshot.tip(&prefix.carried(CarriedRef::Root)), Some(root));
+    assert_eq!(
+        snapshot.floors,
+        Floors {
+            events: 9,
+            opens: 5,
+            forks: 2,
+            clients: 9,
+        }
+    );
+    tips.verify = Some(CommitId::from_bytes([9; 20]));
+    assert!(matches!(
+        line_snapshot(dir.path(), &identity, &value(7), &tips),
+        Err(CacheError::LineUnread { .. })
+    ));
+}

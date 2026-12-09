@@ -344,6 +344,7 @@ impl Domains {
                     hold,
                     line: None,
                     resume: None,
+                    led: false,
                 };
                 Self::stage_area(state, area, parts, settings, Some(stage))
             }
@@ -359,6 +360,7 @@ impl Domains {
                     hold,
                     line: None,
                     resume: cache.as_ref().map(|facts| facts.state),
+                    led: false,
                 };
                 Self::stage_area(state, area, parts, settings, Some(stage))
             }
@@ -564,6 +566,7 @@ impl Domains {
             hold: hold.clone(),
             line: Some(line.clone()),
             resume: None,
+            led: false,
         };
         let staged = Self::stage_area(state, area, parts, settings, Some(stage))?;
         staged

@@ -31,7 +31,7 @@ use agentfs_volume::VolumeService;
 use crate::error::ServiceError;
 use crate::events::DomainEvents;
 use crate::launch::Launcher;
-use crate::mirrors::{HomeBind, Mirrors};
+use crate::mirrors::{HomeBind, HomeOf, Mirrors};
 use crate::shared::Shared;
 use crate::takes::Takes;
 
@@ -59,6 +59,9 @@ pub(crate) struct HomeStage<'a> {
     /// staged again, so a leaving records no `VolumeStaged` of its own and a
     /// leaving whose release had landed writes nothing.
     pub(crate) resume: Option<VolumeState>,
+    /// A [`crate::HomeHost`] leads the home: the home is no mirror, and the
+    /// host opens the other mirrors' gate (`hold` and `line` unused).
+    pub(crate) led: bool,
 }
 
 /// The volume the state area opened, served. An invariant: `open` keeps
@@ -181,10 +184,16 @@ impl Domains {
                 volume.stage(&at, &cap)?;
             }
         }
-        let home = home.map(|h| HomeBind {
-            remote: h.home,
-            hold: h.hold,
-            line: h.line,
+        let home = home.map(|h| {
+            if h.led {
+                HomeOf::Led(h.home)
+            } else {
+                HomeOf::Mirror(HomeBind {
+                    remote: h.home,
+                    hold: h.hold,
+                    line: h.line,
+                })
+            }
         });
         let identity = match volume.area().inspect()? {
             Found::Volume(identity) => identity,
@@ -469,6 +478,18 @@ impl Domains {
         };
         self.dispatch();
         answered
+    }
+
+    /// Every fork not dropped, with its phase: a fork does not move with its
+    /// volume, so none may live when a remote-backed cache's line is
+    /// released.
+    pub(crate) fn live_forks(&self) -> Vec<(TreeId, ForkPhase)> {
+        self.trees
+            .get_mut()
+            .all()
+            .filter(|facts| facts.phase != ForkPhase::Dropped)
+            .map(|facts| (TreeId::from(facts.fork), facts.phase))
+            .collect()
     }
 
     /// Ends every unkeyed fork no client is attached to and drops every

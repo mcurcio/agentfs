@@ -13,27 +13,45 @@
 //! [`HomeHost::on`]. It mints nothing: a take grant is made on each Publish
 //! from the `PublishCap` its caller's composition root handed it.
 //!
-//! Interface only: slice S3a of the remote-backed rework writes its bodies.
-#![allow(
-    unused_variables,
-    clippy::needless_pass_by_value,
-    clippy::unused_self,
-    reason = "interface only until slice S3a of the remote-backed rework"
-)]
-
-use std::path::PathBuf;
+//! The caller's loop owns the order: each call steps the record's phase,
+//! writes the record, carries out the effects in order and returns. An
+//! effect that talks to the home waits for the worker's answer, which comes
+//! back as [`HomeEvent::Woke`]; only the loop's thread writes the record,
+//! and a prepared line is recorded there before the worker sends it. An
+//! answer that comes back after the phase changed kind (an Unpublish while
+//! a stage was being prepared, say) is dropped, with what was queued
+//! behind it. The host prints a line per landed write, take, fence,
+//! refusal and wait: lines are for people, and no test or program waits on
+//! one.
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use agentfs_contracts::caps::PublishCap;
-use agentfs_contracts::name::RemoteName;
-use agentfs_contracts::phase::{Answer, PhaseRecord};
+use agentfs_contracts::caps::{PublishCap, TakeGrant};
+use agentfs_contracts::name::{Label, RemoteName};
+use agentfs_contracts::phase::{
+    Answer, Blocked, Judgment, LineSummary, Phase, PhaseRecord, PhaseStore as _, Recorded,
+    WriteOutcome, Writer,
+};
 use agentfs_contracts::pod::PodContext;
-use agentfs_contracts::volume::VolumeIdentity;
-use agentfs_engine::cache::{CacheDir, CacheLock};
-use agentfs_engine::operator_settings::OperatorSettings;
+use agentfs_contracts::ports::{StateArea as _, StoreError};
+use agentfs_contracts::remote::{AlarmLabel, LocalFailure, RemoteFailure};
+use agentfs_contracts::replication::line::{LineKind, LineSeen, LineValue, PendingLine};
+use agentfs_contracts::replication::{Carried, RemoteRef, RemoteSpec, RetrySchedule};
+use agentfs_contracts::volume::{Cache as _, VolumeError, VolumeIdentity};
+use agentfs_engine::built_refs::BuiltRefs;
+use agentfs_engine::cache::{self, CacheDir, CacheError, CacheLock};
+use agentfs_engine::operator_settings::{self, OperatorSettings};
+use agentfs_engine::state_area::TreeStateArea;
+use agentfs_replication::{HomeLease, Judged, Landed, LeaseError, TakeRefused, WriteResult};
+use agentfs_transport::program::{BindError, GitProgram};
+use agentfs_transport::stop::PushStop;
+use agentfs_volume::phase::{Effect, PhaseEvent, Refused, step};
 
-use crate::domains::Domains;
+use crate::domains::{Domains, HomeStage};
 use crate::error::ServiceError;
 use crate::launch::Launcher;
 
@@ -123,19 +141,111 @@ pub enum HomeEvent {
 
 /// One of the host's own wakes, opaque to its caller.
 #[derive(Debug)]
-pub struct HomeWoke {
-    _private: (),
+pub struct HomeWoke(Wake);
+
+/// What woke the host.
+#[derive(Debug)]
+enum Wake {
+    /// The worker answered `effect`, issued while the phase was of
+    /// `epoch`.
+    Done {
+        epoch: u64,
+        effect: Effect,
+        answered: Box<Answered>,
+    },
+    /// The journal built a new point (`all`: the one wait for every record
+    /// appended before the views closed).
+    Built { all: bool },
+    /// The failed `effect`, issued while the phase was of `epoch`, is due
+    /// again.
+    Retry { epoch: u64, effect: Effect },
+}
+
+/// The worker's answer to one call.
+#[derive(Debug)]
+enum Answered {
+    Read(Result<Option<LineSeen>, LeaseError>),
+    Prepared(Result<PendingLine, Prep>),
+    Sent(WriteResult),
+    Judged(Result<Judged, LeaseError>),
+    Reached(Result<bool, LeaseError>),
+    Fetched(Result<(), LeaseError>),
+    Saved(Result<Vec<RemoteRef>, LeaseError>),
+}
+
+/// Why a line was not prepared.
+#[derive(Debug)]
+enum Prep {
+    Take(TakeRefused),
+    Local(LocalFailure),
+    /// The home could not be bound again (its hold or objects changed).
+    Unbound(String),
 }
 
 /// How the host hands its own wakes to the caller's loop: called from the
 /// host's threads, never on the caller's.
 pub type HomeNotify = Arc<dyn Fn(HomeEvent) + Send + Sync>;
 
+/// How a restart's domains are staged by the first effect that needs them
+/// (a lay-out stages them anew itself).
+enum Staging {
+    /// A restart's view: staged for the hold.
+    For(Label),
+    /// Anything else of a restart: resumed as the volume was left, no
+    /// `VolumeStaged` recorded.
+    AsIs,
+}
+
+/// Whether the effect queue goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Next,
+    Wait,
+}
+
 /// The one host of a remote-backed volume's cache on this node. Not `Send`:
 /// it holds the volume's domains once staged, which live on the caller's
 /// thread.
 pub struct HomeHost {
-    _private: (),
+    cache: CacheDir,
+    lock: CacheLock,
+    volume: HomeVolume,
+    settings: OperatorSettings,
+    /// Until the domains are staged.
+    launcher: Option<Launcher>,
+    retry: RetrySchedule,
+    publish: PublishCap,
+    notify: HomeNotify,
+    record: Option<PhaseRecord>,
+    domains: Option<Domains>,
+    worker: Worker,
+    /// The last Publish's grant and pod, for the take of a lay-out.
+    grant: Option<TakeGrant>,
+    pod: Option<PodContext>,
+    /// The last read of `line`, for a take.
+    seen: Option<LineSeen>,
+    /// The last value this hold landed or read back as its own.
+    landed: Option<Landed>,
+    /// The pending line the record holds.
+    pending: Option<Recorded<PendingLine>>,
+    /// Bumped whenever the phase changes kind: answers and retries of an
+    /// older epoch are dropped.
+    epoch: u64,
+    queue: VecDeque<Effect>,
+    /// The effect whose answer or retry the queue waits for.
+    busy: Option<Effect>,
+    /// The parked effect's retry is due: it runs without waiting again.
+    retry_due: bool,
+    /// Consecutive failed effects, for the retry's delay.
+    failures: u32,
+    /// Consecutive sends judged not landed, for the next send's delay.
+    sends: u32,
+    /// A new built point was seen while a write was unresolved.
+    dirty: bool,
+    /// The watch on new built points while serving or fenced.
+    watch: Option<Watch>,
+    /// The one wait for every record built, once a leaving's views closed.
+    leaving: Option<Watch>,
 }
 
 impl HomeHost {
@@ -162,7 +272,64 @@ impl HomeHost {
         publish: PublishCap,
         notify: HomeNotify,
     ) -> Result<(Self, HomeTurn), ServiceError> {
-        todo!("slice S3a of the remote-backed rework")
+        let record = cache.read().map_err(CacheError::from)?;
+        let spec = crate::home::home_spec(&settings, &volume.home)?;
+        let phase = record.as_ref().map(|record| &record.phase);
+        let objects = objects_for(&cache, phase);
+        if objects == cache.fetched() {
+            init_bare(&objects)?;
+        }
+        let kept = cache.kept(&volume.home);
+        let stop = Arc::new(PushStop::default());
+        let mut program = GitProgram::bind(&spec, &kept, &objects, Arc::clone(&stop))?;
+        let pending = cache.recorded(&mut program).map_err(CacheError::from)?;
+        drop(program);
+        let worker = Worker::start(
+            Bound {
+                spec,
+                kept,
+                identity: volume.identity.clone(),
+                stop,
+                objects,
+                hold: phase.and_then(hold_of),
+                lease: None,
+            },
+            Arc::clone(&notify),
+        )?;
+        let retry = launcher.retry();
+        let mut host = Self {
+            cache,
+            lock,
+            volume,
+            settings,
+            launcher: Some(launcher),
+            retry,
+            publish,
+            notify,
+            record,
+            domains: None,
+            worker,
+            grant: None,
+            pod: None,
+            seen: None,
+            landed: None,
+            pending,
+            epoch: 0,
+            queue: VecDeque::new(),
+            busy: None,
+            retry_due: false,
+            failures: 0,
+            sends: 0,
+            dirty: false,
+            watch: None,
+            leaving: None,
+        };
+        let mut turn = HomeTurn::default();
+        if host.record.is_some() {
+            host.apply(PhaseEvent::Resumed, &mut turn)?;
+            host.drive(&mut turn)?;
+        }
+        Ok((host, turn))
     }
 
     /// The plugin's Publish for `pod`: a `TakeGrant::attached` minted for its
@@ -175,7 +342,40 @@ impl HomeHost {
     /// [`ServiceError::CacheDir`]: the record not written;
     /// [`ServiceError::PhaseRefused`].
     pub fn publish(&mut self, pod: PodContext) -> Result<HomeTurn, ServiceError> {
-        todo!("slice S3a of the remote-backed rework")
+        let uid = pod.pod_uid.clone().ok_or(ServiceError::NoPod)?;
+        let grant = TakeGrant::attached(&self.publish, uid.clone());
+        let was_laying_out = matches!(self.phase(), Some(Phase::LayingOut { .. }));
+        let mut turn = HomeTurn::default();
+        let answer = self.apply(
+            PhaseEvent::Published {
+                pod: uid.clone(),
+                grant: grant.clone(),
+            },
+            &mut turn,
+        )?;
+        if !was_laying_out && matches!(self.phase(), Some(Phase::LayingOut { .. })) {
+            // A lay-out for this pod begins: the home is read as its hold,
+            // its objects landing in `fetch.git`.
+            self.grant = Some(grant);
+            self.pod = Some(pod);
+            self.seen = None;
+            self.landed = None;
+            let fetched = self.cache.fetched();
+            init_bare(&fetched)?;
+            self.worker.bind(uid, fetched);
+            eprintln!(
+                "tree HomePublished: {}: the lay-out for pod {} begins; the home {}'s line is read",
+                self.volume.identity.name,
+                self.pod_uid_text(),
+                self.volume.home
+            );
+        }
+        turn.answer = Some(PhaseAnswer {
+            record: self.record.clone(),
+            answer: answer.unwrap_or(Answer::Unavailable(None)),
+        });
+        self.drive(&mut turn)?;
+        Ok(turn)
     }
 
     /// The plugin's Unpublish: `PhaseEvent::Unpublished` stepped, its answer
@@ -185,7 +385,14 @@ impl HomeHost {
     ///
     /// As [`HomeHost::publish`], but for `NoPod`.
     pub fn unpublish(&mut self) -> Result<HomeTurn, ServiceError> {
-        todo!("slice S3a of the remote-backed rework")
+        let mut turn = HomeTurn::default();
+        let answer = self.apply(PhaseEvent::Unpublished, &mut turn)?;
+        turn.answer = Some(PhaseAnswer {
+            record: self.record.clone(),
+            answer: answer.unwrap_or(Answer::Ok),
+        });
+        self.drive(&mut turn)?;
+        Ok(turn)
     }
 
     /// One event: the caller's work done, an engine notification, or one of
@@ -198,18 +405,38 @@ impl HomeHost {
     /// record); [`ServiceError::PhaseRefused`]; as `Domains::stage` while
     /// staging.
     pub fn on(&mut self, event: HomeEvent) -> Result<HomeTurn, ServiceError> {
-        todo!("slice S3a of the remote-backed rework")
+        let mut turn = HomeTurn::default();
+        if self.record.is_none() && !matches!(event, HomeEvent::Woke(_)) {
+            // Nothing on this node: the caller's events are of a cache
+            // already removed.
+            return Ok(turn);
+        }
+        match event {
+            HomeEvent::PatchesRun => {
+                self.apply(PhaseEvent::PatchesRun, &mut turn)?;
+            }
+            HomeEvent::ViewOpened => {
+                self.apply(PhaseEvent::ViewOpened, &mut turn)?;
+            }
+            HomeEvent::ViewClosed => self.views_closed(&mut turn)?,
+            HomeEvent::ForkEnded => {
+                self.apply(PhaseEvent::ForkEnded, &mut turn)?;
+            }
+            HomeEvent::Woke(HomeWoke(wake)) => self.woke(wake, &mut turn)?,
+        }
+        self.drive(&mut turn)?;
+        Ok(turn)
     }
 
     /// The record as last written; none: no cache on this node.
     pub fn record(&self) -> Option<&PhaseRecord> {
-        todo!("slice S3a of the remote-backed rework")
+        self.record.as_ref()
     }
 
     /// The volume's domains, from the first effect that stages them until
     /// the cache is removed; none before and after.
     pub fn domains(&mut self) -> Option<&mut Domains> {
-        todo!("slice S3a of the remote-backed rework")
+        self.domains.as_mut()
     }
 
     /// The stop with nothing stepped (end of input, a signal): the worker
@@ -220,7 +447,1125 @@ impl HomeHost {
     /// # Errors
     ///
     /// As `Domains::abandon`.
-    pub fn abandon(self) -> std::io::Result<()> {
-        todo!("slice S3a of the remote-backed rework")
+    pub fn abandon(mut self) -> std::io::Result<()> {
+        for watch in [self.watch.take(), self.leaving.take()]
+            .into_iter()
+            .flatten()
+        {
+            watch.cancel();
+        }
+        self.worker.abandon();
+        match self.domains.take() {
+            Some(domains) => domains.abandon(),
+            None => Ok(()),
+        }
+    }
+
+    fn phase(&self) -> Option<&Phase> {
+        self.record.as_ref().map(|record| &record.phase)
+    }
+
+    fn pod_uid_text(&self) -> String {
+        self.pod
+            .as_ref()
+            .and_then(|pod| pod.pod_uid.as_ref())
+            .map_or_else(|| "?".to_owned(), ToString::to_string)
+    }
+
+    /// `event` stepped from the record's phase: the record written when the
+    /// phase changed, and the effects queued. A change of the phase's kind
+    /// drops whatever was queued or awaited for the old one.
+    fn apply(
+        &mut self,
+        event: PhaseEvent,
+        turn: &mut HomeTurn,
+    ) -> Result<Option<Answer>, ServiceError> {
+        let before = self.phase().cloned();
+        let stepped = step(before.as_ref(), event)
+            .map_err(|refused| ServiceError::PhaseRefused(Box::new(refused)))?;
+        if kind(before.as_ref()) != kind(stepped.next.as_ref()) {
+            self.epoch += 1;
+            self.queue.clear();
+            self.busy = None;
+            self.retry_due = false;
+            self.failures = 0;
+        }
+        if let Some(next) = &stepped.next
+            && before.as_ref() != Some(next)
+        {
+            let written = self
+                .cache
+                .write(next.clone(), Writer::Host, &self.lock)
+                .map_err(CacheError::from)?;
+            self.record = Some(written);
+            if matches!(next, Phase::Fenced { .. }) && !matches!(before, Some(Phase::Fenced { .. }))
+            {
+                // Nothing more reaches a follower.
+                if let Some(domains) = &self.domains {
+                    domains.mirrors.lead(None, true);
+                }
+            }
+        }
+        self.queue.extend(stepped.effects);
+        let _ = turn;
+        Ok(stepped.answer)
+    }
+
+    /// The effects queued, in order, until one waits for the worker, the
+    /// cache is removed, or none is left; then a built point seen while a
+    /// write was unresolved is stepped, and the watch on built points kept.
+    fn drive(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        loop {
+            while self.busy.is_none() && !turn.ended {
+                let Some(effect) = self.queue.pop_front() else {
+                    break;
+                };
+                if self.run(effect, turn)? == Flow::Wait {
+                    break;
+                }
+            }
+            if turn.ended {
+                return Ok(());
+            }
+            if self.dirty && self.idle() {
+                self.dirty = false;
+                self.apply(PhaseEvent::Built, turn)?;
+                continue;
+            }
+            break;
+        }
+        self.keep_watch();
+        Ok(())
+    }
+
+    /// Serving or fenced, nothing queued, awaited or pending.
+    fn idle(&self) -> bool {
+        self.busy.is_none()
+            && self.queue.is_empty()
+            && matches!(
+                self.phase(),
+                Some(Phase::Serving { pending: None, .. } | Phase::Fenced { .. })
+            )
+    }
+
+    /// The watch on new built points runs while serving or fenced with the
+    /// domains staged.
+    fn keep_watch(&mut self) {
+        let wanted = matches!(
+            self.phase(),
+            Some(
+                Phase::Serving { .. }
+                    | Phase::Fenced {
+                        view_open: true,
+                        ..
+                    }
+            )
+        );
+        if !wanted {
+            if let Some(watch) = self.watch.take() {
+                watch.cancel();
+            }
+            return;
+        }
+        if self.watch.is_none()
+            && let Some(domains) = &self.domains
+        {
+            let refs = BuiltRefs::new(domains.sessions().recording());
+            match Watch::start(refs, Arc::clone(&self.notify), self.retry, false) {
+                Ok(watch) => self.watch = Some(watch),
+                Err(e) => eprintln!("tree HomeWatchFailed: the built points' watch: {e}"),
+            }
+        }
+    }
+
+    /// One effect: a call on the worker (the queue waits for its answer),
+    /// the caller's work, or a local step.
+    fn run(&mut self, effect: Effect, turn: &mut HomeTurn) -> Result<Flow, ServiceError> {
+        let call = match effect {
+            Effect::Read => Call::Read,
+            Effect::Take => {
+                let (Some(seen), Some(grant)) = (self.seen.clone(), self.grant.clone()) else {
+                    return self.refuse(effect);
+                };
+                Call::Take(seen, grant)
+            }
+            Effect::Send => {
+                let Some(pending) = self.pending.clone() else {
+                    return self.refuse(effect);
+                };
+                if self.sends > 0 && !std::mem::take(&mut self.retry_due) {
+                    // A home that refused the last send is sent to again on
+                    // the schedule.
+                    self.park(effect, self.retry.delay(self.sends));
+                    return Ok(Flow::Wait);
+                }
+                Call::Send(pending)
+            }
+            Effect::Judge => {
+                let Some(pending) = self.pending.clone() else {
+                    return self.refuse(effect);
+                };
+                Call::Judge(pending)
+            }
+            Effect::Confirm => {
+                let Some(line) = self.phase().and_then(line_of) else {
+                    return self.refuse(effect);
+                };
+                Call::Confirm(line)
+            }
+            Effect::Reach => {
+                self.stage_domains(Staging::AsIs)?;
+                Call::Reach(self.cache_tips(false)?)
+            }
+            Effect::FetchHistory => {
+                let Some(landed) = self.landed.clone() else {
+                    return self.refuse(effect);
+                };
+                Call::FetchHistory(landed)
+            }
+            Effect::LayOut => {
+                self.lay_out()?;
+                self.apply(PhaseEvent::LaidOut, turn)?;
+                return Ok(Flow::Next);
+            }
+            Effect::Reopen => return self.refuse(effect),
+            Effect::RunPatches => {
+                turn.work.push(HostWork::RunPatches);
+                return Ok(Flow::Next);
+            }
+            Effect::Stage => {
+                let Some(landed) = self.landed.clone() else {
+                    return self.refuse(effect);
+                };
+                self.stage_domains(Staging::AsIs)?;
+                // A lay-out's stage carries every record its stage and
+                // patches appended; a serving cache's, the point built.
+                let laying_out = matches!(self.phase(), Some(Phase::LayingOut { .. }));
+                let tips = self.cache_tips(laying_out)?;
+                if !laying_out && tips.at <= landed.line().tips().at {
+                    // Nothing built since the last stage: no new line value.
+                    if self.queue.front() == Some(&Effect::Send) {
+                        self.queue.pop_front();
+                    }
+                    return Ok(Flow::Next);
+                }
+                Call::Stage(landed, tips)
+            }
+            Effect::OpenView => {
+                let hold = self.phase().and_then(hold_of);
+                if let Some(hold) = hold {
+                    self.stage_domains(Staging::For(hold))?;
+                }
+                self.lead_followers();
+                turn.work.push(HostWork::OpenViews);
+                return Ok(Flow::Next);
+            }
+            Effect::Release => {
+                let Some(landed) = self.landed.clone() else {
+                    return self.refuse(effect);
+                };
+                self.stage_domains(Staging::AsIs)?;
+                let live = self
+                    .domains
+                    .as_ref()
+                    .map(Domains::live_forks)
+                    .unwrap_or_default();
+                if !live.is_empty() {
+                    eprintln!(
+                        "tree HomeForksLive: {}: {} fork(s) not dropped; a fork does not move \
+                         with its volume, so the line is not released until each ends",
+                        self.volume.identity.name,
+                        live.len()
+                    );
+                    // The send of a release never prepared.
+                    if self.queue.front() == Some(&Effect::Send) {
+                        self.queue.pop_front();
+                    }
+                    self.apply(PhaseEvent::Failed(Blocked::ForksLive), turn)?;
+                    return Ok(Flow::Next);
+                }
+                Call::Release(landed, self.cache_tips(false)?)
+            }
+            Effect::SaveFenced => {
+                self.stage_domains(Staging::AsIs)?;
+                Call::SaveFenced(self.cache_tips(true)?)
+            }
+            Effect::CloseView => {
+                self.stage_domains(Staging::AsIs)?;
+                if let Some(watch) = self.watch.take() {
+                    watch.cancel();
+                }
+                if self.domains.is_some() {
+                    turn.work.push(HostWork::CloseViews);
+                } else {
+                    // Nothing was laid out: no view to close.
+                    self.views_closed(turn)?;
+                }
+                return Ok(Flow::Next);
+            }
+            Effect::Remove => {
+                self.remove(turn)?;
+                return Ok(Flow::Next);
+            }
+        };
+        self.busy = Some(effect);
+        self.worker.call(self.epoch, effect, call);
+        Ok(Flow::Wait)
+    }
+
+    /// An effect the host cannot carry out in its phase: a bug in the host.
+    fn refuse(&self, effect: Effect) -> Result<Flow, ServiceError> {
+        Err(ServiceError::PhaseRefused(Box::new(Refused {
+            phase: self.phase().cloned().map(Box::new),
+            event: Box::new(match effect {
+                Effect::Reopen => PhaseEvent::Resumed,
+                _ => PhaseEvent::Failed(Blocked::Refused),
+            }),
+        })))
+    }
+
+    /// `effect` parked until its retry is due, after `delay`: the one timer
+    /// (only a failing home backs off).
+    fn park(&mut self, effect: Effect, delay: Duration) {
+        self.busy = Some(effect);
+        let (epoch, notify) = (self.epoch, Arc::clone(&self.notify));
+        let spawned = std::thread::Builder::new()
+            .name("tree-home-retry".to_owned())
+            .spawn(move || {
+                std::thread::sleep(delay);
+                notify(HomeEvent::Woke(HomeWoke(Wake::Retry { epoch, effect })));
+            });
+        if let Err(e) = spawned {
+            eprintln!("tree HomeRetryFailed: the retry's timer: {e}");
+        }
+    }
+
+    /// One of the host's own wakes.
+    fn woke(&mut self, wake: Wake, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        match wake {
+            Wake::Built { all } => self.built(all, turn),
+            Wake::Retry { epoch, effect } => {
+                if epoch == self.epoch && self.busy == Some(effect) {
+                    self.busy = None;
+                    self.retry_due = true;
+                    self.queue.push_front(effect);
+                }
+                Ok(())
+            }
+            Wake::Done {
+                epoch,
+                effect,
+                answered,
+            } => {
+                if epoch != self.epoch || self.busy != Some(effect) {
+                    // Of a phase since left: dropped with what followed it.
+                    return Ok(());
+                }
+                self.busy = None;
+                self.answered(effect, *answered, turn)
+            }
+        }
+    }
+
+    /// A new built point: stepped, unless a write is unresolved (then once
+    /// it is). In a leaving cache only the wait for every record counts.
+    fn built(&mut self, all: bool, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        match self.phase() {
+            Some(Phase::Serving { .. } | Phase::Fenced { .. }) => {
+                if self.idle() {
+                    self.apply(PhaseEvent::Built, turn)?;
+                } else {
+                    self.dirty = true;
+                }
+            }
+            Some(Phase::Leaving { .. }) if all => {
+                self.leaving = None;
+                self.apply(PhaseEvent::Built, turn)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Every view closed and Volume released: in a leaving cache, the take
+    /// worker stopped and one wait for every record built begins, so the
+    /// release carries every record appended before the views closed.
+    fn views_closed(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        self.apply(PhaseEvent::ViewClosed, turn)?;
+        if !matches!(self.phase(), Some(Phase::Leaving { .. })) {
+            return Ok(());
+        }
+        let Some(domains) = &mut self.domains else {
+            self.apply(PhaseEvent::Built, turn)?;
+            return Ok(());
+        };
+        domains.takes.stop(true);
+        let refs = BuiltRefs::new(domains.sessions().recording());
+        match Watch::start(refs, Arc::clone(&self.notify), self.retry, true) {
+            Ok(wait) => self.leaving = Some(wait),
+            Err(e) => {
+                eprintln!("tree HomeWatchFailed: the wait for every record built: {e}");
+                self.apply(PhaseEvent::Failed(Blocked::Building), turn)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The worker's answer to `effect`, as the machine's event.
+    fn answered(
+        &mut self,
+        effect: Effect,
+        answered: Answered,
+        turn: &mut HomeTurn,
+    ) -> Result<(), ServiceError> {
+        let name = self.volume.identity.name.clone();
+        let home = self.volume.home.clone();
+        match answered {
+            Answered::Read(Ok(seen)) => {
+                self.failures = 0;
+                let summary = seen.as_ref().map(LineSummary::of);
+                if summary.is_none() {
+                    eprintln!("tree HomeNoLine: {name}: the home {home} holds no line of it");
+                }
+                self.seen = seen;
+                self.apply(PhaseEvent::Read(summary), turn)?;
+            }
+            Answered::Prepared(Ok(pending)) => {
+                self.failures = 0;
+                self.record_pending(pending)?;
+            }
+            Answered::Prepared(Err(Prep::Local(failure))) => {
+                return Err(ServiceError::HomeLocal(failure));
+            }
+            Answered::Prepared(Err(Prep::Take(refused))) => {
+                eprintln!("tree HomeTakeRefused: {name}: the home {home}'s line: {refused:?}");
+                if let TakeRefused::Local(failure) = refused {
+                    return Err(ServiceError::HomeLocal(failure));
+                }
+                // The take is prepared again from a new read.
+                if self.queue.front() == Some(&Effect::Send) {
+                    self.queue.pop_front();
+                }
+                self.apply(PhaseEvent::Failed(Blocked::Refused), turn)?;
+                self.failed_again(Effect::Read);
+            }
+            Answered::Prepared(Err(Prep::Unbound(message))) => {
+                eprintln!("tree HomeUnreachable: {name}: the home {home}: {message}");
+                self.apply(PhaseEvent::Failed(Blocked::HomeUnreachable), turn)?;
+                self.failed_again(effect);
+            }
+            Answered::Sent(WriteResult::Landed { line, diverged }) => {
+                let value = *line.value();
+                for divergence in &diverged {
+                    eprintln!(
+                        "tree PushDiverged: {home}: {} holds {}; saved as {}",
+                        divergence.at.as_str(),
+                        divergence.found,
+                        divergence
+                            .saved_as
+                            .as_ref()
+                            .map_or("nothing", RemoteRef::as_str)
+                    );
+                }
+                self.landed(line);
+                self.apply(
+                    PhaseEvent::Written(WriteOutcome::Landed {
+                        line: value,
+                        diverged: diverged.len(),
+                    }),
+                    turn,
+                )?;
+            }
+            Answered::Sent(WriteResult::JudgeNext { label, message }) => {
+                if label == AlarmLabel::RefLocked {
+                    eprintln!(
+                        "tree HomeRefLocked: {home}: a ref lock a killed push left refuses every \
+                         write; remove it (docs/runbooks): {message}"
+                    );
+                } else {
+                    eprintln!(
+                        "tree HomeWriteUnresolved: {home}: {label:?}: {message}; the line is \
+                         read to judge it"
+                    );
+                }
+                self.apply(PhaseEvent::Written(WriteOutcome::JudgeNext), turn)?;
+            }
+            Answered::Judged(Ok(Judged::Landed(line))) => {
+                let value = *line.value();
+                self.landed(line);
+                self.apply(PhaseEvent::Judged(Judgment::Landed(value)), turn)?;
+            }
+            Answered::Judged(Ok(Judged::NotLanded)) => {
+                self.failures = 0;
+                self.sends = self.sends.saturating_add(1);
+                self.apply(PhaseEvent::Judged(Judgment::NotLanded), turn)?;
+            }
+            Answered::Judged(Ok(Judged::Overtaken { by })) => {
+                self.failures = 0;
+                self.sends = 0;
+                self.pending = None;
+                eprintln!(
+                    "tree HomeOvertaken: {name}: the home {home}'s line was written by {}",
+                    by.as_ref()
+                        .map_or_else(|| "no hold".to_owned(), |by| format!("pod {by}"))
+                );
+                self.apply(PhaseEvent::Judged(Judgment::Overtaken { by }), turn)?;
+            }
+            Answered::Reached(Ok(reached)) => {
+                self.failures = 0;
+                self.apply(PhaseEvent::Reached(reached), turn)?;
+            }
+            Answered::Fetched(Ok(())) => self.failures = 0,
+            Answered::Saved(Ok(saved)) => {
+                self.failures = 0;
+                eprintln!(
+                    "tree PushFenced: {home}: another start holds the volume's line; {} \
+                     value(s) it lacks are saved under fenced/",
+                    saved.len()
+                );
+                self.apply(PhaseEvent::Saved, turn)?;
+            }
+            Answered::Read(Err(e))
+            | Answered::Judged(Err(e))
+            | Answered::Reached(Err(e))
+            | Answered::Fetched(Err(e))
+            | Answered::Saved(Err(e)) => self.failed(effect, e, turn)?,
+        }
+        Ok(())
+    }
+
+    /// A call on the home that reached no result: `Failed` stepped and the
+    /// effect run again on the schedule; the cache's own objects end the
+    /// host.
+    fn failed(
+        &mut self,
+        effect: Effect,
+        e: LeaseError,
+        turn: &mut HomeTurn,
+    ) -> Result<(), ServiceError> {
+        let home = &self.volume.home;
+        let why = match e {
+            LeaseError::Local(failure) => return Err(ServiceError::HomeLocal(failure)),
+            LeaseError::Remote(failure) => {
+                eprintln!("tree HomeUnreachable: {home}: {}", remote_text(&failure));
+                Blocked::HomeUnreachable
+            }
+            LeaseError::OtherVolume { found } => {
+                eprintln!(
+                    "tree HomeRefused: {home}: the line names volume {}, not this one",
+                    found.0.hyphenated()
+                );
+                Blocked::Refused
+            }
+        };
+        self.apply(PhaseEvent::Failed(why), turn)?;
+        self.failed_again(effect);
+        Ok(())
+    }
+
+    /// `effect` run again after the schedule's delay.
+    fn failed_again(&mut self, effect: Effect) {
+        self.failures = self.failures.saturating_add(1);
+        let delay = self.retry.delay(self.failures);
+        eprintln!(
+            "tree HomeRetry: {}: {effect:?} again in {delay:?}",
+            self.volume.home
+        );
+        self.park(effect, delay);
+    }
+
+    /// `pending`, prepared on the worker, recorded with the phase: from here
+    /// it may be sent.
+    fn record_pending(&mut self, pending: PendingLine) -> Result<(), ServiceError> {
+        let value = pending.value;
+        let Some(phase) = self.phase().and_then(|phase| with_pending(phase, value)) else {
+            return self.refuse(Effect::Send).map(drop);
+        };
+        let recorded = self
+            .cache
+            .record(phase, pending, &self.lock)
+            .map_err(CacheError::from)?;
+        self.record = self.cache.read().map_err(CacheError::from)?;
+        self.pending = Some(recorded);
+        Ok(())
+    }
+
+    /// A value this hold landed: the next write is built from it, and a
+    /// stage's or a release's point is let through to the followers.
+    fn landed(&mut self, line: Landed) {
+        self.failures = 0;
+        self.sends = 0;
+        self.pending = None;
+        eprintln!(
+            "tree HomeLanded: {}: the home {}'s line is {} at {}",
+            self.volume.identity.name,
+            self.volume.home,
+            line.line().kind().as_str(),
+            line.value()
+        );
+        self.landed = Some(line);
+        self.lead_followers();
+    }
+
+    /// The followers' gate at the last landed write's built point: only a
+    /// stage's or a release's (a take's tips are another cache's points).
+    fn lead_followers(&self) {
+        let (Some(landed), Some(domains)) = (&self.landed, &self.domains) else {
+            return;
+        };
+        if matches!(landed.line().kind(), LineKind::Stage | LineKind::Release)
+            && !matches!(self.phase(), Some(Phase::Fenced { .. }))
+        {
+            domains.mirrors.lead(Some(landed.line().tips().at), false);
+        }
+    }
+
+    /// The cache's tips: every record built (`all`: every record appended
+    /// built first), or, with nothing laid out, the landed line's.
+    fn cache_tips(&self, all: bool) -> Result<Carried, ServiceError> {
+        let Some(domains) = &self.domains else {
+            return self
+                .landed
+                .as_ref()
+                .map(|landed| landed.line().tips().clone())
+                .ok_or_else(|| {
+                    ServiceError::HomeLocal(LocalFailure {
+                        message: "no tips: nothing laid out and no line landed".to_owned(),
+                    })
+                });
+        };
+        let refs = BuiltRefs::new(domains.sessions().recording());
+        let carried = if all {
+            refs.built_all()
+        } else {
+            refs.carried()
+        };
+        carried.map_err(unreadable)
+    }
+
+    /// The domains staged on the cache, if they are not and a state area
+    /// is laid out; whether they are.
+    fn stage_domains(&mut self, how: Staging) -> Result<bool, ServiceError> {
+        if self.domains.is_some() {
+            return Ok(true);
+        }
+        let state = self.cache.state();
+        if !self.cache.history().exists() {
+            return Ok(false);
+        }
+        let Some(launcher) = self.launcher.take() else {
+            return Ok(false);
+        };
+        let hold = self.phase().and_then(hold_of);
+        let (minter, cap, at, upkeep, retry) = launcher.into_parts();
+        let mut area = TreeStateArea::at(&state)
+            .with_upkeep(upkeep)
+            .with_rules(self.volume.exclude.clone(), self.volume.attributes.clone());
+        let pod_of = |uid: Option<Label>| PodContext {
+            pod_uid: uid,
+            ..PodContext::default()
+        };
+        let (pod, resume) = match how {
+            Staging::For(hold) => (pod_of(Some(hold)), None),
+            Staging::AsIs => {
+                area.open(&at)?;
+                let facts = area.facts()?;
+                (pod_of(hold.clone()), Some(facts.state))
+            }
+        };
+        let stage = HomeStage {
+            home: &self.volume.home,
+            pod: &pod,
+            anew: false,
+            hold: hold
+                .or_else(|| pod.pod_uid.clone())
+                .ok_or(ServiceError::NoPod)?,
+            line: None,
+            resume,
+            led: true,
+        };
+        let domains = Domains::stage_area(
+            &state,
+            area,
+            (minter, cap, at, retry),
+            &self.settings,
+            Some(stage),
+        )?;
+        self.domains = Some(domains);
+        self.lead_followers();
+        Ok(true)
+    }
+
+    /// The lay-out at the landed take: any earlier lay-out of this cache
+    /// removed (nothing was served from it), the state area laid out at the
+    /// line's snapshot from `fetch.git` with the volume's rule files and
+    /// includes, `fetch.git` removed, the home rebound with the state
+    /// area's repository as its objects, and the domains staged anew for
+    /// the publishing pod.
+    fn lay_out(&mut self) -> Result<(), ServiceError> {
+        let Some(landed) = self.landed.clone() else {
+            return self.refuse(Effect::LayOut).map(drop);
+        };
+        if self.domains.is_some() {
+            return self.refuse(Effect::LayOut).map(drop);
+        }
+        let state = self.cache.state();
+        remove_dir(&state)?;
+        let fetched = self.cache.fetched();
+        let snapshot = cache::line_snapshot(
+            &fetched,
+            &self.volume.identity,
+            landed.value(),
+            landed.line().tips(),
+        )?;
+        let Some(launcher) = self.launcher.take() else {
+            return self.refuse(Effect::LayOut).map(drop);
+        };
+        let (minter, cap, at, upkeep, retry) = launcher.into_parts();
+        let mut area = TreeStateArea::at(&state)
+            .with_upkeep(upkeep)
+            .with_rules(self.volume.exclude.clone(), self.volume.attributes.clone());
+        let laid = area.lay_out(&self.volume.identity, &snapshot, &fetched, &at)?;
+        if !self.volume.includes.is_empty() {
+            operator_settings::write_includes(&state, &self.volume.includes)?;
+        }
+        let hold = self.phase().and_then(hold_of).ok_or(ServiceError::NoPod)?;
+        let pod = self.pod.clone().unwrap_or_else(|| PodContext {
+            pod_uid: Some(hold.clone()),
+            ..PodContext::default()
+        });
+        let stage = HomeStage {
+            home: &self.volume.home,
+            pod: &pod,
+            anew: true,
+            hold: hold.clone(),
+            line: None,
+            resume: None,
+            led: true,
+        };
+        let domains = Domains::stage_area(
+            &state,
+            area,
+            (minter, cap, at, retry),
+            &self.settings,
+            Some(stage),
+        )?;
+        self.domains = Some(domains);
+        remove_dir(&fetched)?;
+        self.worker.bind(hold, self.cache.history());
+        eprintln!(
+            "tree CacheLaidOut: {}: at {} of the home {}{}",
+            self.volume.identity.name,
+            landed.value(),
+            self.volume.home,
+            if laid.forks_left.is_empty() {
+                String::new()
+            } else {
+                format!("; {} fork(s) left on the home", laid.forks_left.len())
+            }
+        );
+        Ok(())
+    }
+
+    /// The cache removed: the followers' last push within the push grace,
+    /// the domains dropped, the worker stopped and joined, the cache's
+    /// files removed with the record last; nothing more is served.
+    fn remove(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        for watch in [self.watch.take(), self.leaving.take()]
+            .into_iter()
+            .flatten()
+        {
+            watch.cancel();
+        }
+        if let Some(mut domains) = self.domains.take() {
+            domains.stop_mirrors(self.volume.push_grace);
+            drop(domains);
+        }
+        self.worker.stop();
+        self.cache.remove(&self.lock)?;
+        self.record = None;
+        self.queue.clear();
+        self.busy = None;
+        turn.ended = true;
+        eprintln!(
+            "tree CacheRemoved: {}: the cache holds nothing the home {} lacks; removed",
+            self.volume.identity.name, self.volume.home
+        );
+        Ok(())
+    }
+}
+
+/// The phase's kind, whatever its fields.
+fn kind(phase: Option<&Phase>) -> Option<std::mem::Discriminant<Phase>> {
+    phase.map(std::mem::discriminant)
+}
+
+/// The hold a phase writes the line as.
+fn hold_of(phase: &Phase) -> Option<Label> {
+    match phase {
+        Phase::LayingOut { pod, .. } => Some(pod.clone()),
+        Phase::Serving { hold, .. } | Phase::Leaving { hold, .. } | Phase::Fenced { hold, .. } => {
+            Some(hold.clone())
+        }
+        Phase::Settled { .. } | Phase::Removing => None,
+    }
+}
+
+/// The last value a phase says this hold landed.
+fn line_of(phase: &Phase) -> Option<LineValue> {
+    match phase {
+        Phase::LayingOut { line, .. } => *line,
+        Phase::Serving { line, .. } | Phase::Leaving { line, .. } => Some(*line),
+        Phase::Settled { line } => *line,
+        Phase::Fenced { .. } | Phase::Removing => None,
+    }
+}
+
+/// `phase` holding `value` as its pending; none for a phase that holds no
+/// pending.
+fn with_pending(phase: &Phase, value: LineValue) -> Option<Phase> {
+    let mut phase = phase.clone();
+    match &mut phase {
+        Phase::LayingOut { pending, .. }
+        | Phase::Serving { pending, .. }
+        | Phase::Leaving { pending, .. } => *pending = Some(value),
+        Phase::Settled { .. } | Phase::Fenced { .. } | Phase::Removing => return None,
+    }
+    Some(phase)
+}
+
+/// Where the home's fetches land for a cache in `phase`: `fetch.git` until
+/// the cache is laid out (and for a lay-out begun again at a restart), the
+/// state area's repository after.
+fn objects_for(cache: &CacheDir, phase: Option<&Phase>) -> PathBuf {
+    let laid_out = cache.history().exists()
+        && !matches!(
+            phase,
+            None | Some(
+                Phase::LayingOut { pending: None, .. }
+                    | Phase::LayingOut { line: None, .. }
+                    | Phase::Settled { .. }
+                    | Phase::Removing
+            )
+        );
+    if laid_out {
+        cache.history()
+    } else {
+        cache.fetched()
+    }
+}
+
+/// A bare repository at `path`, made when absent.
+fn init_bare(path: &Path) -> Result<(), ServiceError> {
+    if path.join("HEAD").exists() {
+        return Ok(());
+    }
+    let io = |source: std::io::Error| {
+        ServiceError::CacheDir(CacheError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    std::fs::create_dir_all(path).map_err(io)?;
+    let git =
+        agentfs_git::git_cli::find_git().ok_or(ServiceError::HomeProgram(BindError::NoGit))?;
+    let out = agentfs_git::git_cli::command(&git, path)
+        .args(["init", "--quiet", "--bare"])
+        .output()
+        .map_err(io)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io(std::io::Error::other(format!(
+            "git init: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))))
+    }
+}
+
+/// `path` and everything under it removed; none is fine.
+fn remove_dir(path: &Path) -> Result<(), ServiceError> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(ServiceError::CacheDir(CacheError::Io {
+                path: path.to_path_buf(),
+                source: e,
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn unreadable(e: StoreError) -> ServiceError {
+    ServiceError::Volume(VolumeError::Unreadable(e.to_string()))
+}
+
+fn remote_text(failure: &RemoteFailure) -> String {
+    match failure {
+        RemoteFailure::NotSent { label, message } | RemoteFailure::Unknown { label, message } => {
+            format!("{label:?}: {message}")
+        }
+        RemoteFailure::Cancelled => "cancelled by the stop".to_owned(),
+    }
+}
+
+/// A thread waiting on the journal's built points: each new one (`all`:
+/// the one wait for every record appended) handed to the host as a wake.
+struct Watch {
+    refs: Arc<BuiltRefs>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watch {
+    fn start(
+        refs: BuiltRefs,
+        notify: HomeNotify,
+        retry: RetrySchedule,
+        all: bool,
+    ) -> std::io::Result<Self> {
+        let refs = Arc::new(refs);
+        let waiting = Arc::clone(&refs);
+        let thread = std::thread::Builder::new()
+            .name("tree-home-built".to_owned())
+            .spawn(move || watch(&waiting, &notify, retry, all))?;
+        Ok(Self {
+            refs,
+            thread: Some(thread),
+        })
+    }
+
+    /// The wait ended, and its thread joined.
+    fn cancel(mut self) {
+        self.refs.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The watch's thread: a failed read is retried on the schedule; the stop
+/// ends it.
+fn watch(refs: &BuiltRefs, notify: &HomeNotify, retry: RetrySchedule, all: bool) {
+    let mut failures = 0u32;
+    let mut after = None;
+    loop {
+        let read = match (all, after) {
+            (true, _) => refs.built_all(),
+            (false, None) => refs.carried(),
+            (false, Some(at)) => refs.next(at),
+        };
+        match read {
+            Ok(carried) => {
+                failures = 0;
+                if all {
+                    notify(HomeEvent::Woke(HomeWoke(Wake::Built { all: true })));
+                    return;
+                }
+                if after.is_some() {
+                    notify(HomeEvent::Woke(HomeWoke(Wake::Built { all: false })));
+                }
+                after = Some(carried.at);
+            }
+            Err(StoreError::Stopped) => return,
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                let delay = retry.delay(failures);
+                eprintln!(
+                    "tree HomeBuiltUnread: the built values not read: {e}; read again in {delay:?}"
+                );
+                if refs.rest(delay).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// One call on the home, on the worker's thread.
+enum Call {
+    Read,
+    Take(LineSeen, TakeGrant),
+    Stage(Landed, Carried),
+    Release(Landed, Carried),
+    Send(Recorded<PendingLine>),
+    Judge(Recorded<PendingLine>),
+    Confirm(LineValue),
+    Reach(Carried),
+    FetchHistory(Landed),
+    SaveFenced(Carried),
+}
+
+enum Job {
+    /// The lease as `hold`, its fetches landing in `objects`.
+    Bind { hold: Label, objects: PathBuf },
+    Run {
+        epoch: u64,
+        effect: Effect,
+        call: Box<Call>,
+    },
+}
+
+/// The host's worker thread, `tree-home`: it owns the lease on the home and
+/// runs each call in order.
+struct Worker {
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<JoinHandle<()>>,
+    stop: Arc<PushStop>,
+}
+
+impl Worker {
+    fn start(bound: Bound, notify: HomeNotify) -> Result<Self, ServiceError> {
+        let (jobs, received) = mpsc::channel();
+        let stop = Arc::clone(&bound.stop);
+        let thread = std::thread::Builder::new()
+            .name("tree-home".to_owned())
+            .spawn(move || work(bound, &received, &notify))
+            .map_err(ServiceError::MirrorThread)?;
+        Ok(Self {
+            jobs: Some(jobs),
+            thread: Some(thread),
+            stop,
+        })
+    }
+
+    fn send(&self, job: Job) {
+        if let Some(jobs) = &self.jobs {
+            // A worker that ended answers nothing: the host's caller ends.
+            let _ = jobs.send(job);
+        }
+    }
+
+    fn bind(&self, hold: Label, objects: PathBuf) {
+        self.send(Job::Bind { hold, objects });
+    }
+
+    fn call(&self, epoch: u64, effect: Effect, call: Call) {
+        self.send(Job::Run {
+            epoch,
+            effect,
+            call: Box::new(call),
+        });
+    }
+
+    /// No more calls; the call in flight runs to its end and the thread is
+    /// joined.
+    fn stop(&mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    /// No more calls, and the one in flight cancelled where it has not
+    /// begun to send (a push to a path home runs to its end); the thread is
+    /// left to end.
+    fn abandon(&mut self) {
+        self.jobs = None;
+        self.stop.cancel();
+        self.thread = None;
+    }
+}
+
+/// The worker's own state: how to bind the home, and the lease once bound.
+struct Bound {
+    spec: RemoteSpec,
+    kept: PathBuf,
+    identity: VolumeIdentity,
+    stop: Arc<PushStop>,
+    objects: PathBuf,
+    hold: Option<Label>,
+    lease: Option<HomeLease<GitProgram>>,
+}
+
+impl Bound {
+    fn lease(&mut self) -> Result<&mut HomeLease<GitProgram>, String> {
+        if self.lease.is_none() {
+            let hold = self
+                .hold
+                .clone()
+                .ok_or_else(|| "no hold to write the line as".to_owned())?;
+            let program = GitProgram::bind(
+                &self.spec,
+                &self.kept,
+                &self.objects,
+                Arc::clone(&self.stop),
+            )
+            .map_err(|e| e.to_string())?;
+            self.lease = Some(HomeLease::new(program, self.identity.clone(), hold));
+        }
+        self.lease
+            .as_mut()
+            .ok_or_else(|| "the home is not bound".to_owned())
+    }
+
+    fn answer(&mut self, call: Call) -> Answered {
+        let unbound = |message: String| {
+            LeaseError::Remote(RemoteFailure::NotSent {
+                label: AlarmLabel::Local,
+                message,
+            })
+        };
+        let lease = match self.lease() {
+            Ok(lease) => lease,
+            Err(message) => {
+                return match call {
+                    Call::Read => Answered::Read(Err(unbound(message))),
+                    Call::Take(..) | Call::Stage(..) | Call::Release(..) => {
+                        Answered::Prepared(Err(Prep::Unbound(message)))
+                    }
+                    Call::Send(_) => Answered::Sent(WriteResult::JudgeNext {
+                        label: AlarmLabel::Local,
+                        message,
+                    }),
+                    Call::Judge(_) | Call::Confirm(_) => Answered::Judged(Err(unbound(message))),
+                    Call::Reach(_) => Answered::Reached(Err(unbound(message))),
+                    Call::FetchHistory(_) => Answered::Fetched(Err(unbound(message))),
+                    Call::SaveFenced(_) => Answered::Saved(Err(unbound(message))),
+                };
+            }
+        };
+        match call {
+            Call::Read => Answered::Read(lease.read()),
+            Call::Take(seen, grant) => {
+                Answered::Prepared(lease.prepare_take(&seen, &grant).map_err(Prep::Take))
+            }
+            Call::Stage(from, tips) => {
+                Answered::Prepared(lease.prepare_stage(&from, &tips).map_err(Prep::Local))
+            }
+            Call::Release(from, tips) => {
+                Answered::Prepared(lease.prepare_release(&from, &tips).map_err(Prep::Local))
+            }
+            Call::Send(pending) => Answered::Sent(lease.send(&pending)),
+            Call::Judge(pending) => Answered::Judged(lease.judge(&pending)),
+            Call::Confirm(last) => Answered::Judged(lease.confirm(&last)),
+            Call::Reach(tips) => Answered::Reached(lease.reaches_all(&tips)),
+            Call::FetchHistory(at) => Answered::Fetched(lease.fetch_history(&at)),
+            Call::SaveFenced(tips) => Answered::Saved(lease.save_fenced(&tips)),
+        }
+    }
+}
+
+/// The worker's thread: each job in order until the host stops sending.
+fn work(mut bound: Bound, jobs: &mpsc::Receiver<Job>, notify: &HomeNotify) {
+    while let Ok(job) = jobs.recv() {
+        match job {
+            Job::Bind { hold, objects } => {
+                bound.hold = Some(hold);
+                bound.objects = objects;
+                bound.lease = None;
+            }
+            Job::Run {
+                epoch,
+                effect,
+                call,
+            } => {
+                let answered = Box::new(bound.answer(*call));
+                notify(HomeEvent::Woke(HomeWoke(Wake::Done {
+                    epoch,
+                    effect,
+                    answered,
+                })));
+            }
+        }
     }
 }

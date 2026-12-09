@@ -185,6 +185,14 @@ impl Prefix {
         RemoteRef(format!("{under}fenced/{hold}/{}", of.path()))
     }
 
+    /// `refs/agentfs/<volume>/v<MAJOR>/fenced/<hold>/line`: where a take
+    /// from a held line whose value is not a take saves the value it
+    /// replaced, created once, so the hold it fenced keeps a ref that
+    /// reaches its last landed write.
+    pub fn fenced_line(&self, hold: &Label) -> RemoteRef {
+        RemoteRef(format!("{}fenced/{hold}/line", self.refs()))
+    }
+
     /// Where a fenced writer's collision ref goes on its home:
     /// `refs/agentfs/<volume>/v<MAJOR>/fenced/<hold>/collisions/<tree>/<loser>`.
     pub fn fenced_collision(&self, hold: &Label, tree: TreeId, loser: CommitId) -> RemoteRef {
