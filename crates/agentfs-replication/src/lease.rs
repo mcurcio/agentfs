@@ -41,7 +41,8 @@ use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 
 /// A line value this writer landed, or read back as its own: the only value
 /// a next write is built from (invariant I1). Fields are private: only
-/// [`HomeLease`] makes one.
+/// [`HomeLease`] makes one from the home, and [`Landed::read_back`] from the
+/// value a phase record says this hold landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landed {
     value: LineValue,
@@ -49,6 +50,22 @@ pub struct Landed {
 }
 
 impl Landed {
+    /// The value a phase record says this hold last landed, read back from
+    /// the cache's own `objects`: what a restarted host builds its next
+    /// write from, as it is the record, not memory, that holds it. Its
+    /// line commit was written there when it was prepared.
+    ///
+    /// # Errors
+    ///
+    /// [`LineReadError`]: no such commit, or it is not a line commit.
+    pub fn read_back(
+        objects: &mut dyn LineObjects,
+        value: &LineValue,
+    ) -> Result<Self, LineReadError> {
+        let (value, line) = objects.read_line(value.commit())?;
+        Ok(landed(value, line))
+    }
+
     pub fn value(&self) -> &LineValue {
         &self.value
     }

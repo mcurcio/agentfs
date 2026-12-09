@@ -432,7 +432,10 @@ of DeleteVolume succeeds.
   plugin reconciles from `<nodeState>/published/`: records whose target the
   kubelet removed are dropped, and every other volume gets a host that replays
   its views, stacked over the stale mounts, as for a crashed host; one that
-  exits 75 is started again once the volume's lease is free. Because this interrupts the node's mounts, the
+  exits 75 is started again once the volume's lease is free. A
+  remote-backed volume's host whose record says serving serves them at
+  once, whatever its home (§15): a home that is down does not keep them
+  answering `ENOTCONN`. Because this interrupts the node's mounts, the
   DaemonSet uses `updateStrategy: OnDelete`: roll it node by node
   ([runbook](runbooks/csi-recovery.md)).
 - **The node reboots**: the kubelet publishes the volumes of the pods it
@@ -1072,7 +1075,12 @@ PushFenced`).
 **Restarts.** A home host that exits with its record not settled is started
 again on the plugin's backoff, and resumes from the record: a pending write
 is judged by reading the line, a `laying_out` cache with no take landed
-settles, and nothing is taken from disk alone. With no host running,
+settles, and nothing is taken from disk alone. A `serving` cache serves its
+views at once, since its record proves its stage landed, and confirms its
+line meanwhile, retried until the home answers: a home that is down holds
+no view, and a line another pod took meanwhile fences the cache, which
+keeps recording under `fenced/<its hold>/`. An Unpublish meanwhile closes
+the views at once; the release waits for the confirm's answer. With no host running,
 NodeUnpublish reads the record: settled (or no record) answers OK, anything
 else starts a host and answers `ABORTED`. At plugin start every cache whose
 record is not settled gets a host; the replay opens the recorded views and

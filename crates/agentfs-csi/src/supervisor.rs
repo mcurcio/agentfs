@@ -60,7 +60,10 @@
 //!   still has views and per remote-backed cache whose phase record is not
 //!   settled, and names the recording-format volumes it never serves. The
 //!   replay opens recorded views and never asks `publish`; the plugin's
-//!   shutdown closes each channel and never asks `unpublish`.
+//!   shutdown closes each channel and never asks `unpublish`. A
+//!   remote-backed host whose record says serving serves the replayed views
+//!   at once, whatever its home: a home that is down holds no view, and
+//!   only a cache being laid out holds them until it serves.
 //!
 //! Locks, each named for what it orders:
 //!

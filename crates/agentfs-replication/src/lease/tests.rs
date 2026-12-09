@@ -294,3 +294,17 @@ fn another_volumes_line_is_refused() {
         CreateRefused::OtherVolume { found }
     );
 }
+
+/// A landed value read back from the objects it was prepared in is the
+/// value the lease landed, line and all, and builds the same next write;
+/// a value the objects lack is refused. Mutation: refuse every read-back,
+/// or answer one for a value the objects lack → red.
+#[test]
+fn a_landed_value_reads_back_from_its_objects() {
+    let (mut lease, first) = created("pod-a");
+    let read = Landed::read_back(lease.remote(), first.value()).unwrap();
+    assert_eq!(read, first);
+    let (absent, _) =
+        LineValue::decoded(CommitId::from_bytes([99; 20]), &encode(first.line())).unwrap();
+    assert!(Landed::read_back(lease.remote(), &absent).is_err());
+}

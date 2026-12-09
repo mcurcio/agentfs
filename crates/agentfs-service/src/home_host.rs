@@ -24,7 +24,12 @@
 //! and a prepared line is recorded there before the worker sends it. An
 //! answer that comes back after the phase changed kind (an Unpublish while
 //! a stage was being prepared, say) is dropped, with what was queued
-//! behind it. The host prints a line per landed write, take, fence,
+//! behind it; but a restart's confirm is owed until it is answered, whatever
+//! the phase's kind meanwhile, and its retry survives a change of kind.
+//! While it is owed, a new built point and a fork's end wait for its answer;
+//! the views' close does not. The last value this hold landed is the
+//! record's, read back from the cache's own objects at `open`, never only
+//! remembered. The host prints a line per landed write, take, fence,
 //! refusal and wait: lines are for people, and no test or program waits on
 //! one.
 use std::collections::VecDeque;
@@ -290,6 +295,17 @@ enum Staging {
     AsIs,
 }
 
+/// A restart's confirm of the last value its record says this hold landed:
+/// owed from the resume until its answer, whatever the phase's kind
+/// meanwhile, so it never holds the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    /// On the worker.
+    Asked,
+    /// Failed; its retry is due after the schedule's delay.
+    Parked,
+}
+
 /// Whether the effect queue goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -318,8 +334,16 @@ pub struct HomeHost {
     pod: Option<PodContext>,
     /// The last read of `line`, for a take.
     seen: Option<LineSeen>,
-    /// The last value this hold landed or read back as its own.
+    /// The last value this hold landed or read back as its own: at `open`,
+    /// the record's, read back from the cache's objects.
     landed: Option<Landed>,
+    /// A restart's confirm not answered yet.
+    confirm: Option<Owed>,
+    /// A fork's end seen while the confirm was owed.
+    fork_ended: bool,
+    /// The views were closed in this leaving: a confirm's `CloseView` asks
+    /// for nothing more.
+    closed: bool,
     /// The pending line the record holds.
     pending: Option<Recorded<PendingLine>>,
     /// Bumped whenever the phase changes kind: answers and retries of an
@@ -334,7 +358,8 @@ pub struct HomeHost {
     failures: u32,
     /// Consecutive sends judged not landed, for the next send's delay.
     sends: u32,
-    /// A new built point was seen while a write was unresolved.
+    /// A new built point was seen while a write was unresolved or a confirm
+    /// owed (in a leaving cache, the one wait for every record built).
     dirty: bool,
     /// The watch on new built points while serving or fenced.
     watch: Option<Watch>,
@@ -379,6 +404,15 @@ impl HomeHost {
         let stop = Arc::new(PushStop::default());
         let mut program = GitProgram::bind(&spec, &kept, &objects, Arc::clone(&stop))?;
         let pending = cache.recorded(&mut program).map_err(CacheError::from)?;
+        // The record, not memory, holds the last value this hold landed: a
+        // restart builds its next write from it (a settled cache's is read
+        // again by its next take).
+        let landed = phase
+            .filter(|phase| !matches!(phase, Phase::Settled { .. }))
+            .and_then(line_of)
+            .map(|value| Landed::read_back(&mut program, &value))
+            .transpose()
+            .map_err(|e| CacheError::from(agentfs_contracts::phase::StoreError::from(e)))?;
         drop(program);
         let worker = Worker::start(
             Bound {
@@ -409,7 +443,10 @@ impl HomeHost {
             grant: None,
             pod: None,
             seen: None,
-            landed: None,
+            landed,
+            confirm: None,
+            fork_ended: false,
+            closed: false,
             pending,
             epoch: 0,
             queue: VecDeque::new(),
@@ -529,6 +566,7 @@ impl HomeHost {
                 self.apply(PhaseEvent::ViewOpened, &mut turn)?;
             }
             HomeEvent::ViewClosed => self.views_closed(&mut turn)?,
+            HomeEvent::ForkEnded if self.confirm.is_some() => self.fork_ended = true,
             HomeEvent::ForkEnded => {
                 self.apply(PhaseEvent::ForkEnded, &mut turn)?;
             }
@@ -590,7 +628,8 @@ impl HomeHost {
 
     /// `event` stepped from the record's phase: the record written when the
     /// phase changed, and the effects queued. A change of the phase's kind
-    /// drops whatever was queued or awaited for the old one.
+    /// drops whatever was queued or awaited for the old one, and a built
+    /// point seen meanwhile, but for a restart's confirm, still owed.
     fn apply(
         &mut self,
         event: PhaseEvent,
@@ -614,6 +653,10 @@ impl HomeHost {
             self.busy = None;
             self.retry_due = false;
             self.failures = 0;
+            // A built point of the old kind: a serving cache's is not the
+            // leaving one's wait for every record built.
+            self.dirty = false;
+            self.closed = false;
         }
         if let Some(next) = &stepped.next
             && before.as_ref() != Some(next)
@@ -652,9 +695,14 @@ impl HomeHost {
             if turn.ended {
                 return Ok(());
             }
-            if self.dirty && self.idle() {
+            if self.dirty && (self.idle() || self.leaving_idle()) {
                 self.dirty = false;
                 self.apply(PhaseEvent::Built, turn)?;
+                continue;
+            }
+            if self.fork_ended && self.confirm.is_none() {
+                self.fork_ended = false;
+                self.apply(PhaseEvent::ForkEnded, turn)?;
                 continue;
             }
             break;
@@ -663,14 +711,24 @@ impl HomeHost {
         Ok(())
     }
 
-    /// Serving or fenced, nothing queued, awaited or pending.
+    /// Serving or fenced, nothing queued, awaited, owed or pending.
     fn idle(&self) -> bool {
-        self.busy.is_none()
-            && self.queue.is_empty()
+        self.settled_calls()
             && matches!(
                 self.phase(),
                 Some(Phase::Serving { pending: None, .. } | Phase::Fenced { .. })
             )
+    }
+
+    /// Leaving, nothing queued, awaited or owed: the wait for every record
+    /// built, held while a confirm was owed, is stepped.
+    fn leaving_idle(&self) -> bool {
+        self.settled_calls() && matches!(self.phase(), Some(Phase::Leaving { .. }))
+    }
+
+    /// Nothing queued, awaited or owed.
+    fn settled_calls(&self) -> bool {
+        self.busy.is_none() && self.queue.is_empty() && self.confirm.is_none()
     }
 
     /// The watch on new built points runs while serving or fenced with the
@@ -736,7 +794,10 @@ impl HomeHost {
                 let Some(line) = self.phase().and_then(line_of) else {
                     return self.refuse(effect);
                 };
-                Call::Confirm(line)
+                // Owed until answered: it holds no effect behind it.
+                self.confirm = Some(Owed::Asked);
+                self.worker.call(self.epoch, effect, Call::Confirm(line));
+                return Ok(Flow::Next);
             }
             Effect::Reach => {
                 self.stage_domains(Staging::AsIs)?;
@@ -786,6 +847,7 @@ impl HomeHost {
                     self.stage_domains(Staging::For(hold))?;
                 }
                 self.lead_followers();
+                self.closed = false;
                 turn.work.push(HostWork::OpenViews);
                 return Ok(Flow::Next);
             }
@@ -818,6 +880,11 @@ impl HomeHost {
             Effect::SaveFenced => {
                 self.stage_domains(Staging::AsIs)?;
                 Call::SaveFenced(self.cache_tips(true)?)
+            }
+            Effect::CloseView if self.closed => {
+                // A confirm answered after this leaving's views closed: its
+                // wait for every record built is already under way.
+                return Ok(Flow::Next);
             }
             Effect::CloseView => {
                 self.stage_domains(Staging::AsIs)?;
@@ -857,7 +924,12 @@ impl HomeHost {
     /// `effect` parked until its retry is due, after `delay`: the one timer
     /// (only a failing home backs off).
     fn park(&mut self, effect: Effect, delay: Duration) {
-        self.busy = Some(effect);
+        if effect == Effect::Confirm {
+            // Owed, not awaited: nothing behind it waits for its retry.
+            self.confirm = Some(Owed::Parked);
+        } else {
+            self.busy = Some(effect);
+        }
         let (epoch, notify) = (self.epoch, Arc::clone(&self.notify));
         let spawned = std::thread::Builder::new()
             .name("tree-home-retry".to_owned())
@@ -874,6 +946,27 @@ impl HomeHost {
     fn woke(&mut self, wake: Wake, turn: &mut HomeTurn) -> Result<(), ServiceError> {
         match wake {
             Wake::Built { all } => self.built(all, turn),
+            // A restart's confirm, whatever the phase's kind now.
+            Wake::Retry {
+                effect: Effect::Confirm,
+                ..
+            } => {
+                if self.confirm == Some(Owed::Parked) {
+                    self.run(Effect::Confirm, turn)?;
+                }
+                Ok(())
+            }
+            Wake::Done {
+                effect: Effect::Confirm,
+                answered,
+                ..
+            } => {
+                if self.confirm != Some(Owed::Asked) {
+                    return Ok(());
+                }
+                self.confirm = None;
+                self.answered(Effect::Confirm, *answered, turn)
+            }
             Wake::Retry { epoch, effect } => {
                 if epoch == self.epoch && self.busy == Some(effect) {
                     self.busy = None;
@@ -908,6 +1001,11 @@ impl HomeHost {
                     self.dirty = true;
                 }
             }
+            // While a restart's confirm is owed, the release waits for it.
+            Some(Phase::Leaving { .. }) if all && self.confirm.is_some() => {
+                self.leaving = None;
+                self.dirty = true;
+            }
             Some(Phase::Leaving { .. }) if all => {
                 self.leaving = None;
                 self.apply(PhaseEvent::Built, turn)?;
@@ -925,6 +1023,7 @@ impl HomeHost {
         if !matches!(self.phase(), Some(Phase::Leaving { .. })) {
             return Ok(());
         }
+        self.closed = true;
         let Some(domains) = &mut self.domains else {
             self.apply(PhaseEvent::Built, turn)?;
             return Ok(());
@@ -1411,6 +1510,7 @@ impl HomeHost {
         self.worker.stop();
         self.queue.clear();
         self.busy = None;
+        self.confirm = None;
         turn.ended = true;
     }
 
