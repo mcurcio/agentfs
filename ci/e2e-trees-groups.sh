@@ -81,7 +81,7 @@ case "$#:$MODE" in
   *) echo "usage: $0 [bars|diagnose]" >&2; exit 2 ;;
 esac
 if [ "$MODE" = tracer ]; then
-  : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTP_BASE:?}"
+  : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTPS_BASE:?}" "${GIT_SERVER_DIR:?}"
   "$FAILPOINTS_BIN" --version | grep failpoints >/dev/null || fail "$FAILPOINTS_BIN is not a failpoints build"
   REMOTE=$GIT_SERVER_REPOS/groups.git
 fi
@@ -204,10 +204,13 @@ in_state sh -c 'mkdir -p /data/state/history.git/info &&
 git init -q --bare "$REMOTE"
 echo "agentfs:$(openssl passwd -apr1 ci-groups-password)" >"$GIT_SERVER_HTPASSWD"
 in_state git init -q --bare /data/remote.git
+# A login goes over https:// only (docs/remotes.md): the server's throwaway
+# CA is handed to the remote as agentfsCAInfo.
+sudo cp "$GIT_SERVER_DIR/tls/ca.crt" "$DATA/http-ca.crt"
 in_state sh -c 'printf "username=agentfs\npassword=ci-groups-password\n" > /data/http-credentials &&
   chmod 0600 /data/http-credentials &&
-  printf "[remote \"bare\"]\n\turl = /data/remote.git\n[remote \"http\"]\n\turl = %s/groups.git\n\tagentfsCredentials = /data/http-credentials\n" \
-    "$1" > /data/operator.conf' _ "$GIT_HTTP_BASE"
+  printf "[remote \"bare\"]\n\turl = /data/remote.git\n[remote \"http\"]\n\turl = %s/groups.git\n\tagentfsCredentials = /data/http-credentials\n\tagentfsCAInfo = /data/http-ca.crt\n" \
+    "$1" > /data/operator.conf' _ "$GIT_HTTPS_BASE"
 in_state agentfs --state /data/state init --volume t --include /data/operator.conf >/dev/null
 mount_view --
 sudo mkdir -p "$VIEW/turns" "$VIEW/wal" "$VIEW/off" "$VIEW/big" "$VIEW/other"

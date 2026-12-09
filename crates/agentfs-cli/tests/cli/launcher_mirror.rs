@@ -340,14 +340,9 @@ fn refused_remotes_are_left_out() {
     let s_line = "warning: remote s is left out: remote.s.agentfsSshKey: must be set for an ssh \
                   remote, or else remote.s.agentfsSshAgent: an absolute path\n";
     assert!(log.contains(s_line), "{log}");
-    if cfg!(feature = "https") {
-        assert!(!log.contains("remote sec is left out"), "{log}");
-    } else {
-        let sec_line = "warning: remote sec is left out: remote.sec.url = \
-                        \"https://127.0.0.1:9/x.git\": https remotes need agentfs built with the \
-                        `https` cargo feature\n";
-        assert!(log.contains(sec_line), "{log}");
-    }
+    // Tree volumes reach https remotes through the `git` program in every
+    // build: the `https` feature is the recording engine's.
+    assert!(!log.contains("remote sec is left out"), "{log}");
     assert!(!log.contains("s3cret"), "{log}");
     for name in ["bad", "cl", "px"] {
         assert!(
@@ -367,7 +362,9 @@ fn refused_remotes_are_left_out() {
 /// A mirrored remote's credential file under a view's mount point: `mount`
 /// exits 1 at boot naming the remote, key and path, before any mirror
 /// starts (no push attempted, no `final push:` line), and a host refuses the
-/// open (`mount_failed`) with the same, mounting nothing.
+/// open (`mount_failed`) with the same, mounting nothing. The remote is
+/// https: a login over http:// is never sent, so that remote is left out
+/// and its credentials never read.
 #[test]
 fn a_view_over_a_remotes_credentials_is_refused() {
     let v = Volume::new("");
@@ -375,7 +372,7 @@ fn a_view_over_a_remotes_credentials_is_refused() {
     std::fs::create_dir(&view).unwrap();
     let credentials = view.join("secrets/origin");
     v.settings(&format!(
-        "[remote \"origin\"]\n\turl = http://127.0.0.1:9/history.git\n\
+        "[remote \"origin\"]\n\turl = https://127.0.0.1:9/history.git\n\
          \tagentfsCredentials = {}\n",
         credentials.display()
     ));

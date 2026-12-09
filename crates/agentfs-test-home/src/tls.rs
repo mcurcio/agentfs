@@ -8,7 +8,9 @@ use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
+};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::{HttpHome, Seen, Serve, TestHome};
@@ -35,15 +37,7 @@ impl TestHome {
     /// The certificate could not be made or the listener bound.
     pub fn https(&self, login: Option<(&str, &str)>) -> io::Result<HttpsHome> {
         let dir = tempfile::tempdir()?;
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).map_err(other)?;
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().map_err(other)?)
-            .map_err(other)?;
-        let key = KeyPair::generate().map_err(other)?;
-        let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()])
-            .map_err(other)?
-            .signed_by(&key, &ca)
-            .map_err(other)?;
+        let (ca, leaf, key) = certificate()?;
         let ca_file = dir.path().join("ca.pem");
         std::fs::write(&ca_file, ca.pem())?;
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -65,6 +59,35 @@ impl TestHome {
             front,
         })
     }
+}
+
+/// A fresh private CA and a leaf for `127.0.0.1` it signs, with the
+/// leaf's key. The two carry distinct names and the leaf names its issuer's
+/// key (authority key identifier): with rcgen's default name on both and no
+/// identifier, OpenSSL takes the leaf for self-signed and refuses it, while
+/// GnuTLS accepts it.
+fn certificate() -> io::Result<(
+    CertifiedIssuer<'static, KeyPair>,
+    rcgen::Certificate,
+    KeyPair,
+)> {
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).map_err(other)?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.distinguished_name = DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "agentfs test home CA");
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().map_err(other)?)
+        .map_err(other)?;
+    let key = KeyPair::generate().map_err(other)?;
+    let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).map_err(other)?;
+    leaf_params.distinguished_name = DistinguishedName::new();
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, "127.0.0.1");
+    leaf_params.use_authority_key_identifier_extension = true;
+    let leaf = leaf_params.signed_by(&key, &ca).map_err(other)?;
+    Ok((ca, leaf, key))
 }
 
 impl HttpsHome {
@@ -105,4 +128,35 @@ pub(crate) fn answer(
     let _ = tls.flush();
     let _ = tcp.shutdown(Shutdown::Both);
     answered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The leaf verifies against the CA under OpenSSL, which git's
+    /// libcurl uses on the CI runners (mutation: drop the distinct names
+    /// and the authority key identifier; OpenSSL then answers "self-signed
+    /// certificate").
+    #[test]
+    fn the_leaf_verifies_under_openssl() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, leaf, _) = certificate().unwrap();
+        let (ca_file, leaf_file) = (dir.path().join("ca.pem"), dir.path().join("leaf.pem"));
+        std::fs::write(&ca_file, ca.pem()).unwrap();
+        std::fs::write(&leaf_file, leaf.pem()).unwrap();
+        let out = std::process::Command::new("openssl")
+            .arg("verify")
+            .arg("-CAfile")
+            .arg(&ca_file)
+            .arg(&leaf_file)
+            .output()
+            .expect("the openssl program");
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
