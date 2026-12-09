@@ -2717,3 +2717,41 @@ fn ended_git_children_refuse_git_and_the_next_open_builds_every_write() {
         assert_eq!(String::from_utf8_lossy(&shown.stdout), bytes, "{name}");
     }
 }
+
+/// A file kept whole (`binary`) that a fork and its root both hold, the root
+/// changing only its mode: the fork's sync compares the two metadata records
+/// through the file's four-element leaf and lands, with no failed take.
+#[test]
+fn a_chmod_of_a_whole_file_syncs_into_its_fork() {
+    use agentfs_contracts::meta::{Attrs, Perm};
+    let tmp = tempfile::tempdir().unwrap();
+    drop(new_actor(tmp.path()));
+    let info = tmp.path().join("history.git/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("attributes"), "*.bin binary\n").unwrap();
+    let mut v = reopen(tmp.path());
+    put(&mut v, ROOT, "a.bin", b"\x00one\ntwo\n");
+    while v.progress().unwrap() {}
+    let fork = rowless_fork(&mut v);
+    put(&mut v, fork, "f", b"the fork's own\n");
+    let mode = Perm::from_mode(0o600);
+    let attrs = Attrs {
+        perm: mode,
+        ..ATTRS
+    };
+    v.set_meta(ROOT, "a.bin", attrs, &writer("test-writer"))
+        .unwrap();
+    loop {
+        match v.progress() {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("a take failed: {e}"),
+        }
+    }
+    assert_eq!(v.take_failures().failing(), [], "no entry fails");
+    for tree in [ROOT, fork] {
+        assert_eq!(v.node(tree, "a.bin").unwrap().meta.mode, mode, "{tree}");
+        assert_eq!(v.read(tree, "a.bin").unwrap(), b"\x00one\ntwo\n", "{tree}");
+    }
+    assert_eq!(v.read(ROOT, "f").unwrap(), b"the fork's own\n");
+}

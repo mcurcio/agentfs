@@ -2365,10 +2365,36 @@ const DISPATCH_ONLY: [&str; 2] = ["When", "Keep"];
 /// picked by name, where the store of a file or a form decides.
 const ONE_STORE: [&str; 3] = ["Value::Lines", "LINES.keep", "no_lines"];
 
+/// The calls that read JSON with serde.
+const JSON_READS: [&str; 4] = ["from_slice", "from_str", "from_reader", "from_value"];
+
+/// Where the engine source `source` reads a file's `lines/` leaf itself: a
+/// statement that reads JSON ([`JSON_READS`]) into a type naming
+/// `MergeFileIdentity`, the leaf's first element, or names `IgnoredAny`, which
+/// skips an element whose shape it does not know. A leaf has three elements
+/// or four by its store, and only the forms' codec (`agentfs_forms::keep::leaf`)
+/// knows which: the engine reads every leaf through `leaf::decode`.
+fn leaf_problems(shown: &str, code: &str) -> Vec<String> {
+    code.split([';', '{', '}'])
+        .filter(|statement| {
+            statement.contains("IgnoredAny")
+                || (statement.contains("MergeFileIdentity")
+                    && JSON_READS.iter().any(|read| statement.contains(read)))
+        })
+        .map(|statement| {
+            format!(
+                "{shown} reads a leaf itself (`{}`): read it with `leaf::decode`",
+                statement.trim()
+            )
+        })
+        .collect()
+}
+
 /// Where the engine source `source` (its path `shown`, relative to the
 /// engine's `src`) names a call of [`STORES_ONLY`] outside [`PORTS`], an
-/// identifier of [`DISPATCH_ONLY`] or a text of [`ONE_STORE`] anywhere, in
-/// its code (comments are not read).
+/// identifier of [`DISPATCH_ONLY`] or a text of [`ONE_STORE`] anywhere, or
+/// reads a leaf itself ([`leaf_problems`]), in its code (comments are not
+/// read).
 fn stores_problems(shown: &str, source: &str) -> Vec<String> {
     let code = crate::docs::rust_code(source);
     let only = if shown.ends_with(PORTS) {
@@ -2392,6 +2418,7 @@ fn stores_problems(shown: &str, source: &str) -> Vec<String> {
             .filter(|text| code.contains(**text))
             .map(|text| format!("{shown} writes `{text}`: the file's own store decides")),
     );
+    problems.extend(leaf_problems(shown, &code));
     problems
 }
 
@@ -2443,6 +2470,10 @@ fn a_file_value_derived_outside_the_stores_is_found() {
         "let v = Value::Lines(Lines::default());",
         "let removed = stores.store(Form::LINES.keep);",
         "let gone = tree::no_lines();",
+        // A leaf read as a fixed tuple: four elements for a store not lines.
+        "let (_, _, meta): (MergeFileIdentity, serde::de::IgnoredAny, Meta) =\n    serde_json::from_slice(&lines)?;",
+        "let t = serde_json::from_slice::<(MergeFileIdentity, Lines, Meta)>(&b)?;",
+        "let (id, _, m): (MergeFileIdentity, Value, Meta) = from_str(text)?;",
     ] {
         assert_eq!(stores_problems(builder, planted).len(), 1, "{planted}");
     }
@@ -2450,6 +2481,17 @@ fn a_file_value_derived_outside_the_stores_is_found() {
     let ports = format!("crates/agentfs-engine/src/{PORTS}");
     assert!(stores_problems(&ports, "let mut v = Versions::of(e); x.histogram(a, b)").is_empty());
     assert_eq!(stores_problems(&ports, "Keep::Lines").len(), 1);
+    // The codec's read, another record's JSON and a tuple no JSON fills.
+    assert!(
+        stores_problems(
+            builder,
+            "let leaf = leaf::decode(&bytes)?; \
+             let h: NameHistory = serde_json::from_slice(&b)?; \
+             let ids: Vec<(MergeFileIdentity, Form)> = forms(); \
+             let n: u64 = text.parse().unwrap_or(MergeFileIdentity(0).0);"
+        )
+        .is_empty()
+    );
     // A form passed and a value's store asked are the dispatch's input.
     assert!(
         stores_problems(

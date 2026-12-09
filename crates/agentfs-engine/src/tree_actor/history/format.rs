@@ -148,21 +148,25 @@ fn read_keyed_leaf(bytes: &[u8]) -> Result<(String, Vec<u8>)> {
     Ok((name, leaf.to_vec()))
 }
 
-/// The leaf bytes a commit's tree `tree` holds for live file `name`: its
-/// `lines/` leaf, or its keyed leaf's inner one, whose path must be `name`.
-fn leaf_of(repo: &TreeGit, tree: Oid, name: &str) -> Result<Option<Vec<u8>>> {
+/// The leaf a commit's tree `tree` holds for live file `name`: its `lines/`
+/// leaf, or its keyed leaf's inner one, whose path must be `name`, read
+/// through the forms' codec ([`leaf::decode`]), which alone knows a leaf's
+/// shape for every store.
+fn leaf_of(repo: &TreeGit, tree: Oid, name: &str) -> Result<Option<leaf::Leaf>> {
     let Some(blob) = lookup(repo, tree, &lines_path(name))? else {
         return Ok(None);
     };
     let bytes = repo.read_blob(blob)?;
-    if !keyed(name) {
-        return Ok(Some(bytes));
-    }
-    let (path, leaf) = read_keyed_leaf(&bytes)?;
-    if path != name {
-        return Err(Error::Format);
-    }
-    Ok(Some(leaf))
+    let bytes = if keyed(name) {
+        let (path, leaf) = read_keyed_leaf(&bytes)?;
+        if path != name {
+            return Err(Error::Format);
+        }
+        leaf
+    } else {
+        bytes
+    };
+    Ok(Some(leaf::decode(&bytes)?))
 }
 
 /// A file identity's name history in a commit: `names/<cc>/<dd>/<id>`.
@@ -662,10 +666,9 @@ pub(in crate::tree_actor) fn file_of(
     let Some(path) = history.path()? else {
         return Ok(None);
     };
-    let Some(lines) = leaf_of(repo, commit.tree, path)? else {
+    let Some(leaf) = leaf_of(repo, commit.tree, path)? else {
         return Err(Error::Format);
     };
-    let leaf = leaf::decode(&lines)?;
     if leaf.identity != identity {
         return Err(Error::Format);
     }
@@ -673,12 +676,32 @@ pub(in crate::tree_actor) fn file_of(
 }
 
 /// A record's value in `commit`: a directory's record, or a live file's
-/// metadata from its line map's entry. A few paths read, never the whole
-/// snapshot.
+/// metadata from its leaf, whatever store keeps the file. A few paths read,
+/// never the whole snapshot. A failure names the record and the commit
+/// ([`Error::RecordUnread`]).
 pub(in crate::tree_actor) fn meta_of(
     repo: &TreeGit,
     commit: Oid,
     record: agentfs_referee::Record<'_>,
+) -> Result<Option<Meta>> {
+    let mut named = match record {
+        agentfs_referee::Record::Dir(path) => format!("directory {path:?}"),
+        agentfs_referee::Record::Meta(id) => format!("file identity {}", id.0),
+    };
+    record_meta(repo, commit, record, &mut named).map_err(|source| Error::RecordUnread {
+        record: named,
+        commit,
+        source: Box::new(source),
+    })
+}
+
+/// [`meta_of`]'s read, naming the file's path in `named` once its name
+/// history gives it.
+fn record_meta(
+    repo: &TreeGit,
+    commit: Oid,
+    record: agentfs_referee::Record<'_>,
+    named: &mut String,
 ) -> Result<Option<Meta>> {
     let tree = repo.read_commit(commit)?.tree;
     match record {
@@ -700,10 +723,9 @@ pub(in crate::tree_actor) fn meta_of(
             let Some(path) = history.path()? else {
                 return Ok(None);
             };
-            let lines = leaf_of(repo, tree, path)?.ok_or(Error::Format)?;
-            let (_, _, meta): (MergeFileIdentity, serde::de::IgnoredAny, Meta) =
-                serde_json::from_slice(&lines)?;
-            Ok(Some(meta))
+            *named = format!("file {path:?} (identity {})", id.0);
+            let leaf = leaf_of(repo, tree, path)?.ok_or(Error::Format)?;
+            Ok(Some(leaf.meta))
         }
     }
 }
@@ -833,8 +855,98 @@ pub(in crate::tree_actor) fn empty_tree() -> Oid {
 mod tests {
     use agentfs_contracts::clients::FileOwner;
     use agentfs_contracts::meta::{Attrs, Perm};
+    use agentfs_referee::EventNumber;
 
     use super::*;
+
+    /// A tree of `files`, each a slash-separated path and its blob's bytes.
+    fn tree_of(repo: &TreeGit, files: &[(&str, Vec<u8>)]) -> Oid {
+        let mut here = Vec::new();
+        let mut below: BTreeMap<&str, Vec<(&str, Vec<u8>)>> = BTreeMap::new();
+        for (path, bytes) in files {
+            match path.split_once('/') {
+                Some((top, rest)) => below.entry(top).or_default().push((rest, bytes.clone())),
+                None => here.push(TreeEntry {
+                    name: path.as_bytes().to_vec(),
+                    mode: 0o100644,
+                    oid: repo.write_blob(bytes).unwrap(),
+                }),
+            }
+        }
+        for (top, files) in below {
+            here.push(TreeEntry {
+                name: top.as_bytes().to_vec(),
+                mode: FOLDER,
+                oid: tree_of(repo, &files),
+            });
+        }
+        repo.write_tree(&here).unwrap()
+    }
+
+    /// A file kept whole and one kept in pieces carry four-element leaves:
+    /// a landing reads each one's metadata through the forms' codec, as it
+    /// reads a lines file's three.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test makes a store of its own")]
+    fn a_files_metadata_is_read_whatever_store_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TreeGit::init(tmp.path().join("history.git")).unwrap();
+        let meta = Meta::new(Kind::File, crate::tree_actor::test_support::ATTRS);
+        let meta_json = serde_json::to_string(&meta).unwrap();
+        let opaque = r#"{"version":9,"history":{"9":null}}"#;
+        let kept = [
+            (7, "a.bin", r#"{"whole":{}}"#),
+            (8, "b.db", r#"{"pieces":{"piece":4096,"length":5000}}"#),
+        ];
+        let mut files = Vec::new();
+        for (id, path, store) in kept {
+            let history = NameHistory::created(EventNumber::new(9), path.to_owned());
+            files.push((
+                names_path(MergeFileIdentity(id)),
+                serde_json::to_vec(&history).unwrap(),
+            ));
+            let leaf = format!("[{id},{opaque},{meta_json},{store}]").into_bytes();
+            assert_eq!(
+                leaf::decode(&leaf).unwrap().meta,
+                meta,
+                "a leaf a store writes"
+            );
+            files.push((lines_path(path), leaf));
+        }
+        let files: Vec<(&str, Vec<u8>)> =
+            files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+        let commit = repo
+            .write_commit(tree_of(&repo, &files), &[], "test")
+            .unwrap();
+        for (id, path, _) in kept {
+            let record = agentfs_referee::Record::Meta(MergeFileIdentity(id));
+            assert_eq!(
+                meta_of(&repo, commit, record).unwrap(),
+                Some(meta),
+                "{path}"
+            );
+        }
+        // A leaf no store wrote names its file and commit.
+        let bad = [
+            (names_path(MergeFileIdentity(7)), files[0].1.clone()),
+            (lines_path("a.bin"), b"[7,{},{},{}]".to_vec()),
+        ];
+        let bad: Vec<(&str, Vec<u8>)> = bad.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+        let commit = repo
+            .write_commit(tree_of(&repo, &bad), &[], "test")
+            .unwrap();
+        let error = meta_of(
+            &repo,
+            commit,
+            agentfs_referee::Record::Meta(MergeFileIdentity(7)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("\"a.bin\"") && error.contains(&commit.to_string()),
+            "{error}"
+        );
+    }
 
     #[test]
     fn git_modes_follow_the_owners_execute_bit() {
