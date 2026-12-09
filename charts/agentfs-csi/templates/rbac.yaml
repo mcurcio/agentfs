@@ -23,6 +23,9 @@ metadata:
   labels:
     {{- include "agentfs-csi.labels" . | nindent 4 }}
 rules:
+  # csi-provisioner creates and deletes PVs; agentfs-csi's eviction watch
+  # lists and watches them, and evicts a node's settled cache of a
+  # remote-backed volume once no PV names it.
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]

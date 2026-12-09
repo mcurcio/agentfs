@@ -23,8 +23,9 @@
 #      line nor its volume row holds a release. Once the home is back, the
 #      kubelet's next unpublish moves A's cache to leaving, its release
 #      lands and the drain ends; the
-#      server's root has every file and A holds no directory of the
-#      volume (docs/csi.md "Remote-backed volumes", a planned move);
+#      server's root has every file, A holds no directory of the volume,
+#      and A keeps its cache, settled (docs/csi.md "Remote-backed
+#      volumes", a planned move);
 #   c. the pod's replacement on B reads the files, and the database passes
 #      integrity_check; the volume is attached to B alone (a
 #      VolumeAttachment: none exists without the attach step); B's start
@@ -39,11 +40,14 @@
 #      pod still reads and writes, the cache is not laid out again, the
 #      home's line still names B's pod and its volume row one VolumeStaged
 #      for the pod;
-#   e. a fork claim of the volume, provisioned on A, which holds nothing of
-#      it, is refused: forks of remote-backed volumes are not built;
+#   e. a fork claim of the volume, provisioned on A, which holds only its
+#      settled cache, is refused: forks of remote-backed volumes are not
+#      built;
 #   f. the claim deleted: once its pod has left, the PV goes, no node holds
 #      a directory of the volume, a plugin logs that it kept the volume on
-#      its home, and the server still holds the volume's prefix.
+#      its home, each node's eviction watch evicts its settled cache (none
+#      is left on either node), and the server still holds the volume's
+#      prefix.
 #
 # Needs docker, kind, kubectl, helm, a kind cluster $KIND_CLUSTER (default
 # agentfs-home) made from ci/kind/two-workers.yaml with the image agentfs:ci
@@ -379,8 +383,10 @@ home_file_is notes/a.txt one || fail "the first pod is gone, and the home's root
 home_file_is b.txt two || fail "the first pod is gone, and the home's root has no b.txt"
 pass "once the first pod is gone, the home's root has every file it wrote"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
-docker exec "$NODE_A" test ! -e "$NODE_STATE/caches/$ID" || fail "A still holds its cache $NODE_STATE/caches/$ID"
-pass "A holds no directory of the volume and no cache of it"
+pass "A holds no directory of the volume"
+assert_eq settled "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" \
+  "A keeps the volume's cache, settled, while its PV exists"
+plugin_log "$NODE_A" | grep -F "tree CacheKept: $V: " || fail "A's host never logged that it kept the cache"
 plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node" ||
   fail "A's plugin never logged that the volume left"
 
@@ -505,7 +511,7 @@ until_ok 180 "the fork claim is refused: forks of remote-backed volumes are not 
 assert_eq "$NODE_A" "$(ka get pvc fork -o jsonpath='{.metadata.annotations.volume\.kubernetes\.io/selected-node}')" \
   "the fork claim was provisioned on A, which holds nothing of the volume"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A holds $BASE/$HANDLE"
-docker exec "$NODE_A" test ! -e "$NODE_STATE/caches/$ID" || fail "A holds a cache of the volume"
+assert_eq settled "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A holds only the volume's settled cache"
 assert_eq Pending "$(ka get pvc fork -o jsonpath='{.status.phase}')" "the fork claim stays Pending"
 ka delete pod fork-user --wait=true --timeout=60s
 ka delete pvc fork --wait=true --timeout=60s
@@ -522,9 +528,19 @@ kept() { for node in "$NODE_A" "$NODE_B"; do plugin_log "$node"; done | grep -F 
 until_ok 30 "a node plugin kept the volume on its home" kept
 for node in "$NODE_A" "$NODE_B"; do
   docker exec "$node" test ! -e "$BASE/$HANDLE" || fail "$node still holds $BASE/$HANDLE"
-  docker exec "$node" test ! -e "$NODE_STATE/caches/$ID" || fail "$node still holds a cache of the volume"
 done
-pass "no node holds a directory or a cache of the volume"
+pass "no node holds a directory of the volume"
+# Each node plugin watches the PVs: once none names the volume, its settled
+# cache is evicted (`agentfs evict`), the record last.
+no_cache() { # node
+  ! docker exec "$1" test -e "$NODE_STATE/caches/$ID"
+}
+for node in "$NODE_A" "$NODE_B"; do
+  until_ok 120 "$node's eviction watch evicts its cache of the volume" no_cache "$node"
+done
+evicted() { for node in "$NODE_A" "$NODE_B"; do plugin_log "$node"; done | grep -cF "volume $ID is gone: its cache on this node is evicted"; }
+assert_eq 2 "$(evicted)" "both nodes' plugins logged the eviction of their cache"
+pass "no node holds a cache of the volume"
 rgit rev-parse -q --verify "$ROOT" >/dev/null || fail "the home lost $ROOT"
 rgit rev-parse -q --verify "refs/agentfs/$V/v0/rows/volume" >/dev/null ||
   fail "the home lost the volume row"

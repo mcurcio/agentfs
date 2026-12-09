@@ -50,11 +50,27 @@ fn grant() -> TakeGrant {
     TakeGrant::attached(&PublishCap::mint(&Minter::new()), pod())
 }
 
+/// The line a kept cache settled at.
+fn k() -> LineValue {
+    value(5)
+}
+
 fn laying_out(line: Option<LineValue>, pending: Option<LineValue>) -> Phase {
     Phase::LayingOut {
         pod: pod(),
         line,
         pending,
+        kept: None,
+    }
+}
+
+/// A lay-out from the cache kept at [`k`].
+fn reopening(line: Option<LineValue>, pending: Option<LineValue>) -> Phase {
+    Phase::LayingOut {
+        pod: pod(),
+        line,
+        pending,
+        kept: Some(k()),
     }
 }
 
@@ -93,6 +109,11 @@ fn phases() -> Vec<(&'static str, Option<Phase>)> {
             Some(laying_out(None, Some(p()))),
         ),
         ("laying out, take landed", Some(laying_out(Some(l()), None))),
+        ("laying out, kept", Some(reopening(None, None))),
+        (
+            "laying out, kept, take landed",
+            Some(reopening(Some(l()), None)),
+        ),
         (
             "laying out, stage pending",
             Some(laying_out(Some(l()), Some(p()))),
@@ -215,7 +236,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
     ];
     match phase {
         "absent" => &["published", "unpublished", "resumed"],
-        "laying out" => &[
+        "laying out" | "laying out, kept" => &[
             "published",
             "unpublished",
             "resumed",
@@ -224,9 +245,10 @@ fn decided(phase: &str) -> &'static [&'static str] {
             "failed",
             "built",
             "fork ended",
+            "evict",
         ],
         "laying out, take pending" | "laying out, stage pending" => PENDING,
-        "laying out, take landed" => &[
+        "laying out, take landed" | "laying out, kept, take landed" => &[
             "published",
             "unpublished",
             "resumed",
@@ -283,7 +305,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
         "fenced, open" | "fenced, open, saved" | "fenced, closed" | "fenced, closed, saved" => {
             FENCED
         }
-        "removing" => &["published", "unpublished", "resumed", "failed"],
+        "removing" => &["published", "unpublished", "resumed", "failed", "evict"],
         other => panic!("no table row for {other}"),
     }
 }
@@ -323,7 +345,12 @@ fn unpublish_answer_is_the_table() {
         let answer = run(phase.as_ref(), PhaseEvent::Unpublished).answer;
         let ok = matches!(
             name,
-            "absent" | "laying out" | "settled" | "fenced, closed, saved" | "removing"
+            "absent"
+                | "laying out"
+                | "laying out, kept"
+                | "settled"
+                | "fenced, closed, saved"
+                | "removing"
         );
         assert_eq!(answer == Some(Answer::Ok), ok, "{name}: {answer:?}");
         assert!(
@@ -388,7 +415,7 @@ fn overtaken_unbuilt_leaving_fences() {
     let built = leaving(None, None);
     assert_eq!(
         run(Some(&built), PhaseEvent::Reached(true)).next,
-        Some(Phase::Removing)
+        Some(Phase::Settled { line: Some(l()) })
     );
     assert_eq!(
         run(Some(&built), PhaseEvent::Reached(false)).next,
@@ -396,8 +423,11 @@ fn overtaken_unbuilt_leaving_fences() {
     );
 }
 
+/// A settled cache is kept, at the release that settled it, and its host
+/// ends; only an eviction removes it. Mutation: emit `Remove` at settle →
+/// red.
 #[test]
-fn settled_goes_to_removing() {
+fn settled_keeps_the_cache() {
     let landed = run(
         Some(&leaving(Some(p()), None)),
         PhaseEvent::Written(WriteOutcome::Landed {
@@ -405,14 +435,122 @@ fn settled_goes_to_removing() {
             diverged: 0,
         }),
     );
-    assert_eq!(landed.next, Some(Phase::Removing));
-    assert_eq!(landed.effects, vec![Effect::Remove]);
-    let settled = Phase::Settled { line: Some(l()) };
-    for event in [PhaseEvent::Evict, PhaseEvent::Resumed] {
-        let stepped = run(Some(&settled), event);
-        assert_eq!(stepped.next, Some(Phase::Removing));
-        assert_eq!(stepped.effects, vec![Effect::Remove]);
+    let settled = Phase::Settled { line: Some(p()) };
+    assert_eq!(landed.next, Some(settled.clone()));
+    assert_eq!(landed.effects, vec![Effect::Keep]);
+    // A lay-out with no take settles kept as the cache it began from.
+    let unpublished = run(Some(&reopening(None, None)), PhaseEvent::Unpublished);
+    assert_eq!(unpublished.next, Some(Phase::Settled { line: Some(k()) }));
+    assert_eq!(unpublished.effects, vec![Effect::Keep]);
+    assert_eq!(unpublished.answer, Some(Answer::Ok));
+    // A resumed host waits for its Publish; an Unpublish ends it; neither
+    // removes anything.
+    let resumed = run(Some(&settled), PhaseEvent::Resumed);
+    assert_eq!(resumed.next, Some(settled.clone()));
+    assert!(resumed.effects.is_empty());
+    let unpublished = run(Some(&settled), PhaseEvent::Unpublished);
+    assert_eq!(unpublished.next, Some(settled.clone()));
+    assert_eq!(unpublished.effects, vec![Effect::Keep]);
+    for now in [settled, laying_out(None, None), Phase::Removing] {
+        let evicted = run(Some(&now), PhaseEvent::Evict);
+        assert_eq!(evicted.next, Some(Phase::Removing), "{now:?}");
+        assert_eq!(evicted.effects, vec![Effect::Remove], "{now:?}");
     }
+    for (name, phase) in phases() {
+        for (event_name, event) in events() {
+            if let Ok(stepped) = step(phase.as_ref(), event) {
+                assert!(
+                    !stepped.effects.contains(&Effect::Remove)
+                        || matches!(phase, Some(Phase::Fenced { .. } | Phase::Removing))
+                        || event_name == "evict",
+                    "{name} on {event_name}: removed with no eviction"
+                );
+            }
+        }
+    }
+}
+
+/// A Publish of a kept cache whose home's line is still the value it
+/// settled at reopens it: the take lands, and the state area is served as
+/// it is. Mutation: emit `LayOut` when the take's previous is `kept` → red.
+#[test]
+fn a_kept_cache_reopens_its_line() {
+    let published = run(
+        Some(&Phase::Settled { line: Some(k()) }),
+        PhaseEvent::Published {
+            pod: pod(),
+            grant: grant(),
+        },
+    );
+    assert_eq!(published.next, Some(reopening(None, None)));
+    assert_eq!(published.effects, vec![Effect::Read]);
+    let read = run(
+        Some(&reopening(None, None)),
+        PhaseEvent::Read(Some(LineSummary {
+            value: k(),
+            hold: None,
+            state: LineState::Released,
+        })),
+    );
+    assert_eq!(read.next, Some(reopening(None, None)));
+    assert_eq!(read.effects, vec![Effect::Take, Effect::Send]);
+    let landed = run(
+        Some(&reopening(None, Some(p()))),
+        PhaseEvent::Written(WriteOutcome::Landed {
+            line: p(),
+            diverged: 0,
+        }),
+    );
+    assert_eq!(landed.next, Some(reopening(Some(p()), None)));
+    assert_eq!(landed.effects, vec![Effect::Reopen]);
+    let judged = run(
+        Some(&reopening(None, Some(p()))),
+        PhaseEvent::Judged(Judgment::Landed(p())),
+    );
+    assert_eq!(judged.effects, vec![Effect::Reopen]);
+    // A restart reopens it again: nothing was laid out over it.
+    let confirmed = run(
+        Some(&reopening(Some(l()), None)),
+        PhaseEvent::Judged(Judgment::Landed(l())),
+    );
+    assert_eq!(confirmed.effects, vec![Effect::Reopen]);
+    assert_eq!(
+        run(Some(&reopening(Some(l()), None)), PhaseEvent::LaidOut).effects,
+        vec![Effect::RunPatches]
+    );
+}
+
+/// A kept cache whose home's line moved since it settled (another node
+/// served the volume) is laid out anew over its kept history: only the
+/// difference is fetched. Mutation: emit `Reopen` when the line moved →
+/// red.
+#[test]
+fn a_moved_line_lays_out_over_the_kept_history() {
+    let read = run(
+        Some(&reopening(None, None)),
+        PhaseEvent::Read(Some(LineSummary {
+            value: value(9),
+            hold: None,
+            state: LineState::Released,
+        })),
+    );
+    assert_eq!(read.next, Some(laying_out(None, None)));
+    assert_eq!(read.effects, vec![Effect::Take, Effect::Send]);
+    let landed = run(
+        Some(&laying_out(None, Some(p()))),
+        PhaseEvent::Written(WriteOutcome::Landed {
+            line: p(),
+            diverged: 0,
+        }),
+    );
+    assert_eq!(landed.effects, vec![Effect::FetchHistory, Effect::LayOut]);
+    // Overtaken once a take landed: nothing laid out is kept whole.
+    let overtaken = run(
+        Some(&reopening(Some(l()), Some(p()))),
+        PhaseEvent::Judged(Judgment::Overtaken { by: None }),
+    );
+    assert_eq!(overtaken.next, Some(Phase::Settled { line: None }));
+    assert_eq!(overtaken.effects, vec![Effect::Keep]);
 }
 
 #[test]
@@ -432,7 +570,8 @@ fn restart_never_takes() {
         }
     }
     let settled = run(Some(&laying_out(None, None)), PhaseEvent::Resumed);
-    assert_eq!(settled.next, Some(Phase::Removing));
+    assert_eq!(settled.next, Some(Phase::Settled { line: None }));
+    assert_eq!(settled.effects, vec![Effect::Keep]);
 }
 
 #[test]
@@ -483,7 +622,7 @@ fn publish_while_leaving_waits() {
 }
 
 /// A volume's whole stay on one node: Publish, take, lay-out, stage,
-/// serving, Unpublish, release, removal.
+/// serving, Unpublish, release, kept; then a Publish that reopens it.
 #[test]
 fn a_cache_walks_from_publish_to_removal() {
     let mut now: Option<Phase> = None;
@@ -563,10 +702,46 @@ fn a_cache_walks_from_publish_to_removal() {
             line: value(4),
             diverged: 0,
         }),
-        &[Effect::Remove],
+        &[Effect::Keep],
         None,
     );
-    assert_eq!(walk(PhaseEvent::Unpublished, &[], None), Some(Answer::Ok));
+    assert_eq!(
+        walk(PhaseEvent::Unpublished, &[Effect::Keep], None),
+        Some(Answer::Ok)
+    );
+    let answer = walk(
+        PhaseEvent::Published {
+            pod: pod(),
+            grant: grant(),
+        },
+        &[Effect::Read],
+        None,
+    );
+    assert_eq!(answer, Some(Answer::Unavailable(None)));
+    let summary = LineSummary {
+        value: value(4),
+        hold: None,
+        state: LineState::Released,
+    };
+    walk(
+        PhaseEvent::Read(Some(summary)),
+        &[Effect::Take, Effect::Send],
+        Some(Phase::LayingOut {
+            pod: pod(),
+            line: None,
+            pending: Some(value(6)),
+            kept: Some(value(4)),
+        }),
+    );
+    walk(
+        PhaseEvent::Written(WriteOutcome::Landed {
+            line: value(6),
+            diverged: 0,
+        }),
+        &[Effect::Reopen],
+        None,
+    );
+    walk(PhaseEvent::LaidOut, &[Effect::RunPatches], None);
 }
 
 /// A fork's end while a cache lays out (a settle after a take, a `fork

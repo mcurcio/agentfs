@@ -67,6 +67,7 @@ fn settled_follows_the_unpublish_table() {
                 pod: pod.clone(),
                 line: None,
                 pending: None,
+                kept: None,
             }),
             true,
         ),
@@ -75,6 +76,7 @@ fn settled_follows_the_unpublish_table() {
                 pod: pod.clone(),
                 line: None,
                 pending: Some(v),
+                kept: None,
             }),
             false,
         ),
@@ -83,6 +85,7 @@ fn settled_follows_the_unpublish_table() {
                 pod: pod.clone(),
                 line: Some(v),
                 pending: None,
+                kept: None,
             }),
             false,
         ),
@@ -141,6 +144,32 @@ fn the_record_is_pinned() {
         serde_json::from_str::<PhaseRecord>(&text.replace(r#""pid""#, r#""other":1,"pid""#))
             .is_err()
     );
+    // A lay-out from a kept cache names the line it settled at; a record
+    // written before `kept` existed reads as none.
+    let (k, p) = (value(4), value(5));
+    let reopening = record(Phase::LayingOut {
+        pod: label("pod-b"),
+        line: None,
+        pending: Some(p),
+        kept: Some(k),
+    });
+    let text = serde_json::to_string(&reopening).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            r#"{{"version":1,"volume":"3f1c2a4e-9b7d-4c1e-8a2f-6d5e4c3b2a10","phase":{{"kind":"laying_out","pod":"pod-b","line":null,"pending":"{p}","kept":"{k}"}},"created":{stamp},"changed":{stamp}}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<PhaseRecord>(&text).unwrap(),
+        reopening
+    );
+    let before = text.replace(&format!(r#","kept":"{k}""#), "");
+    let Phase::LayingOut { kept, .. } = serde_json::from_str::<PhaseRecord>(&before).unwrap().phase
+    else {
+        panic!("{before}");
+    };
+    assert_eq!(kept, None);
 }
 
 /// An in-memory store and kept repository.
@@ -198,6 +227,7 @@ fn a_pending_line_is_recorded_only_with_its_phase() {
         pod: pod.clone(),
         line: None,
         pending: Some(value(5)),
+        kept: None,
     };
     assert_eq!(
         store.record(without, pending.clone(), &()),
@@ -210,6 +240,7 @@ fn a_pending_line_is_recorded_only_with_its_phase() {
         pod,
         line: None,
         pending: Some(value(4)),
+        kept: None,
     };
     let recorded = store.record(with, pending.clone(), &()).unwrap();
     assert_eq!(recorded.get(), &pending);

@@ -327,6 +327,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         report.caches,
         report.unreadable.len()
     );
+    watch_evictions(&layout, &node_id, &cli.agentfs_bin);
     eprintln!(
         "agentfs-csi {} serving on {} for node {node_id} (base path {})",
         env!("CARGO_PKG_VERSION"),
@@ -349,6 +350,42 @@ async fn run(cli: Cli) -> Result<(), String> {
     eprintln!("stopping the hosts");
     supervisor.shutdown().await;
     result.map_err(|e| e.to_string())
+}
+
+/// The eviction watch (`agentfs_csi::evict`), on its own task: started
+/// again after a failure on a backoff that doubles to five minutes, as
+/// only a failing API server backs off. Outside a pod it is not run.
+fn watch_evictions(layout: &Layout, node: &str, agentfs: &std::path::Path) {
+    const FIRST: Duration = Duration::from_secs(5);
+    const MOST: Duration = Duration::from_secs(300);
+    let kube = match agentfs_csi::kube::Kube::in_cluster() {
+        Ok(kube) => kube,
+        Err(e) => {
+            eprintln!("settled caches of remote-backed volumes are not evicted on this node: {e}");
+            return;
+        }
+    };
+    let (layout, node, agentfs) = (layout.clone(), node.to_owned(), agentfs.to_path_buf());
+    tokio::spawn(async move {
+        let mut delay = FIRST;
+        loop {
+            let watch =
+                agentfs_csi::evict::EvictWatch::new(layout.clone(), kube.clone(), agentfs.clone())
+                    .with_node(node.clone());
+            let started = std::time::Instant::now();
+            if let Err(e) = watch.run().await {
+                if started.elapsed() > MOST {
+                    delay = FIRST;
+                }
+                eprintln!(
+                    "the eviction watch of settled caches stopped: {e}; it starts again in \
+                     {delay:?}"
+                );
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MOST);
+            }
+        }
+    });
 }
 
 /// `agentfs-csi server-setup`.

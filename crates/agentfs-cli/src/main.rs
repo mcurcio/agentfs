@@ -11,7 +11,8 @@
 //! ([`patch_cmd`]), and `serve-git` serves the volume over git's smart HTTP
 //! as its patch source: fetches from its history, pushes into its inbox,
 //! each push admitted whole or refused by its `pre-receive` hook
-//! ([`serve_git`]); it takes no lock. `probe` reports
+//! ([`serve_git`]); it takes no lock. `evict` removes a remote-backed
+//! volume's settled cache from its node ([`evict_cmd`]). `probe` reports
 //! whether a mount point holds a live agentfs mount, for Kubernetes probes;
 //! `mount --on-stale-mount recover` makes a sidecar restarted after a crash
 //! mount over the stale mount its predecessor left, and `hold` makes it wait
@@ -219,6 +220,11 @@ enum Command {
         #[command(subcommand)]
         hook: Option<ServeGitHook>,
     },
+    /// Remove a remote-backed volume's settled cache from this node, its
+    /// phase record last (the node plugin runs it once the volume's
+    /// PersistentVolume is gone). Exit 0 evicted or no cache, 1 not settled
+    /// (left as it is), 75 while a host holds the cache.
+    Evict(evict_cmd::EvictArgs),
     /// The chart's git server's hook (`pre-receive`), which git runs in a
     /// volume's repository: it reads the login from `REMOTE_USER` and the
     /// repository's volume and role from its config, and needs no state
@@ -456,6 +462,7 @@ fn real_main() -> Result<ExitCode> {
         Command::Init(args) => return launcher::init(&cli.state, args, minter),
         Command::Mount(args) => return launcher::mount(&cli.state, args, minter),
         Command::Host(args) => return launcher::host(&cli.state, args, minter),
+        Command::Evict(args) => return evict_cmd::evict(&args.cache, args.volume_id, &args.node),
         Command::Verify(args) => return launcher::verify(&cli.state, args),
         Command::Status(_pod) => {
             // Read-only: no recovery, no lock, so it is safe beside a
@@ -743,6 +750,7 @@ fn recording_command(command: &Command) -> Option<&'static str> {
         | Command::Patch { .. }
         | Command::ServeGit { .. }
         | Command::ServerHook { .. }
+        | Command::Evict(_)
         | Command::Probe { .. } => None,
         Command::Fork {
             command: fork_cmd::ForkCommand::End(_),

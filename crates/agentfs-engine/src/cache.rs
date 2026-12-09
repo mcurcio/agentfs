@@ -4,7 +4,8 @@
 //! eviction holds, never removed; `<root>/caches/<id>/`, holding
 //! `phase.json`, a lay-out's fetches `fetch.git` (until the state area
 //! exists), the state area `state/` and each home's kept repository
-//! `remotes/<name>.git`. [`CacheDir`] is the adapter of the phase record's
+//! `remotes/<name>.git`. A cache that settles is kept whole until its
+//! volume is evicted, so a later lay-out fetches only the difference. [`CacheDir`] is the adapter of the phase record's
 //! port ([`PhaseStore`]): each write a temporary file, fsync and rename, so a
 //! read needs no lock; it stamps the audit fields. Removal goes through
 //! `Removing` only, and the record is the last file removed.
@@ -56,6 +57,7 @@ pub struct CacheLock {
 }
 
 /// One volume's cache directory and lock under the plugin's root.
+#[derive(Debug, Clone)]
 pub struct CacheDir {
     root: PathBuf,
     volume: VolumeId,

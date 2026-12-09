@@ -1,8 +1,10 @@
 //! The host of a remote-backed volume's cache (`HomeHost`), driven by a test
 //! loop that does the host's work (`HostWork`) as the binary's loop does,
-//! against a `file://` `TestHome` on real git: a Publish lays the cache out
-//! and serves it, an Unpublish releases the line and removes the cache, and
-//! the home's line, read with `git`, is the judge of what landed
+//! against a `file://` `TestHome` on real git (or its HTTP front): a Publish
+//! lays the cache out and serves it, an Unpublish releases the line and
+//! keeps the cache, settled, on its node (a later Publish reopens it or
+//! fetches only the difference), an eviction removes it, and the home's
+//! line, read with `git`, is the judge of what landed
 //! (docs/target-architecture/future/remote-backed-rework.md, "Rule L").
 
 use std::collections::{BTreeMap, VecDeque};
@@ -17,6 +19,7 @@ use agentfs_contracts::meta::{Attrs, Perm};
 use agentfs_contracts::name::{ClientLabel, ForkKey, Label, LauncherId, RemoteName, VolumeName};
 use agentfs_contracts::phase::{Answer, Blocked, Phase};
 use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::replication::Carried;
 use agentfs_contracts::replication::line::{LineCommit, LineKind, LineState, decode};
 use agentfs_contracts::replication::{CarriedRef, CommitId, Prefix, RetrySchedule};
 use agentfs_contracts::trees::{ForkSettings, Landing};
@@ -26,10 +29,10 @@ use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::{self, OperatorSettings};
 use agentfs_replication::HomeLease;
 use agentfs_service::{
-    Domains, HomeEvent, HomeHost, HomeTurn, HomeVolume, HostWork, Launcher, Unstaged, home_spec,
-    init,
+    Domains, Evicted, HomeEvent, HomeHost, HomeTurn, HomeVolume, HostWork, Launcher, Unstaged,
+    evict, home_spec, init,
 };
-use agentfs_test_home::{TestHome, git};
+use agentfs_test_home::{HttpHome, TestHome, git};
 use agentfs_transport::program::GitProgram;
 use agentfs_transport::stop::PushStop;
 
@@ -91,6 +94,8 @@ fn prefix() -> Prefix {
 /// A volume made on a `TestHome`, and the settings each node's host reads.
 struct Made {
     dir: tempfile::TempDir,
+    /// The HTTP front the settings name, when they name one.
+    _http: Option<HttpHome>,
     home: TestHome,
     id: VolumeId,
     include: PathBuf,
@@ -100,12 +105,21 @@ struct Made {
 /// `vol` made on a new home by Rule L's create, its settings' remotes the
 /// home and `extra`.
 fn made(extra: &str) -> Made {
+    made_on(extra, false)
+}
+
+/// As [`made`], the home reached through its HTTP front when `http`.
+fn made_on(extra: &str, http: bool) -> Made {
     let dir = tempfile::tempdir().unwrap();
     let home = TestHome::new().unwrap();
+    let front = http.then(|| home.http(None).unwrap());
+    let url = front
+        .as_ref()
+        .map_or_else(|| home.url(), |front| front.url().to_owned());
     let include = dir.path().join("home.conf");
     std::fs::write(
         &include,
-        format!("[remote \"home\"]\n\turl = {}\n{extra}", home.url()),
+        format!("[remote \"home\"]\n\turl = {url}\n{extra}"),
     )
     .unwrap();
     let state = dir.path().join("made");
@@ -142,6 +156,7 @@ fn made(extra: &str) -> Made {
     let settings = OperatorSettings::read(&settings_at).unwrap();
     Made {
         dir,
+        _http: front,
         home,
         id: ensured.id,
         include,
@@ -404,10 +419,10 @@ fn hex(commit: CommitId) -> String {
 /// then `Ok`; the record says `Serving` and the home's line is a stage held
 /// by the pod carrying the cache's tips; Unpublish answers
 /// `Aborted(Building)` and asks for the views' close; once closed the
-/// release lands, the cache is removed (its lock file kept) and the line is
-/// released with every tip.
+/// release lands, the line is released with every tip, and the host ends
+/// with the cache kept on its node, settled at the release.
 #[test]
-fn one_volume_from_publish_to_removal() {
+fn one_volume_from_publish_to_settled() {
     let made = made("");
     let mut node = Node::new(&made, "pod-a");
     assert_eq!(node.publish(), Answer::Unavailable(None));
@@ -434,16 +449,15 @@ fn one_volume_from_publish_to_removal() {
     assert_eq!(work, vec![HostWork::CloseViews]);
     let head = node.root_head();
     node.closed();
-    node.until("removed", |node| node.ended);
-    assert!(!node.cache_dir(&made).exists());
-    assert!(
-        node.root
-            .path()
-            .join("locks")
-            .join(made.id.0.hyphenated().to_string())
-            .exists()
+    node.until("settled", |node| node.ended);
+    let (released, line) = made.line();
+    assert_eq!(
+        node.phase(),
+        Some(Phase::Settled {
+            line: Some(line_value(&made, &released)),
+        })
     );
-    let (_, line) = made.line();
+    assert!(node.cache(&made).history().exists(), "the cache is kept");
     assert_eq!(line.kind(), LineKind::Release);
     assert_eq!(line.state(), LineState::Released);
     assert_eq!(line.tips().root, head);
@@ -799,4 +813,241 @@ fn a_failing_home_retries_on_its_schedule() {
     node.until("the stage landed", |n| {
         n.serving() && made.line().1.tips().root == head
     });
+}
+
+/// The line value of the home's commit `at`.
+fn line_value(made: &Made, at: &str) -> agentfs_contracts::replication::line::LineValue {
+    let text = git(made.home.path(), &["cat-file", "commit", at]).unwrap();
+    let message = text.split_once("\n\n").map_or("", |(_, m)| m);
+    agentfs_contracts::replication::line::LineValue::decoded(at.parse().unwrap(), message)
+        .unwrap()
+        .0
+}
+
+/// Every commit `tips` names.
+fn commits(tips: &Carried) -> Vec<String> {
+    let mut out = vec![hex(tips.root)];
+    out.extend(tips.rows.iter().map(|(_, tip)| hex(*tip)));
+    out.extend(tips.collisions.iter().map(|(_, loser)| hex(*loser)));
+    out.extend(
+        tips.verify
+            .iter()
+            .chain(&tips.evidence)
+            .map(|tip| hex(*tip)),
+    );
+    out
+}
+
+/// Every object `repo` holds; none when it is not there.
+fn objects(repo: &Path) -> std::collections::BTreeSet<String> {
+    if !repo.join("HEAD").exists() {
+        return std::collections::BTreeSet::new();
+    }
+    git(
+        repo,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    )
+    .unwrap()
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// The inode of `path`: the same directory, not one made anew.
+fn inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).unwrap().ino()
+}
+
+impl Node {
+    /// Unpublished, every view closed, and settled: the host ended with
+    /// its cache kept.
+    fn settle(&mut self) {
+        let (answer, _) = self.unpublish();
+        assert_eq!(answer, Answer::Aborted(Some(Blocked::Building)));
+        self.until("settled", |n| n.ended);
+        assert!(
+            matches!(self.phase(), Some(Phase::Settled { line: Some(_) })),
+            "{:?}",
+            self.phase()
+        );
+    }
+
+    /// The host of an ended node dropped, and a new one opened on the same
+    /// root.
+    fn restart(&mut self, made: &Made) {
+        drop(self.host.take());
+        self.open(made);
+    }
+
+    /// `name` written, and staged on the home.
+    fn write_staged(&mut self, made: &Made, name: &str, bytes: &[u8]) {
+        self.write(name, bytes);
+        let head = self.root_head();
+        self.until("the write staged", |n| {
+            n.serving() && made.line().1.tips().root == head
+        });
+    }
+}
+
+/// A cache kept at the line its home still holds is served again with no
+/// lay-out: the same state area, the take's previous value the release
+/// that settled it. Mutation: lay the kept cache out anew (emit `LayOut`
+/// when the take's previous is `kept`) → red.
+#[test]
+fn the_same_line_reopens() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write_staged(&made, "a.txt", b"one\n");
+    node.settle();
+    let (released, _) = made.line();
+    let history = node.cache(&made).history();
+    let before = inode(&history);
+    node.restart(&made);
+    assert!(
+        matches!(node.phase(), Some(Phase::Settled { .. })),
+        "a resumed settled cache waits for its Publish: {:?}",
+        node.phase()
+    );
+    assert!(!node.ended);
+    node.serve();
+    assert_eq!(
+        inode(&history),
+        before,
+        "the kept state area is served as it is"
+    );
+    assert!(
+        !node.cache(&made).fetched().exists(),
+        "fetch.git is never made"
+    );
+    let values = made.line_values();
+    let take = values
+        .iter()
+        .rev()
+        .find(|v| v.kind() == LineKind::Take)
+        .unwrap();
+    assert_eq!(
+        take.previous(),
+        Some(&line_value(&made, &released)),
+        "the take follows the release that settled the cache"
+    );
+    // What was recorded before is served, and a new write lands.
+    node.write_staged(&made, "b.txt", b"two\n");
+    node.settle();
+}
+
+/// A cache kept on one node while another served the volume (two stages)
+/// is laid out over its kept history: the fetch brings only what the home's
+/// line gained since the cache settled. Mutation: remove `state/` at
+/// settle → red.
+#[test]
+fn a_return_fetches_only_the_difference() {
+    let made = made_on("", true);
+    let mut a = Node::new(&made, "pod-a");
+    a.serve();
+    a.write_staged(&made, "a.txt", b"a\n");
+    a.settle();
+    let a_release = made.line().1;
+    let had = objects(&a.cache(&made).history());
+
+    let mut b = Node::new(&made, "pod-b");
+    b.serve();
+    b.write_staged(&made, "b.txt", b"b\n");
+    b.write_staged(&made, "c.txt", b"c\n");
+    b.settle();
+
+    a.restart(&made);
+    assert_eq!(a.publish(), Answer::Unavailable(None));
+    a.until("the take landed", |n| {
+        matches!(
+            n.phase(),
+            Some(Phase::LayingOut {
+                line: Some(_),
+                pending: None,
+                kept: None,
+                ..
+            })
+        )
+    });
+    // The fetch of the line's history is the one call in flight: its
+    // answer is held until the objects it brought are read.
+    let fetched = a.events.recv_timeout(WAIT).expect("the fetch's answer");
+    let now = objects(&a.cache(&made).fetched());
+    let brought: Vec<&String> = now.difference(&had).collect();
+    let mut gained = vec![
+        "rev-list".to_owned(),
+        "--objects".to_owned(),
+        prefix().line().as_str().to_owned(),
+        "--not".to_owned(),
+    ];
+    gained.extend(commits(a_release.tips()));
+    let gained: Vec<&str> = gained.iter().map(String::as_str).collect();
+    let gained: std::collections::BTreeSet<String> = git(made.home.path(), &gained)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect();
+    assert!(!brought.is_empty(), "B's stages were fetched");
+    let extra: Vec<&&String> = brought.iter().filter(|o| !gained.contains(**o)).collect();
+    assert!(
+        extra.is_empty(),
+        "fetched {} object(s) the kept cache held or the line did not gain: {extra:?}",
+        extra.len()
+    );
+    let turn = a.host().on(fetched).unwrap();
+    a.handle(turn);
+    a.until("serving", Node::serving);
+    assert!(!a.cache(&made).fetched().exists());
+}
+
+/// An eviction removes a settled cache, its record last, and leaves any
+/// other: a serving cache's record stays. Mutation: evict a `Serving`
+/// record → red.
+#[test]
+fn evict_removes_only_a_settled_cache() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    // A host that stops as a killed one does leaves its record serving.
+    drop(node.host.take());
+    let cache = node.cache(&made);
+    let evicted = evict(&cache, cache.lock().unwrap()).unwrap();
+    assert!(
+        matches!(&evicted, Evicted::NotSettled(phase) if matches!(**phase, Phase::Serving { .. })),
+        "{evicted:?}"
+    );
+    assert!(cache.history().exists());
+    node.open(&made);
+    // The restart confirms its line, then opens the views again.
+    let confirmed = node
+        .events
+        .recv_timeout(WAIT)
+        .expect("the confirm's answer");
+    let turn = node.host().on(confirmed).unwrap();
+    node.handle(turn);
+    assert!(node.serving());
+    node.settle();
+    drop(node.host.take());
+    assert_eq!(
+        evict(&cache, cache.lock().unwrap()).unwrap(),
+        Evicted::Removed
+    );
+    assert!(!cache.dir().exists());
+    assert!(
+        node.root
+            .path()
+            .join("locks")
+            .join(made.id.0.hyphenated().to_string())
+            .exists(),
+        "the lock outlives the cache"
+    );
+    assert_eq!(
+        evict(&cache, cache.lock().unwrap()).unwrap(),
+        Evicted::Absent
+    );
 }

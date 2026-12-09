@@ -14,8 +14,9 @@
 //! run ([`QueueRun`]). A remote-backed volume is made on its home
 //! ([`init_on_home`], on the home's lease), and its cache on a node is
 //! served by the one [`HomeHost`] holding the cache's lock: laid out on a
-//! publish, its line held, and removed on an unpublish once its home holds
-//! every recorded change.
+//! publish (or reopened, when it was kept at the line its home still
+//! holds), its line held, and kept on the node on an unpublish once its
+//! home holds every recorded change, until [`evict`] removes it.
 //!
 //! See docs/library/service.md.
 
@@ -37,8 +38,8 @@ pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
 pub use self::home::{home_spec, init_on_home};
 pub use self::home_host::{
-    HomeEvent, HomeHost, HomeNotify, HomeTurn, HomeVolume, HomeWatch, HomeWoke, HostWork,
-    PhaseAnswer, StopsRefused,
+    Evicted, HomeEvent, HomeHost, HomeNotify, HomeTurn, HomeVolume, HomeWatch, HomeWoke, HostWork,
+    PhaseAnswer, StopsRefused, evict,
 };
 pub use self::hooks::{HookRefusal, inbox_pre_receive, server_pre_receive};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};

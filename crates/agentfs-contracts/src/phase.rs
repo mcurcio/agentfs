@@ -21,11 +21,16 @@ use crate::volume::VolumeId;
 pub enum Phase {
     /// Taking the line for `pod` and laying the cache out. `line`: the take
     /// this cache landed, none before; `pending`: a write sent and not
-    /// resolved.
+    /// resolved; `kept`: the line a settled cache kept on this node settled
+    /// at, while a take from it may reopen it as it is (none once the home's
+    /// line is read as another value: the lay-out then fetches only the
+    /// difference into the kept history). Absent in a record: none.
     LayingOut {
         pod: Label,
         line: Option<LineValue>,
         pending: Option<LineValue>,
+        #[serde(default)]
+        kept: Option<LineValue>,
     },
     /// The view is open for `hold`, whose last landed write is `line`.
     Serving {
@@ -41,8 +46,9 @@ pub enum Phase {
         pending: Option<LineValue>,
         blocked: Option<Blocked>,
     },
-    /// The cache holds nothing the home lacks. `line`: the value it settled
-    /// at; none when it never laid out whole.
+    /// The cache holds nothing the home lacks, and is kept on this node
+    /// until its volume is evicted. `line`: the value it settled at, which
+    /// a take from it reopens; none when it never laid out whole.
     Settled { line: Option<LineValue> },
     /// Another hold took the line: this cache keeps recording and saves each
     /// record under `fenced/<hold>/`.
