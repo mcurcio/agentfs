@@ -1,4 +1,4 @@
-use agentfs_contracts::caps::Minter;
+use agentfs_contracts::caps::{Minter, PublishCap};
 use agentfs_contracts::phase::PhaseRecord;
 use agentfs_contracts::replication::line::{LineCommit, LineState, encode};
 use agentfs_contracts::replication::{BuiltPoint, Carried, CommitId};
@@ -47,7 +47,7 @@ fn pod() -> Label {
     reason = "a test mints its own grants, as the host does"
 )]
 fn grant() -> TakeGrant {
-    TakeGrant::attached(&Minter::new(), pod())
+    TakeGrant::attached(&PublishCap::mint(&Minter::new()), pod())
 }
 
 fn laying_out(line: Option<LineValue>, pending: Option<LineValue>) -> Phase {

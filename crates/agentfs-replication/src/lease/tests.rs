@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use agentfs_contracts::audit::UnixNanos;
-use agentfs_contracts::caps::Minter;
+use agentfs_contracts::caps::{Minter, PublishCap};
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::phase::{Phase, PhaseRecord, PhaseStamp, PhaseStore, StoreError, Writer};
 use agentfs_contracts::remote::{Expect, LineReadError};
@@ -179,7 +179,7 @@ fn created(hold: &str) -> (HomeLease<Fake>, Landed) {
 fn one_pending_at_a_time() {
     let (mut lease, first) = created("pod-a");
     let seen = lease.read().unwrap().unwrap();
-    let grant = TakeGrant::attached(&minter(), label("pod-a"));
+    let grant = TakeGrant::attached(&PublishCap::mint(&minter()), label("pod-a"));
     let take = lease.prepare_take(&seen, &grant).unwrap();
     let take = recorded(take);
     lease.remote().refuse = Some(Pushed::NotLanded {
@@ -211,7 +211,8 @@ fn one_pending_at_a_time() {
 #[test]
 fn take_needs_its_grant() {
     let minter = minter();
-    let attached = |pod: &str| TakeGrant::attached(&minter, label(pod));
+    let publish = PublishCap::mint(&minter);
+    let attached = |pod: &str| TakeGrant::attached(&publish, label(pod));
     let operator = |from: &str| TakeGrant::operator(&minter, label(from));
     // Released: a create.
     let (mut lease, _) = created("pod-b");
@@ -229,7 +230,7 @@ fn take_needs_its_grant() {
         let (mut other, _) = created(holder);
         let seen = other.read().unwrap().unwrap();
         let take = other
-            .prepare_take(&seen, &TakeGrant::attached(&minter, label(holder)))
+            .prepare_take(&seen, &TakeGrant::attached(&publish, label(holder)))
             .unwrap();
         let WriteResult::Landed { .. } = other.send(&recorded(take)) else {
             panic!("{holder} takes");
@@ -276,7 +277,7 @@ fn another_volumes_line_is_refused() {
     lease.remote().lines = other.remote().lines.clone();
     let found = identity().id;
     assert_eq!(lease.read().unwrap_err(), LeaseError::OtherVolume { found });
-    let grant = TakeGrant::attached(&minter(), label("pod-a"));
+    let grant = TakeGrant::attached(&PublishCap::mint(&minter()), label("pod-a"));
     assert_eq!(
         lease.prepare_take(&seen, &grant),
         Err(TakeRefused::OtherVolume { found })

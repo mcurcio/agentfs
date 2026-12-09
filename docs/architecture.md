@@ -413,6 +413,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `recover.rs` | Restore and revert on a stopped volume: a commit resolved, a restore's plan written at the root's head (`Restored`), a revert integrated on its keyed fork (`revert_key`) |
 | `patches.rs` | The queue at mount: the inbox fetched, each patch decided by `agentfs-patches`'s run, taken through `integrate`, and its verdict on the row (`QueueRun`); `queue_status`, the row and counts read with no lock |
 | `home.rs` | A remote-backed volume composed: `init_on_home` (the volume made, or adopted, on its home), `Domains::start_from_home` (Volume's `decide_start` asked of the cache and the home, then the cache served, resumed as a leaving, or the line taken and the cache laid out and served once its stage lands), `Domains::stop_settled` (the stop's push until it releases the line, no deadline), `home_spec`, `HomeStart` and `beside` (a path beside a state area, its whole name kept) |
+| `home_host.rs` | The host of one remote-backed volume's cache on a node (`HomeHost`): the phase record kept through the cache's store, each event stepped by the Volume domain's phase machine, the home's reads and writes by Rule L on a worker thread, the lay-out, the domains staged, the followers gated on the landed line, the cache removed; the patch queue's run and the views' open and close left to its caller (`HostWork`). Interface only: slice S3a of the remote-backed rework writes its bodies |
 
 ### `agentfs`
 

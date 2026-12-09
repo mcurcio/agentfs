@@ -22,6 +22,7 @@ mod domains;
 mod error;
 mod events;
 mod home;
+mod home_host;
 mod integrate;
 mod launch;
 mod mirrors;
@@ -33,6 +34,9 @@ mod takes;
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
 pub use self::home::{HomeStart, beside, home_spec, init_on_home};
+pub use self::home_host::{
+    HomeEvent, HomeHost, HomeNotify, HomeTurn, HomeVolume, HomeWoke, HostWork, PhaseAnswer,
+};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
 pub use self::launch::{Launcher, end_fork, init};
 pub use self::mirrors::{

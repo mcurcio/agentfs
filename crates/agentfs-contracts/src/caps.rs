@@ -125,13 +125,36 @@ impl ClientCap {
     }
 }
 
+/// A host's right to turn the plugin's Publish requests into take grants
+/// (docs/target-architecture/future/remote-backed-rework.md, "Rule L"):
+/// minted once by the host's composition root, beside its launcher's, and
+/// handed to the one host of a remote-backed volume's cache, which mints a
+/// [`TakeGrant::attached`] on each Publish it receives. Neither `Clone` nor
+/// serialised: one per host, never read back from disk or a command line.
+///
+/// No publish capability exists without a [`Minter`]:
+///
+/// ```compile_fail
+/// use agentfs_contracts::caps::PublishCap;
+/// let _ = PublishCap(());
+/// ```
+#[derive(Debug)]
+pub struct PublishCap(());
+
+impl PublishCap {
+    pub fn mint(_: &Minter) -> Self {
+        Self(())
+    }
+}
+
 /// The right to take a remote-backed volume's line
 /// (docs/target-architecture/future/remote-backed-rework.md, "Rule L"). Minted
-/// only from an event: the host mints one on the plugin's Publish message,
-/// and an operator's command mints one naming the hold it takes from. Never
-/// serialised, so it is never read back from disk or a command line.
+/// only from an event: the host mints one on the plugin's Publish message
+/// (with its [`PublishCap`]), and an operator's command mints one naming the
+/// hold it takes from. Never serialised, so it is never read back from disk
+/// or a command line.
 ///
-/// No grant exists without a [`Minter`]:
+/// No grant exists without a [`PublishCap`] or a [`Minter`]:
 ///
 /// ```compile_fail
 /// use agentfs_contracts::caps::{GrantKind, TakeGrant};
@@ -155,8 +178,8 @@ pub enum GrantKind {
 }
 
 impl TakeGrant {
-    /// The plugin's Publish for `pod`: the host's one call.
-    pub fn attached(_: &Minter, pod: Label) -> Self {
+    /// The plugin's Publish for `pod`, minted by the host that received it.
+    pub fn attached(_: &PublishCap, pod: Label) -> Self {
         Self(GrantKind::Attached { pod })
     }
 

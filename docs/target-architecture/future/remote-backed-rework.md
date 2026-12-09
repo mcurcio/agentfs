@@ -1,8 +1,8 @@
 # Remote-backed volumes, reworked around one lease
 
 **Design of the rework of remote-backed volumes (a volume whose history lives on a git remote, its home, while a
-node holds only a cache of it). Nothing here is built: every slice's status is "not built". The commit that lands
-the last slice deletes this page and moves the behaviour into [remotes](../../remotes.md#homes),
+node holds only a cache of it). Slices S1a, S1b, S2 and S9 are built; the rest are not (section 12). The commit that
+lands the last slice deletes this page and moves the behaviour into [remotes](../../remotes.md#homes),
 [csi](../../csi.md#15-remote-backed-volumes) and the library pages.** Layers: domain, system, module, and a frozen
 page per slice. The owner approved this design and its slice plan on 2026-12-09 ("Approved"); his answers are in
 [OWNER-GUIDANCE.md](../../../OWNER-GUIDANCE.md) (2026-12-07 to 2026-12-09). Everything not quoted is a design
@@ -267,8 +267,9 @@ An unknown version, a missing key or a handle that is not the id is an `Identity
 <plugin root>/locks/<id>         one host or one evict at a time; never removed
 <plugin root>/caches/<id>/
   phase.json                     the phase record; the last file removed
-  state/                         the state area: every fetch lands here; its objects are never pruned
-  remotes/<name>.git             line commits only, borrowing state/'s objects; refs keep/line, keep/pending
+  fetch.git                      a lay-out's fetches, before state/ exists; removed once laid out
+  state/                         the state area: every later fetch lands in its history repository; never pruned
+  remotes/<name>.git             line commits only, borrowing fetch.git's objects, then state/'s; refs keep/line, keep/pending
 ```
 
 The kept repository's alternates are safe because the borrowed store only grows. NodePublish sends `Publish`; while
@@ -320,18 +321,21 @@ design (2026-12-09, "Approved"); S9 writes them to the [rules ledger](../rules-l
 
 Few large slices, each green alone. Each owns every test, CI script, alert rule, manifest and tested doc row its
 change breaks; a file passes from a slice to a later one, never between parallel ones. **Order:** S1a; **S1b ∥ S2 ∥
-S9**; S3; **S4 ∥ S6**; **S5 ∥ S7 ∥ S8 ∥ S10**; S11. S3 crosses four packages, the tracer's exception: the new
-requests and their consumers are one compile unit. A docs slice per milestone (after S3, S5, S7, S11) carries the
-prose pages and runbooks. Slices S1a, S1b, S2, S9 and S3 have frozen pages (section 13); the others get theirs when they
-are cut.
+S9**; S3a; S3b; **S4 ∥ S6**; **S5 ∥ S7 ∥ S8 ∥ S10**; S11. The tracer is two slices, package-depth first: S3a builds
+the host of a cache in the service, beside the built protocol, which stays live, so every script and the plugin keep
+working; S3b cuts the CLI, the plugin and the scripts over to it and deletes the built protocol. S3b crosses the
+packages of the host protocol's two ends, the tracer's exception: the new requests and their consumers are one compile
+unit. A docs slice per milestone (after S3b, S5, S7, S11) carries the prose pages and runbooks. Slices S1a, S1b, S2,
+S9, S3a and S3b have frozen pages (section 13); the others get theirs when they are cut.
 
 | Slice | Owns | Done when | Status |
 |---|---|---|---|
 | **S1a shared types** | `agentfs-contracts` (`remote`, `phase`, `replication::line`, `caps`); the skeletons of S1b's, S2's and S9's modules and the test crate `agentfs-test-home`; their rows in `docs/architecture.md`, `AGENTS.md`, `Dockerfile`; `Cargo.toml`, `Cargo.lock` | the codec round-trips; a take's parents are its `previous`; `PhaseRecord::settled` follows the table; no grant without a `Minter`; the workspace is green | built |
-| **S1b lease on real git** | `crates/agentfs-replication`, `crates/agentfs-transport`, `agentfs-test-home` | Rule L, the one pending, overtaken by content, divergence, take from depth 1, create needs `atomic`, redirects and login scope, each proved on real git with its mutation | not built |
-| **S2 phase machine** | `crates/agentfs-volume`, `crates/agentfs-engine` | `step` decides every pair; the NodeUnpublish table; the record on disk survives a failpoint; the lock outlives the cache | not built |
-| **S9 model** | `crates/agentfs-model`, the rules ledger | I1 to I6 and liveness checked each step; the eleven mutants planted and red; the ledger green | not built |
-| **S3 tracer: the cutover** | contracts' host messages, `agentfs-service`, `agentfs-cli`'s host, `agentfs-csi`'s node side, the deletion of the built protocol, and every CI script, alert rule and manifest that breaks | one remote-backed volume on a `file://` home through the real plugin: Publish, take, stage, `phase.json`, NodeUnpublish `Aborted`, release, OK; a stale writer refused under a paused push; a lost reply sent again | not built |
+| **S1b lease on real git** | `crates/agentfs-replication`, `crates/agentfs-transport`, `agentfs-test-home` | Rule L, the one pending, overtaken by content, divergence, take from depth 1, create needs `atomic`, redirects and login scope, each proved on real git with its mutation | built |
+| **S2 phase machine** | `crates/agentfs-volume`, `crates/agentfs-engine` | `step` decides every pair; the NodeUnpublish table; the record on disk survives a failpoint; the lock outlives the cache | built |
+| **S9 model** | `crates/agentfs-model`, the rules ledger | I1 to I6 and liveness checked each step; the eleven mutants planted and red; the ledger green | built |
+| **S3a tracer, the service half** | `HomeHost` in `agentfs-service`, beside the built protocol; the step's one change; `Prefix::fenced_line`; the engine's lay-out input; the "interface only" rows of `docs/architecture.md` | one remote-backed volume on a `file://` home through `HomeHost`: Publish, take, lay-out, stage, `phase.json`, Unpublish `Aborted`, release, OK, the cache removed; a stale writer refused under a paused push; a lost reply sent again; the built protocol untouched | not built |
+| **S3b tracer, the cutover** | the host protocol v3 and its two ends (`agentfs-cli`'s host, `agentfs-csi`'s node side), `init_on_home` on the lease, the home's telemetry, the deletion of the built protocol, and every CI script, alert rule, manifest and tested doc row that breaks | the same volume through the real `agentfs host` and the real plugin: Hello before any lay-out, NodePublish `UNAVAILABLE` then OK, NodeUnpublish `ABORTED` then OK; a plugin restart never publishes and never releases; the e2e scripts on the new layout | not built |
 | **S4 identity and logins** | contracts' `identity`, `VolumeHome::Server`; the CSI controller, attach, parameters and server admin; admission manifests; their e2e lines; `uuid`'s `v5` | one parser; a retried create keeps its id; a re-created claim gets a new repository; another volume's Secret refused; `ensure` mismatch; `revoke` keeps the repository | not built |
 | **S5 the server as a full remote** | `admit` in replication and patches; `server-hook`, `serve-git`; server admin's generations; the git-server image; the fsck list; the chart; `AgentfsGitServerDiskLow` | the hook refuses a tip without `line`, deletion, no user; producer only to the inbox; the writer unbounded; tree history's names land; `.git` refused; a lock removed at start; rotation's finish waits | not built |
 | **S6 one transport for tree remotes** | SSH and fetch in `GitProgram`; libgit2's tree remotes deleted; the mirror domain onto the new port; the image's `openssh-client` | host key checked before authentication; no `~/.ssh`; passphrase; stall; a path push runs to its end on a stop | not built |
@@ -355,7 +359,7 @@ helpers and the bodies are the implementer's.
 
 **Rules for S1b, S2 and S9, which run at once in one checkout.** Each touches only its owned paths. None edits
 `Cargo.toml`, `Cargo.lock`, `Dockerfile` or `docs/architecture.md`: S1a added every dependency and module row they
-need, and S3 rewrites the rows' "interface only" words. A new module file beyond the skeletons needs a row, so new
+need, and S3a rewrites the rows' "interface only" words. A new module file beyond the skeletons needs a row, so new
 code goes in the skeleton files or a `tests.rs` beside them (the module map does not list `tests.rs`); anything else
 is an erratum. Format with `cargo fmt -p <own crate>`; `cargo fmt --all --check` may fail on a sibling's work in
 progress. `agentfs-engine` builds `agentfs-transport`, which S1b changes: S1b keeps `agentfs-transport` compiling at
@@ -392,8 +396,10 @@ pub fn parents(line: &LineCommit) -> Vec<CommitId>;  // a take: its previous alo
 // agentfs_contracts::caps
 pub struct TakeGrant(GrantKind);             // no serde; compile_fail doctest without a Minter
 pub enum GrantKind { Attached { pod: Label }, Operator { from: Label } }
-impl TakeGrant { pub fn attached(_: &Minter, pod: Label) -> Self;
+impl TakeGrant { pub fn attached(_: &PublishCap, pod: Label) -> Self;   // was `&Minter`: S3a's interface commit
                  pub fn operator(_: &Minter, from: Label) -> Self; pub fn kind(&self) -> &GrantKind; }
+pub struct PublishCap(());                   // not Clone, no serde; compile_fail doctest without a Minter
+impl PublishCap { pub fn mint(_: &Minter) -> Self; }
 
 // agentfs_contracts::remote
 pub enum AlarmLabel { Unreachable, Auth, UntrustedHost, Redirected, NoAtomic, SwapLost, NonFastForward,
@@ -458,7 +464,7 @@ forms: `the_message_is_pinned`, `the_record_is_pinned`.
 
 Owns `crates/agentfs-replication`, `crates/agentfs-transport`, `crates/agentfs-test-home`. Writes the bodies of the
 skeletons `agentfs-replication/src/lease.rs`, `agentfs-transport/src/program.rs` and `agentfs-test-home/src/lib.rs`;
-the old `HomeMirror` and `HomeRemote` stay untouched until S3 deletes them.
+the old `HomeMirror` and `HomeRemote` stay untouched until S3b deletes them.
 
 ```rust
 // agentfs_replication (re-exported from the private module `lease`)
@@ -544,7 +550,7 @@ git add -A -- crates/agentfs-replication crates/agentfs-transport crates/agentfs
 ### S2: the phase machine and the cache on disk
 
 Owns `crates/agentfs-volume` and `crates/agentfs-engine`. Writes the bodies of `agentfs-volume/src/phase.rs` and
-`agentfs-engine/src/cache.rs`; `decide_start` stays until S3 deletes it.
+`agentfs-engine/src/cache.rs`; `decide_start` stays until S3b deletes it.
 
 ```rust
 // agentfs_volume::phase
@@ -650,67 +656,233 @@ git add -A -- crates/agentfs-model docs/target-architecture/rules-ledger.md \
  && git push origin HEAD:claude/bold-hopper-72ixu2
 ```
 
-### S3: the tracer, the cutover
+### S3a: the host of a cache, in the service
 
-Runs alone, after S1b, S2 and S9. Owns every file its change breaks. On paper: the host protocol and its two ends;
-the service's home; the CLI's host; the CSI node side; the deletion of the built protocol (`holder`, `HomeMirror`,
+Runs alone, after S1b, S2 and S9. **Additive:** nothing but its own tests calls `HomeHost` until S3b, and the built
+protocol (`Domains::start_from_home`, `Domains::stop_settled`, `HomeMirror`, `HomeRemote`, `decide_start`) stays live
+and unchanged, so the CLI, the plugin and every e2e script keep working and the slice is green alone. The skeleton is
+committed (`crates/agentfs-service/src/home_host.rs`, `todo!()` bodies, its `#![allow(..)]` removed by S3a), with
+`PublishCap` and the new `ServiceError` variants.
+
+**Owns:** `crates/agentfs-service` (`home_host.rs` and any private submodule under `home_host/`, each with its row;
+`domains.rs` and `mirrors.rs` for a home the host leads; `error.rs`; `lib.rs`; `Cargo.toml`, `agentfs-test-home` as
+a dev-dependency; a test program `home_host` in its `tests/`); `crates/agentfs-volume/src/phase.rs` and its tests;
+`crates/agentfs-contracts/src/replication.rs` (`Prefix::fenced_line`); `crates/agentfs-replication/src/lease.rs`
+(its private `fenced_line` goes); `crates/agentfs-engine/src/cache.rs` and its tests; `Cargo.lock`;
+`docs/architecture.md` (the words "Interface only" of the rows `agentfs-test-home`, `phase.rs`, `lease.rs`,
+`program.rs`, `cache.rs`, the model's `home.rs` and `home_host.rs`, each replaced by what the module does); this
+page's S3a status row.
+
+```rust
+// agentfs_contracts::caps (committed with this page)
+pub struct PublishCap(());                     // not Clone; minted beside the launcher's capability
+impl PublishCap { pub fn mint(_: &Minter) -> Self; }
+impl TakeGrant { pub fn attached(_: &PublishCap, pod: Label) -> Self; }   // was `&Minter`
+
+// agentfs_contracts::replication
+impl Prefix { pub fn fenced_line(&self, hold: &Label) -> RemoteRef; }    // `<prefix>fenced/<hold>/line`
+
+// agentfs_engine::cache
+impl CacheDir {
+    pub fn fetched(&self) -> PathBuf;          // <dir>/fetch.git: a lay-out's fetches, before state/ exists
+    pub fn history(&self) -> PathBuf;          // <dir>/state/history.git: the state area's repository
+}
+pub enum CacheError { /* as built */ LineUnread { message: String } }
+/// A landed line's lay-out input, read from the commits in `objects`: each tip under the volume's prefix
+/// (`Prefix::carried`, `Prefix::collision`), the root's owner from its trailer, the journal's floors from the
+/// engine's own `Agentfs-Event` and `Agentfs-Open` trailers.
+pub fn line_snapshot(objects: &Path, volume: &VolumeIdentity, value: &LineValue, tips: &Carried)
+    -> Result<LineSnapshot, CacheError>;
+
+// agentfs_service::home_host, re-exported (committed with this page; bodies are S3a's)
+pub struct HomeVolume { pub identity: VolumeIdentity, pub home: RemoteName, pub includes: Vec<PathBuf>,
+    pub exclude: Option<PathBuf>, pub attributes: Option<PathBuf>, pub push_grace: Duration }
+pub struct PhaseAnswer { pub record: Option<PhaseRecord>, pub answer: Answer }
+#[must_use] pub struct HomeTurn { pub answer: Option<PhaseAnswer>, pub work: Vec<HostWork>, pub ended: bool }
+pub enum HostWork { RunPatches, OpenViews, CloseViews }
+pub enum HomeEvent { PatchesRun, ViewOpened, ViewClosed, ForkEnded, Woke(HomeWoke) }
+pub struct HomeWoke { /* private: a worker's result, a new built point, a retry due */ }
+pub type HomeNotify = Arc<dyn Fn(HomeEvent) + Send + Sync>;
+pub struct HomeHost { /* private; not Send: it holds the domains once staged */ }
+impl HomeHost {
+    pub fn open(cache: CacheDir, lock: CacheLock, volume: HomeVolume, settings: OperatorSettings,
+                launcher: Launcher, publish: PublishCap, notify: HomeNotify) -> Result<(Self, HomeTurn), ServiceError>;
+    pub fn publish(&mut self, pod: PodContext) -> Result<HomeTurn, ServiceError>;
+    pub fn unpublish(&mut self) -> Result<HomeTurn, ServiceError>;
+    pub fn on(&mut self, event: HomeEvent) -> Result<HomeTurn, ServiceError>;
+    pub fn record(&self) -> Option<&PhaseRecord>;
+    pub fn domains(&mut self) -> Option<&mut Domains>;
+    pub fn abandon(self) -> std::io::Result<()>;
+}
+pub enum ServiceError { /* as built */ HomeProgram(BindError), CacheDir(CacheError),
+    PhaseRefused(Box<Refused>), NoPod, HomeLocal(LocalFailure) }
+```
+
+Why this surface (the erratum of 2026-12-09): `open` takes the `Launcher`, so the host stages the domains itself and
+the one `Minter` stays where `Launcher::new` put it (Clients); the grant of each Publish comes from the
+`PublishCap` the composition root mints beside the launcher's, as it mints the `IntegratorCap`, so no second
+`Minter::new` and no lending of Clients' minter. The plugin's two requests are named methods, each answered at
+once; everything else arrives through `on`. `resume` is gone: `open` resumes from the record whenever there is
+one, so no flag can disagree with it.
+
+Contract points:
+
+- **The caller's loop owns the order.** `open`, `publish`, `unpublish` and `on` each step the record's phase
+  (`agentfs_volume::phase::step`), write the record, carry out the effects in order and return. Effects that talk
+  to the home or the `git` program (Read, Take's and Stage's and Release's prepare, Send, Judge, Confirm, Reach,
+  FetchHistory, SaveFenced) run on the host's worker thread (`tree-home`), which owns the `HomeLease<GitProgram>`;
+  each result comes back as `HomeEvent::Woke` through `notify`, and the caller hands it to `on`. Only the loop's
+  thread writes the record: a prepared line is recorded (`PhaseStore::record`) on it before the worker sends it.
+  The answer to a Publish or an Unpublish is the step's, before any effect has run.
+- **Effects, each to its event.** Read: `Read(LineSummary)`; a lease or remote failure `Failed(HomeUnreachable)`, a
+  line of another volume or a refused take `Failed(Refused)` with a line naming it. Send: `Written`. Judge and
+  Confirm: `Judged`. Reach: `Reached`. A `LocalFailure` (the cache's own objects) ends the call with
+  `ServiceError::HomeLocal`: the host ends, and the next one resumes from the record. LayOut, on the loop's thread:
+  any state area an earlier lay-out of this cache left is removed first (the phase is `LayingOut`, so nothing was
+  served from it), the state area laid out at `cache::line_snapshot` of the landed take with the volume's rule files
+  and includes, `fetch.git` removed, the home rebound with `history()` as its objects, the domains staged
+  (`stage_anew` for the publishing pod), then `LaidOut` and `HostWork::RunPatches`. Stage and Release prepare from
+  `BuiltRefs::carried()`. Release with a fork not dropped is `Failed(ForksLive)`. An effect that needs the volume's
+  recording in a process that has not staged the domains (a restart) stages them first: for OpenView with
+  `stage_for` the hold; for any other (Stage, Release, SaveFenced, CloseView, Reach) as they are, recording no
+  `VolumeStaged`. OpenView opens the followers' gate at the landed point and is `HostWork::OpenViews`; CloseView is
+  `HostWork::CloseViews`. Remove: the followers' last push within `push_grace`, the domains
+  dropped, the worker stopped and joined, `CacheDir::remove`, then `ended`. `Reopen` is S8's: until then it is
+  `PhaseRefused`.
+- **Where the home's objects go.** The home is bound with `kept(home)` and, before a lay-out, `fetched()` as its
+  objects (the line at depth 1, then full history, land there); once laid out, with `history()`.
+- **The host's own wakes.** `Built`: a watch on `BuiltRefs::next` while `Serving` or `Fenced`; in `Leaving`, one
+  wait for `BuiltRefs::built_all` started at `ViewClosed`, so the release carries every record appended before
+  the views closed. A retry: the failed effect run again after `RetrySchedule::delay` of the launcher's schedule,
+  the one timer (section 5: only a failing home backs off).
+- **The caller's events.** `PatchesRun` and `ViewOpened` follow their work at once; `ViewClosed` follows
+  `CloseViews` once every view has ended, the view host is stopped and Volume has released, so nothing outside the
+  host holds the volume when Remove drops the domains. `ForkEnded` follows any call on `domains()` that may end a
+  fork (a `fork_end`, a settle after a take); S3a makes the step keep it in `LayingOut` (it stays, as `Built`
+  does), the one change to S2's table.
+- **Followers trail the landed line.** The home is never one of the domains' mirrors. The other mirrors are offered
+  only values at or before the last landed write's built point, and nothing once the cache is `Fenced` (the
+  existing gate, `tree MirrorHeldBack`), fed by the host instead of the home's mirror.
+- **Lines are for people.** The host prints a line per landed write, take, fence, refusal and wait; no test and no
+  program waits on one: tests read the record and the home's refs.
+- **Grants.** `publish` refuses a pod context with no uid (`NoPod`); otherwise it mints
+  `TakeGrant::attached(&publish_cap, uid)` and steps `Published`. No grant is made anywhere else.
+- **Abandon.** Nothing stepped, nothing written: the worker's stop (a push to a path home runs to its end, a network
+  push is killed with its group), `Domains::abandon`. The line is never released by it.
+
+| Test (the service's test program `home_host`, a `file://` `TestHome`, a test loop doing `HostWork`) | Mutation that turns it red |
+|---|---|
+| **the tracer**, `one_volume_from_publish_to_removal`: `publish` answers `Unavailable`; after `RunPatches` and `OpenViews`, `publish` answers `Ok`, `phase.json` is `Serving`, the home's `line` is a stage held by the pod whose tips are the cache's; `unpublish` answers `Aborted(Building)` with `CloseViews`; after `ViewClosed` the release lands, the turn is `ended`, the cache directory is gone with its lock file kept, and the line is released with every tip | answer `Unpublish` from the phase before the step |
+| `stale_writer_refused_under_a_paused_push`: A serves; A's next stage paused in `pre-receive`; B, on another cache root, publishes, takes and serves; A's push released is refused, A is judged overtaken, fenced, and saves under `fenced/<A>/`; B's line is untouched | treat a send's `JudgeNext` as landed |
+| `lost_reply_sent_again`: the client killed after the server applied a stage; the host judges it landed; one line value per write | prepare a new stage after `JudgeNext` instead of judging |
+| `a_restart_resumes_its_pending`: a host abandoned with a stage pending; `open` judges it and serves; the home holds one take | step `Published` from the record at `open` |
+| `fenced_unpublish_waits_for_save`: a fenced cache with its view open answers `Aborted` until `ViewClosed` and the save; then removed | remove the cache before `SaveFenced` lands |
+| `publish_while_leaving_waits`: `Unavailable`, and the home is not read | lay out while leaving |
+| `followers_see_only_landed`: a second remote gets nothing before the stage lands, the landed point after, nothing once fenced | feed a mirror the built point |
+| `a_live_fork_holds_the_release`: after `ViewClosed` with a fork live the line is still the stage; `ForkEnded` after its end releases | prepare the release with a fork live |
+| `a_failing_home_retries_on_its_schedule`: the home moved away, the stage fails; moved back, the retry lands it | drop the retry |
+| `fork_ended_while_laying_out_stays` (volume, unit) | refuse it |
+| `line_snapshot_reads_the_floors` (engine, unit): floors from the rows' events and the root's opens; a tip it lacks is `LineUnread` | ignore the clients' rows |
+
+Run: `cargo clippy -p agentfs-contracts -p agentfs-volume -p agentfs-replication -p agentfs-engine
+-p agentfs-service --all-targets -- -D warnings`; `cargo nextest run -p agentfs-contracts -p agentfs-volume
+-p agentfs-replication -p agentfs-engine -p agentfs-service -p agentfs-repo`; `cargo test --doc -p
+agentfs-contracts`. Land:
+
+```sh
+git add -A -- crates/agentfs-service crates/agentfs-volume crates/agentfs-contracts crates/agentfs-replication \
+    crates/agentfs-engine Cargo.lock docs/architecture.md docs/target-architecture/future/remote-backed-rework.md \
+ && git commit -m "feat(service): the host of a remote-backed volume's cache" -- \
+    crates/agentfs-service crates/agentfs-volume crates/agentfs-contracts crates/agentfs-replication \
+    crates/agentfs-engine Cargo.lock docs/architecture.md docs/target-architecture/future/remote-backed-rework.md \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S3b: the cutover
+
+Runs alone, after S3a. Owns every file its change breaks: the host protocol and its two ends; `init_on_home` on the
+lease; the home's telemetry; the deletion of the built protocol (`holder`, `HolderRecord`, the `Home` port, `Taken`,
+`LinePushed`, `Outcome::{Held, Fenced, LineMoved}`, `Created`, `CreateError`, `Prefix::holder`, `HomeMirror`,
 `HomeRemote`, `decide_start`, `StartFor`, `CacheFacts`, `StartDecision`, `StartBlocked`, `HomeStart`,
-`.laying-out`, `state.settled`, the log-text waits); the e2e scripts that read layout paths, host flags or the
-plugin's log lines (`ci/e2e-csi.sh`, `ci/e2e-csi-home.sh`, `ci/e2e-csi-move.sh`, `ci/e2e-csi-forks.sh`,
+`Domains::start_from_home`, `Domains::stop_settled`, `beside`, `.laying-out`, `state.fetch`, `state.settled`, the
+published record's `leaving`, the log-text waits, exit 69); the e2e scripts that read layout paths, host flags or the
+plugin's lines (`ci/e2e-csi.sh`, `ci/e2e-csi-home.sh`, `ci/e2e-csi-move.sh`, `ci/e2e-csi-forks.sh`,
 `ci/e2e-csi-fork-of-fork.sh`, `ci/e2e-csi-node-death.sh`, `ci/e2e-chart-server.sh`, `ci/e2e-hermes-kind.sh`,
-`ci/e2e-alerts.sh`, `ci/lib.sh`); the alert rules (`deploy/alerts/agentfs.rules.yml`, its tests and
-`deploy/alerts/prometheusrule.yaml`, with `AgentfsHomeRefLocked` added); the tested doc rows
-(`docs/architecture.md`, `docs/configuration.md`, `docs/telemetry.md`). The handle form and the identity record stay
-as they are (S4). The prose pages and runbooks go to the docs slice after S3.
+`ci/e2e-alerts.sh`, `ci/lib.sh`); the alert rules (`deploy/alerts/agentfs.rules.yml`, its tests,
+`deploy/alerts/prometheusrule.yaml` and the charts' copies, with `AgentfsHomeRefLocked` added); the tested doc rows
+(`docs/architecture.md`, `docs/configuration.md`, `docs/telemetry.md`); `agentfs-test-home` as a dev-dependency of
+`agentfs-cli`, so `Cargo.toml` files and `Cargo.lock`; this page's S3b status row. The handle form and the identity
+record stay as they are (S4). The prose pages and runbooks go to the docs slice after S3b.
 
 ```rust
 // agentfs_contracts::host
 pub const HOST_PROTOCOL: u32 = 3;
-pub enum Request { /* ... */ Publish { pod: PodContext }, Unpublish }   // only the CSI node's handlers send them
-pub enum Reply { /* ... */ Phase { record: Option<PhaseRecord>, answer: Answer } }
+pub struct Hello { pub v: u32, pub volume: VolumeName, pub id: VolumeId }  // shape unchanged; see below
+pub enum Request { /* as built */ Publish { pod: PodContext }, Unpublish }  // name no resource
+pub enum Reply { /* as built */ Phase { record: Option<PhaseRecord>, answer: Answer } }
+pub enum RefusalKind { /* as built */ NotHome, NotServing }
 
-// agentfs_service::home: `init_on_home` keeps its signature and creates through HomeLease::create;
-// HomeHost replaces Domains::start_from_home and Domains::stop_settled
-pub struct HomeHost { /* step over HomeLease<GitProgram>, the phase record, the view */ }
-impl HomeHost {
-    pub fn open(cache: CacheDir, lock: CacheLock, volume: VolumeIdentity, home: RemoteSpec,
-                settings: OperatorSettings) -> Result<Self, ServiceError>;
-    pub fn publish(&mut self, pod: PodContext, grant: TakeGrant) -> Result<(Option<PhaseRecord>, Answer), ServiceError>;
-    pub fn unpublish(&mut self) -> Result<(Option<PhaseRecord>, Answer), ServiceError>;
-    pub fn resume(&mut self) -> Result<(Option<PhaseRecord>, Answer), ServiceError>;
-}
+// agentfs_service
+pub fn init_on_home(state: &Path, spec: VolumeSpec, launcher: &Launcher, includes: &[PathBuf],
+                    home: &RemoteName) -> Result<VolumeId, ServiceError>;   // HomeLease::create; adopted alike
+pub enum ServiceError { /* as built */ HomeCreate(CreateRefused) }        // was CreateError
+impl HomeHost { pub fn watch(&self) -> HomeWatch; }
+impl HomeWatch { /* remote, unsettled_for, fenced_saves, stops_refused, forks_left, as built */
+                 pub fn ref_locked(&self) -> u64; }
 ```
 
-The CLI: `agentfs host --cache ROOT --volume-id ID --home REMOTE [--resume]`; `--staged-for` and `--leaving` go.
-The host mints a `TakeGrant` with its `Minter` on each `Publish` request, never from a flag or a file. The CSI node:
-a private `PublishEvent { pod }` made only in NodePublish's handler; NodeUnpublish sends `Unpublish` and maps
-`Answer::Ok` to OK, `Aborted` to `ABORTED`, `Unavailable` to `UNAVAILABLE`; with no host running it reads
-`CacheDir::read_phase` and answers OK when `PhaseRecord::settled`, else starts a host with `--resume`. End of input
-on the host's channel never releases a line.
+- **Hello.** A node-homed host writes it once its volume is staged, as built. A home host (`--home`) writes it once it
+  holds the cache's lock and `HomeHost::open` has returned, before anything is laid out, so the plugin's `Publish`
+  reaches it.
+- **The CLI.** `agentfs host --home REMOTE --volume-id UUID --cache ROOT --volume NAME --launcher ID [--include FILE]...
+  [--exclude FILE] [--attributes FILE] [--push-grace D] [pod flags]`: `--cache` is the root of `CacheDir::at`;
+  `--staged-for` and `--leaving` go, and no `--resume` is added (the record decides). The composition root mints the
+  `IntegratorCap`, the `PublishCap` and the `LaunchCap`, then the `Launcher`, from its one `Minter`. A home host
+  answers `publish` and `unpublish` with `Reply::Phase`; it holds `open`, `reconcile` and `fork_*` until it serves
+  (`HostWork::OpenViews`), then answers them in arrival order, and refuses them `NotServing` once its phase cannot
+  serve (`Leaving`, `Fenced`, ended). A node-homed host refuses `publish` and `unpublish` `NotHome`. `HostWork` maps
+  to the loop: `RunPatches` to `finish_integrations` and the patch queue's run on `domains()`; `OpenViews` to the
+  view host started on `domains()`; `CloseViews` to every view closed and the drain. `ForkEnded` is fed after each
+  `fork_end` reply and each settle after a take. End of input or a signal: `HomeHost::abandon`, exit 3 with a
+  record, 0 without; the cache removed (`ended`): exit 0; the cache's lock held: exit 75. No line is ever released
+  but by an `unpublish`.
+- **The plugin.** A private `PublishEvent { pod }`, made only in NodePublish's handler, is what the supervisor sends
+  a home host as `Publish`: `Ok` opens the view at the target as built, `Unavailable` answers `UNAVAILABLE` naming
+  its wait. NodeUnpublish sends `Unpublish` and maps `Ok` to OK (the target and its record removed), `Aborted` to
+  `ABORTED`. With no host running it reads `CacheDir::read_phase` and answers OK when `PhaseRecord::settled`, else
+  starts a host and answers `ABORTED`. A host's exit with a record not settled is restarted on the backoff; at plugin
+  start every `caches/<id>/phase.json` not settled gets a host; the replay opens recorded views and never sends
+  `Publish`; the plugin's shutdown closes each channel and never sends `Unpublish`. `--cache` is the plugin's node
+  state directory.
+- **Telemetry.** `agentfs.home.unsettled_age`, `fenced_saves`, `stops_refused` (its `reason` now `forks_live`,
+  `home_unreachable`, `refused`, from each `Leaving` wait) and `forks_left` are read from the host; new:
+  `agentfs.home.ref_locked`, a counter of the home's writes refused by a stale ref lock (`AlarmLabel::RefLocked`),
+  alert `AgentfsHomeRefLocked`.
 
 | Test | Mutation that turns it red |
 |---|---|
-| **the tracer**: one remote-backed volume on a `file://` `TestHome` through the real plugin code on the supervisor harness: NodePublish, Publish, take, stage, `phase.json`, NodeUnpublish `Aborted`, release, OK | answer NodeUnpublish OK at `Serving` |
-| `stale_writer_refused_under_a_paused_push` (end to end) | send a stage without `line` |
-| `lost_reply_sent_again` (end to end) | mint a new pending after `NotLanded` |
-| `unpublish_aborts_until_settled` | settle before the release lands |
-| `fenced_unpublish_waits_for_save` | answer OK at `Fenced` unsaved |
-| `plugin_restart_keeps_line` | treat end of input as an unpublish |
-| `replay_never_publishes` | send `Publish` on a plugin restart's replay |
-| `publish_while_leaving_waits` | lay out while leaving |
-| `followers_see_only_landed` | feed a mirror the built point |
-| `settled_cache_removed_record_last` | remove the record first |
+| **the tracer**, `home_host_from_publish_to_removal` (`agentfs-cli`'s `launcher_host`, the real binary, no FUSE): `Hello` before any `caches/<id>/state`; `publish` `Unavailable`, then `Ok`; `phase.json` `Serving`; `unpublish` `Aborted`, then `Ok`; the cache gone, exit 0, the home's line released | answer `Unpublish` OK at `Serving` |
+| `the_tracer_through_the_plugin` (`csi_trees`, root and FUSE, CI's `ci/fuse-tests.sh`): NodePublish `UNAVAILABLE` then OK, a write recorded, NodeUnpublish `ABORTED` then OK, nothing left on the node | map `Aborted` to OK |
+| `end_of_input_never_releases` (`launcher_host`): EOF at `Serving` exits 3, the record and the line held | treat end of input as an unpublish |
+| `opens_wait_until_serving` (`launcher_host`): an `open` sent before the `publish` is answered once it serves | answer it `NotServing` while laying out |
+| `unpublish_answer_maps` (supervisor harness): `Ok`, `Aborted`, `Unavailable` to OK, `ABORTED`, `UNAVAILABLE` | map `Aborted` to OK |
+| `unpublish_without_a_host_reads_the_record` (supervisor harness): settled answers OK; `Serving` starts a host and answers `ABORTED` | answer OK with no host |
+| `replay_never_publishes` (supervisor harness) | send `Publish` on a plugin restart's replay |
+| `plugin_restart_keeps_line` (supervisor harness): the shutdown sends no `Unpublish` | send `Unpublish` at the shutdown |
+| `a_node_homed_host_refuses_publish` (`launcher_host`) | serve a `Publish` on a node-homed host |
 | `AgentfsHomeRefLocked` promtool test | drop the rule's label match |
 
-Run: clippy and nextest for every package it changes (`agentfs-contracts`, `agentfs-volume`,
-`agentfs-replication`, `agentfs-transport`, `agentfs-service`, `agentfs-cli`, `agentfs-csi`, `agentfs-repo`),
-with the reference tests of AGENTS.md for `docs/configuration.md`. FUSE, kind and the e2e scripts run only on CI.
-Two passes on one `wip/s3` branch, landed as one commit:
+Run: clippy and nextest for every package it changes (at least `agentfs-contracts`, `agentfs-volume`,
+`agentfs-replication`, `agentfs-transport`, `agentfs-engine`, `agentfs-service`, `agentfs-cli`, `agentfs-csi`,
+`agentfs-repo`), with the reference tests of AGENTS.md for `docs/configuration.md`. FUSE, kind, docker and the e2e
+scripts run only on CI. Land as one commit:
 
 ```sh
-git add -A -- crates ci deploy charts docs/architecture.md docs/configuration.md docs/telemetry.md \
- && git commit -m "feat(service): homes cut over to rule L and the phase record" -- \
-    crates ci deploy charts docs/architecture.md docs/configuration.md docs/telemetry.md \
+git add -A -- Cargo.lock crates ci deploy charts docs/architecture.md docs/configuration.md docs/telemetry.md \
+    docs/target-architecture/future/remote-backed-rework.md \
+ && git commit -m "feat(csi): homes cut over to the host of a cache" -- \
+    Cargo.lock crates ci deploy charts docs/architecture.md docs/configuration.md docs/telemetry.md \
+    docs/target-architecture/future/remote-backed-rework.md \
  && git push origin HEAD:claude/bold-hopper-72ixu2
 ```
 
@@ -740,3 +912,5 @@ git add -A -- crates ci deploy charts docs/architecture.md docs/configuration.md
 | login generation | the `.<n>` of a login's user; rotation adds the next | none |
 | kept repository | `remotes/<name>.git`: line commits, borrowing `state/` | the home's work repository |
 | alarm label | what a remote's answer says went wrong, for an alarm; never a verdict | `PushFailureKind` |
+| publish capability | a host's right to turn the plugin's Publish requests into take grants, minted once by its composition root (`PublishCap`) | `LaunchCap`, `IntegratorCap` |
+| host work | an effect of the phase machine that the host's caller carries out: the patch queue's run, the views' open and close (`HostWork`) | none |

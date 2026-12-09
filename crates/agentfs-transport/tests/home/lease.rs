@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agentfs_contracts::audit::UnixNanos;
-use agentfs_contracts::caps::{Minter, TakeGrant};
+use agentfs_contracts::caps::{Minter, PublishCap, TakeGrant};
 use agentfs_contracts::name::{Label, RemoteName, VolumeName};
 use agentfs_contracts::phase::{
     Phase, PhaseRecord, PhaseStamp, PhaseStore, Recorded, StoreError, Writer,
@@ -159,7 +159,7 @@ impl Node {
     /// The line read and taken under an attached grant for this hold.
     fn take(&mut self) -> Landed {
         let seen = self.lease.read().unwrap().unwrap();
-        let grant = TakeGrant::attached(&minter(), self.lease.hold().clone());
+        let grant = TakeGrant::attached(&PublishCap::mint(&minter()), self.lease.hold().clone());
         let take = recorded(self.lease.prepare_take(&seen, &grant).unwrap());
         landed(self.lease.send(&take))
     }

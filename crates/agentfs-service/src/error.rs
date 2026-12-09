@@ -6,12 +6,16 @@
 use agentfs_contracts::TreeId;
 use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
+use agentfs_contracts::remote::LocalFailure;
 use agentfs_contracts::replication::CreateError;
 use agentfs_contracts::trees::{ForkPhase, TreeError};
 use agentfs_contracts::volume::{StartBlocked, VolumeError};
+use agentfs_engine::cache::CacheError;
 use agentfs_engine::inbox::InboxError;
 use agentfs_engine::operator_settings::SettingsError;
 use agentfs_transport::home::HomeBindError;
+use agentfs_transport::program::BindError;
+use agentfs_volume::phase::Refused;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -75,4 +79,26 @@ pub enum ServiceError {
         .0.iter().map(|(tree, phase)| format!("{tree} {phase:?}")).collect::<Vec<_>>().join(", ")
     )]
     ForksLive(Vec<(TreeId, ForkPhase)>),
+    /// [`crate::HomeHost::open`]: the home not bound through the `git`
+    /// program (a login over `http://`, no `git`, the kept repository not
+    /// made, ...).
+    #[error("binding the home: {0}")]
+    HomeProgram(#[from] BindError),
+    /// [`crate::HomeHost`]: the cache's directory, lock or phase record not
+    /// used (unreadable, another volume's, not written).
+    #[error(transparent)]
+    CacheDir(#[from] CacheError),
+    /// [`crate::HomeHost`]: the phase machine refused an event in the
+    /// record's phase, a bug in the host; the record is left as it was.
+    #[error("the phase machine refused {:?} in {:?}: a bug in the host", .0.event, .0.phase)]
+    PhaseRefused(Box<Refused>),
+    /// [`crate::HomeHost::publish`]: a Publish whose pod context names no
+    /// pod uid, so no grant can name its hold.
+    #[error("a Publish whose pod context names no pod uid")]
+    NoPod,
+    /// [`crate::HomeHost`]: the cache's own objects failed (a line value not
+    /// written or read back): the host ends, and the next one resumes from
+    /// the record.
+    #[error("the cache's own objects: {0}")]
+    HomeLocal(LocalFailure),
 }

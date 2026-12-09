@@ -3232,3 +3232,51 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   `hook_patterns_match_prefix` are agentfs-csi integration tests, not agentfs-repo's.
 - **Not built (deferred by the design):** a producer-only login, a NetworkPolicy, an overlap window for a CA
   rotation. `server.tls.certManager` and `existingSecret` are rendered only in CI.
+
+## 2026-12-09, PR 54, remote-backed rework S3 (remote-backed-rework.md, frozen page "S3: the tracer, the cutover"): the frozen `HomeHost` surface cannot be built; S3 stopped before any edit
+
+- **`HomeHost::open` takes no `Launcher`, so `HomeHost` cannot stage the volume.** Effects `LayOut`, `Stage` and
+  `OpenView` need the volume's domains staged (`Domains::stage_area`). Staging takes the `Minter`, the
+  `LaunchCap` and the launcher's `PodContext` (`Launcher::into_parts`). `open(cache, lock, volume, home,
+  settings)` receives none of these, and the frozen page lists no other way to hand them over.
+- **`publish(pod, grant)` needs a grant on every Publish, but the `Minter` cannot be in two places.** The page
+  says "the host mints a `TakeGrant` with its `Minter` on each `Publish` request". `Minter` is neither `Clone` nor
+  `Copy`. `Launcher::new` consumes it, and the staged `Domains` keeps it for Clients. Once the domains are
+  staged, the CLI has no minter left to mint a grant for the kubelet's retried Publish, or for a second pod's
+  Publish. Only `main` may call `Minter::new` (clippy.toml), and doing so twice would be a second source of
+  capabilities.
+- **Proposed fix (one erratum, then a re-cut of the frozen page):**
+  - `HomeHost::open(cache, lock, volume, home, settings, launcher: Launcher)`.
+  - `HomeHost::grant(&self, pod: Label) -> TakeGrant`, which lends the launcher's minter, or the domains' once
+    they are staged. The CLI calls it on each `Publish` request, so `publish(pod, grant)` keeps its signature.
+  - Alternatively, `publish(pod)` mints the grant inside the service and the `grant` parameter goes.
+- **The surface also needs two more public items, which the page should name:**
+  - A way for the CLI's serving loop to reach the staged domains, so that the host's `open`, `close` and
+    `fork_*` requests keep working on a home volume. For example `HomeHost::domains_mut() -> Option<&mut Domains>`.
+  - A way to feed the engine's own events into `phase::step`: `Built`, `ForkEnded`, `ViewClosed`, and a failing
+    home's retry. For example `HomeHost::on(&mut self, event)`. Today only `publish`, `unpublish` and `resume`
+    exist, so no stage after `Built` and no release after the journal is built could ever be sent.
+- **The land command omits `Cargo.lock`.** The tracer, `stale_writer_refused_under_a_paused_push` and
+  `lost_reply_sent_again` run "end to end on the supervisor harness" against a `TestHome` with a pause. That
+  needs `agentfs-test-home` as a dev-dependency of `agentfs-csi` (and of `agentfs-service` for its own tests).
+  Today only `agentfs-transport` has it. Adding it changes `Cargo.lock`, which the page's `git add -A -- crates
+  ci deploy charts docs/...` does not stage. Add `Cargo.lock` to the land paths.
+- **A note, not a blocker (S3 owns the host protocol):** `Hello` is "written once the volume is staged". A home
+  host must write it before anything is laid out, because `Publish` arrives after it. Protocol v3 redefines
+  `Hello` for a host started with `--home`.
+- **Resolved (2026-12-09, the frozen page re-cut as S3a and S3b in remote-backed-rework.md):**
+  - `HomeHost::open(cache, lock, volume: HomeVolume, settings, launcher: Launcher, publish: PublishCap, notify)`:
+    the host stages the domains itself from the `Launcher`, so the one `Minter` stays in Clients. Each Publish's
+    grant comes from a `PublishCap` the composition root mints beside its launcher's capability (as it mints the
+    `IntegratorCap`); `TakeGrant::attached` now takes `&PublishCap`. Neither the erratum's `grant()` (which would
+    lend Clients' minter) nor minting from the service's own minter was taken. Committed as interface code with
+    the page.
+  - `publish(pod)` and `unpublish()` answer at once; `on(HomeEvent)` is the one method for the caller's work done
+    (`PatchesRun`, `ViewOpened`, `ViewClosed`), `ForkEnded`, and the host's own wakes (a worker's result, a built
+    point, a retry), which come back through a `HomeNotify` callback. `resume()` is gone: `open` resumes from the
+    record. `domains()` reaches the staged domains; `HostWork` names the three effects the caller carries out.
+  - Hello in protocol v3 is written by a home host once `open` returns, before any lay-out (S3b).
+  - The land paths of S3a and S3b include `Cargo.lock` and every file each changes.
+  - S3 is split: S3a, the host in the service, additive and green alone (the built protocol stays live); S3b, the
+    cutover of the CLI, the plugin, the scripts and the alerts, and the deletion. A split at the protocol (CLI with
+    S3a, plugin with S3b) was not taken: the CLI's new host breaks the plugin unless both paths are kept.
