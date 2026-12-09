@@ -32,6 +32,90 @@ on_exit() { # command
   trap "case \$BASHPID in $BASHPID) $1 ;; esac" EXIT
 }
 
+# Device-mapper devices. Every ci/ script creates and removes one here,
+# never by a bare `dmsetup create` or `dmsetup remove` (agentfs-repo's
+# `ci_device_mapper_goes_through_lib` refuses one elsewhere). A remove of an
+# open device fails with EBUSY, and a name left behind makes the next create
+# of it fail with EBUSY too (the kernel's dm_hash_insert refuses a name in
+# use): a cleanup that swallowed the first failed the next checkpoint
+# instead (phase-1 run 48319663547, `create ioctl on agentfs-tree-ck-3771
+# failed: Device or resource busy`). udev opens a dm device to probe it
+# (lvm2's 13-dm-disk.rules: blkid and an inotify watch), and `dmsetup remove
+# --retry` exists for that opener. So each step waits for udev's event queue,
+# a remove retries while the device is busy, and a failure prints who holds
+# the device and returns non-zero, never silently.
+
+# Waits until udev has handled every queued event, so no rule's probe still
+# holds a device open. A no-op where udev does not run.
+udev_settle() {
+  command -v udevadm >/dev/null || return 0
+  udevadm settle --timeout=60 || echo "udevadm settle: udev's queue did not empty in 60 s" >&2
+}
+
+# dm_exists <name>: a device-mapper device of that name exists.
+dm_exists() {
+  local names
+  names=$(dmsetup ls) || return 1
+  case $'\n'"$names" in *$'\n'"$1"[[:space:]]*) return 0 ;; esac
+  return 1
+}
+
+# dm_holders <name>: who holds the device <name> open, on stderr: its table,
+# open count and dependents, the processes with it or a filesystem on it
+# open, its mounts and udev's record of it.
+dm_holders() {
+  local dev majmin
+  {
+    echo "== device-mapper device $1"
+    dmsetup info "$1" || true
+    dmsetup table "$1" || true
+    dmsetup ls --tree || true
+    dev=$(readlink -f "/dev/mapper/$1") || dev=
+    majmin=$(dmsetup info -c --noheadings -o major,minor --separator : "$1") || majmin=
+    if [ -n "$dev" ] && [ -b "$dev" ]; then
+      echo "-- holders: $(ls "/sys/class/block/${dev##*/}/holders" 2>&1)"
+      echo "-- processes with $dev or a filesystem on it open:"
+      fuser -v "$dev" || true
+      fuser -vm "$dev" || true
+      if command -v lsof >/dev/null; then lsof "$dev" || true; fi
+      echo "-- udev:"
+      udevadm info --query=all --name="$dev" || true
+    fi
+    if [ -n "$majmin" ]; then
+      echo "-- mounts of $majmin:"
+      awk -v d="$majmin" '$3 == d' /proc/self/mountinfo || true
+    fi
+  } >&2
+}
+
+# dm_create <name> <table>: creates the device <name> from <table>, once
+# udev's queue is empty, and waits for udev's probe of it. Refuses a name
+# that exists, naming its holders.
+dm_create() {
+  udev_settle
+  if dm_exists "$1"; then
+    echo "dm_create: $1 exists already" >&2
+    dm_holders "$1"
+    return 1
+  fi
+  if ! dmsetup create "$1" --table "$2"; then
+    dm_holders "$1"
+    return 1
+  fi
+  udev_settle
+}
+
+# dm_remove <name>: removes the device <name> if it exists, once udev's queue
+# is empty, retrying while it is busy; on failure names its holders.
+dm_remove() {
+  dm_exists "$1" || return 0
+  udev_settle
+  if ! dmsetup remove --retry "$1"; then
+    dm_holders "$1"
+    return 1
+  fi
+}
+
 # Pinned downloads for the ci/install-*.sh scripts that cache what they
 # verified (docs/development.md, "Runners, images and runbooks").
 #
