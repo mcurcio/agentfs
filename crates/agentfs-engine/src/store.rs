@@ -139,7 +139,8 @@ fn event_at(actor: &TreeActor, at: Option<&PodContext>) -> PodContext {
     at.unwrap_or_else(|| actor.service_at()).clone()
 }
 
-fn now() -> UnixNanos {
+/// Now, as the audit stamps write it.
+pub(crate) fn now() -> UnixNanos {
     UnixNanos(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

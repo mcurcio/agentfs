@@ -7,18 +7,38 @@
 //! functional core, imperative shell. Every (phase, event) pair is decided:
 //! an event that cannot happen in a phase is [`Refused`], never ignored.
 //!
-//! The interface is frozen by slice S1a; slice S2 writes the body.
-#![allow(
-    unused_variables,
-    reason = "slice S1a froze the interface; slice S2 writes the body"
-)]
+//! What the host does with the effects:
+//!
+//! - [`Effect::Take`], [`Effect::Stage`] and [`Effect::Release`] each
+//!   prepare a line commit and record the phase with it as its pending
+//!   (`PhaseStore::record`); the [`Effect::Send`] that follows sends that
+//!   recorded pending and feeds [`PhaseEvent::Written`]. A send's or a
+//!   judge's failure is fed as [`PhaseEvent::Failed`], and the host retries
+//!   the effect.
+//! - A pending is resolved before anything else is written: an Unpublish
+//!   while a take or a stage is pending answers `Aborted` and changes
+//!   nothing, and the kubelet's retry finds the write resolved. So a
+//!   `Leaving` cache's pending is always its release.
+//! - [`Effect::CloseView`] and [`Effect::OpenView`] are idempotent. A
+//!   `Leaving` cache waits on [`PhaseEvent::Built`], which the host feeds
+//!   once the view is closed and the journal built through its last record;
+//!   a fork still live when the release is prepared is fed as
+//!   `Failed(Blocked::ForksLive)`, and its end as [`PhaseEvent::ForkEnded`].
+//! - In `Serving`, each [`PhaseEvent::Built`] with no write pending stages
+//!   the new tips; one built while a stage is pending waits for the next,
+//!   and the release carries every tip in the end.
+//! - Until the kept cache (slice S8) exists, a cache that settles is removed
+//!   at once: the step that settles answers `Removing` and
+//!   [`Effect::Remove`].
 
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use agentfs_contracts::caps::TakeGrant;
 use agentfs_contracts::name::Label;
 use agentfs_contracts::phase::{Answer, Blocked, Judgment, LineSummary, Phase, WriteOutcome};
+use agentfs_contracts::replication::line::LineValue;
 
 /// One event the host feeds the machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,5 +140,419 @@ pub struct Refused {
 ///
 /// [`Refused`]: the event cannot happen in this phase.
 pub fn step(now: Option<&Phase>, event: PhaseEvent) -> Result<Stepped, Refused> {
-    todo!("slice S2")
+    let decided = match now {
+        None => from_none(event),
+        Some(at @ Phase::LayingOut { pod, line, pending }) => {
+            laying_out(at, pod, *line, *pending, event)
+        }
+        Some(
+            at @ Phase::Serving {
+                hold,
+                line,
+                pending,
+            },
+        ) => serving(at, hold, *line, *pending, event),
+        Some(
+            at @ Phase::Leaving {
+                hold,
+                line,
+                pending,
+                blocked,
+            },
+        ) => leaving(
+            at,
+            &Leaving {
+                hold,
+                line: *line,
+                pending: *pending,
+                blocked: *blocked,
+            },
+            event,
+        ),
+        Some(Phase::Settled { .. }) => settled(event),
+        Some(
+            at @ Phase::Fenced {
+                hold,
+                view_open,
+                saved,
+            },
+        ) => fenced(at, hold, *view_open, *saved, event),
+        Some(Phase::Removing) => removing(event),
+    };
+    decided.map_err(|event| Refused {
+        phase: now.cloned().map(Box::new),
+        event: Box::new(event),
+    })
 }
+
+/// A decision, or the event given back to be refused.
+type Decided = Result<Stepped, PhaseEvent>;
+
+fn to(next: Phase, effects: Vec<Effect>, answer: Option<Answer>) -> Decided {
+    Ok(Stepped {
+        next: Some(next),
+        effects,
+        answer,
+    })
+}
+
+fn stay(now: &Phase, effects: Vec<Effect>, answer: Option<Answer>) -> Decided {
+    to(now.clone(), effects, answer)
+}
+
+/// The cache holds nothing the home lacks. With no kept cache (slice S8),
+/// `Settled` goes straight to `Removing`.
+fn settle(answer: Option<Answer>) -> Decided {
+    remove(answer)
+}
+
+fn remove(answer: Option<Answer>) -> Decided {
+    to(Phase::Removing, vec![Effect::Remove], answer)
+}
+
+/// A lay-out for `pod` begins: read `line` at depth 1.
+fn lay_out(pod: Label) -> Decided {
+    to(
+        Phase::LayingOut {
+            pod,
+            line: None,
+            pending: None,
+        },
+        vec![Effect::Read],
+        Some(Answer::Unavailable(None)),
+    )
+}
+
+fn from_none(event: PhaseEvent) -> Decided {
+    match event {
+        PhaseEvent::Published { pod, .. } => lay_out(pod),
+        PhaseEvent::Unpublished => Ok(Stepped {
+            next: None,
+            effects: Vec::new(),
+            answer: Some(Answer::Ok),
+        }),
+        PhaseEvent::Resumed => Ok(Stepped {
+            next: None,
+            effects: Vec::new(),
+            answer: None,
+        }),
+        other => Err(other),
+    }
+}
+
+fn laying_out(
+    now: &Phase,
+    pod: &Label,
+    line: Option<LineValue>,
+    pending: Option<LineValue>,
+    event: PhaseEvent,
+) -> Decided {
+    // The landed pending was the take when no take had landed, else the stage.
+    let landed = |value: LineValue| match line {
+        None => to(
+            Phase::LayingOut {
+                pod: pod.clone(),
+                line: Some(value),
+                pending: None,
+            },
+            vec![Effect::FetchHistory, Effect::LayOut],
+            None,
+        ),
+        Some(_) => to(
+            Phase::LayingOut {
+                pod: pod.clone(),
+                line: Some(value),
+                pending: None,
+            },
+            vec![Effect::OpenView],
+            None,
+        ),
+    };
+    match (event, line, pending) {
+        (PhaseEvent::Published { .. }, _, _) => stay(now, vec![], Some(Answer::Unavailable(None))),
+        (PhaseEvent::Unpublished, None, None) => settle(Some(Answer::Ok)),
+        (PhaseEvent::Unpublished, Some(line), None) => to(
+            Phase::Leaving {
+                hold: pod.clone(),
+                line,
+                pending: None,
+                blocked: Some(Blocked::Building),
+            },
+            vec![Effect::CloseView],
+            Some(Answer::Aborted(Some(Blocked::Building))),
+        ),
+        (PhaseEvent::Unpublished, _, Some(_)) => stay(now, vec![], Some(Answer::Aborted(None))),
+        // No take is ever resumed from disk.
+        (PhaseEvent::Resumed, None, None) => settle(None),
+        (PhaseEvent::Resumed, _, Some(_)) => stay(now, vec![Effect::Judge], None),
+        (PhaseEvent::Resumed, Some(_), None) => stay(now, vec![Effect::Confirm], None),
+        (PhaseEvent::Read(Some(_)), None, None) => {
+            stay(now, vec![Effect::Take, Effect::Send], None)
+        }
+        // The prefix has no line: nothing to take, nothing laid out. The
+        // kubelet's next Publish starts again.
+        (PhaseEvent::Read(None), None, None) => settle(None),
+        (PhaseEvent::Written(WriteOutcome::Landed { line: value, .. }), _, Some(p))
+            if value == p =>
+        {
+            landed(value)
+        }
+        (PhaseEvent::Written(WriteOutcome::JudgeNext), _, Some(_)) => {
+            stay(now, vec![Effect::Judge], None)
+        }
+        (PhaseEvent::Judged(Judgment::Landed(value)), _, Some(p)) if value == p => landed(value),
+        // A restart's confirm: the take (and any stage) is still this
+        // cache's; lay out again.
+        (PhaseEvent::Judged(Judgment::Landed(value)), Some(l), None) if value == l => {
+            stay(now, vec![Effect::FetchHistory, Effect::LayOut], None)
+        }
+        (PhaseEvent::Judged(Judgment::NotLanded), _, Some(_)) => {
+            stay(now, vec![Effect::Send], None)
+        }
+        // Nothing was served: the cache holds nothing the home lacks.
+        (PhaseEvent::Judged(Judgment::Overtaken { .. }), l, p) if l.is_some() || p.is_some() => {
+            settle(None)
+        }
+        (PhaseEvent::Failed(_) | PhaseEvent::Built, _, _) => stay(now, vec![], None),
+        (PhaseEvent::LaidOut, Some(_), None) => stay(now, vec![Effect::RunPatches], None),
+        (PhaseEvent::PatchesRun, Some(_), None) => {
+            stay(now, vec![Effect::Stage, Effect::Send], None)
+        }
+        (PhaseEvent::ViewOpened, Some(line), None) => to(
+            Phase::Serving {
+                hold: pod.clone(),
+                line,
+                pending: None,
+            },
+            vec![],
+            None,
+        ),
+        (other, _, _) => Err(other),
+    }
+}
+
+fn serving(
+    now: &Phase,
+    hold: &Label,
+    line: LineValue,
+    pending: Option<LineValue>,
+    event: PhaseEvent,
+) -> Decided {
+    let staged = |value: LineValue, effects: Vec<Effect>| {
+        to(
+            Phase::Serving {
+                hold: hold.clone(),
+                line: value,
+                pending: None,
+            },
+            effects,
+            None,
+        )
+    };
+    match (event, pending) {
+        (PhaseEvent::Published { pod, .. }, _) => {
+            let answer = if pod == *hold {
+                Answer::Ok
+            } else {
+                Answer::Unavailable(None)
+            };
+            stay(now, vec![], Some(answer))
+        }
+        (PhaseEvent::Unpublished, None) => to(
+            Phase::Leaving {
+                hold: hold.clone(),
+                line,
+                pending: None,
+                blocked: Some(Blocked::Building),
+            },
+            vec![Effect::CloseView],
+            Some(Answer::Aborted(Some(Blocked::Building))),
+        ),
+        (PhaseEvent::Unpublished, Some(_)) => stay(now, vec![], Some(Answer::Aborted(None))),
+        (PhaseEvent::Resumed, Some(_)) => stay(now, vec![Effect::Judge], None),
+        (PhaseEvent::Resumed, None) => stay(now, vec![Effect::Confirm], None),
+        (PhaseEvent::Written(WriteOutcome::Landed { line: value, .. }), Some(p)) if value == p => {
+            staged(value, vec![])
+        }
+        (PhaseEvent::Written(WriteOutcome::JudgeNext), Some(_)) => {
+            stay(now, vec![Effect::Judge], None)
+        }
+        // A judge follows a lost reply or a restart: open the view if a
+        // restart closed it.
+        (PhaseEvent::Judged(Judgment::Landed(value)), Some(p)) if value == p => {
+            staged(value, vec![Effect::OpenView])
+        }
+        (PhaseEvent::Judged(Judgment::Landed(value)), None) if value == line => {
+            stay(now, vec![Effect::OpenView], None)
+        }
+        (PhaseEvent::Judged(Judgment::NotLanded), Some(_)) => stay(now, vec![Effect::Send], None),
+        (PhaseEvent::Judged(Judgment::Overtaken { .. }), _) => to(
+            Phase::Fenced {
+                hold: hold.clone(),
+                view_open: true,
+                saved: false,
+            },
+            vec![Effect::SaveFenced],
+            None,
+        ),
+        (PhaseEvent::Built, None) => stay(now, vec![Effect::Stage, Effect::Send], None),
+        (
+            PhaseEvent::Built
+            | PhaseEvent::Failed(_)
+            | PhaseEvent::ViewOpened
+            | PhaseEvent::ForkEnded,
+            _,
+        ) => stay(now, vec![], None),
+        (other, _) => Err(other),
+    }
+}
+
+/// A `Leaving` phase's fields.
+struct Leaving<'a> {
+    hold: &'a Label,
+    line: LineValue,
+    pending: Option<LineValue>,
+    blocked: Option<Blocked>,
+}
+
+impl Leaving<'_> {
+    fn building(&self) -> bool {
+        self.blocked == Some(Blocked::Building)
+    }
+
+    fn with(&self, pending: Option<LineValue>, blocked: Option<Blocked>) -> Phase {
+        Phase::Leaving {
+            hold: self.hold.clone(),
+            line: self.line,
+            pending,
+            blocked,
+        }
+    }
+
+    /// The wait a resolved write clears: any but the journal's.
+    fn cleared(&self) -> Option<Blocked> {
+        if self.building() { self.blocked } else { None }
+    }
+
+    /// The release, prepared, recorded and sent.
+    fn release(&self) -> Decided {
+        to(
+            self.with(None, None),
+            vec![Effect::Release, Effect::Send],
+            None,
+        )
+    }
+
+    fn fence(&self) -> Decided {
+        to(
+            Phase::Fenced {
+                hold: self.hold.clone(),
+                view_open: false,
+                saved: false,
+            },
+            vec![Effect::SaveFenced],
+            None,
+        )
+    }
+}
+
+/// A planned stop. Its pending, if any, is its release: a stage or a take
+/// pending at the Unpublish holds the cache in its earlier phase.
+fn leaving(now: &Phase, at: &Leaving<'_>, event: PhaseEvent) -> Decided {
+    match (event, at.pending) {
+        (PhaseEvent::Published { .. }, _) => {
+            stay(now, vec![], Some(Answer::Unavailable(at.blocked)))
+        }
+        (PhaseEvent::Unpublished, _) => stay(now, vec![], Some(Answer::Aborted(at.blocked))),
+        (PhaseEvent::Resumed, Some(_)) => stay(now, vec![Effect::Judge], None),
+        (PhaseEvent::Resumed, None) => stay(now, vec![Effect::Confirm], None),
+        // The release landed, its tips the cache's.
+        (PhaseEvent::Written(WriteOutcome::Landed { line: value, .. }), Some(p)) if value == p => {
+            settle(None)
+        }
+        (PhaseEvent::Judged(Judgment::Landed(value)), Some(p)) if value == p => settle(None),
+        (PhaseEvent::Written(WriteOutcome::JudgeNext), Some(p)) => {
+            to(at.with(Some(p), at.cleared()), vec![Effect::Judge], None)
+        }
+        (PhaseEvent::Judged(Judgment::NotLanded), Some(p)) => {
+            to(at.with(Some(p), at.cleared()), vec![Effect::Send], None)
+        }
+        // A restart's confirm: still this cache's line.
+        (PhaseEvent::Judged(Judgment::Landed(value)), None) if value == at.line => {
+            if at.building() {
+                stay(now, vec![Effect::CloseView], None)
+            } else {
+                at.release()
+            }
+        }
+        (PhaseEvent::Judged(Judgment::Overtaken { .. }), _) => {
+            to(at.with(None, at.blocked), vec![Effect::Reach], None)
+        }
+        // Overtaken: settles only built and reached; else fenced.
+        (PhaseEvent::Reached(true), None) if !at.building() => settle(None),
+        (PhaseEvent::Reached(_), None) => at.fence(),
+        (PhaseEvent::Failed(why), _) => {
+            let blocked = if at.building() { at.blocked } else { Some(why) };
+            to(at.with(at.pending, blocked), vec![], None)
+        }
+        (PhaseEvent::Built, None) if at.building() => at.release(),
+        (PhaseEvent::ForkEnded, None) if at.blocked == Some(Blocked::ForksLive) => at.release(),
+        (PhaseEvent::Built, _) if !at.building() => stay(now, vec![], None),
+        (PhaseEvent::ViewClosed | PhaseEvent::ForkEnded, _) => stay(now, vec![], None),
+        (other, _) => Err(other),
+    }
+}
+
+fn settled(event: PhaseEvent) -> Decided {
+    match event {
+        PhaseEvent::Published { pod, .. } => lay_out(pod),
+        PhaseEvent::Unpublished => settle(Some(Answer::Ok)),
+        PhaseEvent::Resumed | PhaseEvent::Evict => settle(None),
+        other => Err(other),
+    }
+}
+
+fn fenced(now: &Phase, hold: &Label, view_open: bool, saved: bool, event: PhaseEvent) -> Decided {
+    let fence = |view_open: bool, saved: bool, effects: Vec<Effect>| {
+        to(
+            Phase::Fenced {
+                hold: hold.clone(),
+                view_open,
+                saved,
+            },
+            effects,
+            None,
+        )
+    };
+    match event {
+        PhaseEvent::Published { .. } => stay(now, vec![], Some(Answer::Unavailable(None))),
+        PhaseEvent::Unpublished if !view_open && saved => remove(Some(Answer::Ok)),
+        PhaseEvent::Unpublished if view_open => {
+            stay(now, vec![Effect::CloseView], Some(Answer::Aborted(None)))
+        }
+        PhaseEvent::Unpublished => stay(now, vec![], Some(Answer::Aborted(None))),
+        PhaseEvent::Resumed if !view_open && saved => remove(None),
+        PhaseEvent::Resumed => fence(view_open, false, vec![Effect::SaveFenced]),
+        // Fenced keeps recording: each new record is saved.
+        PhaseEvent::Built => fence(view_open, false, vec![Effect::SaveFenced]),
+        PhaseEvent::ViewClosed => fence(false, false, vec![Effect::SaveFenced]),
+        PhaseEvent::Saved if view_open => fence(true, true, vec![]),
+        PhaseEvent::Saved => remove(None),
+        PhaseEvent::Failed(_) | PhaseEvent::ForkEnded => stay(now, vec![], None),
+        other => Err(other),
+    }
+}
+
+fn removing(event: PhaseEvent) -> Decided {
+    let now = Phase::Removing;
+    match event {
+        PhaseEvent::Published { .. } => stay(&now, vec![], Some(Answer::Unavailable(None))),
+        PhaseEvent::Unpublished => stay(&now, vec![], Some(Answer::Ok)),
+        PhaseEvent::Resumed => remove(None),
+        PhaseEvent::Failed(_) => stay(&now, vec![], None),
+        other => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod tests;
