@@ -11,9 +11,11 @@
 extern crate alloc;
 
 mod home;
+mod lease;
 mod mirror;
 
 pub use home::HomeMirror;
+pub use lease::{CreateRefused, HomeLease, Judged, Landed, LeaseError, TakeRefused, WriteResult};
 pub use mirror::{Mirror, Offered, Wait, Woke, settles};
 
 use agentfs_contracts::name::RemoteName;

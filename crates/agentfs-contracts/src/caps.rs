@@ -3,7 +3,7 @@
 //! composition root, or the one domain it lends a [`Minter`] to, made it.
 
 use crate::clients::ClientId;
-use crate::name::LauncherId;
+use crate::name::{Label, LauncherId};
 use crate::pod::WriterAt;
 use crate::tree::TreeId;
 
@@ -122,5 +122,50 @@ impl ClientCap {
     /// The `Agentfs-Writer` text and pod context every commit of this client carries.
     pub fn writes_as(&self) -> &WriterAt {
         &self.writes_as
+    }
+}
+
+/// The right to take a remote-backed volume's line
+/// (docs/target-architecture/future/remote-backed-rework.md, "Rule L"). Minted
+/// only from an event: the host mints one on the plugin's Publish message,
+/// and an operator's command mints one naming the hold it takes from. Never
+/// serialised, so it is never read back from disk or a command line.
+///
+/// No grant exists without a [`Minter`]:
+///
+/// ```compile_fail
+/// use agentfs_contracts::caps::{GrantKind, TakeGrant};
+/// use agentfs_contracts::name::Label;
+/// let pod = Label::parse("pod-b").unwrap();
+/// let _ = TakeGrant(GrantKind::Attached { pod });
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TakeGrant(GrantKind);
+
+/// What a [`TakeGrant`] grants.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GrantKind {
+    /// Kubernetes attached the volume to this node for `pod`: the node that
+    /// held it was detached, normally or forced. Takes a line held by
+    /// anyone.
+    Attached { pod: Label },
+    /// An operator's command, naming the hold `from` it takes the line
+    /// from. Takes a line released, or held by `from` only.
+    Operator { from: Label },
+}
+
+impl TakeGrant {
+    /// The plugin's Publish for `pod`: the host's one call.
+    pub fn attached(_: &Minter, pod: Label) -> Self {
+        Self(GrantKind::Attached { pod })
+    }
+
+    /// An operator's command taking the line from `from`.
+    pub fn operator(_: &Minter, from: Label) -> Self {
+        Self(GrantKind::Operator { from })
+    }
+
+    pub fn kind(&self) -> &GrantKind {
+        &self.0
     }
 }

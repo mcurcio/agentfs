@@ -1,0 +1,16 @@
+[package]
+name = "agentfs-test-home"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tests only: a home on real git for the lease's tests: a bare repository, a pausing pre-receive hook, a killed client, an HTTP front with redirects"
+publish = false
+
+[package.metadata.agentfs]
+rank = "tests"
+
+[dependencies]
+# Each home's directory, removed on drop.
+tempfile = "3.27.0"

@@ -11,6 +11,7 @@
 //! docs/library/engine.md.
 
 pub mod built_refs;
+pub mod cache;
 pub mod inbox;
 pub mod layout;
 pub mod operator_settings;

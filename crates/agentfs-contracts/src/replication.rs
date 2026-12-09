@@ -15,6 +15,8 @@ use crate::name::{Label, PublishedName, RemoteName, VolumeName};
 use crate::tree::{ForkId, TreeId};
 use crate::volume::VolumeId;
 
+pub mod line;
+
 /// The release major, a level of every prefix: history stays compatible
 /// within a major (the owner, 2026-11-02), so another major's refs are never
 /// read, moved or deleted.

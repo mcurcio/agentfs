@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod ensure;
+pub mod phase;
 pub mod release;
 mod service;
 pub mod start;

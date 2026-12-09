@@ -34,6 +34,7 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs-transport` | library | Git remotes: libgit2's smart HTTP(S) and local transports, agentfs's SSH transport, the credentials and host keys bound to each remote, and the fast-forward claim judged in each push's connection. It implements Replication's `Remote` port, and the recording engine pushes through it too ([library](library/transport.md)) |
 | `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18). Depends on `agentfs-engine` and `agentfs-model`; nothing depends on it |
 | `agentfs-test-metrics` | library, tests only | The one in-memory reader of OpenTelemetry metrics the engines' tests share: a meter over the SDK's in-memory exporter, and the point of a metric by name and exact attributes. Depends on no other agentfs crate |
+| `agentfs-test-home` | library, tests only | A home on real git for the lease's and the transport's tests: a bare repository with or without `atomic`, a push paused in `pre-receive`, a client killed mid-push, a planted ref lock, an HTTP front that redirects and logs logins. Interface only until slice S1b of the remote-backed rework. Depends on no other agentfs crate |
 | `agentfs-repo` | library, tests only | Checks over the whole repository, as its tests: the documentation against the code, the workflows and CI scripts, the sources' repository-wide rules, the crates and their ranks. Its library is what the documentation tests share: a reader of the markdown in `docs/` and of the workspace as `cargo metadata` describes it. Its library depends on no other agentfs crate |
 
 Which crate may depend on which is set by the ranks below, and a test
@@ -101,8 +102,11 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `paths.rs` | Repository-relative paths (`RepoPath`), a tree's names (`TreeName`: any `.git` spelling allowed) and how history stores one (`stored_at`, `StoredAt`: named, or keyed where git refuses it, `is_dotgit`), the part of a path inside its first `.git` (`within_git_dir`), the directory holding a path (`parent_of`) and the names git refuses to store |
 | `patches.rs` | The Patches domain's contract: patch numbers, an inbox patch's facts, `agentfs.patchAccept`, verdicts and hold reasons, where a run stopped, the row on `refs/agentfs/patches` and its events |
 | `pod.rs` | The pod context a writer ran in, and a writer with it (`WriterAt`), as commits name them |
+| `phase.rs` | A remote-backed volume's cache phase on one node: the phase record (`PhaseRecord`, `phase.json`) with its audit stamps, the plugin's one rule (`PhaseRecord::settled`), the host's answer (`Answer`), the record's port (`PhaseStore`) and `Recorded`, a pending line only it makes, and the summaries of a home write the transition function reads (`LineSummary`, `WriteOutcome`, `Judgment`) |
 | `ports.rs` | The ports adapters implement: the state area, each domain's rows as journal steps, queue facts, sessions and the event sink |
+| `remote.rs` | The ports a home is reached through: `Remote` (list, fetch, push) and `LineObjects` (the kept repository's line commits); `RefUpdate`, whose one lease only `line` carries; `AlarmLabel`, what a remote's answer says for an alarm, never a verdict |
 | `replication.rs` | Replication's contract: a volume's prefix and the names of its refs on a remote (`Prefix`, `RemoteRef`), the two rules a ref moves by, the `Remote` port, the refs a mirror carries (`Carried`), a remote as configured (`RemoteSpec`), the retry schedule and what an attempt settled (`PushSettled`) |
+| `replication/line.rs` | A home's `line` as a commit: its codec (`encode`, `decode`, `parents`, a take's one parent its previous value), `LineCommit` with one constructor per kind, and `LineValue`, the fencing token made only from a decoded message |
 | `settings.rs` | Keys deleted from the git-config settings (`DELETED_KEYS`, `deleted`), the one table both engines refuse at any value |
 | `tree.rs` | A tree's identity, `root` or `fork/<n>`, and a fork's number: the text history, refs and checkouts name a tree by |
 | `trees.rs` | The Trees domain's contract: fork settings, facts, phases, errors, events and the `Trees` trait |
@@ -198,6 +202,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `lib.rs` | Crate root: the Volume domain's overview |
 | `ensure.rs` | `ensure`'s one decision from what the state area holds |
 | `release.rs` | The release verdict, pure: every blocker, and the `Cleared` proof only `decide` builds |
+| `phase.rs` | A remote-backed volume's cache phase machine, pure: `step` from the record's phase and one event to the next phase, the host's effects and the plugin's answer. Interface only: slice S2 of the remote-backed rework writes its body |
 | `start.rs` | A remote-backed volume's start, pure: `decide_start` from the node's cache and, when it asks (`AskHome`), the home's `holder` and `line` (`HomeRead`); a pod start's hold (`hold_of`) |
 | `service.rs` | The Volume domain over its ports: ensure, stage, unstage and the Stop drain |
 
@@ -229,6 +234,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `lib.rs` | Crate root: the Replication domain's overview, and `Replica`, the calls a driver makes of either mirror |
 | `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for (`Book`, shared with the home's mirror), an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, the stop's last attempt, and whether an outcome settles (`settles`) |
 | `home.rs` | A remote-backed volume's mirror of its home (`HomeMirror`), the one judge of a home attempt: the holder read, a fenced writer's saves of what the line lacks under `fenced/<hold>/`, the held writer's push of the line leased at its snapshot, the stop's release, the published branch after the line |
+| `lease.rs` | Rule L on a home (`HomeLease`): create, read, take under a grant, stage and release, each send of the one recorded pending, its judgement by a read of `line`, overtaken by content, fenced saves. Interface only: slice S1b of the remote-backed rework writes its bodies |
 
 ### `agentfs-transport`
 
@@ -250,6 +256,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `claim.rs` | The branch rule's pure decider: `claim` (create or fast-forward, from the remote's value in the connection), shared by the recording engine's pushes and `GitRemote` |
 | `stop.rs` | A push's phase (idle, attempting, updating a local remote, finishing) under one lock, and cancelling it at shutdown: nothing is sent after the cancel, and a local push already updating the remote's pack and refs is waited for until it reports, at most `LOCAL_UPDATE_CAP`, never cut off |
 | `failure.rs` | A failed push's kind (`classify`) and a remote URL's userinfo taken out of what is shown (`redact_url`, `scrub_userinfo`) |
+| `program.rs` | `GitProgram`, the `git` program as the `Remote` and `LineObjects` ports of a home: a login only through a credential helper scoped to its URL, no redirect followed, git's text an alarm label only. Interface only: slice S1b of the remote-backed rework writes its bodies |
 
 ### `agentfs-engine`
 
@@ -309,6 +316,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `inbox.rs` | A volume's inbox repository (`InboxRepo`, `<state>/inbox.git`, borrowing `history.git`'s objects as an alternate): its patches read from their refs, each from its commit alone (`InboxPatch`: base, author, barrier, empty, unfit), and a patch's plan, the `files/` and `dirs/` entries its tip changed from its parent; what a producer reads of the volume under its prefix (`producer_refs`) |
 | `patch_store.rs` | The Patches domain's row on `refs/agentfs/patches` as history built it, read with no lock (`read_built`), as `patch status` reads it |
 | `built_refs.rs` | `BuiltRefs`: the refs a remote's mirror carries, at built points: the root's head, collision refs and row tips from the built event's pointers, the notes tips from the store; waits for the next built event or a retry's end, cancelled by the stop; History held weakly |
+| `cache.rs` | One remote-backed volume's cache on a node: its lock (`CacheLock`, never removed), its directory, state area and kept repositories (`CacheDir`), and the phase record's adapter (`PhaseStore`), the record removed last. Interface only: slice S2 of the remote-backed rework writes its bodies |
 
 ### `agentfs-core`
 
@@ -490,6 +498,9 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `referee/whole.rs` | The referee's whole: a change lands whole or loses whole |
 | `entries.rs` | Directories, metadata and links: what a tree holds beside its files' lines, how a landing judges it, what a sync keeps |
 | `groups.rs` | Database groups (rule 16): members and their forms, the records a point writes, a group's one version at a landing and a sync, its lock key, and each tree's members and opens |
+| `home.rs` | The home protocol of remote-backed volumes on the real `git`: nodes with caches and phase records, mirrors, a producer, each push split into Send and Apply (`HomeWorld`, `Action`). Interface only: slice S9 of the remote-backed rework writes its bodies |
+| `home/check.rs` | The home protocol's invariants I1 to I6 and liveness, read from the home's refs and the records after every step |
+| `home/kube.rs` | Kubernetes' attach-detach as the home protocol sees it: one attachment per handle, a detach after an OK unpublish or a forced one of an unhealthy node |
 | `world/points.rs` | Database groups' calls on a tree (rule 16): each member call, the point it makes and at which moment, and a take's write of a group into a tree |
 | `nested.rs` | Nested repositories (rule 17): which files are kept whole, which git directory a path is in (a `.git` or a bare repository), and how its files cross between a fork and its upstream |
 | `content.rs` | File content as a sequence of lines, each a version of a line identity |
@@ -515,6 +526,12 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `mounted.rs` | `Mounted`: the shared calls as real system calls on a mount of a failpoints build, each take through the take gate |
 | `invariants.rs` | What must hold in the real system, read from `git`, its own reader of line maps and name histories and its own byte oracle, never `tree_actor` |
 | `bin/phase1-replay.rs` | `phase1-replay model\|library\|mount DIR [--record OUT]`: replays the traces, with floors, against `open-findings.txt`; `--record` writes what the system did with each |
+
+### `agentfs-test-home`
+
+| Module | Role |
+|---|---|
+| `lib.rs` | Crate root: `TestHome`, `Pause` and `HttpHome`, a home on real git the lease's tests drive |
 
 ### `agentfs-test-metrics`
 

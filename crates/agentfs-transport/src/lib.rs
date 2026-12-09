@@ -17,6 +17,7 @@ pub mod failure;
 pub mod git_remote;
 pub mod home;
 pub mod known_hosts;
+pub mod program;
 pub mod proxy;
 pub mod remote_auth;
 pub mod remote_url;

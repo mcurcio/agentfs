@@ -40,6 +40,10 @@ tokio = { version = "1.53", default-features = false, features = ["rt", "net", "
 tempfile = { version = "3.27.0", optional = true }
 
 [dev-dependencies]
+# The lease's tests on real git (slice S1b): Rule L over this crate's
+# `GitProgram`, against a home that pauses, loses replies and redirects.
+agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }
+agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 # The in-process ssh-agent of the transport tests: a listening Unix socket.
 agentfs-os = { version = "0.1.0", path = "../agentfs-os" }
 # The in-process ssh-agent of the transport tests: its connection stream.

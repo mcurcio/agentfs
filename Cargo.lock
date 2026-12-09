@@ -407,6 +407,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-test-home"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "agentfs-test-metrics"
 version = "0.0.0"
 dependencies = [
@@ -421,6 +428,8 @@ dependencies = [
  "agentfs-contracts",
  "agentfs-git",
  "agentfs-os",
+ "agentfs-replication",
+ "agentfs-test-home",
  "base64 0.23.1",
  "futures",
  "git2",
