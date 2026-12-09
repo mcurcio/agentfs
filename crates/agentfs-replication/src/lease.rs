@@ -7,22 +7,36 @@
 //! again, never by git's text. A next value is built only from a [`Landed`]
 //! one, which only this module makes.
 //!
-//! The interface is frozen by slice S1a; slice S1b writes the bodies.
-#![allow(
-    unused_variables,
-    dead_code,
-    reason = "slice S1a froze the interface; slice S1b writes the bodies"
-)]
+//! A send lists the prefix afresh and derives its refs from that listing:
+//! each tip this write changes is sent plain where the home still holds the
+//! line's value of it (or nothing); where another writer moved it, the home's
+//! value is kept and this one saved under `diverged/<ref>/<found>`, create
+//! or forward, so every later write forwards the same save. A take from a
+//! held line whose value is not a take also creates
+//! `fenced/<that hold>/line` at that value, which the take's own history
+//! would otherwise stop reaching at the next stage.
 
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
-use agentfs_contracts::caps::TakeGrant;
+use agentfs_contracts::caps::{GrantKind, TakeGrant};
 use agentfs_contracts::name::Label;
 use agentfs_contracts::phase::Recorded;
-use agentfs_contracts::remote::{AlarmLabel, LineObjects, LocalFailure, Remote, RemoteFailure};
-use agentfs_contracts::replication::line::{LineCommit, LineSeen, LineValue, PendingLine};
-use agentfs_contracts::replication::{Carried, Divergence, Prefix, RemoteRef};
+use agentfs_contracts::remote::{
+    AlarmLabel, Depth, LineObjects, LineReadError, LocalFailure, Pushed, RefUpdate, Remote,
+    RemoteFailure,
+};
+use agentfs_contracts::replication::line::{
+    LineCommit, LineKind, LineSeen, LineState, LineValue, PendingLine,
+};
+use agentfs_contracts::replication::{
+    Carried, CarriedRef, CommitId, Divergence, Prefix, RemoteRef,
+};
+use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 
 /// A line value this writer landed, or read back as its own: the only value
@@ -157,7 +171,51 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`CreateRefused`].
     pub fn create(&mut self, tips: &Carried) -> Result<Landed, CreateRefused> {
-        todo!("slice S1b")
+        let listed = self.listed().map_err(CreateRefused::Remote)?;
+        if listed.contains_key(self.prefix.line().as_str()) {
+            if let Some(landed) = self.adopt()? {
+                return Ok(landed);
+            }
+        } else if !listed.is_empty() {
+            return Err(CreateRefused::Unmarked);
+        }
+        let line = LineCommit::create(self.volume.id, tips.clone());
+        let value = self
+            .remote
+            .write_line(&line)
+            .map_err(CreateRefused::Local)?;
+        let mut updates: Vec<RefUpdate> = tip_refs(&self.prefix, tips)
+            .into_iter()
+            .map(|tip| RefUpdate::create(tip.name, tip.commit))
+            .collect();
+        updates.push(RefUpdate::line(&self.prefix, &value, None));
+        let (label, message) = match self.remote.push(&updates, true) {
+            Ok(Pushed::Landed) => return Ok(landed(value, line)),
+            Ok(Pushed::NotLanded { label, message })
+            | Err(RemoteFailure::NotSent { label, message }) => (label, message),
+            Err(failure) => return Err(CreateRefused::Remote(failure)),
+        };
+        if label == AlarmLabel::NoAtomic {
+            return Err(CreateRefused::NoAtomic);
+        }
+        // Another create of this volume may have landed first.
+        if let Some(landed) = self.adopt()? {
+            return Ok(landed);
+        }
+        Err(CreateRefused::Remote(RemoteFailure::NotSent {
+            label,
+            message,
+        }))
+    }
+
+    /// The home's line, when it names this volume: a retried create's.
+    fn adopt(&mut self) -> Result<Option<Landed>, CreateRefused> {
+        match self.read() {
+            Ok(seen) => Ok(seen.map(|seen| landed(seen.value, seen.line))),
+            Err(LeaseError::OtherVolume { found }) => Err(CreateRefused::OtherVolume { found }),
+            Err(LeaseError::Remote(failure)) => Err(CreateRefused::Remote(failure)),
+            Err(LeaseError::Local(failure)) => Err(CreateRefused::Local(failure)),
+        }
     }
 
     /// `line` listed and read at depth 1; none when the prefix has no line.
@@ -166,7 +224,32 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`LeaseError`]: no result, or another volume's line.
     pub fn read(&mut self) -> Result<Option<LineSeen>, LeaseError> {
-        todo!("slice S1b")
+        // The line may move between the listing and the fetch: the value
+        // listed is then not the one fetched, and the read is made again.
+        let mut last = None;
+        for _ in 0..3 {
+            let Some(at) = self.line_now()? else {
+                return Ok(None);
+            };
+            self.remote
+                .fetch(&[self.prefix.line()], Depth::One)
+                .map_err(LeaseError::Remote)?;
+            match self.remote.read_line(at) {
+                Ok((value, line)) => {
+                    if line.volume() != self.volume.id {
+                        return Err(LeaseError::OtherVolume {
+                            found: line.volume(),
+                        });
+                    }
+                    return Ok(Some(LineSeen { value, line }));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(LeaseError::Local(last.map_or_else(
+            || local("the line could not be read"),
+            read_failure,
+        )))
     }
 
     /// A take of `seen` under `grant`, written in the kept repository; the
@@ -182,7 +265,37 @@ impl<R: Remote + LineObjects> HomeLease<R> {
         seen: &LineSeen,
         grant: &TakeGrant,
     ) -> Result<PendingLine, TakeRefused> {
-        todo!("slice S1b")
+        if seen.line.volume() != self.volume.id {
+            return Err(TakeRefused::OtherVolume {
+                found: seen.line.volume(),
+            });
+        }
+        let held_by = match seen.line.state() {
+            LineState::Held => seen.line.hold().cloned(),
+            LineState::Released => None,
+        };
+        match (grant.kind(), &held_by) {
+            (GrantKind::Attached { pod }, _) if *pod != self.hold => {
+                return Err(TakeRefused::OtherPod {
+                    granted: pod.clone(),
+                });
+            }
+            (GrantKind::Operator { from }, Some(holder)) if from != holder => {
+                return Err(TakeRefused::NotGranted {
+                    held_by: holder.clone(),
+                });
+            }
+            _ => {}
+        }
+        let line = LineCommit::take(
+            self.volume.id,
+            self.hold.clone(),
+            seen.value,
+            held_by,
+            seen.line.tips().clone(),
+        );
+        let value = self.remote.write_line(&line).map_err(TakeRefused::Local)?;
+        Ok(PendingLine { line, value })
     }
 
     /// This hold's stage after `from`, naming `tips`, written in the kept
@@ -196,7 +309,9 @@ impl<R: Remote + LineObjects> HomeLease<R> {
         from: &Landed,
         tips: &Carried,
     ) -> Result<PendingLine, LocalFailure> {
-        todo!("slice S1b")
+        let line = LineCommit::stage(self.volume.id, self.hold.clone(), from.value, tips.clone());
+        let value = self.remote.write_line(&line)?;
+        Ok(PendingLine { line, value })
     }
 
     /// This hold's release after `from`, naming `tips`, written in the kept
@@ -210,7 +325,9 @@ impl<R: Remote + LineObjects> HomeLease<R> {
         from: &Landed,
         tips: &Carried,
     ) -> Result<PendingLine, LocalFailure> {
-        todo!("slice S1b")
+        let line = LineCommit::release(self.volume.id, self.hold.clone(), from.value, tips.clone());
+        let value = self.remote.write_line(&line)?;
+        Ok(PendingLine { line, value })
     }
 
     /// One send of `pending`: the prefix listed afresh; `line` leased at the
@@ -219,7 +336,77 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     /// a take from a held line that was not a take also creates
     /// `fenced/<that hold>/line`. One atomic push.
     pub fn send(&mut self, pending: &Recorded<PendingLine>) -> WriteResult {
-        todo!("slice S1b")
+        match self.attempt(pending.get()) {
+            Ok(result) => result,
+            Err((label, message)) => WriteResult::JudgeNext { label, message },
+        }
+    }
+
+    /// [`HomeLease::send`], its failures as a label and a message.
+    fn attempt(&mut self, pending: &PendingLine) -> Result<WriteResult, (AlarmLabel, String)> {
+        let listed = self.listed().map_err(failure)?;
+        let previous = pending.line.previous().copied();
+        let before = match previous {
+            Some(value) => Some(
+                self.remote
+                    .read_line(value.commit())
+                    .map_err(|e| (AlarmLabel::Local, read_failure(e).message))?
+                    .1,
+            ),
+            None => None,
+        };
+        let mut updates = Vec::new();
+        let mut diverged = Vec::new();
+        for tip in tip_refs(&self.prefix, pending.line.tips()) {
+            let was = before.as_ref().and_then(|b| value_of(b.tips(), &tip));
+            let home = listed.get(tip.name.as_str()).copied();
+            if was == Some(tip.commit) || home == Some(tip.commit) {
+                continue;
+            }
+            match tip.kind {
+                // Created once, named by its commit: there or not.
+                TipKind::Collision(_) => {
+                    if home.is_none() {
+                        updates.push(RefUpdate::create(tip.name, tip.commit));
+                    }
+                }
+                TipKind::Carried(of) => match home {
+                    Some(found) if Some(found) != was => {
+                        let saved = self.prefix.diverged(of, found);
+                        if listed.get(saved.as_str()) != Some(&tip.commit) {
+                            updates.push(RefUpdate::forward(saved.clone(), tip.commit));
+                        }
+                        diverged.push(Divergence {
+                            at: tip.name,
+                            found,
+                            saved_as: Some(saved),
+                        });
+                    }
+                    _ => updates.push(RefUpdate::forward(tip.name, tip.commit)),
+                },
+            }
+        }
+        if let (LineKind::Take, Some(from), Some(before), Some(previous)) =
+            (pending.line.kind(), pending.line.from(), &before, previous)
+            && before.kind() != LineKind::Take
+            && let Some(name) = self.fenced_line(from)
+            && !listed.contains_key(name.as_str())
+        {
+            updates.push(RefUpdate::create(name, previous.commit()));
+        }
+        updates.push(RefUpdate::line(
+            &self.prefix,
+            &pending.value,
+            previous.as_ref(),
+        ));
+        match self.remote.push(&updates, true) {
+            Ok(Pushed::Landed) => Ok(WriteResult::Landed {
+                line: landed(pending.value, pending.line.clone()),
+                diverged,
+            }),
+            Ok(Pushed::NotLanded { label, message }) => Err((label, message)),
+            Err(e) => Err(failure(e)),
+        }
     }
 
     /// `line` read after a send of `pending` that did not report landed:
@@ -230,7 +417,15 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`LeaseError`].
     pub fn judge(&mut self, pending: &Recorded<PendingLine>) -> Result<Judged, LeaseError> {
-        todo!("slice S1b")
+        let pending = pending.get();
+        let now = self.line_now()?;
+        if now == Some(pending.value.commit()) {
+            return Ok(Judged::Landed(landed(pending.value, pending.line.clone())));
+        }
+        if now == pending.line.previous().map(LineValue::commit) {
+            return Ok(Judged::NotLanded);
+        }
+        self.overtaken()
     }
 
     /// `line` read at a restart with nothing pending: `last`, the value the
@@ -241,7 +436,20 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`LeaseError`].
     pub fn confirm(&mut self, last: &LineValue) -> Result<Judged, LeaseError> {
-        todo!("slice S1b")
+        match self.read()? {
+            Some(seen) if seen.value == *last => Ok(Judged::Landed(landed(seen.value, seen.line))),
+            Some(seen) => Ok(Judged::Overtaken {
+                by: seen.line.hold().cloned(),
+            }),
+            None => Ok(Judged::Overtaken { by: None }),
+        }
+    }
+
+    /// The home's line, read as another hold's: overtaken by its hold.
+    fn overtaken(&mut self) -> Result<Judged, LeaseError> {
+        Ok(Judged::Overtaken {
+            by: self.read()?.and_then(|seen| seen.line.hold().cloned()),
+        })
     }
 
     /// Whether the home's `line`, fetched, reaches every one of `tips`: an
@@ -251,7 +459,22 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`LeaseError`].
     pub fn reaches_all(&mut self, tips: &Carried) -> Result<bool, LeaseError> {
-        todo!("slice S1b")
+        let Some(seen) = self.read()? else {
+            return Ok(false);
+        };
+        self.remote
+            .fetch(&[self.prefix.line()], Depth::Full)
+            .map_err(LeaseError::Remote)?;
+        for tip in tip_refs(&self.prefix, tips) {
+            if !self
+                .remote
+                .reaches(seen.value.commit(), tip.commit)
+                .map_err(LeaseError::Local)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The full history `at` reaches fetched into the state area, only what
@@ -261,7 +484,21 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`LeaseError`].
     pub fn fetch_history(&mut self, at: &Landed) -> Result<(), LeaseError> {
-        todo!("slice S1b")
+        self.remote
+            .fetch(&[self.prefix.line()], Depth::Full)
+            .map_err(LeaseError::Remote)?;
+        if self
+            .remote
+            .reaches(at.value.commit(), at.line.tips().root)
+            .map_err(LeaseError::Local)?
+        {
+            Ok(())
+        } else {
+            Err(LeaseError::Local(local(&format!(
+                "the home's history does not reach line {}",
+                at.value
+            ))))
+        }
     }
 
     /// Each of `tips` the home's `line` lacks, saved under
@@ -271,7 +508,49 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`LeaseError`].
     pub fn save_fenced(&mut self, tips: &Carried) -> Result<Vec<RemoteRef>, LeaseError> {
-        todo!("slice S1b")
+        let seen = self.read()?;
+        if seen.is_some() {
+            self.remote
+                .fetch(&[self.prefix.line()], Depth::Full)
+                .map_err(LeaseError::Remote)?;
+        }
+        let listed = self.listed().map_err(LeaseError::Remote)?;
+        let mut written = Vec::new();
+        let mut updates = Vec::new();
+        for tip in tip_refs(&self.prefix, tips) {
+            if let Some(seen) = &seen
+                && self
+                    .remote
+                    .reaches(seen.value.commit(), tip.commit)
+                    .map_err(LeaseError::Local)?
+            {
+                continue;
+            }
+            let name = match tip.kind {
+                TipKind::Carried(of) => self.prefix.fenced(&self.hold, of),
+                TipKind::Collision(tree) => {
+                    self.prefix.fenced_collision(&self.hold, tree, tip.commit)
+                }
+            };
+            written.push(name.clone());
+            if listed.get(name.as_str()) == Some(&tip.commit) {
+                continue;
+            }
+            updates.push(match tip.kind {
+                TipKind::Carried(_) => RefUpdate::forward(name, tip.commit),
+                TipKind::Collision(_) => RefUpdate::create(name, tip.commit),
+            });
+        }
+        match self.remote.push(&updates, true) {
+            Ok(Pushed::Landed) => Ok(written),
+            Ok(Pushed::NotLanded { label, message }) => {
+                Err(LeaseError::Remote(RemoteFailure::NotSent {
+                    label,
+                    message,
+                }))
+            }
+            Err(e) => Err(LeaseError::Remote(e)),
+        }
     }
 
     /// Every `fenced/*` and `diverged/*` ref under the prefix: the alarm's
@@ -281,6 +560,135 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     ///
     /// [`LeaseError`].
     pub fn exceptions(&mut self) -> Result<Vec<RemoteRef>, LeaseError> {
-        todo!("slice S1b")
+        let listed = self.listed().map_err(LeaseError::Remote)?;
+        let (refs, notes) = (self.prefix.refs(), self.prefix.notes());
+        Ok(listed
+            .keys()
+            .filter(|name| {
+                let rest = name
+                    .strip_prefix(refs.as_str())
+                    .or_else(|| name.strip_prefix(notes.as_str()))
+                    .unwrap_or_default();
+                rest.starts_with("fenced/") || rest.starts_with("diverged/")
+            })
+            .filter_map(|name| self.prefix.under(name))
+            .collect())
+    }
+
+    /// Every ref under the prefix, its refs and its notes refs.
+    fn listed(&mut self) -> Result<BTreeMap<String, CommitId>, RemoteFailure> {
+        let refs = format!("{}*", self.prefix.refs());
+        let notes = format!("{}*", self.prefix.notes());
+        self.remote.list(&[refs.as_str(), notes.as_str()])
+    }
+
+    /// The commit the home's `line` is at; none when it has none.
+    fn line_now(&mut self) -> Result<Option<CommitId>, LeaseError> {
+        let line = self.prefix.line();
+        let listed = self
+            .remote
+            .list(&[line.as_str()])
+            .map_err(LeaseError::Remote)?;
+        Ok(listed.get(line.as_str()).copied())
+    }
+
+    /// `fenced/<hold>/line` under the prefix: where a take saves the line
+    /// value it replaced.
+    fn fenced_line(&self, hold: &Label) -> Option<RemoteRef> {
+        self.prefix
+            .under(&format!("{}fenced/{hold}/line", self.prefix.refs()))
     }
 }
+
+/// A landed value, made only here.
+fn landed(value: LineValue, line: LineCommit) -> Landed {
+    Landed {
+        value,
+        line: Box::new(line),
+    }
+}
+
+/// A call that reached no answer, as a send's label and message.
+fn failure(failure: RemoteFailure) -> (AlarmLabel, String) {
+    match failure {
+        RemoteFailure::NotSent { label, message } | RemoteFailure::Unknown { label, message } => {
+            (label, message)
+        }
+        RemoteFailure::Cancelled => (AlarmLabel::Local, "cancelled by the stop".to_owned()),
+    }
+}
+
+fn local(message: &str) -> LocalFailure {
+    LocalFailure {
+        message: message.to_owned(),
+    }
+}
+
+/// A line commit that could not be read, as a local failure.
+fn read_failure(e: LineReadError) -> LocalFailure {
+    match e {
+        LineReadError::Local(failure) => failure,
+        LineReadError::NotALine(not) => local(&format!("{not}")),
+    }
+}
+
+/// What one tip ref is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TipKind {
+    /// A fast-forward ref.
+    Carried(CarriedRef),
+    /// A collision ref of this tree, created once.
+    Collision(TreeId),
+}
+
+/// One tip of a line, as a ref under the prefix.
+struct TipRef {
+    name: RemoteRef,
+    commit: CommitId,
+    kind: TipKind,
+}
+
+/// Every tip of `tips`, each as its ref under `prefix`.
+fn tip_refs(prefix: &Prefix, tips: &Carried) -> Vec<TipRef> {
+    let carried = |of: CarriedRef, commit: CommitId| TipRef {
+        name: prefix.carried(of),
+        commit,
+        kind: TipKind::Carried(of),
+    };
+    let mut out = Vec::from([carried(CarriedRef::Root, tips.root)]);
+    out.extend(
+        tips.rows
+            .iter()
+            .map(|(row, commit)| carried(CarriedRef::Row(*row), *commit)),
+    );
+    out.extend(tips.collisions.iter().map(|(tree, loser)| TipRef {
+        name: prefix.collision(*tree, *loser),
+        commit: *loser,
+        kind: TipKind::Collision(*tree),
+    }));
+    out.extend(tips.verify.map(|v| carried(CarriedRef::Verify, v)));
+    out.extend(tips.evidence.map(|e| carried(CarriedRef::Evidence, e)));
+    out
+}
+
+/// The value `tips` gives `tip`'s ref; none when they lack it.
+fn value_of(tips: &Carried, tip: &TipRef) -> Option<CommitId> {
+    match tip.kind {
+        TipKind::Carried(CarriedRef::Root) => Some(tips.root),
+        TipKind::Carried(CarriedRef::Row(row)) => tips
+            .rows
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, commit)| *commit),
+        TipKind::Carried(CarriedRef::Verify) => tips.verify,
+        TipKind::Carried(CarriedRef::Evidence) => tips.evidence,
+        TipKind::Collision(tree) => tips
+            .collisions
+            .iter()
+            .find(|(t, loser)| *t == tree && *loser == tip.commit)
+            .map(|(_, loser)| *loser),
+    }
+}
+
+#[cfg(test)]
+mod tests;

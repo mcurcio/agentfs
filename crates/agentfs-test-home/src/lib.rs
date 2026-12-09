@@ -8,21 +8,66 @@
 //! depends on no agentfs crate, so the model, the conformance replay and the
 //! engines' tests may all use it.
 //!
-//! The interface is frozen by slice S1a; slice S1b writes the bodies and may
-//! add helpers its tests need.
-#![allow(
-    unused_variables,
-    dead_code,
-    reason = "slice S1a froze the interface; slice S1b writes the bodies"
-)]
+//! Every `git` it runs has no system or global configuration
+//! (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`), so the home acts
+//! the same on every machine.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+
+/// The bare repository's name under the home's directory, and the path an
+/// [`HttpHome`] serves it at.
+const REPO: &str = "home.git";
+
+/// `O_NONBLOCK` on Linux: a FIFO opened for writing with it fails at once
+/// when no one reads it, instead of blocking.
+const O_NONBLOCK: i32 = 0o4000;
+
+/// `git` with no system or global configuration, in `dir`, with a fixed
+/// author and committer.
+pub fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "test-home")
+        .env("GIT_AUTHOR_EMAIL", "test-home@localhost")
+        .env("GIT_COMMITTER_NAME", "test-home")
+        .env("GIT_COMMITTER_EMAIL", "test-home@localhost")
+        .env_remove("GIT_DIR")
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// `git args` run in `dir`: its standard output, trimmed.
+///
+/// # Errors
+///
+/// `git` could not be started, or failed (its standard error).
+pub fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
+    let out = git_command(dir).args(args).output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
 
 /// A bare repository in a temporary directory, removed on drop.
 pub struct TestHome {
     dir: tempfile::TempDir,
+    repo: PathBuf,
 }
 
 impl TestHome {
@@ -33,7 +78,20 @@ impl TestHome {
     ///
     /// The directory or `git init` failed.
     pub fn new() -> io::Result<Self> {
-        todo!("slice S1b")
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join(REPO);
+        git(dir.path(), &["init", "--quiet", "--bare", REPO])?;
+        for (key, value) in [
+            ("core.logAllRefUpdates", "always"),
+            // No maintenance after a push: each test sees only what it did.
+            ("receive.autogc", "false"),
+            ("gc.auto", "0"),
+            // An HTTP front's pushes: `git http-backend` serves receive-pack.
+            ("http.receivepack", "true"),
+        ] {
+            git(&repo, &["config", key, value])?;
+        }
+        Ok(Self { dir, repo })
     }
 
     /// A home whose receive-pack does not advertise `atomic`
@@ -43,17 +101,19 @@ impl TestHome {
     ///
     /// As [`TestHome::new`].
     pub fn without_atomic() -> io::Result<Self> {
-        todo!("slice S1b")
+        let home = Self::new()?;
+        git(&home.repo, &["config", "receive.advertiseAtomic", "false"])?;
+        Ok(home)
     }
 
     /// The bare repository.
     pub fn path(&self) -> &Path {
-        todo!("slice S1b")
+        &self.repo
     }
 
     /// `file://` and the path.
     pub fn url(&self) -> String {
-        todo!("slice S1b")
+        format!("file://{}", self.repo.display())
     }
 
     /// Every ref and its commit's hex, as `git for-each-ref` lists them.
@@ -62,7 +122,15 @@ impl TestHome {
     ///
     /// `git` failed.
     pub fn refs(&self) -> io::Result<BTreeMap<String, String>> {
-        todo!("slice S1b")
+        let out = git(
+            &self.repo,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )?;
+        Ok(out
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, hex)| (name.to_owned(), hex.to_owned()))
+            .collect())
     }
 
     /// An operator's `git update-ref name to`, past every hook.
@@ -71,7 +139,7 @@ impl TestHome {
     ///
     /// `git` failed.
     pub fn operator_write(&self, name: &str, to: &str) -> io::Result<()> {
-        todo!("slice S1b")
+        git(&self.repo, &["update-ref", name, to]).map(drop)
     }
 
     /// `<name>.lock` left as a killed receive-pack leaves it.
@@ -80,7 +148,11 @@ impl TestHome {
     ///
     /// The file could not be written.
     pub fn plant_ref_lock(&self, name: &str) -> io::Result<()> {
-        todo!("slice S1b")
+        let lock = self.repo.join(format!("{name}.lock"));
+        if let Some(parent) = lock.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(lock, b"")
     }
 
     /// The next push waits in `pre-receive`, its objects in quarantine,
@@ -90,18 +162,69 @@ impl TestHome {
     ///
     /// The hook or its FIFOs could not be made.
     pub fn pause_in_pre_receive(&self) -> io::Result<Pause> {
-        todo!("slice S1b")
+        let dir = tempfile::tempdir()?;
+        let arrived = dir.path().join("arrived");
+        let release = dir.path().join("release");
+        for fifo in [&arrived, &release] {
+            let status = Command::new("mkfifo").arg(fifo).status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!("mkfifo {}", fifo.display())));
+            }
+        }
+        self.hook(&format!(
+            "rm -f \"$0\"\ncat >/dev/null\necho arrived > {}\nread line < {}\nexit 0\n",
+            quoted(&arrived),
+            quoted(&release)
+        ))?;
+        Ok(Pause {
+            _dir: dir,
+            arrived,
+            release,
+            hook: self.repo.join("hooks/pre-receive"),
+            released: false,
+        })
     }
 
     /// The next push's client is killed once its pack is sent, and its
     /// receive-pack left to finish: a reply lost after the server applied
-    /// the update.
+    /// the update. The client is the nearest ancestor of the hook that is
+    /// `git push` (a push to a `file://` home).
     ///
     /// # Errors
     ///
     /// The hook could not be made.
     pub fn kill_client_keep_server(&self) -> io::Result<()> {
-        todo!("slice S1b")
+        self.hook(
+            "rm -f \"$0\"\ncat >/dev/null\npid=$PPID\n\
+             while [ \"$pid\" -gt 1 ]; do\n\
+             \x20 if [ \"$(tr '\\000' '\\n' < /proc/$pid/cmdline | sed -n 2p)\" = push ]; then\n\
+             \x20   kill -9 \"$pid\"\n\
+             \x20   while [ -e /proc/$pid ] && \
+             [ \"$(sed 's/.*) //' /proc/$pid/stat | cut -c1)\" != Z ]; do sleep 0.01; done\n\
+             \x20   exit 0\n\
+             \x20 fi\n\
+             \x20 pid=$(sed 's/.*) //' /proc/$pid/stat | cut -d' ' -f2)\n\
+             done\n\
+             echo 'no git push above this hook' >&2\nexit 1\n",
+        )
+    }
+
+    /// A `pre-receive` hook of `body` (POSIX shell), replacing any.
+    ///
+    /// # Errors
+    ///
+    /// The hook could not be written.
+    pub fn pre_receive(&self, body: &str) -> io::Result<()> {
+        self.hook(body)
+    }
+
+    fn hook(&self, body: &str) -> io::Result<()> {
+        let path = self.repo.join("hooks/pre-receive");
+        std::fs::create_dir_all(self.repo.join("hooks"))?;
+        let tmp = self.repo.join("hooks/pre-receive.tmp");
+        std::fs::write(&tmp, format!("#!/bin/sh\n{body}"))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(tmp, path)
     }
 
     /// An HTTP front over this home through `git http-backend`, on a
@@ -111,13 +234,30 @@ impl TestHome {
     ///
     /// The listener could not be bound.
     pub fn http(&self, login: Option<(&str, &str)>) -> io::Result<HttpHome> {
-        todo!("slice S1b")
+        let login = login.map(|(user, password)| Login {
+            user: user.to_owned(),
+            header: format!("Basic {}", base64(format!("{user}:{password}").as_bytes())),
+        });
+        HttpHome::serve(Serve::Backend {
+            root: self.dir.path().to_path_buf(),
+            login,
+        })
     }
+}
+
+/// `path` single-quoted for the shell.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 /// A push held in `pre-receive`.
 pub struct Pause {
-    dir: tempfile::TempDir,
+    /// Holds the FIFOs.
+    _dir: tempfile::TempDir,
+    arrived: PathBuf,
+    release: PathBuf,
+    hook: PathBuf,
+    released: bool,
 }
 
 impl Pause {
@@ -127,7 +267,9 @@ impl Pause {
     ///
     /// The FIFO could not be read.
     pub fn arrived(&self) -> io::Result<()> {
-        todo!("slice S1b")
+        let mut text = String::new();
+        std::fs::File::open(&self.arrived)?.read_to_string(&mut text)?;
+        Ok(())
     }
 
     /// Lets the paused push go on.
@@ -135,14 +277,64 @@ impl Pause {
     /// # Errors
     ///
     /// The FIFO could not be written.
-    pub fn release(self) -> io::Result<()> {
-        todo!("slice S1b")
+    pub fn release(mut self) -> io::Result<()> {
+        self.released = true;
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.release)?;
+        fifo.write_all(b"go\n")
     }
+}
+
+impl Drop for Pause {
+    /// A pause never released (a failed test) lets its push go, when it
+    /// waits, so no test hangs on it; a hook never run is removed.
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.hook);
+        if let Ok(mut fifo) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&self.release)
+        {
+            let _ = fifo.write_all(b"go\n");
+        }
+    }
+}
+
+/// The login an [`HttpHome`] requires.
+#[derive(Clone)]
+struct Login {
+    user: String,
+    /// The `Authorization` header's value it accepts.
+    header: String,
+}
+
+/// What a front does with each request.
+#[derive(Clone)]
+enum Serve {
+    /// `git http-backend` over the repositories under `root`.
+    Backend { root: PathBuf, login: Option<Login> },
+    /// A redirect to the same path under `to`.
+    Redirect { to: String },
+}
+
+/// What a front saw.
+#[derive(Default)]
+struct Seen {
+    logins: Vec<String>,
+    requests: usize,
 }
 
 /// An HTTP front over a [`TestHome`], or a redirect to one.
 pub struct HttpHome {
     url: String,
+    seen: Arc<Mutex<Seen>>,
+    stopping: Arc<AtomicBool>,
+    port: u16,
+    accept: Option<JoinHandle<()>>,
 }
 
 impl HttpHome {
@@ -153,7 +345,10 @@ impl HttpHome {
     ///
     /// The listener could not be bound.
     pub fn redirecting_to(to: &HttpHome) -> io::Result<HttpHome> {
-        todo!("slice S1b")
+        let base = to.url.strip_suffix(&format!("/{REPO}")).unwrap_or(&to.url);
+        Self::serve(Serve::Redirect {
+            to: base.to_owned(),
+        })
     }
 
     /// `http://127.0.0.1:<port>/home.git`.
@@ -163,6 +358,316 @@ impl HttpHome {
 
     /// Every `Authorization` header this front was sent, in order.
     pub fn logins_seen(&self) -> Vec<String> {
-        todo!("slice S1b")
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .logins
+            .clone()
+    }
+
+    /// How many requests this front was sent.
+    pub fn requests_seen(&self) -> usize {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .requests
+    }
+
+    fn serve(serve: Serve) -> io::Result<HttpHome> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let seen = Arc::clone(&seen);
+            let stopping = Arc::clone(&stopping);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let serve = serve.clone();
+                    let seen = Arc::clone(&seen);
+                    std::thread::spawn(move || {
+                        let _ = answer(stream, &serve, &seen);
+                    });
+                }
+            })
+        };
+        Ok(HttpHome {
+            url: format!("http://127.0.0.1:{port}/{REPO}"),
+            seen,
+            stopping,
+            port,
+            accept: Some(accept),
+        })
+    }
+}
+
+impl Drop for HttpHome {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        // Wakes the accepting thread, which then sees the stop.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+    }
+}
+
+/// One request read: its method, target, headers (names lowercased) and
+/// body (de-chunked).
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// One connection's one request answered; the connection is closed after.
+fn answer(stream: TcpStream, serve: &Serve, seen: &Mutex<Seen>) -> io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut out = stream;
+    let Some(request) = read_request(&mut reader, &mut out)? else {
+        return Ok(());
+    };
+    {
+        let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.requests += 1;
+        if let Some(auth) = request.header("authorization") {
+            seen.logins.push(auth.to_owned());
+        }
+    }
+    match serve {
+        Serve::Redirect { to } => {
+            let location = format!("{to}{}", request.target);
+            write!(
+                out,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            )?;
+        }
+        Serve::Backend { root, login } => {
+            if let Some(login) = login
+                && request.header("authorization") != Some(login.header.as_str())
+            {
+                write!(
+                    out,
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"home\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+            } else {
+                let user = login.as_ref().map_or("anonymous", |l| l.user.as_str());
+                backend(&request, root, user, &mut out)?;
+            }
+        }
+    }
+    out.flush()?;
+    out.shutdown(Shutdown::Both)
+}
+
+/// The request on `reader`, or none at end of input. A `100-continue` is
+/// answered on `out` before the body is read.
+fn read_request(
+    reader: &mut BufReader<TcpStream>,
+    out: &mut TcpStream,
+) -> io::Result<Option<Request>> {
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    let mut headers = Vec::new();
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 {
+            break;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    let mut request = Request {
+        method,
+        target,
+        headers,
+        body: Vec::new(),
+    };
+    if request
+        .header("expect")
+        .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
+    {
+        out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+    if request
+        .header("transfer-encoding")
+        .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
+    {
+        request.body = chunked(reader)?;
+    } else if let Some(len) = request
+        .header("content-length")
+        .and_then(|l| l.parse::<usize>().ok())
+    {
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body)?;
+        request.body = body;
+    }
+    Ok(Some(request))
+}
+
+/// A chunked body, de-chunked.
+fn chunked(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut size = String::new();
+        reader.read_line(&mut size)?;
+        let size = size.trim().split(';').next().unwrap_or_default();
+        let size = usize::from_str_radix(size, 16)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if size == 0 {
+            // The trailers, up to the blank line.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 || trailer.trim().is_empty() {
+                    return Ok(body);
+                }
+            }
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut crlf = [0; 2];
+        reader.read_exact(&mut crlf)?;
+    }
+}
+
+/// `request` run through `git http-backend` as a CGI over the repositories
+/// under `root`, as `user`, its answer written to `out`.
+fn backend(request: &Request, root: &Path, user: &str, out: &mut TcpStream) -> io::Result<()> {
+    let (path, query) = request
+        .target
+        .split_once('?')
+        .unwrap_or((request.target.as_str(), ""));
+    let mut cmd = git_command(root);
+    cmd.arg("http-backend")
+        .env("GIT_PROJECT_ROOT", root)
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("REQUEST_METHOD", &request.method)
+        .env("PATH_INFO", path)
+        .env("QUERY_STRING", query)
+        .env("REMOTE_USER", user)
+        .env("REMOTE_ADDR", "127.0.0.1")
+        .env("CONTENT_LENGTH", request.body.len().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(kind) = request.header("content-type") {
+        cmd.env("CONTENT_TYPE", kind);
+    }
+    if let Some(encoding) = request.header("content-encoding") {
+        cmd.env("HTTP_CONTENT_ENCODING", encoding);
+    }
+    if let Some(protocol) = request.header("git-protocol") {
+        cmd.env("GIT_PROTOCOL", protocol);
+    }
+    let mut child = cmd.spawn()?;
+    let body = request.body.clone();
+    let mut stdin = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let Some(stdin) = stdin.as_mut() {
+            let _ = stdin.write_all(&body);
+        }
+    });
+    let output = child.wait_with_output()?;
+    let _ = writer.join();
+    let cgi = output.stdout;
+    let split = cgi
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| (at, 4))
+        .or_else(|| cgi.windows(2).position(|w| w == b"\n\n").map(|at| (at, 2)));
+    let (head, body) = match split {
+        Some((at, len)) => (&cgi[..at], &cgi[at + len..]),
+        None => (&cgi[..0], &cgi[..]),
+    };
+    let head = String::from_utf8_lossy(head);
+    let mut status = "200 OK".to_owned();
+    let mut headers = String::new();
+    for line in head.lines() {
+        if let Some(value) = line.strip_prefix("Status:") {
+            status = value.trim().to_owned();
+        } else if !line.is_empty() {
+            headers.push_str(line);
+            headers.push_str("\r\n");
+        }
+    }
+    write!(
+        out,
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    out.write_all(body)
+}
+
+/// Standard base64 of `bytes`, padded.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_is_the_standard_padded_alphabet() {
+        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64(b"a"), "YQ==");
+        assert_eq!(base64(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn a_home_advertises_atomic_unless_made_without() {
+        let home = TestHome::new().unwrap();
+        let without = TestHome::without_atomic().unwrap();
+        let advertised = |home: &TestHome| {
+            git(home.path(), &["config", "--get", "receive.advertiseAtomic"]).ok()
+        };
+        assert_eq!(advertised(&home), None);
+        assert_eq!(advertised(&without).as_deref(), Some("false"));
+        assert!(home.url().starts_with("file:///"));
+        assert!(home.refs().unwrap().is_empty());
     }
 }
