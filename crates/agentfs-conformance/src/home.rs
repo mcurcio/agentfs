@@ -1,5 +1,5 @@
 //! The model's home traces replayed on the real service
-//! (docs/target-architecture/future/remote-backed-rework.md, "Verification"):
+//! (crates/agentfs-model/VERIFYING.md, "The home traces replayed on the service"):
 //! the home protocol's world (`agentfs_model::home`) runs a seed and records
 //! each action; [`HomeReplay`] makes the same actions on real hosts of a
 //! cache (`agentfs_service::HomeHost`, one cache root per node) against a

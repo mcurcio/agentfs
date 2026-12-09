@@ -32,9 +32,9 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs-patches` | library | The Patches domain, pure over the contract's values and `no_std` outside its tests: the queue's order at mount (gaps, barriers, duplicates, skips, holds final per tip), each patch taken as a keyed fork at its parent, and the row's next value; how the queue stands after a run (`counts`) |
 | `agentfs-replication` | library | The Replication domain, pure over its ports and `no_std` outside its tests: one mirror of a volume's carried refs on one remote: when an attempt is due, what it sends under the volume's prefix and as its published branch, and how it judges what the remote holds |
 | `agentfs-transport` | library | Git remotes through the `git` program, as Replication's `Remote` and `LineObjects` ports, and what both engines' remotes share: each remote's rules, credential and known_hosts files, proxies, URL redaction and the push stop. It links no libgit2, russh or tokio; the recording engine's libgit2 and SSH transports are `agentfs-core`'s own (`remote`) ([library](library/transport.md)) |
-| `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18). Depends on `agentfs-engine` and `agentfs-model`; nothing depends on it |
+| `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18), and the home model's traces against real hosts of a cache (`crates/agentfs-model/VERIFYING.md`). Depends on `agentfs-engine` and `agentfs-model`, and for the home replay on `agentfs-service`, `agentfs-replication`, `agentfs-transport` and `agentfs-test-home`; nothing depends on it |
 | `agentfs-test-metrics` | library, tests only | The one in-memory reader of OpenTelemetry metrics the engines' tests share: a meter over the SDK's in-memory exporter, and the point of a metric by name and exact attributes. Depends on no other agentfs crate |
-| `agentfs-test-home` | library, tests only | A home on real git for the lease's and the transport's tests: a bare repository with or without `atomic`, a push paused in `pre-receive`, a client killed mid-push, a planted ref lock, an HTTP front that redirects and logs logins. Depends on no other agentfs crate |
+| `agentfs-test-home` | library, tests only | A home on real git for the lease's, the transport's and the home replay's tests: a bare repository with or without `atomic`, a push paused in `pre-receive`, a client killed mid-push, a planted ref lock, an HTTP front that redirects and logs logins, and a front that holds each push and its reply (`HeldFront`). Depends on no other agentfs crate |
 | `agentfs-repo` | library, tests only | Checks over the whole repository, as its tests: the documentation against the code, the workflows and CI scripts, the sources' repository-wide rules, the crates and their ranks. Its library is what the documentation tests share: a reader of the markdown in `docs/` and of the workspace as `cargo metadata` describes it. Its library depends on no other agentfs crate |
 
 Which crate may depend on which is set by the ranks below, and a test
@@ -542,7 +542,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 
 | Module | Role |
 |---|---|
-| `lib.rs` | Crate root: `TestHome`, `Pause` and `HttpHome`, a home on real git the lease's tests drive |
+| `lib.rs` | Crate root: `TestHome`, `Pause` and `HttpHome`, a home on real git the lease's tests drive, and `HeldFront`, an HTTP front that holds each receive-pack request unsent until `HeldPush::apply`, its answer until `deliver`, and closes the client's connection at `lose` (the home replay's network) |
 | `ssh.rs` | `SshHome`: an in-process SSH server over a `TestHome` that runs the real git and logs each key offered, a stalling server, and `SshClient`, a key made with `ssh-keygen`, with or without a passphrase |
 | `tls.rs` | `HttpsHome`: the HTTP front behind TLS, its certificate from a fresh private CA whose file a test hands to `agentfsCAInfo` |
 

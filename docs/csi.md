@@ -865,8 +865,13 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   home, NodeUnpublish `ABORTED` then OK, the line released, nothing of the
   claim left on the node and its cache kept, settled); Rule L on real
   git (`agentfs-replication`'s `lease` tests and `agentfs-transport`'s home
-  tests, on `agentfs-test-home`); and the home protocol's model
-  (`agentfs-model`'s `home`).
+  tests, on `agentfs-test-home`); the home protocol's model
+  (`agentfs-model`'s `home`); and the model's traces replayed on real
+  hosts of a cache against a real home, each push held at a front so a
+  lost reply is a real one, the real side agreeing with the model after
+  every step (`agentfs-conformance`'s `home`: every regression seed and
+  the model's scenarios; `crates/agentfs-model/VERIFYING.md`, "The home
+  traces replayed on the service").
 - **Hermes** (`ci/e2e-hermes-kind.sh csi`, the hermes workflow): upstream
   Hermes on a claim of the driver with a `hermes` profile, its remote logged as
   mirrored and its patch source built, and a pod restart onto a new host that reads what

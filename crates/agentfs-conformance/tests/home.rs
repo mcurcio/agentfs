@@ -1,6 +1,6 @@
 //! The model's home traces replayed on the real service
-//! (`agentfs_conformance::home`; docs/target-architecture/future/remote-backed-rework.md,
-//! "Verification"): every regression seed of the model's random runs, and the
+//! (`agentfs_conformance::home`; crates/agentfs-model/VERIFYING.md, "The home
+//! traces replayed on the service"): every regression seed of the model's random runs, and the
 //! model's scenarios as traces, made on real hosts against a real home, the
 //! real system agreeing with the model after every step.
 //!
