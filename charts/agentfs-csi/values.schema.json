@@ -498,6 +498,10 @@
             }
           }
         },
+        "producerMaxBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
         "networkPolicy": {
           "type": "object",
           "additionalProperties": false,
