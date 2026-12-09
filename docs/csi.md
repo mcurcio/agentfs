@@ -79,7 +79,8 @@ beside its own csi-provisioner in `--node-deployment` mode:
 
 - **csi-provisioner** provisions the claims whose pods the scheduler put on its
   node (`WaitForFirstConsumer`), and deletes the PVs of its node's volumes. It
-  is the only container with an API token.
+  and `agentfs-csi` hold the node plugin's API token; `agentfs-csi` uses it to
+  list and watch PVs (its eviction watch of settled caches).
 - **CreateVolume** runs `agentfs init` for the claim's volume under this
   node's base path, and answers this node's topology
   (`topology.agentfs.mcurcio.github.io/node`): the PV's node affinity keeps
@@ -548,9 +549,12 @@ needs only `create`. The server's own account has Role
 install Secret, used only by its `setup` init container.
 
 The node plugin pod sets `automountServiceAccountToken: false` and mounts a
-projected token only into csi-provisioner, and into `agentfs-csi` when
-`homeServer` is set; the controller pod does the same for csi-attacher.
-Otherwise no `agentfs-csi` container holds a token. The
+projected token only into csi-provisioner and `agentfs-csi`, whose eviction
+watch lists and watches this driver's PVs and evicts a node's settled cache of
+a remote-backed volume once no PV names it. That gives `agentfs-csi` nothing
+it could not already reach: its mount of the kubelet's directory holds
+csi-provisioner's projected token. The controller pod mounts a token
+only into csi-attacher; its `agentfs-csi` holds none. The
 attacher's account is not the node plugin's: it patches PVs of every node,
 which the admission policy below refuses the node plugin's account. RBAC
 lets it patch PVs of any driver but never create or delete one; the
@@ -729,8 +733,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   against the chart in the helm workflow): the controller Ready, each of
   its pods' livenessprobe answering and its disruption budget, the
   CSIDriver requiring attachment, the RBAC inventory with `kubectl
-  auth can-i` (the node plugin's and the attacher's accounts) and no token in
-  either `agentfs-csi` container, the writer's volume attached to its node, the node's topology
+  auth can-i` (the node plugin's and the attacher's accounts), the node
+  plugin's `agentfs-csi` holding its token and the controller's none, the writer's volume attached to its node, the node's topology
   label and the PV's node affinity, the class and provisioner admission
   policies, a restricted writer whose `/data` is a view (source
   `agentfs:<volume>`) of its volume's one host, its files in the history with

@@ -32,10 +32,10 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: agentfs-csi-node
-      # The token (the `api-token` volume) is mounted into csi-provisioner,
-      # and into agentfs-csi only when it reaches the chart's git server
-      # (homeServer), to create each volume's login Secret: create only,
-      # `agentfs-home-*` only (home-admission.yaml).
+      # The token (the `api-token` volume) is mounted into csi-provisioner
+      # and agentfs-csi: its eviction watch lists and watches PVs, and with
+      # the chart's git server (homeServer) it creates each volume's login
+      # Secret: create only, `agentfs-home-*` only (home-admission.yaml).
       automountServiceAccountToken: false
       {{- with .Values.node.priorityClassName }}
       priorityClassName: {{ . }}
@@ -112,9 +112,9 @@ spec:
             - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
             - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
             {{- if $homeServer }}
             - { name: server-ca, mountPath: /etc/agentfs-csi/server-ca, readOnly: true }
-            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
             {{- end }}
         - name: csi-provisioner
           {{- include "agentfs-csi.sidecarImage" .Values.sidecars.provisioner | nindent 10 }}

@@ -99,7 +99,7 @@ securityContext:
   readOnlyRootFilesystem: true
 {{- end }}
 
-{{/* The token of csi-provisioner (never mounted into agentfs-csi). */}}
+{{/* A pod's projected API token, mounted only into the containers that call the API server. */}}
 {{- define "agentfs-csi.apiTokenVolume" -}}
 - name: api-token
   projected:

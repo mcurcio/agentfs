@@ -7,8 +7,10 @@
 #   (b) the driver registers on the node with its topology (its node's
 #       key and the plugin's);
 #   (c) the RBAC inventory holds (`kubectl auth can-i`: the node plugin's
-#       account is csi-provisioner's, csi-attacher's is the controller's,
-#       and neither token reaches an agentfs-csi container), the class admission policy refuses a class with reclaim
+#       account is csi-provisioner's and the node plugin's eviction
+#       watch's, which holds its token and lists and watches PVs;
+#       csi-attacher's is the controller's, and its token never reaches
+#       the controller's agentfs-csi), the class admission policy refuses a class with reclaim
 #       policy Retain, and the provisioner policy refuses that account
 #       another driver's PV, this driver's without a token naming the
 #       PV's node, and, with a token bound to the node plugin's pod, a PV
@@ -344,6 +346,8 @@ for check in "get secrets" "list secrets" "create pods" "get pods" "patch volume
 done
 assert_eq yes "$(can_i agentfs-csi-node create persistentvolumes)" "csi-provisioner (the node plugin's account) creates PVs"
 assert_eq yes "$(can_i agentfs-csi-node list nodes)" "and reads the nodes' topology"
+assert_eq yes "$(can_i agentfs-csi-node list persistentvolumes)" "the eviction watch lists PVs"
+assert_eq yes "$(can_i agentfs-csi-node watch persistentvolumes)" "and watches them"
 assert_eq yes "$(can_i agentfs-csi-node list volumeattachments.storage.k8s.io)" \
   "and reads VolumeAttachments, to delete no attached volume"
 for check in "get secrets" "create pods" "get pods" "delete persistentvolumes" "create persistentvolumes" "update persistentvolumeclaims"; do
@@ -358,9 +362,9 @@ kd exec deployment/agentfs-csi-controller -c agentfs-csi -- \
   test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
   fail "the controller's agentfs-csi container holds an API token"
 pass "the controller's agentfs-csi container holds no API token"
-in_plugin test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
-  fail "the agentfs-csi container holds an API token"
-pass "the agentfs-csi container holds no API token"
+in_plugin test -s /var/run/secrets/kubernetes.io/serviceaccount/token ||
+  fail "the node plugin's agentfs-csi holds no API token: its eviction watch cannot list PVs"
+pass "the node plugin's agentfs-csi holds its token, for the eviction watch"
 denied=
 deadline=$((SECONDS + 90))
 while [ $SECONDS -lt $deadline ]; do

@@ -28,8 +28,8 @@ spec:
         app.kubernetes.io/name: agentfs-csi-node
     spec:
       serviceAccountName: agentfs-csi-node
-      # Only csi-provisioner talks to the API server: the token is mounted
-      # into it alone (the `api-token` volume), never into agentfs-csi.
+      # The token (the `api-token` volume) is mounted into csi-provisioner
+      # and agentfs-csi (its eviction watch of PVs), never into the others.
       automountServiceAccountToken: false
       priorityClassName: system-node-critical
       # A stopping plugin closes each host's standard input: the hosts
@@ -89,6 +89,9 @@ spec:
             - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
             - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
+            # Its eviction watch lists and watches PVs: a node's settled
+            # cache of a remote-backed volume is evicted once no PV names it.
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
         - name: csi-provisioner
           image: registry.k8s.io/sig-storage/csi-provisioner
           args:
@@ -156,7 +159,7 @@ spec:
           configMap: { name: agentfs-csi-profiles }
         - name: credentials
           secret: { secretName: agentfs-csi-credentials, defaultMode: 0400 }
-        # The token of csi-provisioner (never mounted into agentfs-csi).
+        # The token of csi-provisioner and agentfs-csi.
         - name: api-token
           projected:
             sources:
