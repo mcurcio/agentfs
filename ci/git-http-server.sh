@@ -2,7 +2,8 @@
 # Starts a git smart-HTTP server for the end-to-end tests: nginx in front of
 # `git http-backend` (through fcgiwrap), with HTTP basic auth, on
 #   http://localhost:8080/git/<repo>.git
-#   https://localhost:8443/git/<repo>.git  (certificate for "localhost" only)
+#   https://localhost:8443/git/<repo>.git  (certificate for "localhost" and
+#     the in-cluster name below, never an address)
 #   https://localhost:8444/              (self-signed, untrusted: refuses all)
 #
 # Usage: ci/git-http-server.sh start <dir> [--trust-ca]
@@ -19,9 +20,13 @@
 # --trust-ca installs the throwaway CA into the system trust store (sudo),
 # which is where libgit2's OpenSSL backend looks.
 #
-# GIT_SERVER_EXTRA_LISTEN=<ip> also serves plain http on <ip>:8080, for
-# clients that cannot reach the runner's loopback (pods in a kind cluster
-# reach the kind network's gateway). 127.0.0.1 is always served.
+# GIT_SERVER_EXTRA_LISTEN=<ip> also serves http on <ip>:8080 and https on
+# <ip>:8443, for clients that cannot reach the runner's loopback (pods in a
+# kind cluster reach the kind network's gateway). The certificate is also
+# valid for git-server.agentfs-csi.svc.cluster.local, the Service
+# ci/k8s-csi/driver/git-server.yaml gives the server in the cluster: a home
+# takes a login over https:// only (docs/remotes.md). The CA is
+# $GIT_SERVER_DIR/tls/ca.crt. 127.0.0.1 is always served.
 #
 # GIT_SERVER_LFS=1 adds Git LFS routes for ci/lfs-server.sh:
 #   http://localhost:8080/git/<repo>.git/info/lfs/...   the derived endpoint,
@@ -58,13 +63,15 @@ esac
 mkdir -p "$dir"/{repos,tmp,logs,tls}
 : >"$dir/htpasswd"
 
-# A throwaway CA and a server certificate valid for "localhost" only, so a
-# request to 127.0.0.1 fails verification.
+# A throwaway CA and a server certificate valid for "localhost" and the
+# in-cluster name, never an address, so a request to 127.0.0.1 fails
+# verification.
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=agentfs CI CA" \
   -keyout "$dir/tls/ca.key" -out "$dir/tls/ca.crt" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
   -keyout "$dir/tls/server.key" -out "$dir/tls/server.csr" 2>/dev/null
-printf 'subjectAltName=DNS:localhost\n' >"$dir/tls/san.ext"
+printf 'subjectAltName=DNS:localhost,DNS:git-server.agentfs-csi.svc.cluster.local\n' \
+  >"$dir/tls/san.ext"
 openssl x509 -req -in "$dir/tls/server.csr" -CA "$dir/tls/ca.crt" \
   -CAkey "$dir/tls/ca.key" -CAcreateserial -days 2 -extfile "$dir/tls/san.ext" \
   -out "$dir/tls/server.crt" 2>/dev/null
@@ -82,7 +89,8 @@ fi
 
 extra_listen=""
 if [ -n "${GIT_SERVER_EXTRA_LISTEN:-}" ]; then
-  extra_listen="listen ${GIT_SERVER_EXTRA_LISTEN}:8080;"
+  extra_listen="listen ${GIT_SERVER_EXTRA_LISTEN}:8080;
+    listen ${GIT_SERVER_EXTRA_LISTEN}:8443 ssl;"
 fi
 
 # Every request, timed (for ordering, per-host credential and concurrency

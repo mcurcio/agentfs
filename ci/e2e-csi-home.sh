@@ -107,7 +107,7 @@ diagnose) diagnose; exit 0 ;;
 *) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
 esac
 
-: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}"
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
 REMOTE=$GIT_SERVER_REPOS/history.git
 W=$(mktemp -d "${RUNNER_TEMP:-/tmp}/e2e-home.XXXXXX")
 
@@ -163,6 +163,9 @@ ports:
   - name: http
     port: 8080
     protocol: TCP
+  - name: https
+    port: 8443
+    protocol: TCP
 endpoints:
   - addresses: ["$GW"]
 EOF
@@ -182,10 +185,12 @@ kubectl apply -f ci/k8s-csi/driver/git-server.yaml
 home_endpoints
 cat >"$W/cihome.config" <<'EOF'
 # CI: the home of every volume of the agentfs-home-ci class, the runner's
-# git server (git's receive-pack advertises atomic).
+# git server (git's receive-pack advertises atomic), over https: a home
+# never sends a login over http:// (docs/remotes.md).
 [remote "origin"]
-	url = http://git-server.agentfs-csi.svc.cluster.local:8080/git/history.git
+	url = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
 	agentfsCredentials = /etc/agentfs-csi/credentials/ci-origin
+	agentfsCAInfo = /etc/agentfs-csi/credentials/ci-origin-ca
 EOF
 cat >"$W/values.yaml" <<'EOF'
 image:
@@ -207,6 +212,7 @@ storageClasses:
 EOF
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
+  --set-file credentials.stringData.ci-origin-ca="$GIT_SERVER_DIR/tls/ca.crt" \
   --set-file profiles.cihome.config="$W/cihome.config" \
   --set-file profiles.cihome.attributes=ci/k8s-csi/forks/driver/profiles/cifork.attributes \
   --wait --timeout 5m
