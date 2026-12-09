@@ -100,7 +100,12 @@ plugin_on() { # node
     --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
     sed -n 1p
 }
-plugin_log() { kd logs "$(plugin_on "$1")" -c agentfs-csi 2>/dev/null; }
+# The node plugin's log, read from the node's container runtime: `kubectl
+# logs` goes through the kubelet, and A's is stopped through (a)-(c).
+plugin_log() { # node
+  docker exec "$1" sh -c 'crictl logs "$(crictl ps -q --name "^agentfs-csi\$" \
+    --label "io.kubernetes.pod.name=$1" | sed -n 1p)"' sh "$(plugin_on "$1")" 2>&1
+}
 plugin_ready() { kd wait --for=condition=Ready "pod/$(plugin_on "$1")" --timeout=5s; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }
 # git on the home, the runner's server.

@@ -3280,3 +3280,24 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   - S3 is split: S3a, the host in the service, additive and green alone (the built protocol stays live); S3b, the
     cutover of the CLI, the plugin, the scripts and the alerts, and the deletion. A split at the protocol (CLI with
     S3a, plugin with S3b) was not taken: the CLI's new host breaks the plugin unless both paths are kept.
+
+## 2026-12-09, PR 54, S3b e2e (ci/e2e-csi-home.sh step b): Unpublish of a `Serving` cache with a stage pending stays `Serving`; §5 says `Leaving`
+
+- **The spec** (remote-backed-rework.md §5, the phase table): `Serving | Unpublish | Leaving`, with no condition; and
+  `LayingOut | unpublished ... while one is pending | Leaving`. `Phase::Leaving` carries `pending`.
+- **The code** (S2, `crates/agentfs-volume/src/phase.rs`, `serving()`: `(PhaseEvent::Unpublished, Some(_)) => stay(now,
+  vec![], Some(Answer::Aborted(None)))`; likewise for `LayingOut` with a pending, pinned by
+  `phase/tests.rs` `laying_out_after_take_leaves`, "A take or a stage pending holds the cache until it resolves"):
+  a stage or take pending at the Unpublish keeps the earlier phase and answers `Aborted(None)`; the kubelet's next
+  NodeUnpublish after the pending resolves moves it to `Leaving`. The code's reason: `leaving()` treats any
+  `pending` as its release (`Written(Landed p)` settles), so a stage pending carried into `Leaving` would settle
+  the cache on the stage's landing, with no release on the line.
+- **What it broke:** `ci/e2e-csi-home.sh` (b) cuts the home off right after the pod's writes, so the stage is
+  pending when the drain's Unpublish comes; it asserts `phase.json` is `leaving` while cut off and reads `serving`
+  (CI job 148234984717 on 600a78c, "A's cache is leaving: its line not released: expected 'leaving', got
+  'serving'"). Which phase is right is timing-dependent today (a stage that landed before the cut gives `leaving`).
+  I3/H4 hold either way: NodeUnpublish answers `Aborted` and the drain waits.
+- **Needs a decision:** either the §5 table gains "with no write pending" on both rows (the code's choice, and the
+  script asserts "serving with a pending, or leaving": the line not released), or the step changes so `Leaving`
+  can carry a pending stage and release after it lands (a change to S2's approved machine and its model). The
+  script is not changed until then. Stopped here.
