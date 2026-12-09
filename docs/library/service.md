@@ -260,44 +260,35 @@ same names; without them an `https://` or SSH remote is left out at boot.
 service's failpoints `service.integrate_attached` (after an integration's
 writer is attached or rebound), `service.integrate_applied` (after its
 Apply is recorded), `service.patch_integrated` (after a patch's
-integration returns, before its verdict is recorded) and
-`service.settle_history_stopped` (a remote-backed volume's settling stop
-reads no values, as when history stopped under it, so it ends unsettled).
+integration returns, before its verdict is recorded).
 
 **A remote-backed volume** ([remotes](../remotes.md#homes)).
 `init_on_home(state, spec, launcher, includes, home)` makes the volume as
-`init` does, then on its home (`Home::create`), answering `Created`; the
-caller removes `state`, because the home is the create's record.
-`home_spec(settings, home)` finds the home among the mirrored remotes.
-`Domains::start_from_home(state, launcher, settings, &HomeStart)` starts
-it: the node's cache inspected, Volume's `decide_start` asked, then the
-decision carried out. `ServeCache` stages the cache for the pod. `Settle {
-hold }` (a leaving) resumes the cache as it was left, staging nothing, its
-home's mirror pushing as `hold`; a cache whose release was recorded starts
-released. With no cache, the home is read and the line taken for the pod
-(`Home::take`, a lost lease read again, at most four times), `line` fetched
-into the home's own repository under `HomeStart::fetched`, then the cache
-laid out: the marker `<state>.laying-out` written (synced with its
-directory), the cache laid out at the line's root (the engine's
-`Cache::lay_out`, its objects copied from the fetch), staged anew for the
-pod, and its home's mirror started leased at the line fetched. The start
-waits, with no deadline, for that mirror's first attempt: `Held`, the
-marker is removed and the cache served; anything else removes the cache,
-never served, and answers `StartWaits` (`tree StageNotLanded`), and the next
-start finds `holder` still its own and lays out without taking it again. A
-start that finds the marker removes the cache first, since nothing was
-served on it. `HomeStart` holds the volume's name and id, the home, the
-`StartFor`, the settings files and rule files a laid-out cache installs,
-and the fetch directory. The home's mirror is a `HomeMirror` over the
-transport's `HomeRemote`; the other remotes stay mirrors.
-`stop_settled(grace)` is the stop: the home attempted on its schedule
-(`HomeMirror::settle`) until its last attempt released the line through the
-last point built, or, fenced, saved what the line lacks, with no deadline,
-failures and refusals alike; the other mirrors as at `stop_mirrors`. A fork
-not dropped refuses the stop (`ServiceError::ForksLive`) after a last push
-that does not release the line. It answers
-`Err(ServiceError::HomeNotSettled)` when it ended without the home
-settled, and the caller keeps the cache.
+`init` does, in the scratch state area `state`, then creates it on its home
+by Rule L (`HomeLease::create` over the transport's `GitProgram`): its tips
+and a `line` naming them, in one atomic push, each ref expected absent. A
+prefix whose line names the same volume id is adopted, so a retried create
+answers the same id; one of another id is `HomeCreate`. The caller removes
+`state`. `home_spec(settings, home)` finds the home among the mirrored
+remotes.
+
+`HomeHost` is the one host of a node's cache of the volume. `open(cache,
+lock, volume, settings, launcher, publish, notify)` takes the cache whose
+lock its caller holds, binds the home, and resumes from the cache's phase
+record when there is one. `publish(pod)` mints the pod's take grant from
+the `PublishCap` and steps the phase: the line taken, the cache laid out
+from the landed take, the domains staged, the patch queue run and the views
+opened, each in turn. `unpublish()` steps the stop: the views closed, the
+release written once every record is built and no fork is live, then the
+cache removed. Each answers at once with the cache's phase and its CSI
+answer (`PhaseAnswer`), and returns the caller's work (`HostWork`:
+`RunPatches`, `OpenViews`, `CloseViews`). The home's reads and writes run
+on the host's worker thread; their results, and the host's own wakes (a new
+built point, a retry due), reach the caller through `notify` as
+`HomeEvent`s, which it hands to `on`. `watch()` gives the figures the
+`agentfs.home.*` metrics read (`HomeWatch`). `abandon()` stops the worker
+and drops the domains with nothing stepped or written: the record and the
+line stay for the next host.
 
 ## Errors
 
@@ -312,15 +303,14 @@ settled, and the caller keeps the cache.
 - `Fork`: `end_fork`'s refusal, such as `TreeError::KeyUnknown`.
 - `MirrorThread`: a mirror's thread could not be started.
 - `TakeThread`: the take worker's thread could not be started.
-- `NoHome`, `HomeBind` and `HomeCreate`: a remote-backed volume's home is
-  no mirrored remote, cannot be bound (`HomeBindError`), or refused the
-  create (`CreateError`, `NoAtomic` among them).
-- `StartWaits(StartBlocked)`: the start serves and writes nothing yet (a
-  tail the home did not take included).
-- `Cache`: the node's cache, or its lay-out marker, not removed or
-  written.
-- `HomeNotSettled`: `stop_settled` ended without the home holding every
-  recorded change.
+- `NoHome`, `HomeProgram` and `HomeCreate`: a remote-backed volume's home
+  is no mirrored remote, cannot be bound to the `git` program
+  (`BindError`), or refused the create (`CreateRefused`).
+- `CacheDir`: the node's cache not read, laid out or removed.
+- `PhaseRefused`: the cache's phase machine refused an event.
+- `NoPod`: a `publish` named no pod uid.
+- `HomeLocal`: the cache's own objects failed a write to the home; the host
+  ends, and the next one resumes from the record.
 
 `bind`, `fork` and `end_keyed` answer their domain's error. `integrate`
 and `finish_integrations` answer `IntegrateError` (`NotOnLine`,

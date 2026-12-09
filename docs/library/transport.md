@@ -138,32 +138,27 @@ the service's `Domains::stop_mirrors` both stop this way.
 
 ## Homes
 
-`home::HomeRemote::bind(store, scratch, &spec, prefix)` binds a
-remote-backed volume's home ([remotes](../remotes.md#homes)): checked as
-any remote, then refused over SSH (`HomeBindError::SshNotBuilt`) or with no
-`git` program (`NoGit`). `store` is the volume's `history.git`, none for a
-start's home that takes and fetches only; `scratch` holds the home's own
-bare repository (`work()`), which borrows the store's objects through
-`objects/info/alternates`, and into which `fetch_line` fetches `line` by
-name (`+<line>:<local>`, full history, forced). It implements `Remote` and
-Replication's `Home` through the `git` program: each push is one `git push
---atomic --porcelain`. `take` writes a `holder` commit leased at the value
-read; `push_line` writes a `line` commit (empty tree, every carried tip a
-parent, each ref an `Agentfs-Line-Ref` trailer) and sends it with the
-changed refs, each leased at the snapshot's value, and the `holder` leased
-at the value read on every push (written only on a release); `Remote::push`, which a fenced writer's saves use, leases each ref
-at the value `git ls-remote` listed in the same attempt (the prefix's refs
-and the published branch). So a ref another writer moved, created or
-deleted lands nothing. `read` lists the prefix and reads `holder`'s record,
-fetched by name once per value. A home that redirects fails as
-`PushFailureKind::Redirected`. A push the home refuses
-(`[remote rejected]`) is listed again: a lease that no longer holds (a ref
-another push moved between this push's listing and its update) stops it
-as one judged before the push would, else every ref is refused. `list()` answers the refs
-under the prefix. A create that finds the prefix made adopts it with nothing
-sent, once a dry run of an atomic push (`git push --atomic --dry-run`, which
-writes nothing) shows the home still advertises `atomic`: one that stopped
-is `CreateError::NoAtomic`, as on a first create.
+`program::GitProgram::bind(...)` binds a remote-backed volume's home
+([remotes](../remotes.md#homes)) to the `git` program, the one transport of
+tree-volume homes. It implements the contracts' network port `Remote` and
+the kept repository's `LineObjects`, which Replication's `HomeLease` drives.
+git runs with its own environment and no system or global configuration,
+`protocol.allow` for `file`, `https` and `http` only (an SSH home is not
+built), `http.followRedirects=false`, and the remote's login handed only to
+a credential helper scoped to the remote's URL; a login over `http://` is
+refused at bind. Each write is one `git push --atomic --porcelain` with
+every ref leased (`--force-with-lease=<ref>:<value>`), so a ref another
+writer moved, created or deleted lands nothing. Whether a write landed is
+never read from git's text: the text sets only an `AlarmLabel` (a stale ref
+lock is `RefLocked`), and the lease judges the write by reading `line`
+back.
+
+Two repositories serve one home. The kept repository,
+`remotes/<name>.git` beside the cache, holds line commits only: each line
+value is written there before it is sent, a read of `line` at depth 1 lands
+there, and every push runs there. Its objects borrow the cache's. A fetch of
+full history lands in the cache's state area, so a later fetch sends only
+the difference.
 
 ## What this layer does not do
 

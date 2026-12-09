@@ -26,14 +26,16 @@
 #      integrity_check; the volume is attached to B alone (a
 #      VolumeAttachment: none exists without the attach step); B's start
 #      came after A's last push: its VolumeStaged descends from A's
-#      VolumeReleased on the home's volume row, the home's holder names B's
-#      pod, taken after A's pod released it, B's stage landed at once and
-#      its cache holds the whole history (no shallow file); its save
+#      VolumeReleased on the home's volume row, the home's line is a stage
+#      held by B's pod, whose take followed A's pod's release, B's cache is
+#      serving by its phase record and holds the whole history (no shallow
+#      file); its save
 #      reaches the server on one line whose saves carry both nodes
 #      (Agentfs-Node), with nothing diverged or fenced;
 #   d. the host on B killed with SIGKILL is started again on B's cache: the
-#      pod still reads and writes, the cache is not laid out again, and the
-#      home's volume row names one VolumeStaged for the pod;
+#      pod still reads and writes, the cache is not laid out again, the
+#      home's line still names B's pod and its volume row one VolumeStaged
+#      for the pod;
 #   e. a fork claim of the volume, provisioned on A, which holds nothing of
 #      it, is refused: forks of remote-backed volumes are not built;
 #   f. the claim deleted: once its pod has left, the PV goes, no node holds
@@ -57,6 +59,7 @@ DNS=agentfs-csi
 APPS=agentfs-csi-e2e-home
 DRIVER=agentfs.mcurcio.github.io
 BASE=/var/lib/agentfs-csi/volumes
+NODE_STATE=/var/lib/agentfs-csi/node
 PLUGIN_LABEL=app.kubernetes.io/name=agentfs-csi-node
 
 kd() { kubectl -n "$DNS" "$@"; }
@@ -291,8 +294,8 @@ rgit rev-parse -q --verify "$ROOT" >/dev/null || fail "the home holds no $ROOT"
 pass "the home holds the volume's prefix"
 mount_line=$(in_pod "$P1" 'awk '\''$2 == "/data" { print $1, $3 }'\'' /proc/mounts')
 assert_contains "$mount_line" agentfs "the pod sees an agentfs mount at /data ($mount_line)"
-docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no cache of the volume on A"
-pass "A holds the volume's cache"
+docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no claim record of the volume on A"
+assert_eq serving "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A holds the volume's cache, serving"
 
 step "(b) a drain of A waits until the home holds every recorded change"
 python3 - "$W/g.db" <<'PY'
@@ -306,7 +309,7 @@ PY
 GDB_SUM=$(sha256sum <"$W/g.db" | cut -d' ' -f1)
 ka exec -i "$P1" -- sh -c 'cat > /data/g.db' <"$W/g.db"
 in_pod "$P1" 'mkdir -p /data/notes && printf one > /data/notes/a.txt && printf two > /data/b.txt'
-# The home cut off: A's leaving cannot push until it is back.
+# The home cut off: A's leaving cannot release its line until it is back.
 kd delete endpointslice git-server-runner
 # A plain drain of the whole node, nothing cordoned but A: no wait for a
 # push, the drain itself waits. It evicts every pod on A, a controller pod
@@ -337,6 +340,7 @@ until_ok 120 "the replacement waits on the attach step: the volume is still atta
 sleep 20
 kill -0 "$DRAIN" 2>/dev/null || fail "the drain ended while the home was cut off: $(cat "$W/drain.log")"
 pass "the drain still waits while the home cannot take A's last push"
+assert_eq leaving "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A's cache is leaving: its line not released"
 assert_eq Pending "$(ka get pod "$P2" -o jsonpath='{.status.phase}')" "the replacement has not started"
 assert_eq "" "$(plugin_log "$NODE_B" | grep -F "[host $HANDLE]" || true)" \
   "B has started no host of the volume"
@@ -352,7 +356,8 @@ home_file_is notes/a.txt one || fail "the first pod is gone, and the home's root
 home_file_is b.txt two || fail "the first pod is gone, and the home's root has no b.txt"
 pass "once the first pod is gone, the home's root has every file it wrote"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
-pass "A holds no directory of the volume"
+docker exec "$NODE_A" test ! -e "$NODE_STATE/caches/$ID" || fail "A still holds its cache $NODE_STATE/caches/$ID"
+pass "A holds no directory of the volume and no cache of it"
 plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node" ||
   fail "A's plugin never logged that the volume left"
 
@@ -373,12 +378,18 @@ STAGED_B=$(rgit log --format='%H|%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,sep
 rgit merge-base --is-ancestor "$RELEASED" "$STAGED_B" ||
   fail "B's VolumeStaged ($STAGED_B) does not descend from A's VolumeReleased ($RELEASED)"
 pass "B's start came after A's last push: its VolumeStaged descends from A's VolumeReleased"
-assert_eq "" "$(plugin_log "$NODE_B" | grep -F "tree StageNotLanded" || true)" "B's stage landed at once"
-holder() { rgit log -1 --format=%B "refs/agentfs/$V/v0/holder" | sed -n "s/^$1: //p"; }
-assert_eq "$P2_UID held" "$(holder Agentfs-Holder-Pod) $(holder Agentfs-Holder-State)" \
-  "the home's holder names the pod on B, held"
-assert_eq "$P1_UID released" "$(holder Agentfs-Holder-From)" "B took the line after A's pod released it"
-docker exec "$NODE_B" test ! -e "$BASE/$HANDLE/state/history.git/shallow" ||
+LINE=refs/agentfs/$V/v0/line
+assert_eq "stage $P2_UID held" \
+  "$(line_field "$LINE" Kind) $(line_field "$LINE" Hold) $(line_field "$LINE" State)" \
+  "the home's line is a stage held by the pod on B"
+TAKE_B=$(line_take_of "$LINE" "$P2_UID")
+[ -n "$TAKE_B" ] || fail "the home's line holds no take of the pod on B"
+BEFORE_B=$(line_field "$TAKE_B" Previous)
+assert_eq "release $P1_UID" "$(line_field "$BEFORE_B" Kind) $(line_field "$BEFORE_B" Hold)" \
+  "B took the line after A's pod released it"
+assert_eq "" "$(line_field "$TAKE_B" From)" "B's take replaced no hold: a planned move"
+assert_eq serving "$(cache_phase "$NODE_B" "$NODE_STATE" "$ID")" "B's cache is serving"
+docker exec "$NODE_B" test ! -e "$NODE_STATE/caches/$ID/state/history.git/shallow" ||
   fail "B's cache is shallow"
 pass "B's cache holds the volume's whole history"
 assert_eq one "$(in_pod "$P2" 'cat /data/notes/a.txt')" "the pod on B reads notes/a.txt"
@@ -406,8 +417,8 @@ staged() {
 assert_eq 1 "$(staged)" "the home's volume row names one VolumeStaged for the pod on B"
 # The host's pid on B, from /proc (the node image need not have pgrep).
 host_pid=$(docker exec "$NODE_B" sh -c 'for p in /proc/[0-9]*; do
-  tr "\0" " " <"$p/cmdline" 2>/dev/null | grep -- "--state $1 host " >/dev/null && echo "${p#/proc/}"
-done; exit 0' sh "$BASE/$HANDLE/state" | sed -n 1p)
+  tr "\0" " " <"$p/cmdline" 2>/dev/null | grep -- " host .*--volume-id $1 " >/dev/null && echo "${p#/proc/}"
+done; exit 0' sh "$ID" | sed -n 1p)
 [ -n "$host_pid" ] || fail "no host of the volume runs on B"
 docker exec "$NODE_B" kill -9 "$host_pid"
 restarted() { plugin_log "$NODE_B" | grep -F "[host $HANDLE] exited: killed by SIGKILL"; }
@@ -419,6 +430,8 @@ until_ok 180 "the home's root has d.txt from the restarted host" home_file_is d.
 assert_eq 1 "$(plugin_log "$NODE_B" | grep -c -F "tree CacheLaidOut: $V: at ")" \
   "the restarted host served B's cache: not laid out again"
 assert_eq 1 "$(staged)" "the home's volume row still names one VolumeStaged for the pod"
+assert_eq "$P2_UID held" "$(line_field "$LINE" Hold) $(line_field "$LINE" State)" \
+  "the home's line still names the pod on B: the restart took nothing"
 
 step "(e) a fork claim of the volume is refused on a node that holds nothing of it"
 # A was drained in (b): it takes the fork claim's pod, and B, which holds
@@ -470,6 +483,7 @@ until_ok 180 "the fork claim is refused: forks of remote-backed volumes are not 
 assert_eq "$NODE_A" "$(ka get pvc fork -o jsonpath='{.metadata.annotations.volume\.kubernetes\.io/selected-node}')" \
   "the fork claim was provisioned on A, which holds nothing of the volume"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A holds $BASE/$HANDLE"
+docker exec "$NODE_A" test ! -e "$NODE_STATE/caches/$ID" || fail "A holds a cache of the volume"
 assert_eq Pending "$(ka get pvc fork -o jsonpath='{.status.phase}')" "the fork claim stays Pending"
 ka delete pod fork-user --wait=true --timeout=60s
 ka delete pvc fork --wait=true --timeout=60s
@@ -486,8 +500,9 @@ kept() { for node in "$NODE_A" "$NODE_B"; do plugin_log "$node"; done | grep -F 
 until_ok 30 "a node plugin kept the volume on its home" kept
 for node in "$NODE_A" "$NODE_B"; do
   docker exec "$node" test ! -e "$BASE/$HANDLE" || fail "$node still holds $BASE/$HANDLE"
+  docker exec "$node" test ! -e "$NODE_STATE/caches/$ID" || fail "$node still holds a cache of the volume"
 done
-pass "no node holds a directory of the volume"
+pass "no node holds a directory or a cache of the volume"
 rgit rev-parse -q --verify "$ROOT" >/dev/null || fail "the home lost $ROOT"
 rgit rev-parse -q --verify "refs/agentfs/$V/v0/rows/volume" >/dev/null ||
   fail "the home lost the volume row"

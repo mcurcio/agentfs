@@ -6,17 +6,16 @@
 //!   <handle>/                     a claim's volume directory (the PV name), 0700
 //!     state/                      the tree state area (history in state/history.git)
 //!     csi.json                    the claim record (CreateVolume, or a static
-//!                                 PV over a kept volume)
+//!                                 PV over a kept volume; a remote-backed
+//!                                 claim's, written by NodePublish, is the
+//!                                 directory's one file)
 //!     csi.retained.json           the record once DeleteVolume kept the volume
 //!                                 (a fork claim's directory holds only its
 //!                                 csi.json: its fork is in its source's state)
-//!     state.fetch/                a remote-backed volume's home's own
-//!                                 repository: its line fetched with full
-//!                                 history for a lay-out, removed after it
-//!                                 (the whole directory is the node's cache,
-//!                                 removed once its home holds every change)
 //! <node-state>/                   --node-state: on the node, survives plugin restarts
 //!   published/<handle>.json       the claim's published target
+//!   locks/<id>, caches/<id>/      a remote-backed volume's cache, its host's
+//!                                 `--cache` root (agentfs_engine::cache)
 //! <profiles>/<profile>.config|.exclude|.attributes
 //! ```
 
@@ -59,10 +58,11 @@ impl Layout {
         self.volume_dir(handle).join("state")
     }
 
-    /// Where a remote-backed volume's start fetches its home's tips,
-    /// `<base>/<handle>/state.fetch`.
-    pub fn fetched(&self, handle: &str) -> PathBuf {
-        self.volume_dir(handle).join("state.fetch")
+    /// The root of the remote-backed volumes' caches on this node, a home
+    /// host's `--cache`: the node state, whose `caches/<id>/` is a cache
+    /// and `locks/<id>` its lock (`agentfs_engine::cache::CacheDir`).
+    pub fn cache_root(&self) -> &Path {
+        &self.node_state
     }
 
     /// The claim record; the claim exists while it does.
@@ -180,6 +180,7 @@ mod tests {
         assert_eq!(l.csi_json("v"), Path::new("/b/v/csi.json"));
         assert_eq!(l.retained_json("v"), Path::new("/b/v/csi.retained.json"));
         assert_eq!(l.published("v"), Path::new("/n/published/v.json"));
+        assert_eq!(l.cache_root(), Path::new("/n"));
         assert_eq!(l.profile_file("ci", "config"), Path::new("/p/ci.config"));
         assert_eq!(l.login("v"), Path::new("/n/logins/v"));
         assert_eq!(l.home_settings("v"), Path::new("/n/homes/v.config"));

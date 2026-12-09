@@ -8,12 +8,17 @@
 //! each view's client detached as its view ends (a view at a mounted point
 //! holding a mirrored remote's credential refused before it mounts), the drain at a stop (every client of the launcher ended, every
 //! view closed) until Volume releases, and the mirrors' last push within
-//! the push grace. One channel
-//! carries every trigger of the loop; a [`Driver`] adds the command's own.
-//! It wires domains to adapters and decides nothing.
+//! the push grace. A remote-backed volume's host serves the same loop on
+//! the domains its [`HomeHost`] stages ([`Held::Home`]): the view host
+//! starts only once the host asks for its views (`HostWork::OpenViews`),
+//! the patch queue runs when it asks (`HostWork::RunPatches`), and the
+//! views close and the drain runs when it asks (`HostWork::CloseViews`),
+//! each result fed back. One channel carries every trigger of the loop; a
+//! [`Driver`] adds the command's own. It wires domains to adapters and
+//! decides nothing.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -27,7 +32,8 @@ use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_fuse::tree_view::{HostEvent, ViewHost};
 use agentfs_service::{
-    CredentialUnderView, Domains, HomeStart, Launcher, ServiceError, TakeEvent, Unstaged,
+    CredentialUnderView, Domains, HomeEvent, HomeHost, HomeTurn, HostWork, Launcher, ServiceError,
+    TakeEvent, Unstaged,
 };
 use anyhow::{Context as _, Result, bail};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -37,9 +43,12 @@ use super::{busy, other_format};
 
 /// Every trigger of the loop, on its one channel: the view host's events,
 /// the take worker's landings and failed takes, a stop (SIGTERM or SIGINT,
-/// or the command's own), and the command's own triggers.
+/// or the command's own), a remote-backed host's own wakes, and the
+/// command's own triggers.
 pub(super) enum Trigger<T> {
     Host(HostEvent),
+    /// A [`HomeHost`]'s own wake (`HomeNotify`), fed back to it.
+    Home(HomeEvent),
     /// The service's take worker landed a take, or failed one
     /// (`TakeEvent::Landed`, `TakeEvent::Failed`).
     Took,
@@ -85,26 +94,6 @@ pub(super) fn stage<T: Send + 'static>(
     })
 }
 
-/// [`stage`] for a remote-backed volume: its start from the home
-/// ([`Domains::start_from_home`]) in place of the stage. A start that waits
-/// is the line `tree StartWaits: <why>` and exit 69 (EX_UNAVAILABLE), with
-/// nothing served or written.
-///
-/// # Errors
-///
-/// As [`stage`].
-pub(super) fn stage_from_home<T: Send + 'static>(
-    state: &Path,
-    launcher: Launcher,
-    by: &IntegratorCap,
-    settings: &OperatorSettings,
-    start: &HomeStart,
-) -> Result<std::result::Result<Staged<T>, ExitCode>> {
-    stage_with(state, by, settings, || {
-        Domains::start_from_home(state, launcher, settings, start)
-    })
-}
-
 fn stage_with<T: Send + 'static>(
     state: &Path,
     by: &IntegratorCap,
@@ -115,10 +104,6 @@ fn stage_with<T: Send + 'static>(
     stop_on_signals(sender.clone())?;
     let mut domains = match staged() {
         Ok(domains) => domains,
-        Err(ServiceError::StartWaits(blocked)) => {
-            eprintln!("{}", blocked.line());
-            return Ok(Err(ExitCode::from(super::host::EXIT_HOME_WAITS)));
-        }
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(Err(busy())),
         Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
             return Ok(Err(other_format(state)));
@@ -141,7 +126,7 @@ fn stage_with<T: Send + 'static>(
 /// Sends a [`Trigger::Stop`] at each SIGTERM or SIGINT, from a thread of its
 /// own: installed before the volume is staged, so a signal while it boots
 /// waits in the channel for the loop.
-fn stop_on_signals<T: Send + 'static>(sender: mpsc::Sender<Trigger<T>>) -> Result<()> {
+pub(super) fn stop_on_signals<T: Send + 'static>(sender: mpsc::Sender<Trigger<T>>) -> Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGINT]).context("installing signal handlers")?;
     std::thread::Builder::new()
         .name("tree-signals".into())
@@ -165,6 +150,68 @@ pub(super) trait Driver<T> {
     fn view_ended(&mut self, serving: &mut Serving<T>, view: ViewId);
     /// One of the command's own triggers.
     fn own(&mut self, serving: &mut Serving<T>, trigger: T);
+    /// A remote-backed host's views began, or stopped, being served
+    /// ([`Serving::serves`]): requests held for them are looked at again.
+    fn serving_changed(&mut self, _serving: &mut Serving<T>) {}
+}
+
+/// Whose domains a [`Serving`] serves.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per process, never moved in a loop"
+)]
+pub(super) enum Held {
+    /// A volume of its own, staged at boot.
+    Volume(Domains),
+    /// A remote-backed volume's cache: its host stages the domains when an
+    /// effect first needs them.
+    Home(Box<HomeServing>),
+}
+
+/// What a remote-backed host's loop keeps beside its [`HomeHost`].
+pub(super) struct HomeServing {
+    pub(super) host: HomeHost,
+    /// The integrator a lay-out's patch run and finish act as.
+    pub(super) by: IntegratorCap,
+    pub(super) settings: OperatorSettings,
+    /// The cache's state area.
+    pub(super) state: PathBuf,
+    /// `HostWork::CloseViews` asked: once every view has ended and Volume
+    /// released, the view host stops and `ViewClosed` is fed.
+    closing: bool,
+    /// The host removed its cache: nothing more is served.
+    pub(super) ended: bool,
+    /// The volume's gauges, once its domains are staged.
+    pub(super) gauges: Option<Box<dyn std::any::Any>>,
+    /// How the patch queue stood after the lay-out's run.
+    patches: QueueCounts,
+    /// Registers the volume's gauges on staged domains.
+    observe: Observe,
+}
+
+/// Registers a staged volume's gauges, kept while the returned handle lives.
+pub(super) type Observe = Box<dyn Fn(&Domains, QueueCounts) -> Option<Box<dyn std::any::Any>>>;
+
+impl HomeServing {
+    pub(super) fn new(
+        host: HomeHost,
+        by: IntegratorCap,
+        settings: OperatorSettings,
+        state: PathBuf,
+        observe: Observe,
+    ) -> Self {
+        Self {
+            host,
+            by,
+            settings,
+            state,
+            closing: false,
+            ended: false,
+            gauges: None,
+            patches: QueueCounts::default(),
+            observe,
+        }
+    }
 }
 
 /// Why [`Serving::open`] mounted no view.
@@ -187,8 +234,10 @@ pub(super) enum OpenError {
 /// A staged volume served: its domains, its view host, and each open view's
 /// client.
 pub(super) struct Serving<T> {
-    pub(super) domains: Domains,
-    host: ViewHost,
+    held: Held,
+    /// None for a remote-backed host until its views are asked for, and
+    /// again once they are closed.
+    host: Option<ViewHost>,
     /// Each open view's client: detached when the view ends.
     pub(super) views: BTreeMap<ViewId, ClientId>,
     triggers: mpsc::Receiver<Trigger<T>>,
@@ -196,6 +245,12 @@ pub(super) struct Serving<T> {
     left: bool,
     /// [`Self::stop`] has run: the drain was asked for.
     stop_asked: bool,
+    /// What a view host started later is given.
+    sender: mpsc::Sender<Trigger<T>>,
+    state: PathBuf,
+    metrics_output: Option<PathBuf>,
+    /// A remote-backed host's failure, which ends the loop.
+    failed: Option<anyhow::Error>,
 }
 
 impl<T: Send + 'static> Serving<T> {
@@ -215,22 +270,70 @@ impl<T: Send + 'static> Serving<T> {
         metrics_output: Option<&Path>,
     ) -> Result<(Self, mpsc::Sender<Trigger<T>>)> {
         let Staged {
-            mut domains,
+            domains,
             sender,
             triggers,
             ..
         } = staged;
+        let mut serving = Self::new(Held::Volume(domains), sender.clone(), triggers, state);
+        serving.metrics_output = metrics_output.map(Path::to_path_buf);
+        serving.start_views()?;
+        Ok((serving, sender))
+    }
+
+    /// A remote-backed volume's host served: no view host until its
+    /// [`HomeHost`] asks for the views.
+    pub(super) fn home(
+        home: HomeServing,
+        sender: mpsc::Sender<Trigger<T>>,
+        triggers: mpsc::Receiver<Trigger<T>>,
+    ) -> Self {
+        let state = home.state.clone();
+        Self::new(Held::Home(Box::new(home)), sender, triggers, &state)
+    }
+
+    fn new(
+        held: Held,
+        sender: mpsc::Sender<Trigger<T>>,
+        triggers: mpsc::Receiver<Trigger<T>>,
+        state: &Path,
+    ) -> Self {
+        Self {
+            held,
+            host: None,
+            views: BTreeMap::new(),
+            triggers,
+            left: false,
+            stop_asked: false,
+            sender,
+            state: state.to_path_buf(),
+            metrics_output: None,
+            failed: None,
+        }
+    }
+
+    /// The view host started on the staged domains, and the take worker
+    /// observed.
+    fn start_views(&mut self) -> Result<()> {
         let notify = {
-            let sender = sender.clone();
+            let sender = self.sender.clone();
             Arc::new(move |event: HostEvent| {
                 // The receiver goes only once the loop has ended.
                 let _ = sender.send(Trigger::Host(event));
             })
         };
-        let host = ViewHost::new(domains.sessions().clone(), state, metrics_output, notify)
-            .context("serving tree views")?;
+        let state = self.state.clone();
+        let metrics = self.metrics_output.clone();
+        let took = self.sender.clone();
+        let domains = self.domains();
+        let host = ViewHost::new(
+            domains.sessions().clone(),
+            &state,
+            metrics.as_deref(),
+            notify,
+        )
+        .context("serving tree views")?;
         let drop_pages = host.page_dropper();
-        let took = sender.clone();
         domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| match event {
             TakeEvent::Changed(changed) => drop_pages(changed),
             // The receiver goes only once the loop has ended.
@@ -238,21 +341,258 @@ impl<T: Send + 'static> Serving<T> {
                 let _ = took.send(Trigger::Took);
             }
         }));
-        Ok((
-            Self {
-                domains,
-                host,
-                views: BTreeMap::new(),
-                triggers,
-                left: false,
-                stop_asked: false,
-            },
-            sender,
-        ))
+        self.host = Some(host);
+        Ok(())
+    }
+
+    /// One call's turn of a remote-backed host: its work carried out in
+    /// order, each result fed back, until none is left; then, if the views
+    /// closed meanwhile, their end fed back.
+    ///
+    /// # Errors
+    ///
+    /// The host's refusal or failure (it ends: the next host resumes from
+    /// its record), or the view host's start.
+    pub(super) fn home_turn(&mut self, driver: &mut impl Driver<T>, turn: HomeTurn) -> Result<()> {
+        let mut work: std::collections::VecDeque<HostWork> = turn.work.into();
+        self.home_mut().ended |= turn.ended;
+        while let Some(next) = work.pop_front() {
+            let event = match next {
+                HostWork::RunPatches => {
+                    let home = self.home_mut();
+                    let domains = home
+                        .host
+                        .domains()
+                        .context("the host asked for a patch run with no domains staged")?;
+                    if let Err(e) = domains.finish_integrations(&home.by) {
+                        eprintln!("tree IntegrationFailed: {e}");
+                    }
+                    home.patches =
+                        crate::patch_cmd::at_boot(domains, &home.by, &home.state, &home.settings);
+                    HomeEvent::PatchesRun
+                }
+                HostWork::OpenViews => {
+                    if self.host.is_none() {
+                        self.start_views()?;
+                        let home = self.home_mut();
+                        let patches = home.patches;
+                        if let Some(domains) = home.host.domains() {
+                            let gauges = (home.observe)(domains, patches);
+                            home.gauges = gauges;
+                        }
+                    }
+                    HomeEvent::ViewOpened
+                }
+                HostWork::CloseViews => {
+                    self.home_mut().closing = true;
+                    self.stop();
+                    continue;
+                }
+            };
+            let turn = self.home_mut().host.on(event)?;
+            self.home_mut().ended |= turn.ended;
+            work.extend(turn.work);
+        }
+        driver.serving_changed(self);
+        self.home_views_closed(driver)
+    }
+
+    /// A remote-backed host's views asked closed: once every view has ended
+    /// and Volume released, the view host stopped and `ViewClosed` fed.
+    fn home_views_closed(&mut self, driver: &mut impl Driver<T>) -> Result<()> {
+        let Held::Home(home) = &mut self.held else {
+            return Ok(());
+        };
+        if !home.closing
+            || !self.views.is_empty()
+            || !home
+                .host
+                .domains()
+                .is_some_and(|d| d.released() || d.stopped())
+        {
+            return Ok(());
+        }
+        home.closing = false;
+        if let Some(host) = self.host.take() {
+            host.wait().context("serving tree views")?;
+        }
+        let turn = self.home_mut().host.on(HomeEvent::ViewClosed)?;
+        self.home_turn(driver, turn)
+    }
+
+    /// The loop, until Volume releases (or, with the actor stopped, every
+    /// view has ended), or a remote-backed host's cache is removed. Each
+    /// trigger is an event: no flag is polled and no timer runs. A stopped
+    /// actor records nothing more, so no drain can finish: serving ends once
+    /// its views have, and [`Self::finish`] reports the stop. A remote-backed
+    /// host's failure ends the loop with it.
+    pub(super) fn run(&mut self, driver: &mut impl Driver<T>) -> Result<()> {
+        loop {
+            let done = match &mut self.held {
+                Held::Volume(domains) => {
+                    domains.released() || (self.views.is_empty() && domains.stopped())
+                }
+                Held::Home(home) => home.ended,
+            };
+            if self.left || done {
+                return Ok(());
+            }
+            let Some(trigger) = self.next() else {
+                return Ok(());
+            };
+            match trigger {
+                Trigger::Stop => {
+                    driver.stopping(self);
+                    if !self.left {
+                        self.stop();
+                    }
+                }
+                Trigger::Host(HostEvent::ViewEnded(view)) => {
+                    if let Some(client) = self.views.remove(&view)
+                        && let Some(domains) = self.staged()
+                    {
+                        domains.detach_all(&[client]);
+                    }
+                    driver.view_ended(self, view);
+                    self.home_views_closed(driver)?;
+                }
+                // A failed take re-judges too: a drain does not wait for a
+                // failing tree.
+                Trigger::Took => {
+                    if let Some(domains) = self.staged() {
+                        domains.settle();
+                    }
+                    self.fork_ended(driver)?;
+                    self.home_views_closed(driver)?;
+                }
+                Trigger::Home(event) => {
+                    let turn = self.home_mut().host.on(event)?;
+                    self.home_turn(driver, turn)?;
+                }
+                Trigger::Own(own) => {
+                    driver.own(self, own);
+                    if let Some(e) = self.failed.take() {
+                        return Err(e);
+                    }
+                    self.home_views_closed(driver)?;
+                }
+            }
+        }
+    }
+
+    /// A remote-backed host told that a fork may have ended (a settle after
+    /// a take, a `fork_end`): a release held by a live fork is judged
+    /// again.
+    pub(super) fn fork_ended(&mut self, driver: &mut impl Driver<T>) -> Result<()> {
+        if self.home_serving().is_none() {
+            return Ok(());
+        }
+        let turn = self.home_mut().host.on(HomeEvent::ForkEnded)?;
+        self.home_turn(driver, turn)
     }
 }
 
 impl<T> Serving<T> {
+    /// The staged domains.    ///
+    /// # Panics
+    ///
+    /// On a remote-backed host before its domains are staged: callers ask
+    /// only while [`Self::serves`] or after a view opened, when they are.
+    pub(super) fn domains(&mut self) -> &mut Domains {
+        match &mut self.held {
+            Held::Volume(domains) => domains,
+            #[allow(clippy::expect_used)]
+            Held::Home(home) => home
+                .host
+                .domains()
+                .expect("a remote-backed host's domains are staged while it serves"),
+        }
+    }
+
+    /// The domains, if staged: always for a volume of its own.
+    fn staged(&mut self) -> Option<&mut Domains> {
+        match &mut self.held {
+            Held::Volume(domains) => Some(domains),
+            Held::Home(home) => home.host.domains(),
+        }
+    }
+
+    /// Whether the actor has stopped; false while no domains are staged.
+    pub(super) fn stopped(&mut self) -> bool {
+        match &mut self.held {
+            Held::Volume(domains) => domains.stopped(),
+            Held::Home(home) => home.host.domains().is_some_and(|d| d.stopped()),
+        }
+    }
+
+    /// The remote-backed host's part, if this serves one.
+    pub(super) fn home_serving(&self) -> Option<&HomeServing> {
+        match &self.held {
+            Held::Volume(_) => None,
+            Held::Home(home) => Some(home),
+        }
+    }
+
+    /// The remote-backed host, if this serves one: the plugin's Publish and
+    /// Unpublish are its calls.
+    pub(super) fn home_host(&mut self) -> Option<&mut HomeHost> {
+        match &mut self.held {
+            Held::Volume(_) => None,
+            Held::Home(home) => Some(&mut home.host),
+        }
+    }
+
+    /// # Panics
+    ///
+    /// When this serves no remote-backed host: called only on its paths.
+    #[allow(clippy::panic)]
+    fn home_mut(&mut self) -> &mut HomeServing {
+        match &mut self.held {
+            Held::Home(home) => home,
+            Held::Volume(_) => panic!("a remote-backed host's call on a node-homed volume"),
+        }
+    }
+
+    /// Whether views are served now: always for a volume of its own; for a
+    /// remote-backed host, once its views were asked for and its phase is
+    /// `Serving`.
+    pub(super) fn serves(&self) -> bool {
+        match &self.held {
+            Held::Volume(_) => true,
+            Held::Home(home) => {
+                self.host.is_some()
+                    && !home.ended
+                    && matches!(
+                        home.host.record().map(|r| &r.phase),
+                        Some(agentfs_contracts::phase::Phase::Serving { .. })
+                    )
+            }
+        }
+    }
+
+    /// Whether a remote-backed host can no longer serve views: its cache is
+    /// leaving, fenced or removed. Requests held for its views are refused
+    /// then.
+    pub(super) fn cannot_serve(&self) -> bool {
+        use agentfs_contracts::phase::Phase;
+        match &self.held {
+            Held::Volume(_) => false,
+            Held::Home(home) => {
+                home.ended
+                    || matches!(
+                        home.host.record().map(|r| &r.phase),
+                        Some(Phase::Leaving { .. } | Phase::Fenced { .. } | Phase::Removing)
+                    )
+            }
+        }
+    }
+
+    /// A remote-backed host's failure, which ends the loop: [`Self::run`]
+    /// answers it.
+    pub(super) fn fail(&mut self, error: anyhow::Error) {
+        self.failed.get_or_insert(error);
+    }
+
     /// Mounts `binding`'s view at `at`; its client is detached when it ends.
     /// Answers whether it was stacked over a stale mount (allowed by
     /// `options.over_stale`), which it logs. The one path both launchers
@@ -262,22 +602,23 @@ impl<T> Serving<T> {
     ///
     /// # Errors
     ///
-    /// [`OpenError::Credential`], or the view host's refusal; the client
-    /// stays attached.
+    /// [`OpenError::Credential`], or the view host's refusal (no view host:
+    /// `ViewError::UnknownSession`); the client stays attached.
     pub(super) fn open(
         &mut self,
         at: &Path,
         binding: Binding,
         options: MountOptions,
     ) -> std::result::Result<(ViewId, bool), OpenError> {
-        if let Some(credential) = self.domains.credentials_under(at) {
+        if let Some(credential) = self.domains().credentials_under(at) {
             return Err(OpenError::Credential(credential));
         }
         let client = binding.client.clone();
         let stacked = options.over_stale && matches!(mount_state(at), Ok(MountState::Stale { .. }));
-        let view = self
-            .host
-            .open(MountPoint(at.to_path_buf()), binding, options)?;
+        let Some(host) = self.host.as_mut() else {
+            return Err(OpenError::View(ViewError::UnknownSession));
+        };
+        let view = host.open(MountPoint(at.to_path_buf()), binding, options)?;
         self.views.insert(view, client);
         if stacked {
             eprintln!(
@@ -290,25 +631,38 @@ impl<T> Serving<T> {
 
     /// Asks the view host to unmount `view`: [`Driver::view_ended`] follows.
     pub(super) fn close(&mut self, view: ViewId) {
-        self.host.close(view);
+        if let Some(host) = self.host.as_mut() {
+            host.close(view);
+        }
     }
 
     /// Closes every open view.
     pub(super) fn close_all(&mut self) {
-        for view in self.views.keys() {
-            self.host.close(*view);
+        if let Some(host) = self.host.as_mut() {
+            for view in self.views.keys() {
+                host.close(*view);
+            }
         }
     }
 
     /// The Stop drain begins: the volume unstages, its views' clients
     /// detached if that begins the drain ([`Domains::unstage`]); every view
     /// is closed then, or at once when the actor has stopped, as it records
-    /// nothing more. Every unstage goes through here.
+    /// nothing more. Every unstage goes through here. A remote-backed host
+    /// with no domains staged has nothing to drain.
     pub(super) fn stop(&mut self) {
         self.stop_asked = true;
         let views: Vec<ClientId> = self.views.values().cloned().collect();
-        let unstaged = self.domains.unstage(&views);
-        if unstaged == Unstaged::Draining || self.domains.stopped() {
+        let close = match &mut self.held {
+            Held::Volume(domains) => {
+                domains.unstage(&views) == Unstaged::Draining || domains.stopped()
+            }
+            Held::Home(home) => match home.host.domains() {
+                Some(domains) => domains.unstage(&views) == Unstaged::Draining || domains.stopped(),
+                None => false,
+            },
+        };
+        if close {
             self.close_all();
         }
     }
@@ -333,22 +687,27 @@ impl<T> Serving<T> {
     }
 
     /// After a [`Self::leave`]: ends the volume's own processes and forgets
-    /// the domains ([`Domains::abandon`]), forgets the view host without
-    /// unmounting anything, and answers how many views were open. Every
-    /// change a view took is in the journal already (docs/trees.md,
-    /// "Recording and durability"); the process's exit closes each view's
-    /// kernel channel and frees the volume's lease. An end that failed is
-    /// logged (`tree AbandonIncomplete`): the lease is then free only once
-    /// each git child has exited.
+    /// the domains ([`Domains::abandon`], or a remote-backed host's
+    /// [`HomeHost::abandon`], which leaves its record and line as they are),
+    /// forgets the view host without unmounting anything, and answers how
+    /// many views were open. Every change a view took is in the journal
+    /// already (docs/trees.md, "Recording and durability"); the process's
+    /// exit closes each view's kernel channel and frees the volume's lease.
+    /// An end that failed is logged (`tree AbandonIncomplete`): the lease is
+    /// then free only once each git child has exited.
     pub(super) fn abandon(self) -> usize {
         let Serving {
-            domains,
+            held,
             host,
             views,
             triggers,
             ..
         } = self;
-        if let Err(e) = domains.abandon() {
+        let ended = match held {
+            Held::Volume(domains) => domains.abandon(),
+            Held::Home(home) => home.host.abandon(),
+        };
+        if let Err(e) = ended {
             eprintln!(
                 "tree AbandonIncomplete: {e}: the volume's lease is free once each of its git \
                  children has exited"
@@ -364,67 +723,26 @@ impl<T> Serving<T> {
         self.triggers.recv().ok()
     }
 
-    /// The loop, until Volume releases (or, with the actor stopped, every
-    /// view has ended). Each trigger is an event: no flag is polled and no
-    /// timer runs. A stopped actor records nothing more, so no drain can
-    /// finish: serving ends once its views have, and [`Self::finish`]
-    /// reports the stop.
-    pub(super) fn run(&mut self, driver: &mut impl Driver<T>) {
-        loop {
-            if self.left
-                || self.domains.released()
-                || (self.views.is_empty() && self.domains.stopped())
-            {
-                break;
-            }
-            let Some(trigger) = self.next() else { break };
-            match trigger {
-                Trigger::Stop => {
-                    driver.stopping(self);
-                    if !self.left {
-                        self.stop();
-                    }
-                }
-                Trigger::Host(HostEvent::ViewEnded(view)) => {
-                    if let Some(client) = self.views.remove(&view) {
-                        self.domains.detach_all(&[client]);
-                    }
-                    driver.view_ended(self, view);
-                }
-                // A failed take re-judges too: a drain does not wait for a
-                // failing tree.
-                Trigger::Took => self.domains.settle(),
-                Trigger::Own(own) => driver.own(self, own),
-            }
-        }
-    }
-
-    /// Once the loop has ended: the view host's workers stopped and joined,
-    /// then the take worker's and the mirrors' stop before the domains drop
-    /// ([`Domains::stop_mirrors`]): every record appended built, one last
-    /// push within `push_grace` to each mirrored remote that does not hold
-    /// it, a `final push:` line per remote.
+    /// Once the loop of a volume of its own has ended: the view host's
+    /// workers stopped and joined, then the take worker's and the mirrors'
+    /// stop before the domains drop ([`Domains::stop_mirrors`]): every
+    /// record appended built, one last push within `push_grace` to each
+    /// mirrored remote that does not hold it, a `final push:` line per
+    /// remote. A remote-backed host's views and pushes are its
+    /// [`HomeHost`]'s: nothing is left to finish.
     ///
     /// # Errors
     ///
     /// A worker's failure, or the actor's stop.
-    /// With `settle_home`, a remote-backed volume's stop
-    /// ([`Domains::stop_settled`]): the home pushed until it holds every
-    /// recorded change, with no deadline.
-    pub(super) fn finish(self, push_grace: Duration, settle_home: bool) -> Result<()> {
-        let Serving {
-            mut domains, host, ..
-        } = self;
-        let waited = host.wait().context("serving tree views");
-        if settle_home {
-            // A stop that ended unsettled exits non-zero: the launcher keeps
-            // the cache and stops it again.
-            let settled = domains
-                .stop_settled(push_grace)
-                .context("the stop's push to the home");
-            return waited.and(settled.map(drop));
+    pub(super) fn finish(self, push_grace: Duration) -> Result<()> {
+        let Serving { held, host, .. } = self;
+        let waited = match host {
+            Some(host) => host.wait().context("serving tree views"),
+            None => Ok(()),
+        };
+        if let Held::Volume(mut domains) = held {
+            domains.stop_mirrors(push_grace);
         }
-        domains.stop_mirrors(push_grace);
         waited
     }
 }

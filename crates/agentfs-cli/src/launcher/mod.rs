@@ -12,7 +12,8 @@
 //! releases and the mirrors' last push within `--push-grace` has run; a
 //! view where a mirrored remote's credential file is refuses the boot;
 //! `host` serves one volume's views on its parent's requests
-//! ([`host`]); `fork end` ends a keyed fork. `mount` and `host` share their
+//! ([`host`]), a remote-backed volume's through the host of its node's
+//! cache ([`home`]); `fork end` ends a keyed fork. `mount` and `host` share their
 //! boot and drain ([`serving`]). The volume is composed by the service
 //! (`agentfs_service`), whose one dispatcher hands each domain event to its
 //! consumers after the call that caused it returns; this module mints the
@@ -20,6 +21,7 @@
 //! It wires domains to adapters and decides nothing.
 
 mod command;
+mod home;
 mod host;
 mod mountpoint;
 mod serving;
@@ -42,7 +44,6 @@ use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, RemoteName, Volu
 use agentfs_contracts::patches::QueueCounts;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea};
-use agentfs_contracts::replication::Created;
 use agentfs_contracts::trees::{ForkSettings, Landing, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
 use agentfs_contracts::volume::{
@@ -78,11 +79,9 @@ const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 /// (`agentfs.takes.failing`, `agentfs.takes.failed`), its landings that
 /// dropped a fork's save (`agentfs.takes.collided`), its patch queue as
 /// the boot's run left it (`agentfs.patch.queue_depth`, `agentfs.patch.held`,
-/// `agentfs.patch.blocked`) and, for a remote-backed volume, its home's
-/// figures (`agentfs.home.unsettled_age`, `.fenced_saves`,
-/// `.stops_refused`, `.forks_left`, read through the stop's push too).
-/// They read the staged volume's counts while the returned handles live,
-/// never the actor's lock.
+/// `agentfs.patch.blocked`). They read the staged volume's counts while the
+/// returned handles live, never the actor's lock. A remote-backed volume's
+/// home figures are [`observe_home`]'s.
 ///
 /// # Errors
 ///
@@ -109,28 +108,34 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
     telemetry::observe_collisions(meter, &volume, std::sync::Arc::downgrade(&collided));
     let patches: PatchesGauge = std::sync::Arc::new(move || patches);
     telemetry::observe_patches(meter, std::sync::Arc::downgrade(&patches));
-    let home = domains.home_watch().map(|watch| {
-        let remote = watch.remote().as_str().to_owned();
-        let read: HomeGauge = std::sync::Arc::new(move || {
-            let refused = watch.stops_refused();
-            telemetry::HomeReadings {
-                unsettled_age: watch.unsettled_for().as_secs_f64(),
-                fenced_saves: watch.fenced_saves(),
-                stops_refused_forks_live: refused.forks_live,
-                stops_refused_unsettled: refused.unsettled,
-                forks_left: watch.forks_left(),
-            }
-        });
-        telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&read));
-        read
-    });
     Ok(VolumeGauges {
         _unverified: unverified,
         _takes: takes,
         _collided: collided,
         _patches: patches,
-        _home: home,
     })
+}
+
+/// A remote-backed volume's home figures, registered on `meter` and read
+/// from its host's `watch` while the returned handle lives
+/// (`agentfs.home.unsettled_age`, `.fenced_saves`, `.stops_refused`,
+/// `.forks_left`, `.ref_locked`), from the host's start to its end.
+fn observe_home(meter: &Meter, watch: agentfs_service::HomeWatch) -> HomeGauge {
+    let remote = watch.remote().as_str().to_owned();
+    let read: HomeGauge = std::sync::Arc::new(move || {
+        let refused = watch.stops_refused();
+        telemetry::HomeReadings {
+            unsettled_age: watch.unsettled_for().as_secs_f64(),
+            fenced_saves: watch.fenced_saves(),
+            stops_refused_forks_live: refused.forks_live,
+            stops_refused_home_unreachable: refused.home_unreachable,
+            stops_refused_refused: refused.refused,
+            forks_left: watch.forks_left(),
+            ref_locked: watch.ref_locked(),
+        }
+    });
+    telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&read));
+    read
 }
 
 /// What keeps the gauges of [`observe_volume`] read.
@@ -139,7 +144,6 @@ struct VolumeGauges {
     _takes: TakesGauge,
     _collided: CollisionsGauge,
     _patches: PatchesGauge,
-    _home: Option<HomeGauge>,
 }
 
 /// What keeps the home's figures (`agentfs.home.*`) read.
@@ -446,28 +450,26 @@ pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
     };
     let launcher = root_launcher(minter, at)?;
     if let Some(home) = home {
-        let created =
-            match agentfs_service::init_on_home(state, spec, &launcher, &args.includes, &home) {
-                Ok(created) => created,
-                Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(busy()),
-                Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
-                    return Ok(other_format(state));
-                }
-                Err(
-                    e @ (ServiceError::Volume(_)
-                    | ServiceError::NoHome(_)
-                    | ServiceError::HomeBind(_)
-                    | ServiceError::HomeCreate(_)),
-                ) => {
-                    eprintln!("error: {e}");
-                    return Ok(ExitCode::FAILURE);
-                }
-                Err(e) => return Err(e.into()),
-            };
-        match created {
-            Created::New(id) => println!("home created {}", id.0.hyphenated()),
-            Created::Adopted(id) => println!("home adopted {}", id.0.hyphenated()),
-        }
+        let id = match agentfs_service::init_on_home(state, spec, &launcher, &args.includes, &home)
+        {
+            Ok(id) => id,
+            Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(busy()),
+            Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
+                return Ok(other_format(state));
+            }
+            Err(
+                e @ (ServiceError::Volume(_)
+                | ServiceError::NoHome(_)
+                | ServiceError::HomeProgram(_)
+                | ServiceError::HomeCreate(_)),
+            ) => {
+                eprintln!("error: {e}");
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Made, or adopted from a retried create: the home holds the line.
+        println!("home created {}", id.0.hyphenated());
         return Ok(ExitCode::SUCCESS);
     }
     let ensured = match agentfs_service::init(state, spec.clone(), &launcher, &args.includes) {
@@ -825,7 +827,7 @@ impl Mount {
                 }
             }
         }
-        serving.domains.detach_all(&unopened);
+        serving.domains().detach_all(&unopened);
         let mut driver = MountDriver {
             running: None,
             status: None,
@@ -855,7 +857,7 @@ impl Mount {
             }
         }
         drop(sender);
-        serving.run(&mut driver);
+        serving.run(&mut driver)?;
         if serving.left() {
             let open = serving.abandon();
             eprintln!(
@@ -875,7 +877,7 @@ impl Mount {
                 }
             }
         }
-        serving.finish(self.push_grace, false)?;
+        serving.finish(self.push_grace)?;
         if let Some(failed) = failed {
             bail!("serving tree views: {failed}");
         }

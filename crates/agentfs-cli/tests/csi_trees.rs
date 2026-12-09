@@ -14,7 +14,9 @@
 //! committed with the pod's trailers, a second pod is refused, a killed
 //! host comes back with the view live, NodeUnpublish leaves nothing
 //! behind; a fork claim's view runs beside its source's on one host and
-//! lands in it; and a close held open by a file stalls only its own claim.
+//! lands in it; a close held open by a file stalls only its own claim; and
+//! a remote-backed claim on a local bare home goes from NodePublish to a
+//! settled NodeUnpublish through the host of its cache.
 
 use std::collections::HashMap;
 use std::fs;
@@ -411,6 +413,12 @@ fn text(bytes: &[u8]) -> String {
 
 /// Every commit message of the root's history that touched `path`.
 fn messages(state: &Path, path: &str) -> String {
+    messages_at(&state.join("history.git"), "root", path)
+}
+
+/// Every commit message of `rev`'s history in `git_dir` that touched the
+/// tree volume's `path`.
+fn messages_at(git_dir: &Path, rev: &str, path: &str) -> String {
     let hash = Command::new("git")
         .args(["hash-object", "--stdin"])
         .stdin(Stdio::piped())
@@ -424,8 +432,8 @@ fn messages(state: &Path, path: &str) -> String {
     let hex = text(&hash.stdout).trim().to_owned();
     let out = Command::new("git")
         .arg("--git-dir")
-        .arg(state.join("history.git"))
-        .args(["log", "--format=%B", "root", "--"])
+        .arg(git_dir)
+        .args(["log", "--format=%B", rev, "--"])
         .arg(format!("files/{}/{}/{path}", &hex[..2], &hex[2..4]))
         .output()
         .unwrap();
@@ -731,6 +739,7 @@ async fn views_at_the_kubelet_target() {
     a_pod_view_at_the_kubelet_target().await;
     a_fork_claims_view_beside_its_source().await;
     a_held_close_stalls_only_its_claim().await;
+    the_tracer_through_the_plugin().await;
 }
 
 fn root_and_fuse() -> bool {
@@ -1079,4 +1088,150 @@ async fn a_held_close_stalls_only_its_claim() {
     c.delete_volume(delete_claim_req("pvc-2")).await.unwrap();
     c.delete_volume(delete_req()).await.unwrap();
     d.stop().await;
+}
+
+/// A remote-backed claim's PV name, as csi-provisioner makes it
+/// (`pvc-<claim UID>`).
+const HOME_PV: &str = "pvc-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+
+/// The tracer through the plugin (docs/csi.md, "Remote-backed volumes"): a
+/// claim homed on a local bare repository. NodePublish answers
+/// UNAVAILABLE while the host lays the cache out, then OK with a live view;
+/// a write is recorded and reaches the home; NodeUnpublish answers ABORTED
+/// until the home holds every change and the line is released, then OK;
+/// nothing of the volume is left on the node.
+///
+/// Mutation: map the host's `Aborted` to OK in the supervisor's
+/// NodeUnpublish of a remote-backed claim.
+async fn the_tracer_through_the_plugin() {
+    let d = Driver::start().await;
+    let root = d.dir.path().canonicalize().unwrap();
+    let home = root.join("home.git");
+    let made = Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&home)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut profile = fs::read_to_string(d.layout.profiles.join("p.config")).unwrap();
+    profile.push_str(&format!("[remote \"home\"]\n\turl = {}\n", home.display()));
+    fs::write(d.layout.profiles.join("p.config"), profile).unwrap();
+    let request = CreateVolumeRequest {
+        name: HOME_PV.into(),
+        volume_capabilities: vec![VolumeCapability {
+            access_mode: Some(AccessMode {
+                mode: Mode::SingleNodeSingleWriter as i32,
+            }),
+            access_type: Some(AccessType::Mount(MountVolume::default())),
+        }],
+        parameters: [
+            ("profile", "p"),
+            ("homeRemote", "home"),
+            ("csi.storage.k8s.io/pvc/name", "data"),
+            ("csi.storage.k8s.io/pvc/namespace", "apps"),
+            ("csi.storage.k8s.io/pv/name", HOME_PV),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect(),
+        ..Default::default()
+    };
+    let created = d
+        .controller()
+        .create_volume(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    let handle = created.volume_id.clone();
+    let id = created.volume_context["volumeId"].clone();
+    let volume = created.volume_context["volume"].clone();
+    let line = format!("refs/agentfs/{volume}/v0/line");
+    let cache = d.layout.node_state.join("caches").join(&id);
+    let target = d.target("home-0");
+    let mut publish = publish_claim_req(&handle, &target, pod_info(&created.volume_context));
+    publish.volume_capability = created_capability();
+    let mut n = d.node();
+
+    // The kubelet asks again until the cache serves.
+    let mut waited = Vec::new();
+    loop {
+        match n.node_publish_volume(publish.clone()).await {
+            Ok(_) => break,
+            Err(e) => {
+                assert_eq!(e.code(), Code::Unavailable, "{e:?}");
+                waited.push(e.code());
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+    assert!(
+        !waited.is_empty(),
+        "the first publish waits for the lay-out"
+    );
+    assert!(
+        matches!(mount_state(&target).unwrap(), MountState::Live { .. }),
+        "{:?}",
+        mount_state(&target)
+    );
+    assert!(
+        fs::read_to_string(cache.join("phase.json"))
+            .unwrap()
+            .contains("\"serving\""),
+        "the cache serves"
+    );
+    fs::write(target.join("homed.md"), "on the home\n").unwrap();
+
+    // The kubelet asks again until the cache has settled on its home.
+    let unpublish = unpublish_claim_req(&handle, &target);
+    let mut answers = Vec::new();
+    loop {
+        match n.node_unpublish_volume(unpublish.clone()).await {
+            Ok(_) => break,
+            Err(e) => {
+                assert!(
+                    matches!(e.code(), Code::Aborted | Code::Unavailable),
+                    "{e:?}"
+                );
+                answers.push(e.code());
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+    assert_eq!(
+        answers.first(),
+        Some(&Code::Aborted),
+        "the first unpublish waits for the release: {answers:?}"
+    );
+    assert!(!target.exists(), "the target directory is removed");
+    assert!(!cache.exists(), "the cache is removed");
+    assert!(
+        !d.layout.volume_dir(&handle).exists(),
+        "the claim's files are removed"
+    );
+    let released = Command::new("git")
+        .arg("--git-dir")
+        .arg(&home)
+        .args(["log", "-1", "--format=%B", &line])
+        .output()
+        .unwrap();
+    assert!(
+        text(&released.stdout).contains("Agentfs-Line-State: released"),
+        "{}",
+        text(&released.stdout)
+    );
+    let written = messages_at(&home, &format!("refs/agentfs/{volume}/v0/root"), "homed.md");
+    assert!(written.contains("Agentfs-Pod: writer-0"), "{written}");
+    d.stop().await;
+}
+
+/// A remote-backed claim's capability: ReadWriteOncePod.
+fn created_capability() -> Option<VolumeCapability> {
+    Some(VolumeCapability {
+        access_mode: Some(AccessMode {
+            mode: Mode::SingleNodeSingleWriter as i32,
+        }),
+        access_type: Some(AccessType::Mount(MountVolume::default())),
+    })
 }

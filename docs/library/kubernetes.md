@@ -84,8 +84,8 @@ Every multi-node access mode is refused.
 | CreateVolume | Inspects `<base>/<pv>/state` first (a recording-format state area is `ALREADY_EXISTS`, naming the moving runbook). Then `Supervisor::ensure` runs `agentfs --state <base>/<pv>/state init --volume <name> --include <profiles>/<profile>.config` (Volume's ensure) and installs the profile's rule files, and `csi.json` is written. The request's topology must include this node (`RESOURCE_EXHAUSTED` otherwise). A fork class makes a fork claim ([CSI](../csi.md#14-forks)) |
 | ControllerPublish | `attach::publish`: no work and no publish context, only a verdict. A remote-backed volume (its id `<pv>.home-<remote>`, or `homeRemote` in its context) is attached to any node. A node plugin (`Held`) attaches a node-homed volume or a fork claim it holds (a directory under its base path) to its own node only, and answers `NOT_FOUND` for another node, or for its own node when it does not hold the volume. The controller Deployment holds nothing: it attaches a volume whose context names an agentfs volume to the node asked, which the PV's node affinity chose. A volume no context names is `NOT_FOUND` |
 | ControllerUnpublish | `attach::unpublish`: always OK once a volume id is given |
-| NodePublish | Resolves the claim to a volume and a tree (`TreeRef::Root`, or `TreeRef::Fork(key)` for a fork claim). `Supervisor::publish` refuses a claim published at another target, starts the volume's host if none runs, sends `open` with the target, the label `csi-<target_key>`, the read-only flag and the pod's context, and writes the published record |
-| NodeUnpublish | `Supervisor::unpublish` sends `close`, removes the record and the target directory, and stops the host after its last view. A remote-backed claim's record is kept marked `leaving` and the call answers `ABORTED`, while a task of its own stops the host, which pushes until the home holds every recorded change and exits 0; then `<base>/<pv>.home-<remote>`, the volume's directory named by its id (its state area renamed `state.settled` first), and then the record are removed and the next call answers OK. A host that stops short is started again with `--leaving`. At plugin start, `reconcile` lets a remote-backed cache no record names leave the same way (`ReconcileReport::orphans`), a publish of it answered `ABORTED` meanwhile, and removes a remote-backed volume directory with no cache |
+| NodePublish | Resolves the claim to a volume and a tree (`TreeRef::Root`, or `TreeRef::Fork(key)` for a fork claim). `Supervisor::publish` refuses a claim published at another target, starts the volume's host if none runs, sends `open` with the target, the label `csi-<target_key>`, the read-only flag and the pod's context, and writes the published record. A remote-backed claim's host (`--home --volume-id <id> --cache <nodeState>`) is sent `publish` with the pod first: `ok` opens the view as above, `unavailable` answers `UNAVAILABLE` naming the wait, and the kubelet asks again |
+| NodeUnpublish | `Supervisor::unpublish` sends `close`, removes the record and the target directory, and stops the host after its last view. A remote-backed claim's host is sent `unpublish`: `ok` is OK (the record and target removed, then the claim's `csi.json`, login and settings once its cache has settled), `aborted` is `ABORTED` and `unavailable` `UNAVAILABLE`, each naming the wait; the host closes the view itself and exits once its cache is removed. With no host running, the cache's phase record (`<nodeState>/caches/<id>/phase.json`) answers: settled or absent is OK, anything else starts a host and answers `ABORTED`. A home host that exits with its record not settled is started again on the backoff, and at plugin start every cache whose record is not settled gets a host; neither the replay nor the shutdown ever sends `publish` or `unpublish` |
 | DeleteVolume | A remote-backed volume (its id `<pv>.home-<remote>`, or its `csi.json` of kind `remote`), on any node: nothing removed, `kept volume <id> on <remote>` logged, OK; `FAILED_PRECONDITION` only while it is published on the node. A root claim: `FAILED_PRECONDITION` while the volume is published on the node; else `Supervisor::release` starts a host with no view and stops it (exit 0 is Volume's release), and `csi.json` is renamed `csi.retained.json`. A fork claim: `fork_end` by key on its source's host |
 
 The node plugin spawns the `agentfs` binary for each volume rather than
@@ -133,12 +133,12 @@ tonic::Status` maps them: `InvalidArgument`, `NotFound`, `AlreadyExists`,
 `Internal`. A message says what to do about it. `Unavailable` means "not ready
 yet": the container orchestrator retries. A host's refusal maps by its kind:
 `fork_taken`, `key_unknown`, `key_ended` and `stale` to `FAILED_PRECONDITION`,
-`occupied` to `ALREADY_EXISTS`, `mount_failed` to `INTERNAL`, `draining` and
-`stopped` to `UNAVAILABLE`, `nested_not_built` and `approval_not_built` to
+`occupied` to `ALREADY_EXISTS`, `mount_failed` and `not_home` to `INTERNAL`, `draining`,
+`stopped` and `not_serving` to `UNAVAILABLE`, `nested_not_built` and `approval_not_built` to
 `INVALID_ARGUMENT`, each with the host's message. No call does network work,
 except through its children: a remote-backed CreateVolume's `agentfs init
---home` pushes to the home, and a remote-backed volume's host fetches from it
-at its start (a start that waits exits 69: `UNAVAILABLE`).
+--home` pushes to the home, and a remote-backed volume's host reads and
+writes its home's `line` on the plugin's `publish` and `unpublish`.
 
 ## Parameters
 

@@ -11,15 +11,17 @@
 #   a. P1 on A writes a counter every second; A's kubelet stopped, it still
 #      writes and A still pushes to the home's root;
 #   b. P1 frozen and its pushes settled, A tainted out of service: P2 starts
-#      on B, takes the line from P1 (the home's holder names P2, held, taken
-#      from P1, held), lays its cache out from the home's line (its
+#      on B, takes the line from P1 (the home's line is a stage held by P2,
+#      whose take replaced P1's hold), lays its cache out from the home's line (its
 #      VolumeStaged on the home's volume row), and its writes reach the root;
-#   c. P1 thawed: A's pushes land only as saves under its own hold
-#      (fenced/<P1's uid>/root holds A's newer counter), never on the root
-#      or the line, and every save under fenced/ is P1's;
+#   c. P1 thawed: A's cache is overtaken and fenced, and its pushes land
+#      only as saves under its own hold (fenced/<P1's uid>/root holds A's
+#      newer counter), never on the root or the line, and every save under
+#      fenced/ is P1's;
 #   d. A's kubelet started again: the old pod's unpublish saves A's tail
 #      (fenced/<P1's uid>/rows/volume ends with VolumeReleased Keep), A's
-#      cache is removed, and P2 still serves the root unchanged by A.
+#      cache is removed, and P2 still serves the root unchanged by A and
+#      still holds the line.
 #
 # Needs docker, kind, kubectl, helm, a kind cluster $KIND_CLUSTER (default
 # agentfs-node-death) made from ci/kind/two-workers.yaml with the image
@@ -38,6 +40,7 @@ DNS=agentfs-csi
 APPS=agentfs-csi-e2e-node-death
 DRIVER=agentfs.mcurcio.github.io
 BASE=/var/lib/agentfs-csi/volumes
+NODE_STATE=/var/lib/agentfs-csi/node
 PLUGIN_LABEL=app.kubernetes.io/name=agentfs-csi-node
 TAINT=node.kubernetes.io/out-of-service
 
@@ -272,7 +275,9 @@ V=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volume}')
 # The CSI volume id, `<pv>.home-origin`: the node's directory of the volume.
 HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
 assert_eq "$PV.home-origin" "$HANDLE" "the PV's handle names its home"
-docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no cache of the volume on A"
+docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no claim record of the volume on A"
+ID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.volumeId}')
+assert_eq serving "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A holds the volume's cache, serving"
 P=refs/agentfs/$V/v0
 ROOT=$P/root
 echo "volume $V ($PV), first pod $P1"
@@ -309,13 +314,18 @@ kubectl taint node "$NODE_A" "$TAINT=nodeshutdown:NoExecute"
 until_ok 300 "P2 is Ready on B" app_ready_on "$NODE_B"
 read -r P2 _ <<<"$(app_pod)"
 P2_UID=$(ka get pod "$P2" -o jsonpath='{.metadata.uid}')
-plugin_log "$NODE_B" | grep -F "tree CacheLaidOut: $V: at $R_A of the home origin" ||
-  fail "B's host never laid the cache out at the root A left"
+assert_eq "stage $P2_UID held" \
+  "$(line_field "$P/line" Kind) $(line_field "$P/line" Hold) $(line_field "$P/line" State)" \
+  "the home's line is a stage held by P2"
+TAKE_B=$(line_take_of "$P/line" "$P2_UID")
+[ -n "$TAKE_B" ] || fail "the home's line holds no take of P2"
+assert_eq "$P1_UID" "$(line_field "$TAKE_B" From)" "P2 took the line from P1, held: a forced move"
+# A lay-out is at the line value its take landed, whose tips are what A
+# last pushed.
+plugin_log "$NODE_B" | grep -F "tree CacheLaidOut: $V: at $TAKE_B of the home origin" ||
+  fail "B's host never laid the cache out at its take"
+assert_eq "$R_A" "$(line_field "$TAKE_B" Tip | sed -n 's/^root //p')" "B's take carries the root A left"
 pass "B laid its cache out at the root A left"
-holder() { rgit log -1 --format=%B "$P/holder" | sed -n "s/^$1: //p"; }
-assert_eq "$P2_UID held" "$(holder Agentfs-Holder-Pod) $(holder Agentfs-Holder-State)" \
-  "the home's holder names P2, held"
-assert_eq "$P1_UID held" "$(holder Agentfs-Holder-From)" "P2 took the line from P1, held: a forced move"
 LINE=$(rgit rev-parse "$P/rows/volume")
 assert_eq "VolumeStaged|$P2_UID" \
   "$(rgit log -1 --format='%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)' "$LINE")" \
@@ -334,8 +344,11 @@ assert_eq "$NODE_A" "$(nodes_of "$ROOT..$SAVE")" "the save's own commits are all
 assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root since A's death carries only B's saves"
 rgit merge-base --is-ancestor "$SAVE" "$ROOT" && fail "the root holds A's tail"
 pass "the root never takes A's tail"
-line_root() { rgit log -1 --format=%B "$P/line" | sed -n "s|^Agentfs-Line-Ref: $ROOT ||p"; }
+line_root() { rgit log -1 --format=%B "$P/line" | sed -n "s|^Agentfs-Line-Tip: root ||p"; }
 assert_eq "$(rgit rev-parse "$ROOT")" "$(line_root)" "the home's line names the root B pushed"
+plugin_log "$NODE_A" | grep -F "tree HomeOvertaken: $V: the home origin's line was written by pod $P2_UID" ||
+  fail "A's host was never judged overtaken by P2"
+assert_eq fenced "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A's cache is fenced"
 saves=$(rgit for-each-ref --format='%(refname)' "$P/fenced/")
 echo "$saves"
 [ -n "$saves" ] || fail "nothing saved under fenced/"
@@ -348,17 +361,18 @@ docker exec "$NODE_A" systemctl start kubelet
 until_ok 180 "A is Ready again" node_ready
 until_ok 120 "the node plugin on A is Ready" plugin_ready "$NODE_A"
 left() { plugin_log "$NODE_A" | grep -F "volume $HANDLE left this node"; }
-until_ok 420 "A's plugin settled the old pod's leaving" left
-plugin_log "$NODE_A" | grep -F "tree PushFenced: origin: $P/holder names pod $P2_UID" ||
-  fail "A's plugin log has no PushFenced line naming P2's hold"
+until_ok 420 "A's plugin removed the old pod's fenced cache" left
+plugin_log "$NODE_A" | grep -F "tree PushFenced: origin: another start holds the volume's line" ||
+  fail "A's plugin log has no PushFenced line"
 pass "A's plugin log names the fence"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
-pass "A holds no directory of the volume"
+docker exec "$NODE_A" test ! -e "$NODE_STATE/caches/$ID" || fail "A still holds its cache"
+pass "A holds no directory and no cache of the volume"
 # A stop's release keeps the volume: its subject is `VolumeReleased Keep`.
 assert_eq "VolumeReleased Keep" "$(rgit log -1 --format=%s "$P/fenced/$P1_UID/rows/volume")" \
   "A's volume row ends with its VolumeReleased, saved under P1's hold"
-assert_eq "$P2_UID held" "$(holder Agentfs-Holder-Pod) $(holder Agentfs-Holder-State)" \
-  "the home's holder still names P2"
+assert_eq "$P2_UID held" "$(line_field "$P/line" Hold) $(line_field "$P/line" State)" \
+  "the home's line still names P2, held"
 assert_eq "$LINE" "$(rgit rev-parse "$P/rows/volume")" "the home's volume row is still B's"
 assert_eq "$NODE_B" "$(nodes_of "$R_A..$ROOT")" "the root still carries only B's saves since A's death"
 in_pod "$P2" 'printf c > /data/c.txt'

@@ -90,6 +90,8 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 # The fake gRPC collector.
 tonic = { version = "0.14", default-features = false, features = ["server", "router"] }
 prost = "0.14"
+# A home on real git for the remote-backed host's tests (launcher_host.rs).
+agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 # A port that refuses connections and that no other test can be handed
 # (agentfs-core/tests/support/closed_port.rs).
 socket2 = "0.6.5"

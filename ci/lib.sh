@@ -142,3 +142,33 @@ lfs_faults() { # locations
     sleep 0.1
   done
 }
+
+# A remote-backed volume's home (docs/remotes.md "Homes"): one trailer of a
+# `line` commit, `Agentfs-Line-<field>` (Kind, State, Hold, Previous, From),
+# read with the caller's `rgit` (git on the home's repository).
+line_field() { # commit field
+  rgit log -1 --format=%B "$1" | sed -n "s/^Agentfs-Line-$2: //p"
+}
+
+# The `take` commit that gave <hold> the line <ref> holds: the line's
+# values walked back through each `Agentfs-Line-Previous`. Prints nothing
+# when no take of that hold is on the line.
+line_take_of() { # ref hold
+  local at
+  at=$(rgit rev-parse -q --verify "$1") || return 0
+  while [ -n "$at" ]; do
+    if [ "$(line_field "$at" Kind)" = take ] && [ "$(line_field "$at" Hold)" = "$2" ]; then
+      echo "$at"
+      return 0
+    fi
+    at=$(line_field "$at" Previous)
+  done
+}
+
+# The phase of a remote-backed volume's cache on a kind node, from its
+# record `<node-state>/caches/<id>/phase.json` (docs/csi.md): `laying_out`,
+# `serving`, `leaving`, `settled`, `fenced` or `removing`; nothing when the
+# node holds no cache of it.
+cache_phase() { # node node-state id
+  docker exec "$1" cat "$2/caches/$3/phase.json" 2>/dev/null | jq -r '.phase.kind' 2>/dev/null || true
+}

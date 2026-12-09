@@ -145,8 +145,8 @@ groups:
             volume recorded for {{ $value | humanizeDuration }}. Those changes
             are only in the node's cache: the node's death loses them, and a
             drain of the node waits until the home holds them. The host's log
-            says why (tree PushFailed, PushRefused, PushHeldBy or
-            PushNotSettled lines).
+            says why (tree HomeUnreachable, HomeWriteUnresolved, HomeRetry,
+            HomeRefused or HomeRefLocked lines).
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
       - alert: AgentfsHomeFencedSaves
         expr: |
@@ -157,7 +157,7 @@ groups:
         annotations:
           summary: "a remote-backed volume's changes reached home {{ $labels.remote }} only under fenced/ ({{ $labels.instance }})"
           description: >-
-            Another start holds the volume's line on home {{ $labels.remote }}
+            Another host took the volume's line on home {{ $labels.remote }}
             (a forced move: a node's death, or a drain or a reboot whose node
             was down past six minutes), so changes this host recorded and the
             line lacks were saved under the volume's fenced/ refs, not on its
@@ -171,12 +171,14 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "a remote-backed volume's planned stop was refused ({{ $labels.reason }}) ({{ $labels.instance }})"
+          summary: "a remote-backed volume's planned stop waits ({{ $labels.reason }}) ({{ $labels.instance }})"
           description: >-
-            A planned stop of a volume homed on {{ $labels.remote }} was
-            refused and its cache kept ({{ $labels.reason }}: forks_live is a
-            fork not dropped, unsettled a stop that ended without the home
-            settled). The pod's move waits; the node plugin stops it again.
+            A planned stop of a volume homed on {{ $labels.remote }} could
+            not release its line yet, and its cache is kept
+            ({{ $labels.reason }}: forks_live is a fork not dropped,
+            home_unreachable a home that cannot be reached, refused a home
+            that refused the write). The pod's move waits; the host tries
+            again.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
       - alert: AgentfsHomeForksLeft
         expr: agentfs_home_forks_left > 0
@@ -186,9 +188,25 @@ groups:
           summary: "forks of a remote-backed volume were left on home {{ $labels.remote }} ({{ $labels.instance }})"
           description: >-
             The cache's lay-out left {{ $value }} fork(s) whose rows on the
-            home were not dropped (a holder moved off without its stop):
+            home were not dropped (a pod moved off without its stop):
             their changes not landed in the root are not in the volume.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling
+      - alert: AgentfsHomeRefLocked
+        expr: |
+          increase(agentfs_home_ref_locked_total[10m]) > 0
+            or (agentfs_home_ref_locked_total > 0 unless agentfs_home_ref_locked_total offset 10m)
+        labels:
+          severity: critical
+        annotations:
+          summary: "a stale ref lock on home {{ $labels.remote }} refuses a remote-backed volume's writes ({{ $labels.instance }})"
+          description: >-
+            A push to home {{ $labels.remote }} that was killed left a ref
+            lock (a *.lock file in the home's repository), and git refuses
+            every write to that ref until it is removed. The volume's
+            recorded changes stay only in the node's cache, and its planned
+            stops wait. The host's log has tree HomeRefLocked lines naming
+            the lock.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home
       - alert: AgentfsRemoteMisconfigured
         expr: agentfs_remote_misconfigured > 0
         labels:

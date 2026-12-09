@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentfs_contracts::name::{RemoteName, VolumeName};
-use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::volume::VolumeId;
 use rustix::process::{Pid, Signal};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -329,17 +328,8 @@ pub fn home_init_spec(
     spec
 }
 
-/// What a remote-backed volume's host is started for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HomeHostStart {
-    /// A workload pod's view: `--staged-for <namespace>/<pod>/<uid>`.
-    StagedFor(PodContext),
-    /// A `leaving` record's push to its end: `--leaving`.
-    Leaving,
-}
-
-/// A remote-backed volume's host: what its start needs beside the state
-/// area, from its claim record and the profile.
+/// A remote-backed volume's host: what its start needs, from its claim
+/// record and the profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeHost {
     pub home: RemoteName,
@@ -351,14 +341,14 @@ pub struct HomeHost {
     /// rules a laid-out cache is written with.
     pub exclude: Option<PathBuf>,
     pub attributes: Option<PathBuf>,
-    pub start: HomeHostStart,
 }
 
-/// `host_spec` for a remote-backed volume: the same arguments and `--home
-/// <remote> --volume-id <id>`, an `--include` for each of its includes, the profile's
-/// `--exclude` and `--attributes` it has, then `--staged-for
-/// <namespace>/<pod>/<uid>` (each part empty when the CO sent none) or
-/// `--leaving`.
+/// `host_spec` for a remote-backed volume: the same arguments (its
+/// `--state` is not read) and `--home <remote> --volume-id <id> --cache
+/// <node-state>`, an `--include` for each of its includes, and the
+/// profile's `--exclude` and `--attributes` it has. The cache's phase
+/// record decides what the host resumes; the plugin's `publish` names the
+/// pod.
 pub fn home_host_spec(
     layout: &Layout,
     volume: &str,
@@ -372,6 +362,8 @@ pub fn home_host_spec(
         os(home.home.as_str()),
         os("--volume-id"),
         os(home.id.0.hyphenated().to_string()),
+        os("--cache"),
+        layout.cache_root().as_os_str().to_os_string(),
     ]);
     for include in &home.includes {
         spec.args
@@ -384,23 +376,6 @@ pub fn home_host_spec(
         if let Some(file) = file {
             spec.args.extend([os(flag), file.clone().into_os_string()]);
         }
-    }
-    match &home.start {
-        HomeHostStart::StagedFor(pod) => {
-            let part = |label: &Option<agentfs_contracts::name::Label>| {
-                label.as_ref().map_or("", |l| l.as_str()).to_owned()
-            };
-            spec.args.extend([
-                os("--staged-for"),
-                os(format!(
-                    "{}/{}/{}",
-                    part(&pod.namespace),
-                    part(&pod.pod),
-                    part(&pod.pod_uid)
-                )),
-            ]);
-        }
-        HomeHostStart::Leaving => spec.args.push(os("--leaving")),
     }
     spec
 }
@@ -467,7 +442,7 @@ mod tests {
     }
 
     /// A remote-backed volume's children: `--home`, and the host's id,
-    /// include and pod (or `--leaving`).
+    /// cache root and includes.
     #[test]
     fn home_arguments() {
         let name = VolumeName::parse("apps.data.pvc-1").unwrap();
@@ -487,34 +462,23 @@ mod tests {
         assert_eq!(home_volume_uuid("pvc-1"), id);
         assert_ne!(home_volume_uuid("pvc-2"), id);
         assert_eq!(id.0.get_version_num(), 5);
-        let label = |t| Some(agentfs_contracts::name::Label::parse(t).unwrap());
         let mut host = HomeHost {
             home,
             id: VolumeId(uuid::Uuid::from_u128(1)),
             includes: vec!["/p/example.config".into()],
             exclude: None,
             attributes: Some("/p/example.attributes".into()),
-            start: HomeHostStart::StagedFor(PodContext {
-                namespace: label("apps"),
-                pod: label("w-0"),
-                pod_uid: label("u-1"),
-                node: label("n1"),
-            }),
         };
         let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host);
         assert!(spec.control);
         assert!(
             strings(&spec).join(" ").ends_with(
                 "--node n1 --home server --volume-id 00000000-0000-0000-0000-000000000001 \
-                 --include /p/example.config --attributes /p/example.attributes --staged-for \
-                 apps/w-0/u-1"
+                 --cache /n --include /p/example.config --attributes /p/example.attributes"
             ),
             "{:?}",
             strings(&spec)
         );
-        host.start = HomeHostStart::Leaving;
-        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host);
-        assert_eq!(strings(&spec).last().map(String::as_str), Some("--leaving"));
         // On the chart's git server the volume's own settings come first,
         // so the profile's keys win.
         host.includes.insert(0, "/n/homes/pvc-1.config".into());

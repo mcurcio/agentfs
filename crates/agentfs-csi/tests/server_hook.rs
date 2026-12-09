@@ -1,7 +1,7 @@
 //! The chart's git server's update hook (examples/docker/git-server/hooks/update)
 //! run by the real `git` program on a bare repository named as the server
 //! names it, with the refs [`Prefix`] builds: a volume's repository takes
-//! only that volume's refs, `line` and `holder` moved as leased and every
+//! only that volume's refs, `line` moved as leased and every
 //! other ref only created or moved forward, no `inbox/*` and no deletion.
 
 use std::path::{Path, PathBuf};
@@ -92,7 +92,6 @@ fn hook_patterns_match_prefix() {
     let row = prefix.carried(CarriedRef::Row(RowRef::Volume));
     let verify = prefix.carried(CarriedRef::Verify);
     let line = prefix.line();
-    let holder = prefix.holder();
     let hold = Label::parse("hold-1").unwrap();
     let fenced = prefix.fenced(&hold, CarriedRef::Root);
     let fenced_notes = prefix.fenced(&hold, CarriedRef::Verify);
@@ -102,7 +101,7 @@ fn hook_patterns_match_prefix() {
     let collision = prefix.collision(TreeId::Root, found);
     let fenced_collision = prefix.fenced_collision(&hold, TreeId::Root, found);
 
-    // Every ref but `line` and `holder` is created, moved forward, and
+    // Every ref but `line` is created, moved forward, and
     // never moved back or sideways, even forced.
     for name in [
         &root,
@@ -126,14 +125,9 @@ fn hook_patterns_match_prefix() {
         );
         assert!(!s.push(&format!(":{}", name.as_str())), "delete {name:?}");
     }
-    // `line` and `holder` move as their writers lease them.
-    for name in [&line, &holder] {
-        assert!(s.push(&format!("{a}:{}", name.as_str())), "create {name:?}");
-        assert!(
-            s.push(&format!("+{other}:{}", name.as_str())),
-            "move {name:?}"
-        );
-    }
+    // `line` moves as its writers lease it.
+    assert!(s.push(&format!("{a}:{}", line.as_str())), "create line");
+    assert!(s.push(&format!("+{other}:{}", line.as_str())), "move line");
     // No deletion, no inbox, nothing outside the volume's prefix.
     assert!(!s.push(&format!(":{}", line.as_str())), "deletion");
     let inbox = format!("{}1", prefix.inbox_refs());

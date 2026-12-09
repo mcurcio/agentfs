@@ -274,11 +274,11 @@ async fn run(cli: Cli) -> Result<(), String> {
     let report = supervisor.reconcile().await;
     eprintln!(
         "reconciled: {} host(s) started, {} view(s) opened again, {} record(s) dropped, {} \
-         orphan cache(s) leaving, {} unreadable",
+         unsettled cache(s) given a host, {} unreadable",
         report.hosts,
         report.views,
         report.dropped,
-        report.orphans,
+        report.caches,
         report.unreadable.len()
     );
     eprintln!(

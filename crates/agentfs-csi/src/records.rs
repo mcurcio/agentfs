@@ -34,10 +34,10 @@ pub enum ClaimKind {
     /// A fork in `source`'s volume under the key `<handle>` (the fork-claim
     /// slice builds it).
     Fork { source: String },
-    /// A remote-backed volume's cache in `<base>/<handle>/state`, written by
-    /// NodePublish before its host starts and removed with the directory
-    /// once the home holds every change the cache recorded: the claim
-    /// itself lives on its home, never on a node.
+    /// A remote-backed volume, written by NodePublish before its host
+    /// starts and removed with the directory once its cache on this node
+    /// has settled: the claim itself lives on its home, never on a node,
+    /// and its cache is under the node state (`Layout::cache_root`).
     Remote {
         name: VolumeName,
         profile: String,
@@ -74,13 +74,6 @@ pub struct PublishedRecord {
     pub read_only: bool,
     pub pod: PodContext,
     pub label: ClientLabel,
-    /// A remote-backed volume's planned stop has begun: its view is closed
-    /// and its host pushes until the home holds every recorded change. Every
-    /// NodeUnpublish of the claim answers `ABORTED` until then, and a
-    /// restarted plugin starts a host with no view to finish the push; then
-    /// the record and the cache are removed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub leaving: bool,
 }
 
 /// Reads a record; `None` if there is none.
@@ -305,7 +298,6 @@ mod tests {
                 node: Some(Label::parse("n1").unwrap()),
             },
             label: ClientLabel::parse("csi-0123456789abcdef").unwrap(),
-            leaving: false,
         };
         let b = record("b", TreeRef::Fork(ForkKey::parse("b").unwrap()));
         let a = record("a", TreeRef::Root);

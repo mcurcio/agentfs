@@ -738,8 +738,8 @@ requests. `--namespace`, `--pod`, `--pod-uid` and `--node` are its own
 events' pod context and its telemetry resource's; each view's writer carries
 the pod context its `open` names.
 
-**Protocol, version 2.** One JSON object per line. The host writes `Hello`
-once (`{"v":2,"volume":NAME,"id":ID}`). After it, every request and every
+**Protocol, version 3.** One JSON object per line. The host writes `Hello`
+once (`{"v":3,"volume":NAME,"id":ID}`). After it, every request and every
 reply travels in an envelope with an id, as JSON-RPC's and LSP's do:
 
 ```text
@@ -752,7 +752,7 @@ unanswered, and need not wait for a reply before it sends the next. The host
 answers each request once, in an envelope that echoes its id, in any order.
 A parent reads `v` first and refuses another version: the CSI driver's
 plugin answers `FAILED_PRECONDITION` (`the host of volume <v> speaks host
-protocol v<n>, this plugin v2`) and never starts that host again, because the
+protocol v<n>, this plugin v3`) and never starts that host again, because the
 node plugin's image and its `agentfs` binary must be of one release.
 
 **What a request waits for.** A request is answered at once unless a `close`
@@ -783,6 +783,8 @@ for.
 | `reconcile` | | `{"reconciled":{"ended":N}}`: the launcher's clients that no open view uses are ended |
 | `fork_create` | `upstream` (a tree as in `open`), `key`, `settings` (Trees' `ForkSettings`) | `{"forked":{"tree":..}}` |
 | `fork_end` | `key` | `"ended"` |
+| `publish` | `pod` | `{"phase":{"record":RECORD,"answer":ANSWER}}`: a remote-backed volume's cache, its phase record after the step (`null`: no cache on this node) and the CSI answer, `"ok"` (serving), `{"unavailable":WHY}` or `{"aborted":WHY}` (`WHY` the wait, or `null`) |
+| `unpublish` | | as `publish`: `"ok"` once the cache has settled |
 
 Any request may instead get `{"refused":{"kind":KIND,"message":TEXT}}`. The
 kinds are exhaustive, so a parent maps each: `fork_taken` (the fork has had
@@ -790,7 +792,9 @@ its one writer), `key_unknown`, `key_ended`, `nested_not_built` (forks of
 forks), `approval_not_built` (`Landing::Approval`), `mount_failed`, `stale`
 (another source's stale mount at `at`), `occupied` (a view is open there with
 another tree, label or access), `draining` and `stopped` (the actor stopped
-after a recording failure). The message carries the real error. A malformed
+after a recording failure), `not_home` (`publish` or `unpublish` to a
+node-homed host) and `not_serving` (a remote-backed host's cache can no
+longer serve: leaving, fenced or removed). The message carries the real error. A malformed
 line, and a request whose id is already in flight, is the last one read: the
 host stops and exits 2.
 
@@ -808,6 +812,20 @@ can repeat a request after a crash. The `mount` command's flags for these
 choices (`--writer`, `--read-only`, `--on-stale-mount`) are not used: the
 request names the label and access, and a stale mount of the view's own
 source is always stacked over.
+
+**A remote-backed volume** (`--home REMOTE --volume-id UUID --cache
+ROOT`). The host takes the lock `<ROOT>/locks/<id>` (exit 75 while another
+holds it), resumes the cache `<ROOT>/caches/<id>/` from its phase record,
+and writes `Hello` before anything is laid out. `publish` names the pod: the
+host takes the home's `line` for it, lays the cache out, runs the patch
+queue and opens the views, answering `unavailable` until it serves.
+`unpublish` closes the views and releases the line once every record is
+built and no fork is live, answering `aborted` until the cache has settled;
+then the cache is removed and the host exits 0. `open`, `reconcile` and the
+fork requests wait until the cache serves, then are answered in arrival
+order. End of input or a signal leaves the record and the line for the next
+host: exit 3 while the node holds a cache, 0 when it holds none. Only
+`unpublish` releases the line.
 
 **Exit status.** 0 once the volume is released; 1 for a refusal at boot or a
 stopped actor; 2 without a control channel or after a malformed line; 3 when

@@ -80,9 +80,6 @@ pub const POINTS: &[&str] = &[
     "service.integrate_attached",
     "service.integrate_applied",
     "service.patch_integrated",
-    // A remote-backed volume's settling stop, as if history stopped before
-    // the stop's values were read (agentfs_service::Domains::stop_settled).
-    "service.settle_history_stopped",
     // The recording engine, and its FUSE layer and daemon.
     //
     // The synchronous step.

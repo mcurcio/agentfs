@@ -5,16 +5,18 @@
 //! when the test asked for that). A fake mounter keeps an in-memory mount
 //! table. Time is paused, so the restart backoff runs at once.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use agentfs_contracts::audit::UnixNanos;
 use agentfs_contracts::host::{
     Envelope, HOST_PROTOCOL, Refusal, RefusalKind, Reply, Request, TreeRef,
 };
 use agentfs_contracts::name::{ClientLabel, ForkKey, Label, RemoteName, VolumeName};
+use agentfs_contracts::phase::{Answer, Blocked, PhaseRecord, PhaseStamp, Writer};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::{ForkSettings, Landing};
@@ -24,7 +26,6 @@ use agentfs_csi::launcher::{Exit, Launcher, ProcessSpec, RecentLog, Spawned, pus
 use agentfs_csi::layout::{Layout, target_key};
 use agentfs_csi::mounter::Mounter;
 use agentfs_csi::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
-use agentfs_csi::server_home::Login;
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor, ViewSpec};
 use agentfs_fuse::MountState;
 use agentfs_os::file_lock::{FileLock, Mode};
@@ -66,6 +67,10 @@ struct World {
     start_exit: Option<i32>,
     /// What a host that exits before its hello logs.
     start_log: Vec<String>,
+    /// What the next `publish` requests are answered, in order; then `ok`.
+    publish: VecDeque<Answer>,
+    /// What the next `unpublish` requests are answered, in order; then `ok`.
+    unpublish: VecDeque<Answer>,
 }
 
 #[derive(Clone)]
@@ -157,6 +162,8 @@ fn describe(request: &Request) -> String {
         Request::Reconcile => "reconcile".into(),
         Request::ForkCreate { key, .. } => format!("fork_create {}", key.as_str()),
         Request::ForkEnd { key } => format!("fork_end {}", key.as_str()),
+        Request::Publish { .. } => "publish".into(),
+        Request::Unpublish => "unpublish".into(),
     }
 }
 
@@ -184,6 +191,8 @@ impl Launcher for Fake {
         }
         let volume = spec.label.strip_prefix("host ").unwrap().to_owned();
         let name = arg_after(&spec, "--volume").unwrap();
+        let id = arg_after(&spec, "--volume-id")
+            .unwrap_or_else(|| "01234567-89ab-4def-8123-456789abcdef".to_owned());
         let (ours, theirs) = tokio::net::UnixStream::pair()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (kill, mut killed) = oneshot::channel();
@@ -237,9 +246,7 @@ impl Launcher for Fake {
         tokio::spawn(async move {
             let (read, write) = theirs.into_split();
             let write = Arc::new(AsyncMutex::new(write));
-            let hello = format!(
-                "{{\"v\":{hello_v},\"volume\":\"{name}\",\"id\":\"01234567-89ab-4def-8123-456789abcdef\"}}\n"
-            );
+            let hello = format!("{{\"v\":{hello_v},\"volume\":\"{name}\",\"id\":\"{id}\"}}\n");
             write
                 .lock()
                 .await
@@ -273,6 +280,18 @@ impl Launcher for Fake {
                                 stacked: false,
                             },
                             Request::Close { .. } => Reply::Closed,
+                            Request::Publish { .. } | Request::Unpublish => {
+                                let mut world = world.lock().unwrap();
+                                let queue = if matches!(request, Request::Publish { .. }) {
+                                    &mut world.publish
+                                } else {
+                                    &mut world.unpublish
+                                };
+                                Reply::Phase {
+                                    record: None,
+                                    answer: queue.pop_front().unwrap_or(Answer::Ok),
+                                }
+                            }
                             Request::Reconcile => Reply::Reconciled { ended: 0 },
                             Request::ForkCreate { .. } | Request::ForkEnd { .. } => {
                                 let refusal = world.lock().unwrap().fork_refusal;
@@ -404,8 +423,14 @@ impl Node {
         .unwrap();
     }
 
-    /// A remote-backed claim `v`, as NodePublish records it.
+    /// A remote-backed claim `v` of the volume [`HOME_ID`], as NodePublish
+    /// records it.
     fn remote(&self, v: &str) {
+        self.remote_with(v, HOME_ID);
+    }
+
+    /// A remote-backed claim `v` of the volume `id`.
+    fn remote_with(&self, v: &str, id: &str) {
         records::store_claim(
             &self.layout,
             v,
@@ -416,7 +441,7 @@ impl Node {
                     name: VolumeName::parse(&format!("n-{v}")).unwrap(),
                     profile: "p".into(),
                     home: RemoteName::parse("server").unwrap(),
-                    id: HOME_ID.parse().unwrap(),
+                    id: id.parse().unwrap(),
                     install: None,
                 },
             },
@@ -633,7 +658,6 @@ async fn unpublish_without_a_host_detaches_the_target() {
             read_only: false,
             pod: PodContext::default(),
             label: ClientLabel::parse("csi-x").unwrap(),
-            leaving: false,
         },
     )
     .unwrap();
@@ -665,7 +689,6 @@ async fn reconcile_drops_a_record_whose_target_is_gone() {
                 read_only: false,
                 pod: PodContext::default(),
                 label: ClientLabel::parse(&format!("csi-{}", target_key(target))).unwrap(),
-                leaving: false,
             },
         )
         .unwrap();
@@ -1143,7 +1166,6 @@ async fn a_host_of_another_protocol_is_refused_and_not_retried() {
             read_only: false,
             pod: PodContext::default(),
             label: ClientLabel::parse("csi-x").unwrap(),
-            leaving: false,
         },
     )
     .unwrap();
@@ -1205,7 +1227,6 @@ async fn a_busy_restart_waits_for_the_lease() {
             read_only: false,
             pod: PodContext::default(),
             label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
-            leaving: false,
         },
     )
     .unwrap();
@@ -1235,165 +1256,340 @@ async fn a_busy_restart_waits_for_the_lease() {
     n.sup.shutdown().await;
 }
 
-/// A remote-backed volume's host starts staged for the pod with its home,
-/// id and the profile's files (no rules installed by the plugin). Its
-/// unpublish closes the view and answers ABORTED while the host pushes to
-/// its home: a host that stops short is started again with `--leaving`, and
-/// once one exits 0 the record and the whole cache are gone and the
-/// unpublish answers OK.
+/// The cache's phase record, as its host writes it, of the remote-backed
+/// volume `id`: `phase` as JSON (`kind` and its fields).
+fn write_phase(n: &Node, id: &str, phase: serde_json::Value) {
+    let stamp = PhaseStamp {
+        at: UnixNanos(1),
+        node: Label::parse("node-1").unwrap(),
+        pid: 1,
+        by: Writer::Host,
+    };
+    let record = PhaseRecord {
+        version: PhaseRecord::VERSION,
+        volume: id.parse().unwrap(),
+        phase: serde_json::from_value(phase).unwrap(),
+        created: stamp.clone(),
+        changed: stamp,
+    };
+    let dir = n.layout.node_state.join("caches").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("phase.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    let read = agentfs_engine::cache::CacheDir::read_phase(&n.layout.node_state, record.volume);
+    assert_eq!(
+        read.unwrap(),
+        Some(record),
+        "the cache reads the record back"
+    );
+}
+
+/// A `Serving` phase, its line value any commit's.
+fn serving() -> serde_json::Value {
+    serde_json::json!({
+        "kind": "serving",
+        "hold": "uid-1",
+        "line": "0123456789abcdef0123456789abcdef01234567",
+        "pending": null,
+    })
+}
+
+fn published(n: &Node, handle: &str, target: &Path) {
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: handle.into(),
+            volume: handle.into(),
+            tree: TreeRef::Root,
+            target: target.to_path_buf(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(target))).unwrap(),
+        },
+    )
+    .unwrap();
+}
+
+fn is_publish(request: &Request) -> bool {
+    matches!(request, Request::Publish { .. })
+}
+
+/// A remote-backed volume's NodePublish: its host started with its home,
+/// id, cache root and the profile's files (no rules installed by the
+/// plugin, no pod named), then asked `publish` with the pod. While it
+/// answers `unavailable` the CO is told UNAVAILABLE, naming the wait, and
+/// no view is opened or recorded; once it answers `ok` the view is opened
+/// at the target and recorded, on the same host.
 #[tokio::test(start_paused = true)]
-async fn a_remote_backed_volume_leaves_once_its_home_holds_everything() {
+async fn a_remote_backed_publish_opens_once_its_host_serves() {
     let n = Node::new();
     n.remote("v");
-    n.fake.world.lock().unwrap().eof_exit = None;
+    n.fake
+        .world
+        .lock()
+        .unwrap()
+        .publish
+        .push_back(Answer::Unavailable(Some(Blocked::HomeUnreachable)));
     let a = n.target("a");
-    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let waits = n.sup.publish(n.view("v", "v", &a)).await;
+    assert!(
+        matches!(&waits, Err(Error::Unavailable(m)) if m.contains("its home cannot be reached")),
+        "{waits:?}"
+    );
     let spec = n.spec(0);
     assert_eq!(arg_after(&spec, "--home").as_deref(), Some("server"));
     assert_eq!(arg_after(&spec, "--volume-id").as_deref(), Some(HOME_ID));
-    assert_eq!(arg_after(&spec, "--staged-for").as_deref(), Some("/p-0/"));
-    let exclude = n.layout.profiles.join("p.exclude");
+    assert_eq!(
+        arg_after(&spec, "--cache").map(PathBuf::from),
+        Some(n.layout.node_state.clone())
+    );
     assert_eq!(
         arg_after(&spec, "--exclude").map(PathBuf::from),
-        Some(exclude)
+        Some(n.layout.profiles.join("p.exclude"))
     );
     assert!(arg_after(&spec, "--attributes").is_none());
-    assert!(
-        !n.layout.state("v").exists(),
-        "the plugin installs no rules in a cache"
-    );
-    // The cache the host laid out.
-    fs::create_dir_all(n.layout.state("v")).unwrap();
-
-    let aborted = |r: Result<(), Error>| matches!(r, Err(Error::Aborted(_)));
-    assert!(aborted(n.sup.unpublish("v", &a).await));
-    assert!(!a.exists(), "the target goes with the view");
-    let (records, _) = records::load_published(&n.layout);
-    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
-    assert!(aborted(n.sup.unpublish("v", &a).await));
-    assert!(aborted(n.sup.publish(n.view("v", "v", &a)).await));
-
-    // The host stops short of its home: started again, leaving.
-    n.fake.until("eof host v", 1).await;
-    n.fake.exit(0, Exit::Code(1));
-    n.fake.until("spawn host v", 2).await;
-    let spec = n.spec(1);
-    assert_eq!(
-        spec.args
-            .last()
-            .map(|a| a.to_string_lossy().into_owned())
-            .as_deref(),
-        Some("--leaving")
-    );
     assert!(arg_after(&spec, "--staged-for").is_none());
     assert!(
-        !n.fake.requests(1).iter().any(|r| open_at(r).is_some()),
-        "a leaving host opens no view"
+        !n.layout.state("v").exists(),
+        "no rules installed by the plugin"
     );
-    n.fake.until("eof host v", 2).await;
-    assert!(aborted(n.sup.unpublish("v", &a).await));
-    // A server-homed volume's login and settings, as NodePublish and the
-    // host start wrote them: they leave with the volume.
-    n.sup
-        .store_login(
-            "v",
-            &Login {
-                username: "east.n.v".into(),
-                password: "secret".into(),
-            },
-        )
-        .unwrap();
-    fs::create_dir_all(n.layout.home_settings("v").parent().unwrap()).unwrap();
-    fs::write(n.layout.home_settings("v"), "[remote]").unwrap();
-    n.sup
-        .store_login(
-            "w",
-            &Login {
-                username: "east.n.w".into(),
-                password: "secret".into(),
-            },
-        )
-        .unwrap();
-    n.fake.exit(1, Exit::Code(0));
-    settle().await;
     assert!(records::load_published(&n.layout).0.is_empty());
-    assert!(
-        !n.layout.volume_dir("v").exists(),
-        "the cache and its claim record are removed"
+    assert!(!n.fake.requests(0).iter().any(|r| open_at(r).is_some()));
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    assert_eq!(n.fake.hosts(), 1, "the host was kept");
+    let requests = n.fake.requests(0);
+    let publishes: Vec<_> = requests
+        .iter()
+        .filter_map(|r| match r {
+            Request::Publish { pod } => Some(pod.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(publishes, vec![n.view("v", "v", &a).pod; 2]);
+    assert_eq!(
+        requests.iter().filter_map(open_at).collect::<Vec<_>>(),
+        vec![a.as_path()]
     );
-    assert!(
-        !n.layout.login("v").exists() && !n.layout.home_settings("v").exists(),
-        "a volume's login leaves the node with it"
-    );
-    assert!(n.layout.login("w").exists(), "another volume's login stays");
-    n.sup.unpublish("v", &a).await.unwrap();
-    assert_eq!(n.fake.hosts(), 2);
+    assert_eq!(records::load_published(&n.layout).0.len(), 1);
 }
 
-/// A restarted plugin finishes a leaving: a host with no view, `--leaving`,
-/// whose exit 0 removes the record and the cache.
+/// What a home host answers an `unpublish` is what NodeUnpublish answers:
+/// `aborted` is ABORTED, `unavailable` UNAVAILABLE, `ok` OK with the view's
+/// record and target removed, and with them the settled claim's own files.
+/// The host closes the view itself: the plugin asks no close.
+///
+/// Mutation: map `Aborted` to OK.
 #[tokio::test(start_paused = true)]
-async fn reconcile_finishes_a_leaving() {
+async fn unpublish_answer_maps() {
     let n = Node::new();
     n.remote("v");
     let a = n.target("a");
-    records::store_published(
-        &n.layout,
-        &PublishedRecord {
-            v: RECORD_VERSION,
-            handle: "v".into(),
-            volume: "v".into(),
-            tree: TreeRef::Root,
-            target: a.clone(),
-            read_only: false,
-            pod: PodContext::default(),
-            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
-            leaving: true,
-        },
-    )
-    .unwrap();
-    fs::create_dir_all(n.layout.state("v")).unwrap();
-    let report = n.sup.reconcile().await;
-    assert_eq!((report.hosts, report.dropped), (0, 0));
-    n.fake.until("eof host v", 1).await;
-    settle().await;
-    assert_eq!(
-        n.spec(0)
-            .args
-            .last()
-            .map(|a| a.to_string_lossy().into_owned())
-            .as_deref(),
-        Some("--leaving")
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    n.fake.world.lock().unwrap().unpublish.extend([
+        Answer::Aborted(Some(Blocked::Building)),
+        Answer::Unavailable(None),
+        Answer::Ok,
+    ]);
+    let aborted = n.sup.unpublish("v", &a).await;
+    assert!(
+        matches!(&aborted, Err(Error::Aborted(m)) if m.contains("its journal is being built")),
+        "{aborted:?}"
     );
+    assert_eq!(records::load_published(&n.layout).0.len(), 1);
+    assert!(a.exists());
+    let unavailable = n.sup.unpublish("v", &a).await;
+    assert!(
+        matches!(unavailable, Err(Error::Unavailable(_))),
+        "{unavailable:?}"
+    );
+    n.sup.unpublish("v", &a).await.unwrap();
     assert!(records::load_published(&n.layout).0.is_empty());
-    assert!(!n.layout.volume_dir("v").exists());
+    assert!(!a.exists(), "the target goes");
+    assert!(
+        !n.layout.volume_dir("v").exists(),
+        "the settled claim's record goes"
+    );
+    let requests = n.fake.requests(0);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| matches!(r, Request::Unpublish))
+            .count(),
+        3
+    );
+    assert!(!requests.iter().any(|r| matches!(r, Request::Close { .. })));
+}
 
-    // A leaving with no cache had nothing to push: no host, all removed.
+/// NodeUnpublish of a remote-backed claim with no host running reads its
+/// cache's phase record: settled answers OK, with no host; `Serving` starts
+/// a host, which settles it, and answers ABORTED with the record kept.
+///
+/// Mutation: answer OK with no host.
+#[tokio::test(start_paused = true)]
+async fn unpublish_without_a_host_reads_the_record() {
     let n = Node::new();
     n.remote("v");
-    let mut record = records::load_published(&n.layout).0;
-    assert!(record.is_empty());
-    records::store_published(
-        &n.layout,
-        &PublishedRecord {
-            v: RECORD_VERSION,
-            handle: "v".into(),
-            volume: "v".into(),
-            tree: TreeRef::Root,
-            target: a.clone(),
-            read_only: false,
-            pod: PodContext::default(),
-            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
-            leaving: true,
-        },
-    )
-    .unwrap();
-    n.sup.reconcile().await;
-    settle().await;
-    record = records::load_published(&n.layout).0;
-    assert!(record.is_empty(), "{record:?}");
-    assert_eq!(n.fake.hosts(), 0);
-    assert!(!n.layout.volume_dir("v").exists());
+    let a = n.target("a");
+    fs::create_dir_all(&a).unwrap();
+    published(&n, "v", &a);
+    write_phase(
+        &n,
+        HOME_ID,
+        serde_json::json!({"kind": "settled", "line": null}),
+    );
+    n.sup.unpublish("v", &a).await.unwrap();
+    assert_eq!(n.fake.hosts(), 0, "no host for a settled cache");
+    assert!(records::load_published(&n.layout).0.is_empty());
+    assert!(!a.exists());
+
+    let n = Node::new();
+    n.remote("v");
+    fs::create_dir_all(&a).unwrap();
+    published(&n, "v", &a);
+    write_phase(&n, HOME_ID, serving());
+    let aborted = n.sup.unpublish("v", &a).await;
+    assert!(matches!(aborted, Err(Error::Aborted(_))), "{aborted:?}");
+    assert_eq!(n.fake.hosts(), 1, "a host is started to settle it");
+    assert_eq!(records::load_published(&n.layout).0.len(), 1);
+    assert!(n.layout.csi_json("v").exists());
+}
+
+/// A plugin restart's replay of a remote-backed view opens it again on its
+/// new host, and never asks `publish`: only NodePublish grants a take.
+///
+/// Mutation: send `Publish` on a plugin restart's replay.
+#[tokio::test(start_paused = true)]
+async fn replay_never_publishes() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    fs::create_dir_all(&a).unwrap();
+    published(&n, "v", &a);
+    write_phase(&n, HOME_ID, serving());
+    let report = n.sup.reconcile().await;
+    assert_eq!(report.hosts, 1);
+    n.fake.until("reconcile", 1).await;
+    let requests = n.fake.requests(0);
+    assert_eq!(
+        requests.iter().filter_map(open_at).collect::<Vec<_>>(),
+        vec![a.as_path()]
+    );
+    assert!(!requests.iter().any(is_publish), "{requests:?}");
+}
+
+/// The plugin's shutdown closes a home host's channel and never asks
+/// `unpublish`: the line stays held for the next host.
+///
+/// Mutation: send `Unpublish` at the shutdown.
+#[tokio::test(start_paused = true)]
+async fn plugin_restart_keeps_line() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    n.sup.shutdown().await;
+    n.fake.until("eof host v", 1).await;
+    let requests = n.fake.requests(0);
+    assert!(
+        !requests.iter().any(|r| matches!(r, Request::Unpublish)),
+        "{requests:?}"
+    );
+    assert_eq!(records::load_published(&n.layout).0.len(), 1);
+}
+
+/// A home host that exits while its cache is not settled is started again
+/// on the backoff, its view replayed with no `publish`; one that exits once
+/// its cache has settled is not.
+#[tokio::test(start_paused = true)]
+async fn a_home_host_restarts_until_its_cache_settles() {
+    let n = Node::new();
+    n.remote("v");
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    write_phase(&n, HOME_ID, serving());
+    n.fake.kill(0);
+    n.fake.until("spawn host v", 2).await;
+    // Each host's first calls end with a reconcile.
+    n.fake.until("reconcile", 2).await;
+    assert!(!n.fake.requests(1).iter().any(is_publish));
+    assert_eq!(
+        n.fake
+            .requests(1)
+            .iter()
+            .filter_map(open_at)
+            .collect::<Vec<_>>(),
+        vec![a.as_path()]
+    );
+    write_phase(&n, HOME_ID, serde_json::json!({"kind": "removing"}));
+    n.fake.exit(1, Exit::Code(0));
+    for _ in 0..10 {
+        settle().await;
+    }
+    assert_eq!(
+        n.fake.hosts(),
+        2,
+        "a settled cache's host is not started again"
+    );
+    assert!(
+        n.layout.csi_json("v").exists(),
+        "the claim stays while its view's record does"
+    );
+}
+
+/// At plugin start each remote-backed cache whose phase record is not
+/// settled gets a host, with no record naming it; a remote-backed claim
+/// whose cache settled and that no record names is forgotten.
+#[tokio::test(start_paused = true)]
+async fn reconcile_starts_a_host_per_unsettled_cache() {
+    let n = Node::new();
+    n.remote("v");
+    write_phase(
+        &n,
+        HOME_ID,
+        serde_json::json!({"kind": "fenced", "hold": "uid-1", "view_open": false, "saved": false}),
+    );
+    n.remote_with("w", "0123abcd-0000-4000-8000-000000000002");
+    let report = n.sup.reconcile().await;
+    assert_eq!((report.caches, report.hosts), (1, 1), "{report:?}");
+    assert_eq!(n.spec(0).label, "host v");
+    assert!(n.layout.csi_json("v").exists());
+    assert!(
+        !n.layout.volume_dir("w").exists(),
+        "a settled claim is forgotten"
+    );
+}
+
+/// A remote-backed host that exits before it served, at any code: the CO
+/// (the pod's events) is told why in a few words, and never the host's log,
+/// which can name the home's URL.
+#[tokio::test(start_paused = true)]
+async fn a_remote_backed_hosts_log_never_reaches_the_co() {
+    let url = "https://user@git.example.com/acme/home.git";
+    for code in [1, 2, 3] {
+        let n = Node::new();
+        n.remote("v");
+        {
+            let mut world = n.fake.world.lock().unwrap();
+            world.start_exit = Some(code);
+            world.start_log = vec![format!(
+                "tree HomeUnfit: server: fetching {url}: fatal: something went wrong"
+            )];
+        }
+        let a = n.target("a");
+        let published = n.sup.publish(n.view("v", "v", &a)).await;
+        let Err(error) = published else {
+            panic!("exit {code}: published");
+        };
+        let message = format!("{error:?}");
+        assert!(
+            !message.contains("example.com") && !message.contains("HomeUnfit"),
+            "exit {code}: {message}"
+        );
+        assert!(
+            message.contains("node plugin's log"),
+            "exit {code}: {message}"
+        );
+    }
 }
 
 /// CreateVolume of a remote-backed class runs `agentfs init --home` in a
@@ -1424,385 +1620,4 @@ async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
     );
     assert!(!state.exists(), "the scratch state area is removed");
     assert!(!n.layout.volume_dir("v").exists());
-}
-
-/// A plugin that died between a remote-backed view's close and its leaving
-/// mark: the record is not leaving and its target is gone. Reconcile does
-/// not drop it: the view leaves, its host started with `--leaving`, and the
-/// record and cache go only once the host exits 0.
-#[tokio::test(start_paused = true)]
-async fn reconcile_lets_a_remote_backed_view_whose_target_is_gone_leave() {
-    let n = Node::new();
-    n.remote("v");
-    let gone = n.dir.path().join("pods/gone/mount");
-    records::store_published(
-        &n.layout,
-        &PublishedRecord {
-            v: RECORD_VERSION,
-            handle: "v".into(),
-            volume: "v".into(),
-            tree: TreeRef::Root,
-            target: gone.clone(),
-            read_only: false,
-            pod: PodContext::default(),
-            label: ClientLabel::parse(&format!("csi-{}", target_key(&gone))).unwrap(),
-            leaving: false,
-        },
-    )
-    .unwrap();
-    fs::create_dir_all(n.layout.state("v")).unwrap();
-    n.fake.world.lock().unwrap().eof_exit = None;
-    let report = n.sup.reconcile().await;
-    assert_eq!(report.dropped, 0, "a remote-backed view is never dropped");
-    n.fake.until("eof host v", 1).await;
-    assert_eq!(
-        n.spec(0)
-            .args
-            .last()
-            .map(|a| a.to_string_lossy().into_owned())
-            .as_deref(),
-        Some("--leaving")
-    );
-    let (records, _) = records::load_published(&n.layout);
-    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
-    assert!(
-        n.layout.state("v").exists(),
-        "the cache is kept until it settles"
-    );
-    n.fake.exit(0, Exit::Code(0));
-    settle().await;
-    assert!(records::load_published(&n.layout).0.is_empty());
-    assert!(!n.layout.volume_dir("v").exists());
-}
-
-/// A remote-backed volume's host that exits 69 (its start waits: the home
-/// unreachable, lost or diverged) is answered UNAVAILABLE, so the kubelet
-/// retries.
-#[tokio::test(start_paused = true)]
-async fn a_host_whose_start_waits_is_unavailable() {
-    let n = Node::new();
-    n.remote("v");
-    n.fake.world.lock().unwrap().start_exit = Some(69);
-    let a = n.target("a");
-    let published = n.sup.publish(n.view("v", "v", &a)).await;
-    assert!(
-        matches!(&published, Err(Error::Unavailable(m)) if m.contains("waits for its home")),
-        "{published:?}"
-    );
-    assert!(records::load_published(&n.layout).0.is_empty());
-}
-
-/// A remote-backed cache no published record names (a crash between a
-/// leaving's record and its cache, or an open that failed after its host
-/// laid the cache out) leaves at plugin start as a planned stop does: its
-/// host started with `--leaving`, a publish answered ABORTED meanwhile, and
-/// the volume directory removed once it exits 0. A remote-backed volume
-/// directory with no cache is removed at once.
-#[tokio::test(start_paused = true)]
-async fn reconcile_settles_a_cache_no_record_names() {
-    let n = Node::new();
-    n.remote("v");
-    n.remote("w");
-    fs::create_dir_all(n.layout.state("v")).unwrap();
-    n.fake.world.lock().unwrap().eof_exit = None;
-    let report = n.sup.reconcile().await;
-    assert_eq!((report.orphans, report.hosts), (1, 0), "{report:?}");
-    assert!(
-        !n.layout.volume_dir("w").exists(),
-        "a claim with no cache holds nothing to push"
-    );
-    n.fake.until("eof host v", 1).await;
-    let spec = n.spec(0);
-    assert_eq!(
-        spec.args
-            .last()
-            .map(|a| a.to_string_lossy().into_owned())
-            .as_deref(),
-        Some("--leaving")
-    );
-    assert!(arg_after(&spec, "--staged-for").is_none());
-    let a = n.target("a");
-    let published = n.sup.publish(n.view("v", "v", &a)).await;
-    assert!(matches!(published, Err(Error::Aborted(_))), "{published:?}");
-    assert!(n.layout.state("v").exists(), "kept until it settles");
-    n.fake.exit(0, Exit::Code(0));
-    settle().await;
-    assert!(!n.layout.volume_dir("v").exists());
-    assert!(records::load_published(&n.layout).0.is_empty());
-    assert_eq!(n.fake.hosts(), 1);
-}
-
-/// A leaving removes its cache before its record, the state area renamed
-/// first: a plugin that died mid-removal finds a leaving record and a
-/// `state.settled`, starts no host and finishes the removal.
-#[tokio::test(start_paused = true)]
-async fn a_leaving_cut_short_mid_removal_finishes_it() {
-    let n = Node::new();
-    n.remote("v");
-    let a = n.target("a");
-    records::store_published(
-        &n.layout,
-        &PublishedRecord {
-            v: RECORD_VERSION,
-            handle: "v".into(),
-            volume: "v".into(),
-            tree: TreeRef::Root,
-            target: a.clone(),
-            read_only: false,
-            pod: PodContext::default(),
-            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
-            leaving: true,
-        },
-    )
-    .unwrap();
-    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/objects")).unwrap();
-    n.sup.reconcile().await;
-    settle().await;
-    assert_eq!(n.fake.hosts(), 0, "a settled cache is never served");
-    assert!(!n.layout.volume_dir("v").exists());
-    assert!(records::load_published(&n.layout).0.is_empty());
-}
-
-/// A leaving whose cache is beside a `state.settled` left by a removal cut
-/// short after the claim record went (not empty: `remove_dir_all` stopped
-/// partway) removes that remnant, which is settled by construction, then
-/// its cache and record: the leaving ends.
-#[tokio::test(start_paused = true)]
-async fn a_settled_remnant_never_holds_a_leaving() {
-    let n = Node::new();
-    n.remote("v");
-    let a = n.target("a");
-    records::store_published(
-        &n.layout,
-        &PublishedRecord {
-            v: RECORD_VERSION,
-            handle: "v".into(),
-            volume: "v".into(),
-            tree: TreeRef::Root,
-            target: a.clone(),
-            read_only: false,
-            pod: PodContext::default(),
-            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
-            leaving: true,
-        },
-    )
-    .unwrap();
-    fs::create_dir_all(n.layout.state("v").join("history.git")).unwrap();
-    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/history.git")).unwrap();
-    n.sup.reconcile().await;
-    n.fake.until("eof host v", 1).await;
-    settle().await;
-    assert!(records::load_published(&n.layout).0.is_empty());
-    assert!(!n.layout.volume_dir("v").exists());
-}
-
-/// A volume directory holding only a `state.settled` remnant (a removal cut
-/// short after its claim record went) is removed at the plugin's start.
-#[tokio::test(start_paused = true)]
-async fn a_lone_settled_remnant_is_removed_at_reconcile() {
-    let n = Node::new();
-    fs::create_dir_all(n.layout.volume_dir("v").join("state.settled/objects")).unwrap();
-    n.sup.reconcile().await;
-    settle().await;
-    assert_eq!(n.fake.hosts(), 0);
-    assert!(!n.layout.volume_dir("v").exists());
-}
-
-/// A leaving whose cache cannot be removed (here a file `state.settled`
-/// beside the state area, so the removal that comes first fails) keeps its
-/// record and its whole state area: nothing is half removed, and the
-/// record still names the cache for the next plugin start. The record goes
-/// only after the cache.
-#[tokio::test(start_paused = true)]
-async fn a_cache_not_removed_keeps_its_leaving_record_and_state() {
-    let n = Node::new();
-    n.remote("v");
-    let a = n.target("a");
-    records::store_published(
-        &n.layout,
-        &PublishedRecord {
-            v: RECORD_VERSION,
-            handle: "v".into(),
-            volume: "v".into(),
-            tree: TreeRef::Root,
-            target: a.clone(),
-            read_only: false,
-            pod: PodContext::default(),
-            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
-            leaving: true,
-        },
-    )
-    .unwrap();
-    fs::create_dir_all(n.layout.state("v").join("history.git")).unwrap();
-    fs::write(n.layout.volume_dir("v").join("state.settled"), b"").unwrap();
-    n.sup.reconcile().await;
-    n.fake.until("eof host v", 1).await;
-    settle().await;
-    let records = records::load_published(&n.layout).0;
-    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
-    assert!(
-        n.layout.state("v").join("history.git").exists(),
-        "the state area is kept whole"
-    );
-}
-
-/// A restarted plugin whose host refuses a remote-backed claim's recorded
-/// view: the record is marked leaving, never dropped, and the reconcile
-/// returns without waiting for the home (the settling stop runs in the
-/// leaving's own task); once the host exits 0, the cache and the record go.
-#[tokio::test(start_paused = true)]
-async fn a_refused_replay_of_a_remote_backed_view_leaves_without_holding_the_reconcile() {
-    let n = Node::new();
-    n.remote("v");
-    let a = n.target("a");
-    fs::create_dir_all(&a).unwrap();
-    {
-        let mut world = n.fake.world.lock().unwrap();
-        world.eof_exit = None;
-        world.refuse_reopen = Some(a.clone());
-        world.refuse_first = true;
-    }
-    records::store_published(
-        &n.layout,
-        &PublishedRecord {
-            v: RECORD_VERSION,
-            handle: "v".into(),
-            volume: "v".into(),
-            tree: TreeRef::Root,
-            target: a.clone(),
-            read_only: false,
-            pod: PodContext::default(),
-            label: ClientLabel::parse(&format!("csi-{}", target_key(&a))).unwrap(),
-            leaving: false,
-        },
-    )
-    .unwrap();
-    fs::create_dir_all(n.layout.state("v")).unwrap();
-    // The home never answers: the host's stop does not end by itself.
-    let sup = Arc::clone(&n.sup);
-    let reconcile = tokio::spawn(async move { sup.reconcile().await });
-    n.fake.until("reconcile", 1).await;
-    for _ in 0..100 {
-        if reconcile.is_finished() {
-            break;
-        }
-        settle().await;
-    }
-    assert!(
-        reconcile.is_finished(),
-        "the reconcile waits for a settling stop: {:?}",
-        n.fake.events()
-    );
-    let report = reconcile.await.unwrap();
-    assert_eq!(report.dropped, 0, "{report:?}");
-    let (records, _) = records::load_published(&n.layout);
-    assert!(records.len() == 1 && records[0].leaving, "{records:?}");
-    assert!(
-        n.layout.state("v").exists(),
-        "the cache stays while it pushes"
-    );
-    n.fake.until("eof host v", 1).await;
-    n.fake.exit(0, Exit::Code(0));
-    settle().await;
-    assert!(records::load_published(&n.layout).0.is_empty());
-    assert!(!n.layout.volume_dir("v").exists(), "the cache is removed");
-}
-
-/// A remote-backed volume's cache that is there already (a host crash, a
-/// plugin restart) gets the profile's rule files at every start, as a
-/// node-homed volume does: a changed profile applies, and a removed file
-/// goes.
-#[tokio::test(start_paused = true)]
-async fn an_existing_caches_rules_are_installed_at_every_start() {
-    let n = Node::new();
-    n.remote("v");
-    let info = n.layout.state("v").join("history.git/info");
-    fs::create_dir_all(&info).unwrap();
-    fs::write(info.join("attributes"), "* stale\n").unwrap();
-    let a = n.target("a");
-    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
-    assert_eq!(fs::read_to_string(info.join("exclude")).unwrap(), "*.tmp\n");
-    assert!(
-        !info.join("attributes").exists(),
-        "a rules file the profile does not have is removed"
-    );
-}
-
-/// A remote-backed host that exits before it served, at any code: the CO
-/// (the pod's events) is told why in a few words, and never the host's log,
-/// which can name the home's URL.
-#[tokio::test(start_paused = true)]
-async fn a_remote_backed_hosts_log_never_reaches_the_co() {
-    let url = "https://user@git.example.com/acme/home.git";
-    for code in [69, 1, 2, 3] {
-        let n = Node::new();
-        n.remote("v");
-        {
-            let mut world = n.fake.world.lock().unwrap();
-            world.start_exit = Some(code);
-            world.start_log = vec![format!(
-                "tree HomeUnfit: server: fetching {url}: fatal: something went wrong"
-            )];
-        }
-        let a = n.target("a");
-        let published = n.sup.publish(n.view("v", "v", &a)).await;
-        let Err(error) = published else {
-            panic!("exit {code}: published");
-        };
-        let message = format!("{error:?}");
-        assert!(
-            !message.contains("example.com") && !message.contains("HomeUnfit"),
-            "exit {code}: {message}"
-        );
-        assert!(
-            message.contains("node plugin's log"),
-            "exit {code}: {message}"
-        );
-    }
-}
-
-/// A remote-backed view whose open fails while its home never answers:
-/// the publish returns without waiting for the host's settling stop, which
-/// is handed to the volume's leaving; the cache goes only once the host
-/// exits 0.
-#[tokio::test(start_paused = true)]
-async fn a_failed_open_of_a_remote_backed_view_leaves_without_holding_the_publish() {
-    let n = Node::new();
-    n.remote("v");
-    let a = n.target("a");
-    {
-        let mut world = n.fake.world.lock().unwrap();
-        world.eof_exit = None;
-        world.refuse_reopen = Some(a.clone());
-        world.refuse_first = true;
-    }
-    // The cache the host laid out.
-    fs::create_dir_all(n.layout.state("v")).unwrap();
-    let publish = spawn_publish(&n, n.view("v", "v", &a));
-    for _ in 0..100 {
-        if publish.is_finished() {
-            break;
-        }
-        settle().await;
-    }
-    assert!(
-        publish.is_finished(),
-        "the publish waits for a settling stop: {:?}",
-        n.fake.events()
-    );
-    assert!(publish.await.unwrap().is_err());
-    n.fake.until("eof host v", 1).await;
-    assert!(
-        n.layout.state("v").exists(),
-        "the cache stays while it pushes"
-    );
-    let aborted = matches!(
-        n.sup.publish(n.view("v", "v", &a)).await,
-        Err(Error::Aborted(_))
-    );
-    assert!(aborted, "a publish waits for the leaving");
-    let last = n.fake.hosts() - 1;
-    n.fake.exit(last, Exit::Code(0));
-    settle().await;
-    assert!(!n.layout.volume_dir("v").exists(), "the cache is removed");
 }

@@ -12,23 +12,35 @@
 //! behind an earlier waiting request that names one of them; every other
 //! request is answered at once. A duplicate id in flight is a malformed
 //! line.
+//!
+//! A remote-backed volume's host (`agentfs host --home`) writes [`Hello`] as
+//! soon as it holds its cache's lock, before anything is laid out, and
+//! answers the plugin's [`Request::Publish`] and [`Request::Unpublish`] with
+//! [`Reply::Phase`]: the cache's phase record and the CSI answer it gives
+//! (docs/target-architecture/future/remote-backed-rework.md). It holds
+//! `open`, `reconcile` and the fork requests until it serves, and refuses
+//! them [`RefusalKind::NotServing`] once it cannot. A node-homed host
+//! refuses `publish` and `unpublish` [`RefusalKind::NotHome`].
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::name::{ClientLabel, ForkKey, VolumeName};
+use crate::phase::{Answer, PhaseRecord};
 use crate::pod::PodContext;
 use crate::tree::TreeId;
 use crate::trees::ForkSettings;
 use crate::volume::VolumeId;
 
 /// The protocol's version, in [`Hello::v`].
-pub const HOST_PROTOCOL: u32 = 2;
+pub const HOST_PROTOCOL: u32 = 3;
 
-/// The host's first line: written once the volume is staged, its domains
-/// restored, its view host started and its not-built settings logged; before
-/// any request is read. Unknown fields are allowed, so a parent reads a
+/// The host's first line: a node-homed host's once the volume is staged, its
+/// domains restored, its view host started and its not-built settings
+/// logged; a remote-backed host's once it holds its cache's lock and has
+/// read its phase record, before anything is laid out. Always before any
+/// request is read. Unknown fields are allowed, so a parent reads a
 /// newer host's `v` and refuses it by version rather than as a malformed
 /// line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,17 +92,38 @@ pub enum Request {
     ForkEnd {
         key: ForkKey,
     },
+    /// The plugin's NodePublish of a remote-backed volume's pod: the take
+    /// grant of `pod`'s uid. Names no resource.
+    Publish {
+        pod: PodContext,
+    },
+    /// The plugin's NodeUnpublish of a remote-backed volume. Names no
+    /// resource.
+    Unpublish,
 }
 
 /// The host's answer to one request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
-    Opened { tree: TreeId, stacked: bool },
+    Opened {
+        tree: TreeId,
+        stacked: bool,
+    },
     Closed,
-    Reconciled { ended: u32 },
-    Forked { tree: TreeId },
+    Reconciled {
+        ended: u32,
+    },
+    Forked {
+        tree: TreeId,
+    },
     Ended,
+    /// A `publish` or `unpublish` answered: the cache's phase record after
+    /// the step (none: no cache on this node), and the CSI answer.
+    Phase {
+        record: Option<Box<PhaseRecord>>,
+        answer: Answer,
+    },
     Refused(Refusal),
 }
 
@@ -126,6 +159,11 @@ pub enum RefusalKind {
     Draining,
     /// The actor stopped after a recording failure.
     Stopped,
+    /// A `publish` or `unpublish` sent to a node-homed volume's host.
+    NotHome,
+    /// A remote-backed host whose cache cannot serve: leaving, fenced or
+    /// removed.
+    NotServing,
 }
 
 /// One line of the control channel after [`Hello`]: a request, or the reply
@@ -138,7 +176,7 @@ pub enum RefusalKind {
 /// {"id":7,"body":"closed"}
 /// ```
 ///
-/// Protocol v2 ([`HOST_PROTOCOL`]); wire lines pinned by this module's tests.
+/// Protocol v3 ([`HOST_PROTOCOL`]); wire lines pinned by this module's tests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope<T> {
@@ -204,7 +242,7 @@ impl Request {
                 fork: Some(key.clone()),
                 ..Resources::default()
             },
-            Self::Reconcile => Resources::default(),
+            Self::Reconcile | Self::Publish { .. } | Self::Unpublish => Resources::default(),
         }
     }
 }
@@ -239,7 +277,7 @@ mod tests {
                     0x0123_4567_89ab_4def_8123_4567_89ab_cdef,
                 )),
             },
-            r#"{"v":2,"volume":"vol-a","id":"01234567-89ab-4def-8123-456789abcdef"}"#,
+            r#"{"v":3,"volume":"vol-a","id":"01234567-89ab-4def-8123-456789abcdef"}"#,
         );
     }
 
@@ -287,6 +325,16 @@ mod tests {
             &Request::ForkEnd { key: key("k1") },
             r#"{"op":"fork_end","key":"k1"}"#,
         );
+        pinned(
+            &Request::Publish {
+                pod: PodContext {
+                    pod_uid: Some(Label::parse("u1").unwrap()),
+                    ..PodContext::default()
+                },
+            },
+            r#"{"op":"publish","pod":{"pod_uid":"u1"}}"#,
+        );
+        pinned(&Request::Unpublish, r#"{"op":"unpublish"}"#);
     }
 
     #[test]
@@ -311,6 +359,13 @@ mod tests {
         );
         pinned(&Reply::Ended, r#""ended""#);
         pinned(
+            &Reply::Phase {
+                record: None,
+                answer: Answer::Ok,
+            },
+            r#"{"phase":{"record":null,"answer":"ok"}}"#,
+        );
+        pinned(
             &Reply::Refused(Refusal {
                 kind: RefusalKind::KeyUnknown,
                 message: "no fork under that key".into(),
@@ -332,6 +387,8 @@ mod tests {
             (RefusalKind::Occupied, "occupied"),
             (RefusalKind::Draining, "draining"),
             (RefusalKind::Stopped, "stopped"),
+            (RefusalKind::NotHome, "not_home"),
+            (RefusalKind::NotServing, "not_serving"),
         ] {
             pinned(&kind, &format!("\"{text}\""));
         }
@@ -361,13 +418,13 @@ mod tests {
     #[test]
     fn a_hello_with_more_fields_is_read() {
         let hello: Hello = serde_json::from_str(
-            r#"{"v":3,"volume":"t","id":"01234567-89ab-4def-8123-456789abcdef","more":true}"#,
+            r#"{"v":4,"volume":"t","id":"01234567-89ab-4def-8123-456789abcdef","more":true}"#,
         )
         .unwrap();
-        assert_eq!(hello.v, 3);
+        assert_eq!(hello.v, 4);
     }
 
-    /// Protocol v2's envelope: a request and its reply, with the same id.
+    /// Protocol v3's envelope: a request and its reply, with the same id.
     #[test]
     fn envelopes_are_pinned() {
         pinned(

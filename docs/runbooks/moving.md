@@ -123,19 +123,20 @@ meets the old branch ([upgrading-the-sidecar.md](upgrading-the-sidecar.md#the-ol
 
 **A remote-backed volume moves with its pod.** On a class with
 `homeRemote`, a plain `kubectl drain` or a deleted pod moves the volume, with
-nothing cordoned: the old node's host pushes until the home holds every
-recorded change, and only then does Kubernetes attach the volume to the new
+nothing cordoned: the old node's host releases the volume's line once the
+home holds every recorded change, and only then does Kubernetes attach the volume to the new
 node, which lays its cache out from the home
 ([csi](../csi.md#15-remote-backed-volumes)). Nothing here applies to it.
 
 - **The new pod waits in `ContainerCreating`** with a `FailedAttachVolume`
   event (`Multi-Attach error for volume ...`, or `Waiting for detach for
-  volume ...` once the old pod is gone) while the old node's leaving pushes. That is the move waiting for the home, not a fault:
+  volume ...` once the old pod is gone) while the old node's cache is leaving. That is the move waiting for the home, not a fault:
   `kubectl get volumeattachment` shows the volume still attached to the old
   node until its pod is gone.
-- **A drain that does not end** is a home that does not take the pushes:
-  read the old node's plugin log for `tree PushNotSettled` and
-  `tree PushFailed` lines ([stuck pushes](stuck-pushes.md)). The new pod
+- **A drain that does not end** is a home that does not take the release:
+  read the old node's cache phase and plugin log for `tree HomeUnreachable`,
+  `tree HomeWriteUnresolved` and `tree HomeForksLive` lines
+  ([stuck pushes](stuck-pushes.md#homes)). The new pod
   waits with it. Kubernetes never detaches a volume by force from a Ready
   node, so the wait has no deadline; but if the old node turns unready
   more than six minutes after its pod left, the volume is detached by force
@@ -147,7 +148,7 @@ node, which lays its cache out from the home
 - **Reboot a node only after a drain.** Where the kubelet runs graceful
   node shutdown, a reboot without a drain terminates the pod and starts the
   move, but the leaving stops with the node. A node back within six minutes
-  goes on with the leaving; one down longer has the volume detached by
+  starts a host for the leaving cache and goes on; one down longer has the volume detached by
   force, a forced move as above (`AgentfsHomeFencedSaves` fires once the old
   node's tail lands under `fenced/`). A drain's leaving runs while the node
   is Ready, so `kubectl drain` first, then reboot.
@@ -155,14 +156,14 @@ node, which lays its cache out from the home
   driver is attached, so every new pod of the driver's volumes waits in
   `ContainerCreating`; running pods go on. Read its `csi-attacher` log.
 
-**A lay-out cut short** needs nothing: a cache laid out but never staged is
-removed at the next start, which lays it out again (`tree CacheNeverStaged`
-in the plugin log), and a cache no record names leaves at plugin start
-([csi](../csi.md#15-remote-backed-volumes)). A node that died and came back
+**A lay-out cut short** needs nothing: the cache's phase record says
+`laying_out`, and the next host resumes from it: a take still pending is
+judged by reading the line, a lay-out with no take landed settles, and an
+earlier lay-out's state area is removed before the next one
+([csi](../csi.md#15-remote-backed-volumes)). At plugin start every cache
+whose record is not settled gets a host. A node that died and came back
 saves its tail under `fenced/<its pod uid>/`
-([divergence](divergence.md#a-dead-nodes-tail)). A start whose stage push did
-not land removes its cache, never served, and waits (`tree StageNotLanded`);
-the kubelet's retry lays out again.
+([divergence](divergence.md#a-dead-nodes-tail)).
 
 ### A remote-backed volume under a new claim
 

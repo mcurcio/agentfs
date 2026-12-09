@@ -10,7 +10,7 @@
 # - AgentfsNotBuilt goes pending or firing for a volume whose operator
 #   settings name a remote (capability alarms: its pushes run, its
 #   failures are only logged);
-# - a remote-backed volume's host whose home refuses its pushes exports
+# - a remote-backed volume's host whose home refuses its release exports
 #   agentfs_home_unsettled_age_seconds, labelled with its home, above zero
 #   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test).
 #
@@ -84,12 +84,12 @@ wait_for 30 grep '^mounted volume alerts' "$MOUNT_LOG" || { cat "$MOUNT_LOG"; fa
 assert_contains "$(cat "$MOUNT_LOG")" "not built: remote.origin.url (alarms): " "the mount logs the remote as mirrored, its failures only logged"
 
 step "a remote-backed volume whose home refuses its pushes"
-# Made on a local home, then served by `agentfs host` (as the CSI driver
-# starts it: its standard input a socket the launcher holds) from a cache
-# laid out there; once it serves, a pre-receive hook refuses every push. Its
-# launcher then ends the control channel, as a planned move does: the stop
-# pushes the release's records until the home holds them, which it never
-# does here, and the host keeps exporting its metrics meanwhile.
+# Made on a local home, then hosted by `agentfs host --home` (as the CSI
+# driver's plugin starts it: its standard input a socket the plugin holds)
+# from a cache under --cache. The plugin's `publish` is sent until the host
+# serves; then a pre-receive hook refuses every push, and `unpublish` is
+# sent, as a planned move does: the host's release of the line is refused,
+# so its cache stays `leaving` and the host keeps exporting its metrics.
 HOME_GIT=$WORK/home.git
 git init -q --bare "$HOME_GIT"
 printf '[remote "home"]\n\turl = %s\n' "$HOME_GIT" >"$WORK/home.conf"
@@ -97,37 +97,74 @@ made=$("$AGENTFS_BIN" --state "$WORK/made" init --volume homed --include "$WORK/
 HOME_ID=$(awk '$1 == "home" && $2 == "created" { print $3 }' <<<"$made")
 [ -n "$HOME_ID" ] || fail "init --home printed no id: $made"
 rm -rf "$WORK/made"
-# The home refuses every push once the host serves: a start serves only
-# once its stage lands on the home's line, so the hook is closed after the
-# hello.
+# The home refuses every push once the host serves: the hook is closed
+# after the host's publish is answered `ok`.
 CLOSED=$WORK/home-closed
 printf '#!/bin/sh\n[ -e "%s" ] || exit 0\necho "refused for the alerts test" >&2\nexit 1\n' "$CLOSED" \
   >"$HOME_GIT/hooks/pre-receive"
 chmod +x "$HOME_GIT/hooks/pre-receive"
 HOST_LOG=$WORK/host.log
 HOST_PID_FILE=$WORK/host.pid
-python3 - "$HOST_PID_FILE" "$CLOSED" "$AGENTFS_BIN" --state "$WORK/cache" host --launcher csi --volume homed \
-  --home home --volume-id "$HOME_ID" --include "$WORK/home.conf" --staged-for alerts/p/uid-1 \
+PHASE=$WORK/node/caches/$HOME_ID/phase.json
+# --state is not read by a home host.
+python3 - "$HOST_PID_FILE" "$CLOSED" "$AGENTFS_BIN" --state "$WORK/unused" host --launcher csi --volume homed \
+  --home home --volume-id "$HOME_ID" --cache "$WORK/node" --include "$WORK/home.conf" --node node-a \
   2>"$HOST_LOG" <<'PY' &
-import socket, subprocess, sys
+import json, socket, subprocess, sys, time
 ours, theirs = socket.socketpair()
 host = subprocess.Popen(sys.argv[3:], stdin=theirs, stdout=subprocess.DEVNULL)
 theirs.close()
 with open(sys.argv[1], "w") as f:
     f.write(str(host.pid))
 reader = ours.makefile("rb")
-reader.readline()  # the hello: the host serves
+reader.readline()  # the hello, before anything is laid out
+asked = 0
+def ask(body):
+    # One request, and its reply; None once the host has ended.
+    global asked
+    asked += 1
+    try:
+        ours.sendall((json.dumps({"id": asked, "body": body}) + "\n").encode())
+    except BrokenPipeError:
+        return None
+    while True:
+        line = reader.readline()
+        if not line:
+            return None
+        reply = json.loads(line)
+        if reply.get("id") == asked:
+            return reply["body"]
+pod = {"namespace": "alerts", "pod": "p", "pod_uid": "uid-1", "node": "node-a"}
+# The kubelet's NodePublish, asked again until the host serves.
+while True:
+    reply = ask({"op": "publish", "pod": pod})
+    if reply is None:
+        sys.exit("the host ended before it served")
+    if reply.get("phase", {}).get("answer") == "ok":
+        break
+    time.sleep(0.2)
 open(sys.argv[2], "w").close()  # the home refuses from here
-ours.shutdown(socket.SHUT_WR)  # the launcher's stop
+# The kubelet's NodeUnpublish, asked again until it is answered `ok`, or
+# the host ends once its cache is removed.
+while True:
+    reply = ask({"op": "unpublish"})
+    if reply is None or reply.get("phase", {}).get("answer") == "ok":
+        break
+    time.sleep(1)
+try:
+    ours.shutdown(socket.SHUT_WR)
+except OSError:
+    pass
 while reader.readline():
     pass
 sys.exit(host.wait())
 PY
 HOLDER=$!
 on_exit 'kill "$(cat "$HOST_PID_FILE" 2>/dev/null)" "$HOLDER" "$MOUNT" "$PROM_PID" 2>/dev/null || true'
-wait_for 30 grep -F 'tree PushNotSettled: home:' "$HOST_LOG" || { cat "$HOST_LOG"; fail "the stop never met the refusing home"; }
-pass "the stop pushes again and again to the refusing home"
-wait_for 30 has_series 'agentfs_home_unsettled_age_seconds{agentfs_volume="homed",remote="home"} > 0' || {
+leaving() { jq -e '.phase.kind == "leaving"' "$PHASE" >/dev/null 2>&1; }
+wait_for 60 leaving || { cat "$HOST_LOG"; cat "$PHASE"; fail "the cache never began leaving"; }
+pass "the unpublished cache is leaving: the refusing home does not take its release"
+wait_for 60 has_series 'agentfs_home_unsettled_age_seconds{agentfs_volume="homed",remote="home"} > 0' || {
   query 'agentfs_home_unsettled_age_seconds'
   cat "$HOST_LOG"
   fail "agentfs_home_unsettled_age_seconds did not rise for the refused home"
@@ -164,10 +201,11 @@ pass "AgentfsNotBuilt"
 
 kill -TERM "$MOUNT"
 wait "$MOUNT" || { cat "$MOUNT_LOG"; fail "the mount did not exit cleanly"; }
-# The home takes pushes again: the stop's next attempt (its retry is a
-# minute) settles, and the host ends cleanly.
+# The home takes pushes again: the host's retry of its release lands, the
+# cache is removed and the host ends cleanly.
 rm "$HOME_GIT/hooks/pre-receive"
 wait_for 150 sh -c "! kill -0 $HOLDER 2>/dev/null" || { cat "$HOST_LOG"; fail "the host did not end once its home took the pushes"; }
 wait "$HOLDER" || { cat "$HOST_LOG"; fail "the host did not end cleanly once its home took the pushes"; }
+[ ! -e "$WORK/node/caches/$HOME_ID" ] || fail "the settled cache was not removed"
 on_exit 'kill "$PROM_PID" 2>/dev/null || true'
 pass "the mount drained"

@@ -4,25 +4,23 @@
 //! `agentfs_contracts::replication`; the transport (`agentfs-transport`)
 //! talks to the remote, and the service runs one mirror per remote on its
 //! own thread, which only waits and offers. A remote-backed volume's home
-//! has a mirror of its own (`HomeMirror`), over the `Home` port: the one
-//! judge of whose the line is.
+//! is written by Rule L (`HomeLease`): every write moves the home's `line`,
+//! leased at the value its writer last landed.
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
-mod home;
 mod lease;
 mod mirror;
 
-pub use home::HomeMirror;
 pub use lease::{CreateRefused, HomeLease, Judged, Landed, LeaseError, TakeRefused, WriteResult};
 pub use mirror::{Mirror, Offered, Wait, Woke, settles};
 
 use agentfs_contracts::name::RemoteName;
-use agentfs_contracts::replication::{BuiltPoint, Carried, Home, PushSettled, Remote};
+use agentfs_contracts::replication::{BuiltPoint, Carried, PushSettled, Remote};
 
-/// What the service's driver asks of one remote's mirror, a mirror's or a
-/// home's alike: it waits as the mirror says and offers what is built.
+/// What the service's driver asks of one remote's mirror: it waits as the
+/// mirror says and offers what is built.
 pub trait Replica {
     /// What the driver waits for next.
     fn wait(&self) -> Wait;
@@ -38,20 +36,12 @@ pub trait Replica {
     fn last(&self) -> Option<&PushSettled>;
     /// The last built point offered.
     fn seen(&self) -> Option<BuiltPoint>;
-    /// A home's: the last built point its line held as this hold's
-    /// ([`HomeMirror::line_held`]); none for a mirror, which has no line.
-    fn line_held(&self) -> Option<BuiltPoint>;
     /// The remote's name.
     fn remote(&self) -> &RemoteName;
 }
 
-/// A mirror's [`Replica::line_held`]: it has no line.
-fn no_line<T>(_: &T) -> Option<BuiltPoint> {
-    None
-}
-
 macro_rules! replica {
-    ($mirror:ident, $port:ident, $line_held:path) => {
+    ($mirror:ident, $port:ident) => {
         impl<R: $port> Replica for $mirror<R> {
             fn wait(&self) -> Wait {
                 $mirror::wait(self)
@@ -74,9 +64,6 @@ macro_rules! replica {
             fn seen(&self) -> Option<BuiltPoint> {
                 $mirror::seen(self)
             }
-            fn line_held(&self) -> Option<BuiltPoint> {
-                $line_held(self)
-            }
             fn remote(&self) -> &RemoteName {
                 $mirror::remote(self)
             }
@@ -84,5 +71,4 @@ macro_rules! replica {
     };
 }
 
-replica!(Mirror, Remote, no_line);
-replica!(HomeMirror, Home, HomeMirror::line_held);
+replica!(Mirror, Remote);

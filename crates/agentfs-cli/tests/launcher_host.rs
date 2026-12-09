@@ -2,8 +2,9 @@
 //! "The view host command"): the real binary, a Unix socket pair as its
 //! standard input, one JSON line per request and reply. Without root: the
 //! control channel's check, the hello, keyed forks and their refusals,
-//! reconcile, the drain at EOF, a busy volume, the name guard and the
-//! not-built log (a remote's pushes and the host's refusals of a view where
+//! reconcile, the drain at EOF, a busy volume, the name guard, the
+//! not-built log, and a remote-backed volume's host (`--home`) on a home on
+//! real git, from `publish` to its cache's removal (a remote's pushes and the host's refusals of a view where
 //! one's credentials are: tests/cli/launcher_mirror.rs). With root and /dev/fuse (ignored by default; run by
 //! ci/fuse-tests.sh with sudo): views opened with a pod context, closed,
 //! landed from a fork, rebound and stacked after a kill, a fork's one
@@ -22,8 +23,10 @@ use agentfs_contracts::host::{
     Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, TreeRef, ViewRequest,
 };
 use agentfs_contracts::name::{ClientLabel, ForkKey, Label};
+use agentfs_contracts::phase::{Answer, Phase};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::ForkStore as _;
+use agentfs_contracts::replication::line::{LineKind, LineState};
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_engine::store::TreeStore;
@@ -356,64 +359,6 @@ impl Drop for Host {
 /// The lease file at `path`, taken once whoever holds it lets go.
 fn lease(path: &Path) -> std::io::Result<FileLock> {
     FileLock::wait(FileLock::open(path)?, Mode::Exclusive)
-}
-
-/// A remote-backed host whose stop finds a fork not dropped (forks do not
-/// move with their volume) exits non-zero, the line still held, so the
-/// launcher keeps the cache; a leaving host started on that cache exits
-/// non-zero again while the fork lives.
-#[test]
-fn a_remote_backed_stop_with_a_live_fork_exits_non_zero() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home.git");
-    std::fs::create_dir_all(&home).unwrap();
-    git_at(&home, &["init", "--quiet", "--bare"]);
-    let conf = dir.path().join("operator.conf");
-    std::fs::write(
-        &conf,
-        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
-    )
-    .unwrap();
-    let conf = conf.to_str().unwrap();
-    let id = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9";
-    let made = Volume {
-        dir: tempfile::tempdir().unwrap(),
-        id: String::new(),
-    };
-    let out = made
-        .command()
-        .args(["init", "--volume", "t", "--include", conf, "--home", "home"])
-        .args(["--volume-id", id])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let node = Volume {
-        dir: tempfile::tempdir().unwrap(),
-        id: String::new(),
-    };
-    let common = ["--home", "home", "--volume-id", id, "--include", conf];
-    let mut host = node.host(&[&common[..], &["--staged-for", "ns/p/uid-1"]].concat());
-    host.hello();
-    forked(&host.ask(&fork_create(TreeRef::Root, "k", Landing::Automatic)));
-    let (status, log) = host.eof();
-    assert_ne!(status.code(), Some(0), "{log}");
-    assert!(log.contains("tree ForksLive: "), "{log}");
-    let holder = git_at(
-        &home,
-        &[
-            "log",
-            "-1",
-            "--format=%(trailers:key=Agentfs-Holder-State,valueonly)",
-            "refs/agentfs/t/v0/holder",
-        ],
-    );
-    assert_eq!(holder.trim(), "held", "the line is not released");
-    let mut leaving = node.host(&[&common[..], &["--leaving"]].concat());
-    leaving.hello();
-    let (status, log) = leaving.eof();
-    assert_ne!(status.code(), Some(0), "{log}");
-    assert!(log.contains("tree ForksLive: "), "{log}");
-    assert!(node.state().exists(), "the cache is kept");
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -1350,150 +1295,283 @@ fn git_at(dir: &Path, args: &[&str]) -> String {
     text(&out.stdout)
 }
 
-/// (r) A remote-backed volume (docs/remotes.md, "Homes"): `init --home`
-/// makes it on a bare repository with its id, a retry with that id adopts
-/// it and one with another id is refused; a host on an empty
-/// state area lays a cache out from the home and stages it for its pod; its
-/// stop settles the home; a host on another node's empty state area lays
-/// the volume out there, past the first; a host killed and started again
-/// for the same pod serves its cache, staged once; a host whose home lacks
-/// the volume waits (69), nothing written.
-#[test]
-fn a_remote_backed_volume_moves_through_its_home() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home.git");
-    std::fs::create_dir_all(&home).unwrap();
-    git_at(&home, &["init", "--quiet", "--bare"]);
-    let conf = dir.path().join("operator.conf");
-    std::fs::write(
-        &conf,
-        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
-    )
-    .unwrap();
-    let conf = conf.to_str().unwrap();
-    let node = |name: &str| Volume {
-        dir: tempfile::Builder::new().prefix(name).tempdir().unwrap(),
-        id: String::new(),
-    };
-    // Made on the home with its id, by a state area the caller removes; a
-    // retry with the same id adopts, and a create with another is refused.
-    let made = node("made");
-    let id = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9".to_owned();
-    let init = |volume_id: &str| {
-        let _ = std::fs::remove_dir_all(made.state());
-        made.command()
-            .args(["init", "--volume", "t", "--include", conf, "--home", "home"])
-            .args(["--volume-id", volume_id])
+/// The id of the remote-backed volume these tests make.
+const HOME_ID: &str = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9";
+
+/// How long a home host may take to serve or settle before a test fails.
+const HOME_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The remote-backed volume `t`, made on a new `TestHome` by `init --home`
+/// in a state area then removed, and one node's cache root.
+struct OnHome {
+    home: agentfs_test_home::TestHome,
+    node: Volume,
+    conf: PathBuf,
+}
+
+impl OnHome {
+    fn new() -> Self {
+        let home = agentfs_test_home::TestHome::new().unwrap();
+        let node = Volume {
+            dir: tempfile::tempdir().unwrap(),
+            id: String::new(),
+        };
+        let conf = node.p("home.conf");
+        std::fs::write(
+            &conf,
+            format!("[remote \"home\"]\n\turl = {}\n", home.url()),
+        )
+        .unwrap();
+        let made = node.p("made");
+        let out = node
+            .command_at(&made)
+            .args(["init", "--volume", "t", "--include"])
+            .arg(&conf)
+            .args(["--home", "home", "--volume-id", HOME_ID])
             .output()
-            .unwrap()
-    };
-    for word in ["created", "adopted"] {
-        let out = init(&id);
+            .unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
-        let printed = text(&out.stdout);
-        let fields: Vec<&str> = printed.split_whitespace().collect();
-        assert_eq!(fields[..2], ["home", word], "{printed}");
-        assert_eq!(fields[2], id);
+        assert_eq!(text(&out.stdout).trim(), format!("home created {HOME_ID}"));
+        std::fs::remove_dir_all(&made).unwrap();
+        Self { home, node, conf }
     }
-    let other = init("9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a");
-    assert_eq!(other.status.code(), Some(1), "{}", text(&other.stderr));
-    assert!(
-        text(&other.stderr).contains("belongs to another volume"),
-        "{}",
-        text(&other.stderr)
-    );
-    let host_args = |uid: &str| -> Vec<String> {
-        [
+
+    fn root(&self) -> PathBuf {
+        self.node.p("node")
+    }
+
+    fn id(&self) -> agentfs_contracts::volume::VolumeId {
+        HOME_ID.parse().unwrap()
+    }
+
+    /// `agentfs host --home home --volume-id .. --cache .. --include ..`;
+    /// its end checks the cache's lock is free.
+    fn host(&self) -> Host {
+        let root = self.root();
+        let conf = self.conf.to_str().unwrap();
+        let mut host = self.node.host(&[
             "--home",
             "home",
             "--volume-id",
-            &id,
+            HOME_ID,
+            "--cache",
+            root.to_str().unwrap(),
             "--include",
             conf,
-            "--staged-for",
-            &format!("ns/p/{uid}"),
-        ]
-        .map(str::to_owned)
-        .to_vec()
-    };
-    let rows = |home: &Path| {
-        git_at(
-            home,
-            &[
-                "log",
-                "--format=%s|%(trailers:key=Agentfs-Pod-Uid,valueonly,separator=)",
-                "refs/agentfs/t/v0/rows/volume",
-            ],
+            "--node",
+            "node-1",
+        ]);
+        host.lease = root.join("locks").join(HOME_ID);
+        host
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.root().join("caches").join(HOME_ID)
+    }
+
+    /// The cache's phase, from its record.
+    fn phase(&self) -> Option<agentfs_contracts::phase::Phase> {
+        agentfs_engine::cache::CacheDir::read_phase(&self.root(), self.id())
+            .unwrap()
+            .map(|record| record.phase)
+    }
+
+    /// What the home's `line` says.
+    fn line(&self) -> agentfs_contracts::replication::line::LineCommit {
+        let line = agentfs_contracts::replication::Prefix::of(
+            &agentfs_contracts::name::VolumeName::parse("t").unwrap(),
         )
-    };
-    // Node 1: laid out, staged for uid-1, stopped: the home holds it all.
-    let one = node("one");
-    let args = host_args("uid-1");
-    let mut host = one.host(&args.iter().map(String::as_str).collect::<Vec<_>>());
-    assert_eq!(host.hello().id.0.to_string(), id);
-    let (status, log) = host.eof();
-    assert_eq!(status.code(), Some(0), "{log}");
-    assert!(log.contains("tree CacheLaidOut: t:"), "{log}");
-    assert!(
-        rows(&home)
-            .starts_with("VolumeReleased Keep|\nVolumeDraining Stop|uid-1\nVolumeStaged|uid-1\n"),
-        "{}",
-        rows(&home)
-    );
-    // Node 2: laid out from the home again, for uid-2, killed, then started
-    // again for uid-2: its cache served, staged once.
-    let two = node("two");
-    let args = host_args("uid-2");
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut host = two.host(&args);
-    host.hello();
-    // Full history: the cache is no shallow clone of the home.
-    assert_eq!(
-        git_at(
-            &two.state().join("history.git"),
-            &["rev-parse", "--is-shallow-repository"]
-        )
-        .trim(),
-        "false"
-    );
-    host.kill();
-    let mut host = two.host(&args);
-    host.hello();
-    let (status, log) = host.eof();
-    assert_eq!(status.code(), Some(0), "{log}");
-    assert!(
-        !log.contains("tree CacheLaidOut"),
-        "the cache served: {log}"
-    );
-    let shown = rows(&home);
-    assert_eq!(shown.matches("VolumeStaged|uid-2").count(), 1, "{shown}");
-    assert!(
-        shown.starts_with("VolumeReleased Keep|\nVolumeDraining Stop|uid-2\n"),
-        "{shown}"
-    );
-    // A home that lacks the volume: the start waits, nothing written.
-    let other = dir.path().join("other.conf");
-    let empty = dir.path().join("empty.git");
-    std::fs::create_dir_all(&empty).unwrap();
-    git_at(&empty, &["init", "--quiet", "--bare"]);
-    std::fs::write(
-        &other,
-        format!("[remote \"home\"]\n\turl = {}\n", empty.display()),
-    )
-    .unwrap();
-    let three = node("three");
-    let mut args = host_args("uid-3");
-    args[5] = other.to_str().unwrap().to_owned();
-    let (_ours, theirs) = UnixStream::pair().unwrap();
-    let out = three
-        .command()
-        .args(["host", "--launcher", "csi", "--volume", "t"])
-        .args(&args)
-        .stdin(Stdio::from(OwnedFd::from(theirs)))
-        .output()
+        .line();
+        let refs = self.home.refs().unwrap();
+        let at = refs.get(line.as_str()).expect("the home holds a line");
+        let commit = git_at(self.home.path(), &["cat-file", "commit", at]);
+        let message = commit.split_once("\n\n").map_or("", |(_, m)| m);
+        agentfs_contracts::replication::line::decode(message).unwrap()
+    }
+}
+
+/// Sends `request` until the host answers it `want` (the kubelet's retry of
+/// NodePublish and NodeUnpublish), and returns every answer before it. A
+/// reply to another id (a held request's) is kept in `others`.
+fn ask_until(
+    host: &mut Host,
+    request: &Request,
+    want: Answer,
+    others: &mut Vec<Envelope<Reply>>,
+) -> Vec<Answer> {
+    let deadline = std::time::Instant::now() + HOME_WAIT;
+    let mut before = Vec::new();
+    loop {
+        let id = host.send(request);
+        let answer = loop {
+            let reply = host.reply();
+            if reply.id != id {
+                others.push(reply);
+                continue;
+            }
+            match reply.body {
+                Reply::Phase { answer, .. } => break answer,
+                other => panic!("{request:?} answered {other:?}"),
+            }
+        };
+        if answer == want {
+            return before;
+        }
+        before.push(answer);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{request:?} never answered {want:?}: {before:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Sends `unpublish` until the host answers `ok`, or ends: once its cache
+/// is removed it exits, so a retry may find it gone (the plugin then reads
+/// the cache's record, which is gone too). Returns every answer before.
+fn unpublish_until_settled(host: &mut Host) -> Vec<Answer> {
+    let deadline = std::time::Instant::now() + HOME_WAIT;
+    let mut before = Vec::new();
+    loop {
+        let line = serde_json::to_string(&Envelope {
+            id: host.next,
+            body: Request::Unpublish,
+        })
         .unwrap();
-    let log = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(69), "{log}");
-    assert!(log.contains("tree StartWaits: Lost"), "{log}");
-    assert!(!three.state().exists(), "nothing written");
+        host.next += 1;
+        let control = host.control.as_mut().expect("the channel is open");
+        if writeln!(control, "{line}").is_err() {
+            return before;
+        }
+        let Some(line) = host.line() else {
+            return before;
+        };
+        match serde_json::from_str::<Envelope<Reply>>(&line).unwrap().body {
+            Reply::Phase {
+                answer: Answer::Ok, ..
+            } => return before,
+            Reply::Phase { answer, .. } => before.push(answer),
+            other => panic!("unpublish answered {other:?}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unpublish never settled: {before:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn publish_of(uid: &str) -> Request {
+    Request::Publish {
+        pod: pod("ns", "p", uid),
+    }
+}
+
+/// The tracer (the real binary, no FUSE): the host's hello comes before
+/// anything is laid out; `publish` answers `unavailable` while it lays the
+/// cache out, then `ok`, its record `Serving` and the home's line a stage
+/// held by the pod; `unpublish` answers `aborted` until the release lands,
+/// then `ok` (or the host has ended by the next ask: it exits once its cache
+/// is removed); the host exits 0, the cache is removed with its lock file
+/// kept, and the line is released.
+///
+/// Mutation: answer `Unpublish` OK at `Serving`.
+#[test]
+fn home_host_from_publish_to_removal() {
+    let on = OnHome::new();
+    let mut host = on.host();
+    assert_eq!(host.hello().id, on.id());
+    assert!(!on.cache().join("state").exists(), "the hello comes first");
+    let mut others = Vec::new();
+    let waited = ask_until(&mut host, &publish_of("uid-1"), Answer::Ok, &mut others);
+    assert!(
+        matches!(waited.first(), Some(Answer::Unavailable(_))),
+        "{waited:?}"
+    );
+    assert!(
+        matches!(on.phase(), Some(Phase::Serving { ref hold, .. }) if hold.as_str() == "uid-1"),
+        "{:?}",
+        on.phase()
+    );
+    let line = on.line();
+    assert_eq!(line.kind(), LineKind::Stage);
+    assert_eq!(line.hold().map(Label::as_str), Some("uid-1"));
+    let waited = unpublish_until_settled(&mut host);
+    assert!(
+        matches!(waited.first(), Some(Answer::Aborted(_))),
+        "{waited:?}"
+    );
+    assert!(others.is_empty(), "{others:?}");
+    let (status, log) = host.eof();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(!on.cache().exists(), "the cache is removed: {log}");
+    assert!(
+        on.root().join("locks").join(HOME_ID).exists(),
+        "its lock file is kept"
+    );
+    assert_eq!(on.line().state(), LineState::Released);
+}
+
+/// End of input at `Serving` (the plugin's shutdown) abandons the host: it
+/// exits 3, and its record and its hold of the line stay for the next host.
+///
+/// Mutation: treat end of input as an unpublish.
+#[test]
+fn end_of_input_never_releases() {
+    let on = OnHome::new();
+    let mut host = on.host();
+    host.hello();
+    ask_until(&mut host, &publish_of("uid-1"), Answer::Ok, &mut Vec::new());
+    let (status, log) = host.eof();
+    assert_eq!(status.code(), Some(3), "{log}");
+    assert!(matches!(on.phase(), Some(Phase::Serving { .. })), "{log}");
+    let line = on.line();
+    assert_eq!(line.state(), LineState::Held, "{line:?}");
+    assert_eq!(line.hold().map(Label::as_str), Some("uid-1"));
+}
+
+/// An `open` sent before the `publish` waits while the cache is laid out,
+/// and is answered once the host serves, never refused `not_serving`.
+///
+/// Mutation: answer it `NotServing` while laying out.
+#[test]
+fn opens_wait_until_serving() {
+    let on = OnHome::new();
+    let mut host = on.host();
+    host.hello();
+    let at = mkdir(&on.node, "view");
+    let open_id = host.send(&open(TreeRef::Root, &at, "csi-a", pod("ns", "p", "uid-1")));
+    let mut others = Vec::new();
+    ask_until(&mut host, &publish_of("uid-1"), Answer::Ok, &mut others);
+    let deadline = std::time::Instant::now() + HOME_WAIT;
+    while !others.iter().any(|r| r.id == open_id) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the open is never answered"
+        );
+        others.push(host.reply());
+    }
+    let reply = others.into_iter().find(|r| r.id == open_id).unwrap().body;
+    assert_ne!(kind(&reply), Some(RefusalKind::NotServing), "{reply:?}");
+    if matches!(reply, Reply::Opened { .. }) {
+        // With root and FUSE the view is mounted: it is closed first.
+        assert_eq!(host.ask(&close(&at)), Reply::Closed);
+    }
+}
+
+/// A node-homed host refuses `publish` and `unpublish` (`not_home`): they
+/// are a remote-backed host's.
+///
+/// Mutation: serve a `Publish` on a node-homed host.
+#[test]
+fn a_node_homed_host_refuses_publish() {
+    let v = Volume::new();
+    let mut host = v.host(&[]);
+    host.hello();
+    for request in [publish_of("uid-1"), Request::Unpublish] {
+        let reply = host.ask(&request);
+        assert_eq!(kind(&reply), Some(RefusalKind::NotHome), "{reply:?}");
+    }
+    let (status, log) = host.eof();
+    assert_eq!(status.code(), Some(0), "{log}");
 }

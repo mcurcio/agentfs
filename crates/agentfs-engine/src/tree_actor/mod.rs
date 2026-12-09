@@ -593,31 +593,6 @@ pub(crate) fn inspect(root: &Path) -> io::Result<Found> {
     }
 }
 
-/// The pod context of the volume row's last built `VolumeStaged` in the
-/// state area `root`: the row's built chain walked back from its tip along
-/// first parents; `None` when no built step is one.
-///
-/// # Errors
-///
-/// As [`built_volume_event`].
-pub(crate) fn built_volume_stage(root: &Path, kind: &str) -> Result<Option<PodContext>> {
-    let store = root.join("history.git");
-    let Some(tip) = refs::built_tip(&store, &refs::row_chain(rows::Chain::Volume))? else {
-        return Ok(None);
-    };
-    let repo = git2::Repository::open_bare(&store)?;
-    let mut at = Some(repo.find_commit(tip)?);
-    while let Some(commit) = at {
-        if let Some((found, pod)) = history::message::row_event(commit.message_bytes())?
-            && found == kind
-        {
-            return Ok(Some(pod));
-        }
-        at = commit.parents().next();
-    }
-    Ok(None)
-}
-
 /// Whether `root` carries this format's marker, whatever its identity file
 /// says: a tree volume, or one whose identity is missing or corrupt. Reads
 /// `format` only. `false` where there is no such file or `root` is no

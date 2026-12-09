@@ -3,17 +3,16 @@
 //! [`ServiceError::Volume`] with `VolumeError::Busy`, from every call, as
 //! every call opens through the engine's state area.
 
-use agentfs_contracts::TreeId;
 use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::remote::LocalFailure;
-use agentfs_contracts::replication::CreateError;
-use agentfs_contracts::trees::{ForkPhase, TreeError};
-use agentfs_contracts::volume::{StartBlocked, VolumeError};
+use agentfs_contracts::remote::{AlarmLabel, RemoteFailure};
+use agentfs_contracts::trees::TreeError;
+use agentfs_contracts::volume::VolumeError;
 use agentfs_engine::cache::CacheError;
 use agentfs_engine::inbox::InboxError;
 use agentfs_engine::operator_settings::SettingsError;
-use agentfs_transport::home::HomeBindError;
+use agentfs_replication::CreateRefused;
 use agentfs_transport::program::BindError;
 use agentfs_volume::phase::Refused;
 
@@ -51,34 +50,11 @@ pub enum ServiceError {
     /// mirror (absent, or left out).
     #[error("the home {0} is no remote the volume's settings mirror")]
     NoHome(RemoteName),
-    /// The home cannot be bound (an SSH home, no `git` program, ...).
-    #[error(transparent)]
-    HomeBind(#[from] HomeBindError),
-    /// [`crate::init_on_home`]: the volume not made on its home.
-    #[error("making the volume on its home: {0}")]
-    HomeCreate(#[from] CreateError),
-    /// [`crate::Domains::start_from_home`] waits: nothing served or written.
-    #[error("the start waits: {0:?}")]
-    StartWaits(StartBlocked),
-    /// [`crate::Domains::start_from_home`]: a node's cache, or the lay-out
-    /// marker beside it, not removed or written.
-    #[error("the node's cache of the volume: {0}")]
-    Cache(String),
-    /// [`crate::Domains::stop_settled`]: the stop ended (history stopped
-    /// before its values were read) without the home holding every
-    /// recorded change; the node's cache must be kept.
-    #[error("the stop ended before the home held every recorded change; keep the cache")]
-    HomeNotSettled,
-    /// [`crate::Domains::stop_settled`]: forks that are not dropped (each
-    /// tree and phase). A fork does not move with its volume, so the stop
-    /// does not settle while one lives: the cache must be kept.
-    #[error(
-        "{} not dropped ({}): a fork does not move with its volume; end it (agentfs fork end) \
-         and stop again; keep the cache",
-        if .0.len() == 1 { "a fork is" } else { "forks are" },
-        .0.iter().map(|(tree, phase)| format!("{tree} {phase:?}")).collect::<Vec<_>>().join(", ")
-    )]
-    ForksLive(Vec<(TreeId, ForkPhase)>),
+    /// [`crate::init_on_home`]: the volume not made on its home (Rule L's
+    /// create: no atomic push, another volume's line, refs no volume wrote,
+    /// no result reached).
+    #[error("making the volume on its home: {}", create_refused(.0))]
+    HomeCreate(CreateRefused),
     /// [`crate::HomeHost::open`]: the home not bound through the `git`
     /// program (a login over `http://`, no `git`, the kept repository not
     /// made, ...).
@@ -101,4 +77,33 @@ pub enum ServiceError {
     /// the record.
     #[error("the cache's own objects: {0}")]
     HomeLocal(LocalFailure),
+}
+
+/// What a refused create says, in the words an operator acts on: a redirect
+/// names the fix, and no remote's text is a verdict.
+fn create_refused(refused: &CreateRefused) -> String {
+    match refused {
+        CreateRefused::NoAtomic => {
+            "the remote does not advertise atomic pushes, so it cannot be a volume's home".into()
+        }
+        CreateRefused::OtherVolume { found } => format!(
+            "the volume's prefix on the home belongs to another volume (id {}); nothing was \
+             adopted",
+            found.0.hyphenated()
+        ),
+        CreateRefused::Unmarked => {
+            "the volume's prefix on the home holds refs no tree volume wrote".into()
+        }
+        CreateRefused::Remote(RemoteFailure::Cancelled) => "the create was cancelled".into(),
+        CreateRefused::Remote(
+            RemoteFailure::NotSent { label, message } | RemoteFailure::Unknown { label, message },
+        ) if *label == AlarmLabel::Redirected => format!(
+            "the home redirected to another URL, which is never followed: set the home remote's \
+             URL to the one it redirects to: {message}"
+        ),
+        CreateRefused::Remote(
+            RemoteFailure::NotSent { label, message } | RemoteFailure::Unknown { label, message },
+        ) => format!("{label:?}: {message}"),
+        CreateRefused::Local(failure) => format!("the volume's own objects: {}", failure.message),
+    }
 }

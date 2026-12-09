@@ -377,8 +377,8 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 | ControllerPublish | The attach step (`attachRequired: true`), answered by the controller Deployment (`agentfs-csi --controller-only`, beside csi-attacher). No work and no publish context: a remote-backed volume is attached to any node, a node-homed volume or fork claim to the node its PV names. A node plugin (csi-sanity calls it there) attaches a volume on its own disk only to itself. Kubernetes attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time | `InvalidArgument` (no volume id, node id or capability; a multi-node mode), `NotFound` (a volume no context names; on a node plugin, a volume it holds asked for another node, or one it does not hold asked for itself) |
 | ControllerUnpublish | Always done: attaching did nothing. Kubernetes calls it only once the old node's kubelet has unpublished the volume, or when it detaches by force: at once from a node tainted out of service, or from a node that is not Ready once six minutes have passed since the detach was asked for; never from a Ready node that carries no such taint (§15) | `InvalidArgument` (no volume id) |
 | NodeStage, NodeUnstage | Not offered (`Unimplemented`): the plugin does not advertise `STAGE_UNSTAGE_VOLUME`, and NodePublish opens the view | |
-| NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<pv>.json`. A remote-backed claim: writes its `csi.json` (kind `remote`) and starts the host with `--home <remote> --staged-for <namespace>/<pod>/<uid>`, which serves its cache or lays one out from the home first (§15) | `Unavailable` (a remote-backed host that waits: `tree StartWaits`, exit 69, for an unreachable home, a missing or foreign prefix, a root saved as diverged, or a start whose `VolumeStaged` another start fenced; the kubelet retries; the message names the reason, and the host's lines, which name the home's URL, stay in the node plugin's log), `FailedPrecondition` (a remote-backed context, `homeRemote`, over a handle this node holds as a node-homed volume or fork claim, or over a volume directory no record names; a second PV of a remote-backed volume, another handle with the same `volumeId`, while this node holds the first), `Aborted` (a remote-backed cache still leaving this node), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
-| NodeUnpublish | Asks the host to close the view (or detaches the target when no host runs), removes the record and the target directory, and stops the host once the volume is idle (no view recorded and no open in flight). Unknown targets are a success. A remote-backed claim leaves the node: the record is marked `leaving`, the host drains and pushes until the home holds every recorded change, and only after its exit 0 are the volume directory and the record removed; until then each call answers `Aborted`, and the next one after answers OK (§15) | `Aborted` (another publish or unpublish of the claim is still running on this node, such as a close that waits for a held file; a remote-backed claim whose leaving has not settled on its home) |
+| NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<pv>.json`. A remote-backed claim: writes its `csi.json` (kind `remote`), starts the host with `--home <remote> --volume-id <id> --cache <nodeState>` and sends it `publish` with the pod, which takes the line and lays the cache out from the home before the view is opened (§15) | `Unavailable` (a remote-backed cache not serving yet: being laid out, or its home unreachable, redirecting or holding another volume's line; the kubelet retries; the message names the wait from the cache's phase, and the host's lines, which name the home's URL, stay in the node plugin's log), `FailedPrecondition` (a remote-backed context, `homeRemote`, over a handle this node holds as a node-homed volume or fork claim, or over a volume directory no record names; a second PV of a remote-backed volume, another handle with the same `volumeId`, while this node holds the first), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
+| NodeUnpublish | Asks the host to close the view (or detaches the target when no host runs), removes the record and the target directory, and stops the host once the volume is idle (no view recorded and no open in flight). Unknown targets are a success. A remote-backed claim's host is sent `unpublish`: it closes the view and releases the line once the home holds every recorded change; until then each call answers `Aborted`, and once the cache has settled the record, the target and the claim's files are removed and the call answers OK (§15). With no host running, the cache's phase record answers | `Aborted` (another publish or unpublish of the claim is still running on this node, such as a close that waits for a held file; a remote-backed cache not settled on its home), `Unavailable` (a remote-backed host that cannot answer yet) |
 | ValidateVolumeCapabilities | Confirms single-node mount capabilities; a multi-node mode is not confirmed, with the same message | `NotFound` for an unknown volume |
 | NodeGetInfo | The node id and its topology: `topology.agentfs.mcurcio.github.io/node = <node>` and `topology.agentfs.mcurcio.github.io/plugin = "true"`, which the kubelet puts on the node as labels | |
 | NodeGetCapabilities, Probe, GetPluginInfo, GetPluginCapabilities | as the spec says; the plugin offers the Controller service and volume accessibility constraints | |
@@ -386,7 +386,7 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 Snapshots, expansion, volume stats and listing are not offered; clones only
 into a fork class (§14). No CSI call pushes, fetches or lands patches itself: the
 volume's host pushes on its own, and a remote-backed volume's host fetches
-its home at a lay-out and settles on it at a leaving ([remotes](remotes.md#tree-volumes)), and
+its home at a publish and releases its line at an unpublish ([remotes](remotes.md#homes)), and
 there is no release scan and no patch landing.
 
 **Recording-format volumes are never served.** A directory under the base path
@@ -440,7 +440,8 @@ of DeleteVolume succeeds.
   different where the kubelet runs graceful node shutdown: the shutdown
   terminates the pod, which starts the volume's planned move, and its
   leaving stops with the node, so the volume stays attached there. A node
-  back within six minutes resumes the leaving and the move goes on; one down
+  back within six minutes starts a host for the leaving cache and the move
+  goes on; one down
   longer has the volume detached by force, a forced move (§15, "How long a
   planned move may wait"). Drain a node before rebooting it.
 - **The node is lost**: a node-homed volume stays on its disk and its pods
@@ -789,43 +790,35 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   read in its attach-detach controller's source (the multi-attach check and
   the wait for the node's `volumesInUse`) and shown on kind by
   `ci/e2e-csi-home.sh`.
-- **Remote-backed volumes, below kind:** the supervisor's tests (a `leaving`
-  unpublish answered `Aborted` until a host exits 0, a host that stops short
-  started again with `--leaving`, a plugin restart resuming a leaving or
-  letting a view whose target is gone leave, exit 69 answered `UNAVAILABLE`,
-  the create in a scratch state area, a cache no record names leaving at
-  plugin start, a leaving cut short mid-removal finished); the gRPC tests (any mode but
-  ReadWriteOncePod refused, the id in the context and the plugin's
-  topology, a home that publishes a branch refused, a fork of a
-  remote-backed claim refused, a claim record winning over a remote-backed
-  handle or context, a second PV of one volume refused on its node; a
-  refused replay leaving without holding the plugin's other calls); the
-  service's settling stop against a home that refuses pushes, and one whose
-  root was moved under the holder, a stop that ends unsettled refused
-  (a failpoint), a live writer yielding to a take and its fenced saves
-  counted, a refused fenced save keeping the cache, a crashed cache's
-  leaving pushing its tail before the next pod lays out, a cache laid out
-  and never staged laid out again, a lay-out that failed laid out again
-  without a second take, a take another start overtook before its stage
-  serving and saving nothing, a fenced tail or a stage never served
-  reaching no mirror, a start served only once its stage lands, a stop settled
-  only once released, a leaving restarted after its release writing
-  nothing, a stop refused while a fork lives, a fork row left on the home
-  counted, a restore, a revert and a patch reaching before a move, and a
-  lagging mirror catching up after a move over a local path and smart HTTP
-  (`crates/agentfs-service/tests/mirrors.rs`); the start's decisions and
-  the home's judge (`agentfs-volume`'s `start` and `agentfs-replication`'s
-  `home` unit tests); `agentfs host --home` against a local bare
-  home (`crates/agentfs-cli/tests/launcher_host.rs`: created then adopted, a
-  cache laid out on one node and another, a killed host serving its cache
-  staged once, an empty home waiting with nothing written, a stop and a
-  leaving with a live fork exiting non-zero); the atomic push
-  against a real bare repository (`agentfs-transport`'s `home` tests: a stale
-  expected value on any ref refuses the whole push, a take or a line push at
-  a stale lease lands nothing, a line push after another take lands
-  nothing, a home without `atomic`, the line fetched with its whole history
-  and only what it names); the CO's words for each wait, read from the
-  host's own line (`supervisor`'s unit tests).
+- **Remote-backed volumes, below kind:** the supervisor's tests
+  (`crates/agentfs-csi/tests/supervisor.rs`: NodePublish opening the view
+  once the host serves, NodeUnpublish's answers mapped from the host's,
+  with no host the phase record answering, a host restarted until its
+  cache settles, a host per unsettled cache at plugin start, the replay
+  never sending `publish` and the shutdown never sending `unpublish`); the
+  gRPC tests (any mode but ReadWriteOncePod refused, the id in the context
+  and the plugin's topology, a home that publishes a branch refused, a fork
+  of a remote-backed claim refused, a claim record winning over a
+  remote-backed handle or context, a second PV of one volume refused on its
+  node); the host of a cache in the service
+  (`crates/agentfs-service/tests/home_host.rs`: one volume from publish to
+  removal, a stale writer refused under a paused push and fenced, a lost
+  reply judged landed, a restart resuming its pending write, a fenced
+  unpublish waiting for its save, a publish while leaving waiting, the
+  followers seeing only landed values, a live fork holding the release, a
+  failing home retried on its schedule); the phase machine over every pair
+  (`agentfs-volume`'s `phase` tests); `agentfs host --home` against a local
+  bare home (`crates/agentfs-cli/tests/launcher_host.rs`: from publish to
+  removal, end of input never releasing the line, an `open` waiting until
+  the cache serves, a node-homed host refusing `publish`); the plugin and
+  the real host on a local bare home, as root with FUSE
+  (`crates/agentfs-cli/tests/csi_trees.rs`, run by `ci/fuse-tests.sh`:
+  NodePublish `UNAVAILABLE` then OK with a live view, a write reaching the
+  home, NodeUnpublish `ABORTED` then OK, the line released and nothing of
+  the volume left on the node); Rule L on real
+  git (`agentfs-replication`'s `lease` tests and `agentfs-transport`'s home
+  tests, on `agentfs-test-home`); and the home protocol's model
+  (`agentfs-model`'s `home`).
 - **Hermes** (`ci/e2e-hermes-kind.sh csi`, the hermes workflow): upstream
   Hermes on a claim of the driver with a `hermes` profile, its remote logged as
   mirrored and its patch source built, and a pod restart onto a new host that reads what
@@ -903,24 +896,25 @@ on any node running agentfs, and a drain moves it. `deploy/csi/example/home-stor
    pod P1                                    pod P2, after a drain
      │ view                                    │ view
  ┌───▼──────────── node A ┐            ┌───────▼──────────── node B ┐
- │ host, cache staged for │            │ host: no cache, so lay out │
- │ P1; pushes to the home │            │ at the home's line, stage  │
+ │ host, cache serving    │            │ host: Publish takes the    │
+ │ P1; stages its records │            │ line, lays the cache out,  │
  └──────┬─────────────────┘            └──────▲─────────────┬───────┘
- 1 drain: push, release the    3 take, fetch  │             │ 4 VolumeStaged
-   line; 2 cache gone            the line     │             ▼   lands: serve
+ 1 Unpublish: release the     3 take, fetch   │             │ 4 stage lands:
+   line; 2 cache removed        its tips      │             ▼   serve
  ┌──────────────────────────────────────────────────────────────────┐
  │ HOME: any git remote whose receive-pack advertises `atomic`      │
- │ refs/agentfs/<volume>/v0/{holder, line, root, rows/*, ...}, notes│
+ │ refs/agentfs/<volume>/v0/{line, root, rows/*, ...}, notes        │
  └──────────────────────────────────────────────────────────────────┘
 ```
 
 **The home.** Any remote whose `git receive-pack` advertises `atomic`, which
 git does unless `receive.advertiseAtomic` is false; the chart's git server
-qualifies (below). SSH homes are refused. Two refs coordinate the nodes: `holder` names the
-pod that holds the volume's line, and `line` is the line itself. Each push
-of the holder is one atomic push of the carried refs that changed and a new
-`line`, leased at the line it last landed ([remotes](remotes.md#homes)); the
-profile's other remotes stay mirrors.
+qualifies (below). SSH homes are not built. One ref coordinates the nodes:
+`line`, which every write to the home moves, leased, naming the pod that
+holds it and the volume's tips. Each write is one atomic push of the carried
+refs that changed and a new `line`, run by the `git` program
+([remotes](remotes.md#homes)); the profile's other remotes stay mirrors,
+fed only what the line holds.
 
 **The chart's git server.** A class with `homeRemote: agentfs-server` homes
 each volume in a repository of its own, `<install>/<volume>.git`, on the
@@ -964,13 +958,12 @@ installs may share one server: each names its repositories under its own
 install, and one's login reaches nothing of the other's.
 
 **Create.** CreateVolume runs `agentfs init --home <remote>` in a scratch
-state area under the node state, which it removes after: the volume's Root
-commit and rows reach the home in one atomic push, every ref expected
+state area under the node state, which it removes after: the volume's tips
+and its first `line` reach the home in one atomic push, every ref expected
 absent, the volume's id a name-based UUID (version 5) of the handle
 (`--volume-id`). The node keeps nothing. A retry on any node computes the
-same id, finds the prefix and adopts it, once the home shows it still
-advertises `atomic`; a prefix whose root names another id is another
-volume's, and the create is refused (`FailedPrecondition`).
+same id, finds the prefix and adopts it; a prefix whose line names another
+id is another volume's, and the create is refused (`FailedPrecondition`).
 It answers the volume's id in the context (`volumeId`, beside `homeRemote`)
 and the plugin's topology, so the scheduler puts the pod only on a node
 whose kubelet has the plugin's label: one where the plugin has registered.
@@ -998,60 +991,52 @@ would have every volume push that one branch. CreateVolume refuses such a
 class (`InvalidArgument`); name a published branch on a mirror of a single
 volume's profile instead.
 
-**Start.** NodePublish writes the claim's `csi.json` (kind `remote`, with the
-home and id) and starts the host with `--home`, staged for the pod
-(`--staged-for <namespace>/<pod>/<uid>`), with the profile's rule files,
-which are installed into a cache already on the node at every start, so a
-changed profile reaches it. The host then:
+**The cache and its phase.** A node's cache of the volume is under the
+node state: `<nodeState>/caches/<id>/` holds its phase record,
+`phase.json`, and its state area, `state/`; `<nodeState>/locks/<id>` is its
+lock, so one host at a time holds it. The record's one writer is that host,
+and the Volume domain's phase machine judges every step:
 
-| The node's cache | The home | The host |
+| Phase | Means | NodeUnpublish answers |
 |---|---|---|
-| staged for this pod's uid | not asked | serves the cache: a host crash or a plugin restart. Its stage push landed before it first served |
-| none | the prefix carries the id, and `holder` names another pod, released or held, or none | takes the line for the pod (`holder` written leased at the value read; `tree LineTaken: <volume>: the home <remote>'s holder names pod <uid> ...`), then lays out as the next row |
-| none | `holder` names this pod, held | fetches `line` by name with its full history, lays the cache out at its root with every counter past the highest that history carries, records `VolumeStaged` for the pod and pushes it, leased at the line it fetched, and serves only once that push lands (`tree CacheLaidOut: <volume>: at <root> of the home <remote>; its stage is on the line`) |
-| staged for another pod | not asked | waits (`tree StartWaits: OtherHoldsCache`): the plugin lets that pod's cache leave first |
-| any | unreachable, redirected, no line, or another volume's | waits: exits 69 with nothing written (`tree StartWaits: <why>`), NodePublish answers `Unavailable` naming the reason (a redirect: set the home remote's URL to the one it redirects to), and the kubelet retries |
+| `laying_out` | the line taken for the pod (or being taken), the cache being laid out | `ABORTED` once a take has landed or is pending, else OK |
+| `serving` | the cache's stage landed on the line; the view is served | `ABORTED` until `settled` |
+| `leaving` | unpublished: the views closed, the release not landed yet | `ABORTED` until `settled` |
+| `fenced` | another pod took the line; what the line lacks is saved under `fenced/<hold>/` | `ABORTED` until the view is closed and every recorded change saved |
+| `settled` | the cache holds nothing the home lacks | OK |
+| `removing`, or no record | the cache is going, or gone | OK |
 
-Through the driver, a node's cache for an older pod leaves before a new pod
-is served there: a rebooted node's kubelet unpublishes the old pod, whose
-leaving releases the line on the home and removes the cache, and a
-restarted plugin lets a cache no record names leave the same way; the new
-pod then takes the line and lays out. A leaving (`--leaving`) starts as its
-cache's own hold, the pod uid of its last `VolumeStaged`, and resumes the
-cache as it was left, recording no stage of its own: a leaving whose
-release had landed finds it and writes nothing.
+**Publish.** NodePublish writes the claim's `csi.json` (kind `remote`, with
+the home and id), starts the volume's host if none runs (`agentfs host
+--home <remote> --volume-id <id> --cache <nodeState>`, with the profile's
+rule files), and sends it `publish` with the pod. The host takes the line
+for the pod's uid, fetches the take's tips with their full history, lays the
+cache out, records `VolumeStaged` for the pod, runs the patch queue, and
+serves once that stage lands on the line (the owner, 2026-12-08: "Q1.
+Wait"). Until then NodePublish answers `UNAVAILABLE`, naming the wait (`its
+host takes its line and lays its cache out from its home`), and the
+kubelet's retry finds it serving; then the view is opened at the target.
+The host prints `tree HomePublished`, `tree HomeLanded: <volume>: the home
+<remote>'s line is take at <value>`, `tree CacheLaidOut: <volume>: at
+<value> of the home <remote>` and `tree HomeLanded: ... stage at <value>`
+on the way. An unreachable home, a redirect or another volume's line keeps
+it waiting, retried on its schedule (`tree HomeUnreachable`, `tree
+HomeRefused`). Every lay-out records its own `VolumeStaged`, even over a
+row staged for a pod that died. The history is whole (the owner,
+2026-12-08: "Q2. Full history"): every lay-out fetches it, and a restore, a
+revert or a patch on an older base reaches commits made before the move.
+Database groups are laid out whole at their last recorded point.
 
-A start serves only once its stage push lands (the owner, 2026-12-08: "Q1.
-Wait"). If the push does not land (the home refused it, or the old holder's
-last push moved the line after this start fetched it), the cache, never
-served, is removed and the start waits (`tree StageNotLanded`, then `tree
-StartWaits`); the kubelet's retry finds `holder` still its own and lays out
-again without taking it again. A take that loses its lease (another take, or
-a release) reads the home again, at most four times, then waits (`tree
-StartRaced`, `StartWaits: Raced`). A stage leased at the line it laid out
-from never takes in what another writer put on the line after it: a line
-moved past it, by any ref, ends the stage as a moved line, and the next
-start lays out again. A stage another start's take overtook saves nothing
-under `fenced/`: its cache was never served.
-
-A lay-out writes `<state>.laying-out` (durably) before it starts and removes
-it once the stage push landed. A start that finds it removes the cache,
-which holds nothing the home lacks, and starts as with none (`tree
-CacheNeverStaged`). The lay-out syncs every directory it writes before the
-stage push. Every lay-out records its own `VolumeStaged`, even over a row
-staged for a pod that died. The history is whole (the owner, 2026-12-08:
-"Q2. Full history"): every lay-out fetches it, and a restore, a revert or a
-patch on an older base reaches commits made before the move. Database groups
-are laid out whole at their last recorded point.
-
-**A planned move.** NodeUnpublish closes the view, keeps the published record
-marked `leaving` and answers `Aborted`. Its host drains the volume, then
-pushes until the home's line holds every recorded change, `VolumeReleased`
-included, and `holder` names its pod released, with no deadline, and exits
-0; then the volume directory and then
-the record are removed (`volume <pv> left this node: ...`), and the next
-NodeUnpublish answers OK. Until then the old pod stays `Terminating`, and a
-drain ends only once the home holds everything.
+**A planned move.** NodeUnpublish sends the host `unpublish`. The host
+closes the view, waits until every record is built, and writes the release:
+the line `released` with every recorded change, `VolumeReleased` included,
+in one push, with no deadline. Until it lands NodeUnpublish answers
+`ABORTED` (`volume <handle> does not leave this node yet: it is leaving
+this node: ...`); then the cache is removed (`tree CacheRemoved`), the host
+exits 0, the target and the record go, and once the cache has settled the
+claim's `csi.json`, login and settings go too (`volume <handle> left this
+node: ...`). The next NodeUnpublish answers OK. Until then the old pod
+stays `Terminating`, and a drain ends only once the home holds everything.
 
 The new pod waits for the same moment at the attach step (§2, §7).
 Kubernetes attaches a ReadWriteOncePod volume to one node at a time, and
@@ -1061,30 +1046,27 @@ may place the new pod on another node earlier (it stops counting a pod
 whose phase is `Succeeded` or `Failed`, which the kubelet sets before it
 unpublishes the pod's volumes), but there the pod stays
 `ContainerCreating` with a `FailedAttachVolume` event, and its node starts
-no host, until the old node's leaving has settled. Its start then lays out
+no host, until the old node's cache has settled. Its publish then lays out
 at the old pod's last change. A plain `kubectl drain`, a deleted pod or a
 rollout of a `Recreate` Deployment is enough: nothing is cordoned. The
 fences stay for the detaches Kubernetes forces (a node's death, or a planned
-move held until its node turned unready, below): a start whose stage push
-does not land removes its cache and waits (`tree StageNotLanded`), and a
-push of a pod `holder` no longer names lands only as saves under
-`fenced/<its hold>/` (`tree PushFenced`).
-A host that stops short is started again
-with `--leaving` after a backoff, and a restarted plugin resumes every
-`leaving` record the same way. A recorded view the restarted host refuses
-to open again leaves the same way, never dropped, and a volume whose last
-view closed leaves on its own task, so neither holds the plugin's other
-calls while its home settles. The record is marked `leaving` before the
-target is removed, and a restarted plugin that finds a remote-backed view
-whose target is gone lets it leave the same way, never drops it: a cache
-is removed only once its host exits 0, and a host whose stop ended without
-the home settled exits non-zero. The volume directory goes before the record,
-its state area renamed `state.settled` first, so a crash mid-removal leaves
-no cache a host could serve. A restarted plugin that finds a remote-backed
-cache no record names (an open that failed after its lay-out) lets it leave
-the same way, answering a publish of it `Aborted` until it is gone
-(`reconciled: ... N orphan cache(s) leaving`); a remote-backed volume
-directory with no cache is removed.
+move held until its node turned unready, below): a write of a pod the line
+no longer names lands only as saves under `fenced/<its hold>/` (`tree
+PushFenced`).
+
+**Restarts.** A home host that exits with its record not settled is started
+again on the plugin's backoff, and resumes from the record: a pending write
+is judged by reading the line, a `laying_out` cache with no take landed
+settles, and nothing is taken from disk alone. With no host running,
+NodeUnpublish reads the record: settled (or no record) answers OK, anything
+else starts a host and answers `ABORTED`. At plugin start every cache whose
+record is not settled gets a host; the replay opens the recorded views and
+never sends `publish`, and the plugin's shutdown closes each host's channel
+and never sends `unpublish`, so neither takes nor releases a line. A
+host's end of input leaves its record and its line for the next host. A
+remote-backed claim's published record whose target is gone is kept for
+the kubelet's NodeUnpublish, never dropped: its cache may hold what its
+home lacks.
 
 **How long a planned move may wait.** The attach-detach controller never
 detaches a volume by force from a node that is Ready and not tainted out of
@@ -1114,14 +1096,17 @@ is shut down, which deletes its pods and detaches their volumes at once. A
 pod force-deleted without the taint waits for the attach-detach controller
 to detach the volume by force, once the node is not Ready and six minutes
 have passed since the detach was asked for (the pod left). The new pod
-takes the line from the dead pod (`holder` names it, held: a forced move)
-and lays its cache out at the last change the line holds. Whatever the dead
-node recorded after its last push is not on that line. If the node comes
-back with its host still running, every push it makes saves only what the
-line lacks, under `fenced/<hold>/`, and never moves the line, the root or
-the published branch, nor reaches a mirror (`tree PushFenced` in its plugin
-log). When its kubelet unpublishes the old pod, the leaving saves the tail
-the same way and removes the cache. The profile's other mirrors are sent
+takes the line from the dead pod (the take's `Agentfs-Line-From` names it:
+a forced move, and the dead pod's last line value is saved under
+`fenced/<its hold>/line`) and lays its cache out at the last change the
+line holds. Whatever the dead node recorded after its last push is not on
+that line. If the node comes back with its host still running, its next
+write is judged overtaken (`tree HomeOvertaken`) and its cache is fenced:
+every record it makes is saved only as what the line lacks, under
+`fenced/<hold>/`, and never moves the line, the root or the published
+branch, nor reaches a mirror (`tree PushFenced` in its plugin log). When
+its kubelet unpublishes the old pod, the host closes the view, saves the
+tail the same way and removes the cache. The profile's other mirrors are sent
 only values the home's line held ([remotes](remotes.md#homes)), so none
 holds a tail the line lacks; a mirror that only lagged catches up from the
 new cache, which holds the whole history. Read and
@@ -1144,18 +1129,18 @@ no node affinity but the plugin's key, so any node's provisioner may create
 or delete them; their history is on the home (§10).
 
 **Alarms.** Each host of a remote-backed volume exports its home's
-figures ([telemetry](telemetry.md#metrics)), flushed at its exit, so a
-leaving's figures reach the collector too:
+figures ([telemetry](telemetry.md#metrics)):
 
 | Metric | Alert | Means |
 |---|---|---|
 | `agentfs.home.unsettled_age` | `AgentfsHomeUnsettled`, past 15 minutes | the home's line has not held every recorded change, a fenced writer included: [stuck-pushes.md](runbooks/stuck-pushes.md#homes), including forcing a stuck leaving to end |
 | `agentfs.home.fenced_saves` | `AgentfsHomeFencedSaves`, at its first count | a forced move: this host's changes reached the home only under `fenced/<hold>/`, not on the line: [divergence.md](runbooks/divergence.md#a-dead-nodes-tail) |
-| `agentfs.home.stops_refused{reason}` | `AgentfsHomeStopRefused`, at its first count | a planned stop was refused and the cache kept: `forks_live`, a fork not dropped ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)); `unsettled`, the stop ended without the home settled |
+| `agentfs.home.stops_refused{reason}` | `AgentfsHomeStopRefused`, at its first count | a leaving cache could not release its line yet, the cache kept: `forks_live`, a fork not dropped ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)); `home_unreachable`; `refused`, the home refused the write |
 | `agentfs.home.forks_left` | `AgentfsHomeForksLeft` | the lay-out left forks' rows on the home: their unlanded changes are not in the cache ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)) |
+| `agentfs.home.ref_locked` | `AgentfsHomeRefLocked`, at its first count | a ref lock a killed push left on the home refuses every write ([stuck-pushes.md](runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home)) |
 
 The node plugin itself exports no metrics: a leaving that keeps failing
-alarms through its hosts' figures, each run's flushed at its exit.
+alarms through its host's figures.
 
 **Where the home runs.** A home that is down holds every drain of its
 volumes: the drain waits until it serves again, or until an operator forces
@@ -1168,15 +1153,14 @@ inbox is fetched again from its patch remote at each start: name the home
 as the patch remote, so the queue follows the volume, except on the chart's
 git server, which queues no patches (above): name another remote there.
 
-**Costs.** The home's push runs the `git` program and the mirrors' run
+**Costs.** The home's writes run the `git` program and the mirrors' run
 libgit2: libgit2 never asks for the `atomic` capability
-([architecture](architecture.md#technology-choices)). A start fetches the
+([architecture](architecture.md#technology-choices)). A publish fetches the
 volume's whole history, every lay-out, a pod replaced on the same node
-included, since the plugin removes the cache after each stop; it is not
-measured. Each push writes one `line` commit, about 45 bytes for each
-carried ref, unreachable after the next push, and a release one `holder`
-commit; both stay loose in the cache's `replication/<home>.git` until the
-cache is removed (nothing collects them: one file per push).
+included, since the cache is removed after each stop; it is not measured.
+Each write records its line value durably in the phase record before it is
+sent, and writes one `line` commit, about 45 bytes for each carried ref,
+kept in the cache's `remotes/<home>.git` until the cache is removed.
 
 **Not tested:** homes on GitHub, GitLab or Gitea (their `atomic` is
 documented, not run); the no-op DeleteVolume called by every node's

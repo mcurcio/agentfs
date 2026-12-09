@@ -366,6 +366,8 @@ ka exec one-writer -- sh -c 'printf homed > /data/homed.txt'
 leave one "$PV1"
 assert_eq homed "$(server_file "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root" homed.txt)" \
   "the server holds the pod's write after its leaving"
+kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/caches/$ID1" ||
+  fail "the volume left the node, and its cache stayed there"
 
 step "(d) two claims: one volume's login reaches only its repository"
 claim_and_pod two agentfs-server-home
@@ -396,7 +398,7 @@ git init -q "$WORK/stray"
 git -C "$WORK/stray" -c user.name=ci -c user.email=ci@example.invalid commit -q --allow-empty -m stray
 push1() { g "$LOGIN1" -C "$WORK/stray" push "$(repo_url "$REPO1")" "$@"; }
 refused "a non-fast-forward root is refused" push1 "+HEAD:refs/agentfs/$VOL1/v0/root"
-refused "a deletion is refused" push1 ":refs/agentfs/$VOL1/v0/holder"
+refused "a deletion is refused" push1 ":refs/agentfs/$VOL1/v0/line"
 refused "an inbox ref is refused" push1 "HEAD:refs/agentfs/$VOL1/v0/inbox/0000000001"
 refused "another volume's prefix is refused" push1 "HEAD:refs/agentfs/$VOL2/v0/root"
 refused "a branch is refused" push1 "HEAD:refs/heads/main"

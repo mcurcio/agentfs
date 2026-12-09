@@ -1,16 +1,17 @@
 //! The Volume domain's contract (docs/trees.md, "Volume identity and trailers",
 //! "Volume lifecycle"): identity, spec, `ensure`, `stage`, `unstage`, the Stop
 //! drain and the release verdict; a remote-backed volume's home and the
-//! start decision of its cache (docs/remotes.md, "Homes"). The upgrade drain
-//! is not built (docs/target-architecture/domains/volume.md).
+//! lay-out of its cache from the home's line (docs/remotes.md, "Homes"; the
+//! cache's phase is `crate::phase`). The upgrade drain is not built
+//! (docs/target-architecture/domains/volume.md).
 
 use serde::{Deserialize, Serialize};
 
 use crate::caps::LaunchCap;
 use crate::clients::{ClientSet, FileOwner};
-use crate::name::{Label, RemoteName, VolumeName};
+use crate::name::{RemoteName, VolumeName};
 use crate::pod::PodContext;
-use crate::replication::{CommitId, LineSnapshot};
+use crate::replication::LineSnapshot;
 use crate::tree::TreeId;
 
 /// The trailer every tree commit names its volume's id in, its one home: the
@@ -51,114 +52,6 @@ pub enum VolumeHome {
     /// A remote-backed volume: its home is this remote of the volume's
     /// operator settings, and a node holds only a cache of it.
     Remote(RemoteName),
-}
-
-/// Who a remote-backed volume's start serves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartFor {
-    /// A workload pod: its `VolumeStaged` carries this context, and its
-    /// `pod_uid`, required, is the stage's hold of the line.
-    Pod(PodContext),
-    /// No pod: the cache of a planned stop that has not settled (a
-    /// `leaving` record), started again as its own hold to push until the
-    /// home holds every recorded change and the line is released.
-    Leaving,
-}
-
-/// What a node's cache of a remote-backed volume holds, read once its state
-/// area is open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CacheFacts {
-    pub id: VolumeId,
-    pub state: VolumeState,
-    /// The cache's hold: the `pod_uid` of its last `VolumeStaged`, which
-    /// later events do not change; none when it carried none.
-    pub staged_for: Option<Label>,
-}
-
-/// What a remote-backed volume's start does (docs/remotes.md, "Homes").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartDecision {
-    /// Serve the node's cache as it is: the same pod's host back after a
-    /// crash or a plugin restart. Its stage push landed before it served.
-    ServeCache,
-    /// Take the line for this pod: write `holder` leased at `expect` (none:
-    /// expected absent), then lay out. `holder` is absent, released, or
-    /// another pod's.
-    Take { expect: Option<CommitId> },
-    /// `holder` names this pod, held (it took the line, then stopped before
-    /// its stage push landed): lay out without taking again.
-    LayOut,
-    /// A leaving: push as the cache's hold until the line is released, or
-    /// save what the line lacks under `fenced/<hold>/`.
-    Settle { hold: Label },
-    /// Serve nothing yet: the launcher answers unavailable and is asked
-    /// again.
-    Wait(StartBlocked),
-}
-
-/// Why a start waits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartBlocked {
-    /// The home could not be read, or did not take this start's stage push.
-    Unreachable,
-    /// The home answered with an HTTP redirect, which is never followed so
-    /// a credential never reaches another host: the home remote's URL must
-    /// be the one it redirects to (`PushFailureKind::Redirected`).
-    Redirected,
-    /// Other starts' takes or releases moved the home's `holder` under
-    /// every take this start tried: the home answered, and the start is
-    /// asked again.
-    Raced,
-    /// The home holds no line for the volume: lost or misconfigured. A
-    /// start never creates.
-    Lost,
-    /// The home's prefix, or the node's cache, is another volume's.
-    OtherVolume(VolumeId),
-    /// The node's cache is another pod's stage: its leaving owns it.
-    OtherHoldsCache,
-    /// A pod start with no uid that is a safe name: it has no hold.
-    NoHold,
-    /// A carried ref on the home is not on the line this start laid out
-    /// from: an old holder's last attempt moved it (the next start lays out
-    /// again), or an operator wrote under the holder
-    /// (docs/runbooks/divergence.md).
-    LineMoved,
-    /// A leaving start found no cache: there is nothing to push.
-    NoCache,
-    /// Another start took the line after this one did: its cache, never
-    /// served, was removed, and the start is asked again.
-    Fenced,
-}
-
-impl StartBlocked {
-    /// What a host's line for a start that waits begins with.
-    pub const LINE: &'static str = "tree StartWaits: ";
-
-    /// The host's line for this wait: [`StartBlocked::LINE`], the variant's
-    /// name (with what it carries), and that nothing was served.
-    pub fn line(&self) -> String {
-        format!("{}{self:?}: nothing was served or written", Self::LINE)
-    }
-
-    /// The name of the last wait a host's `log` printed with
-    /// [`StartBlocked::line`] (`Unreachable`, `OtherVolume`, ...); none when
-    /// it printed none.
-    pub fn named_in(log: &str) -> Option<&str> {
-        log.lines().rev().find_map(|line| {
-            let rest = &line[line.find(Self::LINE)? + Self::LINE.len()..];
-            rest.split(|c: char| !c.is_ascii_alphanumeric()).next()
-        })
-    }
-}
-
-/// One step of the start decision: the home is asked only when the cache
-/// alone cannot decide.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartStep {
-    /// Read the home, then decide again with what it holds.
-    AskHome,
-    Decided(StartDecision),
 }
 
 /// What a launcher asks for, built from its configuration.
@@ -335,17 +228,9 @@ impl From<crate::ports::StoreError> for VolumeError {
     }
 }
 
-/// A remote-backed volume's cache, as the Volume domain reaches it: the
-/// state area's facts once open, and a new state area laid out from a
-/// home's line (docs/remotes.md, "Homes").
+/// A remote-backed volume's cache, as the Volume domain reaches it: a new
+/// state area laid out from a home's line (docs/remotes.md, "Homes").
 pub trait Cache {
-    /// What the open cache holds.
-    ///
-    /// # Errors
-    ///
-    /// `Stopped` before the state area is open; `Unreadable`.
-    fn facts(&self) -> Result<CacheFacts, VolumeError>;
-
     /// A new state area at this cache's path, laid out at the home's
     /// `line`: the identity file holding `identity`; the history repository
     /// holding the objects of `objects` (the bare repository the line was

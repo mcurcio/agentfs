@@ -139,72 +139,37 @@ decision is the mirror's. What it does on a remote is in
 | `stop_may_end(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
 | `last()`, `seen()`, `remote()` | The last `PushSettled`, the last built point offered, the remote's name |
 
-A remote-backed volume's home ([remotes](../remotes.md#homes)) has a
-mirror of its own, `agentfs_replication::HomeMirror`, over Replication's
-`Home` port, a `Remote` with these calls:
+A remote-backed volume's home ([remotes](../remotes.md#homes)) is never a
+mirror. Every write to it moves the volume's `line`, leased: the home's
+compare-and-swap is the lock. `agentfs_replication::HomeLease` is that rule
+over Replication's `Remote` and `LineObjects` ports (the transport's `GitProgram` implements both), as one hold (a pod uid):
 
 | Call | What it does |
 |---|---|
-| `create(&carried, id)` | Makes the volume there with every ref and the first `line` expected absent: `Created::New`, or `Created::Adopted(id)` for a prefix a volume already wrote |
-| `read()` | `HomeSeen::NoPrefix` (no `line`), or `HomeSeen::Seen(HomeState)`: the owner, the `Holder` (its value and `HolderRecord`: volume, pod, `held` or `released`, the holder before it, the node) and the `line` value, from one listing |
-| `take(expect, &record)` | Writes `holder` leased at `expect` (none: absent): `Taken::Taken(value)` or `Taken::LeaseLost` |
-| `fetch_line()` | Fetches `line` by name with its full history: a `LineSnapshot` (its value, root, owner, every carried ref it names and the `Floors` a laid-out journal starts past) |
-| `holds(tip, of)` | Whether `of` is `tip` or on its history, in what the home's repository holds |
-| `push_line(pushes, &expect, holder, release)` | One atomic push of the changed refs and a new `line`, leased at `expect`'s values, with `holder` leased at the value read (unchanged, or with `release` written `{hold, released}`): `LinePushed::Landed(line)`, `LeaseLost` or `Refused` |
+| `create(&tips)` | Makes the volume there: its tips and a released `line` naming them, every ref expected absent, in one atomic push. A prefix whose line names this volume's id is adopted (`CreateRefused` otherwise) |
+| `read()` | The `line` as the home holds it (`LineSeen`), or none |
+| `prepare_take`, `prepare_stage`, `prepare_release` | The next line value built from a landed one: a take under a `TakeGrant`, a stage of new tips, the release of the last ones. The caller records it (`PhaseStore::record`) before it is sent |
+| `send(&pending)` | One atomic push of the changed refs and the new `line`, every ref leased: `WriteResult::Landed`, or a result to judge |
+| `judge(&pending)`, `confirm(&last)` | Whether a sent value landed, read back from the line: landed, overtaken by another hold, or not landed |
+| `reaches_all(&tips)`, `fetch_history(&at)` | Whether the line's history holds every tip; the line's full history fetched into the cache's objects |
+| `save_fenced(&tips)` | An overtaken cache's tips the line lacks, saved under `fenced/<hold>/` (create or forward), the line untouched |
+| `exceptions()` | Every `fenced/*` and `diverged/*` ref under the prefix |
 
-`HomeMirror::new(remote, volume, hold, retry, home, snapshot, published)`
-pushes as the hold `hold` (the pod uid of the cache's stage), its first push
-leased at `snapshot` (a lay-out's), the root also published as `published`
-after the line. It has the mirror's calls (`wait`, `offer`, `finish`,
-`settle`, `stop_may_end`, `last`, `seen`, `remote`; both implement
-`agentfs_replication::Replica`), and one judge for every attempt: the home
-read; another volume's prefix is `HeldBy`; a `holder` that is not this hold,
-held, is `Fenced { by, saved }` (the line fetched, each carried value it
-lacks saved under `Prefix::fenced(hold, of)` or `fenced_collision`, the line
-untouched; a stage not yet on the line, constructed with a snapshot and
-never `Held`, saves nothing); else each value is checked on the line's
-history, and a line fetched past the snapshot this hold knows is compared
-with it (`LineMoved` for a value off the line, or a ref this push does not
-carry that the line names anew), and `push_line` sends them, `Held { line,
-released, published }` (`published`: a `PublishedMiss`, the branch
-diverged, refused or not reached, only reported). A home's attempt is due
-at any carried value's change. A lost lease reads the home again, at most
-three times, then fails. `settle` releases the line; `stop_may_end(through)` holds once an attempt
-at or past `through` was `Held { released: true }` or `Fenced`. `settles`
-counts `Held` alone. `line_held()` (`Replica::line_held`; none for a
-mirror) is the last built point an attempt found the line holding once
-this hold's stage is on it, or a later point carrying the values it held
-(no attempt due): an attempt at a lay-out's own values, `Held` with nothing
-sent before the stage is built, counts nothing. The volume's
-other mirrors are sent only values at or before it.
-
-Volume decides each start of a remote-backed volume:
-`agentfs_volume::start::decide_start(id, &start_for, cache, home)` is pure.
-`start_for` is `StartFor::Pod(pod)` or `StartFor::Leaving` (a planned stop
-started again to push); `hold_of(&start_for)` is a pod start's hold, its pod
-uid. `cache` is the node's `CacheFacts` (its id, state, and `staged_for`,
-the pod uid of its last `VolumeStaged`), none for no cache; `home` is
-`HomeRead::NotAsked`, `Unreachable` or `Seen(&HomeSeen)`. It answers
-`StartStep::AskHome` (read the home and ask again) or
-`StartStep::Decided(StartDecision)`: `ServeCache` (the cache staged for this
-pod), `Settle { hold }` (a leaving, as its cache's hold), `Take { expect }`
-(no cache, and `holder` names another pod or none: take it, leased at
-`expect`), `LayOut` (no cache, and `holder` names this pod, held), or
-`Wait(StartBlocked)`: `Unreachable`, `Lost`, `OtherVolume`,
-`OtherHoldsCache` (a cache of another pod: it leaves first), `NoHold`,
-`LineMoved`, `NoCache` or `Fenced`; the service adds `Redirected` (a home
-that redirects) and `Raced` (every take lost). `StartBlocked::line()` is
-the host's `tree StartWaits: <why>` line, and `StartBlocked::named_in(log)`
-reads `<why>` back, which the CSI driver turns into the CO's words.
-`Volume::stage_for(at, pod, by)` stages for a workload pod: its
-`VolumeStaged` names the pod, and a volume already staged records nothing.
-`Volume::stage_anew(at, pod, by)` always records a `VolumeStaged`, so a
-lay-out's stage names its own hold even over a row staged for a pod that
-died.
+Volume decides each cache's phase on a node:
+`agentfs_volume::phase::step(now, event)` is pure, from the cache's phase
+record and one event (a Publish with its grant, an Unpublish, a write's
+outcome, a lay-out, a view opened or closed, a save) to the next phase,
+the effects to carry out in order and the CSI answer
+([csi](../csi.md#15-remote-backed-volumes) has the phases and the
+NodeUnpublish answers). `Volume::stage_for(at, pod, by)` stages for a
+workload pod: its `VolumeStaged` names the pod, and a volume already staged
+records nothing. `Volume::stage_anew(at, pod, by)` always records a
+`VolumeStaged`, so a lay-out's stage names its own hold even over a row
+staged for a pod that died.
 
 The shared kernel's values say where every ref goes. `Prefix::of(&name)`
 gives `refs/agentfs/<volume>/v<MAJOR>/` and the notes prefix: `carried`,
-`collision`, `diverged`, `holder`, `line`, `fenced` and `fenced_collision`
+`collision`, `diverged`, `line`, `fenced`, `fenced_line` and `fenced_collision`
 build each `RemoteRef`, which has a private field (`classify(name)` names
 what a ref under the prefix is),
 and `RemoteRef::published` the plain branch. `MAJOR` is the package's major

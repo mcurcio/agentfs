@@ -14,10 +14,10 @@ use agentfs_contracts::clients::{
     Access, AttachedLookup as _, Binding, ClientError, ClientEvent, ClientId, ClientSet, Clients,
     Consistency, Grant,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey, Label, RemoteName};
+use agentfs_contracts::name::{ClientLabel, ForkKey, RemoteName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, Found, StateArea as _};
-use agentfs_contracts::replication::{LineSnapshot, RetrySchedule};
+use agentfs_contracts::replication::RetrySchedule;
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError, Trees, TreesEvent};
 use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent, VolumeState};
 use agentfs_engine::operator_settings::OperatorSettings;
@@ -31,7 +31,7 @@ use agentfs_volume::VolumeService;
 use crate::error::ServiceError;
 use crate::events::DomainEvents;
 use crate::launch::Launcher;
-use crate::mirrors::{HomeBind, HomeOf, Mirrors};
+use crate::mirrors::Mirrors;
 use crate::shared::Shared;
 use crate::takes::Takes;
 
@@ -41,27 +41,19 @@ type ClientsOf = ClientsService<TreeStore, Sessions, Shared<Forks>, DomainEvents
 pub(crate) type ClientsSlot = Shared<Option<ClientsOf>>;
 type VolumeOf = VolumeService<TreeStateArea, ClientsSlot, DomainEvents>;
 
-/// How a remote-backed volume's start stages its cache
-/// ([`Domains::stage_area`]).
+/// How a [`crate::HomeHost`] stages its cache ([`Domains::stage_area`]):
+/// the home is no mirror, and the host opens the other mirrors' gate.
 pub(crate) struct HomeStage<'a> {
-    /// The volume's home, whose mirror pushes with `HomeRemote`.
+    /// The volume's home, which the host leads.
     pub(crate) home: &'a RemoteName,
-    /// The pod it is staged for: a workload's, or a leaving's own hold.
+    /// The pod it is staged for.
     pub(crate) pod: &'a PodContext,
-    /// The start took the line: `VolumeStaged` recorded whatever the row
-    /// holds (`VolumeService::stage_anew`).
+    /// A lay-out's: `VolumeStaged` recorded whatever the row holds
+    /// (`VolumeService::stage_anew`).
     pub(crate) anew: bool,
-    /// The hold the home's mirror pushes as.
-    pub(crate) hold: Label,
-    /// The line a lay-out read, which the first push leases.
-    pub(crate) line: Option<LineSnapshot>,
-    /// A leaving's cache, in the state it was left: resumed as it is, never
-    /// staged again, so a leaving records no `VolumeStaged` of its own and a
-    /// leaving whose release had landed writes nothing.
+    /// A restart's cache, in the state it was left: resumed as it is, never
+    /// staged again, so it records no `VolumeStaged` of its own.
     pub(crate) resume: Option<VolumeState>,
-    /// A [`crate::HomeHost`] leads the home: the home is no mirror, and the
-    /// host opens the other mirrors' gate (`hold` and `line` unused).
-    pub(crate) led: bool,
 }
 
 /// The volume the state area opened, served. An invariant: `open` keeps
@@ -118,7 +110,7 @@ pub struct Domains {
 impl Drop for Domains {
     fn drop(&mut self) {
         self.takes.stop(true);
-        self.mirrors.stop(Duration::ZERO, true, false);
+        self.mirrors.stop(Duration::ZERO, true);
     }
 }
 
@@ -158,8 +150,8 @@ impl Domains {
     }
 
     /// [`Domains::stage`] on `area`: staged as the launcher, or for `home`'s
-    /// pod when it names one (`stage_anew` for a start that takes the line,
-    /// else `stage_for`), its mirror of `home` pushed with `HomeRemote`.
+    /// pod when it names one (`stage_anew` for a lay-out, else `stage_for`),
+    /// with no mirror of `home`, which its host leads.
     pub(crate) fn stage_area(
         state: &Path,
         area: TreeStateArea,
@@ -184,17 +176,7 @@ impl Domains {
                 volume.stage(&at, &cap)?;
             }
         }
-        let home = home.map(|h| {
-            if h.led {
-                HomeOf::Led(h.home)
-            } else {
-                HomeOf::Mirror(HomeBind {
-                    remote: h.home,
-                    hold: h.hold,
-                    line: h.line,
-                })
-            }
-        });
+        let home = home.map(|h| h.home);
         let identity = match volume.area().inspect()? {
             Found::Volume(identity) => identity,
             Found::Nothing | Found::Other => return Err(VolumeError::NotCreated.into()),
@@ -214,7 +196,7 @@ impl Domains {
             Self::restored(recording, (minter, cap, at), events, clients, Some(volume))?;
         domains.mirrors = mirrors;
         domains.takes = takes;
-        // A leaving's cache whose release was recorded: nothing to drain.
+        // A restart's cache whose release was recorded: nothing to drain.
         domains.released = matches!(resumed, Some(VolumeState::Released(_)));
         Ok(domains)
     }

@@ -1216,7 +1216,6 @@ fn publish_record(layout: &Layout, handle: &str) {
             read_only: false,
             pod: PodContext::default(),
             label: ClientLabel::parse("csi-0123456789abcdef").unwrap(),
-            leaving: false,
         },
     )
     .unwrap();
@@ -1232,9 +1231,9 @@ async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
     let d = Driver::start().await;
     let mut c = d.controller();
     c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap();
-    // A record still names the claim with its directory gone (a leaving
-    // that removed its cache, then stopped before its record): known by its
-    // id alone, the claim is in use here.
+    // A record still names the claim with its directory gone (its claim
+    // forgotten before the record went): known by its id alone, the claim
+    // is in use here.
     publish_record(&d.layout, HOME_HANDLE);
     let err = c.delete_volume(delete_req(HOME_HANDLE)).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");

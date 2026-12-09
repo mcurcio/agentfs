@@ -153,14 +153,6 @@ impl Prefix {
         RemoteRef(format!("{under}diverged/{}/{found}", of.path()))
     }
 
-    /// `refs/agentfs/<volume>/v<MAJOR>/holder`: on a home, which pod's
-    /// stage holds the volume's line ([`HolderRecord`]). Written only by a
-    /// start's take and a planned stop's release, each leased at the value
-    /// its writer read. Never carried, laid out or sent to a mirror.
-    pub fn holder(&self) -> RemoteRef {
-        RemoteRef(format!("{}holder", self.refs()))
-    }
-
     /// `refs/agentfs/<volume>/v<MAJOR>/line`: on a home, the line's
     /// snapshot ([`LineSnapshot`]), one commit whose parents are every
     /// carried ref's tip, moved by every push of the line and leased at the
@@ -216,7 +208,6 @@ impl Prefix {
         let rest = name.strip_prefix(&self.refs())?;
         Some(match rest {
             "root" => HomeName::Carried,
-            "holder" => HomeName::Holder,
             "line" => HomeName::Line,
             _ if rest.starts_with("rows/") || rest.starts_with("collisions/") => HomeName::Carried,
             _ if rest.starts_with("fenced/") => HomeName::Fenced,
@@ -283,8 +274,6 @@ pub enum HomeName {
     /// `root`, `rows/*`, `collisions/*`, `verify` or `verify-evidence`: the
     /// line's own refs.
     Carried,
-    /// `holder`.
-    Holder,
     /// `line`.
     Line,
     /// `fenced/<hold>/...`: a fenced writer's saves.
@@ -555,7 +544,7 @@ pub struct LineSnapshot {
     /// [`crate::volume::VOLUME_ID_TRAILER`].
     pub owner: TipOwner,
     /// Every carried ref on the line and its tip, root, rows, collisions and
-    /// notes refs included; never `holder`, `line` or a save.
+    /// notes refs included; never `line` or a save.
     pub carried: Vec<(RemoteRef, CommitId)>,
     pub floors: Floors,
 }
@@ -568,208 +557,6 @@ impl LineSnapshot {
             .find(|(name, _)| name == at)
             .map(|(_, tip)| *tip)
     }
-}
-
-/// Whether a [`HolderRecord`]'s pod holds the line, or released it at a
-/// planned stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HolderState {
-    Held,
-    Released,
-}
-
-impl HolderState {
-    /// `held` or `released`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Held => "held",
-            Self::Released => "released",
-        }
-    }
-}
-
-/// A home's `holder` (docs/remotes.md, "Homes"): which pod's stage holds
-/// the volume's line. A parentless commit with the empty tree, its fields
-/// in trailers, its committer and time who wrote it and when. An absent
-/// `holder` is released, by no one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HolderRecord {
-    /// Whose line.
-    pub volume: VolumeId,
-    /// The hold: the pod uid of the stage that took the line.
-    pub pod: Label,
-    pub state: HolderState,
-    /// The record this one replaced; `held` there is a forced move.
-    pub from: Option<(Label, HolderState)>,
-    /// The node the pod's stage ran on, for an operator.
-    pub node: Option<Label>,
-}
-
-impl HolderRecord {
-    /// Whether this record says `hold` holds the line: its pod, held.
-    pub fn held_by(&self, hold: &Label) -> bool {
-        self.pod == *hold && self.state == HolderState::Held
-    }
-}
-
-/// The holder a home lists: its commit and the record it holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Holder {
-    pub value: CommitId,
-    pub record: HolderRecord,
-}
-
-/// What a home holds of a volume's prefix, as one read of it lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HomeState {
-    /// The volume the prefix is: the holder's, else the line's root's.
-    pub owner: TipOwner,
-    /// Absent: released, by no one (a volume never taken).
-    pub holder: Option<Holder>,
-    /// The `line` commit listed.
-    pub line: CommitId,
-}
-
-/// What a home shows of a volume's prefix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HomeSeen {
-    /// No `line` under the prefix: the home is lost or misconfigured, or
-    /// its volume was made by code that wrote no line. A start never
-    /// creates.
-    NoPrefix,
-    Seen(HomeState),
-}
-
-/// What a take of the line did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Taken {
-    /// `holder` holds the record, at this commit.
-    Taken(CommitId),
-    /// `holder` no longer held the value the take expected: nothing landed.
-    LeaseLost,
-}
-
-/// What one push of the line did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinePushed {
-    /// Every update landed: `line` holds this commit.
-    Landed(CommitId),
-    /// A lease no longer held (`line`, a carried ref or `holder`): nothing
-    /// landed.
-    LeaseLost,
-    /// The home refused the whole push (a hook, a quota): its message.
-    Refused(String),
-}
-
-/// What [`Home::create`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Created {
-    /// Every carried ref and the line were created, in one atomic push: the
-    /// volume is new on the home, with this id.
-    New(VolumeId),
-    /// The prefix was there already, its root this volume name's (a retried
-    /// CreateVolume, on any node): its id is the volume's, and nothing was
-    /// sent.
-    Adopted(VolumeId),
-}
-
-/// Why [`Home::create`] made nothing.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CreateError {
-    /// The home's `git receive-pack` does not advertise `atomic`: it cannot
-    /// be a home (`receive.advertiseAtomic` false, or a server without it).
-    #[error("the remote does not advertise atomic pushes, so it cannot be a volume's home")]
-    NoAtomic,
-    /// The prefix holds refs whose root is no tree volume's (no
-    /// `Agentfs-Volume-Id`): nothing was sent.
-    #[error("the volume's prefix on the home holds refs no tree volume wrote")]
-    Unmarked,
-    /// The prefix's root names another volume id: another volume took the
-    /// name on this home. Nothing was sent and nothing adopted.
-    #[error(
-        "the volume's prefix on the home belongs to another volume (id {}); nothing was adopted",
-        found.0.hyphenated()
-    )]
-    OtherVolume { found: VolumeId },
-    #[error(transparent)]
-    Remote(#[from] RemoteError),
-}
-
-/// A remote-backed volume's home, as Replication reaches it over the
-/// transport (docs/remotes.md, "Homes"). Every write is one atomic push
-/// (`git push --atomic`), each ref leased at the value its writer read: the
-/// home applies all of them or none. [`Remote::push`] is the fenced
-/// writer's push of its saves, each leased at the value listed in the same
-/// call.
-pub trait Home: Remote {
-    /// The volume made on the home: when the prefix holds nothing, every
-    /// ref of `carried` and a `line` naming them created in one atomic
-    /// push, each expected absent; when the prefix's root names `id`, that
-    /// volume adopted with nothing sent. `holder` is never written: absent
-    /// is released.
-    ///
-    /// # Errors
-    ///
-    /// [`CreateError`]: no atomic push, refs no volume wrote, a root naming
-    /// another volume id, or no result reached.
-    fn create(&mut self, carried: &Carried, id: VolumeId) -> Result<Created, CreateError>;
-
-    /// The prefix listed (`git ls-remote`), and the listed `holder`'s
-    /// record read.
-    ///
-    /// # Errors
-    ///
-    /// [`RemoteError`]: no result reached, or cancelled.
-    fn read(&mut self) -> Result<HomeSeen, RemoteError>;
-
-    /// `record` written at `holder`, leased at `expect` (none: expected
-    /// absent). The lease is the only check: a take contends only with other
-    /// takes and a release.
-    ///
-    /// # Errors
-    ///
-    /// [`RemoteError`]: no result reached, or cancelled.
-    fn take(
-        &mut self,
-        expect: Option<CommitId>,
-        record: &HolderRecord,
-    ) -> Result<Taken, RemoteError>;
-
-    /// `line` fetched by name, with full history, into the home's own
-    /// repository (whose objects the volume's store lends it), and read.
-    ///
-    /// # Errors
-    ///
-    /// [`RemoteError`]: no result reached, a line that names a tip it does
-    /// not hold, or cancelled.
-    fn fetch_line(&mut self) -> Result<LineSnapshot, RemoteError>;
-
-    /// Whether `of` is `tip` or one of its ancestors, in the volume's store
-    /// and the lines fetched (a commit neither holds is no ancestor).
-    ///
-    /// # Errors
-    ///
-    /// [`RemoteError`]: the repositories could not be read.
-    fn holds(&mut self, tip: CommitId, of: CommitId) -> Result<bool, RemoteError>;
-
-    /// One atomic push of the line: each of `pushes` whose value differs
-    /// from `expect`'s leased at `expect`'s value (absent: expected absent),
-    /// a new `line` naming `expect`'s refs with `pushes` over them, leased
-    /// at `expect.value`, and `holder` leased at `holder`, the value the
-    /// writer read naming it: a push lands only while its writer holds the
-    /// line. With `release`, `holder` is written with the record; without,
-    /// it is left at `holder`.
-    ///
-    /// # Errors
-    ///
-    /// [`RemoteError`]: no result reached, or cancelled.
-    fn push_line(
-        &mut self,
-        pushes: &[RefPush],
-        expect: &LineSnapshot,
-        holder: CommitId,
-        release: Option<&HolderRecord>,
-    ) -> Result<LinePushed, RemoteError>;
 }
 
 /// The refs a mirror carries to every remote, as built at one point: read
@@ -891,21 +678,6 @@ pub struct Divergence {
     pub saved_as: Option<RemoteRef>,
 }
 
-/// A home's published branch left where it was after a held attempt: only
-/// reported, it never holds the home back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PublishedMiss {
-    /// Someone else moved the branch off this volume's history.
-    Diverged(Divergence),
-    /// The push of the branch reached no result, or the home refused it (a
-    /// protected branch, a hook): `kind` says which.
-    NotPushed {
-        at: RemoteRef,
-        kind: PushFailureKind,
-        message: String,
-    },
-}
-
 /// What one attempt at one remote settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -929,31 +701,6 @@ pub enum Outcome {
     },
     /// The stop cancelled the attempt before it sent anything.
     Cancelled,
-    /// A home's line holds this hold's values through the attempt's point
-    /// (docs/remotes.md, "Homes"): its push landed, leased at the line's
-    /// snapshot, or the line held them already. `released`: the planned
-    /// stop's last push released the line with them. `published`: the
-    /// published branch, pushed after the line, found moved by someone else,
-    /// refused or not reached (left as it is, only reported).
-    Held {
-        line: CommitId,
-        released: bool,
-        published: Option<PublishedMiss>,
-    },
-    /// A home's `holder` names another hold: nothing of this writer's lands
-    /// on the line. Each carried value the line lacks went to its save
-    /// under `fenced/<hold>/` (`saved`); none went anywhere else, and the
-    /// volume's other mirrors are sent nothing more. A stage not yet on the
-    /// line saves nothing (`saved` empty).
-    Fenced {
-        /// The pod whose hold `holder` names; none when released by it.
-        by: Option<Label>,
-        saved: Vec<RemoteRef>,
-    },
-    /// A carried ref on a home is not on this hold's line (an operator
-    /// wrote under the holder): nothing was sent or saved, and the attempt
-    /// is retried on the schedule.
-    LineMoved { refs: Vec<RemoteRef> },
 }
 
 /// Replication's event: one attempt at `remote` of the refs carried at `at`
@@ -1065,10 +812,6 @@ mod tests {
             p.collision(TreeId::Fork(7), commit(1)).as_str(),
             format!("refs/agentfs/vol-a/{v}/collisions/fork/7/{}", commit(1))
         );
-        assert_eq!(
-            p.holder().as_str(),
-            format!("refs/agentfs/vol-a/{v}/holder")
-        );
         assert_eq!(p.line().as_str(), format!("refs/agentfs/vol-a/{v}/line"));
         assert_eq!(
             p.carried(CarriedRef::Row(RowRef::Trees(fork)))
@@ -1124,7 +867,6 @@ mod tests {
                 p.collision(TreeId::Root, commit(1)),
                 Some(HomeName::Carried),
             ),
-            (p.holder(), Some(HomeName::Holder)),
             (p.line(), Some(HomeName::Line)),
             (p.fenced(&hold, CarriedRef::Root), Some(HomeName::Fenced)),
             (p.fenced(&hold, CarriedRef::Verify), Some(HomeName::Fenced)),

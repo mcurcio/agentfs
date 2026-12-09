@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use agentfs_contracts::name::{Label, PublishedName, RemoteName};
+use agentfs_contracts::name::{PublishedName, RemoteName};
 use agentfs_contracts::replication::{
     Applied, BuiltPoint, Carried, CarriedRef, CommitId, Divergence, Outcome, Prefix,
     PushFailureKind, PushReport, PushSettled, RefPush, Remote, RemoteError, RemoteRef,
@@ -342,10 +342,6 @@ pub(crate) struct Book {
     /// What the last attempt carried.
     attempted: Option<Carried>,
     pub(crate) last: Option<PushSettled>,
-    /// An attempt is due when any carried value changed (a home, whose line
-    /// must hold every one), not only the root, the collision refs or the
-    /// volume row (a mirror).
-    every_value: bool,
 }
 
 impl Book {
@@ -357,15 +353,6 @@ impl Book {
             seen: None,
             attempted: None,
             last: None,
-            every_value: false,
-        }
-    }
-
-    /// The book of a home: an attempt is due at any carried value's change.
-    pub(crate) fn every_value(self) -> Self {
-        Self {
-            every_value: true,
-            ..self
         }
     }
 
@@ -375,7 +362,7 @@ impl Book {
     /// the first).
     pub(crate) fn wait(&self) -> Wait {
         match self.last.as_ref().map(|last| &last.outcome) {
-            Some(Outcome::Failed { .. } | Outcome::LineMoved { .. }) => Wait::Retry {
+            Some(Outcome::Failed { .. }) => Wait::Retry {
                 at_most: self.retry.delay(self.failures.max(1)),
             },
             _ => Wait::Built {
@@ -387,25 +374,15 @@ impl Book {
     /// `carried` seen, and whether an attempt at it is due: the first
     /// offer; after a failed attempt or a moved line, only when `woke` is
     /// [`Woke::Retry`]; after a cancelled one, always; else when the carried
-    /// root, collision refs or volume row differ from the last attempt's
-    /// (for a home's book, any carried value).
+    /// root, collision refs or volume row differ from the last attempt's.
     pub(crate) fn due(&mut self, carried: &Carried, woke: Woke) -> bool {
         self.seen = Some(carried.at);
         match (self.last.as_ref(), self.attempted.as_ref()) {
             (None, _) | (_, None) => true,
             (Some(last), Some(attempted)) => match last.outcome {
-                Outcome::Failed { .. } | Outcome::LineMoved { .. } => woke == Woke::Retry,
+                Outcome::Failed { .. } => woke == Woke::Retry,
                 Outcome::Cancelled => true,
-                Outcome::Pushed { .. }
-                | Outcome::HeldBy { .. }
-                | Outcome::Held { .. }
-                | Outcome::Fenced { .. } => {
-                    if self.every_value {
-                        return Carried {
-                            at: carried.at,
-                            ..attempted.clone()
-                        } != *carried;
-                    }
+                Outcome::Pushed { .. } | Outcome::HeldBy { .. } => {
                     attempted.root != carried.root
                         || attempted.collisions != carried.collisions
                         || volume_row(attempted) != volume_row(carried)
@@ -430,11 +407,8 @@ impl Book {
             Outcome::Pushed {
                 diverged, refused, ..
             } => diverged.is_empty() && refused.is_empty(),
-            Outcome::HeldBy { .. } | Outcome::Held { .. } => true,
-            Outcome::Failed { .. }
-            | Outcome::Cancelled
-            | Outcome::Fenced { .. }
-            | Outcome::LineMoved { .. } => false,
+            Outcome::HeldBy { .. } => true,
+            Outcome::Failed { .. } | Outcome::Cancelled => false,
         });
         !(same && settled)
     }
@@ -450,11 +424,7 @@ impl Book {
     ) -> Offered {
         let outcome = match judged {
             Ok(outcome) => {
-                self.failures = match outcome {
-                    // A moved line is retried on the schedule as a failure is.
-                    Outcome::LineMoved { .. } => self.failures.saturating_add(1),
-                    _ => 0,
-                };
+                self.failures = 0;
                 outcome
             }
             Err(RemoteError::Cancelled) => Outcome::Cancelled,
@@ -523,9 +493,8 @@ fn volume_row(carried: &Carried) -> Option<CommitId> {
 /// Whether an attempt's outcome leaves the remote holding every carried
 /// ref's value (docs/remotes.md, "Settled"). A mirror: pushed, nothing
 /// refused, and every divergence saved but the published branch's, which
-/// never counts. A home: its line holds them (`Held`). An unsaved
-/// divergence of a carried or collision ref, a holder, a fenced writer, a
-/// moved line, a failure or a cancel does not.
+/// never counts. An unsaved divergence of a carried or collision ref, a
+/// holder, a failure or a cancel does not.
 pub fn settles(outcome: &Outcome) -> bool {
     match outcome {
         Outcome::Pushed {
@@ -536,12 +505,7 @@ pub fn settles(outcome: &Outcome) -> bool {
                     .iter()
                     .all(|d| d.saved_as.is_some() || d.at.is_published())
         }
-        Outcome::Held { .. } => true,
-        Outcome::HeldBy { .. }
-        | Outcome::Failed { .. }
-        | Outcome::Cancelled
-        | Outcome::Fenced { .. }
-        | Outcome::LineMoved { .. } => false,
+        Outcome::HeldBy { .. } | Outcome::Failed { .. } | Outcome::Cancelled => false,
     }
 }
 
@@ -560,11 +524,6 @@ enum View {
         kind: PushFailureKind,
         message: String,
     },
-    Fenced {
-        by: Option<Label>,
-        saved: Vec<RemoteRef>,
-    },
-    LineMoved(Vec<RemoteRef>),
 }
 
 impl View {
@@ -584,13 +543,6 @@ impl View {
                 kind: *kind,
                 message: message.clone(),
             },
-            // A held line is clean, released or not.
-            Outcome::Held { .. } => Self::Clean,
-            Outcome::Fenced { by, saved } => Self::Fenced {
-                by: by.clone(),
-                saved: saved.clone(),
-            },
-            Outcome::LineMoved { refs } => Self::LineMoved(refs.clone()),
             Outcome::Cancelled => return None,
         })
     }

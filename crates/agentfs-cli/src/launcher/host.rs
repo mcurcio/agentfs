@@ -13,8 +13,12 @@
 //! view open it exits at once, each view's mount left stale and its client
 //! attached, as a crash leaves them, so the next host rebinds and stacks
 //! over them (the views belong to pods the parent does not own). The last
-//! view ending does not stop it. Prior art: the LSP and MCP stdio
-//! transports, Erlang ports.
+//! view ending does not stop it. A remote-backed volume's host (`--home`)
+//! serves its node's cache through [`super::home`]: it answers the plugin's
+//! `publish` and `unpublish` with the cache's phase, holds the view
+//! requests until its views are served and refuses them once they cannot
+//! be; a node-homed host refuses `publish` and `unpublish`. Prior art: the
+//! LSP and MCP stdio transports, Erlang ports.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -31,16 +35,11 @@ use agentfs_contracts::host::{
     Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, Resources, TreeRef,
     ViewRequest,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey, Label, LauncherId, RemoteName, VolumeName};
-use agentfs_contracts::pod::PodContext;
-use agentfs_contracts::ports::{Found, StateArea as _};
+use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId};
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
-use agentfs_contracts::volume::{StartFor, VolumeId, VolumeIdentity};
-use agentfs_engine::state_area::TreeStateArea;
 use agentfs_engine::telemetry;
-use agentfs_service::HomeStart;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 
 use super::serving::{self, Driver, OpenError, Serving, Trigger};
 use super::{context, found, guard, settings};
@@ -53,14 +52,9 @@ const EXIT_USAGE: u8 = 2;
 /// Exit status of a host stopped with views open: they are left stale for
 /// the next host, and the volume is not released. The host has ended its
 /// git children first ([`Serving::abandon`]), so the volume's lease is free
-/// once it has exited.
-const EXIT_LEFT_OPEN: u8 = 3;
-
-/// Exit status of a remote-backed volume's start that waits
-/// (`ServiceError::StartWaits`: its home unreachable, lost, another
-/// volume's or diverged): nothing served or written; the launcher asks
-/// again (EX_UNAVAILABLE).
-pub const EXIT_HOME_WAITS: u8 = 69;
+/// once it has exited. A remote-backed host stopped with a cache on its
+/// node exits so too: its record and line are left for the next host.
+pub(super) const EXIT_LEFT_OPEN: u8 = 3;
 
 /// What `host --launcher integrator` says: that launcher is agentfs's own.
 const RESERVED: &str = "--launcher integrator is reserved: it is the launcher of agentfs's own \
@@ -84,33 +78,24 @@ pub struct HostArgs {
     #[arg(long, default_value = "5s", value_parser = agentfs_contracts::units::duration_arg)]
     pub push_grace: std::time::Duration,
     /// A remote-backed volume: the remote of its settings (`--include`)
-    /// that is its home. The state area is then the node's cache: served
-    /// when it is staged for `--staged-for`'s pod, else laid out from the
-    /// home's tips; a stop pushes until the home holds every recorded
-    /// change, with no deadline.
-    #[arg(long, value_name = "REMOTE", requires = "volume_id")]
+    /// that is its home. The host then serves the volume's cache under
+    /// `--cache`, laid out from the home on the plugin's `publish` and
+    /// removed on its `unpublish` once the home holds every recorded
+    /// change; `--state` is not read.
+    #[arg(long, value_name = "REMOTE", requires_all = ["volume_id", "cache"])]
     pub home: Option<String>,
     /// With `--home`: the volume's id, as its claim carries it.
     #[arg(long, value_name = "UUID", requires = "home")]
     pub volume_id: Option<String>,
+    /// With `--home`: the plugin's node state directory (an absolute
+    /// path), whose `caches/<id>/` is the volume's cache and `locks/<id>`
+    /// its lock (exit 75 while another host holds it).
+    #[arg(long, value_name = "ROOT", requires = "home")]
+    pub cache: Option<PathBuf>,
     /// With `--home`: an operator settings file a laid-out cache includes
     /// (an absolute path); repeatable, as `init --include`.
     #[arg(long = "include", value_name = "FILE", requires = "home")]
     pub includes: Vec<PathBuf>,
-    /// With `--home`: the workload pod the volume is staged for,
-    /// `NAMESPACE/POD/UID`; its `VolumeStaged` carries it.
-    #[arg(
-        long,
-        value_name = "NAMESPACE/POD/UID",
-        requires = "home",
-        conflicts_with = "leaving"
-    )]
-    pub staged_for: Option<String>,
-    /// With `--home`: a cache whose planned stop has not settled, served
-    /// with no view only to push until the home holds every recorded
-    /// change.
-    #[arg(long, requires = "home")]
-    pub leaving: bool,
     /// With `--home`: the operator's `info/exclude` a laid-out cache
     /// installs (as the CSI driver's profile gives it).
     #[arg(long, value_name = "FILE", requires = "home")]
@@ -124,14 +109,14 @@ pub struct HostArgs {
 }
 
 /// The host's own triggers: each line its parent wrote.
-enum Line {
+pub(super) enum Line {
     Request(Envelope<Request>),
     Malformed(String),
 }
 
 /// The control channel: the standard input, when it is a Unix stream
 /// socket, through an owned clone of it.
-fn control_channel() -> Option<UnixStream> {
+pub(super) fn control_channel() -> Option<UnixStream> {
     let stdin = std::io::stdin();
     let socket_type = rustix::net::sockopt::socket_type(stdin.as_fd()).ok()?;
     if socket_type != rustix::net::SocketType::STREAM {
@@ -171,68 +156,27 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     };
     let at = context(&args.pod)?;
     let launcher = LauncherId::parse(&args.launcher).context("reading --launcher")?;
-    let home = match &args.home {
-        Some(_) => Some(home_start(state, &args, &at)?),
-        None => None,
-    };
-    let volume = match &home {
-        // A remote-backed volume's cache may not be laid out yet: its
-        // identity is its claim's.
-        Some(start) => VolumeIdentity {
-            name: start.name.clone(),
-            id: start.id,
-        },
-        None => match found(state)? {
-            Ok(volume) => volume,
-            Err(code) => return Ok(code),
-        },
+    if args.home.is_some() {
+        return super::home::host(&args, control, launcher, at, minter);
+    }
+    let volume = match found(state)? {
+        Ok(volume) => volume,
+        Err(code) => return Ok(code),
     };
     guard(&volume.name, &args.volume)?;
-    if let Some(start) = &home
-        && let Ok(Found::Volume(cached)) = TreeStateArea::at(state).inspect()
-        && cached.id != start.id
-    {
-        eprintln!(
-            "error: the cache at {} is volume {}'s, not {}'s (nothing was served)",
-            state.display(),
-            cached.id.0,
-            start.id.0
-        );
-        return Ok(ExitCode::from(EXIT_HOME_WAITS));
-    }
-    let settings_at = match &home {
-        Some(start) => home_settings(state, start)?,
-        None => state.to_path_buf(),
-    };
-    let boot = settings::at_boot(&settings_at, &[])?;
+    let boot = settings::at_boot(state, &[])?;
     let otel = crate::otel::init(volume.name.as_str(), &Identity::of_pod(&args.pod));
     telemetry::observe_process(otel.meter(), &boot.not_built);
     let by = IntegratorCap::mint(&minter);
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);
-    let staged = match &home {
-        Some(start) => {
-            serving::stage_from_home::<Line>(state, launcher, &by, &boot.settings, start)?
-        }
-        None => serving::stage::<Line>(state, launcher, &by, &boot.settings)?,
-    };
-    if settings_at != state {
-        let _ = std::fs::remove_dir_all(&settings_at);
-    }
-    let staged = match staged {
+    let staged = match serving::stage::<Line>(state, launcher, &by, &boot.settings)? {
         Ok(staged) => staged,
         Err(code) => return Ok(code),
     };
     let _gauges = super::observe_volume(otel.meter(), &staged.domains, staged.patches)?;
     let (mut serving, sender) = Serving::start(staged, state, None)?;
-    let mut driver = HostDriver {
-        control: control.try_clone().context("cloning the control channel")?,
-        open: BTreeMap::new(),
-        closing: BTreeMap::new(),
-        waiting: VecDeque::new(),
-        stopping: false,
-        malformed: false,
-    };
+    let mut driver = HostDriver::new(&control, false)?;
     let hello = Hello {
         v: HOST_PROTOCOL,
         volume: volume.name.clone(),
@@ -240,7 +184,7 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     };
     driver.write_line(&mut serving, &hello);
     read_requests(control, sender)?;
-    serving.run(&mut driver);
+    serving.run(&mut driver)?;
     if serving.left() {
         let open = serving.abandon();
         eprintln!(
@@ -248,99 +192,21 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
              client attached, for the next host to rebind and stack over"
         );
         drop(otel);
-        return Ok(ExitCode::from(if driver.malformed {
-            EXIT_USAGE
-        } else {
-            EXIT_LEFT_OPEN
-        }));
+        return Ok(ExitCode::from(driver.exit(EXIT_LEFT_OPEN)));
     }
-    let finished = serving.finish(args.push_grace, home.is_some());
+    let finished = serving.finish(args.push_grace);
     drop(otel);
     finished?;
-    Ok(if driver.malformed {
-        ExitCode::from(EXIT_USAGE)
-    } else {
-        ExitCode::SUCCESS
-    })
-}
-
-/// `--home`'s start: the volume's name, id and home, the pod it is staged
-/// for (`NAMESPACE/POD/UID`, on this host's node) or none when leaving, the
-/// includes and rule files a laid-out cache takes, and where the home's
-/// tips are fetched (`<state>.fetch`).
-fn home_start(state: &Path, args: &HostArgs, at: &PodContext) -> Result<HomeStart> {
-    let home =
-        RemoteName::parse(args.home.as_deref().unwrap_or_default()).context("reading --home")?;
-    let id = args
-        .volume_id
-        .as_deref()
-        .map(str::parse::<VolumeId>)
-        .transpose()
-        .context("reading --volume-id")?
-        .context("--home needs --volume-id")?;
-    let start_for = match (&args.staged_for, args.leaving) {
-        (_, true) => StartFor::Leaving,
-        (Some(pod), false) => StartFor::Pod(staged_for(pod, at)?),
-        (None, false) => bail!("--home needs --staged-for or --leaving"),
-    };
-    for path in args
-        .includes
-        .iter()
-        .chain(args.exclude.iter())
-        .chain(args.attributes.iter())
-    {
-        if !path.is_absolute() {
-            bail!("{}: give an absolute path", path.display());
-        }
-    }
-    Ok(HomeStart {
-        name: VolumeName::parse(&args.volume).context("reading --volume")?,
-        id,
-        home,
-        start_for,
-        includes: args.includes.clone(),
-        exclude: args.exclude.clone(),
-        attributes: args.attributes.clone(),
-        fetched: agentfs_service::beside(state, "fetch"),
-    })
-}
-
-/// `NAMESPACE/POD/UID` as the pod context of a workload on this host's node.
-fn staged_for(text: &str, at: &PodContext) -> Result<PodContext> {
-    let mut parts = text.splitn(3, '/');
-    let mut label = |what: &str| -> Result<Label> {
-        let part = parts
-            .next()
-            .with_context(|| format!("--staged-for {text}: no {what}"))?;
-        Label::parse(part).with_context(|| format!("--staged-for {text}: its {what}"))
-    };
-    Ok(PodContext {
-        namespace: Some(label("namespace")?),
-        pod: Some(label("pod")?),
-        pod_uid: Some(label("uid")?),
-        node: at.node.clone(),
-    })
-}
-
-/// Where a remote-backed volume's operator settings are read: its cache's,
-/// when there is one; else a directory beside it (`<state>.settings`) whose
-/// settings include `start`'s files, as a laid-out cache's will.
-fn home_settings(state: &Path, start: &HomeStart) -> Result<PathBuf> {
-    if matches!(TreeStateArea::at(state).inspect(), Ok(Found::Volume(_))) {
-        return Ok(state.to_path_buf());
-    }
-    let dir = agentfs_service::beside(state, "settings");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    agentfs_engine::operator_settings::write_includes(&dir, &start.includes)
-        .with_context(|| format!("writing the settings at {}", dir.display()))?;
-    Ok(dir)
+    Ok(ExitCode::from(driver.exit(0)))
 }
 
 /// Reads the parent's lines on a thread of its own, each a trigger of the
 /// loop. EOF or a failed read is a stop; a malformed line is the last one
 /// read.
-fn read_requests(control: UnixStream, sender: mpsc::Sender<Trigger<Line>>) -> Result<()> {
+pub(super) fn read_requests(
+    control: UnixStream,
+    sender: mpsc::Sender<Trigger<Line>>,
+) -> Result<()> {
     std::thread::Builder::new()
         .name("host-requests".into())
         .spawn(move || {
@@ -381,8 +247,11 @@ struct Closing {
 /// The host's part of the shared loop: each request answered by its id.
 /// The ids in flight are those of `closing` and `waiting`: every other
 /// request is answered within the trigger that brought it.
-struct HostDriver {
+pub(super) struct HostDriver {
     control: UnixStream,
+    /// A remote-backed volume's host: `publish` and `unpublish` are its,
+    /// and every stop leaves.
+    home: bool,
     open: BTreeMap<PathBuf, OpenView>,
     /// Each close whose view has not ended: its request id and what the
     /// view holds.
@@ -396,8 +265,14 @@ struct HostDriver {
 /// Whether a stop leaves the views mounted rather than draining: some view
 /// is open and the actor still records (a stopped actor's views are closed,
 /// as nothing more can be recorded through them).
-fn leaves(serving: &Serving<Line>) -> bool {
-    !serving.views.is_empty() && !serving.domains.stopped()
+fn leaves(home: bool, serving: &mut Serving<Line>) -> bool {
+    home || (!serving.views.is_empty() && !serving.stopped())
+}
+
+/// Whether `request` is one of the views' (`open`, `close`, `reconcile`,
+/// `fork_*`), which a remote-backed host answers only while it serves.
+fn of_views(request: &Request) -> bool {
+    !matches!(request, Request::Publish { .. } | Request::Unpublish)
 }
 
 fn refused(kind: RefusalKind, message: impl ToString) -> Reply {
@@ -410,7 +285,7 @@ fn refused(kind: RefusalKind, message: impl ToString) -> Reply {
 impl Driver<Line> for HostDriver {
     fn stopping(&mut self, serving: &mut Serving<Line>) {
         self.stopping = true;
-        if leaves(serving) {
+        if leaves(self.home, serving) {
             serving.leave();
         }
     }
@@ -445,9 +320,37 @@ impl Driver<Line> for HostDriver {
             }
         }
     }
+
+    /// A remote-backed host's views began, or can no longer be, served:
+    /// the held requests again, in arrival order.
+    fn serving_changed(&mut self, serving: &mut Serving<Line>) {
+        if !self.waiting.is_empty() && (serving.serves() || serving.cannot_serve()) {
+            for request in std::mem::take(&mut self.waiting) {
+                self.arrive(serving, request);
+            }
+        }
+    }
 }
 
 impl HostDriver {
+    /// The driver of a host whose parent holds `control`'s other end.
+    pub(super) fn new(control: &UnixStream, home: bool) -> Result<Self> {
+        Ok(Self {
+            control: control.try_clone().context("cloning the control channel")?,
+            home,
+            open: BTreeMap::new(),
+            closing: BTreeMap::new(),
+            waiting: VecDeque::new(),
+            stopping: false,
+            malformed: false,
+        })
+    }
+
+    /// The exit status: `code`, or 2 after a malformed line.
+    pub(super) fn exit(&self, code: u8) -> u8 {
+        if self.malformed { EXIT_USAGE } else { code }
+    }
+
     /// Whether a request with `id` is unanswered: its view closing, or it
     /// waiting.
     fn in_flight(&self, id: u64) -> bool {
@@ -460,7 +363,12 @@ impl HostDriver {
     /// arrival order). A `reconcile` names nothing, but also waits for the
     /// opens before it: it ends the clients no live view uses, and a
     /// waiting open is about to bind one.
-    fn waits(&self, request: &Request) -> bool {
+    /// A remote-backed host's view request waits too until its views are
+    /// served, or can no longer be.
+    fn waits(&self, serving: &Serving<Line>, request: &Request) -> bool {
+        if of_views(request) && !serving.serves() && !serving.cannot_serve() {
+            return true;
+        }
         let names = request.names();
         self.closing
             .values()
@@ -475,7 +383,7 @@ impl HostDriver {
     /// A request that has arrived, or is looked at again: queued while it
     /// waits, else answered.
     fn arrive(&mut self, serving: &mut Serving<Line>, request: Envelope<Request>) {
-        if self.waits(&request.body) {
+        if self.waits(serving, &request.body) {
             self.waiting.push_back(request);
         } else {
             self.handle(serving, request);
@@ -489,7 +397,11 @@ impl HostDriver {
 
     /// Writes one line to the parent. A failed write (the parent gone) is a
     /// stop.
-    fn write_line(&mut self, serving: &mut Serving<Line>, value: &impl serde::Serialize) {
+    pub(super) fn write_line(
+        &mut self,
+        serving: &mut Serving<Line>,
+        value: &impl serde::Serialize,
+    ) {
         let written = serde_json::to_string(value)
             .map_err(std::io::Error::from)
             .and_then(|line| writeln!(self.control, "{line}"));
@@ -503,7 +415,7 @@ impl HostDriver {
     fn stop(&mut self, serving: &mut Serving<Line>) {
         if !self.stopping {
             self.stopping = true;
-            if leaves(serving) {
+            if leaves(self.home, serving) {
                 serving.leave();
             } else {
                 serving.stop();
@@ -514,12 +426,20 @@ impl HostDriver {
     /// Answers `request`; a `close` of an open view answers once it ends.
     fn handle(&mut self, serving: &mut Serving<Line>, request: Envelope<Request>) {
         let Envelope { id, body: request } = request;
+        if !of_views(&request) {
+            return self.phase(serving, id, request);
+        }
         let reply = if self.stopping {
             Some(refused(
                 RefusalKind::Draining,
                 "the volume is draining: no more requests",
             ))
-        } else if serving.domains.stopped() {
+        } else if serving.cannot_serve() {
+            Some(refused(
+                RefusalKind::NotServing,
+                "the volume's cache is leaving, fenced or removed: its views are not served",
+            ))
+        } else if serving.stopped() {
             self.stop(serving);
             Some(refused(
                 RefusalKind::Stopped,
@@ -531,8 +451,9 @@ impl HostDriver {
                 Request::Close { at } => self.close(serving, id, &at),
                 Request::Reconcile => {
                     let live: ClientSet = serving.views.values().cloned().collect();
-                    let ended = serving.domains.reconcile(&live);
-                    serving.domains.settle();
+                    let ended = serving.domains().reconcile(&live);
+                    serving.domains().settle();
+                    self.fork_ended(serving);
                     Some(Reply::Reconciled { ended })
                 }
                 Request::ForkCreate {
@@ -541,10 +462,61 @@ impl HostDriver {
                     settings,
                 } => Some(fork_create(serving, &upstream, key, settings)),
                 Request::ForkEnd { key } => Some(fork_end(serving, &key)),
+                Request::Publish { .. } | Request::Unpublish => None,
             }
         };
+        let ended = matches!(reply, Some(Reply::Ended));
         if let Some(reply) = reply {
             self.write(serving, id, reply);
+        }
+        if ended {
+            self.fork_ended(serving);
+        }
+    }
+
+    /// A remote-backed host told that a fork may have ended; its failure
+    /// ends the loop.
+    fn fork_ended(&mut self, serving: &mut Serving<Line>) {
+        if let Err(e) = serving.fork_ended(self) {
+            serving.fail(e);
+        }
+    }
+
+    /// `publish` and `unpublish`: a remote-backed host's phase stepped and
+    /// answered at once (`Reply::Phase`), then the step's work carried out;
+    /// a node-homed host refuses them (`NotHome`). A host that failed ends
+    /// the loop with no reply: the plugin restarts it.
+    fn phase(&mut self, serving: &mut Serving<Line>, id: u64, request: Request) {
+        let Some(host) = serving.home_host() else {
+            return self.write(
+                serving,
+                id,
+                refused(
+                    RefusalKind::NotHome,
+                    "this volume has no home: publish and unpublish are a remote-backed host's",
+                ),
+            );
+        };
+        let turn = match request {
+            Request::Publish { pod } => host.publish(pod),
+            _ => host.unpublish(),
+        };
+        let mut turn = match turn {
+            Ok(turn) => turn,
+            Err(e) => return serving.fail(anyhow::Error::new(e).context("the cache's phase")),
+        };
+        if let Some(answer) = turn.answer.take() {
+            self.write(
+                serving,
+                id,
+                Reply::Phase {
+                    record: answer.record.map(Box::new),
+                    answer: answer.answer,
+                },
+            );
+        }
+        if let Err(e) = serving.home_turn(self, turn) {
+            serving.fail(e);
         }
     }
 
@@ -580,7 +552,7 @@ impl HostDriver {
         }
         let binding =
             match serving
-                .domains
+                .domains()
                 .bind(tree, request.label.clone(), access, request.pod.clone())
             {
                 Ok(binding) => binding,
@@ -607,7 +579,7 @@ impl HostDriver {
                 Reply::Opened { tree, stacked }
             }
             Err(e) => {
-                serving.domains.detach_all(&[client]);
+                serving.domains().detach_all(&[client]);
                 let kind = match e {
                     OpenError::View(ViewError::Stale { .. }) => RefusalKind::Stale,
                     OpenError::View(ViewError::MountFailed(_) | ViewError::UnknownSession)
@@ -644,7 +616,7 @@ fn resolve(serving: &mut Serving<Line>, tree: &TreeRef) -> Result<TreeId, Reply>
         TreeRef::Root => return Ok(TreeId::Root),
         TreeRef::Fork(key) => key,
     };
-    match serving.domains.keyed(key) {
+    match serving.domains().keyed(key) {
         Some((tree, ForkPhase::Open)) => Ok(tree),
         Some(_) => Err(refused(
             RefusalKind::KeyEnded,
@@ -668,7 +640,7 @@ fn fork_create(
         Ok(tree) => tree,
         Err(refusal) => return refusal,
     };
-    match serving.domains.fork(upstream, Some(key), settings) {
+    match serving.domains().fork(upstream, Some(key), settings) {
         Ok(tree) => Reply::Forked { tree },
         Err(refusal) => tree_refusal(&refusal),
     }
@@ -676,9 +648,9 @@ fn fork_create(
 
 /// `fork_end`: the keyed fork ends, and drops once nothing holds it.
 fn fork_end(serving: &mut Serving<Line>, key: &ForkKey) -> Reply {
-    match serving.domains.end_keyed(key) {
+    match serving.domains().end_keyed(key) {
         Ok(()) => {
-            serving.domains.settle();
+            serving.domains().settle();
             Reply::Ended
         }
         Err(refusal) => tree_refusal(&refusal),
@@ -717,50 +689,4 @@ fn client_refusal(refusal: &ClientError) -> Reply {
         }
     };
     refused(kind, refusal)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser as _;
-
-    #[derive(clap::Parser)]
-    struct Cli {
-        #[command(flatten)]
-        host: HostArgs,
-    }
-
-    fn args() -> HostArgs {
-        Cli::try_parse_from([
-            "host",
-            "--launcher",
-            "csi",
-            "--volume",
-            "v",
-            "--home",
-            "server",
-            "--volume-id",
-            "0123abcd-0000-4000-8000-000000000001",
-            "--leaving",
-        ])
-        .unwrap()
-        .host
-    }
-
-    /// Two state areas whose names share a stem (`v.1`, `v.2`): their fetch
-    /// and settings directories never collide.
-    #[test]
-    fn siblings_of_state_areas_sharing_a_stem_are_apart() {
-        let dir = tempfile::tempdir().unwrap();
-        let args = args();
-        let at = PodContext::default();
-        let (one, two) = (dir.path().join("v.1"), dir.path().join("v.2"));
-        let fetched = |state: &Path| home_start(state, &args, &at).unwrap().fetched;
-        assert_eq!(fetched(&one), dir.path().join("v.1.fetch"));
-        assert_ne!(fetched(&one), fetched(&two));
-        let start = home_start(&one, &args, &at).unwrap();
-        let settings = |state: &Path| home_settings(state, &start).unwrap();
-        assert_eq!(settings(&one), dir.path().join("v.1.settings"));
-        assert_ne!(settings(&one), settings(&two));
-    }
 }

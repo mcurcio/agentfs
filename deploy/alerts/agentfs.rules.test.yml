@@ -162,14 +162,14 @@ tests:
           - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: origin}
             exp_annotations:
               summary: "home origin has lacked recorded changes of a remote-backed volume for over 15 minutes (node-a)"
-              description: "The home origin has not held every change the volume recorded for 21m 0s. Those changes are only in the node's cache: the node's death loses them, and a drain of the node waits until the home holds them. The host's log says why (tree PushFailed, PushRefused, PushHeldBy or PushNotSettled lines)."
+              description: "The home origin has not held every change the volume recorded for 21m 0s. Those changes are only in the node's cache: the node's death loses them, and a drain of the node waits until the home holds them. The host's log says why (tree HomeUnreachable, HomeWriteUnresolved, HomeRetry, HomeRefused or HomeRefLocked lines)."
               runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
       - eval_time: 32m
         alertname: AgentfsHomeUnsettled
         exp_alerts: []
 
   # A remote-backed volume's fenced saves: caught at the counter's first
-  # sample (a leaving that saves its tail and exits), with its annotations;
+  # sample (a fenced host that saves its tail and exits), with its annotations;
   # a host that counts none never raises it.
   - interval: 1m
     input_series:
@@ -187,20 +187,20 @@ tests:
           - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: home}
             exp_annotations:
               summary: "a remote-backed volume's changes reached home home only under fenced/ (node-a)"
-              description: "Another start holds the volume's line on home home (a forced move: a node's death, or a drain or a reboot whose node was down past six minutes), so changes this host recorded and the line lacks were saved under the volume's fenced/ refs, not on its line. Nothing was overwritten; read them and copy what is wanted through the live pod's mount."
+              description: "Another host took the volume's line on home home (a forced move: a node's death, or a drain or a reboot whose node was down past six minutes), so changes this host recorded and the line lacks were saved under the volume's fenced/ refs, not on its line. Nothing was overwritten; read them and copy what is wanted through the live pod's mount."
               runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/divergence.md#a-dead-nodes-tail
       - eval_time: 20m
         alertname: AgentfsHomeFencedSaves
         exp_alerts: []
 
-  # A refused planned stop, by reason, at the counter's first count; a
+  # A planned stop's wait, by reason, at the counter's first count; a
   # reason never counted stays quiet. Forks left on a home warn while the
   # gauge is above zero.
   - interval: 1m
     input_series:
       - series: 'agentfs_home_stops_refused_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home",reason="forks_live"}'
         values: '_x2 1 _x2 2'
-      - series: 'agentfs_home_stops_refused_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home",reason="unsettled"}'
+      - series: 'agentfs_home_stops_refused_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home",reason="home_unreachable"}'
         values: '0x10'
       - series: 'agentfs_home_forks_left{job="agentfs",instance="node-b",agentfs_volume="v",remote="home"}'
         values: '0x2 1x5 0x3'
@@ -210,8 +210,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, job: agentfs, instance: node-a, agentfs_volume: v, remote: home, reason: forks_live}
             exp_annotations:
-              summary: "a remote-backed volume's planned stop was refused (forks_live) (node-a)"
-              description: "A planned stop of a volume homed on home was refused and its cache kept (forks_live: forks_live is a fork not dropped, unsettled a stop that ended without the home settled). The pod's move waits; the node plugin stops it again."
+              summary: "a remote-backed volume's planned stop waits (forks_live) (node-a)"
+              description: "A planned stop of a volume homed on home could not release its line yet, and its cache is kept (forks_live: forks_live is a fork not dropped, home_unreachable a home that cannot be reached, refused a home that refused the write). The pod's move waits; the host tries again."
               runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
       - eval_time: 1m
         alertname: AgentfsHomeForksLeft
@@ -222,10 +222,43 @@ tests:
           - exp_labels: {severity: warning, job: agentfs, instance: node-b, agentfs_volume: v, remote: home}
             exp_annotations:
               summary: "forks of a remote-backed volume were left on home home (node-b)"
-              description: "The cache's lay-out left 1 fork(s) whose rows on the home were not dropped (a holder moved off without its stop): their changes not landed in the root are not in the volume."
+              description: "The cache's lay-out left 1 fork(s) whose rows on the home were not dropped (a pod moved off without its stop): their changes not landed in the root are not in the volume."
               runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling
       - eval_time: 9m
         alertname: AgentfsHomeForksLeft
+        exp_alerts: []
+
+  # A stale ref lock on a home: critical from the counter's first sample (a
+  # host whose first write met it), and again on each later refusal; a home
+  # without a lock never raises it, on any remote.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_home_ref_locked_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home"}'
+        values: '_x3 1x3 2x20'
+      - series: 'agentfs_home_ref_locked_total{job="agentfs",instance="node-a",agentfs_volume="w",remote="other"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AgentfsHomeRefLocked
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: AgentfsHomeRefLocked
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: home}
+            exp_annotations:
+              summary: "a stale ref lock on home home refuses a remote-backed volume's writes (node-a)"
+              description: "A push to home home that was killed left a ref lock (a *.lock file in the home's repository), and git refuses every write to that ref until it is removed. The volume's recorded changes stay only in the node's cache, and its planned stops wait. The host's log has tree HomeRefLocked lines naming the lock."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home
+      - eval_time: 12m
+        alertname: AgentfsHomeRefLocked
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: home}
+            exp_annotations:
+              summary: "a stale ref lock on home home refuses a remote-backed volume's writes (node-a)"
+              description: "A push to home home that was killed left a ref lock (a *.lock file in the home's repository), and git refuses every write to that ref until it is removed. The volume's recorded changes stay only in the node's cache, and its planned stops wait. The host's log has tree HomeRefLocked lines naming the lock."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home
+      - eval_time: 25m
+        alertname: AgentfsHomeRefLocked
         exp_alerts: []
 
   # The push backlog: an hour old warns, six hours is critical; the age is 0

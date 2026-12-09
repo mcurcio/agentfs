@@ -19,8 +19,7 @@ use agentfs_contracts::ports::{Found, QueueFacts, StateArea, StoreError, VolumeS
 use agentfs_contracts::replication::LineSnapshot;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{
-    Cache, CacheFacts, EnsureOutcome, LaidOut, VolumeError, VolumeEvent, VolumeId, VolumeIdentity,
-    VolumeState,
+    Cache, EnsureOutcome, LaidOut, VolumeError, VolumeEvent, VolumeId, VolumeIdentity, VolumeState,
 };
 use agentfs_os::file_lock::{FileLock, Mode};
 
@@ -215,50 +214,26 @@ impl QueueFacts for TreeStateArea {
     }
 }
 
-/// The kind of the volume row's step a stage writes.
-const VOLUME_STAGED: &str = "VolumeStaged";
-
-/// The cache's facts once [`StateArea::open`] served it; the lay-out builds
-/// the volume a `create` would, from the home's line instead of an empty
-/// root (`TreeActor::lay_out`), then opens it.
-impl Cache for TreeStateArea {
-    /// The volume row's state; the cache's hold, the `Agentfs-Pod-Uid` of
-    /// its last `VolumeStaged`: the row's last event when that is one (from
-    /// the actor's saved rows, built or not), else the last one on the
-    /// row's chain once every step is built, so a later drain or release
-    /// keeps it.
-    fn facts(&self) -> Result<CacheFacts, VolumeError> {
-        let (recording, store) = self.served.as_ref().ok_or(VolumeError::Stopped)?;
+impl TreeStateArea {
+    /// The volume row's state, once [`StateArea::open`] served it: what a
+    /// restarted host of a remote-backed cache resumes the volume as.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped` before the state area is open; `Unreadable`.
+    pub fn volume_state(&self) -> Result<VolumeState, VolumeError> {
+        let (_, store) = self.served.as_ref().ok_or(VolumeError::Stopped)?;
         let row = store
             .load()
             .map_err(|e| VolumeError::Unreadable(format!("{e:?}")))?
             .ok_or_else(|| VolumeError::Unreadable("the volume has no row".to_owned()))?;
-        let actor = recording
-            .actor()
-            .map_err(|e| volume_error(&self.root, &e))?;
-        let id = actor.identity().id;
-        let last = actor.last_event(crate::tree_actor::Chain::Volume);
-        drop(actor);
-        let staged_for = match last {
-            Some((kind, at)) if kind == VOLUME_STAGED => at.pod_uid,
-            // Every row step built first, so the chain's last stage is the
-            // row's.
-            _ => {
-                recording
-                    .settle()
-                    .map_err(|e| volume_error(&self.root, &e))?;
-                tree_actor::built_volume_stage(&self.root, VOLUME_STAGED)
-                    .map_err(|e| VolumeError::Unreadable(e.to_string()))?
-                    .and_then(|at| at.pod_uid)
-            }
-        };
-        Ok(CacheFacts {
-            id,
-            state: row.value,
-            staged_for,
-        })
+        Ok(row.value)
     }
+}
 
+/// The lay-out builds the volume a `create` would, from the home's line
+/// instead of an empty root (`TreeActor::lay_out`), then opens it.
+impl Cache for TreeStateArea {
     fn lay_out(
         &mut self,
         identity: &VolumeIdentity,

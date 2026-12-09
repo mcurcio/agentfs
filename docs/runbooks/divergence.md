@@ -204,9 +204,8 @@ from what the remote answers, so a repair is seen at the next attempt.
 | `tree PushDiverged: <remote>: refs/agentfs/<volume>/v0/<ref> holds <found>; saved as refs/agentfs/<volume>/v0/diverged/<ref>/<found>` | Another writer moved one of the prefix's refs (`root`, a `rows/...` chain) or notes refs to `<found>`, a commit of no other volume. This volume's value is saved under `diverged/`, and later attempts move the save forward with it |
 | `tree PushDiverged: <remote>: refs/heads/<name> holds <found>; left as it is` | The published branch holds other history: someone pushed to it, a pull request was merged into it on a forge, or the name was another history's already. The prefix's root is unaffected |
 | `tree PushHeldBy: <remote>: refs/agentfs/<volume>/v0/root holds volume <uuid>'s history; nothing is pushed there` | The prefix holds another volume's commits: two volumes with one name on this remote, or this volume was re-created after its state was lost |
-| `tree PushFenced: <home>: refs/agentfs/<volume>/v0/holder names pod <uid>: another start holds the volume's line; nothing lands on it, and <n> value(s) it lacks are saved under refs/agentfs/<volume>/v0/fenced/` | A remote-backed volume's cache pushes after another pod took the line ([A dead node's tail](#a-dead-nodes-tail)) |
-| `tree StageNotLanded: <volume>: the home <home> did not take this start's stage (...); the cache, never served, is removed and the start waits` | A start laid its cache out and the push of its `VolumeStaged` did not land: the home refused it, or the old holder's last push moved the line first. Nothing was served; the kubelet's retry lays out again without taking the line again. Nothing needs doing unless it repeats ([stuck-pushes](stuck-pushes.md#homes)) |
-| `tree LineMoved: <home>: <refs> not on this hold's line (written under the holder); ...` | Someone wrote a carried ref of a remote-backed volume by hand, off its line ([A ref moved under the holder](#a-ref-moved-under-the-holder)) |
+| `tree HomeOvertaken: <volume>: the home <home>'s line was written by pod <uid>`, then `tree PushFenced: <home>: another start holds the volume's line; <n> value(s) it lacks are saved under fenced/` | A remote-backed volume's cache wrote after another pod took the line ([A dead node's tail](#a-dead-nodes-tail)) |
+| `tree HomeWriteUnresolved: <home>: ...` again and again, the line not moving | Someone wrote a carried ref of a remote-backed volume by hand, off its line ([A ref moved under the line](#a-ref-moved-under-the-line)) |
 
 Recording, saves and the other remotes carry on. Each line is printed
 once, when it starts, and `tree PushSettled` follows once the remote holds
@@ -279,10 +278,10 @@ attempt fast-forwards it.
 
 ### A dead node's tail
 
-A remote-backed volume's home holds one line: `holder` names the pod whose
-cache holds it, and `line` is the line itself ([remotes](../remotes.md#homes)).
+A remote-backed volume's home holds one line: `line` names the pod whose
+cache holds it, and the volume's tips ([remotes](../remotes.md#homes)).
 A planned move never loses it while its node stays Ready: Kubernetes
-attaches the volume to the new node only once the old node's leaving has
+attaches the volume to the new node only once the old node's cache has
 released the line. A node declared dead (`node.kubernetes.io/out-of-service`,
 or the pod force-deleted, whose volume Kubernetes then detaches by force
 once the node is not Ready and six minutes have passed since the pod left),
@@ -290,14 +289,17 @@ or a planned move held past those six minutes whose node then turns
 unready (a reboot without a drain, where the kubelet runs graceful node
 shutdown, is one), loses the line to the pod that took it, `<uid>`
 ([csi](../csi.md#15-remote-backed-volumes)). Whatever the dead pod, `<hold>`,
-recorded after its last push that landed is its tail. When it pushes again
-(its host never stopped, or its leaving), `holder` names another pod, so the
-attempt is fenced: it fetches `line` and saves only the values the line
-lacks, each under its own hold; the line, the published branch and the
-mirrors are sent nothing.
+recorded after its last write that landed is its tail. The take that
+overtook it saved its last line value under `fenced/<hold>/line`. When it
+writes again (its host never stopped, or a host started again for its
+cache), the write is judged overtaken (`tree HomeOvertaken`) and the cache
+is fenced: it saves only the values the line lacks, each under its own
+hold, and goes on doing so for each new record until its view is closed;
+the line, the published branch and the mirrors are sent nothing.
 
 | The dead pod's ref | Its save |
 |---|---|
+| its last `line` value (saved by the take) | `fenced/<hold>/line` |
 | `root`, a `rows/<row>` chain, a notes ref | `fenced/<hold>/<ref>` |
 | a collision ref `collisions/<tree>/<loser>` | `fenced/<hold>/collisions/<tree>/<loser>`, created only |
 | the published branch | not pushed |
@@ -305,7 +307,7 @@ mirrors are sent nothing.
 Two dead pods save apart, each under its own hold. The tail's root save
 holds every change the dead pod made. Nothing needs doing for the volume to
 keep working: the line goes on, and the node's cache is removed once its
-saves hold the tail. To take the dead pod's changes, read them and copy
+view is closed and its saves hold the tail. To take the dead pod's changes, read them and copy
 what is wanted through the live pod's mount:
 
 ```sh
@@ -335,27 +337,26 @@ lost from history, as [csi](../csi.md#15-remote-backed-volumes) says.
 Each fenced attempt that saves values counts on
 `agentfs.home.fenced_saves{remote}` (the Prometheus series
 `agentfs_home_fenced_saves_total`), and alert `AgentfsHomeFencedSaves` fires
-at its first count: the host flushes it at its exit, so a leaving that saves
-a tail and ends within seconds raises it too. A pod whose pushes are fenced
-also raises `AgentfsHomeUnsettled` while it runs: it is never settled. Its saves end its stop, so its leaving ends, and
-the next start lays out at the line without its changes: recover them from
-the saves as above.
+at its first count. NodeUnpublish of a fenced cache answers `ABORTED`
+until its view is closed and every recorded change is saved; then the
+cache is removed, and the line goes on without its changes: recover them
+from the saves as above.
 
 The fence of a host that keeps running is covered by the service's tests
-(`a_live_writer_yields_to_a_take` and `a_refused_fenced_save_keeps_the_cache`
-in `crates/agentfs-service/tests/mirrors.rs`) and by CI on kind
+(`stale_writer_refused_under_a_paused_push` and
+`fenced_unpublish_waits_for_save` in
+`crates/agentfs-service/tests/home_host.rs`) and by CI on kind
 (`ci/e2e-csi-node-death.sh`, a job of f8, whose node keeps its plugin and
 host running and only loses its kubelet).
 
-### A ref moved under the holder
+### A ref moved under the line
 
-Every push of the holder leases each carried ref and `line` at the line it
-last landed. A carried ref someone wrote by hand, without a new `line` (a
-push with plain `git`), breaks that lease: the holder's attempts land
-nothing (`tree PushFailed: <home>: non_fast_forward: the home's line or
-holder moved during every push; nothing landed`, or `tree LineMoved` when
-the line itself names a value off the holder's history), and the pod keeps
-recording and serving. Starts read `line`, never the ref, so they are not
+Every write to a home leases each carried ref and `line` at the line its
+host last landed. A carried ref someone wrote by hand, without a new `line`
+(a push with plain `git`), breaks that lease: the host's writes land
+nothing (`tree HomeWriteUnresolved`, then the line read back and found
+unmoved, and the write tried again on the schedule), and the pod keeps
+recording and serving. A publish reads `line`, never the ref, so it is not
 misled. Put the ref back at the value `line` names for it: set the
 hand-written value aside under `overwritten/` and delete the ref while it
 still holds it, in one atomic push; then create the ref again at the line's
@@ -365,7 +366,7 @@ value, expected absent:
 REF=root                                           # the ref written by hand
 FOUND=$(git --git-dir "$SCRATCH" rev-parse "refs/theirs/$REF")
 WANT=$(git --git-dir "$SCRATCH" log -1 --format=%B "refs/theirs/line" \
-  | sed -n "s|^Agentfs-Line-Ref: $P/$REF ||p")
+  | sed -n "s|^Agentfs-Line-Tip: $REF ||p")
 git --git-dir "$SCRATCH" push -q --atomic "$URL" \
   "$FOUND:refs/agentfs/$VOL/v0/overwritten/$FOUND" \
   --force-with-lease="refs/agentfs/$VOL/v0/$REF:$FOUND" ":refs/agentfs/$VOL/v0/$REF"
@@ -375,7 +376,7 @@ git --git-dir "$SCRATCH" push -q "$URL" \
 
 A home that refuses deletes over the network (the chart's git server, by its
 update hook) takes the same two steps with `git update-ref` on the
-server instead. The next attempt lands, and `tree PushSettled` follows. A rewrite of a
+server instead. The next write lands (`tree HomeLanded`). A rewrite of a
 volume's history on its home is not built
 ([history-rewrite.md](history-rewrite.md)).
 

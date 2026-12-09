@@ -25,10 +25,10 @@
 //! one.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentfs_contracts::caps::{PublishCap, TakeGrant};
 use agentfs_contracts::name::{Label, RemoteName};
@@ -186,6 +186,96 @@ enum Prep {
 /// host's threads, never on the caller's.
 pub type HomeNotify = Arc<dyn Fn(HomeEvent) + Send + Sync>;
 
+/// A remote-backed volume's settling waits, by why (the
+/// `agentfs.home.stops_refused` counter): each time a leaving cache could
+/// not release its line yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StopsRefused {
+    /// Forks not dropped kept the line held: a fork does not move with its
+    /// volume.
+    pub forks_live: u64,
+    /// The home could not be reached.
+    pub home_unreachable: u64,
+    /// The home refused the write, or its line names another volume.
+    pub refused: u64,
+}
+
+/// What [`HomeWatch`] reads, kept by the host's loop.
+#[derive(Debug, Default)]
+struct Stats {
+    /// Since when the home has not held every change the cache recorded:
+    /// from the first write prepared, or failed, after the last landed
+    /// stage or release, until one lands.
+    unsettled_since: Option<Instant>,
+    fenced_saves: u64,
+    stops_refused: StopsRefused,
+    forks_left: u64,
+    ref_locked: u64,
+}
+
+/// A remote-backed volume's home as its host last left it: what the
+/// `agentfs.home.*` figures read, from any thread, without the host's loop
+/// waiting on it ([`HomeHost::watch`]).
+#[derive(Debug, Clone)]
+pub struct HomeWatch {
+    remote: RemoteName,
+    stats: Arc<Mutex<Stats>>,
+}
+
+impl HomeWatch {
+    fn new(remote: RemoteName) -> Self {
+        Self {
+            remote,
+            stats: Arc::new(Mutex::new(Stats::default())),
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Stats)) {
+        f(&mut self.stats.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Stats) -> T) -> T {
+        f(&self.stats.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The home's remote name.
+    pub fn remote(&self) -> &RemoteName {
+        &self.remote
+    }
+
+    /// How long the home has not held every change the cache recorded:
+    /// from the first write prepared or failed after the last landed stage
+    /// or release, until one lands; zero while it holds them.
+    pub fn unsettled_for(&self) -> Duration {
+        self.read(|stats| stats.unsettled_since)
+            .map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// How many fenced saves landed values under `fenced/` (the
+    /// `agentfs.home.fenced_saves` counter): another host holds the line.
+    pub fn fenced_saves(&self) -> u64 {
+        self.read(|stats| stats.fenced_saves)
+    }
+
+    /// The leaving cache's waits, by why (the `agentfs.home.stops_refused`
+    /// counter).
+    pub fn stops_refused(&self) -> StopsRefused {
+        self.read(|stats| stats.stops_refused)
+    }
+
+    /// How many forks' rows the lay-out of this cache left on the home, not
+    /// dropped (the `agentfs.home.forks_left` gauge).
+    pub fn forks_left(&self) -> u64 {
+        self.read(|stats| stats.forks_left)
+    }
+
+    /// How many of the home's writes a stale ref lock refused
+    /// (`AlarmLabel::RefLocked`; the `agentfs.home.ref_locked` counter).
+    pub fn ref_locked(&self) -> u64 {
+        self.read(|stats| stats.ref_locked)
+    }
+}
+
 /// How a restart's domains are staged by the first effect that needs them
 /// (a lay-out stages them anew itself).
 enum Staging {
@@ -246,6 +336,8 @@ pub struct HomeHost {
     watch: Option<Watch>,
     /// The one wait for every record built, once a leaving's views closed.
     leaving: Option<Watch>,
+    /// What the `agentfs.home.*` figures read.
+    stats: HomeWatch,
 }
 
 impl HomeHost {
@@ -297,6 +389,7 @@ impl HomeHost {
             Arc::clone(&notify),
         )?;
         let retry = launcher.retry();
+        let stats = HomeWatch::new(volume.home.clone());
         let mut host = Self {
             cache,
             lock,
@@ -323,6 +416,7 @@ impl HomeHost {
             dirty: false,
             watch: None,
             leaving: None,
+            stats,
         };
         let mut turn = HomeTurn::default();
         if host.record.is_some() {
@@ -428,6 +522,12 @@ impl HomeHost {
         Ok(turn)
     }
 
+    /// The home's figures, as this host keeps them, readable from any thread
+    /// for as long as the caller keeps the watch.
+    pub fn watch(&self) -> HomeWatch {
+        self.stats.clone()
+    }
+
     /// The record as last written; none: no cache on this node.
     pub fn record(&self) -> Option<&PhaseRecord> {
         self.record.as_ref()
@@ -481,6 +581,15 @@ impl HomeHost {
         turn: &mut HomeTurn,
     ) -> Result<Option<Answer>, ServiceError> {
         let before = self.phase().cloned();
+        if let (Some(Phase::Leaving { .. }), PhaseEvent::Failed(why)) = (&before, &event) {
+            let why = *why;
+            self.stats.update(|stats| match why {
+                Blocked::ForksLive => stats.stops_refused.forks_live += 1,
+                Blocked::HomeUnreachable => stats.stops_refused.home_unreachable += 1,
+                Blocked::Refused => stats.stops_refused.refused += 1,
+                Blocked::Building => {}
+            });
+        }
         let stepped = step(before.as_ref(), event)
             .map_err(|refused| ServiceError::PhaseRefused(Box::new(refused)))?;
         if kind(before.as_ref()) != kind(stepped.next.as_ref()) {
@@ -878,6 +987,7 @@ impl HomeHost {
             }
             Answered::Sent(WriteResult::JudgeNext { label, message }) => {
                 if label == AlarmLabel::RefLocked {
+                    self.stats.update(|stats| stats.ref_locked += 1);
                     eprintln!(
                         "tree HomeRefLocked: {home}: a ref lock a killed push left refuses every \
                          write; remove it (docs/runbooks): {message}"
@@ -918,6 +1028,9 @@ impl HomeHost {
             Answered::Fetched(Ok(())) => self.failures = 0,
             Answered::Saved(Ok(saved)) => {
                 self.failures = 0;
+                if !saved.is_empty() {
+                    self.stats.update(|stats| stats.fenced_saves += 1);
+                }
                 eprintln!(
                     "tree PushFenced: {home}: another start holds the volume's line; {} \
                      value(s) it lacks are saved under fenced/",
@@ -947,6 +1060,16 @@ impl HomeHost {
         let why = match e {
             LeaseError::Local(failure) => return Err(ServiceError::HomeLocal(failure)),
             LeaseError::Remote(failure) => {
+                if matches!(
+                    &failure,
+                    RemoteFailure::NotSent { label, .. } | RemoteFailure::Unknown { label, .. }
+                        if *label == AlarmLabel::RefLocked
+                ) {
+                    self.stats.update(|stats| stats.ref_locked += 1);
+                }
+                self.stats.update(|stats| {
+                    stats.unsettled_since.get_or_insert_with(Instant::now);
+                });
                 eprintln!("tree HomeUnreachable: {home}: {}", remote_text(&failure));
                 Blocked::HomeUnreachable
             }
@@ -978,6 +1101,9 @@ impl HomeHost {
     /// it may be sent.
     fn record_pending(&mut self, pending: PendingLine) -> Result<(), ServiceError> {
         let value = pending.value;
+        self.stats.update(|stats| {
+            stats.unsettled_since.get_or_insert_with(Instant::now);
+        });
         let Some(phase) = self.phase().and_then(|phase| with_pending(phase, value)) else {
             return self.refuse(Effect::Send).map(drop);
         };
@@ -1003,6 +1129,9 @@ impl HomeHost {
             line.line().kind().as_str(),
             line.value()
         );
+        if matches!(line.line().kind(), LineKind::Stage | LineKind::Release) {
+            self.stats.update(|stats| stats.unsettled_since = None);
+        }
         self.landed = Some(line);
         self.lead_followers();
     }
@@ -1069,20 +1198,15 @@ impl HomeHost {
             Staging::For(hold) => (pod_of(Some(hold)), None),
             Staging::AsIs => {
                 area.open(&at)?;
-                let facts = area.facts()?;
-                (pod_of(hold.clone()), Some(facts.state))
+                let state = area.volume_state()?;
+                (pod_of(hold.clone()), Some(state))
             }
         };
         let stage = HomeStage {
             home: &self.volume.home,
             pod: &pod,
             anew: false,
-            hold: hold
-                .or_else(|| pod.pod_uid.clone())
-                .ok_or(ServiceError::NoPod)?,
-            line: None,
             resume,
-            led: true,
         };
         let domains = Domains::stage_area(
             &state,
@@ -1126,6 +1250,8 @@ impl HomeHost {
             .with_upkeep(upkeep)
             .with_rules(self.volume.exclude.clone(), self.volume.attributes.clone());
         let laid = area.lay_out(&self.volume.identity, &snapshot, &fetched, &at)?;
+        let left = u64::try_from(laid.forks_left.len()).unwrap_or(u64::MAX);
+        self.stats.update(|stats| stats.forks_left = left);
         if !self.volume.includes.is_empty() {
             operator_settings::write_includes(&state, &self.volume.includes)?;
         }
@@ -1138,10 +1264,7 @@ impl HomeHost {
             home: &self.volume.home,
             pod: &pod,
             anew: true,
-            hold: hold.clone(),
-            line: None,
             resume: None,
-            led: true,
         };
         let domains = Domains::stage_area(
             &state,

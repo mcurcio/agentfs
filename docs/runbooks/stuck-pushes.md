@@ -248,75 +248,73 @@ rm <the lock the error names>
 
 A remote-backed volume ([csi](../csi.md#15-remote-backed-volumes)) keeps
 its history on one remote, its **home**
-([remotes](../remotes.md#homes)); the node holds only a cache. A home that
-does not take the volume's pushes leaves recorded changes on that node
-alone, and holds every planned move of the volume: the old pod stays
-`Terminating` until the home holds everything.
+([remotes](../remotes.md#homes)); the node holds only a cache of it, under
+the node plugin's node state (`/var/lib/agentfs-csi/node/caches/<id>/`,
+`<id>` the PV's `volumeId`). Every write to the home moves the volume's
+`line`, leased. A home that does not take the writes leaves recorded
+changes on that node alone, and holds every planned move of the volume: the
+old pod stays `Terminating` until the home holds everything and the line is
+released.
 
 ### Symptoms
 
 - Alert `AgentfsHomeUnsettled`: `agentfs.home.unsettled_age{remote}` (the
   Prometheus series `agentfs_home_unsettled_age_seconds`) has been over 15
-  minutes for 5 minutes. It counts from the read of the values whose push
-  first left the home unsettled, or that a push still in flight carries,
-  and is 0 while the home's line holds every change
-  ([telemetry](../telemetry.md#metrics)). A volume whose pushes are fenced
-  (`tree PushFenced`: `holder` names another pod) counts too: see
-  [divergence.md](divergence.md#a-dead-nodes-tail).
+  minutes for 5 minutes. It counts from the first write to the home
+  prepared, or failed, after the last stage or release that landed, and is
+  0 once one lands ([telemetry](../telemetry.md#metrics)).
 - Alert `AgentfsHomeStopRefused`: `agentfs.home.stops_refused{remote,
-  reason}` (`agentfs_home_stops_refused_total`) counted a planned stop
-  refused, the cache kept: `reason="forks_live"` is a fork not dropped
+  reason}` (`agentfs_home_stops_refused_total`) counted a leaving cache
+  that could not release its line yet, the cache kept: `reason="forks_live"`
+  is a fork not dropped
   ([A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling)),
-  `reason="unsettled"` a stop that ended without the home settled (its
-  history stopped under it; the plugin starts it again). Each leaving
-  host flushes it at its exit.
+  `home_unreachable` a home that cannot be reached, `refused` a home that
+  refused the write.
+- Alert `AgentfsHomeRefLocked`: `agentfs.home.ref_locked{remote}` counted a
+  write refused by a stale ref lock: [A stale ref lock on a
+  home](#a-stale-ref-lock-on-a-home).
 - Alert `AgentfsHomeForksLeft`: `agentfs.home.forks_left{remote}` is above
-  zero: the serving host's lay-out left forks' rows on the home
-  (`tree ForkLeftOnHome`, below).
+  zero: the serving host's lay-out left forks' rows on the home (below).
+- Alert `AgentfsHomeFencedSaves`: another pod took the line by force:
+  [divergence.md](divergence.md#a-dead-nodes-tail).
 - The node plugin's log (`kubectl -n agentfs-csi logs <node plugin pod> -c
-  agentfs-csi`) relays the volume's host lines, `[host <id>]`:
+  agentfs-csi`) relays the volume's host lines, `[host <handle>]`:
 
   | Line | Means |
   |---|---|
-  | `tree PushFailed: <home>: <kind>: ...` | No result: by kind, as in [Diagnose by kind](#diagnose-by-kind) |
-  | `tree PushRefused: <home>: <ref>: [remote rejected] ...` | The home refused the push, and with it every ref of the attempt (one atomic push): a hook, a protected ref, a quota |
-  | `tree PushHeldBy: <home>: ...` | Another volume's root is under the prefix: [divergence.md](divergence.md#tree-volumes) |
-  | `tree PushNotSettled: <home>: the home does not hold every recorded change yet; the stop pushes again in <delay>` | A stop is pushing: the pod is leaving the node and waits for the home's line to hold every change and the line to be released |
-  | `tree StageNotLanded: <volume>: the home <home> did not take this start's stage (...); the cache, never served, is removed and the start waits` | A start laid out, and its `VolumeStaged` did not land on the line: the pod waits in `ContainerCreating` and the kubelet retries. Repeated, the home refuses the push: fix it as below |
-  | `tree PushFailed: <home>: non_fast_forward: the home's line or holder moved during every push; nothing landed` | Another writer moved the line or a carried ref under this holder three times in one attempt, or a ref was written by hand: [divergence.md](divergence.md#a-ref-moved-under-the-holder) |
-  | `tree PushRefused` naming `holder` or `line` with `[remote rejected] ... (non-fast-forward)` | The home sets `receive.denyNonFastForwards`: `holder` and `line` move by leased updates that are not fast-forwards, so such a server cannot be a home. Unset it on the home's repository |
-  | `final push: <home>: failed: ... does not advertise atomic pushes; nothing was sent` (or `tree PushFailed` with that message) | The home stopped advertising `atomic` (`receive.advertiseAtomic`): a home must ([remotes](../remotes.md#homes)) |
-  | `error: the home's record cannot be laid out: ...` (a start's host exits 1; the pod's `FailedMount` says the start failed) | The home's prefix holds no root, or a tip's objects are missing: compare `git ls-remote "$HOME_URL" "refs/agentfs/<volume>/v0/*"` with the volume's last known refs, and restore the prefix from a cache or backup ([divergence](divergence.md#tree-volumes)) |
-  | `tree ForksLive: a fork is not dropped (fork/<n> Open): ...` | The stop pushed what it had but does not settle while a fork lives: [A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling) |
-  | `tree PushFailed: <home>: unreachable: the home sent nothing for 600s; the git program was killed` | The home accepted the connection and stalled: a call to a home that reports nothing for ten minutes is killed and retried on the schedule. A transfer that keeps moving, however slow, is never killed |
-  | `tree PushFailed: <home>: redirected: the home redirected to another URL, ...` | The home's URL answers with a redirect (`http` to `https`, a renamed repository). A redirect is refused so the credential never reaches another host: set the remote's URL to the one it redirects to |
+  | `tree HomeUnreachable: <home>: ...` | No answer from the home: by kind, as in [Diagnose by kind](#diagnose-by-kind). The host tries again on its schedule (`tree HomeRetry: ... again in <delay>`) |
+  | `tree HomeWriteUnresolved: <home>: <label>: ...; the line is read to judge it` | A write's result is unknown or it was refused (a hook, a protected ref, a quota): the host reads `line` to judge whether it landed, then writes again |
+  | `tree HomeRefLocked: <home>: a ref lock a killed push left refuses every write; ...` | [A stale ref lock on a home](#a-stale-ref-lock-on-a-home) |
+  | `tree HomeRefused: <home>: the line names volume <id>, not this one` | Another volume's prefix: [divergence.md](divergence.md#tree-volumes) |
+  | `tree HomeNoLine: <volume>: the home <home> holds no line of it` | The home's prefix lacks `line`: the volume was not made there, or its refs were removed. Restore the prefix ([divergence](divergence.md#tree-volumes)) |
+  | `tree HomeForksLive: <volume>: <n> fork(s) not dropped; ...` | [A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling) |
+  | `tree HomeOvertaken: <volume>: the home <home>'s line was written by pod <uid>` | Another pod took the line: this cache is fenced, and what the line lacks is saved under `fenced/<hold>/` ([divergence](divergence.md#a-dead-nodes-tail)) |
 
 - A pod that stays `Terminating`, its node plugin answering NodeUnpublish
-  `Aborted`: `volume <id> is leaving this node: its host pushes until its
-  home holds every recorded change; ...`. `<id>` is the PV's
-  `spec.csi.volumeHandle`, `<pv>.home-<remote>`.
+  `ABORTED`: `volume <handle> does not leave this node yet: it is leaving
+  this node: its host releases its line once its home holds every recorded
+  change (<why>); the kubelet asks again`.
 
-### The leaving record
+### The phase record
 
-A planned move (a drain, a deleted pod, a rollout) closes the view and
-keeps the claim's published record on the node, `leaving`:
+Each cache's phase is in its record, written only by the cache's host:
 
 ```sh
 # in the node plugin pod of the pod's node
-cat /var/lib/agentfs-csi/node/published/<id>.json   # "leaving": true
-ls /var/lib/agentfs-csi/volumes/<id>                 # csi.json, state: the cache
+cat /var/lib/agentfs-csi/node/caches/<id>/phase.json   # "kind": "leaving"
 ```
 
-While the record is there, every NodeUnpublish answers `Aborted` and a task
-of the plugin runs the volume's host with no view, which pushes to the home
-until it holds every recorded change, with no deadline. A host that stops
-short is started again with `--leaving` after a backoff, and a restarted
-plugin resumes every leaving record the same way. Once the host exits 0,
-the cache and then the record go (`volume <id> left this node: ...`) and the
-next NodeUnpublish answers OK. Until then the volume stays attached to the
-node (`kubectl get volumeattachment`), and the claim's new pod waits in
-`ContainerCreating` with a `FailedAttachVolume` event: Kubernetes attaches
-it elsewhere only once this node has unpublished it.
+`leaving` is a planned stop that has not released the line yet. While the
+record says so, every NodeUnpublish answers `ABORTED`, and the volume's host
+writes to the home, with no deadline, until the release lands; then the
+cache is removed (`tree CacheRemoved`), the host exits 0, and the next
+NodeUnpublish answers OK (`volume <handle> left this node: ...`). A host
+that stops short is started again on the plugin's backoff, and a restarted
+plugin starts a host for every cache whose record is not `settled`. Until
+then the volume stays attached to the node (`kubectl get
+volumeattachment`), and the claim's new pod waits in `ContainerCreating`
+with a `FailedAttachVolume` event: Kubernetes attaches it elsewhere only
+once this node has unpublished it.
 
 While the node stays Ready, Kubernetes never detaches the volume by force,
 however long the leaving takes. If the node turns unready (a reboot, a
@@ -325,7 +323,7 @@ controller detaches it by force: the new pod takes the line and lays out at
 what the home holds, and this node's tail lands later only as saves under
 `fenced/<its pod uid>/`
 ([divergence](divergence.md#a-dead-nodes-tail)). So keep a node with a
-leaving record Ready until the home is fixed; a cluster that wants the
+leaving cache Ready until the home is fixed; a cluster that wants the
 order kept whatever happens runs kube-controller-manager with
 `--disable-force-detach-on-timeout` ([csi](../csi.md#15-remote-backed-volumes)).
 
@@ -333,92 +331,104 @@ order kept whatever happens runs kube-controller-manager with
 
 Nearly always the fix is the home's: make it reachable, give the credential
 back its write access, lift the hook or rule that refuses
-`refs/agentfs/<volume>/v0/*`, turn `atomic` back on. Credentials files are
-read again at the next attempt. The stop pushes again on its schedule (1, 2,
-4, 8, then every 15 minutes); the drain goes on by itself once a push lands.
+`refs/agentfs/<volume>/v0/*`, turn `atomic` back on. The host writes again
+on its schedule; the drain goes on by itself once the release lands.
 Compare what the home holds with the cache:
 
 ```sh
 git ls-remote "$HOME_URL" "refs/agentfs/<volume>/v0/*"
 # in the node plugin pod
-git --git-dir /var/lib/agentfs-csi/volumes/<id>/state/history.git log --oneline root
+git --git-dir /var/lib/agentfs-csi/node/caches/<id>/state/history.git log --oneline root
 ```
+
+### A stale ref lock on a home
+
+A push to a home on a path (a `file://` URL or a directory) runs to its end
+even at a stop, but one killed with its node (a power cut, `kill -9` of its
+host's group) can leave a ref lock, `<ref>.lock`, in the home's repository.
+git then refuses every write to that ref: the host logs `tree
+HomeRefLocked`, counts `agentfs.home.ref_locked`, and
+`AgentfsHomeRefLocked` fires. Nothing is lost: the writes wait in the
+cache.
+
+1. Make sure no push to the home runs: no host of the volume on any node
+   is mid-write (its node plugin's log shows no `tree HomeLanded` for a
+   minute), and no operator push runs.
+2. Remove the lock the line names, on the home's machine:
+
+   ```sh
+   ls "$HOME_REPO"/refs/agentfs/<volume>/v0/*.lock
+   rm "$HOME_REPO"/refs/agentfs/<volume>/v0/line.lock
+   ```
+
+3. The host's next retry lands; `agentfs.home.ref_locked` stops rising.
 
 ### A fork that keeps a stop from settling
 
 A fork does not move with its volume: its changes not yet landed in the root
-live only in the cache. So a remote-backed stop with a fork that is not
-dropped (a keyed fork never ended, or a patch's fork whose landing keeps
-failing) pushes what it has, prints `tree ForksLive: ... not dropped
-(fork/<n> <phase>)`, and exits non-zero; the leaving record and the cache
-stay, and the plugin starts the stop again after its backoff. Nothing is
-lost, but the move waits.
+live only in the cache. So a leaving cache with a fork that is not dropped
+(a keyed fork never ended, or a patch's fork whose landing keeps failing)
+does not release its line: its host prints `tree HomeForksLive: <volume>:
+<n> fork(s) not dropped`, NodeUnpublish answers `ABORTED`, and
+`AgentfsHomeStopRefused` counts `reason="forks_live"`. Nothing is lost, but
+the move waits.
 
 1. Read the fork's key and phase in the cache:
-   `git --git-dir /var/lib/agentfs-csi/volumes/<id>/state/history.git
+   `git --git-dir /var/lib/agentfs-csi/node/caches/<id>/state/history.git
    log -1 --format=%B refs/agentfs/trees/fork/<n>` (in the node plugin pod).
-2. An `Open` keyed fork: end it, so it lands what it can and drops. Run
-   `agentfs --state /var/lib/agentfs-csi/volumes/<id>/state fork end
-   --fork-key <key>` in the plugin's `agentfs-csi` container between the
-   leaving host's attempts (it exits after each, and the plugin starts it
-   again after a backoff); exit 75 means the host holds the state area, so
-   run it again. The next leaving start settles.
+2. An `Open` keyed fork: end it, so it lands what it can and drops. Delete
+   its fork claim (DeleteVolume ends the fork on the volume's host); the
+   host releases the line once every fork has ended.
 3. A patch's fork that cannot land: see
    [patch-queue.md](patch-queue.md); once it is held or dropped, the stop
    settles.
 4. To give up the fork's changes instead, force the leaving as below: they
    stay in the cache you set aside.
 
-A volume whose holder was moved off without its stop (a dead node) may have
-left a fork's row on the home that is not dropped. The next lay-out leaves
-that row out and prints `tree ForkLeftOnHome: <volume>: the home's row of
-fork/<n> is Open, not dropped ...`: the volume starts, and the fork's
-changes that never landed in the root are not on the home. The row stays on
-the home and its number is never reused. The serving host counts such forks
-on `agentfs.home.forks_left`, so `AgentfsHomeForksLeft` fires for as long as
-it serves; a later host that serves its own cache counts none. If the dead
-node comes back, its leaving is refused while the fork lives
-(`AgentfsHomeStopRefused`, `reason="forks_live"`), so the fork's changes stay
-in its cache: end the fork as above, and the leaving saves what landed under
-`fenced/<hold>/` ([divergence](divergence.md#a-dead-nodes-tail)).
+A volume whose pod moved off without its stop (a dead node) may have left a
+fork's row on the home that is not dropped. The next lay-out leaves that row
+out (`tree CacheLaidOut: ... ` names the forks left): the volume starts, and
+the fork's changes that never landed in the root are not on the home. The
+row stays on the home and its number is never reused. The serving host
+counts such forks on `agentfs.home.forks_left`, so `AgentfsHomeForksLeft`
+fires for as long as it serves; a later host that serves its own cache
+counts none.
 
 ### Force a stuck leaving to end, and accept the loss
 
-Only when the home cannot take the push in time and the node must go. The
-changes the home lacks are then not in the volume's history: the next pod
-starts from what the home holds. They stay in the cache you set aside, for
-reading by hand.
+Only when the home cannot take the release in time and the node must go.
+The changes the home lacks are then not in the volume's history: the next
+pod starts from what the home holds. They stay in the cache you set aside,
+for reading by hand.
 
 1. Note what will be lost: the commits of the cache's `root` and
-   `refs/agentfs/*` that the home's `line` (its `Agentfs-Line-Ref`
+   `refs/agentfs/*` that the home's `line` (its `Agentfs-Line-Tip`
    trailers) does not hold.
 2. On the node (a node shell, for example `kubectl debug node/<node> -it
-   --image=busybox` and `chroot /host`), move the cache out of the
-   driver's directory, on the same filesystem:
+   --image=busybox` and `chroot /host`), move the cache out of the node
+   state, on the same filesystem:
 
    ```sh
-   mv /var/lib/agentfs-csi/volumes/<id> /var/lib/agentfs-csi/abandoned-<id>
+   mv /var/lib/agentfs-csi/node/caches/<id> /var/lib/agentfs-csi/abandoned-<id>
    ```
 
-   No start or plugin ever reads it there.
-3. In the node plugin pod's `agentfs-csi` container, kill the volume's host:
+   No host or plugin ever reads it there.
+3. In the node plugin pod's `agentfs-csi` container, kill the volume's host
+   (its command line names `--volume-id <id>`):
 
    ```sh
    for p in /proc/[0-9]*; do
      tr '\0' ' ' <"$p/cmdline" 2>/dev/null |
-       grep -q -- "--state /var/lib/agentfs-csi/volumes/<id>/state host" && echo "${p#/proc/}"
+       grep -q -- " host .*--volume-id <id> " && echo "${p#/proc/}"
    done
    kill -9 <pid>
    ```
 
-4. The plugin logs `volume <id>: its host stopped before its home held every
-   recorded change (killed by SIGKILL); started again in 1s`, then, finding
-   no cache, ends the leaving: the record goes and it logs `volume <id> left
-   this node: ...`. That line says the home holds every recorded change; here
-   it holds every change but those set aside in step 2. The next
-   NodeUnpublish answers OK and the pod ends; its replacement takes the
-   line from the killed pod (`holder` still names it held: a forced move)
-   and lays a cache out at the home's line.
+   With no record of the cache left, the plugin does not start it again.
+4. With no cache, the next NodeUnpublish answers OK and the pod ends. Its
+   replacement takes the line from the killed pod (still held by it: a
+   forced take, recorded as the take's `Agentfs-Line-From`) and lays a
+   cache out at the home's line.
 5. Read what was lost from `/var/lib/agentfs-csi/abandoned-<id>/state/history.git`
    with git ([recovery-and-undo.md](recovery-and-undo.md)), then remove the
    directory.
