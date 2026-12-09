@@ -1099,3 +1099,13 @@ find = '''
         let built = self.node(n).records == self.node(n).built;'''
 replace = '''
         let built = true;'''
+
+[[bug]]
+id = "home_plugin_restart_keeps_the_host"
+rule = "H3"
+seeds = 64
+find = '''
+            Action::Crash(n) | Action::PluginRestart(n) => {'''
+replace = '''
+            Action::PluginRestart(_) => {}
+            Action::Crash(n) => {'''

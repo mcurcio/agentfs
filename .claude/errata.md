@@ -3414,3 +3414,20 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
     agreeing with no record, its real Publish at the model's first Attempt) are now on the page.
   - S10 also owns `crates/agentfs-test-home/src/lib.rs`. The changed `scope` and `step` and the `HeldFront`/`HeldPush`
     skeletons are committed as interface code with the page; `wip/s10` must take them over its working tree's edits.
+
+## 2026-12-09, S10 class 3 (model): a plugin restart now restarts the host, and every home seed draws anew
+
+- **Built:** `HomeWorld::step` makes `PluginRestart(n)` the same step as `Crash(n)` (`restart(n)`, counted in
+  `crashes`), and `enabled` offers it only where a crash is offered (a cache, `crashes < CRASHES`). Red first:
+  `a_plugin_restart_restarts_the_host_which_confirms_before_it_stages`; the old no-op is the planted bug
+  `home_plugin_restart_keeps_the_host` (H3), caught by that test's assertion.
+- **Where the plan is wrong:** the class-verdicts' acceptance seeds (class 1: 2, 7, 9 at steps 45, 34, 46; class 2:
+  1, 4; class 3: 6, 8, 13; class 4: 3, 17) and the S10 page's power-cut figures (seeds 5 and 13 at steps 32 and 21)
+  were read off the old generator. Moving `PluginRestart` under the crash bound changes the enabled list, so every
+  seed of `random_home_runs` (and `home::run`, once S10 moves it) draws a different trace; those numbers no longer
+  name those traces. Re-read them on the new generator before accepting a class by seed.
+- **The floor moved:** on the old `REGRESSION` the runs reached a fenced cache in 2 seeds (floor 3). Measured at
+  seeds 1..=200 on the new generator: all reach a leaving cache, 29 a fenced one (3, 9, 22, 27, ...); seed 22 joins
+  `REGRESSION` in `tests/home.rs`. S10's `wip/s10` moves `REGRESSION` into `src/home.rs`: it must carry 22.
+- **The frozen page's tables** ("eleven planted bugs" in S9's test table) now have twelve home bugs in the corpus;
+  left for the page's owner, not edited here.
