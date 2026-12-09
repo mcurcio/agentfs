@@ -1,0 +1,40 @@
+# charts/agentfs-csi's values for ci/e2e-hermes-kind.sh csi-home: the
+# images the job built; the chart's git server on the control plane, since
+# the steps drain and stop the workers and a home that is down holds every
+# drain (docs/csi.md); and the class agentfs-hermes-home, whose volumes live
+# there. The profile's files are set with --set-file: hermes.config and
+# deploy/examples/hermes's rules. Every volume's host exports its metrics to
+# the OTLP sink (otlp-sink.yaml), where the job reads
+# agentfs.home.fenced_saves, the counter of AgentfsHomeFencedSaves.
+image:
+  repository: agentfs
+  tag: ci
+node:
+  env:
+    - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+      value: http://otlp-sink.hermes-csi-home.svc.cluster.local:4318/v1/metrics
+    - name: OTEL_EXPORTER_OTLP_METRICS_PROTOCOL
+      value: http/json
+    - name: OTEL_METRIC_EXPORT_INTERVAL
+      value: "2000"
+    - name: OTEL_TRACES_EXPORTER
+      value: none
+    - name: OTEL_LOGS_EXPORTER
+      value: none
+server:
+  enabled: true
+  image:
+    repository: agentfs-git-server
+    tag: ci
+    pullPolicy: IfNotPresent
+  storage:
+    size: 1Gi
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - { key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }
+storageClasses:
+  - name: agentfs-hermes-home
+    parameters:
+      profile: hermes
+      homeRemote: agentfs-server
