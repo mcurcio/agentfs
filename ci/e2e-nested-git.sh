@@ -54,7 +54,16 @@ step "git init and $COMMITS commits in the view, git gc after commit $GC_AT"
   for n in $(seq 1 "$COMMITS"); do
     echo "$n" >"$view/r/file"
     git -C "$view/r" add file
-    git -C "$view/r" commit -q -m "c$n" || exit 0
+    if ! git -C "$view/r" commit -q -m "c$n"; then
+      # Why the loop ended (the kill ends it too): the file as read, its
+      # index entry and stat, and HEAD's blob, against what was written.
+      echo "loop: commit $n failed; file $(cat "$view/r/file" 2>&1)," \
+        "want $(echo "$n" | git hash-object --stdin)," \
+        "index $(git -C "$view/r" ls-files -s --debug file 2>&1 | tr '\n' ' ')," \
+        "HEAD $(git -C "$view/r" rev-parse HEAD:file 2>&1)," \
+        "stat $(stat -c '%s %y %z %i' "$view/r/file" 2>&1)"
+      exit 0
+    fi
     # Only a resolved id is written down: on the killed mount `rev-parse`
     # fails, and without --verify it prints its argument, `HEAD`, first.
     id=$(git -C "$view/r" rev-parse --verify -q HEAD) || exit 0
@@ -87,6 +96,8 @@ while :; do
   fi
   [ $SECONDS -lt $deadline ] || fail "the remote reached no commit past $want in 300 s ($pushes pushes seen; progress $(progress_at "${tip:-HEAD}"))"
   kill -0 "$pid" 2>/dev/null || fail "the mount exited"
+  kill -0 "$loop" 2>/dev/null || [ "$(wc -l <"$work/loop")" -ge "$want" ] ||
+    fail "the commit loop ended at commit $(wc -l <"$work/loop") before commit $want ($(grep '^loop:' "$work/loop.log" || echo 'no failed commit logged'))"
   sleep 0.2
 done
 pass "$pushes pushes seen; the remote holds commit $(progress_at "$last")"
