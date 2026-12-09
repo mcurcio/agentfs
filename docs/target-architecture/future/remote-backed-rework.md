@@ -1,8 +1,8 @@
 # Remote-backed volumes, reworked around one lease
 
 **Design of the rework of remote-backed volumes (a volume whose history lives on a git remote, its home, while a
-node holds only a cache of it). Slices S1a, S1b, S2, S9, S3a and S3b are built; the rest are not (section 12). The commit that
-lands the last slice deletes this page and moves the behaviour into [remotes](../../remotes.md#homes),
+node holds only a cache of it). Slices S1a, S1b, S2, S9, S3a and S3b are built; S4 to S11 are not, and each has its
+frozen page (section 13). The commit that lands the last slice deletes this page and moves the behaviour into [remotes](../../remotes.md#homes),
 [csi](../../csi.md#15-remote-backed-volumes) and the library pages.** Layers: domain, system, module, and a frozen
 page per slice. The owner approved this design and its slice plan on 2026-12-09 ("Approved"); his answers are in
 [OWNER-GUIDANCE.md](../../../OWNER-GUIDANCE.md) (2026-12-07 to 2026-12-09). Everything not quoted is a design
@@ -325,12 +325,14 @@ design (2026-12-09, "Approved"); S9 writes them to the [rules ledger](../rules-l
 
 Few large slices, each green alone. Each owns every test, CI script, alert rule, manifest and tested doc row its
 change breaks; a file passes from a slice to a later one, never between parallel ones. **Order:** S1a; **S1b ∥ S2 ∥
-S9**; S3a; S3b; **S4 ∥ S6**; **S5 ∥ S7 ∥ S8 ∥ S10**; S11. The tracer is two slices, package-depth first: S3a builds
+S9**; S3a; S3b; then milestone 2: **S4 ∥ S6**; **S5 ∥ S7**; **S8 ∥ S10**; S11. S8 and S10 wait for S5 and S7 because
+S8 changes the host S10 replays and both need S6's transport; each pair's shared files have one owner (section 13,
+"Milestone 2"). The tracer is two slices, package-depth first: S3a builds
 the host of a cache in the service, beside the built protocol, which stays live, so every script and the plugin keep
 working; S3b cuts the CLI, the plugin and the scripts over to it and deletes the built protocol. S3b crosses the
 packages of the host protocol's two ends, the tracer's exception: the new requests and their consumers are one compile
-unit. A docs slice per milestone (after S3b, S5, S7, S11) carries the prose pages and runbooks. Slices S1a, S1b, S2,
-S9, S3a and S3b have frozen pages (section 13); the others get theirs when they are cut.
+unit. A docs slice per milestone (after S3b, S5, S7, S11) carries the prose pages and runbooks. Every slice has its
+frozen page (section 13); milestone 2's interfaces, manifests and module rows are committed with its pages.
 
 | Slice | Owns | Done when | Status |
 |---|---|---|---|
@@ -340,13 +342,13 @@ S9, S3a and S3b have frozen pages (section 13); the others get theirs when they 
 | **S9 model** | `crates/agentfs-model`, the rules ledger | I1 to I6 and liveness checked each step; the eleven mutants planted and red; the ledger green | built |
 | **S3a tracer, the service half** | `HomeHost` in `agentfs-service`, beside the built protocol; the step's one change; `Prefix::fenced_line`; the engine's lay-out input; the "interface only" rows of `docs/architecture.md` | one remote-backed volume on a `file://` home through `HomeHost`: Publish, take, lay-out, stage, `phase.json`, Unpublish `Aborted`, release, OK, the cache removed; a stale writer refused under a paused push; a lost reply sent again; the built protocol untouched | built |
 | **S3b tracer, the cutover** | the host protocol v3 and its two ends (`agentfs-cli`'s host, `agentfs-csi`'s node side), `init_on_home` on the lease, the home's telemetry, the deletion of the built protocol, and every CI script, alert rule, manifest and tested doc row that breaks | the same volume through the real `agentfs host` and the real plugin: Hello before any lay-out, NodePublish `UNAVAILABLE` then OK, NodeUnpublish `ABORTED` then OK; a plugin restart never publishes and never releases; the e2e scripts on the new layout | built |
-| **S4 identity and logins** | contracts' `identity`, `VolumeHome::Server`; the CSI controller, attach, parameters and server admin; admission manifests; their e2e lines; `uuid`'s `v5` | one parser; a retried create keeps its id; a re-created claim gets a new repository; another volume's Secret refused; `ensure` mismatch; `revoke` keeps the repository | not built |
-| **S5 the server as a full remote** | `admit` in replication and patches; `server-hook`, `serve-git`; server admin's generations; the git-server image; the fsck list; the chart; `AgentfsGitServerDiskLow` | the hook refuses a tip without `line`, deletion, no user; producer only to the inbox; the writer unbounded; tree history's names land; `.git` refused; a lock removed at start; rotation's finish waits | not built |
-| **S6 one transport for tree remotes** | SSH and fetch in `GitProgram`; libgit2's tree remotes deleted; the mirror domain onto the new port; the patch queue's fetch from the home onto `GitProgram`; the image's `openssh-client` | host key checked before authentication; no `~/.ssh`; passphrase; stall; a path push runs to its end on a stop; a patch fetch from an `https` home reads its `agentfsCAInfo` (today the tree host's patch fetch goes through libgit2 and logs `PatchFetchFailed: ... the SSL certificate is invalid` on a private CA) | not built |
-| **S7 the recording engine keeps its own** | `agentfs-core` takes `remote_auth`, `claim`, the SSH transport, `failure`, `proxy` and the libgit2 half of `stop` (Q3) | `agentfs-transport` reaches no `git2` and no `russh` | not built |
-| **S8 cache kept across moves (may be cut)** | the kept cache, the service's reopen, the eviction watch and its RBAC | only the difference is fetched; the same line reopens; eviction removes the record last | not built |
-| **S10 conformance** | `agentfs-conformance`'s home replay | the model's regression seeds replayed on the service and `TestHome` | not built |
-| **S11 acceptance** | the Hermes job, workflows, runbooks' markers | Hermes on a server-homed class with a live writer survives a drain, a plugin restart and a forced detach | not built |
+| **S4 identity and logins** | contracts' `identity`, `VolumeHome::Server`; the CSI controller, attach, parameters and server admin; admission manifests; their e2e lines; `uuid`'s `v5` | one parser; a retried create keeps its id; a re-created claim gets a new repository; another volume's Secret refused; `ensure` mismatch; `revoke` keeps the repository | not built; page frozen |
+| **S5 the server as a full remote** | `admit` in replication and patches; `server-hook`, `serve-git`; server admin's generations; the git-server image; the fsck list; the chart; `AgentfsGitServerDiskLow` | the hook refuses a tip without `line`, deletion, no user; producer only to the inbox; the writer unbounded; tree history's names land; `.git` refused; a lock removed at start; rotation's finish waits | not built; page frozen |
+| **S6 one transport for tree remotes** | SSH and fetch in `GitProgram`; libgit2's tree remotes deleted; the mirror domain onto the new port; the patch queue's fetch from the home onto `GitProgram`; the image's `openssh-client` | host key checked before authentication; no `~/.ssh`; passphrase; stall; a path push runs to its end on a stop; a patch fetch from an `https` home reads its `agentfsCAInfo` (today the tree host's patch fetch goes through libgit2 and logs `PatchFetchFailed: ... the SSL certificate is invalid` on a private CA) | not built; page frozen |
+| **S7 the recording engine keeps its own** | `agentfs-core` takes `remote_auth`, `claim`, the SSH transport, `failure`, `proxy` and the libgit2 half of `stop` (Q3) | `agentfs-transport` reaches no `git2` and no `russh` | not built; page frozen |
+| **S8 cache kept across moves (may be cut)** | the kept cache, the service's reopen, the eviction watch and its RBAC | only the difference is fetched; the same line reopens; eviction removes the record last | not built; page frozen |
+| **S10 conformance** | `agentfs-conformance`'s home replay; the model's `home::run`; the planted corpus's `bytes_point_after` re-anchored | the model's regression seeds replayed on the service and `TestHome`; no stale anchor in the planted corpus | not built; page frozen |
+| **S11 acceptance** | the Hermes job, workflows, runbooks' markers | Hermes on a server-homed class with a live writer survives a drain, a plugin restart and a forced detach | not built; page frozen |
 
 **Deleted by the rework:** `holder` and `HolderRecord`; the `Home` port, `Taken`, `LinePushed`, `Outcome::{Held,
 Fenced, LineMoved}`; `HomeMirror`; `HomeRemote` and its `extraHeader`; libgit2 remotes and russh on the tree side;
@@ -887,6 +889,626 @@ git add -A -- Cargo.lock crates ci deploy charts docs/architecture.md docs/confi
  && git commit -m "feat(csi): homes cut over to the host of a cache" -- \
     Cargo.lock crates ci deploy charts docs/architecture.md docs/configuration.md docs/telemetry.md \
     docs/target-architecture/future/remote-backed-rework.md \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### Milestone 2: S4 to S11
+
+**Rules for every milestone-2 slice.** The interfaces below marked "committed" are compiling skeletons in the
+milestone's interface commit (`todo!()` bodies, an `#![allow(unused_variables, dead_code, ..)]` each slice removes,
+and a `use <crate> as _;` line that names a pre-added dependency until its body uses it). That commit also made
+every manifest change the concurrent slices need and every module row their new files need, so in each pair the
+shared files have one owner:
+
+| Pair | `Cargo.lock` | `docs/architecture.md`, `AGENTS.md` | `docs/configuration.md` | this page |
+|---|---|---|---|---|
+| S4 ∥ S6 | S4 (it drops `hmac` from `agentfs-csi`); S6 changes no dependency | S6 (its deleted and new transport modules); S4 adds no module | S4 | neither: the coordinator sets both status rows after the pair lands |
+| S5 ∥ S7 | S7 (it moves `git2` and `russh` out of `agentfs-transport`); S5 changes no dependency | S7 (the moved modules); S5's rows are committed | S5 | neither |
+| S8 ∥ S10 | neither: their dependencies are committed | neither: their rows are committed; no new module beyond them | S8 | neither |
+| S11, alone | S11 | S11 | S11 | S11 |
+
+A slice that finds it needs a shared file it does not own, a dependency, or a module beyond the committed ones
+appends an erratum and stops. Files are owned whole: a slice stages only its owned paths, and two slices of a
+pair never own one file. Format with `cargo fmt -p <crate>` on owned crates; a sibling's work in progress may fail
+`cargo fmt --all --check` and a shared crate's build, which is retried, never edited. Library and human pages that
+are not tested go to the docs slices: D2 after S5 (identity, logins, the server as a remote, rotation and
+resolve runbooks), D3 after S7 (one transport, SSH, the two engines' remotes), D4 after S11 (the kept cache,
+Hermes, and the deletion of this page with its behaviour moved into [remotes](../../remotes.md#homes),
+[csi](../../csi.md#15-remote-backed-volumes) and the library pages).
+
+### S4: the identity record and logins
+
+Runs with S6. **Owns:** `crates/agentfs-contracts/src/identity.rs` (bodies, its unit tests in the file) and `volume.rs`;
+`crates/agentfs-csi` but `src/evict.rs` and `tests/server_hook.rs`; `crates/agentfs-cli/src/launcher/mod.rs`
+(`agentfs init --volume-id` for every volume); `Cargo.lock`; `charts/agentfs-csi/templates/{home-admission,
+provisioner-admission,class-admission,node,controller}.yaml`, `values.yaml`, `README.md` and their `deploy/csi`
+copies;
+`ci/e2e-csi.sh`, `ci/e2e-csi-home.sh`, `ci/e2e-csi-move.sh`, `ci/e2e-csi-forks.sh`, `ci/e2e-csi-fork-of-fork.sh`,
+`ci/e2e-csi-node-death.sh`, `ci/e2e-chart-server.sh`, `ci/csi-sanity.sh`, `ci/csi-sanity/`, `ci/k8s-csi/`,
+`ci/hermes/k8s/csi/`, `ci/hermes/k8s/csi-driver/`, `ci/lib.sh`; `docs/configuration.md`.
+
+```rust
+// agentfs_contracts::identity (committed; bodies are S4's)
+pub const IDENTITY_KEY: &str = "identity";
+pub const IDENTITY_VERSION: u32 = 1;
+pub const CLAIM_NAMESPACE: uuid::Uuid;                  // 6e0e9209-c0de-4306-914e-0c70348726c1, for good
+pub fn claim_id(request_name: &str) -> VolumeId;         // UUIDv5(CLAIM_NAMESPACE, request name)
+pub struct ClaimIdentity { pub version: u32, pub volume: VolumeIdentity, pub home: VolumeHome,
+                           pub server_mirror: Option<ServerRepo> }
+impl ClaimIdentity { pub fn to_context(&self) -> String; }   // the one text form, JSON, fields in a fixed order
+pub enum IdentityError { Missing, Version { found: u32 }, Malformed { why: String },
+    HandleNotId { handle: String, id: String }, Install(String), Path(String), Role(String), User(String) }
+pub fn parse(handle: &str, context: &BTreeMap<String, String>) -> Result<ClaimIdentity, IdentityError>;
+pub struct InstallId(String);                            // parse, as_str, Display: a DNS label (moved from server_home)
+pub struct ServerPath { /* install, volume id */ }       // of, parse, install, volume, Display `<install>/<id>.git`
+pub enum Role { Home, Plain }                            // as_str, parse
+pub struct ServerRepo { /* path, role */ }               // new(path, role), install, path, role
+pub enum LoginKind { Writer, Producer }                  // as_str
+pub struct LoginUser { pub volume: VolumeId, pub kind: LoginKind, pub generation: u32 } // first, parse, next, Display
+
+// agentfs_contracts::identity (new with S4)
+pub const SERVER_REMOTE: &str = "agentfs-server";       // moved from agentfs_csi::server_home
+
+// agentfs_contracts::volume
+pub enum VolumeHome { Node, Remote(RemoteName), Server(ServerRepo) }
+impl VolumeHome { pub fn remote(&self) -> Option<RemoteName>; }   // Server: SERVER_REMOTE
+
+// agentfs_csi::params
+pub struct VolumeParams { pub profile: String, pub identity: ClaimIdentity }   // was name and home
+impl VolumeParams {
+    pub fn from_create(request_name: &str, parameters: &HashMap<String, String>, install: Option<&InstallId>)
+        -> Result<Self, ParamError>;                    // the id is claim_id(request_name) for every class
+    pub fn from_context(handle: &str, context: &HashMap<String, String>) -> Result<Self, ParamError>; // was from_static
+    pub fn to_context(&self) -> HashMap<String, String>;  // `profile` and `identity`, nothing else
+}
+pub enum ParamError { /* as built, less the home keys' */ Identity(IdentityError) }
+
+// agentfs_csi::server_home
+pub struct Login { pub username: String, pub password: String }   // as built
+impl Login { pub fn generate(user: LoginUser) -> Result<Self, String>;   // 256 random bits, base64url
+             pub fn user(&self) -> Result<LoginUser, IdentityError>; }
+pub struct LoginHash(String);                            // `{SSHA}`; salt = SHA-256("agentfs login salt" ‖ password)[..8]
+impl LoginHash { pub fn of(login: &Login) -> Self; pub fn as_str(&self) -> &str; }
+pub fn htpasswd_line(user: &LoginUser, hash: &LoginHash) -> String;
+pub struct VolumeLogins { pub writer: Login, pub producer: Login }
+impl VolumeLogins {
+    pub fn generate(volume: VolumeId) -> Result<Self, String>;     // generation 1 of each kind
+    pub fn from_secret(data: &HashMap<String, String>) -> Option<Self>;  // username, password, producerUsername, producerPassword
+    pub fn to_secret(&self) -> HashMap<String, String>;
+    pub fn volume(&self) -> Result<VolumeId, IdentityError>;      // both users name one volume, each its own kind
+}
+pub struct EnsureRequest { pub install: String, pub path: String, pub role: String, pub volume: String,
+                           pub volume_id: String, pub logins: Vec<EnsureLogin> }   // camelCase, deny_unknown_fields
+pub struct EnsureLogin { pub user: String, pub hash: String }
+pub enum EnsureResult { Created, Exists, OtherVolume { held: String }, LoginMismatch { user: String },
+                        Unauthorized, Forbidden, BadRequest { why: String }, Failed { why: String } }
+                                                         // 201, 200, 409, 409, 401, 403, 400, 500; no login crosses the network
+pub struct RevokeRequest { pub install: String, pub path: String }
+pub enum RevokeResult { Revoked, Absent, Unauthorized, Forbidden, BadRequest { why: String }, Failed { why: String } }
+pub const REVOKE_PATH: &str = "/admin/v1/revoke";
+
+// agentfs_csi::server_admin
+impl Admin {
+    pub fn ensure(&self, authorization: Option<&str>, body: &[u8]) -> EnsureResult;   // writes agentfs.volume,
+                                                         // agentfs.volumeId, agentfs.role in the repository's config
+    pub fn revoke(&self, authorization: Option<&str>, body: &[u8]) -> RevokeResult;   // the logins' files; the repository kept
+}
+
+// agentfs_csi::controller
+#[tonic::async_trait]
+pub trait ServerOps: Send + Sync {
+    async fn ensure(&self, install: &Login, request: &EnsureRequest) -> Result<EnsureResult, Unreached>;
+    async fn revoke(&self, install: &Login, request: &RevokeRequest) -> Result<RevokeResult, Unreached>;
+    /// The Secret `agentfs-home-<pv>` created with `logins`; on AlreadyExists, read back and checked to name `volume`.
+    async fn secret(&self, pv: &str, volume: VolumeId, logins: &VolumeLogins) -> Result<VolumeLogins, Error>;
+    async fn init(&self, identity: &ClaimIdentity, writer: &Login) -> Result<VolumeId, Error>;
+}
+pub async fn create_on_server(ops: &dyn ServerOps, install: &Login, identity: &ClaimIdentity, pv: &str)
+    -> Result<(), Error>;
+```
+
+**Deleted:** `LoginKey`, `volume_login_input`, `install_login_input`, `verify_install`, the admin's key file
+(`ServerRoot::key`), `ServerRepository`, `EnsureResult::{Unborn, Born}`, `HOME_ID_MARK`, `home_volume_id`,
+`home_of_volume_id`, `holds_uuid`, `NAME_NEEDS_UUID`, `HomeParams`, the context keys `volume`, `volumeName`,
+`homeRemote`, `volumeId` and `install` (`homeRemote` stays a class parameter), and `hmac` from `agentfs-csi`.
+
+Contract points:
+
+- **One parser.** Every node call, the attach step and DeleteVolume read the claim through
+  `agentfs_contracts::identity::parse`; nothing else reads a context key but `profile`. The handle of every volume,
+  node-homed included, is `claim_id(request name)`; a node-homed volume's directory is `volumes/<id>` and its
+  `agentfs init` gets `--volume-id`.
+- **Logins** (§7). CreateVolume of a server-homed or server-mirrored claim: `VolumeLogins::generate`, then
+  `ServerOps::secret` (the Secret first; on AlreadyExists the stored logins are used, so a retry sends the same
+  hashes), then `ensure` with each login's `LoginHash`, then `init` with the writer. `LoginMismatch` (the server
+  holds another hash for the user) is `FAILED_PRECONDITION`. The install login is random too: `server-setup` makes
+  it once, stores its Secret, and gives the server its hash (`installs/<install>`).
+- **NodePublish** refuses (`FAILED_PRECONDITION`) a Secret whose `username` is not the writer of the claim's
+  volume id; it writes the writer login only. **DeleteVolume** sends `revoke` and keeps the repository.
+- **Admission.** The CEL rules read the identity by `matches` on its pinned JSON form (the one writer orders the
+  fields), never by parsing it; a test pins the form and checks the chart's patterns against it.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `claim_id_is_stable` (contracts): one request name, one id; another name, another id | make the id random |
+| `identity_round_trips_every_home` (contracts): node, remote, server, with and without a server mirror | drop `serverMirror` from `to_context` |
+| `the_identity_is_pinned` (contracts): the JSON of one record, byte for byte | reorder two fields |
+| `parse_refuses_what_is_not_the_claim` (contracts): no key, version 2, a handle that is not the id | skip the handle check |
+| `login_users_round_trip` (contracts): `<id>-writer.1`, `<id>-producer.7`; `.0`, another kind refused | accept generation 0 |
+| `every_handle_is_the_volume_id` (`agentfs-csi` grpc): a node-homed and a remote-backed create answer `claim_id(name)`; the node-homed volume's directory is `volumes/<id>` | answer the PV name as the handle |
+| `a_retried_create_keeps_its_id` (grpc): two CreateVolume calls of one name make one volume | derive the id from a random value |
+| `a_recreated_claim_gets_a_new_repository` (controller unit, fake `ServerOps`): two request names, two paths | name the path by the volume name |
+| `a_secret_that_exists_is_read_back` (controller unit): AlreadyExists, then `ensure` gets the stored logins' hashes | generate new logins on AlreadyExists |
+| `another_volumes_secret_is_refused` (grpc NodePublish) | skip the user's volume check |
+| `ensure_mismatch_is_refused` (server_admin unit): a login file holding another hash for the user | overwrite the line |
+| `revoke_keeps_the_repository` (server_admin unit) | remove the repository with its logins |
+| `a_login_hash_is_stable_per_password` (server_home unit) | a random salt |
+| `the_chart_reads_the_pinned_identity` (`tests/server_names.rs`): each CEL `matches` pattern against `to_context` of each home | change a pattern's home kind |
+
+CI scripts: the e2e scripts above find a volume by its id (`volumes/<id>`, `caches/<id>`), name repositories
+`<install>/<id>.git` and logins `<id>-writer.1`; a static PV in `ci/csi-sanity` and `deploy/csi/example` carries
+`profile` and `identity`. No alert rule changes.
+
+Run: `cargo clippy -p agentfs-contracts -p agentfs-csi -p agentfs-cli --all-targets -- -D warnings`;
+`cargo nextest run -p agentfs-contracts -p agentfs-csi -p agentfs-repo`; `cargo nextest run -p agentfs-cli --bin
+agentfs reference_tests plan_reads_only_env_vars`; `cargo nextest run -p agentfs-csi --bin agentfs-csi reference_tests`;
+`cargo nextest run -p agentfs-core --test config_reference`; `bash -n` and `shellcheck` on each changed script. Land:
+
+```sh
+P="crates/agentfs-contracts/src/identity.rs crates/agentfs-contracts/src/volume.rs \
+   crates/agentfs-csi/Cargo.toml crates/agentfs-csi/build.rs crates/agentfs-csi/src/attach.rs crates/agentfs-csi/src/controller.rs \
+   crates/agentfs-csi/src/node.rs crates/agentfs-csi/src/params.rs crates/agentfs-csi/src/server_home.rs \
+   crates/agentfs-csi/src/server_admin.rs crates/agentfs-csi/src/server_setup.rs crates/agentfs-csi/src/records.rs \
+   crates/agentfs-csi/src/layout.rs crates/agentfs-csi/src/launcher.rs crates/agentfs-csi/src/supervisor.rs \
+   crates/agentfs-csi/src/main.rs crates/agentfs-csi/src/kube.rs crates/agentfs-csi/tests/grpc.rs \
+   crates/agentfs-csi/tests/supervisor.rs crates/agentfs-csi/tests/server_names.rs crates/agentfs-csi/tests/cli.rs \
+   crates/agentfs-cli/src/launcher/mod.rs Cargo.lock charts/agentfs-csi/templates/home-admission.yaml \
+   charts/agentfs-csi/templates/provisioner-admission.yaml charts/agentfs-csi/templates/class-admission.yaml \
+   charts/agentfs-csi/templates/node.yaml charts/agentfs-csi/templates/controller.yaml charts/agentfs-csi/values.yaml \
+   charts/agentfs-csi/README.md deploy/csi ci/e2e-csi.sh ci/e2e-csi-home.sh \
+   ci/e2e-csi-move.sh ci/e2e-csi-forks.sh ci/e2e-csi-fork-of-fork.sh ci/e2e-csi-node-death.sh ci/e2e-chart-server.sh \
+   ci/csi-sanity.sh ci/csi-sanity ci/k8s-csi ci/hermes/k8s/csi ci/hermes/k8s/csi-driver ci/lib.sh docs/configuration.md"
+git add -A -- $P && git commit -m "feat(csi): one identity record and random logins per volume" -- $P \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+The chart's paths are named one by one: `templates/alerts.yaml` is S6's in this pair, so S4 never stages the
+whole chart.
+
+### S5: the chart's git server as a full remote
+
+Runs with S7, after S4. **Owns:** `crates/agentfs-contracts/src/remote.rs` (`ProposedUpdate::parse`) and
+`patches.rs` (`ProducerRights`); `crates/agentfs-replication/src/admit.rs` and
+`crates/agentfs-patches/src/admit.rs`, each with its unit tests in the file; `crates/agentfs-service/src/hooks.rs`,
+`src/lib.rs` and a test program `hooks` in its `tests/`; `crates/agentfs-cli/src/server_hook.rs`, `src/serve_git.rs`,
+`src/main.rs` and a test program `server_hook` in its `tests/`; `crates/agentfs-csi/src/{server_admin,server_home,server_setup,controller,params,node,
+main}.rs`, `tests/server_hook.rs` (deleted; replaced by `tests/server_git.rs`) and `tests/server_names.rs`;
+`examples/docker/git-server/` (`hooks/update` deleted); `charts/agentfs-csi/{values.yaml,README.md,
+templates/server.yaml,templates/storageclasses.yaml,templates/alerts.yaml}`; `deploy/alerts/` and its tests;
+`ci/e2e-chart-server.sh`, `ci/alerts-prometheusrule.sh`, `.github/workflows/image.yml` (the git-server image's
+build argument); `docs/configuration.md`, `docs/telemetry.md`.
+
+```rust
+// agentfs_contracts::remote (committed)
+pub struct ProposedUpdate { pub name: String, pub old: Option<CommitId>, pub new: Option<CommitId> }
+impl ProposedUpdate { pub fn parse(line: &str) -> Option<Self>; }
+// agentfs_contracts::patches (committed)
+pub struct ProducerRights { pub offer: bool, pub barrier: bool }
+
+// agentfs_replication::admit (committed)
+pub trait PushedObjects {
+    fn read_line(&mut self, at: CommitId) -> Result<(LineValue, LineCommit), LineReadError>;
+    fn reaches(&mut self, tip: CommitId, of: CommitId) -> Result<bool, LocalFailure>;
+}
+pub enum Refusal { Deletion { name }, Outside { name }, NotForward { name }, CollisionMoved { name },
+    TipWithoutLine { name }, TipOffLine { name }, LineNotNext { name }, OtherVolume { name, found: VolumeId },
+    NotALine { name, message }, Local(LocalFailure) }          // Display: the line git relays
+pub fn home(volume: &VolumeIdentity, updates: &[ProposedUpdate], objects: &mut dyn PushedObjects) -> Result<(), Refusal>;
+pub fn plain(volume: &VolumeIdentity, updates: &[ProposedUpdate], objects: &mut dyn PushedObjects) -> Result<(), Refusal>;
+
+// agentfs_patches::admit (committed)
+pub trait PatchReader { fn read_patch(&mut self, number: PatchNumber, tip: CommitId) -> Result<InboxPatch, String>; }
+pub enum InboxRefusal { Deletion { name }, NotInbox { name }, Landed { number }, Unreadable { number, why },
+    Unfit { number, unfit: Unfit }, NoOffer { number }, NoBarrier { number } }   // Display
+pub fn inbox(prefix: &Prefix, updates: &[ProposedUpdate], rights: ProducerRights, row: &PatchesRow,
+             reader: &mut dyn PatchReader) -> Result<(), InboxRefusal>;
+
+// agentfs_service (committed; re-exported from the private module `hooks`)
+pub struct HookRefusal(pub String);
+pub fn server_pre_receive(git_dir: &Path, user: Option<&str>, input: &str) -> Result<(), HookRefusal>;
+pub fn inbox_pre_receive(state: &Path, rights: ProducerRights, input: &str) -> Result<(), HookRefusal>;
+
+// agentfs-cli (committed): `agentfs server-hook pre-receive`, server_hook::pre_receive(git_dir) -> Result<ExitCode>
+
+// agentfs_csi::server_admin
+pub enum AdminError { /* as built */ RotationPending { why: String }, NotResolvable { name: String } }
+pub struct Rotated { pub user: LoginUser, pub removed: Vec<LoginUser> }
+impl Admin {
+    pub fn rotate_begin(&self, path: &ServerPath, kind: LoginKind) -> Result<Login, AdminError>;
+    pub fn rotate_finish(&self, path: &ServerPath, kind: LoginKind) -> Result<Rotated, AdminError>;
+    pub fn resolve(&self, path: &ServerPath, name: &str) -> Result<CommitId, AdminError>;
+}
+impl ServerRoot { pub fn clear_stale_locks(&self) -> Result<Vec<PathBuf>, AdminError>; }
+// agentfs_csi::params: the class parameter `serverMirror: "true"` (a server-mirrored claim, `ClaimIdentity::server_mirror`)
+```
+
+Contract points:
+
+- **The hook** (`server_pre_receive`): no user, a user that does not parse, or one of another volume than the
+  repository's `agentfs.volumeId` is refused before any update is read; a writer's push goes to `admit::home` or
+  `admit::plain` by `agentfs.role`; a producer's to `admit::inbox` with `ProducerRights { offer: true, barrier:
+  false }`, the verdicts read from `rows/patches` at the home's `line` tips (a plain repository's own prefix).
+  Objects are read with `git cat-file` in quarantine (E1). `homes.gitconfig` points `core.hooksPath` at a
+  directory whose one `pre-receive` runs `agentfs server-hook pre-receive`; the git-server image copies the
+  `agentfs` binary from the agentfs image named by its build argument `AGENTFS_IMAGE` and fails its build when
+  `agentfs --version` fails. `serve-git`'s hook calls `inbox_pre_receive`: one judge, two adapters.
+- **Admit by role** (§7): `home` takes each changed tip only in a push that moves `line` to a value whose
+  `previous` is the old `line` and whose tips name that value; collisions created only; `fenced/<hold>/*`,
+  `diverged/*` and `refs/heads/*` created or moved forward. `plain` takes the prefix's refs and `refs/heads/*`,
+  created or moved forward. Neither deletes.
+- **Acceptance** (F13, F14): two nginx locations per repository: `/git/<install>/<id>.git` with the writers'
+  login file `<id>.writer`, no body bound, no `receive.maxInputSize`; `/inbox/<install>/<id>.git` with the
+  producers' file `<id>.producer`, `client_max_body_size` and `receive.maxInputSize` from the chart's
+  `server.producerMaxBytes`. `receive.fsckObjects` with `receive.fsck.<id>=ignore` for every message id of git
+  but `hasDotgit`, from `examples/docker/git-server/fsck.gitconfig`, whose first line names the git release it
+  was taken from (`ci/git-release`).
+- **Start** (F15, Q1): `server-setup`, the init container, removes every `*.lock` under each repository's
+  `refs/` and its `packed-refs.lock` before the server container starts, printing each.
+- **Rotation, two steps** (§7): `agentfs-csi server-admin rotate begin --repository <install>/<id>.git --kind K`
+  adds generation n+1's line to the login file and prints the new login's credentials file once; the operator
+  puts it in the Secret and restarts the pod. `rotate finish` answers `RotationPending` (exit 75) until `line`
+  is released or its last move's committer in the reflog (F16, `core.logAllRefUpdates=always`) is the new
+  generation and no `fenced/*` is left, then removes the older lines. It waits on nothing: the operator runs it
+  again. `server-admin resolve --repository .. --ref ..` deletes one `fenced/*` or `diverged/*` ref of the
+  volume's prefix, printing its value; any other ref is `NotResolvable`.
+- **Server mirror.** A class with `serverMirror: "true"` makes a plain repository beside the claim's home (any
+  home but the server), with its own logins; NodePublish's per-volume settings file names it as the remote
+  `agentfs-server`, a mirror with no published branch.
+- **Disk.** `AgentfsGitServerDiskLow`: `kubelet_volume_stats_available_bytes /
+  kubelet_volume_stats_capacity_bytes < 0.1` for 10 minutes on the server's claim (its PVC label), naming the
+  runbook `home-server.md`.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `a_tip_without_line_is_refused` (replication, fakes) | admit a tip in a push that does not move `line` |
+| `line_moves_only_to_its_next` (replication): a `line` whose `previous` is not the old value | skip the `previous` check |
+| `nothing_is_deleted` (replication, both roles) | allow a deletion under `fenced/` |
+| `a_collision_is_created_once` (replication) | admit a collision moved forward |
+| `plain_takes_only_forward` (replication) | admit a non-fast-forward of the root |
+| `inbox_refusals_are_serve_gits` (patches): every refusal of `serve-git`'s former judge | drop the barrier right's check |
+| `no_user_is_refused`, `another_volumes_user_is_refused` (the service's test program `hooks`, real git) | read the volume from the user, not the repository |
+| `a_producer_writes_only_the_inbox` (service): a producer's `line` push refused; its patch admitted | judge a producer by the role |
+| `the_hook_is_the_binary` (the CLI's test program `server_hook`): a bare repository with the server's config refuses a writer's tip without `line` through the real `agentfs` | exit 0 on a refusal |
+| `tree_history_names_land` (`agentfs-csi` `tests/server_git.rs`, F14): a `lines/` leaf of a `.gitattributes` and a directory `.gitattributes` land; `.git` refused | ignore `hasDotgit` too |
+| `the_fsck_list_is_this_gits` (`server_git.rs`): the list's release is `ci/git-release` and `git --version` | edit the list's first line |
+| `stale_locks_cleared_at_start` (server_admin unit, F15) | skip `packed-refs.lock` |
+| `rotation_finishes_only_on_the_new_generation` (server_admin unit, real git, F16): pending while `line` was last moved by generation 1 and while a `fenced/*` remains; done after a release by generation 2 | finish at once |
+| `resolve_takes_only_saves` (server_admin unit) | delete any ref named |
+| `a_server_mirror_is_a_plain_follower` (controller unit) | make the mirror's repository a home |
+| `AgentfsGitServerDiskLow` promtool test | drop the claim label match |
+| `ci/e2e-chart-server.sh`: many under-limit blobs in one stage land; a producer's patch lands with the next stage; a planted ref lock is gone after a server restart; a rotation's finish waits for the pod's restart | (the script's own assertions) |
+
+Run: `cargo clippy -p agentfs-contracts -p agentfs-replication -p agentfs-patches -p agentfs-service -p agentfs-cli
+-p agentfs-csi --all-targets -- -D warnings`; `cargo nextest run -p agentfs-contracts -p agentfs-replication
+-p agentfs-patches -p agentfs-service -p agentfs-csi -p agentfs-repo`; `cargo nextest run -p agentfs-cli --bin agentfs
+fork_cmd:: reference_tests plan_reads_only_env_vars` and the CLI's new test program `server_hook`; the reference tests of `docs/configuration.md`; promtool for `deploy/alerts`; `bash -n` and `shellcheck` on the
+changed scripts. Land:
+
+```sh
+P="crates/agentfs-contracts/src/remote.rs crates/agentfs-contracts/src/patches.rs crates/agentfs-replication/src/admit.rs \
+   crates/agentfs-patches/src/admit.rs crates/agentfs-service/src/hooks.rs crates/agentfs-service/src/lib.rs \
+   crates/agentfs-service/tests crates/agentfs-cli/src/server_hook.rs crates/agentfs-cli/src/serve_git.rs \
+   crates/agentfs-cli/src/main.rs crates/agentfs-cli/tests crates/agentfs-csi/src crates/agentfs-csi/tests examples/docker/git-server \
+   charts/agentfs-csi deploy/alerts ci/e2e-chart-server.sh ci/alerts-prometheusrule.sh .github/workflows/image.yml \
+   docs/configuration.md docs/telemetry.md"
+git add -A -- $P && git commit -m "feat(server): the chart's git server as a full remote" -- $P \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S6: one transport for tree remotes
+
+Runs with S4. **Owns:** `crates/agentfs-transport` but `Cargo.toml`'s dependencies (`rustix` is committed; its
+features table is S6's); `crates/agentfs-contracts/src/replication.rs` and `remote.rs`'s `LineObjects`;
+`crates/agentfs-replication/src/{lib,mirror}.rs`, `mirror/tests.rs`, `lease/tests.rs` (fakes);
+`crates/agentfs-test-home/src/{lib,ssh,tls}.rs`; `crates/agentfs-service/{Cargo.toml,src/mirrors.rs,
+src/patches.rs,src/home_host.rs,src/home.rs,tests}`; `crates/agentfs-engine/src/operator_settings.rs`;
+`crates/agentfs-cli/Cargo.toml` (features only); `Dockerfile` (`openssh-client`); `docs/architecture.md`,
+`AGENTS.md`'s transport row, `docs/library/agentfs-transport.md`; `docs/telemetry.md`, `deploy/alerts/` and
+`charts/agentfs-csi/templates/alerts.yaml` where a mirror's failure label value changes.
+
+```rust
+// agentfs_contracts::remote
+pub trait LineObjects { /* as built */ fn owner(&mut self, commit: CommitId) -> Result<TipOwner, LocalFailure>; }
+                                                         // its Agentfs-Volume-Id trailer; the commit fetched first
+// agentfs_contracts::replication: the old port deleted
+//   deleted: trait Remote (push, owner_of), RefPush, Rule, Applied, PushReport, RemoteError
+//   kept: TipOwner (the lay-out's snapshot), PushFailureKind (the recording engine's, until M9)
+pub enum Outcome { /* as built */ Failed { label: AlarmLabel, message: String, retry_in: Duration } } // was kind
+
+// agentfs_replication
+impl<R: Remote + LineObjects> Mirror<R> { /* new, wait, offer, finish, settle, stop_may_end, last, seen, remote: as built */ }
+
+// agentfs_transport::program
+pub enum BindError { /* as built */ NoSsh, SshFiles { remote: String, why: String } }  // Protocol: git:// and others only
+pub fn check(spec: &RemoteSpec) -> Result<(), BindError>;   // was git_remote::check; the engine's settings call it
+pub struct FetchedInbox { pub updated: Vec<(PatchNumber, CommitId)> }   // moved from git_remote
+impl GitProgram {
+    pub fn bind(spec: &RemoteSpec, kept: &Path, state: &Path, stop: Arc<PushStop>) -> Result<Self, BindError>; // + ssh
+    pub fn fetch_inbox(&mut self, inbox: &Path, prefix: &Prefix, timeout: Duration) -> Result<FetchedInbox, RemoteFailure>;
+}
+// agentfs_transport::stop
+pub enum ChildError { Cancelled, Io(std::io::Error) }
+impl PushStop {
+    /// `command` run in its own process group to its exit, reported by a waiting thread. Refused once cancelled;
+    /// a cancel kills a running child's group unless `local` (a path remote's push runs to its end).
+    pub fn run(&self, command: std::process::Command, local: bool) -> Result<std::process::Output, ChildError>;
+}
+// agentfs_test_home (committed): SshClient { new, key_file, passphrase_file, public }, TestHome::ssh, SshHome
+//   { stalling, url, known_hosts_line, offered }; TestHome::https, HttpsHome { url, ca_file, logins_seen }
+```
+
+**Deleted:** `git_remote.rs`, `git_remote/fetch.rs`, `git_remote/tests.rs` (`GitRemote`, `StaleLocks`,
+`clear_stale_locks`, `LockNotRemoved`), the service's `https` and `ssh` features and the CLI's forwarding of them,
+every use of `remote_auth`, `ssh_transport` and `claim` outside `agentfs-core`.
+
+Contract points:
+
+- **SSH** (§6) through `GIT_SSH_COMMAND`: `ssh -F /dev/null -o UserKnownHostsFile=<agentfsKnownHosts>
+  -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o IdentityFile=<agentfsSshKey>
+  -o IdentityAgent=<agentfsSshAgent or none> -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no
+  -o UpdateHostKeys=no -o ConnectTimeout=<s> -o ServerAliveInterval=<s> -o ServerAliveCountMax=<n>`, `HOME` an empty
+  directory of the kept repository; a passphrase through `SSH_ASKPASS` (a wrapper that prints the file) with
+  `SSH_ASKPASS_REQUIRE=force`; host certificates by the known_hosts file's own `@cert-authority` lines.
+  `protocol.allow` gains `ssh`. `connection::check` keeps its rules.
+- **Children** (§6): every git child goes through `PushStop::run`. A push not started when the stop cancels is
+  `RemoteFailure::Cancelled`; a started network call is killed with its group (no `git-remote-https` or `ssh` is
+  left); a path push runs to its end, so no ref lock is left. A stale lock found is `AlarmLabel::RefLocked`.
+- **Mirrors on the new port.** An attempt lists the prefix and the published branch; for each carried ref: absent,
+  created (a collision) or forwarded; equal, nothing; a value its history `reaches`, forwarded; else fetched at
+  depth 1 and `owner`: another volume's is `HeldBy`, its own a divergence saved under `diverged/`, create or forward
+  (F12). The push is not atomic; each ref's result is read by listing again, never from git's text. The tree side
+  binds `GitProgram` with `kept` at `<state>/replication/<remote>.git` (node-homed) or `CacheDir::kept` (a cache).
+- **The patch fetch** of the queue at mount goes through `GitProgram::fetch_inbox`, so an `https` home's
+  `agentfsCAInfo` is read (today libgit2 refuses a private CA: `PatchFetchFailed: ... the SSL certificate is
+  invalid`).
+
+| Test | Mutation that turns it red |
+|---|---|
+| `ssh_host_key_checked_before_authentication` (transport, `SshHome`): a known_hosts naming another key is `UntrustedHost` and the server saw no key offered | `StrictHostKeyChecking=accept-new` |
+| `ssh_reads_no_home_ssh` (transport): a `~/.ssh/config` whose `ProxyCommand` fails is never read | drop `-F /dev/null` and the empty `HOME` |
+| `ssh_key_with_a_passphrase` (transport) | drop `SSH_ASKPASS_REQUIRE` |
+| `a_stall_ends_the_call` (transport, `SshHome::stalling`) within the stall limit | drop `ServerAliveInterval` and `ConnectTimeout` |
+| `a_push_not_started_is_cancelled` (transport) | spawn after a cancel |
+| `a_path_push_runs_to_its_end_on_a_stop` (transport, `TestHome` paused in `pre-receive`): landed, no `.lock` left | kill local children too |
+| `a_network_push_is_killed_with_its_group` (transport, `HttpHome` paused): no child of the call left | kill only the direct child |
+| `a_mirror_reads_its_result_by_listing` (replication, fakes) | take a ref as landed from the push's report |
+| `a_foreign_prefix_is_held_by` (replication, fakes) | judge a fetched tip's owner as ours |
+| the replication mirror tests and the service's `tests/mirrors.rs`, ported to the new port with their mutations | each test's own |
+| `a_mirror_over_ssh_lands` (service, `SshHome`) | drop `ssh` from `protocol.allow` |
+| `a_patch_fetch_from_an_https_home_reads_its_ca` (service `tests/patches.rs`, `HttpsHome`): with `agentfsCAInfo` fetched, without it `PatchFetchFailed` | pass `sslCAInfo` only on pushes |
+| image build: `ssh -V` in the runtime stage | drop `openssh-client` |
+
+Run: `cargo clippy -p agentfs-contracts -p agentfs-replication -p agentfs-transport -p agentfs-test-home
+-p agentfs-engine -p agentfs-service -p agentfs-cli --all-targets -- -D warnings`; `cargo nextest run
+-p agentfs-contracts -p agentfs-replication -p agentfs-transport -p agentfs-test-home -p agentfs-service -p agentfs-repo`;
+`cargo nextest run -p agentfs-engine --lib operator_settings` (the remote settings' check);
+`ci/check-deps.sh`. Land:
+
+```sh
+P="crates/agentfs-transport crates/agentfs-contracts/src/replication.rs crates/agentfs-contracts/src/remote.rs \
+   crates/agentfs-replication/src/lib.rs crates/agentfs-replication/src/mirror.rs crates/agentfs-replication/src/mirror \
+   crates/agentfs-replication/src/lease crates/agentfs-test-home/src crates/agentfs-service/Cargo.toml \
+   crates/agentfs-service/src/mirrors.rs crates/agentfs-service/src/patches.rs crates/agentfs-service/src/home_host.rs \
+   crates/agentfs-service/src/home.rs crates/agentfs-service/tests crates/agentfs-engine/src/operator_settings.rs \
+   crates/agentfs-cli/Cargo.toml Dockerfile docs/architecture.md AGENTS.md docs/library/agentfs-transport.md \
+   docs/telemetry.md deploy/alerts charts/agentfs-csi/templates/alerts.yaml"
+git add -A -- $P && git commit -m "feat(transport): one git program for every tree remote" -- $P \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S7: the recording engine keeps its own transport
+
+Runs with S5, after S6. Q3 "A": the libgit2 and russh code moves into `agentfs-core`, unchanged in behaviour,
+until M9 deletes it. **Owns:** `crates/agentfs-core`, `crates/agentfs-transport` (its `Cargo.toml` included),
+`Cargo.lock`, `ci/check-deps.sh`, `docs/architecture.md`, `AGENTS.md`'s transport and core rows,
+`docs/library/agentfs-transport.md`, `docs/development.md`'s build settings.
+
+| From `agentfs_transport` | To `agentfs_core::remote` (a module of its own, `remote.rs` and `remote/`) |
+|---|---|
+| `remote_auth` (`AuthState`, `RemoteAuth`, `SshRemote`, `SshScope`) | `remote::auth` |
+| `claim` (`Claim`, `claim`) | `remote::claim` |
+| `ssh_transport` (`register`, `run_command`; its tests) | `remote::ssh`, behind core's `ssh` feature; its tests serve over `agentfs_test_home::ssh` |
+| `ssh_transport::test_server` | deleted: core's tests use `agentfs_test_home::ssh`, and its git2 `Fixture` moves to core's tests |
+| `failure::classify` | `remote::failure::classify` |
+| `proxy::git_options` | `remote::proxy::git_options` |
+| `stop::PushStop::enter(local) -> Result<(), git2::Error>` | `remote::stop::enter(stop: &PushStop, local: bool) -> Result<(), git2::Error>` |
+| `init` (libgit2 and the SSH transport, once) | `remote::init` |
+
+Stays in `agentfs-transport`, with no `git2`, `russh` or `tokio`: `program`, `connection`, `credentials`,
+`known_hosts`, `remote_url`, `watched`, `failure::{redact_url, scrub_userinfo}`, `proxy::{parse, for_remote,
+redact, git_uses_proxy, Refused, DEFAULT_PORT}`, `stop::{PushStop, PushPhase, LOCAL_UPDATE_CAP, ChildError}` with
+`PushStop::enter(&self, local: bool) -> Result<(), Cancelled>`. Its `https`, `ssh` and `test-util` features go; core's
+`https` and `ssh` features name `git2/https` and core's own `russh` and `tokio`.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `ci/check-deps.sh`: `cargo tree -p agentfs-transport -e normal` holds no `git2`, `libgit2-sys`, `russh` or `tokio`; the binary's checks as before | add `git2` back to the transport |
+| every moved test, in core, green with its old mutation | each test's own |
+| `cargo nextest run -p agentfs-core --features ssh` over `agentfs_test_home::ssh` | the test server's host key check skipped |
+
+Run: `cargo clippy -p agentfs-transport -p agentfs-core --all-targets -- -D warnings` (and `--features ssh` on core
+where the container builds it); `cargo nextest run -p agentfs-transport -p agentfs-core -p agentfs-repo`;
+`ci/check-deps.sh`. Land:
+
+```sh
+P="crates/agentfs-core crates/agentfs-transport Cargo.lock ci/check-deps.sh docs/architecture.md AGENTS.md \
+   docs/library/agentfs-transport.md docs/development.md"
+git add -A -- $P && git commit -m "refactor(core): the recording engine keeps its libgit2 transport" -- $P \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S8: the cache kept across moves
+
+Runs with S10, after S5 and S7. **Owns:** `crates/agentfs-contracts/src/phase.rs` and `phase/tests.rs`;
+`crates/agentfs-volume`; `crates/agentfs-engine/src/cache.rs` and its tests; `crates/agentfs-service/src/home_host.rs`,
+`src/lib.rs`, `tests/home_host.rs`; `crates/agentfs-cli/src/evict_cmd.rs`, `src/main.rs`; `crates/agentfs-csi/src/
+{evict,kube,main,node,supervisor}.rs`, `tests/supervisor.rs`; `charts/agentfs-csi/templates/rbac.yaml`,
+`deploy/csi/rbac.yaml`; `ci/e2e-csi-home.sh`, `ci/e2e-csi-move.sh`, `ci/e2e-csi-node-death.sh`, `ci/e2e-csi.sh`;
+`docs/configuration.md`.
+
+```rust
+// agentfs_contracts::phase
+pub enum Phase { LayingOut { pod: Label, line: Option<LineValue>, pending: Option<LineValue>,
+                             kept: Option<LineValue> },  // the settled line of the kept cache; serde default none
+                 /* the others as built */ }
+// agentfs_volume::phase
+pub enum Effect { /* as built */ Keep }                 // the host ends, the cache kept, its record Settled
+
+// agentfs_service (re-exported from home_host)
+pub enum Evicted { Removed, Absent, NotSettled(Box<Phase>) }
+pub fn evict(cache: &CacheDir, lock: CacheLock) -> Result<Evicted, ServiceError>;   // steps `Evict`, Writer::Evict
+
+// agentfs-cli (committed): `agentfs evict --cache ROOT --volume-id UUID`, evict_cmd::evict(cache, volume)
+// agentfs_csi::evict (committed): gone(cached, live) -> BTreeSet<VolumeId>; EvictWatch { new, run }
+// agentfs_csi::kube
+impl Kube { pub async fn list(&self, path: &str) -> Result<(Vec<Value>, String), KubeError>;   // items, resourceVersion
+            pub async fn watch(&self, path: &str, from: &str)
+                -> Result<impl Stream<Item = Result<WatchEvent, KubeError>>, KubeError>; }
+pub enum WatchEvent { Added(Value), Modified(Value), Deleted(Value), Gone }   // Gone: 410, list again
+```
+
+Contract points: `settle` becomes `Settled { line }` with `Effect::Keep` (the domains dropped, the worker stopped and
+joined, `ended`, nothing removed), so §5's "Until the kept cache (S8) exists" line goes. `Settled` + `Published`
+lays out with `kept: Some(line)`; once the take lands, a take whose `previous` is `kept` emits `Reopen` (the state
+area staged as it is, `fetch.git` never made), any other `LayOut` over the kept `state/history.git`, so a fetch
+brings only the difference (D3). `Settled` + `Evict` is `Removing` + `Remove`, the record last. The plugin answers
+NodeUnpublish of a settled cache OK with no host, as built; it starts no host for a settled record at its start.
+The eviction watch lists this driver's PersistentVolumes, then watches from the list's `resourceVersion`, and runs
+`agentfs evict` for each cache `gone`; a 410 lists again. RBAC: the node plugin's ClusterRole gains `list` and
+`watch` on `persistentvolumes`.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `settled_keeps_the_cache` (volume): `Settled` emits `Keep`; `Evict` emits `Remove` | emit `Remove` at settle |
+| `a_kept_cache_reopens_its_line` (volume) | emit `LayOut` when the take's previous is `kept` |
+| `a_moved_line_lays_out_over_the_kept_history` (volume) | emit `Reopen` when the line moved |
+| `every_pair_is_decided` (volume), extended to `Keep` and `kept` | a catch-all arm |
+| `the_record_is_pinned` (contracts), with `kept` | (pinned form) |
+| `the_same_line_reopens` (service `home_host`): serve, unpublish, settled with `state/` kept; publish again on the same root serves with no lay-out | lay out anew |
+| `a_return_fetches_only_the_difference` (service, `HttpHome`): after another root served two stages, the fetch downloads only their objects | remove `state/` at settle |
+| `evict_removes_only_a_settled_cache` (service) | evict a `Serving` record |
+| `gone_is_what_no_volume_names` (csi unit) | evict every cache |
+| `ci/e2e-csi-move.sh`: a claim deleted, its caches gone from both nodes; `ci/e2e-csi-home.sh` reads a settled cache kept after a move | (the scripts' assertions) |
+
+Run: `cargo clippy -p agentfs-contracts -p agentfs-volume -p agentfs-engine -p agentfs-service -p agentfs-cli
+-p agentfs-csi --all-targets -- -D warnings`; `cargo nextest run -p agentfs-contracts -p agentfs-volume -p agentfs-engine
+-p agentfs-service -p agentfs-csi -p agentfs-repo --features agentfs-engine/failpoints`; the reference tests of
+`docs/configuration.md`; `bash -n` and `shellcheck` on the changed scripts; helm lint is CI's. Land:
+
+```sh
+P="crates/agentfs-contracts/src/phase.rs crates/agentfs-contracts/src/phase crates/agentfs-volume \
+   crates/agentfs-engine/src/cache.rs crates/agentfs-engine/src/cache crates/agentfs-service/src/home_host.rs \
+   crates/agentfs-service/src/lib.rs crates/agentfs-service/tests/home_host.rs crates/agentfs-cli/src/evict_cmd.rs \
+   crates/agentfs-cli/src/main.rs crates/agentfs-csi/src/evict.rs crates/agentfs-csi/src/kube.rs crates/agentfs-csi/src/main.rs \
+   crates/agentfs-csi/src/node.rs crates/agentfs-csi/src/supervisor.rs crates/agentfs-csi/tests/supervisor.rs \
+   charts/agentfs-csi/templates/rbac.yaml deploy/csi/rbac.yaml ci/e2e-csi-home.sh ci/e2e-csi-move.sh \
+   ci/e2e-csi-node-death.sh ci/e2e-csi.sh docs/configuration.md"
+git add -A -- $P && git commit -m "feat(csi): keep a settled cache until its volume is deleted" -- $P \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S10: the home traces replayed on the service
+
+Runs with S8, after S5 and S7. **Owns:** `crates/agentfs-model` (`src/home.rs`, `tests/home.rs`,
+`planted/corpus.toml`); `crates/agentfs-conformance` (`src/home.rs`, `tests/home.rs`).
+
+```rust
+// agentfs_model::home
+pub fn run(seed: u64, record: &mut dyn FnMut(&Action, &HomeWorld)) -> Result<(), check::Violation>;
+                                                         // the random run of tests/home.rs, moved here, each step recorded
+pub const REGRESSION: &[u64];                            // moved from tests/home.rs
+impl HomeWorld { pub fn line(&self) -> Option<(&'static str, Option<String>)>; }   // the line's kind and hold
+// agentfs_conformance::home (committed)
+pub enum Scope { Replayed, Outside(&'static str) }
+pub fn scope(action: &Action) -> Scope;                  // PowerCut is Outside("power-loss job")
+pub struct Disagreement { pub step: usize, pub action: Action, pub detail: String }
+pub struct HomeReplay;                                   // new(nodes), step(action), agrees(world)
+pub struct Replayed { pub steps: usize, pub ended_at: Option<usize> }
+pub fn replay_seed(seed: u64) -> Result<Replayed, Disagreement>;
+```
+
+Contract points: each node is a cache root with its own `HomeHost`, driven by a loop that does its `HostWork` as
+the service's test loop does; Publish mints its grant from the replay's one `PublishCap`; Attempt holds the next
+push in `TestHome::pause_in_pre_receive` and Apply releases it; Lose is `kill_client_keep_server`; PluginRestart
+and Crash abandon the host and open it again on the same root; Die abandons it and marks the node dead; ForcedDetach
+lets another node publish; HomeDown and HomeUp move the home's directory away and back; MirrorAttempt feeds the
+host's followers (two more `TestHome`s); ProducerPush pushes an `inbox/<n>` with `git`; OperatorWrite moves a tip
+with `TestHome::operator_write`. `agrees` compares the home's ref names, the line's kind and hold, and each node's
+phase name, a real `Settled` or no record both matching the model's settled or absent. **The planted corpus:**
+`bytes_point_after`'s `find` is re-anchored on `world/points.rs` as it is since 4404c6a (the `out_of_scope`
+trace call is gone):
+
+```text
+            } else {
+                let due = self.groups.bytes_due(o.tree, g, bytes.len());
+                self.point_if(due);
+            }
+        }
+        if self.groups.write(id, at, bytes)
+```
+
+with its `replace` unchanged in meaning (the byte trigger read after the write).
+
+| Test | Mutation that turns it red |
+|---|---|
+| `home_regression_seeds_replay` (conformance `tests/home.rs`): every seed of `REGRESSION` replays with no disagreement and at least one serving step each | in `agentfs-service`, treat a send's `JudgeNext` as landed; or answer `Unpublish` OK at `Serving`; or send a stage without `line` (each once, then restored) |
+| `the_scenarios_replay` (conformance): `tests/home.rs`'s six scenarios as traces | as above |
+| `power_cut_is_outside_and_counted` (conformance unit) | answer `Replayed` for a power cut |
+| the model's `tests/home.rs`, on `home::run` | the model's mutants, as built |
+| `planted/run.py --anchors-only` reports no stale anchor, and `--only bytes_point_after` turns red | the old anchor |
+
+Run: `cargo clippy -p agentfs-model -p agentfs-conformance --all-targets -- -D warnings`; `cargo nextest run
+-p agentfs-model -p agentfs-conformance` (the regression tier only); `python3 crates/agentfs-model/planted/run.py
+--anchors-only --work <scratch>` and `--only bytes_point_after` (the `model-runs` skill). Land:
+
+```sh
+P="crates/agentfs-model crates/agentfs-conformance"
+git add -A -- $P && git commit -m "test(conformance): the home traces replayed on the service" -- $P \
+ && git push origin HEAD:claude/bold-hopper-72ixu2
+```
+
+### S11: acceptance, Hermes on a server-homed claim
+
+Runs alone, last. **Owns:** `ci/e2e-hermes-kind.sh` (a mode `csi-home`), `ci/hermes/k8s/csi-home/`,
+`ci/kind-cluster.sh` (two workers for this mode), `.github/workflows/hermes.yml` (a matrix row and its path
+filters), the runbooks' steps the job runs (`docs/runbooks/home-*.md`), `Cargo.lock`, `docs/architecture.md`,
+`docs/configuration.md` and this page's S11 row. No product code: a failure it finds is an erratum against the
+slice that owns the code.
+
+Done: upstream Hermes on a class with `homeRemote: agentfs-server`, the chart's server enabled, a scripted chat
+loop writing its SQLite session store the whole time (the live writer), survives in order:
+
+1. **A drain** of its node: NodeUnpublish answers `ABORTED` until the release lands (R1); the pod starts on the
+   other worker; its database is its group's last point and passes `integrity_check`; every turn Hermes answered
+   before the drain is in it.
+2. **A plugin restart** on the serving node (the node plugin's pod deleted): Hermes keeps writing; the line stays
+   held by its pod; the new plugin sends no `Publish` and no `Unpublish`; a new turn is recorded.
+3. **A forced detach**: the serving worker stopped (`docker stop`), tainted `node.kubernetes.io/out-of-service`
+   (F9); the pod starts on the other worker, which takes the line (`fenced/<old pod>/line` saved); Hermes serves
+   its last recorded state; the worker started again, its cache fences, saves its tail under `fenced/` and is
+   removed; `AgentfsHomeFencedSaves` would fire (its counter read from the host's metrics).
+
+| Check | Mutation that turns it red (run once on a branch, not kept) |
+|---|---|
+| the job, three steps above | `phase::step` answering `Unpublish` OK at `Serving`; the plugin sending `Unpublish` at its shutdown |
+
+Run: `bash -n` and `shellcheck` on the script; `cargo nextest run -p agentfs-repo` (workflow pins and path
+filters); the job itself runs only on CI (`hermes.yml`). Land:
+
+```sh
+P="ci/e2e-hermes-kind.sh ci/hermes/k8s/csi-home ci/kind-cluster.sh .github/workflows/hermes.yml docs/runbooks \
+   Cargo.lock docs/architecture.md docs/configuration.md docs/target-architecture/future/remote-backed-rework.md"
+git add -A -- $P && git commit -m "test(ci): Hermes on a server-homed claim with a live writer" -- $P \
  && git push origin HEAD:claude/bold-hopper-72ixu2
 ```
 

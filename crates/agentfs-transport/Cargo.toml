@@ -16,6 +16,9 @@ agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 # The process's one libgit2 setup, which `init` runs, and the server
 # timeouts the SSH transport applies.
 agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
+# The git program's children (program.rs): each in its own process group,
+# killed with its group when the stop ends a network push.
+rustix = { version = "1.1.5", features = ["process"] }
 # known_hosts key blobs and hashed host names, credential files, and
 # OpenSSH private key headers.
 base64 = "0.23.1"

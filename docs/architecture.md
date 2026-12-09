@@ -97,6 +97,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `clients.rs` | The Clients domain's contract: client ids, grants, bindings, errors, events and the `Clients` trait |
 | `forms.rs` | A tracked file's form, Rules' answer for its name (`Form`: when it is recorded, `When`, and how history keeps it, `Keep`), and where a name's bytes are served between steps (`Serving`), the views' only answer |
 | `host.rs` | The view host's control messages, one JSON object per line on `agentfs host`'s standard input and back: the hello, requests (open, close, reconcile, fork create, fork end), replies and refusal kinds |
+| `identity.rs` | A claim's identity record, the volume context's one key `identity` and its one parser (`parse`, `ClaimIdentity`); a claim's volume id (`claim_id`, UUIDv5 of its request name), the CSI handle of every volume; the names the chart's git server gives a volume: its repository (`ServerRepo`, `<install>/<id>.git`, one `Role`) and its logins (`LoginUser`, `<id>-<kind>.<generation>`) |
 | `meta.rs` | An entry's metadata as history records it: its kind (file, link, directory), permission bits (`Perm`, four octal digits, else `NotAPerm`) and owner (`Meta`, compared whole), and what a create or chmod gives (`Attrs`) |
 | `name.rs` | Validated names and labels (volume, pod field, writer, client, launcher, fork key, remote, published name) and the one safe-name rule |
 | `paths.rs` | Repository-relative paths (`RepoPath`), a tree's names (`TreeName`: any `.git` spelling allowed) and how history stores one (`stored_at`, `StoredAt`: named, or keyed where git refuses it, `is_dotgit`), the part of a path inside its first `.git` (`within_git_dir`), the directory holding a path (`parent_of`) and the names git refuses to store |
@@ -224,6 +225,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: the Patches domain's overview |
+| `admit.rs` | The inbox's one judge (`admit::inbox`), shared by `serve-git` and the chart's git server: a producer's push admitted whole only when every update creates or replaces an `inbox/<n>` not landed, whose tip reads as a fit patch, by a producer with the rights it needs |
 | `run.rs` | One run of the queue (`PatchRun`): the next action from the row and the inbox (`Next`: take, decide, stop, done), each judgement's next row and event, a patch's fork key (`fork_key`), and the queue's counts the gauges read (`counts`) |
 
 ### `agentfs-replication`
@@ -231,6 +233,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: the Replication domain's overview, and `Replica`, the calls a driver makes of either mirror |
+| `admit.rs` | What a writer's push may change on the chart's git server, judged whole before git keeps it: a home by Rule L (`admit::home`: every changed tip the new line's, `line` moved only to the value naming it as previous, fenced and diverged saves created or moved forward), a plain repository (`admit::plain`: the volume's refs and its published branch, created or moved forward); nothing deleted |
 | `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for (`Book`, shared with the home's mirror), an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, the stop's last attempt, and whether an outcome settles (`settles`) |
 | `lease.rs` | Rule L on a home (`HomeLease`): create, read, take under a grant, stage and release, each send of the one recorded pending, its judgement by a read of `line`, overtaken by content, a take's save of the line it fenced, divergences saved under `diverged/`, fenced saves |
 
@@ -402,6 +405,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `launch.rs` | `Launcher` (the minter, capability, pod context, upkeep and mirrors' retry schedule its caller's composition root made), `init` (Volume's `ensure`, the recovery every start makes, the operator settings' includes under its lock) and `end_fork` (Trees and Clients restored with no Volume, a keyed fork ended) |
 | `domains.rs` | `Domains`: the volume staged through the Volume domain (its overlay limit set from the operator settings), or opened with nothing serving it (`open`: its state area's lock held, no Volume, take worker or mirror), Trees and Clients restored on one store, the one dispatcher that hands each domain event to its consumers, a view's client rebound or attached, forks made, found and ended, `unstage`, which begins the drain (`Unstaged`), and `abandon`, the stop with no drain, which ends the engine's git children and forgets the domains |
 | `error.rs` | `ServiceError`: what the service's calls refuse with |
+| `hooks.rs` | The two `pre-receive` hooks of a volume's repository, each judging a whole push before git keeps it: the chart's git server's (`server_pre_receive`: the login's user against the repository's volume, a writer by the repository's role, a producer by the inbox's one judge) and `serve-git`'s (`inbox_pre_receive`); the pushed objects read in quarantine, the repository's volume and role from its git config |
 | `shared.rs` | One domain service shared on the service's thread (`Shared`): Trees, asked `facts` by Clients; Clients, asked `attached_any` by Volume (none until restored) |
 | `events.rs` | The in-process event queue (`DomainEvents`): every domain service of a volume publishes to one, in order |
 | `takes.rs` | A staged volume's take worker (`tree-takes`): the takes that land each fork in its upstream and sync it, one at a time, woken by built and failed events; its observer (`TakeEvent`, `observe_takes`) hears the files each take changed, then `Landed` or `Failed`; in a failpoints build the engine's take gate (`Recording::run_take_gate`, `AGENTFS_TAKE_GATE`) first |
@@ -465,9 +469,11 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `front.rs` | `agentfs front`: a front of a history service, which only the CSI node plugin starts, and `record --history-service` |
 | `serve_history.rs` | `agentfs serve-history`: the history service of a volume |
 | `serve_git.rs` | `agentfs serve-git`: a tree volume as a git server for its patch queue (`git http-backend` behind an HTTP server), fetches from a scratch repository per request holding the refs a producer reads (`inbox::producer_refs`), pushes into `inbox.git`, and its `pre-receive` hook, which admits a whole push by the pushers' rights and `InboxRepo::read_patch` over the quarantined objects |
+| `server_hook.rs` | `agentfs server-hook pre-receive`: the chart's git server's hook, the push's input and `REMOTE_USER` handed to `agentfs_service::server_pre_receive`, a refusal relayed to the pusher |
 | `hold.rs` | `mount --on-stale-mount hold`: a restarted sidecar waiting out a stale mount (`recover`, which stacks over it, is the view host's) |
 | `control.rs` | The control socket of a running daemon (`run`, `serve-history`), through which `push`, `checkpoint` and `fork finish` act |
 | `push_now.rs` | `agentfs push` through a running daemon: the daemon's handler and the client |
+| `evict_cmd.rs` | `agentfs evict`: a settled cache of a remote-backed volume removed from this node under its lock, its phase record last (`agentfs_service::evict`); the node plugin runs it once the volume's PersistentVolume is gone |
 | `recovery.rs` | `agentfs restore` and `agentfs revert` on a stopped tree volume: the composition root that mints the `cli` launcher and the integrator's capability, opens the volume (`Domains::open`), makes one service call and reports |
 | `patch_cmd.rs` | `agentfs patch` on a tree volume: `submit` (one commit in the volume's layout pushed to the next inbox number, leased, through the producer's `git`), `apply` (the queue run on a stopped volume), `status` (the row and counts with no lock), and the queue's run at a `mount`'s or `host`'s boot, which never fails it |
 | `recording_patches.rs` | The recording engine's patch queue as `serve-history` still runs it at its start |
@@ -521,6 +527,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `compact_turns.rs` | Compaction under a replay: the volume compacts at every built event, and its compactor is parked at each gap of a compaction in turn while one whole replayed call runs. The library replay's compaction gate, and the thread that answers a mount's FIFO gate |
 | `engine_names.rs` | `EngineNames`: the engine's `TreeId` of each tree of a trace, the root as `root`, fork n as the n-th fork made |
 | `git_history.rs` | Its own reader of the engine's commits (`git cat-file`, `git hash-object` for the hashed folders, `lines/` and `names/`, the keyed entries of a nested repository's files and their whole leaves), and `EngineHistory`: the collisions and heads a replay compares, read from git |
+| `home.rs` | `HomeReplay`: the model's home traces (`agentfs_model::home`) replayed on real hosts of a cache against a `TestHome`, compared after each step: the home's refs, the line's kind and hold, each node's phase; out-of-scope actions end a trace's replay, counted (`scope`, `replay_seed`) |
 | `library.rs` | `Library`: the shared calls on `Volume`, seeded as the model's first commit |
 | `mounted.rs` | `Mounted`: the shared calls as real system calls on a mount of a failpoints build, each take through the take gate |
 | `invariants.rs` | What must hold in the real system, read from `git`, its own reader of line maps and name histories and its own byte oracle, never `tree_actor` |
@@ -531,6 +538,8 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: `TestHome`, `Pause` and `HttpHome`, a home on real git the lease's tests drive |
+| `ssh.rs` | `SshHome`: an in-process SSH server over a `TestHome` that runs the real git and logs each key offered, a stalling server, and `SshClient`, a key made with `ssh-keygen`, with or without a passphrase |
+| `tls.rs` | `HttpsHome`: the HTTP front behind TLS, its certificate from a fresh private CA whose file a test hands to `agentfsCAInfo` |
 
 ### `agentfs-test-metrics`
 
@@ -565,6 +574,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `params.rs` | StorageClass and PersistentVolume parameters, with the refusals of what is not built; a view's pod context |
 | `volume.rs` | The supported access modes and a profile's config file |
 | `records.rs` | The driver's persisted records: the claim record (`csi.json`) and the published records |
+| `evict.rs` | The node plugin's eviction watch: this driver's PersistentVolumes listed, then watched, and `agentfs evict` run for each settled cache whose volume none names (`gone`, the pure decision) |
 | `layout.rs` | Where the driver keeps things |
 | `error.rs` | Errors mapped onto gRPC status codes |
 | `server_home.rs` | The chart's git server as a home, on the driver's side: every name on the server (install, repository, Secret, ConfigMap), the logins and their HMAC derivation, the admin request and its answers, the HTTPS admin client, and the per-volume settings a host includes ([csi](csi.md#15-remote-backed-volumes)) |

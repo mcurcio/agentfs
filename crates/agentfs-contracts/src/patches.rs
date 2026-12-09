@@ -233,6 +233,16 @@ pub struct QueueStop {
     pub reason: StopReason,
 }
 
+/// What one producer may do to a volume's inbox: `offer` a patch, place or
+/// replace a `barrier`. `agentfs serve-git` reads them from its pusher's
+/// rights; the chart's git server gives a producer login `offer` only. What
+/// the inbox's one judge (`agentfs_patches::admit::inbox`) checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProducerRights {
+    pub offer: bool,
+    pub barrier: bool,
+}
+
 /// The Patches domain's row, `refs/agentfs/patches`: every patch judged and
 /// where the last run stopped. Never shrinks: a patch's record is replaced
 /// only by a later judgement of the same number.

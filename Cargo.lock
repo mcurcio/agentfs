@@ -120,6 +120,10 @@ dependencies = [
  "agentfs-contracts",
  "agentfs-engine",
  "agentfs-model",
+ "agentfs-replication",
+ "agentfs-service",
+ "agentfs-test-home",
+ "agentfs-transport",
  "agentfs-trees",
  "libc",
  "serde_json",
@@ -413,7 +417,12 @@ dependencies = [
 name = "agentfs-test-home"
 version = "0.0.0"
 dependencies = [
+ "rcgen",
+ "russh",
+ "rustls",
+ "rustls-pki-types",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -437,6 +446,7 @@ dependencies = [
  "futures",
  "git2",
  "russh",
+ "rustix",
  "sha1_smol",
  "sha2",
  "tempfile",

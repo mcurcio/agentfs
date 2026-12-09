@@ -12,6 +12,7 @@ pub mod caps;
 pub mod clients;
 pub mod forms;
 pub mod host;
+pub mod identity;
 pub mod meta;
 pub mod name;
 pub mod patches;

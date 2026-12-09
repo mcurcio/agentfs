@@ -15,10 +15,11 @@ rank = "shared-kernel"
 # agentfs-core); derives only.
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
-# The volume id (RFC 9562). Parsing and text only: the state-area adapter in
-# agentfs-core makes a new one with the `v4` feature.
-uuid = { version = "1", default-features = false, features = ["std", "serde"] }
-
-[dev-dependencies]
-# The text round trips of the names' serde forms.
+# The identity record's one text form in a claim's volume context
+# (`identity::ClaimIdentity::to_context`, `identity::parse`).
 serde_json = "1.0.154"
+# The volume id (RFC 9562). Parsing and text, and a claim's id as a name-based
+# UUID (`v5`, `identity::claim_id`): the state-area adapter in agentfs-core
+# makes a random one with the `v4` feature.
+uuid = { version = "1", default-features = false, features = ["std", "serde", "v5"] }
+

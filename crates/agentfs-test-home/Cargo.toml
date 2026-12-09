@@ -12,5 +12,14 @@ publish = false
 rank = "tests"
 
 [dependencies]
+# The HTTPS front's certificate, of a fresh private CA (tls.rs).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+# The SSH front (ssh.rs): an in-process server that runs the real git.
+russh = { version = "0.64", default-features = false, features = ["ring", "rsa"] }
+# The HTTPS front (tls.rs): TLS over the HTTP front's connections.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.15", features = ["std"] }
 # Each home's directory, removed on drop.
 tempfile = "3.27.0"
+# The SSH front's runtime (ssh.rs): its listener and the git children.
+tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "net", "process", "io-util", "time", "macros"] }

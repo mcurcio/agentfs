@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod admit;
 mod lease;
 mod mirror;
 

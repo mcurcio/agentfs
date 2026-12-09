@@ -35,6 +35,7 @@ pub mod records;
 pub use error::Error;
 pub mod attach;
 pub mod controller;
+pub mod evict;
 pub mod host_client;
 pub mod identity;
 pub mod kube;

@@ -19,6 +19,7 @@
 pub mod compact_turns;
 pub mod engine_names;
 pub mod git_history;
+pub mod home;
 pub mod invariants;
 pub mod library;
 pub mod mounted;

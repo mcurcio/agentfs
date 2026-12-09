@@ -12,6 +12,9 @@
 //! (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`), so the home acts
 //! the same on every machine.
 
+pub mod ssh;
+pub mod tls;
+
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};

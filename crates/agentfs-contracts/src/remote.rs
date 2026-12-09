@@ -241,6 +241,28 @@ pub trait LineObjects {
     fn reaches(&mut self, tip: CommitId, of: CommitId) -> Result<bool, LocalFailure>;
 }
 
+/// One ref a push asks a server to change, as git's `pre-receive` hook reads
+/// it: one line `<old> <new> <ref>` of its input. `None` is git's all-zero
+/// id: a created ref's old side, a deleted ref's new side. What the chart's
+/// git server's hook (`agentfs server-hook pre-receive`) and `agentfs
+/// serve-git`'s hook judge (`agentfs_replication::admit`,
+/// `agentfs_patches::admit`). Slice S5 writes the body of [`ProposedUpdate::parse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedUpdate {
+    pub name: String,
+    pub old: Option<CommitId>,
+    pub new: Option<CommitId>,
+}
+
+impl ProposedUpdate {
+    /// One line of the hook's input; `None` for anything but three words,
+    /// two of them commit ids (the all-zero id read as `None`).
+    pub fn parse(line: &str) -> Option<Self> {
+        let _ = line;
+        todo!()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
