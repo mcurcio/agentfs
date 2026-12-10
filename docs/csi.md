@@ -713,7 +713,7 @@ anyone who holds a login:
 | Who | Holds | Can |
 |---|---|---|
 | a volume's host | the volume's writer login, from `agentfs-home-<pv>`, in a file under the node state (0600) while the volume is on the node | fetch and push its one repository, `/git/<install>/<id>.git`, as the repository's role admits |
-| a patch producer | the volume's producer login, from the same Secret (never written on a node) | push only `inbox/<n>` of the volume, through `/inbox/<install>/<id>.git`, bounded by `server.producerMaxBytes` |
+| a patch producer | the volume's producer login, from the same Secret (never written on a node) | push only `inbox/<n>` of the volume, through `/inbox/<install>/<id>.git`, bounded by `server.producerMaxBytes`; the hook refuses every other ref. It can also fetch the whole repository, every ref included: the server does not filter what a producer's fetch lists |
 | the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and DeleteVolume and never stored | ensure a repository of its install with the hashes of new logins (beside the logins it holds until a create commits them, never after), commit a repository's logins, and revoke them. It fetches and pushes nothing itself, but adding a login to a volume not yet committed, or revoking a volume's logins and ensuring its own, gives it that volume's writer login: it is as strong as every writer login of its install, and every node's plugin account can read it |
 | the server's `setup` | the pod's token | create or update the CA ConfigMap and the install Secret, nothing else (admission policy `agentfs-git-server-writes`) |
 | the server's `admin` | the logins' hashes, never a password | answer `ensure`, `commit` and `revoke` on a unix socket |
@@ -1230,8 +1230,11 @@ remote-backed volume carries the same handle and identity, and the
 admission policy admits no other shape from a node.
 
 **One PV per volume.** Give each remote-backed volume one PV. Two PVs of
-one volume carry one handle and would be two claims on one cache; the
-driver reads no PVs, so it does not see them.
+one volume carry one handle and are two claims on one cache. The driver
+does not refuse the second: the node plugin watches PVs only to evict
+settled caches. A pod of the second PV takes the line from a pod of the
+first, whose writes then land only as saves under `fenced/<its hold>/`;
+`line` never has two movers.
 
 **A published branch belongs to one volume.** Every volume of a class
 shares its home, so a profile whose home remote sets `agentfsRootBranch`

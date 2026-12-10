@@ -120,14 +120,23 @@ DaemonSet, whose pods start on every node at once and run no host; the old
 plugin pods keep their hosts. Roll each node once by hand:
 
 ```sh
+sel=app.kubernetes.io/name=agentfs-csi-node
 for node in <nodes>; do
   kubectl drain "$node" --ignore-daemonsets   # or stop the node's agentfs workloads
-  kubectl -n agentfs-csi delete "$(plugin_pod "$node")"
-  kubectl -n agentfs-csi wait pod -l app.kubernetes.io/name=agentfs-csi-node \
-    --field-selector spec.nodeName="$node" --for=condition=Ready --timeout=5m
+  old=$(kubectl -n agentfs-csi get pod -l "$sel" \
+    --field-selector spec.nodeName="$node" -o name)
+  kubectl -n agentfs-csi delete "$old"
+  # The replacement must exist before waiting on it: a wait that matches
+  # no pod, or the old one, returns at once.
+  until new=$(kubectl -n agentfs-csi get pod -l "$sel" \
+      --field-selector spec.nodeName="$node" -o name) &&
+    [ -n "$new" ] && [ "$new" != "$old" ]; do sleep 2; done
+  kubectl -n agentfs-csi wait "$new" --for=condition=Ready --timeout=5m
   kubectl uncordon "$node"
 done
 ```
+
+Both releases label the plugin pod `app.kubernetes.io/name=agentfs-csi-node`.
 
 Deleting an old plugin pod stops its hosts, as that release always did:
 pods still using its volumes see `ENOTCONN` until the new plugin, through
