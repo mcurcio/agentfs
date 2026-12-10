@@ -89,8 +89,46 @@ While no plugin runs, new mounts on the node wait (`FailedAttachVolume` or
 
 - **The plugin restarts again and again**, logging `the host keeper on
   this node runs release <r>, this plugin <r>`: the two pods are of
-  different releases ([upgrade
+  different releases; or `this plugin's agentfs-csi (sha256 ...) is another
+  build than the host keeper's ...`: one moving image tag resolved to two
+  builds ([upgrade
   runbook](upgrading-the-csi-driver.md#a-plugin-refuses-its-hosts-pod)).
+
+## A view not served after a restart
+
+**Symptoms.** After a crashed host, a lost hosts pod or a plugin restart,
+one pod's file calls keep failing with `ENOTCONN` while the volume's other
+views work. `kubectl describe pod` shows nothing new: the kubelet does not
+publish a mounted volume again.
+
+**Cause.** The new host refused to open that view again. Its record is
+kept, so the host and the node's hold stay until the kubelet's
+NodeUnpublish. Find the plugin's lines:
+
+```sh
+plugin_log | grep -E 'is not served again|cannot be served again|is served again'
+```
+
+- `volume <v>: the view of <pv> at <target> (pod <ns>/<pod>) is not served
+  again: <kind>: <message>; its record is kept and the open is tried again
+  in <delay>`: a refusal that can pass (`MountFailed`, `Stale`, `Draining`,
+  `Stopped`, `NotServing`, `Occupied`). The plugin tries again, the delay
+  doubling to `--backoff-max`, and logs `... is served again after <n>
+  attempt(s)` once it opens. Fix what `<message>` names (a full disk stops
+  a host: [recording failures](recording-failures.md)); the next attempt
+  picks it up. A container without `mountPropagation: HostToContainer`
+  then needs a restart to see the new mount.
+- `... cannot be served again: <kind>: <message>; its record is kept until
+  the kubelet's NodeUnpublish: delete the pod to publish it afresh`: a
+  refusal asking again does not change (`ForkTaken`, `KeyUnknown`,
+  `KeyEnded`, `NestedNotBuilt`, `ApprovalNotBuilt`, `NotHome`), or an
+  answer the plugin did not expect. It is not retried.
+
+**Recovery.** Delete the pod (or let its controller replace it). The
+kubelet's NodeUnpublish removes the record, detaches the agentfs mounts
+left at the target and stops the host once the volume is idle; the new pod is
+published afresh. Every change the view took before the restart is
+already in the volume's journal.
 - **It waits at start, logging nothing:** another
   plugin process holds the node lock (`<nodeState>/run/supervisor.lock`),
   or no keeper has bound `<nodeState>/run/keeper.sock`. Check that the

@@ -1321,7 +1321,9 @@ git server (the `server.*` values: `enabled`, `install`, `image`,
 `storage`, `tls.existingSecret`, `tls.certManager.issuerRef`,
 `tls.extraNames`, `service.port`, `producerMaxBytes` (the largest push a
 producer may send to a volume's inbox, 64 MiB by default; a volume's
-writer has no bound), `networkPolicy.enabled` (on by
+writer has no bound), `cgiWorkers` (how many git requests the server runs
+at once, of every volume together, 16 by default; the server image's
+`GIT_SERVER_CGI_WORKERS`, [docker](docker.md)), `networkPolicy.enabled` (on by
 default; it holds only on a CNI that enforces NetworkPolicy),
 `networkPolicy.extraPeers` (another cluster's or install's nodes or
 pods, which must be added there) and the pod's scheduling; and
@@ -1381,7 +1383,7 @@ any other.
 | `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<handle>.json`, the handle a volume's id or a fork claim's PV name), the remote-backed volumes' caches and their locks (`caches/<id>/`, `locks/<id>`), a server-homed or server-mirrored volume's writer login and settings (`logins/<id>`, `homes/<id>.config`), and the node's locks and sockets (`run/`: the node lock `supervisor.lock`, the host keeper's `keeper.lock` and `keeper.sock`, each host's `hosts/<generation>.sock`); must survive the pods' restarts, and be the same directory in the node plugin and the hosts pod |
 | `--profiles-dir DIR` | | `/etc/agentfs-csi/profiles` | the profiles |
 | `--agentfs-bin PATH` | | `/usr/local/bin/agentfs` | the `agentfs` binary: the node plugin runs `agentfs init` per CreateVolume, and the host keeper one `agentfs host` per volume in use on the node |
-| `--backoff-max DURATION` | | `30s` | the longest delay between restarts of a crashed host |
+| `--backoff-max DURATION` | | `30s` | the longest delay between restarts of a crashed host, and between opens of a replayed view its host refused for a reason that can pass |
 | `--pod NAME`, `--namespace NAME` | `AGENTFS_CSI_POD`, `AGENTFS_CSI_NAMESPACE` | empty | the pod's own name and namespace, passed to its children, `agentfs init` in the node plugin and `agentfs host` in the hosts pod (their own identity in telemetry); the namespace also holds the server-homed volumes' Secrets, and is where the node plugin's switch watches and deletes its node's two agentfs pods |
 | `--server-url URL` | | empty: no server | the chart's git server, `https://host:port`, the home of `homeRemote: agentfs-server`; any other scheme refuses to start. Empty: such a create or publish is `FAILED_PRECONDITION` |
 | `--server-ca PATH` | | `/etc/agentfs-csi/server-ca/ca.crt` | the PEM CA the server's certificate is checked against, read at each use; missing, server-homed calls are `UNAVAILABLE` naming `homeServer.caConfigMap` |

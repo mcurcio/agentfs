@@ -299,6 +299,23 @@ kubectl -n agentfs-csi logs agentfs-git-server-0 -c git-server
   starts it on another node. On node-local storage the claim cannot
   follow, and the volumes wait until the node returns (which is why the
   server needs network storage, [helm](../helm.md#the-git-server)).
+- **A restarting server.** The container exits when fcgiwrap or nginx
+  does, and the kubelet restarts it: `kubectl describe pod` shows its
+  `Restart Count` and `Last State: Terminated`, and the previous log says
+  which child ended (`git-server: fcgiwrap exited (<code>); stopping nginx
+  so the container restarts`):
+
+  ```sh
+  kubectl -n agentfs-csi logs agentfs-git-server-0 -c git-server --previous
+  ```
+
+  Readiness and liveness ask `GET /healthz`, which nginx answers itself.
+  An out-of-memory kill points at too many git processes for
+  `server.resources`: lower `server.cgiWorkers` or raise the limit.
+- **Slow under load.** The server runs `server.cgiWorkers` git requests at
+  once (16 by default), of every volume together; more wait for a free
+  one, and nginx waits up to an hour for each. Raise `server.cgiWorkers`,
+  with `server.resources` for one git process per running request.
 - **A push cut short** by the stop leaves a ref lock; the `setup` container
   removes every one at the pod's start. One left while the pod runs is
   [A stale ref lock on a home](stuck-pushes.md#a-stale-ref-lock-on-a-home).

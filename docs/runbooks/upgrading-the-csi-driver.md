@@ -23,7 +23,10 @@ plugin_log() { kubectl -n agentfs-csi logs "$(plugin_pod "$1")" -c agentfs-csi; 
 1. **Pick the release by version**: a release's chart, whose images default
    to its version, `ghcr.io/mcurcio/agentfs:X.Y.Z`; with `deploy/csi`, that
    tag, or a main preview's commit tag; never `latest`. A digest
-   (`image.digest`) is optional and pins the content as well. The plugin
+   (`image.digest`) is optional and pins the content as well. `deploy/csi`
+   names the repository's version, which has no image until it is
+   released: from `main`, pin a commit's image
+   (`kustomize edit set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<40-char sha>`). The plugin
    and the hosts pod must run the same image: the plugin drives only a
    keeper whose `agentfs-csi` binary has its own SHA-256, so a re-tagged
    image is the same release and a rebuilt one is not.
@@ -102,6 +105,16 @@ keeper still runs hosts: deleted by hand, or the plugin's DaemonSet changed
 before the hosts DaemonSet. A keeper with no host is switched at once and
 never shows this.
 
+**One image, two builds.** When the log says instead `node <n>: this
+plugin's agentfs-csi (sha256 <12 hex>) is another build than the host
+keeper's (sha256 <12 hex>), yet both pods run their DaemonSets' current
+templates: the image they name was re-pushed or re-resolved (a mutable tag
+such as latest)`, no release was applied: both DaemonSets name a moving tag,
+and a container restart pulled a newer build. Pin the image by version or
+digest in both DaemonSets (the hosts DaemonSet first), then let the node
+switch: stop the node's agentfs workloads (or drain it), delete its hosts
+pod, then its plugin pod, and uncordon it. Recovery 2 below does the same.
+
 **Recovery**, either:
 
 1. Bring the plugin back to the hosts pod's release: set the plugin
@@ -115,9 +128,20 @@ never shows this.
 ## From a release without the hosts pod
 
 A release before the hosts pod has one DaemonSet, whose plugin parents its
-hosts itself and has no switch. Applying the new release creates the hosts
-DaemonSet, whose pods start on every node at once and run no host; the old
-plugin pods keep their hosts. Roll each node once by hand:
+hosts itself and has no switch. It also has no attach step: its CSIDriver
+says `attachRequired: false`, which is immutable, so delete the CSIDriver
+before applying the new release ([csi.md](../csi.md#3-requirements)):
+
+```sh
+kubectl delete csidriver agentfs.mcurcio.github.io
+kubectl apply -k deploy/csi    # or helm upgrade
+```
+
+Applying the new release creates the hosts DaemonSet, whose pods start on
+every node at once and run no host; the old plugin pods keep their hosts.
+The old release's volumes keep their old volume context, which the new
+driver reads as volumes on their nodes: their pods attach and mount on
+those nodes. Roll each node once by hand:
 
 ```sh
 sel=app.kubernetes.io/name=agentfs-csi-node
@@ -141,7 +165,11 @@ Both releases label the plugin pod `app.kubernetes.io/name=agentfs-csi-node`.
 Deleting an old plugin pod stops its hosts, as that release always did:
 pods still using its volumes see `ENOTCONN` until the new plugin, through
 the new keeper, has opened their views again, stacked over the stale
-mounts. Later releases switch by themselves. This path is not tested in CI.
+mounts. Later releases switch by themselves. CI runs this path from main's
+driver on one node, with a pod using a volume through the plugin's
+replacement (`ci/e2e-csi-upgrade-from-main.sh`): the volume attaches, a new
+pod reads what the old one wrote, and the history holds both writes. What
+the running pod sees meanwhile is logged there, not checked.
 
 ## Related
 

@@ -97,9 +97,14 @@ evict every pod on the node.
 **Upgrades.** A release before the attach step had `attachRequired: false`
 on its CSIDriver, which is immutable: run
 `kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
-to such a release's successor. Volumes in use stay mounted, and Kubernetes
-attaches them on their nodes once the controller runs: that is Kubernetes'
-behaviour for a driver that starts to attach, not tested here (csi.md §3). Both
+to such a release's successor. Volumes in use stay mounted. A volume such a
+release made has no identity record in its context: the driver reads it as
+a volume on its node and attaches it there, and NodePublish serves it
+(csi.md §3; CI upgrades a volume in use from main's driver,
+`ci/e2e-csi-upgrade-from-main.sh`). The node plugin and the hosts pod must
+run one build: name the image by version (the chart's default, its
+appVersion) or digest, never a moving tag, which a container restart pulls
+again (csi.md §8, "different builds"). Both
 DaemonSets' update strategy is `OnDelete`, as in `deploy/csi`: `helm upgrade`
 changes them, and each node switches to the new release by itself once none
 of its volumes is in use; a change to the plugin's pod alone rolls it at
@@ -132,7 +137,17 @@ chart, and off by default.
     Each repository has two locations: `/git/<install>/<id>.git` takes only
     the volume's writer logins, with no bound on a push, and
     `/inbox/<install>/<id>.git` only its producer logins, each push bounded
-    by `server.producerMaxBytes` (64 MiB by default). Its system git config
+    by `server.producerMaxBytes` (64 MiB by default). It runs
+    `server.cgiWorkers` git requests at once (16 by default, fcgiwrap's
+    processes), of every volume together; more wait for a free one. Each
+    running request is one git process, whose memory counts against
+    `server.resources`. nginx waits up to an hour for a git process to
+    answer (a pre-receive judges a whole push; a fetch of a long history
+    packs for minutes). nginx answers
+    `/healthz` itself, the readiness and liveness probes' path, so a busy
+    pool does not unready the one replica; when fcgiwrap or nginx exits, the
+    container exits with it (`git-server: fcgiwrap exited (<code>); stopping
+    nginx so the container restarts`) and the kubelet restarts it. Its system git config
     sets `core.fsync committed`, `core.sharedRepository group` and
     `core.logAllRefUpdates always` (the reflog names the login of each
     update), checks every pushed object with fsck (every message id ignored
@@ -215,7 +230,7 @@ The defaults are those of `deploy/`, with these differences:
 
 | Value | Default | Why |
 |---|---|---|
-| `image.tag` (CSI) | the chart's appVersion | a release's chart pins the images of its own version, a main preview's those of its commit (§7); in the repository it is `latest` |
+| `image.tag` (CSI) | the chart's appVersion | a release's chart pins the images of its own version, a main preview's those of its commit (§7); in the repository it is the version, `0.1.0`, never a moving tag (a repository test checks it) |
 | `image.tag` (sidecar) | none, required | the library cannot know its consumer's release, so it refuses to render without a tag or digest |
 | `profiles` | none | `deploy/csi`'s `example` profile names a placeholder remote, which each host pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
 | `credentials.existingSecret` | empty: the chart renders an empty `agentfs-csi-credentials` Secret | set it to keep secrets out of the release record |

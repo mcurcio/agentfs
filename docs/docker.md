@@ -218,7 +218,10 @@ user it can have a read-only root filesystem, and needs `/srv/git` and
 use instead of `/run/secrets/origin`, `GIT_REPO` another repository name,
 and `GIT_SERVER_DENY_DELETES=true` refuses a branch's deletion over the
 network (git's `receive.denyDeletes`, which guards `refs/heads/` only, never
-a volume's refs under `refs/agentfs/`). The chart runs a fifth mode, `serve-homes`, never as root: HTTPS
+a volume's refs under `refs/agentfs/`). `GIT_SERVER_CGI_WORKERS` (default
+16) is how many git requests run at once (fcgiwrap's processes); nginx
+answers `/healthz` itself, and when fcgiwrap or nginx exits the entrypoint
+stops the other and exits non-zero, so the container restarts. The chart runs a fifth mode, `serve-homes`, never as root: HTTPS
 on port 8443 with the certificate in `GIT_SERVER_TLS_DIR` (reloaded on a
 change when `GIT_SERVER_TLS_WATCH=true`), a repository per volume under
 `/srv/git/repos`, each taking only its own login from

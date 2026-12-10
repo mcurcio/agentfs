@@ -56,7 +56,17 @@ design was reviewed on 2026-10-12.
   `agentfsCAInfo`. Removed, with no upgrade path: the one shared
   `history.git`, `server.credentials` and the `agentfs-server` credentials
   key; delete server-homed claims before upgrading
-  (docs/runbooks/home-server.md).
+  (docs/runbooks/home-server.md). The server runs `server.cgiWorkers` git
+  requests at once (16 by default; the image's `GIT_SERVER_CGI_WORKERS`)
+  and waits up to an hour for each; its probes ask `GET /healthz`, which
+  nginx answers itself, and the container exits when fcgiwrap or nginx
+  does, so a dead fcgiwrap restarts it.
+- **`deploy/csi` and the CSI chart pin the agentfs image by version.**
+  Both name `0.1.0`, the chart's `version`, never `latest`: the node plugin
+  and the hosts pod must run one build, and a restart pulled `latest`
+  again. From `main`, pin a commit's image or a digest (docs/csi.md,
+  "Install"). A plugin whose keeper is another build while both pods run
+  their current templates names the moving tag as the cause.
 - **A tree volume's stop does not wait for a take that keeps failing.** The
   release no longer waits on a tree whose queue take is failing (a failed
   builder's included): the volume is released with that tree's entries still
@@ -151,7 +161,10 @@ design was reviewed on 2026-10-12.
   kubelet's target with the pod's context (`Agentfs-Pod`, `Agentfs-Namespace`,
   `Agentfs-Pod-Uid`, `Agentfs-Node` trailers); there is no NodeStage. A crashed
   host, or a restarted plugin, opens every published view again, stacked over
-  the stale mounts, rebinding each client. One pod per claim: a second is
+  the stale mounts, rebinding each client. Only NodeUnpublish ends a view's
+  record: an open the new host refuses keeps it, and one refused for a
+  reason that can pass is tried again with backoff (docs/csi.md,
+  "Recovery"). One pod per claim: a second is
   refused (`several pods on one volume are not built`). DeleteVolume of a root
   claim drains the volume through a host and keeps its directory
   (`csi.retained.json`); a static PV mounts a kept volume again. A **fork
@@ -256,8 +269,13 @@ design was reviewed on 2026-10-12.
   from before this deletes the CSIDriver object
   (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
   `kubectl apply -k deploy/csi` or `helm upgrade` (docs/csi.md,
-  "Requirements"); volumes in use stay mounted and are attached once the
-  controller runs, which is Kubernetes' behaviour, not tested here.
+  "Requirements"). Volumes in use stay mounted. A volume an earlier release
+  made, its context `{profile, volume}` (or a static PV's `volumeName` and
+  `onDelete`) with no identity record, reads as a volume on its node: it is
+  attached to the node its PV names, and NodePublish serves it, adopting a
+  static PV that release never published when the volume on the disk has
+  its name. `ci/e2e-csi-upgrade-from-main.sh` upgrades a volume in use from
+  main's driver as the upgrade runbook says.
 
 - **Failed takes are visible.** A take that fails writes `tree TakeFailed`
   when it starts failing; the metrics `agentfs.takes.failing` and

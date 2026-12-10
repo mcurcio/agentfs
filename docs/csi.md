@@ -235,10 +235,17 @@ The profiles are read from `--profiles-dir` (default
 - **Upgrading from a driver without the attach step.** The CSIDriver's
   `attachRequired` is immutable: delete the CSIDriver object
   (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
-  `kubectl apply -k deploy/csi` or `helm upgrade`. Volumes in use stay
-  mounted, and Kubernetes attaches them on their nodes once the controller
-  runs: that is Kubernetes' behaviour for a driver that starts to attach,
-  not tested here (no CI job upgrades a driver in place).
+  `kubectl apply -k deploy/csi` or `helm upgrade`. A volume that release
+  made carries its old context (`profile` and `volume`, or a static PV's
+  `volumeName` and `onDelete`), with no identity record: the driver reads
+  it as a volume on its node, so the attach step attaches it to the node its
+  PV names, and NodePublish serves it from its claim record, or adopts a
+  static PV that release never published when the volume on the disk has
+  the context's name (`adopted volume <pv> (agentfs volume <name>, profile
+  <p>) from a release before identity records`). A context with a key no
+  release wrote still names no volume (`NotFound`, naming the key). CI
+  upgrades a volume in use from main's driver this way
+  (`ci/e2e-csi-upgrade-from-main.sh`).
 - **Upgrading from a driver without the hosts pod.** Its node plugin parents
   its hosts itself and never switches by itself: roll each node by hand once
   ([runbook](runbooks/upgrading-the-csi-driver.md#from-a-release-without-the-hosts-pod)).
@@ -257,10 +264,16 @@ kubectl apply -k deploy/csi/example
 With Helm instead: `charts/agentfs-csi`, published at
 `oci://ghcr.io/mcurcio/charts/agentfs-csi` ([helm.md](helm.md)).
 
-`deploy/csi` installs only the driver; `deploy/csi/example` is a workload. Pin
-the agentfs image to a release's version tag (`X.Y.Z`), a commit tag or a
-digest in production (the kustomization's `images`); a published chart
-pins its version by default ([helm.md](helm.md#7-publishing)).
+`deploy/csi` installs only the driver; `deploy/csi/example` is a workload.
+`deploy/csi` names the agentfs image by the repository's version (`0.1.0`,
+the chart's `version`), never a moving tag: the node plugin and the hosts
+pod must run one build (§9), and a container restart pulls a moving tag
+again, which can bring another build. No image of a version exists until
+it is released: from `main`, pin a commit's image first (`kustomize edit
+set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<40-char sha>` in
+`deploy/csi`), or a digest, which pins the content too. A published chart
+pins its version by default ([helm.md](helm.md#7-publishing)). A repository
+test keeps `latest` out of `deploy/csi` and the chart.
 
 **Profiles.** A profile is a set of files in the `agentfs-csi-profiles`
 ConfigMap, mounted into the driver's pods at `/etc/agentfs-csi/profiles`:
@@ -428,11 +441,11 @@ See `deploy/csi/example/deployment.yaml` and `pvc.yaml`.
 |---|---|---|
 | CreateVolume | Validates the parameters and capabilities; runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <profiles>/<profile>.config`, the id the version 5 UUID of the PV name (Volume's ensure: it creates the tree volume or finds it under the same name), installs `<profile>.exclude` and `.attributes` as `state/history.git/info/{exclude,attributes}`, writes `csi.json`, and answers the handle `<id>`, the context `profile` and `identity`, and this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14). A remote-backed class (`homeRemote`, §15): runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area it removes after, so the volume is made (or a prefix its own id made, adopted) on the home and the node keeps nothing; answers the handle `<id>`, the identity naming the home, and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`). On the chart's git server, or with `serverMirror`, it first makes the volume's repositories and logins there (§15) | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot; a fork class whose source is remote-backed: `forks of remote-backed volumes are not built`; a remote-backed class whose profile's home sets `agentfsRootBranch`), `FailedPrecondition` (a remote-backed claim other than ReadWriteOncePod; a home that is unreachable or does not advertise `atomic`; a prefix on the home whose root names another volume id; on the chart's git server, a repository of another volume id, a refused install login, logins committed whose Secret is gone; the message gives the reason in words, and the node plugin's log has `agentfs init`'s own lines), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory), `Unavailable` (the chart's git server not answering; retried with new logins) |
 | DeleteVolume | A remote-backed volume (§15), its handle the volume's id: removes nothing on any node. A node holding its claim record (its `csi.json`, kind `remote`) logs `kept volume <id> on <remote>: ...`; one with no claim record (the volume left every node with its pod, taking its record) answers OK and logs `volume <id>: no claim record on this node; nothing removed (a remote-backed volume stays on its home, under its prefix)`. On the chart's git server the volume's logins are revoked there, and the node logs `kept volume <id> on agentfs-server: repository <install>/<id>.git kept, its logins revoked` (or `no repository <install>/<id>.git`). A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
-| ControllerPublish | The attach step (`attachRequired: true`), answered by the controller Deployment (`agentfs-csi --controller-only`, beside csi-attacher). No work and no publish context: a remote-backed volume is attached to any node, a node-homed volume or fork claim to the node its PV names. A node plugin (csi-sanity calls it there) attaches a volume on its own disk only to itself. Kubernetes attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time | `InvalidArgument` (no volume id, node id or capability; a multi-node mode), `NotFound` (a volume no context names; on a node plugin, a volume it holds asked for another node, or one it does not hold asked for itself) |
+| ControllerPublish | The attach step (`attachRequired: true`), answered by the controller Deployment (`agentfs-csi --controller-only`, beside csi-attacher). No work and no publish context: a remote-backed volume is attached to any node, a node-homed volume or fork claim to the node its PV names, and so is a volume whose context a release before identity records wrote (§3). A node plugin (csi-sanity calls it there) attaches a volume on its own disk only to itself. Kubernetes attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time | `InvalidArgument` (no volume id, node id or capability; a multi-node mode), `NotFound` (a volume no context names; on a node plugin, a volume it holds asked for another node, or one it does not hold asked for itself) |
 | ControllerUnpublish | Always done: attaching did nothing. Kubernetes calls it only once the old node's kubelet has unpublished the volume, or when it detaches by force: at once from a node tainted out of service, or from a node that is not Ready once six minutes have passed since the detach was asked for; never from a Ready node that carries no such taint (§15) | `InvalidArgument` (no volume id) |
 | NodeStage, NodeUnstage | Not offered (`Unimplemented`): the plugin does not advertise `STAGE_UNSTAGE_VOLUME`, and NodePublish opens the view | |
 | NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<handle>.json`. A remote-backed claim: on the chart's git server (home or mirror), stores the volume's writer login from the Secret the kubelet hands it; writes its `csi.json` (kind `remote`), starts the host with `--home <remote> --volume-id <id> --cache <nodeState>` and sends it `publish` with the pod, which takes the line and lays the cache out from the home before the view is opened (§15) | `Unavailable` (a remote-backed cache not serving yet: being laid out, or its home unreachable, redirecting or holding another volume's line; the kubelet retries; the message names the wait from the cache's phase, and the host's lines, which name the home's URL, stay in the node plugin's log), `FailedPrecondition` (an identity naming a home over a handle this node holds as a node-homed volume or fork claim, or over a volume directory no record names; on the chart's git server, no Secret, or a Secret whose username is not the writer of the claim's volume id), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
-| NodeUnpublish | Asks the host to close the view (or detaches the target when no host runs), removes the record and the target directory, and stops the host once the volume is idle (no view recorded and no open in flight). Unknown targets are a success. A remote-backed claim's host is sent `unpublish`: it closes the view and releases the line once the home holds every recorded change; until then each call answers `Aborted`, and once the cache has settled the record, the target and the claim's files are removed and the call answers OK (§15). With no host running, the cache's phase record answers | `Aborted` (another publish or unpublish of the claim is still running on this node, such as a close that waits for a held file; a remote-backed cache not settled on its home), `Unavailable` (a remote-backed host that cannot answer yet) |
+| NodeUnpublish | Asks the host to close the view, then detaches every agentfs mount left at the target (stale layers of crashed hosts, or a view the host no longer serves), removes the record and the target directory, and stops the host once the volume is idle (no view recorded and no open in flight). Unknown targets are a success. A remote-backed claim's host is sent `unpublish`: it closes the view and releases the line once the home holds every recorded change; until then each call answers `Aborted`, and once the cache has settled the record, the target and the claim's files are removed and the call answers OK (§15). With no host running, the cache's phase record answers | `Aborted` (another publish or unpublish of the claim is still running on this node, such as a close that waits for a held file; a remote-backed cache not settled on its home), `Unavailable` (a remote-backed host that cannot answer yet) |
 | ValidateVolumeCapabilities | Confirms single-node mount capabilities; a multi-node mode is not confirmed, with the same message | `NotFound` for an unknown volume |
 | NodeGetInfo | The node id and its topology: `topology.agentfs.mcurcio.github.io/node = <node>` and `topology.agentfs.mcurcio.github.io/plugin = "true"`, which the kubelet puts on the node as labels | |
 | NodeGetCapabilities, Probe, GetPluginInfo, GetPluginCapabilities | as the spec says; the plugin offers the Controller service and volume accessibility constraints | |
@@ -468,7 +481,22 @@ of DeleteVolume succeeds.
   kubelet's target (the dead mount cannot be unmounted under a running
   container), and rebinds each view's client (same launcher, tree, label and
   access), so a fork keeps its one writer. It then reconciles: what no view
-  uses any more is ended. Containers with `mountPropagation: HostToContainer`
+  uses any more is ended. A view's record is the kubelet's wish, which only
+  NodeUnpublish ends (or a target the kubelet removed): a replayed open the
+  host refuses keeps its record, its host and the node's hold. A refusal
+  that can pass (a mount that failed, a stale layer, a drain, a stop, a
+  cache not serving yet, a place another view holds) is tried again, 1 s
+  after the first and doubling to `--backoff-max`, until it opens, the
+  kubelet unpublishes it, or the host is replaced (the new host replays
+  itself). The plugin logs `volume <v>: the view of <pv> at <target> (pod
+  <ns>/<pod>) is not served again: <kind>: <message>; its record is kept
+  and the open is tried again in <delay>` at each try, and `... is served
+  again after <n> attempt(s)` at the end. Any other refusal is logged once,
+  `... cannot be served again: ...; its record is kept until the kubelet's
+  NodeUnpublish`, and not retried: the pod sees `ENOTCONN` until it is
+  deleted ([runbook](runbooks/csi-recovery.md#a-view-not-served-after-a-restart)).
+  A plugin's reconnect opens the views a running host does not serve the
+  same way. Containers with `mountPropagation: HostToContainer`
   see the new mount at once; others after a container restart. The crashed
   host's git children share the volume's lease until each dies of its
   parent-death signal, so the new host may exit 75 (busy): the plugin then
@@ -511,6 +539,13 @@ of DeleteVolume succeeds.
   once, whatever its home (§15): a home that is down does not keep them
   answering `ENOTCONN`. Two hosts pods that overlap on a node cut nothing:
   the new keeper waits on its lock and starts nothing meanwhile.
+- **The plugin and the keeper are of different builds while both pods run
+  their DaemonSets' current templates**: the image they name resolved to two
+  builds (a moving tag pulled again at a restart). The plugin exits 1,
+  logging `node <n>: this plugin's agentfs-csi (sha256 <12 hex>) is another
+  build than the host keeper's (sha256 <12 hex>), yet both pods run their
+  DaemonSets' current templates: ...`. Pin the image by version or digest
+  (§4; [runbook](runbooks/upgrading-the-csi-driver.md#a-plugin-refuses-its-hosts-pod)).
 - **The plugin and the keeper are of different releases** (an operator
   deleted only the plugin pod after a new release was applied): a keeper
   with no host is switched at once, since nothing on the node is in use (§9,
@@ -614,7 +649,13 @@ watches its node's two agentfs pods and their DaemonSets, and judges:
 | waiting | the hosts pod is outdated, and a host or an `agentfs init` runs on the node | starts are admitted as usual; the plugin logs what holds the node |
 | switching | the hosts pod is outdated, and nothing holds the node | no start is admitted (`UNAVAILABLE`, which the kubelet and the provisioner retry); the plugin deletes the hosts pod, then its own pod, each with a uid precondition |
 
-A node whose workloads never all stop stays on its release: drain it, or
+A start holds the node from its admission until it ends: a host until it
+exits, an `agentfs init` until the child exits. A CSI call that changes the
+node (CreateVolume, DeleteVolume, NodePublish, NodeUnpublish, and a fork's
+create and end) runs to its end on the plugin even when its caller gives up
+(a provisioner's timeout, a kubelet's deadline), and its hold ends with that
+work; the caller's retry finds the work done. A node whose workloads never
+all stop stays on its release: drain it, or
 restart its workloads, to let it switch. A delete that fails returns the node
 to admitting starts, and the next change judges again. Each host's
 `agentfs.host.quiet` counts the moments its volume had no file open, which
@@ -1231,10 +1272,19 @@ admission policy admits no other shape from a node.
 
 **One PV per volume.** Give each remote-backed volume one PV. Two PVs of
 one volume carry one handle and are two claims on one cache. The driver
-does not refuse the second: the node plugin watches PVs only to evict
-settled caches. A pod of the second PV takes the line from a pod of the
-first, whose writes then land only as saves under `fenced/<its hold>/`;
-`line` never has two movers.
+does not refuse the second PV: the node plugin watches PVs only to evict
+settled caches. Where the two pods land decides what follows; `line` never
+has two movers:
+
+- **On one node**, both share one cache and one host. The second pod's
+  NodePublish is refused while the first's view is published (`volume <id>
+  is published at <target> on this node: one pod per volume`,
+  `FailedPrecondition`), so it waits in `ContainerCreating` until the first
+  pod is gone and its cache has left; it then takes the line as the next
+  pod of the volume, with every change of the first.
+- **On two nodes**, each PV is attached on its own, so the second pod takes
+  the line from the first, whose writes then land only as saves under
+  `fenced/<its hold>/`.
 
 **A published branch belongs to one volume.** Every volume of a class
 shares its home, so a profile whose home remote sets `agentfsRootBranch`
