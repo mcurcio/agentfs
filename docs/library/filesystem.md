@@ -924,7 +924,7 @@ its pending saves ([trees](../trees.md#pending-saves)). An open (`open_map` or
 the path after the open (a rename may come between), and the view's table of
 open handles is locked only after the open, never across the release. A call refused with
 `PathStep::WaitFor` (`unlink`, a rename onto a pending file, a move in onto one,
-a setattr's path truncate or time set) and a move out of the tree of a file
+a setattr's path truncate) and a move out of the tree of a file
 with a pending save (`SessionGuard::pending_save`) drop the guard and hand a
 retry of the whole request to `TreeSession::when_saved_then`, replying only from
 the retry, which locks with `TreeSession::lock_retrying` and the first refusal, so

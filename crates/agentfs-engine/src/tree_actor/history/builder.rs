@@ -716,6 +716,12 @@ impl BuildState {
                     rows,
                     ..
                 } => self.reached(record, change, rows, pointers, ctx, batch),
+                // Its runs were applied with the save built ahead; its times
+                // move here, in record order, as the actor moved them.
+                Entry::PageWrite { tree, object, .. } => {
+                    self.written(tree.parse::<TreeId>()?, *object, record.at_ns);
+                    Ok(())
+                }
                 // Applied with the save built ahead.
                 _ => Ok(()),
             };
@@ -736,11 +742,10 @@ impl BuildState {
             }
             Entry::Call { handle, call } => {
                 call.check_tail(tail.len)?;
-                self.opens
-                    .get_mut(handle)
-                    .ok_or(Error::Format)?
-                    .calls
-                    .push_back((seq, call.clone(), tail.pos.clone()));
+                let open = self.opens.get_mut(handle).ok_or(Error::Format)?;
+                open.calls.push_back((seq, call.clone(), tail.pos.clone()));
+                let (tree, object) = (open.tree, open.object);
+                self.written(tree, object, record.at_ns);
             }
             // A close's start builds nothing: its save step does, ahead of
             // a rename of its file.
@@ -752,11 +757,14 @@ impl BuildState {
                         .push_back(*handle);
                 }
             }
-            Entry::PageWrite { tree, object, runs } => self
-                .pages
-                .entry((tree.parse::<TreeId>()?, *object))
-                .or_default()
-                .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
+            Entry::PageWrite { tree, object, runs } => {
+                let tree = tree.parse::<TreeId>()?;
+                self.written(tree, *object, record.at_ns);
+                self.pages
+                    .entry((tree, *object))
+                    .or_default()
+                    .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r)));
+            }
             Entry::Bytes => self.bytes.push_back((seq, tail.clone())),
             Entry::PointBytes { point } => self
                 .points
@@ -774,6 +782,16 @@ impl BuildState {
             Entry::Switch { .. } | Entry::Group { .. } => {}
         }
         Ok(())
+    }
+
+    /// A call or page write changed `object`'s bytes at `at_ns`: its times
+    /// move as the actor moved them at the call
+    /// ([`crate::tree_actor::tree::Shape::written`]), so a checkpoint's
+    /// locals and the actor's rebuilt trees hold them.
+    fn written(&mut self, tree: TreeId, object: u64, at_ns: u64) {
+        if let Some(t) = self.trees.get_mut(&tree) {
+            t.shape.written(object, at_ns);
+        }
     }
 
     fn opened(&mut self, handle: u64, tree: TreeId, object: u64) {
@@ -1643,14 +1661,13 @@ impl BuildState {
     ) -> Result<Option<Parent>> {
         let seq = record.seq.get();
         let event = EventNumber::new(seq);
-        let at_ns = record.at_ns;
         let mut head = None;
         let open = self.opens.remove(&handle).ok_or_else(|| disagrees(seq))?;
         if open.tree != id {
             return Err(disagrees(seq));
         }
         let t = self.trees.get_mut(&id).ok_or(Error::Format)?;
-        let keys = t.shape.save(open.object, outcome, at_ns);
+        let keys = t.shape.save(open.object, outcome);
         match outcome {
             SaveOutcome::AnonymousDropped => {
                 t.files.remove(&open.object);

@@ -317,7 +317,7 @@ impl Drop for SaveToDecide {
 
 /// A path call refused, nothing done, because a file it would delete or
 /// replace has a pending save: an `unlink(2)`, a `rename(2)` onto it, a
-/// whole-file replace of it, a path `truncate(2)`, a time set, a move out
+/// whole-file replace of it, a path `truncate(2)`, a move out
 /// of the tree. Made only by the core; handed to
 /// [`Recording::when_saved_then`] to retry the call once the saves it
 /// waits for have landed or failed (the owner, 2026-11-23: the delete

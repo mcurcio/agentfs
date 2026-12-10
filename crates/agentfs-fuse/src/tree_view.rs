@@ -1170,9 +1170,10 @@ impl View {
     /// A setattr's changes, in one order: the metadata (one `set_meta`),
     /// the size, then the times (one `set_times`, which builds no commit). A
     /// file no name reaches has no path to record metadata or times at. A
-    /// path truncate or a time set of a file with a pending save is refused:
-    /// `changes` is left holding what is not done, for the caller to retry
-    /// once that save has landed, so its landing does not undo a time set.
+    /// path truncate of a file with a pending save is refused: `changes` is
+    /// left holding what is not done, for the caller to retry once that
+    /// save has landed. A time set does not wait: a save's landing moves no
+    /// time.
     fn set_attrs(
         &self,
         v: &mut SessionGuard<'_>,
@@ -1208,16 +1209,12 @@ impl View {
         }
         if times.0.is_some() || times.1.is_some() {
             let path = self.path(v, ino).map_err(|_| Errno::EOPNOTSUPP)?;
-            if let PathStep::WaitFor(pending) =
-                v.set_times(&path, times.0, times.1).map_err(errno)?
-            {
-                return Ok(PathStep::WaitFor(pending));
-            }
+            v.set_times(&path, times.0, times.1).map_err(errno)?;
         }
         self.attr(v, ino, fh).map(PathStep::Done)
     }
     /// A setattr, answered by `reply`: retried once the pending saves its
-    /// path truncate or time set waits for have landed, with what it did
+    /// path truncate waits for have landed, with what it did
     /// already left out of the retry; `refused` is the retry's first
     /// refusal, None for the first try.
     fn setattr_then(
@@ -2898,11 +2895,10 @@ mod tests {
         }
     }
 
-    /// A time set of a file with a pending save waits for it, with nothing
-    /// done and the times left to retry: the save's landing, which moves
-    /// the modification time, does not undo it.
+    /// A time set of a file with a pending save is done at once, and the
+    /// save's landing keeps it: a landing moves no time.
     #[test]
-    fn a_time_set_of_a_pending_file_waits_for_its_save() {
+    fn a_time_set_of_a_pending_file_is_kept_by_its_landing() {
         let tmp = tempfile::tempdir().unwrap();
         let mut sessions = Sessions::new(new_actor(tmp.path()));
         let view = view(writing(&mut sessions, "client"));
@@ -2916,22 +2912,17 @@ mod tests {
         };
         {
             let mut volume = view.actor().unwrap();
-            let step = view
+            let PathStep::Done(attr) = view
                 .set_attrs(&mut volume, ino, &mut changes, None)
-                .unwrap();
-            assert!(matches!(step, PathStep::WaitFor(_)), "the time set ran");
+                .unwrap()
+            else {
+                panic!("the time set waited");
+            };
+            assert_eq!(attr.mtime, at);
         }
-        assert!(changes.mode.is_none(), "the mode, done, is not retried");
-        assert!(changes.mtime.is_some(), "the time is retried");
         save.finish().unwrap();
-        let mut volume = view.actor().unwrap();
-        let PathStep::Done(attr) = view
-            .set_attrs(&mut volume, ino, &mut changes, None)
-            .unwrap()
-        else {
-            panic!("refused after the landing");
-        };
-        assert_eq!(attr.mtime, at);
+        let volume = view.actor().unwrap();
+        assert_eq!(volume.node("a").unwrap().meta.mode.bits(), 0o600);
         assert_eq!(
             volume.node("a").unwrap().times.mtime_ns,
             1_000_000_000_000_000_005

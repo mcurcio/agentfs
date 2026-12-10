@@ -370,8 +370,7 @@ fn the_engine_pages_directory_example_runs_through_a_session()
     let moved = g.rename("bin", "tools", RenameMode::Replace)?; // everything under it moves
     assert!(matches!(moved, PathStep::Done(())));
     g.symlink("run", "tools/run.sh", me)?;
-    let timed = g.set_times("run", None, Some(SetTime::At(0)))?; // no commit
-    assert!(matches!(timed, PathStep::Done(())));
+    g.set_times("run", None, Some(SetTime::At(0)))?; // no commit, never waits
     for entry in g.children("", 0, 100)? {
         /* name, number, kind */
         let _ = entry;

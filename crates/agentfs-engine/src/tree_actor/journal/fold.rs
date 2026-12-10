@@ -269,6 +269,15 @@ impl Replay {
         Ok((id, self.trees.get_mut(&id).ok_or(Error::Format)?))
     }
 
+    /// A call or page write changed `object`'s bytes at `at_ns`: its times
+    /// move as the actor moved them at the call
+    /// ([`crate::tree_actor::tree::Shape::written`]).
+    fn written(&mut self, tree: TreeId, object: u64, at_ns: u64) {
+        if let Some(t) = self.trees.get_mut(&tree) {
+            t.shape.written(object, at_ns);
+        }
+    }
+
     fn opened(&mut self, handle: u64, tree: TreeId, object: u64) {
         self.opens.insert(handle, (tree, object, Vec::new()));
         self.pages.entry((tree, object)).or_default();
@@ -295,19 +304,21 @@ impl Replay {
             }
             Entry::Call { handle, call } => {
                 call.check_tail(tail.len)?;
-                self.opens.get_mut(handle).ok_or(Error::Format)?.2.push((
-                    seq,
-                    call.clone(),
-                    tail.pos.clone(),
-                ));
+                let open = self.opens.get_mut(handle).ok_or(Error::Format)?;
+                open.2.push((seq, call.clone(), tail.pos.clone()));
+                let (id, object) = (open.0, open.1);
+                self.written(id, object, record.at_ns);
             }
             // No tree changes: the order is the fold's.
             Entry::CloseBegun { .. } => {}
-            Entry::PageWrite { tree, object, runs } => self
-                .pages
-                .entry((tree.parse::<TreeId>()?, *object))
-                .or_default()
-                .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r))),
+            Entry::PageWrite { tree, object, runs } => {
+                let id = tree.parse::<TreeId>()?;
+                self.written(id, *object, record.at_ns);
+                self.pages
+                    .entry((id, *object))
+                    .or_default()
+                    .extend(runs_from_frame(runs, tail)?.into_iter().map(|r| (seq, r)));
+            }
             Entry::Bytes => self.bytes.push((seq, tail.clone())),
             // A point's bytes are history's alone, and a group's adoption
             // changes no tree.
@@ -389,7 +400,7 @@ impl Replay {
                     _ => None,
                 };
                 let (_, t) = self.tree(tree)?;
-                t.shape.save(object, *outcome, at_ns);
+                t.shape.save(object, *outcome);
                 if matches!(outcome, SaveOutcome::AnonymousDropped) {
                     t.drop_object(object);
                 }

@@ -1443,6 +1443,7 @@ impl TreeActor {
         h.lengths = lengths;
         h.call_count += 1;
         let (tree, object) = (h.tree, h.object);
+        self.written(tree, object);
         self.pages_note_call(tree, object, &call, &pos);
         if let Call::Truncate(to) = call {
             self.on_truncated(handle, to)?;
@@ -1477,7 +1478,19 @@ impl TreeActor {
             },
             &tail,
         )?;
+        self.written(tree, object);
         Ok((recorded.record().get(), pos))
+    }
+
+    /// The record just appended changed `object`'s bytes: its mtime and
+    /// ctime move to that record's time before the call returns
+    /// ([`super::tree::Shape::written`]), as a replay and the builder move
+    /// them at it.
+    fn written(&mut self, tree: TreeId, object: u64) {
+        let at_ns = self.last_at_ns;
+        if let Some(t) = self.trees.get_mut(&tree) {
+            t.shape.written(object, at_ns);
+        }
     }
 
     /// RELEASE publishes calls against this tree's head, never the stale open
@@ -2183,9 +2196,8 @@ impl TreeActor {
         self.pending_closes.retain(|pending| *pending != handle);
         self.handles.remove(&handle);
         self.asking.ended(handle);
-        let at_ns = self.last_at_ns;
         let t = self.trees.get_mut(&tree).ok_or(Error::NotFound)?;
-        t.shape.save(object, outcome, at_ns);
+        t.shape.save(object, outcome);
         match (outcome, saved_bytes) {
             (SaveOutcome::AnonymousDropped, _) => t.drop_object(object),
             (_, Some(mut map)) => {

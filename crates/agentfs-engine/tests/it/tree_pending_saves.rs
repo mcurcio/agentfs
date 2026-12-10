@@ -4,7 +4,8 @@
 //! pending content, a delete, a rename onto it, a replace or a path truncate
 //! waits for the save, a rename of it goes first, takes hold it, and a
 //! file's saves land in the order their closes began, live and after a
-//! restart. Through `Recording` and `Sessions`, with read-write clients of
+//! restart. Each write moves its file's times at its call, never at the
+//! landing. Through `Recording` and `Sessions`, with read-write clients of
 //! the root.
 #![allow(
     clippy::disallowed_methods,
@@ -14,6 +15,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::caps::{ClientCap, Minter};
@@ -23,7 +25,7 @@ use agentfs_contracts::pod::{PodContext, WriterAt};
 use agentfs_contracts::ports::{SessionAuthority, SessionBinder};
 use agentfs_engine::session::{Sessions, TreeSession};
 use agentfs_engine::tree_actor::{
-    Closing, Error, PathStep, Recording, RenameMode, SaveToDecide, Saved, Took,
+    Closing, Error, PathStep, Recording, RenameMode, SaveToDecide, Saved, SetTime, Times, Took,
 };
 use trees::{ATTRS, fanned, identity, rowless_fork, writer};
 
@@ -744,4 +746,170 @@ fn failed_saves_land_in_close_order() {
     a.lock().unwrap().mkdir("d", ATTRS).unwrap();
     assert_eq!(read(&rec, ROOT, "f"), b"AAAA");
     assert_eq!(rec.actor().unwrap().metrics().pending_saves, 0);
+}
+
+/// The times of `path` in the root.
+fn times(rec: &Recording, path: &str) -> Times {
+    rec.actor().unwrap().node(ROOT, path).unwrap().times
+}
+
+/// Returns once the clock reads past `ns`, so the next record's time is
+/// later than a time read before: the event a strict comparison needs.
+fn past(ns: u64) {
+    while SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        <= u128::from(ns)
+    {
+        std::hint::spin_loop();
+    }
+}
+
+/// `echo 23 > f` over `22\n`: an `O_TRUNC` open, a write, its close begun.
+/// The truncate and the write each move `f`'s mtime and ctime before they
+/// return, and the close's start moves neither. The times after the
+/// write, and the pending save.
+fn echo_23(rec: &Recording, a: &TreeSession) -> (Times, SaveToDecide) {
+    save(a, "f", b"22\n");
+    let before = times(rec, "f");
+    past(before.mtime_ns.max(before.ctime_ns));
+    let handle = a.lock().unwrap().write_open_truncating("f", None).unwrap();
+    let truncated = times(rec, "f");
+    assert!(
+        truncated.mtime_ns > before.mtime_ns && truncated.ctime_ns > before.ctime_ns,
+        "the truncate moved no time: {before:?} then {truncated:?}"
+    );
+    past(truncated.mtime_ns);
+    a.lock().unwrap().write(handle, 0, b"23\n", false).unwrap();
+    let written = times(rec, "f");
+    assert!(
+        written.mtime_ns > truncated.mtime_ns && written.ctime_ns > truncated.ctime_ns,
+        "the write moved no time: {truncated:?} then {written:?}"
+    );
+    let Closing::Decide(save) = a.start_close(handle).unwrap() else {
+        panic!("the close saved at its start");
+    };
+    assert_eq!(times(rec, "f"), written, "the close's start moved a time");
+    (written, save)
+}
+
+/// The nested git repository's commit loop: each write moves the file's
+/// mtime and ctime at its own call, so a stat between the close and the
+/// save's landing shows the change to git's stat check; the landing moves
+/// neither.
+#[test]
+fn a_write_moves_the_times_before_its_save_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rec, mut sessions) = serve(tmp.path());
+    let a = client(&mut sessions, "a");
+    let (written, save) = echo_23(&rec, &a);
+    commit(save.finish().unwrap());
+    assert_eq!(read(&rec, ROOT, "f"), b"23\n");
+    assert_eq!(times(&rec, "f"), written, "the landing moved a time");
+}
+
+/// A page write (a mapped file's writeback) moves the times at its record,
+/// as a write does.
+#[test]
+fn a_page_write_moves_the_times() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rec, mut sessions) = serve(tmp.path());
+    let a = client(&mut sessions, "a");
+    save(&a, "f", b"old!");
+    let before = times(&rec, "f");
+    past(before.mtime_ns.max(before.ctime_ns));
+    let mut guard = a.lock().unwrap();
+    let handle = guard.write_open("f", None).unwrap();
+    guard.page_writeback(handle, 0, b"new!").unwrap();
+    drop(guard);
+    let written = times(&rec, "f");
+    assert!(
+        written.mtime_ns > before.mtime_ns && written.ctime_ns > before.ctime_ns,
+        "the page write moved no time: {before:?} then {written:?}"
+    );
+    commit(a.close(handle).unwrap());
+    assert_eq!(read(&rec, ROOT, "f"), b"new!");
+    assert_eq!(times(&rec, "f"), written, "the landing moved a time");
+}
+
+/// `cp -p` and `tar`: a write, then the times set on the open file, then
+/// the close. The landing keeps the time set.
+#[test]
+fn a_time_set_on_the_open_after_its_write_survives_the_landing() {
+    const T: u64 = 1_000_000_000_000_000_007;
+    let tmp = tempfile::tempdir().unwrap();
+    let (rec, mut sessions) = serve(tmp.path());
+    let a = client(&mut sessions, "a");
+    save(&a, "f", b"old!");
+    let handle = {
+        let mut guard = a.lock().unwrap();
+        let handle = guard.write_open("f", None).unwrap();
+        guard.write(handle, 0, b"new!", false).unwrap();
+        guard
+            .set_times("f", Some(SetTime::At(T)), Some(SetTime::At(T)))
+            .unwrap();
+        handle
+    };
+    let Closing::Decide(save) = a.start_close(handle).unwrap() else {
+        panic!("the close saved at its start");
+    };
+    commit(save.finish().unwrap());
+    let landed = times(&rec, "f");
+    assert_eq!(read(&rec, ROOT, "f"), b"new!");
+    assert_eq!((landed.atime_ns, landed.mtime_ns), (T, T));
+}
+
+/// A restart rebuilds the times each write set, from the journal: with the
+/// save still pending at the kill (the replay of its calls), and after it
+/// landed and history was built (the built point's locals).
+#[test]
+fn a_restart_keeps_the_times_each_write_set() {
+    for landed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let written = {
+            let (rec, mut sessions) = serve(tmp.path());
+            let a = client(&mut sessions, "a");
+            let (written, save) = echo_23(&rec, &a);
+            if landed {
+                commit(save.finish().unwrap());
+                rec.settle().unwrap();
+            } else {
+                rec.durable_all().unwrap();
+                // A kill: the save worker never reaches it.
+                drop(save);
+            }
+            drop((a, sessions, rec));
+            written
+        };
+        let rec = Recording::open(tmp.path(), &PodContext::default()).unwrap();
+        rec.settle().unwrap();
+        assert_eq!(read(&rec, ROOT, "f"), b"23\n", "landed: {landed}");
+        assert_eq!(times(&rec, "f"), written, "landed: {landed}");
+    }
+}
+
+/// With nothing built, a restart replays the truncate and the write over
+/// the built trees, and their times are the ones each call set; the build
+/// that follows keeps them.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_restart_replays_the_times_each_write_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let held = agentfs_failpoints::configure("tree.build_before_batch=error@*").unwrap();
+    let written = {
+        let (rec, mut sessions) = serve(tmp.path());
+        let a = client(&mut sessions, "a");
+        let (written, save) = echo_23(&rec, &a);
+        rec.durable_all().unwrap();
+        drop(save);
+        drop((a, sessions, rec));
+        written
+    };
+    drop(held);
+    let rec = Recording::open(tmp.path(), &PodContext::default()).unwrap();
+    assert_eq!(times(&rec, "f"), written, "replayed");
+    rec.settle().unwrap();
+    assert_eq!(read(&rec, ROOT, "f"), b"23\n");
+    assert_eq!(times(&rec, "f"), written, "built");
 }
