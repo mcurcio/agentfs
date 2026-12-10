@@ -35,8 +35,9 @@ use agentfs_csi::csi::v1::node_client::NodeClient;
 use agentfs_csi::csi::v1::volume_capability::access_mode::Mode;
 use agentfs_csi::csi::v1::volume_capability::{AccessMode, AccessType, MountVolume};
 use agentfs_csi::csi::v1::*;
+use agentfs_csi::hosts::{HostSpec, Hosts, HostsError, HostsFuture, KeptHost, SpawnedHosts};
 use agentfs_csi::identity::IdentityService;
-use agentfs_csi::launcher::{AgentfsLauncher, Launcher, ProcessSpec, Spawned};
+use agentfs_csi::launcher::{AgentfsLauncher, Launcher, PluginIdentity, ProcessSpec, Spawned};
 use agentfs_csi::layout::Layout;
 use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
@@ -53,10 +54,8 @@ use tonic::Code;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
-/// `AgentfsLauncher`, with every child's start (`spawn <label>`), exit
-/// (`exit <label> <exit>`), each line a host writes back (`line <label>
-/// <line>`) and each request written to it (`send <label> <request>`)
-/// logged as an event; an envelope is logged as its body.
+/// `AgentfsLauncher`, with every child's start (`spawn <label>`) and exit
+/// (`exit <label> <exit>`) logged as an event.
 struct Tap {
     inner: AgentfsLauncher,
     log: Arc<watch::Sender<Vec<String>>>,
@@ -95,17 +94,44 @@ async fn copy_lines(
 impl Launcher for Tap {
     fn spawn(&self, spec: ProcessSpec) -> std::io::Result<Spawned> {
         let label = spec.label.clone();
-        let mut spawned = self.inner.spawn(spec)?;
+        let spawned = self.inner.spawn(spec)?;
         event(&self.log, format!("spawn {label}"));
         let mut exited = spawned.exited.clone();
         let log = self.log.clone();
-        let exit_label = label.clone();
         tokio::spawn(async move {
             let exit = exited.wait_for(Option::is_some).await.ok().and_then(|e| *e);
             let exit = exit.map_or_else(|| "unknown".to_owned(), |e| e.to_string());
-            event(&log, format!("exit {exit_label} {exit}"));
+            event(&log, format!("exit {label} {exit}"));
         });
-        if let Some(host) = spawned.control.take() {
+        Ok(spawned)
+    }
+
+    fn signal(&self, pid: u32, signal: rustix::process::Signal) -> std::io::Result<()> {
+        self.inner.signal(pid, signal)
+    }
+}
+
+/// The node's hosts as the host keeper runs them, in this process: each
+/// control connection piped through the test, every line a host writes
+/// back (`line host <volume> <line>`) and every request written to it
+/// (`send host <volume> <request>`) logged as an event; an envelope is
+/// logged as its body. It outlives a plugin's restart, as the hosts pod
+/// does.
+struct TapHosts {
+    inner: SpawnedHosts,
+    log: Arc<watch::Sender<Vec<String>>>,
+}
+
+impl Hosts for TapHosts {
+    fn start(&self, spec: HostSpec) -> HostsFuture<'_, Result<KeptHost, HostsError>> {
+        self.inner.start(spec)
+    }
+
+    fn connect(&self, host: &KeptHost) -> HostsFuture<'_, std::io::Result<UnixStream>> {
+        let label = format!("host {}", host.volume);
+        let connected = self.inner.connect(host);
+        Box::pin(async move {
+            let host = connected.await?;
             let (ours, theirs) = UnixStream::pair()?;
             let (host_read, host_write) = host.into_split();
             let (their_read, their_write) = theirs.into_split();
@@ -119,13 +145,8 @@ impl Launcher for Tap {
                 their_write,
                 (format!("line {label}"), self.log.clone()),
             ));
-            spawned.control = Some(ours);
-        }
-        Ok(spawned)
-    }
-
-    fn signal(&self, pid: u32, signal: rustix::process::Signal) -> std::io::Result<()> {
-        self.inner.signal(pid, signal)
+            Ok(ours)
+        })
     }
 }
 
@@ -134,6 +155,7 @@ struct Driver {
     layout: Layout,
     channel: Channel,
     log: Arc<watch::Sender<Vec<String>>>,
+    hosts: Arc<TapHosts>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -153,12 +175,6 @@ impl Driver {
         )
         .unwrap();
         fs::write(profiles.join("p.exclude"), EXCLUDE).unwrap();
-        Self::start_in(dir).await
-    }
-
-    /// The plugin started over `dir`, reconciling its records first, as
-    /// `agentfs-csi` starts.
-    async fn start_in(dir: tempfile::TempDir) -> Self {
         let root = dir.path().canonicalize().unwrap();
         let layout = Layout {
             base: root.join("base"),
@@ -167,17 +183,34 @@ impl Driver {
         };
         let log = Arc::new(watch::channel(Vec::new()).0);
         let launcher = Arc::new(Tap {
-            inner: AgentfsLauncher {
-                bin: env!("CARGO_BIN_EXE_agentfs").into(),
-            },
+            inner: AgentfsLauncher::new(env!("CARGO_BIN_EXE_agentfs")),
             log: log.clone(),
         });
+        let hosts = Arc::new(TapHosts {
+            inner: SpawnedHosts::new(launcher.clone(), layout.clone(), PluginIdentity::default())
+                .unwrap(),
+            log: log.clone(),
+        });
+        Self::start_in(dir, layout, launcher, hosts, log).await
+    }
+
+    /// The plugin started over `dir` with the node's `hosts`, reconciling
+    /// its records with the hosts running first, as `agentfs-csi` starts.
+    async fn start_in(
+        dir: tempfile::TempDir,
+        layout: Layout,
+        launcher: Arc<Tap>,
+        hosts: Arc<TapHosts>,
+        log: Arc<watch::Sender<Vec<String>>>,
+    ) -> Self {
+        let root = dir.path().canonicalize().unwrap();
         let supervisor = Supervisor::new(
             NodeConfig::new("node-1", layout.clone()),
             launcher,
+            hosts.clone(),
             Arc::new(KernelMounter),
         );
-        supervisor.reconcile().await;
+        supervisor.reconcile(hosts.inner.running()).await;
         let socket = root.join("csi.sock");
         let bound = server::bind(&socket).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -208,6 +241,7 @@ impl Driver {
             layout,
             channel,
             log,
+            hosts,
             stop: Some(stop),
             task: Some(task),
         }
@@ -256,17 +290,24 @@ impl Driver {
         target
     }
 
+    /// The plugin stopped, then the node's hosts, as the hosts pod stops
+    /// them: SIGTERM to each, its exit awaited.
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
         self.task.take().unwrap().await.unwrap();
+        self.hosts.inner.terminate_all().await;
     }
 
-    /// The plugin stopped (its hosts' control channels closed) and started
-    /// again over the same node.
+    /// The plugin stopped (its control connections closed, its hosts left
+    /// running) and started again over the same node and hosts.
     async fn restart(mut self) -> Self {
         let _ = self.stop.take().unwrap().send(());
         self.task.take().unwrap().await.unwrap();
-        Self::start_in(self.dir).await
+        let launcher = Arc::new(Tap {
+            inner: AgentfsLauncher::new(env!("CARGO_BIN_EXE_agentfs")),
+            log: self.log.clone(),
+        });
+        Self::start_in(self.dir, self.layout, launcher, self.hosts, self.log).await
     }
 }
 
@@ -954,10 +995,10 @@ async fn a_fork_claims_view_beside_its_source() {
     }
     fs::write(b.join("after-kill.md"), "after the kill\n").unwrap();
 
-    // The plugin restarts with both pods running: the host leaves their
-    // mounts stale, and the new plugin's host stacks over them, the fork's
-    // writer rebound, not taken.
+    // The plugin restarts with both pods running: the host goes on serving
+    // both views, and the new plugin reconnects to it, starting none.
     let d = d.restart().await;
+    assert_eq!(d.count(&format!("spawn host {v1}")), 3, "{:?}", d.events());
     let mut c = d.controller();
     let mut n = d.node();
     for at in [&a, &b] {
@@ -1008,11 +1049,12 @@ async fn a_fork_claims_view_beside_its_source() {
     n.node_unpublish_volume(unpublish_claim_req("pvc-2", &b))
         .await
         .unwrap();
-    // This plugin's log starts at the restart: its one host has exited.
-    d.until(&format!("exit host {v1} exit code 0"), 1).await;
+    // CreateVolume's host and the one since the kill have exited, each
+    // once: the restart was only a reconnect.
+    d.until(&format!("exit host {v1} exit code 0"), 2).await;
     assert_eq!(
         d.count(&format!("exit host {v1} exit code 0")),
-        1,
+        2,
         "{:?}",
         d.events()
     );

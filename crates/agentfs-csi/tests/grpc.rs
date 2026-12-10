@@ -26,6 +26,7 @@ use agentfs_csi::csi::v1::node_client::NodeClient;
 use agentfs_csi::csi::v1::volume_capability::access_mode::Mode;
 use agentfs_csi::csi::v1::volume_capability::{AccessMode, AccessType, BlockVolume, MountVolume};
 use agentfs_csi::csi::v1::*;
+use agentfs_csi::hosts::SpawnedHosts;
 use agentfs_csi::identity::{IdentityService, PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
 use agentfs_csi::launcher::AgentfsLauncher;
 use agentfs_csi::layout::Layout;
@@ -74,10 +75,13 @@ impl Driver {
             }
             None => "/bin/false".into(),
         };
-        let launcher = Arc::new(AgentfsLauncher { bin });
+        let launcher = Arc::new(AgentfsLauncher::new(bin));
+        let hosts =
+            SpawnedHosts::new(launcher.clone(), layout.clone(), Default::default()).unwrap();
         let supervisor = Supervisor::new(
             NodeConfig::new("node-1", layout.clone()),
             launcher,
+            Arc::new(hosts),
             Arc::new(KernelMounter),
         );
         let bound = server::bind(&socket).unwrap();
@@ -895,12 +899,12 @@ async fn a_stopping_driver_refuses_connects_while_calls_finish() {
         node_state: dir.path().join("node"),
         profiles: dir.path().join("profiles"),
     };
-    let launcher = Arc::new(AgentfsLauncher {
-        bin: "/bin/false".into(),
-    });
+    let launcher = Arc::new(AgentfsLauncher::new("/bin/false"));
+    let hosts = SpawnedHosts::new(launcher.clone(), layout.clone(), Default::default()).unwrap();
     let supervisor = Supervisor::new(
         NodeConfig::new("node-1", layout.clone()),
         launcher,
+        Arc::new(hosts),
         Arc::new(KernelMounter),
     );
     let controller = ControllerService::new(layout.clone(), "node-1".into(), supervisor);
@@ -1310,6 +1314,20 @@ async fn a_delete_without_a_claim_record_says_nothing_was_removed() {
     let base = dir.path().join("volumes");
     let socket = dir.path().join("csi.sock");
     let log = dir.path().join("plugin.log");
+    // The node's host keeper, which the plugin waits for.
+    let mut keeper = std::process::Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
+        .arg("--node-id=node-1")
+        .arg("--base-path")
+        .arg(&base)
+        .arg("--node-state")
+        .arg(dir.path().join("node"))
+        .arg("--agentfs-bin=/bin/false")
+        .arg("hosts")
+        .env_remove("NODE_NAME")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
         .arg(format!("--endpoint=unix://{}", socket.display()))
         .arg("--node-id=node-1")
@@ -1340,6 +1358,8 @@ async fn a_delete_without_a_claim_record_says_nothing_was_removed() {
         .await;
     child.kill().unwrap();
     child.wait().unwrap();
+    keeper.kill().unwrap();
+    keeper.wait().unwrap();
     let log = fs::read_to_string(&log).unwrap();
     answered.unwrap_or_else(|e| panic!("{e:?}: {log}"));
     let line = format!(

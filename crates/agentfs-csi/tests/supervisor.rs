@@ -23,7 +23,11 @@ use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::{VolumeHome, VolumeId, VolumeIdentity};
 use agentfs_csi::error::Error;
-use agentfs_csi::launcher::{Exit, Launcher, ProcessSpec, RecentLog, Spawned, push_line};
+use agentfs_csi::hosts::{Generation, HostSpec, Hosts, HostsError, HostsFuture, KeptHost};
+use agentfs_csi::launcher::{
+    Exit, Launcher, PluginIdentity, ProcessSpec, RecentLog, Spawned, home_host_spec, host_spec,
+    push_line,
+};
 use agentfs_csi::layout::{Layout, target_key};
 use agentfs_csi::mounter::Mounter;
 use agentfs_csi::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
@@ -40,16 +44,23 @@ const HOME_ID: &str = "0123abcd-0000-4000-8000-000000000001";
 /// One fake host.
 struct FakeHost {
     volume: String,
+    generation: Generation,
     requests: Arc<Mutex<Vec<Request>>>,
     exit: Arc<watch::Sender<Option<Exit>>>,
     kill: Option<oneshot::Sender<()>>,
+    /// Where `connect` hands it a connection.
+    conns: tokio::sync::mpsc::UnboundedSender<tokio::net::UnixStream>,
 }
 
 #[derive(Default)]
 struct World {
     hosts: Vec<FakeHost>,
     specs: Vec<ProcessSpec>,
-    /// At EOF a host exits with this code; `None`: when the test says.
+    /// The last host's generation.
+    generation: u64,
+    /// The node's layout, which hosts' command lines are built with.
+    layout: Option<Layout>,
+    /// At `stop` a host exits with this code; `None`: when the test says.
     eof_exit: Option<i32>,
     /// What hosts answer a fork create or end with, instead of `forked`
     /// (fork 1) or `ended`.
@@ -78,7 +89,8 @@ struct World {
 struct Fake {
     world: Arc<Mutex<World>>,
     /// Every event, in order: `spawn host v`, `open <target>`, `close
-    /// <target>`, `reconcile`, `eof host v`.
+    /// <target>`, `reconcile`, `stop host v` (asked `stop`), `disconnected
+    /// host v` (a connection ended).
     log: Arc<watch::Sender<Vec<String>>>,
     /// Requests (as `describe` names them) whose replies wait until the
     /// test releases them.
@@ -165,40 +177,117 @@ fn describe(request: &Request) -> String {
         Request::ForkEnd { key } => format!("fork_end {}", key.as_str()),
         Request::Publish { .. } => "publish".into(),
         Request::Unpublish => "unpublish".into(),
+        Request::Stop => "stop".into(),
     }
 }
 
 impl Launcher for Fake {
+    /// `agentfs init`: the volume made.
     fn spawn(&self, spec: ProcessSpec) -> io::Result<Spawned> {
         let state = PathBuf::from(arg_after(&spec, "--state").unwrap());
         self.world.lock().unwrap().specs.push(spec.clone());
         let (exit_tx, exited) = watch::channel(None);
-        let exit_tx = Arc::new(exit_tx);
-        if !spec.control {
-            // `agentfs init`: the volume made.
-            fs::create_dir_all(state.join("history.git")).unwrap();
-            Self::event(&self.log, spec.label.clone());
-            let recent_log: RecentLog = Arc::default();
-            if arg_after(&spec, "--home").is_some() {
-                push_line(&recent_log, format!("home created {HOME_ID}"));
-            }
-            exit_tx.send(Some(Exit::Code(0))).unwrap();
-            return Ok(Spawned {
-                pid: 1,
-                exited,
-                recent_log,
-                control: None,
-            });
+        fs::create_dir_all(state.join("history.git")).unwrap();
+        Self::event(&self.log, spec.label.clone());
+        let recent_log: RecentLog = Arc::default();
+        if arg_after(&spec, "--home").is_some() {
+            push_line(&recent_log, format!("home created {HOME_ID}"));
         }
-        let volume = spec.label.strip_prefix("host ").unwrap().to_owned();
-        let name = arg_after(&spec, "--volume").unwrap();
-        let id = arg_after(&spec, "--volume-id")
+        exit_tx.send(Some(Exit::Code(0))).unwrap();
+        Ok(Spawned {
+            pid: 1,
+            exited,
+            recent_log,
+        })
+    }
+
+    fn signal(&self, _: u32, _: Signal) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Hosts for Fake {
+    fn start(&self, spec: HostSpec) -> HostsFuture<'_, Result<KeptHost, HostsError>> {
+        Box::pin(async move { Ok(self.start_host(spec)) })
+    }
+
+    fn connect(&self, host: &KeptHost) -> HostsFuture<'_, io::Result<tokio::net::UnixStream>> {
+        let generation = host.generation;
+        Box::pin(async move {
+            let (ours, theirs) = tokio::net::UnixStream::pair()?;
+            let conns = self
+                .world
+                .lock()
+                .unwrap()
+                .hosts
+                .iter()
+                .find(|h| h.generation == generation)
+                .map(|h| h.conns.clone());
+            // A host that has ended takes no connection: its peer is gone.
+            if let Some(conns) = conns {
+                let _ = conns.send(theirs);
+            }
+            Ok(ours)
+        })
+    }
+}
+
+impl Fake {
+    /// Every fake host still running, as a keeper's hello lists them.
+    fn running(&self) -> Vec<KeptHost> {
+        self.world
+            .lock()
+            .unwrap()
+            .hosts
+            .iter()
+            .filter(|h| h.exit.borrow().is_none())
+            .map(|h| KeptHost {
+                volume: h.volume.clone(),
+                generation: h.generation,
+                control: PathBuf::from(format!("/n/run/hosts/{}.sock", h.generation.0)),
+                exited: h.exit.subscribe(),
+                recent_log: Arc::default(),
+            })
+            .collect()
+    }
+
+    /// A fake host of `spec`: it takes one connection at a time, writes its
+    /// hello (the views it serves) on each, answers each request by its id,
+    /// and goes on at the end of a connection. `stop` is answered
+    /// `stopping` and logged `stop host v`; then it exits with `eof_exit`'s
+    /// code, or when the test says.
+    fn start_host(&self, spec: HostSpec) -> KeptHost {
+        let control = PathBuf::from("/n/run/hosts/x.sock");
+        let layout = self.world.lock().unwrap().layout.clone().unwrap();
+        let process = match &spec.home {
+            None => host_spec(
+                &layout,
+                &spec.volume,
+                &spec.name,
+                &PluginIdentity::default(),
+                control.clone(),
+            ),
+            Some(home) => home_host_spec(
+                &layout,
+                &spec.volume,
+                &spec.name,
+                &PluginIdentity::default(),
+                home,
+                control.clone(),
+            ),
+        };
+        let volume = spec.volume.clone();
+        let name = spec.name.as_str().to_owned();
+        let id = arg_after(&process, "--volume-id")
             .unwrap_or_else(|| "01234567-89ab-4def-8123-456789abcdef".to_owned());
-        let (ours, theirs) = tokio::net::UnixStream::pair()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (kill, mut killed) = oneshot::channel();
-        let (eof_exit, hello_v, refuse, busy, start_log) = {
+        let (exit_tx, exited) = watch::channel(None);
+        let exit_tx = Arc::new(exit_tx);
+        let (conns, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (generation, eof_exit, hello_v, refuse, busy, start_log) = {
             let mut world = self.world.lock().unwrap();
+            world.specs.push(process);
             let busy = if world.busy_starts > 0 {
                 Some(75)
             } else {
@@ -210,13 +299,18 @@ impl Launcher for Fake {
             } else {
                 world.refuse_reopen.clone()
             };
+            world.generation += 1;
+            let generation = Generation(world.generation);
             world.hosts.push(FakeHost {
                 volume: volume.clone(),
+                generation,
                 requests: requests.clone(),
                 exit: exit_tx.clone(),
                 kill: Some(kill),
+                conns,
             });
             (
+                generation,
                 world.eof_exit,
                 world.hello_v.unwrap_or(HOST_PROTOCOL),
                 refuse,
@@ -225,125 +319,168 @@ impl Launcher for Fake {
             )
         };
         Self::event(&self.log, format!("spawn host {volume}"));
+        let recent_log: RecentLog = Arc::default();
+        let kept = KeptHost {
+            volume: volume.clone(),
+            generation,
+            control,
+            exited,
+            recent_log: recent_log.clone(),
+        };
         if let Some(code) = busy {
-            // No hello: its stream ends, and it exits 75 (busy) or the
+            // No hello: it takes no connection, and exits 75 (busy) or the
             // start's code.
-            drop(theirs);
-            exit_tx.send(Some(Exit::Code(code))).unwrap();
-            let recent_log: RecentLog = Arc::default();
             for line in start_log {
                 push_line(&recent_log, line);
             }
-            return Ok(Spawned {
-                pid: 2,
-                exited,
-                recent_log,
-                control: Some(ours),
-            });
+            self.world.lock().unwrap().hosts.last_mut().unwrap().conns =
+                tokio::sync::mpsc::unbounded_channel().0;
+            exit_tx.send(Some(Exit::Code(code))).unwrap();
+            return kept;
         }
         let log = self.log.clone();
         let world = self.world.clone();
         let held = self.held.clone();
         tokio::spawn(async move {
-            let (read, write) = theirs.into_split();
-            let write = Arc::new(AsyncMutex::new(write));
-            let hello = format!("{{\"v\":{hello_v},\"volume\":\"{name}\",\"id\":\"{id}\"}}\n");
-            write
-                .lock()
-                .await
-                .write_all(hello.as_bytes())
-                .await
-                .unwrap();
-            let mut lines = BufReader::new(read).lines();
+            let mut served: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut stopped = false;
             loop {
-                tokio::select! {
+                let stream = tokio::select! {
                     _ = &mut killed => {
-                        // Held replies are never written: the stream ends.
-                        let _ = write.lock().await.shutdown().await;
-                        drop(lines);
                         exit_tx.send(Some(Exit::Signal(9))).unwrap();
                         return;
                     }
-                    line = lines.next_line() => {
-                        let Ok(Some(line)) = line else { break };
-                        let Envelope { id, body: request } =
-                            serde_json::from_str::<Envelope<Request>>(&line).unwrap();
-                        Fake::event(&log, describe(&request));
-                        let reply = match &request {
-                            Request::Open(view) if refuse.as_ref() == Some(&view.at) => {
-                                Reply::Refused(Refusal {
-                                    kind: RefusalKind::ForkTaken,
-                                    message: "refused: ForkTaken".into(),
-                                })
-                            }
-                            Request::Open(_) => Reply::Opened {
-                                tree: agentfs_contracts::tree::TreeId::Root,
-                                stacked: false,
-                            },
-                            Request::Close { .. } => Reply::Closed,
-                            Request::Publish { .. } | Request::Unpublish => {
-                                let mut world = world.lock().unwrap();
-                                let queue = if matches!(request, Request::Publish { .. }) {
-                                    &mut world.publish
-                                } else {
-                                    &mut world.unpublish
-                                };
-                                Reply::Phase {
-                                    record: None,
-                                    answer: queue.pop_front().unwrap_or(Answer::Ok),
+                    stream = incoming.recv() => match stream {
+                        Some(stream) => stream,
+                        None => return,
+                    },
+                };
+                let (read, write) = stream.into_split();
+                let write = Arc::new(AsyncMutex::new(write));
+                let views: Vec<serde_json::Value> = served
+                    .iter()
+                    .map(|at| {
+                        serde_json::json!({
+                            "at": at,
+                            "tree": "root",
+                            "label": format!("csi-{}", target_key(at)),
+                            "read_only": false,
+                        })
+                    })
+                    .collect();
+                let hello = format!(
+                    "{}\n",
+                    serde_json::json!({"v": hello_v, "volume": name, "id": id, "views": views})
+                );
+                if write
+                    .lock()
+                    .await
+                    .write_all(hello.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let mut lines = BufReader::new(read).lines();
+                loop {
+                    tokio::select! {
+                        _ = &mut killed => {
+                            // Held replies are never written: the stream ends.
+                            let _ = write.lock().await.shutdown().await;
+                            drop(lines);
+                            exit_tx.send(Some(Exit::Signal(9))).unwrap();
+                            return;
+                        }
+                        line = lines.next_line() => {
+                            let Ok(Some(line)) = line else { break };
+                            let Envelope { id, body: request } =
+                                serde_json::from_str::<Envelope<Request>>(&line).unwrap();
+                            if matches!(request, Request::Stop) {
+                                if !stopped {
+                                    Fake::event(&log, format!("stop host {volume}"));
+                                    stopped = true;
                                 }
-                            }
-                            Request::Reconcile => Reply::Reconciled { ended: 0 },
-                            Request::ForkCreate { .. } | Request::ForkEnd { .. } => {
-                                let refusal = world.lock().unwrap().fork_refusal;
-                                match (refusal, &request) {
-                                    (Some(kind), _) => Reply::Refused(Refusal {
-                                        kind,
-                                        message: format!("refused: {kind:?}"),
-                                    }),
-                                    (None, Request::ForkCreate { .. }) => Reply::Forked {
-                                        tree: TreeId::Fork(1),
-                                    },
-                                    (None, _) => Reply::Ended,
+                                let line = format!("{{\"id\":{id},\"body\":\"stopping\"}}\n");
+                                let _ = write.lock().await.write_all(line.as_bytes()).await;
+                                if let Some(code) = eof_exit {
+                                    let _ = write.lock().await.shutdown().await;
+                                    exit_tx.send(Some(Exit::Code(code))).unwrap();
+                                    return;
                                 }
+                                continue;
                             }
-                        };
-                        let name = describe(&request);
-                        requests.lock().unwrap().push(request);
-                        let mut line = serde_json::to_string(&Envelope { id, body: reply }).unwrap();
-                        line.push('\n');
-                        let is_held = held.borrow().contains(&name);
-                        let mut free = held.subscribe();
-                        let writer = write.clone();
-                        let replied = async move {
-                            let _ = free.wait_for(|h| !h.contains(&name)).await;
-                            writer.lock().await.write_all(line.as_bytes()).await.is_ok()
-                        };
-                        if is_held {
-                            tokio::spawn(replied);
-                        } else if !replied.await {
-                            break;
+                            Fake::event(&log, describe(&request));
+                            let reply = match &request {
+                                Request::Open(view) if refuse.as_ref() == Some(&view.at) => {
+                                    Reply::Refused(Refusal {
+                                        kind: RefusalKind::ForkTaken,
+                                        message: "refused: ForkTaken".into(),
+                                    })
+                                }
+                                Request::Open(view) => {
+                                    served.insert(view.at.clone());
+                                    Reply::Opened {
+                                        tree: agentfs_contracts::tree::TreeId::Root,
+                                        stacked: false,
+                                    }
+                                }
+                                Request::Close { at } => {
+                                    served.remove(at);
+                                    Reply::Closed
+                                }
+                                Request::Publish { .. } | Request::Unpublish => {
+                                    let mut world = world.lock().unwrap();
+                                    let queue = if matches!(request, Request::Publish { .. }) {
+                                        &mut world.publish
+                                    } else {
+                                        &mut world.unpublish
+                                    };
+                                    Reply::Phase {
+                                        record: None,
+                                        answer: queue.pop_front().unwrap_or(Answer::Ok),
+                                    }
+                                }
+                                Request::Reconcile => Reply::Reconciled { ended: 0 },
+                                Request::ForkCreate { .. } | Request::ForkEnd { .. } => {
+                                    let refusal = world.lock().unwrap().fork_refusal;
+                                    match (refusal, &request) {
+                                        (Some(kind), _) => Reply::Refused(Refusal {
+                                            kind,
+                                            message: format!("refused: {kind:?}"),
+                                        }),
+                                        (None, Request::ForkCreate { .. }) => Reply::Forked {
+                                            tree: TreeId::Fork(1),
+                                        },
+                                        (None, _) => Reply::Ended,
+                                    }
+                                }
+                                Request::Stop => unreachable!("answered above"),
+                            };
+                            let name = describe(&request);
+                            requests.lock().unwrap().push(request);
+                            let mut line =
+                                serde_json::to_string(&Envelope { id, body: reply }).unwrap();
+                            line.push('\n');
+                            let is_held = held.borrow().contains(&name);
+                            let mut free = held.subscribe();
+                            let writer = write.clone();
+                            let replied = async move {
+                                let _ = free.wait_for(|h| !h.contains(&name)).await;
+                                writer.lock().await.write_all(line.as_bytes()).await.is_ok()
+                            };
+                            if is_held {
+                                tokio::spawn(replied);
+                            } else if !replied.await {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            drop(lines);
-            let _ = write.lock().await.shutdown().await;
-            Fake::event(&log, format!("eof host {volume}"));
-            if let Some(code) = eof_exit {
-                exit_tx.send(Some(Exit::Code(code))).unwrap();
+                // The connection ended: the host goes on serving.
+                Fake::event(&log, format!("disconnected host {volume}"));
             }
         });
-        Ok(Spawned {
-            pid: 2,
-            exited,
-            recent_log: Arc::default(),
-            control: Some(ours),
-        })
-    }
-
-    fn signal(&self, _: u32, _: Signal) -> io::Result<()> {
-        Ok(())
+        kept
     }
 }
 
@@ -391,9 +528,11 @@ impl Node {
         fs::write(layout.profiles.join("p.config"), "").unwrap();
         fs::write(layout.profiles.join("p.exclude"), "*.tmp\n").unwrap();
         let fake = Fake::new();
+        fake.world.lock().unwrap().layout = Some(layout.clone());
         let table = Arc::new(Table::default());
         let sup = Supervisor::new(
             NodeConfig::new("node-1", layout.clone()),
+            Arc::new(fake.clone()),
             Arc::new(fake.clone()),
             table.clone(),
         );
@@ -448,6 +587,17 @@ impl Node {
             },
         )
         .unwrap();
+    }
+
+    /// A new supervisor of this node, on the same keeper (the fake): the
+    /// plugin restarted.
+    fn restart(&self) -> Arc<Supervisor> {
+        Supervisor::new(
+            NodeConfig::new("node-1", self.layout.clone()),
+            Arc::new(self.fake.clone()),
+            Arc::new(self.fake.clone()),
+            self.table.clone(),
+        )
     }
 
     fn spec(&self, i: usize) -> ProcessSpec {
@@ -571,13 +721,13 @@ async fn one_host_per_volume_and_the_last_view_stops_it() {
     n.sup.unpublish("w", &b).await.unwrap();
     assert!(!b.exists(), "the target directory is removed");
     assert!(
-        !n.fake.events().contains(&"eof host v".to_owned()),
+        !n.fake.events().contains(&"stop host v".to_owned()),
         "a view remains: the host serves on"
     );
     let sup = n.sup.clone();
     let a2 = a.clone();
     let last = tokio::spawn(async move { sup.unpublish("v", &a2).await });
-    n.fake.until("eof host v", 1).await;
+    n.fake.until("stop host v", 1).await;
     tokio::task::yield_now().await;
     assert!(!last.is_finished(), "unpublish waits for the host's exit");
     n.fake.exit(0, Exit::Code(0));
@@ -696,7 +846,7 @@ async fn reconcile_drops_a_record_whose_target_is_gone() {
     }
     // An older driver's node state is listed and left alone.
     fs::create_dir_all(n.layout.published_dir().join("old")).unwrap();
-    let report = n.sup.reconcile().await;
+    let report = n.sup.reconcile(Vec::new()).await;
     assert_eq!(report.hosts, 1);
     assert_eq!(report.views, 1);
     assert_eq!(report.dropped, 1);
@@ -709,8 +859,6 @@ async fn reconcile_drops_a_record_whose_target_is_gone() {
     );
     assert!(!n.layout.published("w").exists());
     assert!(n.layout.published("v").exists());
-    n.sup.shutdown().await;
-    n.fake.until("eof host v", 1).await;
 }
 
 /// Release starts the volume's host with no view and stops it: Ok on its
@@ -722,7 +870,10 @@ async fn release_starts_the_host_and_stops_it() {
     n.sup.release("v").await.unwrap();
     assert_eq!(n.fake.hosts(), 1, "a host was started");
     assert_eq!(n.fake.world.lock().unwrap().hosts[0].volume, "v");
-    assert_eq!(n.fake.events(), ["spawn host v", "reconcile", "eof host v"]);
+    assert_eq!(
+        n.fake.events(),
+        ["spawn host v", "reconcile", "stop host v"]
+    );
     n.fake.world.lock().unwrap().eof_exit = Some(1);
     let err = n.sup.release("v").await.unwrap_err();
     assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
@@ -800,7 +951,7 @@ async fn create_fork_starts_a_host_for_the_call_and_stops_it() {
     assert_eq!(tree, TreeId::Fork(1));
     assert_eq!(
         n.fake.events(),
-        ["spawn host v", "reconcile", "fork_create f", "eof host v"]
+        ["spawn host v", "reconcile", "fork_create f", "stop host v"]
     );
     assert_eq!(
         n.fake.requests(0)[1],
@@ -842,7 +993,7 @@ async fn create_fork_starts_a_host_for_the_call_and_stops_it() {
         assert_eq!(err.to_string(), format!("refused: {kind:?}"));
     }
     let hosts = n.fake.hosts();
-    n.fake.until("eof host v", hosts).await;
+    n.fake.until("stop host v", hosts).await;
 }
 
 /// With the volume's host running for a view, a fork create and end use
@@ -881,7 +1032,7 @@ async fn end_fork_maps_an_unknown_or_ended_key_to_ok() {
     n.sup.end_fork("v", key("f")).await.unwrap();
     assert_eq!(
         n.fake.events(),
-        ["spawn host v", "reconcile", "fork_end f", "eof host v"]
+        ["spawn host v", "reconcile", "fork_end f", "stop host v"]
     );
     for kind in [RefusalKind::KeyUnknown, RefusalKind::KeyEnded] {
         n.fake.world.lock().unwrap().fork_refusal = Some(kind);
@@ -893,7 +1044,7 @@ async fn end_fork_maps_an_unknown_or_ended_key_to_ok() {
         Error::Unavailable(_)
     ));
     assert_eq!(n.fake.hosts(), 4);
-    n.fake.until("eof host v", 4).await;
+    n.fake.until("stop host v", 4).await;
 }
 
 /// A fork claim's view is on its source volume's host: it makes the
@@ -964,12 +1115,12 @@ async fn a_held_close_stalls_only_its_claim() {
     assert!(!a.exists());
     assert_eq!(n.fake.hosts(), 1);
     assert!(
-        !n.fake.events().contains(&"eof host v".to_owned()),
+        !n.fake.events().contains(&"stop host v".to_owned()),
         "b's view keeps the host: {:?}",
         n.fake.events()
     );
     n.sup.unpublish("b", &b).await.unwrap();
-    n.fake.until("eof host v", 1).await;
+    n.fake.until("stop host v", 1).await;
 }
 
 /// The last record's unpublish racing another claim's publish whose open
@@ -987,7 +1138,7 @@ async fn a_publish_in_flight_keeps_its_host() {
     n.fake.until(&open_b, 1).await;
     n.sup.unpublish("a", &a).await.unwrap();
     assert!(
-        !n.fake.events().contains(&"eof host v".to_owned()),
+        !n.fake.events().contains(&"stop host v".to_owned()),
         "b's open in flight keeps the host: {:?}",
         n.fake.events()
     );
@@ -997,9 +1148,9 @@ async fn a_publish_in_flight_keeps_its_host() {
     let records = records::load_published(&n.layout).0;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].target, b);
-    assert!(!n.fake.events().contains(&"eof host v".to_owned()));
+    assert!(!n.fake.events().contains(&"stop host v".to_owned()));
     n.sup.unpublish("b", &b).await.unwrap();
-    n.fake.until("eof host v", 1).await;
+    n.fake.until("stop host v", 1).await;
 }
 
 /// A publish whose caller gives up while its open is with the host still
@@ -1035,14 +1186,17 @@ async fn a_cancelled_publish_still_records_its_view() {
         "one open: {events:?}"
     );
     assert!(!events.iter().any(|e| e.starts_with("close")), "{events:?}");
-    assert!(!events.contains(&"eof host v".to_owned()));
+    assert!(!events.contains(&"stop host v".to_owned()));
 }
 
 /// The plugin shuts down while a spawned unpublish, whose caller gave up,
-/// waits on a held close: the host's channel is closed anyway, so it sees
-/// EOF at once, and the shutdown ends.
+/// waits on a held close: the shutdown ends at once, stops no host and
+/// ends its connection; the host goes on serving, and the record stays for
+/// the next plugin.
+///
+/// Mutation: `shutdown` still asks `stop`.
 #[tokio::test(start_paused = true)]
-async fn shutdown_closes_a_host_an_unpublish_still_waits_on() {
+async fn a_plugin_shutdown_leaves_its_hosts_running() {
     let n = Node::new();
     n.volume("v");
     let a = n.target("a");
@@ -1056,13 +1210,102 @@ async fn shutdown_closes_a_host_an_unpublish_still_waits_on() {
     tokio::time::timeout(std::time::Duration::from_secs(60), n.sup.shutdown())
         .await
         .expect("the shutdown ends");
-    n.fake.until("eof host v", 1).await;
+    n.fake.until("disconnected host v", 1).await;
     settle().await;
+    assert!(
+        !n.fake.events().contains(&"stop host v".to_owned()),
+        "{:?}",
+        n.fake.events()
+    );
+    assert_eq!(n.fake.running().len(), 1, "the host runs on");
     assert!(
         n.layout.published("a").exists(),
         "the view is left for the next plugin, its record kept"
     );
     assert!(n.table.detaches.lock().unwrap().is_empty());
+}
+
+/// A published record of claim `handle` on `volume` at `target`, as
+/// NodePublish writes it.
+fn record_at(n: &Node, handle: &str, volume: &str, target: &Path) {
+    records::store_published(
+        &n.layout,
+        &PublishedRecord {
+            v: RECORD_VERSION,
+            handle: handle.into(),
+            volume: volume.into(),
+            tree: TreeRef::Root,
+            target: target.to_path_buf(),
+            read_only: false,
+            pod: PodContext::default(),
+            label: ClientLabel::parse(&format!("csi-{}", target_key(target))).unwrap(),
+        },
+    )
+    .unwrap();
+}
+
+/// A restarted plugin reconnects to the running host: it opens only the
+/// recorded view the host does not serve (one recorded while the plugin
+/// was down), closes the view it serves that no record names (its
+/// NodePublish never answered), and reconciles; nothing served is opened
+/// again, and no host is started.
+///
+/// Mutations: adoption replays every record; the diff ignores served views.
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_opens_only_the_missing_views_and_closes_the_unrecorded() {
+    let n = Node::new();
+    n.volume("v");
+    let (a, b, c) = (n.target("a"), n.target("b"), n.target("c"));
+    n.sup.publish(n.view("a", "v", &a)).await.unwrap();
+    n.sup.publish(n.view("b", "v", &b)).await.unwrap();
+    n.sup.shutdown().await;
+    n.fake.until("disconnected host v", 1).await;
+    // While no plugin ran: b's record went (its NodePublish never
+    // answered), and c's came (one the host does not serve).
+    records::remove_published(&n.layout, "b").unwrap();
+    fs::create_dir_all(&c).unwrap();
+    record_at(&n, "c", "v", &c);
+    let before = n.fake.requests(0).len();
+    let restarted = n.restart();
+    let report = restarted.reconcile(n.fake.running()).await;
+    assert_eq!(report.reconnected, 1);
+    assert_eq!(report.hosts, 0, "no host was started");
+    assert_eq!(n.fake.hosts(), 1);
+    let after: Vec<String> = n.fake.requests(0)[before..].iter().map(describe).collect();
+    assert_eq!(
+        after,
+        [
+            format!("close {}", b.display()),
+            format!("open {}", c.display()),
+            "reconcile".to_owned(),
+        ]
+    );
+    // The adopted host serves: an unpublish closes its view on it.
+    restarted.unpublish("a", &a).await.unwrap();
+    assert_eq!(
+        describe(n.fake.requests(0).last().unwrap()),
+        format!("close {}", a.display())
+    );
+}
+
+/// A reconnect to a host with no record left stops it: the volume is idle.
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_stops_an_idle_host() {
+    let n = Node::new();
+    n.volume("v");
+    let a = n.target("a");
+    n.sup.publish(n.view("a", "v", &a)).await.unwrap();
+    n.sup.shutdown().await;
+    records::remove_published(&n.layout, "a").unwrap();
+    let restarted = n.restart();
+    let report = restarted.reconcile(n.fake.running()).await;
+    assert_eq!(report.reconnected, 1);
+    n.fake.until("stop host v", 1).await;
+    let after: Vec<String> = n.fake.requests(0).iter().map(describe).collect();
+    assert!(
+        after.contains(&format!("close {}", a.display())),
+        "{after:?}"
+    );
 }
 
 /// A host that exits while a publish's open is in flight, and whose
@@ -1167,7 +1410,6 @@ async fn a_host_of_another_protocol_is_refused_and_not_retried() {
         "{message}"
     );
     assert_eq!(n.fake.hosts(), 1);
-    n.fake.until("eof host v", 1).await;
     // At plugin start, a record of the volume: one try, no restart.
     records::store_published(
         &n.layout,
@@ -1184,7 +1426,7 @@ async fn a_host_of_another_protocol_is_refused_and_not_retried() {
     )
     .unwrap();
     fs::create_dir_all(&a).unwrap();
-    let report = n.sup.reconcile().await;
+    let report = n.sup.reconcile(Vec::new()).await;
     assert_eq!(report.hosts, 0);
     tokio::time::sleep(std::time::Duration::from_secs(600)).await;
     assert_eq!(n.fake.hosts(), 2, "not tried again: {:?}", n.fake.events());
@@ -1248,7 +1490,7 @@ async fn a_busy_restart_waits_for_the_lease() {
         .unwrap()
         .expect("the test takes the lease");
     n.fake.world.lock().unwrap().busy_starts = 1;
-    let report = n.sup.reconcile().await;
+    let report = n.sup.reconcile(Vec::new()).await;
     assert_eq!(report.hosts, 0);
     settle().await;
     tokio::time::advance(10 * max).await;
@@ -1480,7 +1722,7 @@ async fn replay_never_publishes() {
     fs::create_dir_all(&a).unwrap();
     published(&n, "v", &a);
     write_phase(&n, HOME_ID, serving());
-    let report = n.sup.reconcile().await;
+    let report = n.sup.reconcile(Vec::new()).await;
     assert_eq!(report.hosts, 1);
     n.fake.until("reconcile", 1).await;
     let requests = n.fake.requests(0);
@@ -1491,8 +1733,8 @@ async fn replay_never_publishes() {
     assert!(!requests.iter().any(is_publish), "{requests:?}");
 }
 
-/// The plugin's shutdown closes a home host's channel and never asks
-/// `unpublish`: the line stays held for the next host.
+/// The plugin's shutdown ends its connection to a home host and never asks
+/// `unpublish` or `stop`: the line stays held, and the host runs on.
 ///
 /// Mutation: send `Unpublish` at the shutdown.
 #[tokio::test(start_paused = true)]
@@ -1502,7 +1744,8 @@ async fn plugin_restart_keeps_line() {
     let a = n.target("a");
     n.sup.publish(n.view("v", "v", &a)).await.unwrap();
     n.sup.shutdown().await;
-    n.fake.until("eof host v", 1).await;
+    n.fake.until("disconnected host v", 1).await;
+    assert!(!n.fake.events().contains(&"stop host v".to_owned()));
     let requests = n.fake.requests(0);
     assert!(
         !requests.iter().any(|r| matches!(r, Request::Unpublish)),
@@ -1565,7 +1808,7 @@ async fn reconcile_starts_a_host_per_unsettled_cache() {
     );
     let settled = "0123abcd-0000-4000-8000-000000000002";
     n.remote_with(settled, settled);
-    let report = n.sup.reconcile().await;
+    let report = n.sup.reconcile(Vec::new()).await;
     assert_eq!((report.caches, report.hosts), (1, 1), "{report:?}");
     assert_eq!(n.spec(0).label, format!("host {HOME_ID}"));
     assert!(n.layout.csi_json(HOME_ID).exists());

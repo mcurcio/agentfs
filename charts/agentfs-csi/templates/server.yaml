@@ -18,7 +18,7 @@ agentfs-git-server, HTTPS only, with three containers:
   cannot read its key.
 
 A NetworkPolicy (server.networkPolicy) admits traffic to the pod only from
-this chart's node plugin pods, and server.networkPolicy.extraPeers, on its
+this chart's node plugin and hosts pods, and server.networkPolicy.extraPeers, on its
 HTTPS port.
 */}}
 {{- if .Values.server.enabled }}
@@ -136,6 +136,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: agentfs-csi-node
+        # The hosts pod: a server-homed volume's host pushes and fetches.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentfs-csi-hosts
         {{- with .extraPeers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

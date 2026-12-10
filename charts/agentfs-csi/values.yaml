@@ -78,34 +78,53 @@ basePath:
 node:
   # -- The node plugin's priority class.
   priorityClassName: system-node-critical
-  # -- A stopping plugin closes each host's standard input: the hosts
-  # drain, making their last commits, and exit within this grace.
-  terminationGracePeriodSeconds: 60
+  # -- A stopping plugin stops no host: it ends its connections to them.
+  terminationGracePeriodSeconds: 30
   # -- Where the node keeps its published records
   # (`--node-state`); must survive plugin restarts.
   stateDir: /var/lib/agentfs-csi/node
   # -- More `agentfs-csi` flags (docs/configuration.md), e.g.
   # `--backoff-max=30s`.
   extraArgs: []
-  # -- Environment of the node plugin, inherited by every volume's
+  # -- Environment of the node plugin and its `agentfs init` children; the
+  # hosts take theirs from `hosts.env`.
+  env:
+    - name: OTEL_SDK_DISABLED
+      value: "true"
+  # -- The agentfs-csi container's resources. The hosts run in the hosts
+  # pod, outside these limits.
+  resources: {}
+  # -- Annotations on the node plugin's pods.
+  podAnnotations: {}
+  # -- The node selector of the node plugin and the hosts pod: the two run
+  # on the same nodes.
+  nodeSelector: {}
+  # -- The node plugin and the hosts pod run on every node by default.
+  tolerations:
+    - operator: Exists
+  # -- The affinity of the node plugin and the hosts pod.
+  affinity: {}
+
+# The hosts pod: `agentfs-csi hosts`, the host keeper, on every node of the
+# node plugin. It starts and parents each volume's `agentfs host`, so a
+# restart of the node plugin keeps every view open. It holds no API token,
+# has no liveness probe (a restart would cut every host) and no resources
+# (an out-of-memory kill would take every host of the node at once).
+hosts:
+  # -- The hosts pod's priority class.
+  priorityClassName: system-node-critical
+  # -- A stopping keeper sends SIGTERM to each host: the hosts drain,
+  # making their last commits, and exit within this grace.
+  terminationGracePeriodSeconds: 60
+  # -- Environment of the host keeper, inherited by every volume's
   # `agentfs host`: the `OTEL_*` variables (docs/telemetry.md), which
   # export the `agentfs.not_built` gauge. Point
   # `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector to turn telemetry on.
   env:
     - name: OTEL_SDK_DISABLED
       value: "true"
-  # -- The agentfs-csi container's resources. Every `agentfs host` on the
-  # node runs in this container, inside these limits.
-  resources: {}
-  # -- Annotations on the node plugin's pods.
+  # -- Annotations on the hosts pods.
   podAnnotations: {}
-  # -- The node plugin's node selector.
-  nodeSelector: {}
-  # -- The node plugin runs on every node by default.
-  tolerations:
-    - operator: Exists
-  # -- The node plugin's affinity.
-  affinity: {}
 
 # The controller Deployment: csi-attacher beside agentfs-csi in its
 # controller-only mode, unprivileged, holding no volume. Kubernetes
@@ -244,8 +263,8 @@ server:
   producerMaxBytes: 67108864
   networkPolicy:
     # -- A NetworkPolicy admitting traffic to the server's pod only from this
-    # chart's node plugin pods (the only ones that reach it), on its HTTPS
-    # port. It holds only on a CNI that enforces NetworkPolicy.
+    # chart's node plugin and hosts pods (the only ones that reach it), on
+    # its HTTPS port. It holds only on a CNI that enforces NetworkPolicy.
     enabled: true
     # -- More peers admitted to the server's HTTPS port, each a
     # NetworkPolicyPeer (`ipBlock`, `namespaceSelector`, `podSelector`): the

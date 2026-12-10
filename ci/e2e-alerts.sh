@@ -88,7 +88,8 @@ assert_contains "$(cat "$MOUNT_LOG")" "not built: remote.origin.url (alarms): " 
 
 step "a remote-backed volume whose home refuses its pushes"
 # Made on a local home, then hosted by `agentfs host --home` (as the CSI
-# driver's plugin starts it: its standard input a socket the plugin holds)
+# driver's host keeper starts it: its standard input a listening Unix
+# socket, its control socket, which the test connects to)
 # from a cache under --cache. The plugin's `publish` is sent until the host
 # serves; then a pre-receive hook refuses every push, and `unpublish` is
 # sent, as a planned move does: the host's release of the line is refused,
@@ -110,13 +111,17 @@ HOST_LOG=$WORK/host.log
 HOST_PID_FILE=$WORK/host.pid
 PHASE=$WORK/node/caches/$HOME_ID/phase.json
 # --state is not read by a home host.
-python3 - "$HOST_PID_FILE" "$CLOSED" "$AGENTFS_BIN" --state "$WORK/unused" host --launcher csi --volume homed \
+python3 - "$HOST_PID_FILE" "$CLOSED" "$WORK/host.sock" "$AGENTFS_BIN" --state "$WORK/unused" host --launcher csi --volume homed \
   --home home --volume-id "$HOME_ID" --cache "$WORK/node" --include "$WORK/home.conf" --node node-a \
   2>"$HOST_LOG" <<'PY' &
 import json, socket, subprocess, sys, time
-ours, theirs = socket.socketpair()
-host = subprocess.Popen(sys.argv[3:], stdin=theirs, stdout=subprocess.DEVNULL)
-theirs.close()
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(sys.argv[3])
+listener.listen()
+host = subprocess.Popen(sys.argv[4:], stdin=listener, stdout=subprocess.DEVNULL)
+listener.close()
+ours = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ours.connect(sys.argv[3])
 with open(sys.argv[1], "w") as f:
     f.write(str(host.pid))
 reader = ours.makefile("rb")
@@ -154,10 +159,8 @@ while True:
     if reply is None or reply.get("phase", {}).get("answer") == "ok":
         break
     time.sleep(1)
-try:
-    ours.shutdown(socket.SHUT_WR)
-except OSError:
-    pass
+# The end of a connection is no stop: the host is asked to stop.
+ask({"op": "stop"})
 while reader.readline():
     pass
 sys.exit(host.wait())

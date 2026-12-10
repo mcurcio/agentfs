@@ -2,8 +2,13 @@
 //! parent that runs `agentfs host` writes to the host's standard input and
 //! reads back from it. Pure values, no I/O.
 //!
-//! The wire is one JSON object per line (`'\n'`). The host writes [`Hello`]
-//! once it serves. After it, the parent writes each [`Request`] in an
+//! The host's standard input is a listening Unix stream socket its starter
+//! bound and handed over (socket activation). The host accepts one
+//! connection at a time, the next only once the current one has ended, and
+//! the end of a connection is not a stop: [`Request::Stop`] is. The wire is
+//! one JSON object per line (`'\n'`). The host writes [`Hello`] on each
+//! connection, once it serves, listing the views it serves now. After it,
+//! the parent writes each [`Request`] in an
 //! [`Envelope`] with an id of its choosing, unique among its requests in
 //! flight, and need not wait for a reply before the next; the host answers
 //! each with one [`Reply`] in an envelope that echoes the id, in any order
@@ -11,7 +16,10 @@
 //! `close` that has not ended holds a resource it names ([`Resources`]), or
 //! behind an earlier waiting request that names one of them; every other
 //! request is answered at once. A duplicate id in flight is a malformed
-//! line.
+//! line. Ids are unique within a connection, and a reply goes only to the
+//! connection that asked: requests of a connection that ended are carried
+//! out and their replies dropped. Every request is safe to repeat on a
+//! later connection.
 //!
 //! A remote-backed volume's host (`agentfs host --home`) writes [`Hello`] as
 //! soon as it holds its cache's lock, before anything is laid out, and
@@ -34,20 +42,35 @@ use crate::trees::ForkSettings;
 use crate::volume::VolumeId;
 
 /// The protocol's version, in [`Hello::v`].
-pub const HOST_PROTOCOL: u32 = 3;
+pub const HOST_PROTOCOL: u32 = 4;
 
-/// The host's first line: a node-homed host's once the volume is staged, its
-/// domains restored, its view host started and its not-built settings
-/// logged; a remote-backed host's once it holds its cache's lock and has
-/// read its phase record, before anything is laid out. Always before any
-/// request is read. Unknown fields are allowed, so a parent reads a
-/// newer host's `v` and refuses it by version rather than as a malformed
-/// line.
+/// The host's first line on each connection: a node-homed host's once the
+/// volume is staged, its domains restored, its view host started and its
+/// not-built settings logged; a remote-backed host's once it holds its
+/// cache's lock and has read its phase record, before anything is laid out.
+/// Always before any request of the connection is read. Unknown fields are
+/// allowed, so a parent reads a newer host's `v` and refuses it by version
+/// rather than as a malformed line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub v: u32,
     pub volume: VolumeName,
     pub id: VolumeId,
+    /// The views served now; none before a remote-backed host serves.
+    /// Absent in an older host's hello, which is refused by its `v`.
+    #[serde(default)]
+    pub views: Vec<ServedView>,
+}
+
+/// A view a host serves, as its hello lists it: what a parent that
+/// reconnects compares with its records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServedView {
+    pub at: PathBuf,
+    pub tree: TreeId,
+    pub label: ClientLabel,
+    pub read_only: bool,
 }
 
 /// A tree as the parent names it: the root, or the open fork under a key.
@@ -100,6 +123,11 @@ pub enum Request {
     /// The plugin's NodeUnpublish of a remote-backed volume. Names no
     /// resource.
     Unpublish,
+    /// Stop the host: answered [`Reply::Stopping`], then with no view open
+    /// it drains and exits 0 once the volume is released; with views open
+    /// it ends its git children and exits 3, each view's mount left stale.
+    /// Repeated, answered `stopping` again. Names no resource.
+    Stop,
 }
 
 /// The host's answer to one request.
@@ -125,6 +153,8 @@ pub enum Reply {
         answer: Answer,
     },
     Refused(Refusal),
+    /// A `stop` taken: the exit follows.
+    Stopping,
 }
 
 /// A request the host did not carry out: its kind, and what to tell a person.
@@ -176,7 +206,7 @@ pub enum RefusalKind {
 /// {"id":7,"body":"closed"}
 /// ```
 ///
-/// Protocol v3 ([`HOST_PROTOCOL`]); wire lines pinned by this module's tests.
+/// Protocol v4 ([`HOST_PROTOCOL`]); wire lines pinned by this module's tests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope<T> {
@@ -242,7 +272,9 @@ impl Request {
                 fork: Some(key.clone()),
                 ..Resources::default()
             },
-            Self::Reconcile | Self::Publish { .. } | Self::Unpublish => Resources::default(),
+            Self::Reconcile | Self::Publish { .. } | Self::Unpublish | Self::Stop => {
+                Resources::default()
+            }
         }
     }
 }
@@ -276,9 +308,28 @@ mod tests {
                 id: VolumeId(uuid::Uuid::from_u128(
                     0x0123_4567_89ab_4def_8123_4567_89ab_cdef,
                 )),
+                views: vec![ServedView {
+                    at: PathBuf::from(
+                        "/var/lib/kubelet/pods/u1/volumes/kubernetes.io~csi/pv-1/mount",
+                    ),
+                    tree: TreeId::Root,
+                    label: ClientLabel::parse("csi-0123456789abcdef").unwrap(),
+                    read_only: false,
+                }],
             },
-            r#"{"v":3,"volume":"vol-a","id":"01234567-89ab-4def-8123-456789abcdef"}"#,
+            r#"{"v":4,"volume":"vol-a","id":"01234567-89ab-4def-8123-456789abcdef","views":[{"at":"/var/lib/kubelet/pods/u1/volumes/kubernetes.io~csi/pv-1/mount","tree":"root","label":"csi-0123456789abcdef","read_only":false}]}"#,
         );
+    }
+
+    /// A v3 hello, which has no views, is read: the parent refuses it by
+    /// its version, not as a malformed line.
+    #[test]
+    fn a_v3_hello_without_views_is_read() {
+        let hello: Hello = serde_json::from_str(
+            r#"{"v":3,"volume":"t","id":"01234567-89ab-4def-8123-456789abcdef"}"#,
+        )
+        .unwrap();
+        assert_eq!((hello.v, hello.views.len()), (3, 0));
     }
 
     #[test]
@@ -335,6 +386,14 @@ mod tests {
             r#"{"op":"publish","pod":{"pod_uid":"u1"}}"#,
         );
         pinned(&Request::Unpublish, r#"{"op":"unpublish"}"#);
+        pinned(&Request::Stop, r#"{"op":"stop"}"#);
+        pinned(
+            &Envelope {
+                id: 7,
+                body: Request::Stop,
+            },
+            r#"{"id":7,"body":{"op":"stop"}}"#,
+        );
     }
 
     #[test]
@@ -358,6 +417,7 @@ mod tests {
             r#"{"forked":{"tree":"fork/1"}}"#,
         );
         pinned(&Reply::Ended, r#""ended""#);
+        pinned(&Reply::Stopping, r#""stopping""#);
         pinned(
             &Reply::Phase {
                 record: None,
@@ -418,13 +478,13 @@ mod tests {
     #[test]
     fn a_hello_with_more_fields_is_read() {
         let hello: Hello = serde_json::from_str(
-            r#"{"v":4,"volume":"t","id":"01234567-89ab-4def-8123-456789abcdef","more":true}"#,
+            r#"{"v":5,"volume":"t","id":"01234567-89ab-4def-8123-456789abcdef","more":true}"#,
         )
         .unwrap();
-        assert_eq!(hello.v, 4);
+        assert_eq!(hello.v, 5);
     }
 
-    /// Protocol v3's envelope: a request and its reply, with the same id.
+    /// Protocol v4's envelope: a request and its reply, with the same id.
     #[test]
     fn envelopes_are_pinned() {
         pinned(
@@ -524,6 +584,11 @@ mod tests {
             Request::Reconcile.names(),
             Resources::default(),
             "reconcile names nothing"
+        );
+        assert_eq!(
+            Request::Stop.names(),
+            Resources::default(),
+            "stop names nothing"
         );
     }
 

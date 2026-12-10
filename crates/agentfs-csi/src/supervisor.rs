@@ -1,6 +1,10 @@
 //! The node plugin's supervisor (docs/csi.md): one `agentfs host` per volume
 //! in use on this node, each pod's view opened on it at the kubelet's
-//! target, and the hosts' recovery.
+//! target, and the hosts' recovery. The hosts are started and parented by
+//! the node's host keeper, in the hosts pod, which the supervisor reaches
+//! through the port [`Hosts`] (docs/target-architecture/future/csi-hosts-pod.md):
+//! a restart of the plugin leaves every host running, and the next plugin
+//! reconnects to them.
 //!
 //! - **Ensure** runs `agentfs init` for a claim's volume (Volume's ensure:
 //!   it creates the tree volume or finds it, and makes the profile's config
@@ -13,17 +17,18 @@
 //!   when no host runs), removes the record and the target directory, and
 //!   stops the host once the volume is idle.
 //! - **Starting a host** installs the profile's rule files (rules are read
-//!   when a volume opens), spawns the host and reads its hello (another
-//!   protocol version is refused, and never retried), then opens every
+//!   when a volume opens), asks the keeper to start the host, connects to
+//!   its control socket and reads its hello (another protocol version is
+//!   refused, and never retried), then opens every
 //!   recorded view of the volume whose target is still there (stacked over
 //!   a stale mount a crashed host left) and asks the host to reconcile,
 //!   which ends what no view uses any more. Only then do other calls see
 //!   the host.
-//! - **Stopping a host** closes its control channel, whatever clones of its
-//!   client other tasks hold: the host sees EOF. With no view open (every
-//!   stop the supervisor asks for) it drains and exits 0 once Volume has
-//!   released the volume; with views open (the plugin's shutdown) it ends
-//!   its git children, exits 3 and leaves the views stale for the next host.
+//! - **Stopping a host** asks it `stop`. With no view open (every stop the
+//!   supervisor asks for) it drains and exits 0 once Volume has released
+//!   the volume; with views open it ends its git children, exits 3 and
+//!   leaves the views stale for the next host. The plugin's shutdown stops
+//!   no host: it ends its connections, and the next plugin reconnects.
 //! - **A host that exits unasked** is started again after a backoff while
 //!   the volume is not idle, with every view replayed: no event says a
 //!   crashed host would start now, and the backoff throttles a crash loop.
@@ -54,13 +59,17 @@
 //!   itself once its cache is removed; the plugin never stops it, and its
 //!   exit with a record not settled is a crash, started again on the
 //!   backoff. Once settled, the claim's record, login and settings go.
-//! - **Reconcile**, at plugin start, drops the records whose target is
+//! - **Reconcile**, at plugin start, first adopts every host the keeper
+//!   runs: it connects, reads the hello (the views the host serves), opens
+//!   each recorded view the host does not serve, closes each served view no
+//!   record names (its NodePublish never answered), and reconciles; nothing
+//!   served is opened again. Then it drops the records whose target is
 //!   gone (a remote-backed claim's is kept for the kubelet's NodeUnpublish:
 //!   its cache may hold what its home lacks), starts a host per volume that
 //!   still has views and per remote-backed cache whose phase record is not
 //!   settled, and names the recording-format volumes it never serves. The
 //!   replay opens recorded views and never asks `publish`; the plugin's
-//!   shutdown closes each channel and never asks `unpublish`. A
+//!   shutdown never asks `unpublish`. A
 //!   remote-backed host whose record says serving serves the replayed views
 //!   at once, whatever its home: a home that is down holds no view, and
 //!   only a cache being laid out holds them until it serves.
@@ -91,7 +100,7 @@ use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -110,6 +119,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
 
 use crate::error::Error;
 use crate::host_client::{HostClient, HostGone, PhaseReply, StartError};
+use crate::hosts::{Generation, HostSpec, Hosts, HostsError, KeptHost};
 use crate::launcher::{self, Exit, HomeHost, Launcher, PluginIdentity, RecentLog, Spawned};
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
@@ -199,17 +209,19 @@ pub struct ReconcileReport {
     /// Remote-backed caches whose phase record is not settled, each given
     /// a host.
     pub caches: usize,
+    /// Running hosts the keeper reported, reconnected to.
+    pub reconnected: usize,
     /// Names under the published directory that are no readable record.
     pub unreadable: Vec<String>,
 }
 
-/// A running host. Its `client` is the one owner of the control channel:
-/// closing it stops the host.
+/// A running host in service: the supervisor's connection to it, and its
+/// exit as the keeper reports it.
 struct Host {
     client: HostClient,
     exited: watch::Receiver<Option<Exit>>,
     recent_log: RecentLog,
-    generation: u64,
+    generation: Generation,
     started: Instant,
     /// The delay before this host was started, if it is a restart.
     backoff: Option<Duration>,
@@ -298,7 +310,10 @@ impl std::fmt::Debug for StartGuard {
 
 pub struct Supervisor {
     cfg: NodeConfig,
+    /// The plugin's own children: `agentfs init`.
     launcher: Arc<dyn Launcher>,
+    /// The node's hosts: started, and connected to.
+    port: Arc<dyn Hosts>,
     mounter: Arc<dyn Mounter>,
     /// The hosts in service, by volume. An entry removed is a host asked
     /// to stop: its exit is no crash.
@@ -308,7 +323,6 @@ pub struct Supervisor {
     /// Each volume's start lock.
     starts: Locks,
     using: Mutex<Using>,
-    generation: AtomicU64,
     shutting_down: AtomicBool,
 }
 
@@ -432,21 +446,46 @@ fn lock_of(locks: &Locks, name: &str) -> Arc<AsyncMutex<()>> {
         .clone()
 }
 
+/// What a start the port refused is to the CO.
+fn not_started(volume: &str, e: HostsError) -> NotStarted {
+    match e {
+        HostsError::BadHandle(e) => NotStarted {
+            error: Error::InvalidArgument(e.to_string()),
+            next: Next::Never,
+        },
+        HostsError::Spawn(e) => {
+            Error::io(format!("starting the host of volume {volume}"), e).into()
+        }
+        HostsError::Refused(message) => Error::Unavailable(format!(
+            "the host of volume {volume} was not started: {message}"
+        ))
+        .into(),
+        HostsError::KeeperGone => Error::Unavailable(format!(
+            "the host of volume {volume} was not started: the host keeper is gone; the node \
+             plugin starts again"
+        ))
+        .into(),
+    }
+}
+
 impl Supervisor {
+    /// The supervisor of `config`'s node: `launcher` runs its `agentfs
+    /// init`, `hosts` starts and reaches its hosts.
     pub fn new(
         config: NodeConfig,
         launcher: Arc<dyn Launcher>,
+        hosts: Arc<dyn Hosts>,
         mounter: Arc<dyn Mounter>,
     ) -> Arc<Self> {
         Arc::new(Self {
             cfg: config,
             launcher,
+            port: hosts,
             mounter,
             hosts: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
             starts: Mutex::new(HashMap::new()),
             using: Mutex::new(HashMap::new()),
-            generation: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -508,7 +547,7 @@ impl Supervisor {
     /// Joins `using` with the claim's open of `volume`, and takes the
     /// client of the host in service, if one is: one step, so the host is
     /// not stopped while the open is in flight.
-    fn join(&self, volume: &str, handle: &str) -> Option<(HostClient, u64)> {
+    fn join(&self, volume: &str, handle: &str) -> Option<(HostClient, Generation)> {
         let mut using = self.using();
         using
             .entry(volume.to_owned())
@@ -535,7 +574,7 @@ impl Supervisor {
     }
 
     /// The client and generation of the host in service.
-    fn host_of(&self, volume: &str) -> Option<(HostClient, u64)> {
+    fn host_of(&self, volume: &str) -> Option<(HostClient, Generation)> {
         self.hosts()
             .get(volume)
             .map(|h| (h.client.clone(), h.generation))
@@ -898,25 +937,28 @@ impl Supervisor {
         backoff: Option<Duration>,
     ) -> Result<Started, NotStarted> {
         let (spec, name, remote) = self.host_spec_of(volume)?;
-        let Spawned {
+        let kept = self
+            .port
+            .start(spec)
+            .await
+            .map_err(|e| not_started(volume, e))?;
+        let KeptHost {
             mut exited,
             recent_log,
-            control,
             ..
-        } = self
-            .launcher
-            .spawn(spec)
-            .map_err(|e| Error::io("starting agentfs host", e))?;
-        let Some(control) = control else {
-            return Err(
-                Error::Internal("the launcher gave the host no control channel".into()).into(),
-            );
+        } = kept.clone();
+        let started = match self.port.connect(&kept).await {
+            Ok(stream) => HostClient::start(stream).await,
+            Err(e) => {
+                eprintln!("[host {volume}] its control socket: {e}");
+                Err(StartError::Gone(HostGone))
+            }
         };
-        let (client, hello) = match HostClient::start(control).await {
+        let (client, hello) = match started {
             Ok(started) => started,
             Err(StartError::Version { host, plugin }) => {
-                // Its stream is closed: with no view it drains.
-                wait_exit(&mut exited).await;
+                // Its connection is closed; it goes on running until its
+                // hosts pod is replaced, with the node plugin's release.
                 return Err(NotStarted {
                     error: Error::FailedPrecondition(format!(
                         "the host of volume {volume} speaks host protocol v{host}, this plugin \
@@ -974,11 +1016,15 @@ impl Supervisor {
                 "the host of volume {volume} serves {other}"
             ))),
             (None, Some(_)) => Ok((0, 0)),
-            (None, None) => self.serve(volume, &client, replay, &recent_log).await,
+            (None, None) => {
+                self.serve(volume, &client, replay, &BTreeSet::new(), &recent_log)
+                    .await
+            }
         };
         let (views, dropped) = match served {
             Ok(counts) => counts,
             Err(error) => {
+                let _ = client.stop().await;
                 client.close();
                 wait_exit(&mut exited).await;
                 return Err(error.into());
@@ -992,7 +1038,24 @@ impl Supervisor {
             };
             tokio::spawn(Arc::clone(self).replay_remote(volume.to_owned(), client.clone(), views));
         }
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        self.keep(volume, client, kept, backoff);
+        Ok(Started { views, dropped })
+    }
+
+    /// Puts a host in service: in `hosts`, its exit watched.
+    fn keep(
+        self: &Arc<Self>,
+        volume: &str,
+        client: HostClient,
+        kept: KeptHost,
+        backoff: Option<Duration>,
+    ) {
+        let KeptHost {
+            exited,
+            recent_log,
+            generation,
+            ..
+        } = kept;
         self.hosts().insert(
             volume.to_owned(),
             Host {
@@ -1005,7 +1068,77 @@ impl Supervisor {
             },
         );
         self.watch(volume.to_owned(), generation, exited);
-        Ok(Started { views, dropped })
+    }
+
+    /// Reconnects to a host the keeper runs, at plugin start: its hello
+    /// read (the views it serves), each served view no record names closed
+    /// (its NodePublish never answered: the kubelet asks again), each
+    /// recorded view it does not serve opened (a remote-backed host's as a
+    /// task of its own, as [`Supervisor::replay_remote`] does), then the
+    /// reconcile; nothing it serves is opened again. Then in service, and
+    /// stopped if the volume is idle.
+    async fn adopt(self: &Arc<Self>, kept: KeptHost) -> Result<usize, Error> {
+        let volume = kept.volume.clone();
+        let _start = self.lock_start(&volume).await;
+        let gone = |what: &str| {
+            Error::Unavailable(format!(
+                "the running host of volume {volume}: {what}; it is started again"
+            ))
+        };
+        let stream = self
+            .port
+            .connect(&kept)
+            .await
+            .map_err(|e| gone(&format!("its control socket: {e}")))?;
+        let (client, hello) = HostClient::start(stream)
+            .await
+            .map_err(|e| gone(&e.to_string()))?;
+        let remote = self.remote_id(&volume)?;
+        let records = self.records_of(&volume);
+        let named: BTreeSet<PathBuf> = records.iter().map(|r| r.target.clone()).collect();
+        let mut served = BTreeSet::new();
+        for view in hello.views {
+            if named.contains(&view.at) {
+                served.insert(view.at);
+                continue;
+            }
+            match client
+                .call(Request::Close {
+                    at: view.at.clone(),
+                })
+                .await
+            {
+                Ok(Reply::Closed) => eprintln!(
+                    "volume {volume}: closed the view at {}: no record names it",
+                    view.at.display()
+                ),
+                Ok(other) => eprintln!(
+                    "volume {volume}: the host answered the close of {} with {other:?}",
+                    view.at.display()
+                ),
+                Err(HostGone) => return Err(gone("it ended")),
+            }
+        }
+        let views = if remote.is_some() {
+            let missing: Vec<PublishedRecord> = records
+                .into_iter()
+                .filter(|r| !served.contains(&r.target))
+                .collect();
+            tokio::spawn(Arc::clone(self).replay_remote(volume.clone(), client.clone(), missing));
+            served.len()
+        } else {
+            let (opened, _) = self
+                .serve(&volume, &client, true, &served, &kept.recent_log)
+                .await?;
+            served.len() + opened
+        };
+        eprintln!(
+            "reconnected to the host of volume {volume} (generation {}): {views} view(s) served",
+            kept.generation.0
+        );
+        self.keep(&volume, client, kept, None);
+        self.stop_if_idle(&volume).await;
+        Ok(views)
     }
 
     /// The host to start for `volume`, the volume name its hello must
@@ -1016,7 +1149,7 @@ impl Supervisor {
     fn host_spec_of(
         &self,
         volume: &str,
-    ) -> Result<(launcher::ProcessSpec, VolumeName, Option<VolumeId>), Error> {
+    ) -> Result<(HostSpec, VolumeName, Option<VolumeId>), Error> {
         let layout = self.layout();
         if let Some(record) = records::load_claim(layout, volume)?
             && let ClaimKind::Remote {
@@ -1039,7 +1172,11 @@ impl Supervisor {
                 exclude: optional(layout.profile_file(&profile, "exclude")),
                 attributes: optional(layout.profile_file(&profile, "attributes")),
             };
-            let spec = launcher::home_host_spec(layout, volume, &name, &self.cfg.plugin, &host);
+            let spec = HostSpec {
+                volume: volume.to_owned(),
+                name: name.clone(),
+                home: Some(host),
+            };
             return Ok((spec, name, Some(id)));
         }
         let Some((name, profile)) = records::load_volume_claim(layout, volume)? else {
@@ -1049,20 +1186,22 @@ impl Supervisor {
             )));
         };
         self.install_rules(volume, &profile)?;
-        Ok((
-            launcher::host_spec(layout, volume, &name, &self.cfg.plugin),
-            name,
-            None,
-        ))
+        let spec = HostSpec {
+            volume: volume.to_owned(),
+            name: name.clone(),
+            home: None,
+        };
+        Ok((spec, name, None))
     }
 
-    /// A new host's first calls: (`replay`) the recorded views, then the
-    /// reconcile.
+    /// A new or adopted host's first calls: (`replay`) the recorded views
+    /// but those at `served`, then the reconcile.
     async fn serve(
         self: &Arc<Self>,
         volume: &str,
         client: &HostClient,
         replay: bool,
+        served: &BTreeSet<PathBuf>,
         recent_log: &RecentLog,
     ) -> Result<(usize, usize), Error> {
         let gone = || {
@@ -1072,10 +1211,12 @@ impl Supervisor {
             ))
         };
         let counts = if replay {
-            self.replay(volume, client).await.map_err(|e| match e {
-                Replay::Gone => gone(),
-                Replay::Record(e) => e,
-            })?
+            self.replay(volume, client, served)
+                .await
+                .map_err(|e| match e {
+                    Replay::Gone => gone(),
+                    Replay::Record(e) => e,
+                })?
         } else {
             (0, 0)
         };
@@ -1094,18 +1235,22 @@ impl Supervisor {
         Ok(counts)
     }
 
-    /// Opens every recorded view of `volume` again: its target still there
-    /// (a stale mount of it included), else its record dropped. A view the
-    /// host refuses is logged and its record dropped. The caller holds the
-    /// volume's start lock.
+    /// Opens every recorded view of `volume` again but those at `served`
+    /// (which the host serves): its target still there (a stale mount of it
+    /// included), else its record dropped. A view the host refuses is logged
+    /// and its record dropped. The caller holds the volume's start lock.
     async fn replay(
         self: &Arc<Self>,
         volume: &str,
         client: &HostClient,
+        served: &BTreeSet<PathBuf>,
     ) -> Result<(usize, usize), Replay> {
         let mut views = 0;
         let mut dropped = 0;
         for record in self.records_of(volume) {
+            if served.contains(&record.target) {
+                continue;
+            }
             let why = if exists(&record.target) {
                 match client.call(Request::Open(view_request(&record))).await {
                     Ok(Reply::Opened { .. }) => {
@@ -1183,7 +1328,7 @@ impl Supervisor {
     fn watch(
         self: &Arc<Self>,
         volume: String,
-        generation: u64,
+        generation: Generation,
         mut exited: watch::Receiver<Option<Exit>>,
     ) {
         let this = Arc::clone(self);
@@ -1193,7 +1338,7 @@ impl Supervisor {
         });
     }
 
-    async fn exited(self: Arc<Self>, volume: String, generation: u64, exit: Exit) {
+    async fn exited(self: Arc<Self>, volume: String, generation: Generation, exit: Exit) {
         let delay = {
             let _start = self.lock_start(&volume).await;
             let host = {
@@ -1268,8 +1413,8 @@ impl Supervisor {
         }
     }
 
-    /// Stops a host out of service: its channel closed (EOF: with no view
-    /// open it drains), its exit awaited.
+    /// Stops a host out of service: asked `stop` (with no view open it
+    /// drains), its connection ended, its exit awaited.
     async fn stop(host: Host) -> (Exit, RecentLog) {
         let Host {
             client,
@@ -1277,6 +1422,9 @@ impl Supervisor {
             recent_log,
             ..
         } = host;
+        if client.stop().await.is_err() {
+            eprintln!("a host asked to stop did not answer: its exit is awaited");
+        }
         client.close();
         (wait_exit(&mut exited).await, recent_log)
     }
@@ -1417,7 +1565,7 @@ impl Supervisor {
 
     /// The host in service for the claim's open, which joins `using`; one
     /// is started when none is.
-    async fn attach(self: &Arc<Self>, view: &ViewSpec) -> Result<(HostClient, u64), Error> {
+    async fn attach(self: &Arc<Self>, view: &ViewSpec) -> Result<(HostClient, Generation), Error> {
         loop {
             if let Some(host) = self.join(&view.volume, &view.handle) {
                 return Ok(host);
@@ -1473,7 +1621,7 @@ impl Supervisor {
         self: &Arc<Self>,
         view: &ViewSpec,
         client: &HostClient,
-        generation: u64,
+        generation: Generation,
     ) -> Result<(), Error> {
         let target = &view.target;
         fs::create_dir_all(target).or_else(|e| {
@@ -1532,7 +1680,7 @@ impl Supervisor {
         &self,
         record: &PublishedRecord,
         client: &HostClient,
-        generation: u64,
+        generation: Generation,
     ) -> Result<(), Error> {
         let current = {
             let start = self.lock_start(&record.volume).await;
@@ -1885,13 +2033,24 @@ impl Supervisor {
         }
     }
 
-    /// At plugin start: records whose target is gone dropped (a
-    /// remote-backed claim's kept for the kubelet's NodeUnpublish), one host
-    /// per volume that still has views and per remote-backed cache whose
-    /// phase record is not settled (`caches/<id>/phase.json`), a settled
-    /// remote-backed claim no record names forgotten, unreadable records
-    /// and recording-format volumes named and left alone.
-    pub async fn reconcile(self: &Arc<Self>) -> ReconcileReport {
+    /// At plugin start: `running`, the keeper's hosts, adopted first
+    /// ([`Supervisor::adopt`]: connect, hello, open the recorded views they
+    /// do not serve, close the served views no record names, reconcile);
+    /// then records whose target is gone dropped (a remote-backed claim's
+    /// kept for the kubelet's NodeUnpublish), one host per volume that still
+    /// has views and no host, and per remote-backed cache whose phase record
+    /// is not settled (`caches/<id>/phase.json`), a settled remote-backed
+    /// claim no record names forgotten, unreadable records and
+    /// recording-format volumes named and left alone.
+    pub async fn reconcile(self: &Arc<Self>, running: Vec<KeptHost>) -> ReconcileReport {
+        let mut reconnected = 0;
+        for kept in running {
+            let volume = kept.volume.clone();
+            match self.adopt(kept).await {
+                Ok(_) => reconnected += 1,
+                Err(e) => eprintln!("volume {volume}: reconnecting to its host: {e}"),
+            }
+        }
         let layout = self.layout().clone();
         let (found, unreadable) = records::load_published(&layout);
         for bad in &unreadable {
@@ -1899,6 +2058,7 @@ impl Supervisor {
         }
         let mut report = ReconcileReport {
             unreadable,
+            reconnected,
             ..ReconcileReport::default()
         };
         let named: BTreeSet<String> = found.iter().map(|r| r.volume.clone()).collect();
@@ -2000,22 +2160,19 @@ impl Supervisor {
         report
     }
 
-    /// Stops every host: each one's channel is closed, whatever clones the
-    /// tasks still running hold (EOF: with views open it ends its git
-    /// children and exits 3), and its exit awaited.
+    /// Stops no host: ends each control connection, whatever clones the
+    /// tasks still running hold. Every host goes on serving its views, and
+    /// the next plugin reconnects to it.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
         let hosts: Vec<(String, Host)> = self.hosts().drain().collect();
-        let mut exits = Vec::new();
-        for (volume, host) in hosts {
-            let Host { client, exited, .. } = host;
-            client.close();
-            exits.push((volume, exited));
+        for (_, host) in &hosts {
+            host.client.close();
         }
-        for (volume, mut exited) in exits {
-            let exit = wait_exit(&mut exited).await;
-            eprintln!("[host {volume}] stopped: {exit}");
-        }
+        eprintln!(
+            "the node plugin stops: {} host(s) left running for the next plugin",
+            hosts.len()
+        );
     }
 }
 

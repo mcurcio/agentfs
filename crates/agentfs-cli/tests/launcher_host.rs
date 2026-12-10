@@ -1,16 +1,20 @@
-//! `agentfs host` driven as its launcher drives it (docs/library/filesystem.md,
-//! "The view host command"): the real binary, a Unix socket pair as its
-//! standard input, one JSON line per request and reply. Without root: the
-//! control channel's check, the hello, keyed forks and their refusals,
-//! reconcile, the drain at EOF, a busy volume, the name guard, the
+//! `agentfs host` driven as its starter drives it (docs/library/filesystem.md,
+//! "The view host command"): the real binary, a listening Unix socket handed
+//! over as its standard input, one connection at a time, one JSON line per
+//! request and reply. Without root: the control socket's check, the hello,
+//! keyed forks and their refusals, reconcile, a dropped connection that
+//! leaves the host serving, the drain at `stop`, a busy volume, the name
+//! guard, the
 //! not-built log, and a remote-backed volume's host (`--home`) on a home on
 //! real git, from `publish` to its cache's removal (a remote's pushes and the host's refusals of a view where
 //! one's credentials are: tests/cli/launcher_mirror.rs). With root and /dev/fuse (ignored by default; run by
 //! ci/fuse-tests.sh with sudo): views opened with a pod context, closed,
 //! landed from a fork, rebound and stacked after a kill, a fork's one
 //! writer, a close held open by a file waiting alone while the requests
-//! that name nothing it holds are answered by id, and a stopped host's
-//! lease free once its end returns.
+//! that name nothing it holds are answered by id, a view kept through a
+//! dropped connection and listed by the next hello, a reply of an ended
+//! connection dropped, and a stopped host's lease free once its end
+//! returns.
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::fd::OwnedFd;
@@ -33,6 +37,10 @@ use agentfs_engine::store::TreeStore;
 use agentfs_engine::tree_actor::Recording;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_os::file_lock::{FileLock, Mode};
+use agentfs_os::listening_socket::Listener;
+
+/// Each host's control socket gets a name of its own.
+static SOCKETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct Volume {
     dir: tempfile::TempDir,
@@ -101,17 +109,30 @@ impl Volume {
         cmd
     }
 
+    /// A listening control socket in the volume's directory, handed over:
+    /// its path and the descriptor a host's standard input takes.
+    fn control(&self) -> (PathBuf, OwnedFd) {
+        let n = SOCKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = self.p(&format!("host-{n}.sock"));
+        let fd = Listener::bind(&path).unwrap().hand_over().unwrap();
+        (path, fd)
+    }
+
     /// `agentfs host --launcher csi --volume t [EXTRA]`, its standard input
-    /// one end of a socket pair whose other end this test holds.
+    /// a listening socket this test connects to.
     fn host(&self, extra: &[&str]) -> Host {
-        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (socket, listener) = self.control();
         let mut cmd = self.command();
         cmd.args(["host", "--launcher", "csi", "--volume", "t"])
             .args(extra)
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdin(Stdio::from(listener))
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
+        // Queued until the host accepts it. A host that ended at once (busy,
+        // refused) shut its listener down: the connection is one that
+        // reads EOF.
+        let ours = UnixStream::connect(&socket).unwrap_or_else(|_| UnixStream::pair().unwrap().0);
         let stderr = child.stderr.take().unwrap();
         let (logging, logged) = std::sync::mpsc::channel();
         let log = std::thread::spawn(move || {
@@ -128,6 +149,7 @@ impl Volume {
         });
         Host {
             child,
+            socket,
             reader: BufReader::new(ours.try_clone().unwrap()),
             control: Some(ours),
             log: Some(log),
@@ -203,9 +225,11 @@ impl Volume {
     }
 }
 
-/// A running host and this test's end of its control channel.
+/// A running host and this test's connection to its control socket.
 struct Host {
     child: Child,
+    /// The host's control socket.
+    socket: PathBuf,
     control: Option<UnixStream>,
     reader: BufReader<UnixStream>,
     log: Option<JoinHandle<String>>,
@@ -224,11 +248,10 @@ struct Host {
 const BUSY: i32 = 75;
 
 impl Host {
-    /// The next line, or `None` at EOF.
+    /// The next line, or `None` at EOF (or a reset: a host that exits with
+    /// a request unread resets the connection).
     fn line(&mut self) -> Option<String> {
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).unwrap();
-        (n > 0).then_some(line)
+        self.line_or_end()
     }
 
     /// The host's hello. A host that ended before it wrote one fails the
@@ -278,20 +301,58 @@ impl Host {
         reply.body
     }
 
-    /// Shuts this test's end for writing (EOF; the reader is a clone of
-    /// the same socket): the host drains and exits. Returns once it has
-    /// exited ([`Host::wait`]).
-    fn eof(&mut self) -> (ExitStatus, String) {
-        self.shut();
+    /// `stop`, its `stopping` read (other replies before it skipped): the
+    /// host drains, or leaves its views stale. Returns once it has exited
+    /// ([`Host::wait`]). A host that has ended already is only waited for.
+    fn stop(&mut self) -> (ExitStatus, String) {
+        self.send_stop();
         self.wait()
     }
 
-    /// Shuts this test's end for writing, as [`Host::eof`] does, without
-    /// waiting for the host.
-    fn shut(&mut self) {
-        if let Some(control) = self.control.take() {
-            control.shutdown(std::net::Shutdown::Write).unwrap();
+    /// `stop`, as [`Host::stop`] asks it, without waiting for the host's
+    /// exit: once it is answered `stopping`, or the host has ended.
+    fn send_stop(&mut self) {
+        let id = self.next;
+        self.next += 1;
+        let line = serde_json::to_string(&Envelope {
+            id,
+            body: Request::Stop,
+        })
+        .unwrap();
+        let Some(control) = self.control.as_mut() else {
+            return;
+        };
+        if writeln!(control, "{line}").is_err() {
+            return;
         }
+        while let Some(line) = self.line_or_end() {
+            let reply: Envelope<Reply> = serde_json::from_str(&line).unwrap();
+            if reply.id == id {
+                assert_eq!(reply.body, Reply::Stopping);
+                return;
+            }
+        }
+    }
+
+    /// The next line; `None` at EOF or when the host reset the connection.
+    fn line_or_end(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(n) if n > 0 => Some(line),
+            _ => None,
+        }
+    }
+
+    /// Ends this test's connection and opens a new one: the host, which
+    /// goes on serving, accepts it and writes its hello on it.
+    fn reconnect(&mut self) -> Hello {
+        if let Some(control) = self.control.take() {
+            control.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let ours = UnixStream::connect(&self.socket).unwrap();
+        self.reader = BufReader::new(ours.try_clone().unwrap());
+        self.control = Some(ours);
+        self.hello()
     }
 
     /// Returns once the host has logged a line holding `text`, while it
@@ -422,29 +483,40 @@ fn mkdir(v: &Volume, name: &str) -> PathBuf {
     at
 }
 
-/// (a) A pipe as the standard input exits 2, and the state area is
-/// untouched: one never made stays absent, and a volume's files are as
-/// they were.
+/// (a) A pipe, or a connected socket, as the standard input exits 2, and
+/// the state area is untouched: one never made stays absent, and a
+/// volume's files are as they were. Only a listening socket is a control
+/// socket.
+///
+/// Mutation: `control_listener` accepts any stream socket.
 #[test]
-fn a_pipe_is_no_control_channel() {
+fn a_pipe_or_a_connected_socket_is_no_control_socket() {
     let v = Volume::new();
     let before = v.snapshot();
     for state in [v.state(), v.p("none")] {
-        let out = v
-            .command_at(&state)
-            .args(["host", "--launcher", "csi", "--volume", "t"])
-            .stdin(Stdio::piped())
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
-        assert!(
-            text(&out.stderr).contains(
-                "error: agentfs host is run by a launcher that controls it over its standard \
-                 input, a Unix socket"
-            ),
-            "{}",
-            text(&out.stderr)
-        );
+        for connected in [false, true] {
+            let (_ours, theirs) = UnixStream::pair().unwrap();
+            let stdin = if connected {
+                Stdio::from(OwnedFd::from(theirs))
+            } else {
+                Stdio::piped()
+            };
+            let out = v
+                .command_at(&state)
+                .args(["host", "--launcher", "csi", "--volume", "t"])
+                .stdin(stdin)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+            assert!(
+                text(&out.stderr).contains(
+                    "error: agentfs host is run by a starter that hands it a listening Unix \
+                     stream socket as its standard input, its control socket"
+                ),
+                "{}",
+                text(&out.stderr)
+            );
+        }
     }
     assert!(!v.p("none").exists());
     assert_eq!(v.snapshot(), before, "the state area was touched");
@@ -523,7 +595,7 @@ fn forks_by_key_and_the_drain() {
         Reply::Reconciled { ended: 0 }
     );
 
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     let out = v
         .command()
@@ -559,12 +631,12 @@ fn a_host_started_under_a_killed_hosts_lease_is_busy() {
     // The lease as a child that outlived the kill holds it.
     let held = v.lease();
     let mut early = v.host(&[]);
-    let (status, log) = early.eof();
+    let (status, log) = early.stop();
     assert_eq!(status.code(), Some(75), "{log}");
     drop(held);
     let mut later = v.host(&[]);
     later.hello();
-    let (status, log) = later.eof();
+    let (status, log) = later.stop();
     assert_eq!(status.code(), Some(0), "{log}");
 }
 
@@ -575,13 +647,13 @@ fn a_second_host_is_busy() {
     let mut first = v.host(&[]);
     first.hello();
     let mut second = v.host(&[]);
-    let (status, log) = second.eof();
+    let (status, log) = second.stop();
     assert_eq!(status.code(), Some(75), "{log}");
     assert_eq!(
         first.ask(&Request::Reconcile),
         Reply::Reconciled { ended: 0 }
     );
-    let (status, log) = first.eof();
+    let (status, log) = first.stop();
     assert_eq!(status.code(), Some(0), "{log}");
 }
 
@@ -590,11 +662,12 @@ fn a_second_host_is_busy() {
 fn another_name_is_refused_before_any_write() {
     let v = Volume::new();
     let before = v.snapshot();
-    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (socket, listener) = v.control();
+    let ours = UnixStream::connect(&socket).unwrap();
     let out = v
         .command()
         .args(["host", "--launcher", "csi", "--volume", "other"])
-        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdin(Stdio::from(listener))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
@@ -603,8 +676,9 @@ fn another_name_is_refused_before_any_write() {
         "{}",
         text(&out.stderr)
     );
+    // Never accepted: EOF, or a reset once the host's listener is shut.
     let mut written = String::new();
-    BufReader::new(ours).read_line(&mut written).unwrap();
+    let _ = BufReader::new(ours).read_line(&mut written);
     assert_eq!(written, "", "a hello was written");
     assert_eq!(v.snapshot(), before, "the state area was touched");
 }
@@ -627,7 +701,7 @@ fn not_built_settings_are_logged() {
     let v = Volume::with_init(&["--include", include.to_str().unwrap()]);
     let mut host = v.host(&["--push-grace", "0s"]);
     host.hello();
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     assert!(
         log.contains("not built: remote.origin.url (alarms): pushes run"),
@@ -704,7 +778,7 @@ fn a_view_opens_with_its_pod_and_closes() {
         host.ask(&Request::Reconcile),
         Reply::Reconciled { ended: 0 }
     );
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     let messages = v.messages("f");
     assert!(messages.contains("Agentfs-Pod: p1"), "{messages}");
@@ -748,7 +822,7 @@ fn a_fork_view_lands_in_the_root() {
     std::fs::write(b.join("g"), "g\n").unwrap();
     assert_eq!(host.ask(&close(&b)), Reply::Closed);
     assert_eq!(host.ask(&close(&a)), Reply::Closed);
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     let messages = v.messages("g");
     assert!(messages.contains("Agentfs-Pod: p2"), "{messages}");
@@ -761,7 +835,7 @@ fn a_fork_view_lands_in_the_root() {
     ));
     assert_eq!(std::fs::read_to_string(a.join("g")).unwrap(), "g\n");
     assert_eq!(host.ask(&close(&a)), Reply::Closed);
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
 }
 
@@ -826,7 +900,7 @@ fn a_restarted_host_rebinds_and_stacks() {
     std::fs::write(b.join("h"), "after the restart\n").unwrap();
     assert_eq!(host.ask(&close(&a)), Reply::Closed);
     assert_eq!(host.ask(&close(&b)), Reply::Closed);
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     assert!(
         log.contains(&format!(
@@ -868,7 +942,7 @@ fn a_stop_with_views_open_leaves_them_for_the_next_host() {
     ));
     std::fs::write(a.join("f"), "f\n").unwrap();
     std::fs::write(b.join("g"), "g\n").unwrap();
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(3), "{log}");
     assert!(log.contains("stopped with 2 view(s) open"), "{log}");
     for at in [&a, &b] {
@@ -908,7 +982,7 @@ fn a_stop_with_views_open_leaves_them_for_the_next_host() {
     assert_eq!(std::fs::read_to_string(b.join("g")).unwrap(), "g\n");
     assert_eq!(host.ask(&close(&a)), Reply::Closed);
     assert_eq!(host.ask(&close(&b)), Reply::Closed);
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     for at in [&a, &b] {
         assert_eq!(mount_state(at).unwrap(), MountState::NotMounted, "{at:?}");
@@ -1027,7 +1101,7 @@ fn a_stopped_hosts_lease_is_free_when_its_end_returns() {
             panic!("round {round}: no git child held the lease in {MAX_FILES} writes");
         };
         written.push(files);
-        host.shut();
+        host.send_stop();
         assert!(
             host.logs("stopped with 1 view(s) open"),
             "round {round}: the host did not stop with its view open"
@@ -1050,7 +1124,7 @@ fn a_stopped_hosts_lease_is_free_when_its_end_returns() {
     }
     let mut host = v.host(&[]);
     host.hello();
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     for (round, files) in written.iter().enumerate() {
         for i in 0..*files {
@@ -1079,7 +1153,7 @@ fn a_drain_ends_a_crashed_hosts_clients() {
     v.kill(host);
     let mut host = v.host(&[]);
     host.hello();
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     assert!(!log.contains("DrainBlocked"), "{log}");
     agentfs_fuse::stale::detach_stale_layers(&a, 4).unwrap();
@@ -1114,7 +1188,7 @@ fn a_fork_has_one_writer() {
     ));
     assert_eq!(kind(&taken), Some(RefusalKind::ForkTaken), "{taken:?}");
     assert_eq!(mount_state(&b).unwrap(), MountState::NotMounted);
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
 }
 
@@ -1197,7 +1271,7 @@ fn a_held_close_waits_alone() {
     if matches!(at_d, Reply::Opened { .. }) {
         assert_eq!(host.ask(&close(&d)), Reply::Closed);
     }
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
 }
 
@@ -1276,9 +1350,97 @@ fn ids_are_answered_and_a_line_without_one_is_malformed() {
     }
     let control = host.control.as_mut().unwrap();
     writeln!(control, r#"{{"op":"reconcile"}}"#).unwrap();
-    assert_eq!(host.line(), None);
-    let (status, log) = host.eof();
+    assert_eq!(host.line_or_end(), None);
+    let (status, log) = host.wait();
     assert_eq!(status.code(), Some(2), "{log}");
+}
+
+/// The end of a connection is not a stop: the host goes on serving, and a
+/// new connection gets a hello and its answers. The keyed fork made on the
+/// first connection is answered as made on the next (`fork_create` is safe
+/// to repeat). `stop` is answered `stopping`, and the host with no view
+/// open drains to exit 0.
+///
+/// Mutation: the reader sends a stop at EOF, as in v3.
+#[test]
+fn a_dropped_connection_leaves_the_host_serving() {
+    let v = Volume::new();
+    let mut host = v.host(&[]);
+    host.reader
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    let hello = host.hello();
+    assert_eq!((hello.v, hello.views.len()), (HOST_PROTOCOL, 0));
+    let first = forked(&host.ask(&fork_create(TreeRef::Root, "k1", Landing::Automatic)));
+    let hello = host.reconnect();
+    assert_eq!(hello.volume.as_str(), "t");
+    assert_eq!(
+        forked(&host.ask(&fork_create(TreeRef::Root, "k1", Landing::Automatic))),
+        first,
+        "a fork_create repeated on a new connection answers its fork"
+    );
+    assert_eq!(
+        host.ask(&Request::Reconcile),
+        Reply::Reconciled { ended: 0 }
+    );
+    assert_eq!(host.ask(&Request::Stop), Reply::Stopping);
+    let (status, log) = host.wait();
+    assert_eq!(status.code(), Some(0), "{log}");
+}
+
+/// With root: a view opened on one connection is served through its end;
+/// the next connection's hello lists it, and the file written through it
+/// reads. A close held open by a file is asked on connection A, which
+/// ends; connection B reuses id 1 for its own request and gets only its
+/// own reply; B's close of the same view is answered once it ends.
+///
+/// Mutations: the reader sends a stop at EOF, as in v3; replies written to
+/// the current connection whatever asked.
+#[test]
+#[ignore = "needs root and /dev/fuse: ci/fuse-tests.sh"]
+fn a_view_outlives_its_connection_and_replies_go_to_who_asked() {
+    let Some(v) = Volume::mounted() else { return };
+    let a = mkdir(&v, "a");
+    let mut host = v.host(&[]);
+    host.reader
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    host.hello();
+    assert!(matches!(
+        host.ask(&open(TreeRef::Root, &a, "a", PodContext::default())),
+        Reply::Opened { .. }
+    ));
+    std::fs::write(a.join("f"), "f\n").unwrap();
+    let hello = host.reconnect();
+    assert_eq!(hello.views.len(), 1, "{hello:?}");
+    assert_eq!(hello.views[0].at, a);
+    assert_eq!(hello.views[0].label.as_str(), "a");
+    assert!(!hello.views[0].read_only);
+    assert_eq!(std::fs::read_to_string(a.join("f")).unwrap(), "f\n");
+    assert!(
+        matches!(
+            host.ask(&open(TreeRef::Root, &a, "a", PodContext::default())),
+            Reply::Opened { stacked: false, .. }
+        ),
+        "an open repeated answers the view served"
+    );
+    let held = std::fs::File::open(a.join("f")).unwrap();
+    host.send_as(1, &close(&a));
+    let hello = host.reconnect();
+    assert_eq!(hello.views.len(), 1, "the closing view is still served");
+    host.send_as(1, &Request::Reconcile);
+    assert_eq!(host.reply_to(1), Reply::Reconciled { ended: 0 });
+    host.send_as(2, &close(&a));
+    drop(held);
+    assert_eq!(
+        host.reply_to(2),
+        Reply::Closed,
+        "only B's own replies reach B"
+    );
+    let (status, log) = host.stop();
+    assert_eq!(status.code(), Some(0), "{log}");
 }
 
 /// The git program in `dir`, with no system or global config: its output.
@@ -1502,7 +1664,7 @@ fn home_host_from_publish_to_removal() {
         "{waited:?}"
     );
     assert!(others.is_empty(), "{others:?}");
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
     assert!(
         matches!(on.phase(), Some(Phase::Settled { line: Some(_) })),
@@ -1526,7 +1688,7 @@ fn end_of_input_never_releases() {
     let mut host = on.host();
     host.hello();
     ask_until(&mut host, &publish_of("uid-1"), Answer::Ok, &mut Vec::new());
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(3), "{log}");
     assert!(matches!(on.phase(), Some(Phase::Serving { .. })), "{log}");
     let line = on.line();
@@ -1576,6 +1738,6 @@ fn a_node_homed_host_refuses_publish() {
         let reply = host.ask(&request);
         assert_eq!(kind(&reply), Some(RefusalKind::NotHome), "{reply:?}");
     }
-    let (status, log) = host.eof();
+    let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
 }

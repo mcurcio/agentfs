@@ -20,6 +20,9 @@ resources:
   - home-admission.yaml
   - credentials.yaml
   - node.yaml
+  # The hosts pod: the host keeper, which starts and keeps every volume's
+  # `agentfs host` through a restart of the node plugin.
+  - hosts.yaml
   # The attach step: csi-attacher and `agentfs-csi --controller-only`.
   - controller.yaml
   # Every class of the driver must have reclaim policy Delete (docs/csi.md).

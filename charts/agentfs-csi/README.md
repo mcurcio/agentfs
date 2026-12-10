@@ -39,22 +39,26 @@ Kubernetes: `>=1.30.0-0`
 | credentials.stringData | object | `{}` | Keys of the chart's own Secret, mounted at `/etc/agentfs-csi/credentials/<key>`. Prefer `existingSecret`: values end up in the release record. |
 | homeServer.caConfigMap | string | `"agentfs-git-server-ca"` | The ConfigMap (key `ca.crt`) in this namespace the nodes check the server's certificate against. With the default certificate the server's setup publishes `agentfs-git-server-ca`; with `server.tls.existingSecret` or cert-manager, the operator keeps it (or trust-manager's Bundle does). |
 | homeServer.url | string | `""` | The server's URL, `https://host:port`. Empty: the chart's own server (`https://agentfs-git-server.<namespace>.svc:<server.service.port>`) when server.enabled, else none. Another install's server is named here, with its install login in the Secret `agentfs-git-server-install` and its CA in the ConfigMap `homeServer.caConfigMap` (docs/runbooks/home-server.md). |
+| hosts.env | list | `[{"name":"OTEL_SDK_DISABLED","value":"true"}]` | Environment of the host keeper, inherited by every volume's `agentfs host`: the `OTEL_*` variables (docs/telemetry.md), which export the `agentfs.not_built` gauge. Point `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector to turn telemetry on. |
+| hosts.podAnnotations | object | `{}` | Annotations on the hosts pods. |
+| hosts.priorityClassName | string | `"system-node-critical"` | The hosts pod's priority class. |
+| hosts.terminationGracePeriodSeconds | int | `60` | A stopping keeper sends SIGTERM to each host: the hosts drain, making their last commits, and exit within this grace. |
 | image.digest | string | `""` | A digest (`sha256:...`); when set, it pins the image. |
 | image.pullPolicy | string | `""` | The pull policy; empty leaves the Kubernetes default. |
 | image.repository | string | `"ghcr.io/mcurcio/agentfs"` | The agentfs image: `agentfs-csi` and the `agentfs` it starts. |
 | image.tag | string | `""` | Its tag; empty means the chart's appVersion (a published chart's commit id). |
 | imagePullSecrets | list | `[]` | Pull secrets for every image, as `[{name: ...}]`. |
 | kubeletDir | string | `"/var/lib/kubelet"` | The kubelet's directory on the nodes. Some distributions move it (k0s: `/var/lib/k0s/kubelet`). |
-| node.affinity | object | `{}` | The node plugin's affinity. |
-| node.env | list | `[{"name":"OTEL_SDK_DISABLED","value":"true"}]` | Environment of the node plugin, inherited by every volume's `agentfs host`: the `OTEL_*` variables (docs/telemetry.md), which export the `agentfs.not_built` gauge. Point `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector to turn telemetry on. |
+| node.affinity | object | `{}` | The affinity of the node plugin and the hosts pod. |
+| node.env | list | `[{"name":"OTEL_SDK_DISABLED","value":"true"}]` | Environment of the node plugin and its `agentfs init` children; the hosts take theirs from `hosts.env`. |
 | node.extraArgs | list | `[]` | More `agentfs-csi` flags (docs/configuration.md), e.g. `--backoff-max=30s`. |
-| node.nodeSelector | object | `{}` | The node plugin's node selector. |
+| node.nodeSelector | object | `{}` | The node selector of the node plugin and the hosts pod: the two run on the same nodes. |
 | node.podAnnotations | object | `{}` | Annotations on the node plugin's pods. |
 | node.priorityClassName | string | `"system-node-critical"` | The node plugin's priority class. |
-| node.resources | object | `{}` | The agentfs-csi container's resources. Every `agentfs host` on the node runs in this container, inside these limits. |
+| node.resources | object | `{}` | The agentfs-csi container's resources. The hosts run in the hosts pod, outside these limits. |
 | node.stateDir | string | `"/var/lib/agentfs-csi/node"` | Where the node keeps its published records (`--node-state`); must survive plugin restarts. |
-| node.terminationGracePeriodSeconds | int | `60` | A stopping plugin closes each host's standard input: the hosts drain, making their last commits, and exit within this grace. |
-| node.tolerations | list | `[{"operator":"Exists"}]` | The node plugin runs on every node by default. |
+| node.terminationGracePeriodSeconds | int | `30` | A stopping plugin stops no host: it ends its connections to them. |
+| node.tolerations | list | `[{"operator":"Exists"}]` | The node plugin and the hosts pod run on every node by default. |
 | profiles | object | `{}` | Profiles: every setting of a volume, by name (docs/csi.md "Profiles and credentials"). Each is `{config, exclude, attributes}`: the git-config fragment and the optional rule files. A StorageClass picks one with the parameter `profile: <name>`. Load files with `--set-file profiles.<name>.config=<path>`. |
 | server.affinity | object | `{}` | The server's affinity. |
 | server.enabled | bool | `false` | Run the chart's git server. Off by default. |
@@ -63,7 +67,7 @@ Kubernetes: `>=1.30.0-0`
 | server.image.repository | string | `"ghcr.io/mcurcio/agentfs-git-server"` | The server's image (examples/docker/git-server). |
 | server.image.tag | string | `""` | Empty: the chart's appVersion. |
 | server.install | string | `"local"` | This install's name on the server: its install login's username, a DNS label unique on the server. Every repository of this install is `<install>/<id>.git`. |
-| server.networkPolicy.enabled | bool | `true` | A NetworkPolicy admitting traffic to the server's pod only from this chart's node plugin pods (the only ones that reach it), on its HTTPS port. It holds only on a CNI that enforces NetworkPolicy. |
+| server.networkPolicy.enabled | bool | `true` | A NetworkPolicy admitting traffic to the server's pod only from this chart's node plugin and hosts pods (the only ones that reach it), on its HTTPS port. It holds only on a CNI that enforces NetworkPolicy. |
 | server.networkPolicy.extraPeers | list | `[]` | More peers admitted to the server's HTTPS port, each a NetworkPolicyPeer (`ipBlock`, `namespaceSelector`, `podSelector`): the nodes or pods of another cluster or install that reach this server. |
 | server.nodeSelector | object | `{}` | The server's node selector. |
 | server.podAnnotations | object | `{}` | Annotations on the server's pod. |

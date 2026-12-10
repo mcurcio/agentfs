@@ -110,31 +110,36 @@ impl Layout {
     /// keeper's lock and socket, and the hosts' control sockets. Never
     /// under a mount (docs/target-architecture/future/csi-hosts-pod.md).
     pub fn run_dir(&self) -> PathBuf {
-        todo!("slice S1")
+        self.node_state.join("run")
+    }
+
+    /// `<node_state>/run/hosts`: the hosts' control sockets, cleared by
+    /// each new host keeper.
+    pub fn hosts_dir(&self) -> PathBuf {
+        self.run_dir().join("hosts")
     }
 
     /// `<node_state>/run/hosts/<generation>.sock`: a host's control socket,
     /// bound by its starter before the host is spawned.
-    #[allow(unused_variables, reason = "slice S1 writes the body")]
     pub fn host_socket(&self, generation: crate::hosts::Generation) -> PathBuf {
-        todo!("slice S1")
+        self.hosts_dir().join(format!("{}.sock", generation.0))
     }
 
     /// `<node_state>/run/supervisor.lock`: the node lock. Only its holder
     /// starts hosts or talks to them.
     pub fn supervisor_lock(&self) -> PathBuf {
-        todo!("slice S2")
+        self.run_dir().join("supervisor.lock")
     }
 
     /// `<node_state>/run/keeper.lock`: one host keeper per node.
     pub fn keeper_lock(&self) -> PathBuf {
-        todo!("slice S2")
+        self.run_dir().join("keeper.lock")
     }
 
     /// `<node_state>/run/keeper.sock`: the host keeper's socket, renamed
     /// into place only once it listens.
     pub fn keeper_socket(&self) -> PathBuf {
-        todo!("slice S2")
+        self.run_dir().join("keeper.sock")
     }
 
     /// The settings a volume on the chart's git server includes first,
@@ -218,5 +223,13 @@ mod tests {
         assert_eq!(l.profile_file("ci", "config"), Path::new("/p/ci.config"));
         assert_eq!(l.login("v"), Path::new("/n/logins/v"));
         assert_eq!(l.home_settings("v"), Path::new("/n/homes/v.config"));
+        assert_eq!(l.run_dir(), Path::new("/n/run"));
+        assert_eq!(
+            l.host_socket(crate::hosts::Generation(7)),
+            Path::new("/n/run/hosts/7.sock")
+        );
+        assert_eq!(l.supervisor_lock(), Path::new("/n/run/supervisor.lock"));
+        assert_eq!(l.keeper_lock(), Path::new("/n/run/keeper.lock"));
+        assert_eq!(l.keeper_socket(), Path::new("/n/run/keeper.sock"));
     }
 }

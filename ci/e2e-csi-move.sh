@@ -52,7 +52,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 60
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=100 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done

@@ -25,17 +25,10 @@
 //! {"reply":{"id":1,"body":{"started":{"volume":"0123…","generation":8,"control":"…/run/hosts/8.sock"}}}}
 //! {"exited":{"volume":"0123…","generation":7,"exit":{"signal":9},"recent":["…"]}}
 //! ```
-//!
-//! The interface is frozen by the hosts pod's interface commit; slice S2
-//! writes the bodies and the tests that pin each line.
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "the hosts pod's interface commit froze the interface; slice S2 writes the bodies"
-)]
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 pub use agentfs_contracts::host::Envelope;
 use serde::{Deserialize, Serialize};
@@ -59,7 +52,39 @@ impl Release {
     ///
     /// The executable unreadable.
     pub fn of_this_binary() -> io::Result<Self> {
-        todo!("slice S2")
+        static RELEASE: OnceLock<Release> = OnceLock::new();
+        if let Some(release) = RELEASE.get() {
+            return Ok(release.clone());
+        }
+        let release = Self::of_file(std::path::Path::new("/proc/self/exe"))?;
+        Ok(RELEASE.get_or_init(|| release).clone())
+    }
+
+    /// The release of the binary at `path`: its hex SHA-256.
+    ///
+    /// # Errors
+    ///
+    /// The file unreadable.
+    pub fn of_file(path: &std::path::Path) -> io::Result<Self> {
+        use sha2::{Digest as _, Sha256};
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 1 << 16];
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+        }
+        Ok(Self(
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        ))
     }
 }
 
@@ -141,4 +166,121 @@ pub struct HostExited {
 pub enum FromKeeper {
     Reply(Envelope<KeeperReply>),
     Exited(HostExited),
+}
+
+#[cfg(test)]
+mod tests {
+    use agentfs_contracts::name::VolumeName;
+
+    use super::*;
+
+    fn pinned<T>(value: &T, line: &str)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(serde_json::to_string(value).unwrap(), line);
+        assert_eq!(&serde_json::from_str::<T>(line).unwrap(), value);
+    }
+
+    fn running(generation: u64) -> RunningHost {
+        RunningHost {
+            volume: "pvc-1".into(),
+            generation: Generation(generation),
+            control: PathBuf::from(format!("/n/run/hosts/{generation}.sock")),
+        }
+    }
+
+    /// Every line of the keeper's protocol, pinned.
+    #[test]
+    fn every_line_is_pinned() {
+        pinned(
+            &KeeperHello {
+                release: Release("5e0c".into()),
+                hosts: vec![running(7)],
+            },
+            r#"{"release":"5e0c","hosts":[{"volume":"pvc-1","generation":7,"control":"/n/run/hosts/7.sock"}]}"#,
+        );
+        pinned(
+            &Envelope {
+                id: 1,
+                body: KeeperRequest::Start(HostSpec {
+                    volume: "pvc-1".into(),
+                    name: VolumeName::parse("apps.data.pvc-1").unwrap(),
+                    home: None,
+                }),
+            },
+            r#"{"id":1,"body":{"op":"start","volume":"pvc-1","name":"apps.data.pvc-1","home":null}}"#,
+        );
+        pinned(
+            &FromKeeper::Reply(Envelope {
+                id: 1,
+                body: KeeperReply::Started(running(8)),
+            }),
+            r#"{"reply":{"id":1,"body":{"started":{"volume":"pvc-1","generation":8,"control":"/n/run/hosts/8.sock"}}}}"#,
+        );
+        pinned(
+            &FromKeeper::Reply(Envelope {
+                id: 2,
+                body: KeeperReply::Refused(KeeperRefusal {
+                    kind: KeeperRefusalKind::Stopping,
+                    message: "m".into(),
+                }),
+            }),
+            r#"{"reply":{"id":2,"body":{"refused":{"kind":"stopping","message":"m"}}}}"#,
+        );
+        pinned(
+            &FromKeeper::Exited(HostExited {
+                volume: "pvc-1".into(),
+                generation: Generation(7),
+                exit: Exit::Signal(9),
+                recent: vec!["last".into()],
+            }),
+            r#"{"exited":{"volume":"pvc-1","generation":7,"exit":{"signal":9},"recent":["last"]}}"#,
+        );
+        for (kind, text) in [
+            (KeeperRefusalKind::BadHandle, "bad_handle"),
+            (KeeperRefusalKind::Spawn, "spawn"),
+            (KeeperRefusalKind::Stopping, "stopping"),
+        ] {
+            pinned(&kind, &format!("\"{text}\""));
+        }
+    }
+
+    /// An unknown op or field of a request is an error; another release's
+    /// hello, with fields this one does not know, is read.
+    #[test]
+    fn unknown_requests_are_refused_and_other_hellos_read() {
+        for line in [
+            r#"{"id":1,"body":{"op":"stop","volume":"pvc-1"}}"#,
+            r#"{"id":1,"body":{"op":"start","volume":"pvc-1","name":"n","home":null,"x":1}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Envelope<KeeperRequest>>(line).is_err(),
+                "{line}"
+            );
+        }
+        let hello: KeeperHello =
+            serde_json::from_str(r#"{"release":"other","more":[1],"protocol":9}"#).unwrap();
+        assert_eq!(hello.release, Release("other".into()));
+        assert!(hello.hosts.is_empty());
+    }
+
+    /// A release is the binary's SHA-256: equal for equal bytes, whatever
+    /// the file's name.
+    #[test]
+    fn a_release_is_the_binarys_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), b"same").unwrap();
+        }
+        std::fs::write(dir.path().join("c"), b"other").unwrap();
+        let of = |name| Release::of_file(&dir.path().join(name)).unwrap();
+        assert_eq!(of("a"), of("b"));
+        assert_ne!(of("a"), of("c"));
+        assert_eq!(of("a").0.len(), 64);
+        assert_eq!(
+            Release::of_this_binary().unwrap(),
+            Release::of_this_binary().unwrap()
+        );
+    }
 }

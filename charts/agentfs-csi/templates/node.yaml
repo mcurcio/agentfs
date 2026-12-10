@@ -1,8 +1,9 @@
 # The node plugin: `agentfs-csi` under tini on every node, with
 # csi-provisioner (`--node-deployment`), node-driver-registrar and
 # livenessprobe (docs/csi.md "Architecture"). Each node keeps its
-# volumes on its own disk, and the plugin runs one `agentfs host` per
-# volume in use; NodePublish opens a view on it at the kubelet's target.
+# volumes on its own disk, and the plugin has one `agentfs host` per
+# volume in use, started by the node's hosts pod (hosts.yaml); NodePublish
+# opens a view on it at the kubelet's target.
 {{- $kubelet := .Values.kubeletDir }}
 {{- $pluginDir := printf "%s/plugins/%s" $kubelet (include "agentfs-csi.driverName" .) }}
 {{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
@@ -18,8 +19,9 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: agentfs-csi-node
-  # Restarting the plugin stops the hosts it runs: roll it by hand, one
-  # drained node at a time (docs/runbooks/csi-recovery.md).
+  # A new plugin pod reconnects to the hosts the hosts pod runs; both pods
+  # are of one release, so roll them together by hand, one drained node at
+  # a time (docs/runbooks/csi-recovery.md).
   updateStrategy:
     type: OnDelete
   template:

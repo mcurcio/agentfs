@@ -102,9 +102,19 @@ plugin_on() { # node
 }
 # The node plugin's log, read from the node's container runtime: `kubectl
 # logs` goes through the kubelet, and A's is stopped through (a)-(c).
+hosts_on() { # node
+  kd get pod -l app.kubernetes.io/name=agentfs-csi-hosts --field-selector "spec.nodeName=$1" -o go-template \
+    --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+    sed -n 1p
+}
+# The node's agentfs-csi logs, the plugin's and the hosts pod's, read on the
+# node (crictl), as agentfs_node_log reads them through the API.
 plugin_log() { # node
-  docker exec "$1" sh -c 'crictl logs "$(crictl ps -q --name "^agentfs-csi\$" \
-    --label "io.kubernetes.pod.name=$1" | sed -n 1p)"' sh "$(plugin_on "$1")" 2>&1
+  local each
+  for each in "$(plugin_on "$1"):agentfs-csi" "$(hosts_on "$1"):agentfs-csi-hosts"; do
+    docker exec "$1" sh -c 'crictl logs "$(crictl ps -q --name "^$2\$" \
+      --label "io.kubernetes.pod.name=$1" | sed -n 1p)"' sh "${each%%:*}" "${each#*:}" 2>&1
+  done
 }
 plugin_ready() { kd wait --for=condition=Ready "pod/$(plugin_on "$1")" --timeout=5s; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }

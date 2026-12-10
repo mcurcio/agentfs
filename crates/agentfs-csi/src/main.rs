@@ -4,7 +4,12 @@
 //! csi-provisioner (`--node-deployment`) and node-driver-registrar, and
 //! serves the Identity, Controller and Node services. Its base path must
 //! be on the node's own disk: a network filesystem is refused before
-//! anything is served. With `--controller-only` it runs in the controller
+//! anything is served. It takes the node lock, connects to the node's host
+//! keeper and reconnects to its running hosts before it serves; it stops no
+//! host when it ends, and exits 1 when the keeper is gone (its next start
+//! opens every view again). As `agentfs-csi hosts` it is the host keeper,
+//! the one process of the hosts DaemonSet's pod
+//! (docs/target-architecture/future/csi-hosts-pod.md). With `--controller-only` it runs in the controller
 //! Deployment beside external-attacher and serves only Identity and the
 //! attach step (`agentfs_csi::attach`).
 //!
@@ -24,7 +29,11 @@ use agentfs_contracts::units::duration_arg;
 
 use agentfs_contracts::identity::{InstallId, ServerPath};
 use agentfs_csi::controller::ControllerService;
+use agentfs_csi::hosts::take_run_lock;
 use agentfs_csi::identity::IdentityService;
+use agentfs_csi::keeper::KeeperConfig;
+use agentfs_csi::keeper_client::KeeperClient;
+use agentfs_csi::keeper_protocol::Release;
 use agentfs_csi::launcher::{AgentfsLauncher, PluginIdentity};
 use agentfs_csi::layout::{Layout, validate_node};
 use agentfs_csi::mounter::KernelMounter;
@@ -95,6 +104,12 @@ enum Command {
     /// The server's admin service (`serve`), and the operator's commands
     /// on its repositories and logins.
     ServerAdmin(AdminArgs),
+    /// The host keeper: the hosts pod's one process, which starts and
+    /// parents every volume's `agentfs host` on its node and reports their
+    /// exits to the node plugin. It reads `--base-path`, `--node-state`,
+    /// `--profiles-dir`, `--agentfs-bin`, `--node-id`, `--pod` and
+    /// `--namespace`.
+    Hosts,
 }
 
 #[derive(Debug, clap::Args)]
@@ -239,6 +254,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Some(Command::ServerSetup(args)) => return server_setup(args).await,
         Some(Command::ServerAdmin(args)) => return server_admin(args).await,
+        Some(Command::Hosts) => return keeper(&cli).await,
         None => {}
     }
     let socket = server::parse_endpoint(&cli.endpoint).map_err(|e| e.to_string())?;
@@ -265,6 +281,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     if node_id.is_empty() {
         return Err("--node-id (or NODE_NAME) is required".into());
     }
+    let signalled = shutdown_signal();
     validate_node(&node_id).map_err(|e| e.to_string())?;
     // Volumes live on this node's own disk: a network filesystem is
     // refused before anything is served, naming its type.
@@ -313,14 +330,32 @@ async fn run(cli: Cli) -> Result<(), String> {
             ca: cli.server_ca.clone(),
         });
     }
-    let launcher = Arc::new(AgentfsLauncher {
-        bin: cli.agentfs_bin.clone(),
-    });
-    let supervisor = Supervisor::new(cfg, launcher, Arc::new(KernelMounter));
-    let report = supervisor.reconcile().await;
+    // One supervisor per node: a second plugin pod (a delete and its
+    // replacement) waits here, and its CSI socket is not bound meanwhile.
+    let lock = layout.supervisor_lock();
+    let _node_lock = take_run_lock(&lock)
+        .await
+        .map_err(|e| format!("taking the node lock {}: {e}", lock.display()))?;
+    let release = Release::of_this_binary().map_err(|e| format!("reading this binary: {e}"))?;
+    let (keeper, running) = KeeperClient::connect(&layout, &release)
+        .await
+        .map_err(|e| e.to_string())?;
     eprintln!(
-        "reconciled: {} host(s) started, {} view(s) opened again, {} record(s) dropped, {} \
-         unsettled cache(s) given a host, {} unreadable",
+        "connected to the host keeper: {} host(s) running",
+        running.len()
+    );
+    let launcher = Arc::new(AgentfsLauncher::new(cli.agentfs_bin.clone()));
+    let supervisor = Supervisor::new(
+        cfg,
+        launcher,
+        Arc::new(keeper.clone()),
+        Arc::new(KernelMounter),
+    );
+    let report = supervisor.reconcile(running).await;
+    eprintln!(
+        "reconciled: {} host(s) reconnected, {} host(s) started, {} view(s) opened again, {} \
+         record(s) dropped, {} unsettled cache(s) given a host, {} unreadable",
+        report.reconnected,
         report.hosts,
         report.views,
         report.dropped,
@@ -334,6 +369,23 @@ async fn run(cli: Cli) -> Result<(), String> {
         socket.display(),
         layout.base.display()
     );
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lost = keeper.lost();
+    let stop = {
+        let gone = gone.clone();
+        async move {
+            tokio::select! {
+                () = signalled => {}
+                () = lost => {
+                    eprintln!(
+                        "the host keeper is gone: every host with it; exiting to open the views \
+                         again"
+                    );
+                    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    };
     let result = match server::bind(&socket) {
         Ok(bound) => {
             bound
@@ -341,15 +393,50 @@ async fn run(cli: Cli) -> Result<(), String> {
                     IdentityService::new(),
                     ControllerService::new(layout, node_id, supervisor.clone()),
                     NodeService::new(supervisor.clone()),
-                    shutdown_signal(),
+                    stop,
                 )
                 .await
         }
         Err(e) => Err(e),
     };
-    eprintln!("stopping the hosts");
     supervisor.shutdown().await;
-    result.map_err(|e| e.to_string())
+    result.map_err(|e| e.to_string())?;
+    if gone.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("the host keeper is gone".into());
+    }
+    Ok(())
+}
+
+/// `agentfs-csi hosts`: the host keeper of this node, until SIGTERM or
+/// SIGINT; then every host is stopped and awaited.
+async fn keeper(cli: &Cli) -> Result<(), String> {
+    if cli.node_id.is_empty() {
+        return Err("--node-id (or NODE_NAME) is required".into());
+    }
+    validate_node(&cli.node_id).map_err(|e| e.to_string())?;
+    let config = KeeperConfig {
+        layout: Layout {
+            base: cli.base_path.clone(),
+            node_state: cli.node_state.clone(),
+            profiles: cli.profiles_dir.clone(),
+        },
+        identity: PluginIdentity {
+            namespace: cli.namespace.clone(),
+            pod: cli.pod.clone(),
+            node: cli.node_id.clone(),
+        },
+        launcher: Arc::new(AgentfsLauncher::new(cli.agentfs_bin.clone())),
+    };
+    eprintln!(
+        "agentfs-csi {} host keeper for node {} (node state {})",
+        env!("CARGO_PKG_VERSION"),
+        cli.node_id,
+        cli.node_state.display()
+    );
+    let shutdown = shutdown_signal();
+    agentfs_csi::keeper::serve(config, shutdown)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The eviction watch (`agentfs_csi::evict`), on its own task: started
@@ -476,20 +563,27 @@ async fn server_admin(args: AdminArgs) -> Result<(), String> {
     }
 }
 
-async fn shutdown_signal() {
+/// Resolves at SIGTERM or SIGINT. The handlers are installed at the call,
+/// not at the first poll: a signal that comes while the caller still
+/// prepares (a plugin's reconcile, a keeper's socket) waits for it rather
+/// than killing the process.
+fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut int)) = (
+    let signals = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
-    ) else {
-        eprintln!("warning: cannot handle SIGTERM/SIGINT");
-        return std::future::pending().await;
-    };
-    let name = tokio::select! {
-        _ = term.recv() => "SIGTERM",
-        _ = int.recv() => "SIGINT",
-    };
-    eprintln!("{name}: shutting down");
+    );
+    async move {
+        let (Ok(mut term), Ok(mut int)) = signals else {
+            eprintln!("warning: cannot handle SIGTERM/SIGINT");
+            return std::future::pending().await;
+        };
+        let name = tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = int.recv() => "SIGINT",
+        };
+        eprintln!("{name}: shutting down");
+    }
 }
 
 /// Checks the `agentfs-csi` flags table of docs/configuration.md against

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # csi-sanity (kubernetes-csi/csi-test) against `agentfs-csi`, which serves
 # the identity, controller and node services of one node: every CSI call,
-# with real `agentfs init` and `agentfs host` children and FUSE views,
-# checked for the spec's error codes, idempotency, topology and cleanup.
+# with real `agentfs init` children and FUSE views on real `agentfs host`s,
+# which a host keeper beside it (`agentfs-csi hosts`, the hosts pod's
+# process) starts, checked for the spec's error codes, idempotency,
+# topology and cleanup.
 # Then checks that no agentfs mount, published record or host is left, and
 # that every deleted volume was kept (deleting a volume is not built).
 #
@@ -35,8 +37,11 @@ mkdir -p "$W/profiles" "$LOGS"
 cp "$HERE/csi-sanity/profiles/sanity.config" "$W/profiles/"
 LOG=$LOGS/agentfs-csi.log
 : >"$LOG"
+KEEPER_LOG=$LOGS/agentfs-csi-hosts.log
+: >"$KEEPER_LOG"
 SOCK=$W/csi.sock
 DRIVER_PID=
+KEEPER_PID=
 
 # Mounts under the work directory (the views at the targets).
 agentfs_mounts() { grep -c -F " $W/" /proc/self/mountinfo || true; }
@@ -47,10 +52,28 @@ cleanup() {
     for _ in $(seq 60); do sudo kill -0 "$DRIVER_PID" 2>/dev/null || break; sleep 0.5; done
     sudo kill -KILL "$DRIVER_PID" 2>/dev/null || true
   fi
+  # The keeper's SIGTERM stops its hosts, each awaited.
+  if [ -n "$KEEPER_PID" ]; then
+    sudo kill -TERM "$KEEPER_PID" 2>/dev/null || true
+    for _ in $(seq 60); do sudo kill -0 "$KEEPER_PID" 2>/dev/null || break; sleep 0.5; done
+  fi
   sudo sh -c "grep '$W' /proc/self/mountinfo | cut -d' ' -f5 | sort -r | xargs -r -n1 umount -l" || true
   sudo rm -rf "$W"
 }
 on_exit cleanup
+
+step "start the host keeper"
+sudo "$AGENTFS_CSI_BIN" \
+  --node-id sanity \
+  --base-path "$W/base" \
+  --node-state "$W/node" \
+  --profiles-dir "$W/profiles" \
+  --agentfs-bin "$AGENTFS_BIN" \
+  hosts >"$KEEPER_LOG" 2>&1 &
+KEEPER_PID=$(sudo sh -c 'for _ in $(seq 100); do p=$(pgrep -n -x agentfs-csi) && { echo "$p"; exit 0; }; sleep 0.1; done; exit 1') \
+  || fail "the host keeper did not start: $(cat "$KEEPER_LOG")"
+wait_for 30 sudo test -S "$W/node/run/keeper.sock" || fail "no keeper socket: $(cat "$KEEPER_LOG")"
+pass "host keeper serving (pid $KEEPER_PID)"
 
 step "start agentfs-csi"
 sudo "$AGENTFS_CSI_BIN" \
@@ -61,7 +84,7 @@ sudo "$AGENTFS_CSI_BIN" \
   --profiles-dir "$W/profiles" \
   --agentfs-bin "$AGENTFS_BIN" \
   >"$LOG" 2>&1 &
-DRIVER_PID=$(sudo sh -c 'for _ in $(seq 100); do p=$(pgrep -n -x agentfs-csi) && { echo "$p"; exit 0; }; sleep 0.1; done; exit 1') \
+DRIVER_PID=$(sudo sh -c 'for _ in $(seq 100); do p=$(pgrep -n -x agentfs-csi) && [ "$p" != "$1" ] && { echo "$p"; exit 0; }; sleep 0.1; done; exit 1' sh "$KEEPER_PID") \
   || fail "agentfs-csi did not start: $(cat "$LOG")"
 wait_for 30 sudo test -S "$SOCK" || fail "no socket at $SOCK: $(cat "$LOG")"
 pass "driver listening on $SOCK (pid $DRIVER_PID)"
@@ -90,8 +113,8 @@ sudo "$CSI_SANITY" \
   --ginkgo.v \
   --ginkgo.no-color
 pass "csi-sanity"
-assert_contains "$(cat "$LOG")" "] not built: agentfs.pushinterval" "the driver served volumes with real agentfs hosts, which said what is not built"
-assert_contains "$(cat "$LOG")" "[host " "the hosts' output is forwarded"
+assert_contains "$(cat "$KEEPER_LOG")" "] not built: agentfs.pushinterval" "the driver served volumes with real agentfs hosts, which said what is not built"
+assert_contains "$(cat "$KEEPER_LOG")" "[host " "the hosts' output is forwarded by their keeper"
 
 step "nothing left behind"
 assert_eq 0 "$(agentfs_mounts)" "no agentfs mounts left"
@@ -112,3 +135,9 @@ sudo kill -0 "$DRIVER_PID" 2>/dev/null && fail "agentfs-csi did not stop on SIGT
 DRIVER_PID=
 [ ! -S "$SOCK" ] || fail "the socket was left behind"
 pass "stopped, socket removed"
+sudo kill -TERM "$KEEPER_PID"
+for _ in $(seq 60); do sudo kill -0 "$KEEPER_PID" 2>/dev/null || break; sleep 0.5; done
+sudo kill -0 "$KEEPER_PID" 2>/dev/null && fail "the host keeper did not stop on SIGTERM"
+KEEPER_PID=
+[ ! -S "$W/node/run/keeper.sock" ] || fail "the keeper's socket was left behind"
+pass "host keeper stopped, its socket removed"

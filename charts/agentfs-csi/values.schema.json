@@ -269,6 +269,34 @@
         }
       }
     },
+    "hosts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "priorityClassName": {
+          "type": "string"
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ]
+          }
+        },
+        "podAnnotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "controller": {
       "type": "object",
       "additionalProperties": false,

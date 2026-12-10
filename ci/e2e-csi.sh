@@ -33,8 +33,12 @@
 #   (h) kill -9 of the volume's host: the plugin starts a new one, the
 #       writer's mount comes back live (HostToContainer), and a new write
 #       is recorded;
-#   (i) deleting the node plugin pod: the new one reconciles, the writer's
-#       mount comes back live, and a new write is recorded;
+#   (i) deleting the node plugin pod: the new one reconnects to the
+#       running host (the same pid, no new boot of it, its reconnect line
+#       logged), and a new write is recorded;
+#   (i2) deleting the hosts pod: the old host goes with its keeper, the
+#       plugin exits on the keeper's loss, the new keeper boots a new host,
+#       the writer's mount comes back live, and a new write is recorded;
 #   (j) an inline (ephemeral) volume and a ReadWriteMany claim are refused,
 #       and claims of classes with onDelete: delete and startFrom stay
 #       Pending, each with a ProvisioningFailed event naming the refusal;
@@ -97,7 +101,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 60
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner node-driver-registrar; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner node-driver-registrar; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=100 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -138,7 +142,8 @@ plugin_pod() {
     sed -n 1p
 }
 in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
-plugin_log() { kd logs "$(plugin_pod)" -c agentfs-csi; }
+# The node's agentfs-csi logs: the plugin's and the hosts pod's.
+plugin_log() { agentfs_node_log "$NODE"; }
 
 # git on the volume's history, in the node plugin.
 hgit() { in_plugin git --git-dir "$BASE/$HANDLE/state/history.git" "$@"; }
@@ -601,18 +606,10 @@ in_pod writer 'printf after > /data/after-host-crash.txt' || fail "the writer co
 wait_history after-host-crash.txt after
 assert_eq 10000 "$(history_uid after-host-crash.txt)" "the write after the crash is recorded as the writer's"
 
-step "(i) restart the node plugin: reconcile"
+step "(i) restart the node plugin: it reconnects to the running host"
 OLD_PLUGIN=$(plugin_pod)
-OLD_HOST=$HOST_PID
-kd logs -f "$OLD_PLUGIN" -c agentfs-csi >"$LOGS/old-plugin.log" 2>&1 &
-FOLLOWER=$!
+LINES=$(not_built_lines)
 kd delete pod "$OLD_PLUGIN" --wait --timeout=120s
-for _ in $(seq 30); do kill -0 "$FOLLOWER" 2>/dev/null || break; sleep 1; done
-kill "$FOLLOWER" 2>/dev/null || true
-if docker exec "$NODE" kill -0 "$OLD_HOST" 2>/dev/null; then
-  fail "the old plugin's host (pid $OLD_HOST) outlived it"
-fi
-pass "the old plugin's host exited with it"
 deadline=$((SECONDS + 300))
 until NEW_PLUGIN=$(plugin_pod) && [ -n "$NEW_PLUGIN" ] && [ "$NEW_PLUGIN" != "$OLD_PLUGIN" ]; do
   [ $SECONDS -lt $deadline ] || fail "the node plugin was not recreated"
@@ -621,12 +618,55 @@ done
 kd wait --for=condition=Ready "pod/$NEW_PLUGIN" --timeout=300s >/dev/null ||
   fail "the new node plugin never became Ready"
 pass "new node plugin $NEW_PLUGIN"
-wait_host "$OLD_HOST" 300
-wait_live 180
+reconnected() {
+  kd logs "$NEW_PLUGIN" -c agentfs-csi 2>/dev/null |
+    grep -F "reconnected to the host of volume $HANDLE (generation "
+}
+wait_for 120 reconnected || fail "the new plugin never logged its reconnect to the host of $HANDLE"
+pass "$(reconnected)"
+assert_eq "$HOST_PID" "$(host_pids)" "the host that served the old plugin serves the new one"
+wait_live 60
 in_pod writer 'printf again > /data/after-plugin-restart.txt' || fail "the writer could not write after the plugin's restart"
 wait_history after-plugin-restart.txt again
-[ "$(not_built_lines)" -ge 1 ] || fail "the new plugin's host never logged its not-built line"
-pass "the new plugin's host logged its not-built line"
+assert_eq "$LINES" "$(not_built_lines)" "the host did not boot again (no new not-built line)"
+
+step "(i2) delete the hosts pod: the plugin exits, a new keeper boots a new host"
+hosts_pod() {
+  kd get pod -l app.kubernetes.io/name=agentfs-csi-hosts -o go-template \
+    --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+    sed -n 1p
+}
+OLD_HOSTS=$(hosts_pod)
+OLD_HOST=$HOST_PID
+kd logs -f "$OLD_HOSTS" -c agentfs-csi-hosts >"$LOGS/old-hosts.log" 2>&1 &
+FOLLOWER=$!
+kd delete pod "$OLD_HOSTS" --wait --timeout=120s
+for _ in $(seq 30); do kill -0 "$FOLLOWER" 2>/dev/null || break; sleep 1; done
+kill "$FOLLOWER" 2>/dev/null || true
+if docker exec "$NODE" kill -0 "$OLD_HOST" 2>/dev/null; then
+  fail "the old keeper's host (pid $OLD_HOST) outlived it"
+fi
+pass "the old keeper's host exited with it"
+gone() {
+  kd logs "$NEW_PLUGIN" -c agentfs-csi --previous 2>/dev/null |
+    grep -F "the host keeper is gone: every host with it; exiting to open the views again"
+}
+wait_for 120 gone || fail "the plugin never logged the keeper's loss and exited"
+pass "the plugin exited on the keeper's loss"
+deadline=$((SECONDS + 300))
+until NEW_HOSTS=$(hosts_pod) && [ -n "$NEW_HOSTS" ] && [ "$NEW_HOSTS" != "$OLD_HOSTS" ]; do
+  [ $SECONDS -lt $deadline ] || fail "the hosts pod was not recreated"
+  sleep 1
+done
+kd wait --for=condition=Ready "pod/$NEW_HOSTS" --timeout=300s >/dev/null ||
+  fail "the new hosts pod never became Ready"
+pass "new hosts pod $NEW_HOSTS"
+wait_host "$OLD_HOST" 300
+wait_live 180
+in_pod writer 'printf anew > /data/after-hosts-restart.txt' || fail "the writer could not write after the hosts pod's restart"
+wait_history after-hosts-restart.txt anew
+[ "$(not_built_lines)" -ge 1 ] || fail "the new keeper's host never logged its not-built line"
+pass "the new keeper's host logged its not-built line"
 
 step "(j) refused: inline volumes, ReadWriteMany, onDelete: delete, startFrom"
 kubectl apply -k ci/k8s-csi/negative

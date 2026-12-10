@@ -16,6 +16,17 @@ metadata:
     {{- include "agentfs-csi.labels" . | nindent 4 }}
 automountServiceAccountToken: false
 ---
+# The hosts pod (hosts.yaml): its own account, bound to no role and with no
+# token mounted. The host keeper and the hosts it starts never call the API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentfs-csi-hosts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

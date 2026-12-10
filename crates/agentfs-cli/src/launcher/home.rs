@@ -2,22 +2,23 @@
 //! command"): the one host of a remote-backed volume's cache on this node,
 //! under the plugin's `--cache` root. It takes the cache's lock (exit 75
 //! while another host holds it), opens the cache's [`HomeHost`] (its record
-//! resumed), writes [`Hello`] at once, before any lay-out, and then serves
-//! the shared loop ([`super::serving`]) on the host's staged domains: the
+//! resumed), writes [`Hello`] on each connection, from before any lay-out,
+//! and then serves
+//! the shared loop ([`super::serving`]) on the host's staged domains, one
+//! connection to its control socket at a time, each opened by its hello: the
 //! plugin's `publish` and `unpublish` step the cache's phase, the host's
 //! work (the patch run, opening and closing the views) is carried out as it
-//! asks, and the view requests wait until the views are served. The end of
-//! input or a signal abandons the host ([`HomeHost::abandon`]): the record
+//! asks, and the view requests wait until the views are served. The end of a
+//! connection leaves it serving. `stop` or a signal abandons the host
+//! ([`HomeHost::abandon`]): the record
 //! and the line stay for the next host, and it exits 3 while the node
 //! holds a cache, 0 when it holds none. Only `unpublish` releases the
 //! line; once the cache is removed the host exits 0.
 
-use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter, PublishCap};
-use agentfs_contracts::host::{HOST_PROTOCOL, Hello};
 use agentfs_contracts::name::{Label, LauncherId, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
@@ -27,17 +28,19 @@ use agentfs_engine::telemetry;
 use agentfs_service::{HomeHost, HomeNotify, HomeVolume};
 use anyhow::{Context as _, Result, bail};
 
-use super::host::{EXIT_LEFT_OPEN, HostArgs, HostDriver, Line, read_requests};
+use super::host::{EXIT_LEFT_OPEN, HostArgs, HostDriver, Line, serve_connections};
 use super::serving::{self, HomeServing, Serving, Trigger};
 use super::settings;
 use crate::otel::Identity;
+use agentfs_os::listening_socket::Listener;
 
 /// The node a cache's records are stamped with when the pod flags name
 /// none.
 const NO_NODE: &str = "unnamed-node";
 
 /// The host of `args.volume_id`'s cache under `args.cache`, controlled over
-/// `control`, its clients recorded under `launcher` at `at`.
+/// the connections to `control`, its clients recorded under `launcher` at
+/// `at`.
 ///
 /// # Errors
 ///
@@ -45,7 +48,7 @@ const NO_NODE: &str = "unnamed-node";
 /// refusal at its open, or its failure while serving.
 pub(super) fn host(
     args: &HostArgs,
-    control: UnixStream,
+    control: Listener,
     launcher: LauncherId,
     at: PodContext,
     minter: Minter,
@@ -141,14 +144,8 @@ pub(super) fn host(
     });
     let home = HomeServing::new(host, by, boot.settings, state, observe);
     let mut serving = Serving::home(home, sender.clone(), triggers);
-    let mut driver = HostDriver::new(&control, true)?;
-    let hello = Hello {
-        v: HOST_PROTOCOL,
-        volume: identity.name.clone(),
-        id,
-    };
-    driver.write_line(&mut serving, &hello);
-    read_requests(control, sender)?;
+    let mut driver = HostDriver::new(true, identity.name.clone(), id);
+    serve_connections(control, sender)?;
     let served = serving
         .home_turn(&mut driver, turn)
         .and_then(|()| serving.run(&mut driver));

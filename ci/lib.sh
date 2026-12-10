@@ -273,3 +273,18 @@ runner_ca_secret() { # namespace name key
   : "${GIT_SERVER_DIR:?start ci/git-http-server.sh first}"
   kubectl -n "$1" create secret generic "$2" --from-file="$3=$GIT_SERVER_DIR/tls/ca.crt"
 }
+
+# The agentfs-csi logs of <node>, in the driver's namespace ($DNS, default
+# agentfs-csi): the node plugin's (the supervisor's lines), then the hosts
+# pod's (the host keeper's lines and every host's, each `[host <volume>]`).
+# A pod being deleted is skipped; a deleted pod's lines are gone.
+agentfs_node_log() { # node
+  local ns=${DNS:-agentfs-csi} name pod
+  for name in agentfs-csi-node:agentfs-csi agentfs-csi-hosts:agentfs-csi-hosts; do
+    pod=$(kubectl -n "$ns" get pod -l "app.kubernetes.io/name=${name%%:*}" \
+      --field-selector "spec.nodeName=$1" -o go-template \
+      --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+      sed -n 1p)
+    [ -z "$pod" ] || kubectl -n "$ns" logs "$pod" -c "${name#*:}" 2>/dev/null || true
+  done
+}

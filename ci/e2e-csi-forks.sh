@@ -71,7 +71,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 60
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=60 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -128,7 +128,8 @@ plugin_ready() {
   kd wait --for=condition=Ready pod -l "$PLUGIN_LABEL" --timeout=300s >/dev/null ||
     fail "the node plugin never became Ready"
 }
-plugin_log() { kd logs "$(plugin_pod)" -c agentfs-csi; }
+# The node's agentfs-csi logs: the plugin's and the hosts pod's.
+plugin_log() { agentfs_node_log "$NODE"; }
 provisioner_log() { kd logs "$(plugin_pod)" -c csi-provisioner; }
 in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }

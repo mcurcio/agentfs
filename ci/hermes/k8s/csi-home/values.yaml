@@ -9,7 +9,7 @@
 image:
   repository: agentfs
   tag: ci
-node:
+hosts:
   env:
     - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
       value: http://otlp-sink.hermes-csi-home.svc.cluster.local:4318/v1/metrics

@@ -1,0 +1,118 @@
+# The hosts pod: `agentfs-csi hosts`, the host keeper, under tini on every
+# node of the node plugin (docs/csi.md "Architecture"). It starts and
+# parents each volume's `agentfs host`, so a restart of the node plugin
+# leaves every host, and every open file in its views, in place: the new
+# plugin reconnects to them over `<node-state>/run/keeper.sock`. It holds
+# no API token and no RBAC.
+{{- $kubelet := .Values.kubeletDir }}
+{{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agentfs-csi-hosts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agentfs-csi-hosts
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentfs-csi-hosts
+  # Restarting the keeper stops every host on its node: roll it by hand,
+  # one drained node at a time (docs/runbooks/csi-recovery.md).
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentfs-csi-hosts
+      {{- with .Values.hosts.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: agentfs-csi-hosts
+      automountServiceAccountToken: false
+      {{- with .Values.hosts.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.hosts.terminationGracePeriodSeconds }}
+      # The workloads' processes must be visible to the hosts (docs/csi.md "Pod Security").
+      hostPID: true
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # On the node plugin's nodes.
+      {{- with .Values.node.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: agentfs-csi-hosts
+          {{- include "agentfs-csi.agentfsImage" . | nindent 10 }}
+          # tini reaps what the hosts leave behind; with hostPID it is not
+          # PID 1, so it registers as a subreaper (-s).
+          command: [tini, -s, --, agentfs-csi]
+          args:
+            - --base-path={{ .Values.basePath.path }}
+            - --node-state={{ .Values.node.stateDir }}
+            - --profiles-dir=/etc/agentfs-csi/profiles
+            - hosts
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: AGENTFS_CSI_POD
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: AGENTFS_CSI_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            {{- with .Values.hosts.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # No liveness probe: restarting the keeper would cut every host.
+          # No resources: a limit's out-of-memory kill would take every
+          # host of the node at once.
+          # FUSE mounts and Bidirectional propagation into the kubelet's
+          # directory need privileged.
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          volumeMounts:
+            - { name: kubelet-dir, mountPath: {{ $kubelet }}, mountPropagation: Bidirectional }
+            - { name: base, mountPath: {{ .Values.basePath.path }}, mountPropagation: HostToContainer }
+            - { name: node-state, mountPath: {{ .Values.node.stateDir }} }
+            - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
+            - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
+            - { name: dev-fuse, mountPath: /dev/fuse }
+            {{- if $homeServer }}
+            # A server-homed volume's host reaches the chart's git server.
+            - { name: server-ca, mountPath: /etc/agentfs-csi/server-ca, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: kubelet-dir
+          hostPath: { path: {{ $kubelet }}, type: Directory }
+        - name: base
+          hostPath: { path: {{ .Values.basePath.path }}, type: DirectoryOrCreate }
+        - name: node-state
+          hostPath: { path: {{ .Values.node.stateDir }}, type: DirectoryOrCreate }
+        - name: dev-fuse
+          hostPath: { path: /dev/fuse, type: CharDevice }
+        - name: profiles
+          configMap: { name: agentfs-csi-profiles }
+        - name: credentials
+          secret: { secretName: {{ include "agentfs-csi.credentialsSecret" . }}, defaultMode: 0400 }
+        {{- if $homeServer }}
+        - name: server-ca
+          configMap:
+            name: {{ .Values.homeServer.caConfigMap }}
+            optional: true
+            items: [{ key: ca.crt, path: ca.crt }]
+        {{- end }}

@@ -158,7 +158,7 @@ elif [ "$MODE" = csi-home ]; then
       --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
       sed -n 1p
   }
-  plugin_log() { kd logs "$(plugin_on "$1")" -c agentfs-csi 2>/dev/null; } # node
+  plugin_log() { agentfs_node_log "$1"; } # node: the plugin's and the hosts pod's logs
   # The history of the volume's cache on the node serving it, $SERVING
   # (docs/csi.md: a remote-backed volume's cache is caches/<id>).
   history() {
@@ -195,7 +195,7 @@ if [ "${1:-}" = diagnose ]; then
   if [ "$MODE" = csi ] || [ "$MODE" = csi-home ]; then
     kd describe pods
     for pod in $(kd get pods -o name); do
-      for c in agentfs-csi setup git-server admin; do
+      for c in agentfs-csi agentfs-csi-hosts setup git-server admin; do
         kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
         kd logs "$pod" -c "$c" --previous --tail=60 2>/dev/null | sed "s|^|$pod/$c (previous): |"
       done

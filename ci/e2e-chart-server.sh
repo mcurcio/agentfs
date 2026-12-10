@@ -103,7 +103,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 40
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner setup git-server admin; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner setup git-server admin; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=100 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -144,7 +144,8 @@ refused() { # message command...
 }
 
 plugin() { kd get pod -l "$PLUGIN_LABEL" -o jsonpath='{.items[0].metadata.name}'; }
-plugin_log() { kd logs "$(plugin)" -c agentfs-csi; }
+# The plugin's node's agentfs-csi logs: the plugin's and the hosts pod's.
+plugin_log() { agentfs_node_log "$(kd get pod "$(plugin)" -o jsonpath='{.spec.nodeName}')"; }
 render() { helm template agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" "$@"; }
 
 # A login: `<user>:<password>`, from a Secret's username and password.
@@ -350,8 +351,9 @@ done
 pass "the class agentfs-server-home carries the install login and each volume's"
 
 policy=$(render --show-only templates/server.yaml | awk '/^kind: NetworkPolicy$/,/^---$/')
-assert_eq "agentfs-csi-node" "$(sed -n 's/^ *app.kubernetes.io\/name: //p' <<<"$policy" | grep -v "^$SERVER$")" \
-  "the server's NetworkPolicy admits the node plugin alone"
+assert_eq "agentfs-csi-node agentfs-csi-hosts" \
+  "$(sed -n 's/^ *app.kubernetes.io\/name: //p' <<<"$policy" | grep -v "^$SERVER$" | xargs)" \
+  "the server's NetworkPolicy admits the node plugin and the hosts pod alone"
 grep -q "port: 8443 }" <<<"$policy" || fail "the server's NetworkPolicy does not name the server's port"
 pass "on the server's port"
 no_policy=$(render --show-only templates/server.yaml --set server.networkPolicy.enabled=false)

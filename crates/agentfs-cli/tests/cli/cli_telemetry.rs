@@ -542,7 +542,7 @@ fn gauge_last(collector: &Collector, name: &str) -> Option<i64> {
 /// opens no view.
 #[test]
 fn a_held_patch_exports_gauges_on_a_tree_volume() {
-    use std::os::fd::OwnedFd;
+    use std::io::Write as _;
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
 
@@ -554,28 +554,36 @@ fn a_held_patch_exports_gauges_on_a_tree_volume() {
     assert!(out.status.success(), "{}", stderr(&out));
     let out = s.submit(&[], &[("b", "b\n")]);
     assert!(out.status.success(), "{}", stderr(&out));
-    let (ours, theirs) = UnixStream::pair().unwrap();
+    let socket = s.v.dir.path().join("host.sock");
+    let listener = agentfs_os::listening_socket::Listener::bind(&socket)
+        .unwrap()
+        .hand_over()
+        .unwrap();
     let child =
         s.v.command()
             .args(["host", "--launcher", "csi", "--volume", "notes"])
             .env("AGENTFS_REPLICA", "test-0")
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint())
             .env("OTEL_METRIC_EXPORT_INTERVAL", "100")
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdin(Stdio::from(listener))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+    let mut ours = UnixStream::connect(&socket).unwrap();
+    let mut reader = BufReader::new(ours.try_clone().unwrap());
     let mut hello = String::new();
-    BufReader::new(ours.try_clone().unwrap())
-        .read_line(&mut hello)
-        .unwrap();
+    reader.read_line(&mut hello).unwrap();
     assert!(hello.contains("\"volume\":\"notes\""), "{hello}");
     wait_until("the patch gauges", || {
         gauge_last(&collector, "agentfs.patch.held") == Some(1)
     });
     assert_eq!(gauge_last(&collector, "agentfs.patch.queue_depth"), Some(0));
     assert_eq!(gauge_last(&collector, "agentfs.patch.blocked"), Some(0));
+    writeln!(ours, r#"{{"id":1,"body":{{"op":"stop"}}}}"#).unwrap();
+    let mut stopping = String::new();
+    reader.read_line(&mut stopping).unwrap();
+    assert_eq!(stopping.trim(), r#"{"id":1,"body":"stopping"}"#);
     drop(ours);
     let out = child.wait_with_output().unwrap();
     let err = stderr(&out);

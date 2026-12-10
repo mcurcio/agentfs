@@ -1,6 +1,6 @@
-//! The plugin's side of a host's control channel (docs/csi.md): the
-//! parent's end of `agentfs host`'s standard input, one JSON object per line
-//! ([`agentfs_contracts::host`], protocol v3). A remote-backed volume's
+//! The plugin's side of one connection to a host's control socket
+//! (docs/csi.md): one JSON object per line ([`agentfs_contracts::host`],
+//! protocol v4). A remote-backed volume's
 //! host is asked [`HostClient::publish`] and [`HostClient::unpublish`],
 //! each answered with its cache's phase.
 //!
@@ -13,10 +13,10 @@
 //! call has is a broken protocol: every waiter gets [`HostGone`] and the
 //! stream closes.
 //!
-//! The stream closes, and the host sees EOF, when its owner calls
-//! [`HostClient::close`] (the supervisor, when it stops the host or the
-//! plugin shuts down), whatever clones other tasks still hold; or once
-//! every clone is dropped.
+//! The stream closes when its owner calls [`HostClient::close`] (the
+//! plugin's shutdown), whatever clones other tasks still hold, or once every
+//! clone is dropped: the host goes on serving, and the next supervisor
+//! connects again. A host is stopped only by [`HostClient::stop`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -177,8 +177,23 @@ impl HostClient {
         self.call(Request::Unpublish).await.map(PhaseReply::of)
     }
 
-    /// Closes the stream, whatever clones remain: the host sees EOF, and
-    /// every call in flight or to come gets [`HostGone`].
+    /// `stop`, answered `stopping`; the exit arrives on the host's watch.
+    ///
+    /// # Errors
+    ///
+    /// [`HostGone`], as [`HostClient::call`], or any other answer.
+    pub async fn stop(&self) -> Result<(), HostGone> {
+        match self.call(Request::Stop).await? {
+            Reply::Stopping => Ok(()),
+            other => {
+                eprintln!("the host answered a stop with {other:?}");
+                Err(HostGone)
+            }
+        }
+    }
+
+    /// Ends this connection, whatever clones remain: the host goes on
+    /// serving, and every call in flight or to come gets [`HostGone`].
     pub fn close(&self) {
         let _ = self.calls.send(Call::Close);
     }

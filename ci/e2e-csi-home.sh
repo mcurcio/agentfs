@@ -92,7 +92,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 60
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner; do
       kd logs "$pod" -c "$c" --tail=300 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=60 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -123,7 +123,8 @@ plugin_on() { # node
     --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
     sed -n 1p
 }
-plugin_log() { kd logs "$(plugin_on "$1")" -c agentfs-csi 2>/dev/null; }
+# The node's agentfs-csi logs: the plugin's and the hosts pod's.
+plugin_log() { agentfs_node_log "$1"; } # node
 plugin_ready() { kd wait --for=condition=Ready "pod/$(plugin_on "$1")" --timeout=5s; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }
 # git on the home, the runner's server.

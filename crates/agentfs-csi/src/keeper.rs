@@ -16,20 +16,24 @@
 //! its views left stale for the next host to stack over) and exits 0 once
 //! every host has exited. Each host gets SIGTERM should the keeper die
 //! first (`PR_SET_PDEATHSIG`): a host never outlives its hosts pod.
-//!
-//! The interface is frozen by the hosts pod's interface commit; slice S2
-//! writes the bodies.
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "the hosts pod's interface commit froze the interface; slice S2 writes the bodies"
-)]
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use crate::launcher::{Launcher, PluginIdentity};
+use agentfs_os::listening_socket::Listener;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::StreamExt as _;
+
+use crate::hosts::{Generation, Hosts as _, HostsError, KeptHost, SpawnedHosts, take_run_lock};
+use crate::keeper_protocol::{
+    Envelope, FromKeeper, HostExited, KeeperHello, KeeperRefusal, KeeperRefusalKind, KeeperReply,
+    KeeperRequest, Release, RunningHost,
+};
+use crate::launcher::{Exit, Launcher, PluginIdentity};
 use crate::layout::Layout;
 
 /// What the keeper runs with.
@@ -75,5 +79,212 @@ pub async fn serve(
     config: KeeperConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), KeeperError> {
-    todo!("slice S2")
+    let io = |what: &str| {
+        let what = what.to_owned();
+        move |source| KeeperError::Io { what, source }
+    };
+    let layout = config.layout;
+    let _lock = take_run_lock(&layout.keeper_lock())
+        .await
+        .map_err(io("taking the host keeper's lock"))?;
+    let hosts = SpawnedHosts::new(config.launcher, layout.clone(), config.identity)
+        .map_err(io("clearing the hosts' sockets"))?;
+    let release = Release::of_this_binary().map_err(io("reading this binary's release"))?;
+    let socket = layout.keeper_socket();
+    let temporary = layout
+        .run_dir()
+        .join(format!("keeper.sock.{}", std::process::id()));
+    match std::fs::remove_file(&temporary) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(io("removing a stale socket")(e));
+        }
+        _ => {}
+    }
+    let listener = Listener::bind(&temporary).map_err(io("binding the keeper's socket"))?;
+    // The name appears only once the socket listens: its appearance is the
+    // readiness a supervisor waits for.
+    std::fs::rename(&temporary, &socket).map_err(io("renaming the keeper's socket"))?;
+    let mut incoming = listener
+        .into_async()
+        .map_err(io("listening on the keeper's socket"))?;
+    let keeper = Keeper {
+        hosts,
+        release,
+        exits: broadcast::channel(1024).0,
+        watched: Mutex::default(),
+    };
+    eprintln!(
+        "host keeper serving {} host(s) on {}",
+        keeper.hosts.running().len(),
+        socket.display()
+    );
+    tokio::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            () = &mut shutdown => break,
+            next = incoming.next() => match next {
+                Some(Ok(stream)) => stream,
+                Some(Err(e)) => {
+                    eprintln!("host keeper: accepting a connection: {e}");
+                    continue;
+                }
+                None => break,
+            },
+        };
+        tokio::select! {
+            () = &mut shutdown => break,
+            () = keeper.serve_connection(stream) => {}
+        }
+    }
+    drop(incoming);
+    let _ = std::fs::remove_file(&socket);
+    let running = keeper.hosts.running().len();
+    eprintln!("host keeper stopping: SIGTERM to {running} host(s), each awaited");
+    keeper.hosts.terminate_all().await;
+    Ok(())
+}
+
+/// The keeper's state while it serves.
+struct Keeper {
+    hosts: SpawnedHosts,
+    release: Release,
+    /// Every host's exit, as it happens: the connection served then gets it.
+    exits: broadcast::Sender<HostExited>,
+    /// The generations whose exit is watched.
+    watched: Mutex<BTreeSet<Generation>>,
+}
+
+impl Keeper {
+    /// One connection, to its end: the hello, then each request answered
+    /// and each host's exit told, until the supervisor ends it.
+    async fn serve_connection(&self, stream: UnixStream) {
+        // Subscribed before the hello's list is read: an exit after it is
+        // told, one before it is in no hello.
+        let mut exits = self.exits.subscribe();
+        let hello = KeeperHello {
+            release: self.release.clone(),
+            hosts: self.hosts.running().iter().map(running_host).collect(),
+        };
+        let (read, mut write) = stream.into_split();
+        if write_line(&mut write, &hello).await.is_err() {
+            return;
+        }
+        let (out, mut lines_out) = mpsc::unbounded_channel::<FromKeeper>();
+        let writer = tokio::spawn(async move {
+            while let Some(line) = lines_out.recv().await {
+                if write_line(&mut write, &line).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let request = match serde_json::from_str::<Envelope<KeeperRequest>>(&line) {
+                        Ok(request) => request,
+                        Err(e) => {
+                            eprintln!("host keeper: a line that is no request ({e}): the connection is ended");
+                            break;
+                        }
+                    };
+                    let reply = self.answer(request.body).await;
+                    if out.send(FromKeeper::Reply(Envelope { id: request.id, body: reply })).is_err() {
+                        break;
+                    }
+                }
+                exit = exits.recv() => match exit {
+                    Ok(exit) => {
+                        if out.send(FromKeeper::Exited(exit)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("host keeper: {n} exit(s) were not told: the connection is ended");
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+        drop(out);
+        let _ = writer.await;
+    }
+
+    /// A start: the volume's host started, or the one running.
+    async fn answer(&self, request: KeeperRequest) -> KeeperReply {
+        let KeeperRequest::Start(spec) = request;
+        let volume = spec.volume.clone();
+        match self.hosts.start(spec).await {
+            Ok(host) => {
+                self.watch(&host);
+                KeeperReply::Started(running_host(&host))
+            }
+            Err(e) => {
+                let kind = match e {
+                    HostsError::BadHandle(_) => KeeperRefusalKind::BadHandle,
+                    HostsError::Spawn(_) => KeeperRefusalKind::Spawn,
+                    HostsError::Refused(_) | HostsError::KeeperGone => KeeperRefusalKind::Stopping,
+                };
+                eprintln!("host keeper: the start of volume {volume} was refused: {e}");
+                KeeperReply::Refused(KeeperRefusal {
+                    kind,
+                    message: e.to_string(),
+                })
+            }
+        }
+    }
+
+    /// The host's exit told, once, to whichever connection is served then.
+    fn watch(&self, host: &KeptHost) {
+        let new = self
+            .watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(host.generation);
+        if !new {
+            return;
+        }
+        let exits = self.exits.clone();
+        let host = host.clone();
+        tokio::spawn(async move {
+            let mut exited = host.exited.clone();
+            let exit = exited
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|e| *e)
+                .unwrap_or(Exit::Code(-1));
+            let recent = host
+                .recent_log
+                .lock()
+                .map(|l| l.iter().cloned().collect())
+                .unwrap_or_default();
+            // No connection served: the exit is not kept.
+            let _ = exits.send(HostExited {
+                volume: host.volume,
+                generation: host.generation,
+                exit,
+                recent,
+            });
+        });
+    }
+}
+
+fn running_host(host: &KeptHost) -> RunningHost {
+    RunningHost {
+        volume: host.volume.clone(),
+        generation: host.generation,
+        control: host.control.clone(),
+    }
+}
+
+async fn write_line(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    value: &impl serde::Serialize,
+) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(io::Error::from)?;
+    line.push(b'\n');
+    write.write_all(&line).await
 }

@@ -30,13 +30,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-/// Whether a socket was stopped, shared by its listener and stoppers.
+/// Whether a socket was stopped, shared by its listener and stoppers; and
+/// whether it was handed over to a child ([`Listener::hand_over`]), which
+/// disarms every stopper.
 #[derive(Debug, Default)]
-struct Stopped(AtomicBool);
+struct Stopped {
+    stopped: AtomicBool,
+    handed_over: AtomicBool,
+}
 
 impl Stopped {
     fn get(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.stopped.load(Ordering::SeqCst)
     }
 }
 
@@ -62,8 +67,13 @@ impl Stopper {
     /// Refuses every later connect, whatever shares the socket, and wakes
     /// an accept waiting on it, which then answers that it stopped. The
     /// mark comes first, so the woken accept sees it.
+    /// A listener handed over to a child is the child's: stopping it here
+    /// does nothing.
     pub fn stop(&self) -> io::Result<()> {
-        self.stopped.0.store(true, Ordering::SeqCst);
+        if self.stopped.handed_over.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.stopped.stopped.store(true, Ordering::SeqCst);
         // SAFETY: the descriptor is open for as long as `self` is.
         if unsafe { libc::shutdown(self.socket.as_raw_fd(), libc::SHUT_RDWR) } == 0 {
             Ok(())
@@ -139,7 +149,10 @@ impl Listener {
     /// Never today; the `Result` is the descriptor's duplication, should
     /// the body need one.
     pub fn hand_over(self) -> io::Result<OwnedFd> {
-        todo!("slice S1 of docs/target-architecture/future/csi-hosts-pod.md")
+        let Self { guard, socket } = self;
+        guard.stopped.handed_over.store(true, Ordering::SeqCst);
+        drop(guard);
+        Ok(OwnedFd::from(socket))
     }
 
     /// The listener a parent handed this process (see
@@ -157,8 +170,35 @@ impl Listener {
     ///
     /// `InvalidInput` when `fd` is no listening Unix stream socket.
     pub fn from_inherited(fd: OwnedFd) -> io::Result<Self> {
-        let _ = fd;
-        todo!("slice S1 of docs/target-architecture/future/csi-hosts-pod.md")
+        let int = |option| {
+            let mut value: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `fd` is open, and `value` and `len` describe a c_int.
+            let got = unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw mut value).cast(),
+                    &raw mut len,
+                )
+            };
+            (got == 0).then_some(value)
+        };
+        let listening = int(libc::SO_DOMAIN) == Some(libc::AF_UNIX)
+            && int(libc::SO_TYPE) == Some(libc::SOCK_STREAM)
+            && int(libc::SO_ACCEPTCONN) == Some(1);
+        if !listening {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a listening Unix stream socket",
+            ));
+        }
+        let socket = UnixListener::from(fd);
+        Ok(Self {
+            guard: Stopper::of(socket.as_fd(), &Arc::default())?,
+            socket,
+        })
     }
 
     /// The listener for tokio, registered with the runtime this is called
@@ -294,6 +334,30 @@ mod tests {
         });
         assert!(refused(&path));
         drop(forked);
+    }
+
+    #[test]
+    fn a_handed_over_listener_keeps_taking_connects() {
+        let (_tmp, path, listener) = bound();
+        let stopper = listener.stopper().unwrap();
+        let child = listener.hand_over().unwrap();
+        // What the child adopts: its own descriptor of the socket.
+        let theirs = Listener::from_inherited(child.try_clone().unwrap()).unwrap();
+        drop(child);
+        drop(stopper);
+        let _client = UnixStream::connect(&path).unwrap();
+        assert!(theirs.accept().unwrap().is_some());
+        drop(theirs);
+        assert!(refused(&path), "the adopted listener stops as any does");
+    }
+
+    #[test]
+    fn only_a_listening_unix_stream_socket_is_adopted() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let error = Listener::from_inherited(OwnedFd::from(a)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(Listener::from_inherited(OwnedFd::from(file)).is_err());
     }
 
     #[test]

@@ -2,10 +2,10 @@
 # csi-provisioner (`--node-deployment`), node-driver-registrar and
 # livenessprobe (docs/csi.md "Architecture"). Each node keeps its
 # volumes on its own disk: CreateVolume runs `agentfs init` under the base
-# path, and the plugin runs one `agentfs host` per volume in use, its view
-# host. NodePublish opens a view (a FUSE mount) on it directly at the
-# kubelet's target, with the pod's context, and DeleteVolume keeps the
-# volume's directory.
+# path, and the plugin has one `agentfs host` per volume in use, its view
+# host, started by the node's hosts pod (hosts.yaml). NodePublish opens a
+# view (a FUSE mount) on it directly at the kubelet's target, with the
+# pod's context, and DeleteVolume keeps the volume's directory.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -17,9 +17,10 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: agentfs-csi-node
-  # Restarting the plugin stops the hosts it runs: the mounts on that node
-  # answer ENOTCONN until the new plugin reopens them. Roll it by hand,
-  # one drained node at a time (docs/runbooks/csi-recovery.md).
+  # A new plugin pod reconnects to the hosts the hosts pod runs, and every
+  # view stays open through the restart; both pods are of one release, so
+  # roll them together by hand, one drained node at a time
+  # (docs/runbooks/csi-recovery.md).
   updateStrategy:
     type: OnDelete
   template:
@@ -32,9 +33,8 @@ spec:
       # and agentfs-csi (its eviction watch of PVs), never into the others.
       automountServiceAccountToken: false
       priorityClassName: system-node-critical
-      # A stopping plugin closes each host's standard input: the hosts
-      # drain (their last commits made) and exit within this grace.
-      terminationGracePeriodSeconds: 60
+      # A stopping plugin stops no host: it ends its connections to them.
+      terminationGracePeriodSeconds: 30
       # The workloads' processes must be visible to the hosts: FUSE reports
       # a caller outside the plugin's pid namespace as pid 0, whose
       # supplementary groups (a pod's fsGroup) are then unknown, and new
@@ -60,9 +60,9 @@ spec:
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
             - name: AGENTFS_CSI_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
-            # OpenTelemetry (docs/telemetry.md), inherited by every
-            # host, which exports the agentfs.not_built gauge: point it at
-            # your collector.
+            # OpenTelemetry (docs/telemetry.md) of the plugin and its
+            # `agentfs init` children; the hosts take theirs from the hosts
+            # pod (hosts.yaml).
             - { name: OTEL_SDK_DISABLED, value: "true" }
           ports:
             - { name: healthz, containerPort: 9808 }
@@ -84,7 +84,9 @@ spec:
             - { name: kubelet-dir, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional }
             # This node's volumes, on its own disk.
             - { name: base, mountPath: /var/lib/agentfs-csi/volumes, mountPropagation: HostToContainer }
-            # Published records: what a restarted plugin reconciles from.
+            # Published records: what a restarted plugin reconciles from;
+            # and run/, where it takes the node lock and reaches the hosts
+            # pod's keeper and the hosts' control sockets.
             - { name: node-state, mountPath: /var/lib/agentfs-csi/node }
             - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
             - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
