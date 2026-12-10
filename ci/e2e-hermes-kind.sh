@@ -151,14 +151,16 @@ hermes_logs() { k logs "$POD" -c hermes; }
 dind_exec() { k exec "$POD" -c dind -- "$@"; }
 model_exec() { k exec deploy/model -- "$@"; }
 if [ "$MODE" = csi ]; then
-  # The volume's state area on the node, and the plugin's log, which
-  # carries its hosts' output (each line `[host <handle>] ...`): its
-  # previous container's, if any, then this one's. A volume's directory is
-  # its CSI handle, the volume id, never its PV name.
+  # The volume's state area on the node, and the node's agentfs logs: the
+  # plugin's previous container's, if any, then the plugin's and the hosts
+  # pod's, which carries its hosts' output (each line `[host <handle>] ...`).
+  # A volume's directory is its CSI handle, the volume id, never its PV name.
   history() { in_plugin git --git-dir "$BASE/$HANDLE/state/history.git" "$@"; }
   agentfs_logs() {
-    kd logs "$(plugin_pod)" -c agentfs-csi --previous 2>/dev/null || true
-    kd logs "$(plugin_pod)" -c agentfs-csi
+    local pod
+    pod=$(plugin_pod)
+    kd logs "$pod" -c agentfs-csi --previous 2>/dev/null || true
+    agentfs_node_log "$(kd get pod "$pod" -o jsonpath='{.spec.nodeName}')"
   }
 elif [ "$MODE" = csi-home ]; then
   # The node plugin on <node> that is not being deleted, and its log.
@@ -960,7 +962,7 @@ else
   wait_ready
   [ "$POD" != "$OLD" ] || fail "the pod was not replaced"
   if [ "$MODE" = csi ]; then
-    # The plugin's log holds every boot of the volume's host: the old
+    # The hosts pod's log holds every boot of the volume's host: the old
     # pod's went with it, and the new pod's view is a new host's.
     hermes_check_not_built 2
   else
