@@ -380,12 +380,18 @@ wait_for 120 in_history ||
 pass "all $(wc -l <"$expected") confirmed lines of both writers are in the history"
 
 step "nothing reported ENOTCONN"
-for pod in $(kd get pods -o name); do
-  for c in agentfs-csi agentfs-csi-hosts; do
-    kd logs "$pod" -c "$c" 2>/dev/null
-  done
-done >"$LOGS/driver.log"
+# The driver's two pods at the end, each its own container: the node
+# plugin's and the hosts pod's.
+plugin=$(plugin_pod)
+hosts=$(hosts_pod)
+if [ -z "$plugin" ] || [ -z "$hosts" ]; then
+  fail "the driver's pods at the end: plugin '$plugin', hosts '$hosts'"
+fi
+{
+  kd logs "$plugin" -c agentfs-csi
+  kd logs "$hosts" -c agentfs-csi-hosts
+} >"$LOGS/driver.log"
 ka get events -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' >"$LOGS/events.log"
-assert_eq "" "$(grep -iE 'ENOTCONN|not connected' "$LOGS/events.log" "$LOGS"/writer-*.log || true)" \
-  "no event or writer names ENOTCONN"
+assert_eq "" "$(grep -iE 'ENOTCONN|not connected' "$LOGS/events.log" "$LOGS/driver.log" "$LOGS"/writer-*.log || true)" \
+  "no event, driver log or writer names ENOTCONN"
 pass "the node switched to agentfs:b once its writer ended, and no writer saw an error"
