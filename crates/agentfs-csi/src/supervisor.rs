@@ -2,7 +2,7 @@
 //! in use on this node, each pod's view opened on it at the kubelet's
 //! target, and the hosts' recovery. The hosts are started and parented by
 //! the node's host keeper, in the hosts pod, which the supervisor reaches
-//! through the port [`Hosts`] (docs/target-architecture/future/csi-hosts-pod.md):
+//! through the port [`Hosts`] (docs/csi.md):
 //! a restart of the plugin leaves every host running, and the next plugin
 //! reconnects to them.
 //!

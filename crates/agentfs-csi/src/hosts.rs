@@ -1,5 +1,5 @@
 //! The node's hosts as the supervisor reaches them
-//! (docs/target-architecture/future/csi-hosts-pod.md): the port [`Hosts`],
+//! (docs/csi.md): the port [`Hosts`],
 //! which starts a volume's `agentfs host` (or finds the one running) and opens
 //! a control connection to it, and [`SpawnedHosts`], its implementation over a
 //! [`Launcher`]: each host a child of this process, which gets SIGTERM when

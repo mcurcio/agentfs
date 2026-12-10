@@ -50,6 +50,7 @@
 - [The history service is down](runbooks/history-service-down.md)
 - [The chart's git server as a home](runbooks/home-server.md)
 - [Recovering CSI volumes](runbooks/csi-recovery.md)
+- [Upgrading the CSI driver](runbooks/upgrading-the-csi-driver.md)
 - [Moving a CSI volume](runbooks/moving.md)
 - [The start branch moved](runbooks/start-branch-moved.md)
 - [A fork's publish is refused](runbooks/fork-refused.md)
@@ -102,4 +103,3 @@
   - [Recording without a mount](target-architecture/future/recording-without-a-mount.md)
   - [State on NFS](target-architecture/future/state-on-nfs.md)
   - [Crate split](target-architecture/future/crate-split.md)
-  - [Hosts pod](target-architecture/future/csi-hosts-pod.md)

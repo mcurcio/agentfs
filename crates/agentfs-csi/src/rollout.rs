@@ -1,5 +1,5 @@
 //! The node's two agentfs pods as the Kubernetes API shows them
-//! (docs/target-architecture/future/csi-hosts-pod.md): [`NodeRollout`]
+//! (docs/csi.md): [`NodeRollout`]
 //! watches this node's pods of the namespace, the driver's two DaemonSets
 //! and their ControllerRevisions, and sends a
 //! [`crate::node_switch::RolloutState`] at its start and at every change;

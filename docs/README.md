@@ -73,7 +73,8 @@ that point to it.
 | [Upgrading the sidecar](runbooks/upgrading-the-sidecar.md) | Rolling out a new image for the sidecar, and moving a recording volume onto a tree volume |
 | [The history service is down](runbooks/history-service-down.md) | Fronts failing with `EIO` (`HistoryServiceUnavailable`) |
 | [The chart's git server as a home](runbooks/home-server.md) | A server-homed volume's repository and login: attaching or removing a kept volume, re-issuing or rotating a login, rotating the certificate, adding an install |
-| [Recovering CSI volumes](runbooks/csi-recovery.md) | Incidents under the CSI driver: a crashed host, a plugin upgrade, a pod that will not mount, a claim that will not delete |
+| [Recovering CSI volumes](runbooks/csi-recovery.md) | Incidents under the CSI driver: a crashed host, a lost hosts pod, a pod that will not mount, a claim that will not delete |
+| [Upgrading the CSI driver](runbooks/upgrading-the-csi-driver.md) | Rolling a new release onto the nodes, a node that does not switch, a plugin that refuses its hosts pod |
 | [Moving a CSI volume](runbooks/moving.md) | A recording-format CSI volume never served (`FAILED_PRECONDITION` naming it), or a volume's files wanted on another node |
 | [The start branch moved](runbooks/start-branch-moved.md) | `StartBranchMoved`: the old branch received commits after a move |
 | [A fork's publish is refused](runbooks/fork-refused.md) | `ForkRefused`, by reason |
@@ -97,9 +98,7 @@ that point to it.
 built are under `target-architecture/`; the baseline pages are listed above. When
 a slice is built, its page is deleted and the behaviour is in the pages above.
 The plan from today's two engines to one is
-[One engine](target-architecture/future/one-engine.md). Keeping a pod's open
-files through a restart of the CSI node plugin is
-[Hosts pod](target-architecture/future/csi-hosts-pod.md).
+[One engine](target-architecture/future/one-engine.md).
 
 ## The project
 

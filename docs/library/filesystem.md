@@ -476,7 +476,7 @@ and `restore` and `revert` refuse a recording state area, naming the
 |---|---|
 | `init` | Creates a tree volume, or finds it under the same name; prints `<name> <id> created\|found`. Safe to run at every start. Exit 1 for another name or format, 75 busy. `--include` sets the operator settings' includes; `--owner` the new root's owner |
 | `mount` | Serves a tree volume's root, and optionally a fork, as tree views until SIGINT, SIGTERM, the exit of `-- COMMAND` or an unmount |
-| `host` | Serves a tree volume's views on its parent's requests over its standard input, until EOF, SIGINT or SIGTERM ([below](#the-view-host-command)). The CSI node plugin runs one per volume in use |
+| `host` | Serves a tree volume's views on request over its control socket, a listening socket handed to it as its standard input, until a `stop` request, SIGINT or SIGTERM ([below](#the-view-host-command)). The CSI driver's host keeper runs one per volume in use |
 | `verify` | Checks every save history flagged unverified again with this binary, one line per standing flag ([trees](../trees.md#when-history-cannot-check-a-save)). Exit 0 when no flag stands, 2 when one does, 1 on an error, 75 busy ([configuration](../configuration.md#commands)) |
 | `front` | Recording engine. A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service. No launcher starts it |
 | `run` | Recording engine. Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
@@ -664,7 +664,7 @@ directories and regular files with their recorded modes ([trees](../trees.md)).
 ```sh
 agentfs --state STATE init --volume NAME [--include FILE]... [--owner UID:GID]
 agentfs --state STATE mount ROOT [--fork-mount FORK [--fork-key KEY]] [-- COMMAND...]
-agentfs --state STATE host --launcher ID --volume NAME    # stdin: a Unix socket
+agentfs --state STATE host --launcher ID --volume NAME    # stdin: a listening Unix socket
 agentfs --state STATE fork end --fork-key KEY
 ```
 
@@ -700,21 +700,35 @@ drains it.
 
 ### The view host command
 
-`agentfs host` serves one tree volume's views on request: a parent process
-opens and closes views on it, and creates and ends keyed forks, over the
-host's standard input. It is the integration point for a launcher that serves
-views of one volume to several consumers over time; the CSI driver is one
-([library/kubernetes](kubernetes.md)). The transport follows the LSP and MCP
-stdio transports and Erlang ports: a parent drives its child with JSON
-messages over the child's own stdio. The messages are pure values in
+`agentfs host` serves one tree volume's views on request: a client opens and
+closes views on it, and creates and ends keyed forks, over the host's control
+socket. It is the integration point for a launcher that serves views of one
+volume to several consumers over time, and whose own process may restart
+while the views stay open; the CSI driver is one
+([library/kubernetes](kubernetes.md)). The messages are JSON lines, as the
+LSP and MCP transports carry them, and pure values in
 `agentfs_contracts::host`.
 
-**The control channel.** The standard input must be a Unix stream socket, one
-end of a socket pair whose other end only the parent holds. Anything else
-exits 2 before the state area is touched (`agentfs host is run by a launcher
-that controls it over its standard input, a Unix socket`). No socket path
-exists, so only the parent can reach it. The parent closing its end (EOF) is
-a stop, as SIGTERM and SIGINT are, so a host never outlives its parent. With
+**The control socket.** The standard input must be a **listening** Unix
+stream socket, bound by the host's starter before the host is spawned and
+handed over, as systemd's socket activation (`Accept=no`) does. A connect made
+before the host accepts queues until it does, so a starter needs no timer to
+know when the host is ready. Anything else on the standard input, a connected
+socket among them, exits 2 before the state area is touched (`agentfs host is
+run by a starter that hands it a listening Unix stream socket as its standard
+input, its control socket`). Who can connect is who can reach the socket's
+path: keep it in a directory only the starter's user can enter.
+
+**Connections.** The host accepts one connection at a time, and the next only
+once the current one has ended. Each opens with a `Hello` that lists the
+views the host serves now. The end of a connection (EOF, a read error, a
+failed write) is not a stop: the host serves on. Requests of an ended
+connection still waiting or closing are carried out, and their replies are
+dropped; a reply goes only to the connection that asked.
+
+**Stopping.** A `stop` request is answered `stopping`; SIGTERM and SIGINT do
+the same. A `stop` repeated on a later connection is answered `stopping`
+again, and any other request of a stopping host is refused `draining`. With
 no view open the host drains and exits 0 once Volume releases the volume. With
 a view open it exits 3, logging `stopped with N view(s) open`: each
 view's mount is left stale and its client attached, as a crash leaves them,
@@ -733,27 +747,33 @@ format, 75 while another process holds it) and checked against `--volume`,
 the operator settings read and each key not built logged and counted by
 `agentfs.not_built`, the volume staged and its domains restored as that
 launcher, what a kill left of a restore or a revert finished, and the view
-host started. It then writes `Hello` and reads
-requests. `--namespace`, `--pod`, `--pod-uid` and `--node` are its own
+host started. It then accepts connections, writing `Hello` on each and
+reading its requests. `--namespace`, `--pod`, `--pod-uid` and `--node` are its own
 events' pod context and its telemetry resource's; each view's writer carries
 the pod context its `open` names.
 
-**Protocol, version 3.** One JSON object per line. The host writes `Hello`
-once (`{"v":3,"volume":NAME,"id":ID}`). After it, every request and every
-reply travels in an envelope with an id, as JSON-RPC's and LSP's do:
+**Protocol, version 4.** One JSON object per line. The host writes `Hello`
+first on each connection, with the views it serves (`at`, `tree`, `label`,
+`read_only`; none before a remote-backed host serves). After it, every
+request and every reply travels in an envelope with an id, as JSON-RPC's and
+LSP's do:
 
 ```text
+{"v":4,"volume":"vol-a","id":"01234567-89ab-4def-8123-456789abcdef","views":[{"at":"/m","tree":"root","label":"csi-0123456789abcdef","read_only":false}]}
 {"id":7,"body":{"op":"close","at":"/m"}}
 {"id":7,"body":"closed"}
+{"id":8,"body":{"op":"stop"}}
+{"id":8,"body":"stopping"}
 ```
 
-The parent picks each request's id, unique among its requests still
-unanswered, and need not wait for a reply before it sends the next. The host
-answers each request once, in an envelope that echoes its id, in any order.
-A parent reads `v` first and refuses another version: the CSI driver's
-plugin answers `FAILED_PRECONDITION` (`the host of volume <v> speaks host
-protocol v<n>, this plugin v3`) and never starts that host again, because the
-node plugin's image and its `agentfs` binary must be of one release.
+The client picks each request's id, unique among its requests still
+unanswered on its connection, and need not wait for a reply before it sends
+the next. The host answers each request once, in an envelope that echoes its
+id, in any order. A client reads `v` first and refuses another version: the
+CSI driver's plugin answers `FAILED_PRECONDITION` (`the host of volume <v>
+speaks host protocol v<n>, this plugin v4`) and never starts that host again,
+because the node plugin's image and its `agentfs` binary must be of one
+release.
 
 **What a request waits for.** A request is answered at once unless a `close`
 whose view has not ended holds a resource it names, or a request already
@@ -785,6 +805,7 @@ for.
 | `fork_end` | `key` | `"ended"` |
 | `publish` | `pod` | `{"phase":{"record":RECORD,"answer":ANSWER}}`: a remote-backed volume's cache, its phase record after the step (`null`: no cache on this node) and the CSI answer, `"ok"` (serving), `{"unavailable":WHY}` or `{"aborted":WHY}` (`WHY` the wait, or `null`) |
 | `unpublish` | | as `publish`: `"ok"` once the cache has settled |
+| `stop` | | `"stopping"`; the exit follows (**Stopping**, above) |
 
 Any request may instead get `{"refused":{"kind":KIND,"message":TEXT}}`. The
 kinds are exhaustive, so a parent maps each: `fork_taken` (the fork has had

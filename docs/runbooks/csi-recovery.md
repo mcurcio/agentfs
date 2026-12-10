@@ -1,34 +1,42 @@
 # Runbook: recovering CSI volumes
 
 What to do when an agentfs CSI volume misbehaves: a crashed volume host, a
-node plugin upgrade, a node reboot, a pod that will not mount, a claim that
-will not delete. The node plugin recovers crashes by itself; this runbook
-is for checking that it did and for the cases it cannot handle. Library:
+restarted node plugin, a lost hosts pod, a node reboot, a pod that will not
+mount, a claim that will not delete. The driver recovers crashes by itself;
+this runbook is for checking that it did and for the cases it cannot handle.
+Rolling a new release is in [its own runbook](upgrading-the-csi-driver.md). Library:
 [kubernetes](../library/kubernetes.md); operator guide:
 [csi.md](../csi.md#8-recovery).
 
 Throughout, `$NODE_POD` is the node plugin pod on the node running the
-workload, and `$PV` the volume's PersistentVolume name:
+workload, `$HOSTS_POD` that node's hosts pod, and `$PV` the volume's
+PersistentVolume name:
 
 ```sh
 NODE=$(kubectl -n <ns> get pod <pod> -o jsonpath='{.spec.nodeName}')
 NODE_POD=$(kubectl -n agentfs-csi get pod -l app.kubernetes.io/name=agentfs-csi-node \
   --field-selector spec.nodeName=$NODE -o name)
+HOSTS_POD=$(kubectl -n agentfs-csi get pod -l app.kubernetes.io/name=agentfs-csi-hosts \
+  --field-selector spec.nodeName=$NODE -o name)
 PV=$(kubectl -n <ns> get pvc <claim> -o jsonpath='{.spec.volumeName}')
 plugin_log() { kubectl -n agentfs-csi logs $NODE_POD -c agentfs-csi "$@"; }
+hosts_log() { kubectl -n agentfs-csi logs $HOSTS_POD -c agentfs-csi-hosts "$@"; }
 in_plugin() { kubectl -n agentfs-csi exec $NODE_POD -c agentfs-csi -- "$@"; }
+in_hosts() { kubectl -n agentfs-csi exec $HOSTS_POD -c agentfs-csi-hosts -- "$@"; }
 ```
 
 ## The host per volume
 
 Each volume in use on a node has one `agentfs host` process in that node's
-plugin container: the volume's view host. Every pod's mount of the volume
-is a view it serves at the kubelet's target, and a fork claim's pod is
-served by its source volume's host.
+hosts pod, a child of its host keeper: the volume's view host. Every pod's
+mount of the volume is a view it serves at the kubelet's target, and a fork
+claim's pod is served by its source volume's host. The node plugin decides
+every start and stop, and drives each host over its control socket under
+`<nodeState>/run/hosts/`.
 
 ```sh
-in_plugin pgrep -af ' host --launcher csi'
-plugin_log | grep "\[host $PV\]"
+in_hosts pgrep -af ' host --launcher csi'
+hosts_log | grep "\[host $PV\]"
 ```
 
 A host logs its settings that are not built (`not built: <key>
@@ -45,7 +53,7 @@ every published view of the volume again, stacked over the dead mount at
 each kubelet target, rebinding each view's client so a fork keeps its one
 writer, then reconciles.
 
-1. Check the log: `[host <pv>] exited: <exit>; restarting in 1s`, then
+1. Check the plugin's log: `[host <pv>] exited: <exit>; restarting in 1s`, then
    `published volume <pv> at <target>, over a stale mount`. The crashed
    host's git children hold the volume's lease until each dies, so the
    restart may exit 75 first: the log says `starting the host of volume <pv>
@@ -56,47 +64,58 @@ writer, then reconciles.
 2. A container without `mountPropagation: HostToContainer` keeps seeing
    the dead mount: restart that container (or its pod).
 3. Repeated restarts with growing delays mean the host fails at start: its
-   last lines, prefixed `[host <pv>]`, say why (a full disk, a refused
-   setting). Fix the cause; the next attempt picks it up.
+   last lines, prefixed `[host <pv>]` in `hosts_log` and quoted in the
+   plugin's error, say why (a full disk, a refused setting). Fix the cause;
+   the next attempt picks it up.
 
-To test the recovery, kill a host: `in_plugin pkill -9 -f "volumes/$PV/state
+To test the recovery, kill a host: `in_hosts pkill -9 -f "volumes/$PV/state
 host"`.
 
-## Upgrading the node plugin
+## A restarted node plugin
 
-A node plugin's restart stops that node's hosts: on SIGTERM (or when the
-plugin dies) each host's control channel closes. A host with no view open
-drains and exits 0; a host with views open ends its git children, so the
-volume's lease is free when it exits, then exits with status 3, logging
-`stopped with N view(s) open`, and leaves each mount stale as a crash
-does. Their FUSE sessions cannot be handed to another process, so the
-node's mounts answer `ENOTCONN` until the new plugin opens them again from
-`<nodeState>/published/`, stacked over the stale mounts; each view's client
-is rebound, so a fork claim keeps its writer. The DaemonSet is
-`updateStrategy: OnDelete`: roll it node by node, stopping the node's
-agentfs pods first, so nothing is interrupted:
+A node plugin's restart (a crash, an out-of-memory kill, a `kubectl
+delete`, its liveness probe) stops no host, and no pod's open file is
+touched. The new plugin waits for the node lock, connects to the host
+keeper and reconnects to every running host. Check its log:
 
 ```sh
-kubectl -n agentfs-csi set image daemonset/agentfs-csi-node agentfs-csi=<new image>
-for node in <nodes>; do
-  kubectl cordon "$node"
-  # Stop the node's pods that use agentfs volumes; they wait for this
-  # node (their PVs are pinned to it).
-  kubectl delete pod -A --field-selector spec.nodeName="$node" -l <your agentfs workloads>
-  kubectl -n agentfs-csi delete pod -l app.kubernetes.io/name=agentfs-csi-node \
-    --field-selector spec.nodeName="$node"
-  kubectl -n agentfs-csi wait pod -l app.kubernetes.io/name=agentfs-csi-node \
-    --field-selector spec.nodeName="$node" --for=condition=Ready --timeout=5m
-  kubectl uncordon "$node"
-done
+plugin_log | grep -E 'connected to the host keeper|reconnected to the host|reconciled:'
 ```
 
-With Helm, `helm upgrade` changes the DaemonSet the same way, and each
-node takes the new plugin only when its pod is deleted. Check each node's
-new plugin log for `reconciled: N host(s) started, M view(s) opened
-again, ...`. Deleting a plugin pod with the workloads still running also
-works: they see `ENOTCONN` until the new plugin has opened their views, and
-containers without `HostToContainer` need a restart.
+`reconnected to the host of volume <pv> (generation <g>): <n> view(s)
+served` for each host, then `reconciled: <n> host(s) reconnected, ...`.
+While no plugin runs, new mounts on the node wait (`FailedAttachVolume` or
+`FailedMount` events naming the driver) and start once it is back.
+
+- **The plugin restarts again and again**, logging `the host keeper on
+  this node runs release <r>, this plugin <r>`: the two pods are of
+  different releases ([upgrade
+  runbook](upgrading-the-csi-driver.md#a-plugin-refuses-its-hosts-pod)).
+- **It waits at start, logging nothing:** another
+  plugin process holds the node lock (`<nodeState>/run/supervisor.lock`),
+  or no keeper has bound `<nodeState>/run/keeper.sock`. Check that the
+  node's hosts pod runs: `kubectl -n agentfs-csi get $HOSTS_POD`.
+
+## A lost hosts pod
+
+**Symptoms.** File calls in every agentfs volume's pods on one node fail
+with `ENOTCONN` for some seconds; the plugin's log says `the host keeper is
+gone: every host with it; exiting to open the views again`, and the plugin
+pod restarts once.
+
+**Cause.** The hosts pod was deleted, evicted or killed, or its keeper died.
+Every host ended with it: one with views open left them stale, its journal
+holding every change it took.
+
+The plugin's next start waits for the new keeper and gives every volume
+with records a new host, which stacks its views over the stale mounts, as
+for a crashed host. Check the plugin's log for `reconciled: ... <n> host(s)
+started, <m> view(s) opened again` and each `published volume <pv> at
+<target>, over a stale mount`. Containers without `HostToContainer` need a
+restart. The cut lasts the plugin's restart backoff (at least 10 s) plus the
+hosts' starts. Never delete a hosts pod whose node is in use: a new release
+switches a node by itself once it is idle
+([upgrade runbook](upgrading-the-csi-driver.md)).
 
 ## A node reboot
 
@@ -126,6 +145,9 @@ event:
   the node plugin's image and its `agentfs` binary are of different
   releases. Deploy one image for both; the plugin never starts that host
   again until it is replaced.
+- `node <node> is switching to its new release` (`UNAVAILABLE`): the node's
+  switch is under way; the kubelet's retry succeeds once both pods are
+  replaced ([upgrade runbook](upgrading-the-csi-driver.md)).
 - A claim's NodeUnpublish times out (`DeadlineExceeded`), and its retries,
   and the next NodePublish of the same claim, answer `operation pending`
   (`ABORTED`): the host answers a `close` only once the closed view's files
@@ -174,7 +196,7 @@ launcher ends it.
 **Recovery.**
 
 1. Stop the blocked host (it has no view open):
-   `in_plugin pkill -9 -f "volumes/$PV/state host"`.
+   `in_hosts pkill -9 -f "volumes/$PV/state host"`.
 2. For launcher `cli`, run a mount of the volume that ends at once; its drain
    ends `cli`'s clients:
 
@@ -189,6 +211,8 @@ launcher ends it.
 
 ## Related
 
+- [upgrading-the-csi-driver.md](upgrading-the-csi-driver.md): rolling a
+  new release onto the nodes.
 - [moving.md](moving.md): recording-format volumes, and copying a volume
   to another node.
 - [recording-failures.md](recording-failures.md): writes failing with

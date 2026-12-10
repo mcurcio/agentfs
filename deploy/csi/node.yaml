@@ -18,9 +18,9 @@ spec:
     matchLabels:
       app.kubernetes.io/name: agentfs-csi-node
   # A new plugin pod reconnects to the hosts the hosts pod runs, and every
-  # view stays open through the restart; both pods are of one release, so
-  # roll them together by hand, one drained node at a time
-  # (docs/runbooks/csi-recovery.md).
+  # view stays open through the restart. Both pods are of one release: the
+  # plugin deletes its own pod when only it is outdated, and both once
+  # nothing on the node is in use (docs/runbooks/upgrading-the-csi-driver.md).
   updateStrategy:
     type: OnDelete
   template:

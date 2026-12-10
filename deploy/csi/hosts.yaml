@@ -17,8 +17,9 @@ spec:
     matchLabels:
       app.kubernetes.io/name: agentfs-csi-hosts
   # Restarting the keeper stops every host on its node: the views answer
-  # ENOTCONN until the plugin opens them again on new hosts. Roll it by
-  # hand, one drained node at a time (docs/runbooks/csi-recovery.md).
+  # ENOTCONN until the plugin opens them again on new hosts. So no
+  # controller replaces it: the node plugin deletes it once nothing on the
+  # node is in use (docs/runbooks/upgrading-the-csi-driver.md).
   updateStrategy:
     type: OnDelete
   template:

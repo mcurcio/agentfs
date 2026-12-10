@@ -140,9 +140,8 @@ impl Listener {
     /// standard input (`std::process::Stdio::from`) and drops it once the
     /// child is spawned. Every stopper of this listener is disarmed with it.
     ///
-    /// The interface is frozen by the hosts pod's interface commit
-    /// (docs/target-architecture/future/csi-hosts-pod.md); slice S1 writes the
-    /// body.
+    /// The CSI driver's host keeper starts each volume host so
+    /// (docs/csi.md).
     ///
     /// # Errors
     ///
@@ -162,9 +161,8 @@ impl Listener {
     /// standard input with a close-on-exec copy, so no child it starts
     /// inherits the listener.
     ///
-    /// The interface is frozen by the hosts pod's interface commit
-    /// (docs/target-architecture/future/csi-hosts-pod.md); slice S1 writes the
-    /// body.
+    /// A volume host started by the CSI driver's host keeper adopts its
+    /// control socket so (docs/csi.md).
     ///
     /// # Errors
     ///

@@ -9,7 +9,7 @@
 //! host when it ends, and exits 1 when the keeper is gone (its next start
 //! opens every view again). As `agentfs-csi hosts` it is the host keeper,
 //! the one process of the hosts DaemonSet's pod
-//! (docs/target-architecture/future/csi-hosts-pod.md). With `--controller-only` it runs in the controller
+//! (docs/csi.md). With `--controller-only` it runs in the controller
 //! Deployment beside external-attacher and serves only Identity and the
 //! attach step (`agentfs_csi::attach`).
 //!

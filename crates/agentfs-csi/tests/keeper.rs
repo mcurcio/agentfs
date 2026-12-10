@@ -1,5 +1,5 @@
 //! The host keeper, `agentfs-csi hosts`, as the node plugin reaches it
-//! (docs/target-architecture/future/csi-hosts-pod.md): the real binary,
+//! (docs/csi.md): the real binary,
 //! started on a node state of its own, its `agentfs` a shell script that
 //! stands in for a host (it sleeps, or prints its last words and exits 7
 //! when its volume is `crash`), and the plugin's [`KeeperClient`]. Without

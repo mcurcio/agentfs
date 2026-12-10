@@ -1,4 +1,4 @@
-//! The host keeper's protocol (docs/target-architecture/future/csi-hosts-pod.md):
+//! The host keeper's protocol (docs/csi.md):
 //! what the node plugin's supervisor and the host keeper (`agentfs-csi
 //! hosts`, in the hosts pod) say on `<node-state>/run/keeper.sock`. Pure
 //! values, no I/O.

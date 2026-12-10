@@ -65,7 +65,6 @@ Smaller slices, one page each:
 | The integrator's checkpoint and the patch queue's notices | [Checkpoints and patch notices](future/integrator-hooks.md) |
 | Recording, committing and pushing with no mount | [Recording without a mount](future/recording-without-a-mount.md) |
 | A state area on NFS | [State on NFS](future/state-on-nfs.md) |
-| Keeping open files through a CSI node plugin restart: the hosts pod, the host keeper, host protocol v4, the switch to a new release at an idle node | [Hosts pod](future/csi-hosts-pod.md) |
 
 ## How to read a page
 

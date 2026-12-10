@@ -18,7 +18,7 @@
 //!                                 `--cache` root (agentfs_engine::cache)
 //!   run/                          0700: the node lock, the host keeper's lock
 //!                                 and socket, the hosts' control sockets
-//!                                 (docs/target-architecture/future/csi-hosts-pod.md)
+//!                                 (docs/csi.md)
 //! <profiles>/<profile>.config|.exclude|.attributes
 //! ```
 
@@ -108,7 +108,7 @@ impl Layout {
 
     /// `<node_state>/run`, mode 0700, root's: the node lock, the host
     /// keeper's lock and socket, and the hosts' control sockets. Never
-    /// under a mount (docs/target-architecture/future/csi-hosts-pod.md).
+    /// under a mount (docs/csi.md).
     pub fn run_dir(&self) -> PathBuf {
         self.node_state.join("run")
     }

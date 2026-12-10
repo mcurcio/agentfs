@@ -18,8 +18,9 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: agentfs-csi-hosts
-  # Restarting the keeper stops every host on its node: roll it by hand,
-  # one drained node at a time (docs/runbooks/csi-recovery.md).
+  # Restarting the keeper stops every host on its node: so no controller
+  # replaces it, and the node plugin deletes it once nothing on the node is
+  # in use (docs/runbooks/upgrading-the-csi-driver.md).
   updateStrategy:
     type: OnDelete
   template:

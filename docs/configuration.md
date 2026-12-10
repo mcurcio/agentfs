@@ -1378,13 +1378,22 @@ any other.
 | `--node-id NAME` | `NODE_NAME` | required, except with `--controller-only` | this node's name (`spec.nodeName`), its topology (`topology.agentfs.mcurcio.github.io/node`) |
 | `--controller-only` | | off | serve only the Identity service and the attach step (ControllerPublish, ControllerUnpublish), holding no volume: the chart's controller Deployment, beside external-attacher ([csi](csi.md#7-what-each-csi-call-does)); every other flag but `--endpoint` is unused |
 | `--base-path DIR` | | `/var/lib/agentfs-csi/volumes` | where this node's volumes live (`<base>/<id>/state`, `csi.json`; a fork claim's `<base>/<pv>`): a directory on the node's own disk, ideally a disk of its own (a full disk makes the kubelet evict every pod on the node). A network filesystem (NFS, SMB, CephFS, GlusterFS, Lustre, GPFS, AFS) is refused before anything is served, naming its type |
-| `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<handle>.json`, the handle a volume's id or a fork claim's PV name), the remote-backed volumes' caches and their locks (`caches/<id>/`, `locks/<id>`), and a server-homed or server-mirrored volume's writer login and settings (`logins/<id>`, `homes/<id>.config`); must survive plugin restarts |
+| `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<handle>.json`, the handle a volume's id or a fork claim's PV name), the remote-backed volumes' caches and their locks (`caches/<id>/`, `locks/<id>`), a server-homed or server-mirrored volume's writer login and settings (`logins/<id>`, `homes/<id>.config`), and the node's locks and sockets (`run/`: the node lock `supervisor.lock`, the host keeper's `keeper.lock` and `keeper.sock`, each host's `hosts/<generation>.sock`); must survive the pods' restarts, and be the same directory in the node plugin and the hosts pod |
 | `--profiles-dir DIR` | | `/etc/agentfs-csi/profiles` | the profiles |
-| `--agentfs-bin PATH` | | `/usr/local/bin/agentfs` | the `agentfs` binary the node plugin runs: `agentfs init` per CreateVolume, one `agentfs host` per volume in use on the node |
+| `--agentfs-bin PATH` | | `/usr/local/bin/agentfs` | the `agentfs` binary: the node plugin runs `agentfs init` per CreateVolume, and the host keeper one `agentfs host` per volume in use on the node |
 | `--backoff-max DURATION` | | `30s` | the longest delay between restarts of a crashed host |
-| `--pod NAME`, `--namespace NAME` | `AGENTFS_CSI_POD`, `AGENTFS_CSI_NAMESPACE` | empty | the plugin pod's name and namespace, passed to `agentfs init` and `agentfs host` (their own identity in telemetry); the namespace also holds the server-homed volumes' Secrets |
+| `--pod NAME`, `--namespace NAME` | `AGENTFS_CSI_POD`, `AGENTFS_CSI_NAMESPACE` | empty | the pod's own name and namespace, passed to its children, `agentfs init` in the node plugin and `agentfs host` in the hosts pod (their own identity in telemetry); the namespace also holds the server-homed volumes' Secrets, and is where the node plugin's switch watches and deletes its node's two agentfs pods |
 | `--server-url URL` | | empty: no server | the chart's git server, `https://host:port`, the home of `homeRemote: agentfs-server`; any other scheme refuses to start. Empty: such a create or publish is `FAILED_PRECONDITION` |
 | `--server-ca PATH` | | `/etc/agentfs-csi/server-ca/ca.crt` | the PEM CA the server's certificate is checked against, read at each use; missing, server-homed calls are `UNAVAILABLE` naming `homeServer.caConfigMap` |
+
+**`agentfs-csi hosts`**, the host keeper, the one process of the hosts
+DaemonSet's pod ([csi](csi.md#2-architecture)): it starts and parents every
+volume's `agentfs host` on its node on the node plugin's requests, and
+reports their exits. It takes no flag of its own and reads the flags above:
+`--base-path`, `--node-state`, `--profiles-dir`, `--agentfs-bin`,
+`--node-id` (`NODE_NAME`), `--pod` and `--namespace`; the others are unused.
+Run it with the same values as the node plugin of its node. It passes its
+`OTEL_*` variables on to every host.
 
 **`agentfs-csi server-setup`**, the chart's git server's init container
 ([helm.md](helm.md#the-git-server)): makes the install's random login
@@ -1419,6 +1428,6 @@ in the server's `admin` container ([home-server.md](runbooks/home-server.md)):
 | `rotate finish --repository <install>/<id>.git --kind writer\|producer` | removes the older generations; on a home, a writer's only once the line was last moved by the newest generation, released, or never made, and no fenced save is left, else exit 75 and nothing removed |
 | `resolve --repository <install>/<id>.git --ref <ref>` | deletes one save, a `fenced/` or `diverged/` ref under the volume's prefix, recording who and when in the repository's config; any other ref is refused |
 
-The node plugin passes its `OTEL_*` variables on to every host; it
-removes inherited `AGENTFS_*` variables, so the per-volume flags it sets
-are the only ones.
+The node plugin and the host keeper pass their `OTEL_*` variables on to
+their children; they remove inherited `AGENTFS_*` variables, so the
+per-volume flags they set are the only ones.

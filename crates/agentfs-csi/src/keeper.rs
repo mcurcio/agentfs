@@ -1,4 +1,4 @@
-//! The host keeper, `agentfs-csi hosts` (docs/target-architecture/future/csi-hosts-pod.md):
+//! The host keeper, `agentfs-csi hosts` (docs/csi.md):
 //! the one process of the hosts pod, which starts and parents every
 //! volume's `agentfs host` on its node and reports their exits, so a
 //! restart of the node plugin leaves every host, and every file a pod holds

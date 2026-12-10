@@ -1,4 +1,4 @@
-//! The node's switch to a new release (docs/target-architecture/future/csi-hosts-pod.md):
+//! The node's switch to a new release (docs/csi.md):
 //! one pure judge, [`NodeSwitch`], held by the supervisor in memory and
 //! rebuilt at every plugin start from the first [`RolloutState`] and what
 //! runs. A node runs one release at a time: its hosts pod is replaced only

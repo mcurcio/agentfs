@@ -1,5 +1,5 @@
 //! The node plugin's end of the host keeper's socket
-//! (docs/target-architecture/future/csi-hosts-pod.md): [`KeeperClient`], the
+//! (docs/csi.md): [`KeeperClient`], the
 //! plugin's [`Hosts`]. It waits for the keeper's socket by an inotify event on
 //! `<node-state>/run/` (the keeper renames its socket into place once it
 //! listens), never by polling; reads the hello, refuses a keeper of another

@@ -35,7 +35,7 @@ There are two ways to run agentfs on Kubernetes:
 | Pods per volume | one | one per claim; a fork claim gives a second pod its own fork of the volume (§14) |
 | Where the files live | the pod's volume | a tree volume on the disk of the node that created the claim, for good; a remote-backed volume on its home, a git remote, and a cache on the pod's node (§15) |
 | Settings | a ConfigMap in the workload's namespace | profiles chosen by StorageClass, in the driver's namespace only |
-| Crash recovery | the sidecar's restart | automatic: the plugin restarts a crashed volume host |
+| Crash recovery | the sidecar's restart | automatic: the plugin starts a crashed volume host again; a restart of the node plugin keeps every open file (§8) |
 | Moving a pod | not built | a remote-backed volume's pod moves under a plain drain: Kubernetes attaches the volume to the new node only once the old node has unpublished it, which waits until the home holds every recorded change (§15) |
 
 Both run the same engine, the tree views. The image is the same
@@ -63,16 +63,31 @@ remote-backed volume moves with its pod (§15).
  │ csi-attacher (leader election)   agentfs-csi --controller-only        │
  │ livenessprobe                    Identity and the attach step         │
  └──────────────────────────────────────────────────────────────────────┘
- node DaemonSet (every node)
+ node plugin DaemonSet agentfs-csi-node (every node)
  ┌──────────────────────────────────────────────────────────────────────┐
  │ csi-provisioner (--node-deployment)  node-driver-registrar            │
  │ livenessprobe                                                         │
  │ tini ── agentfs-csi              Identity, Controller and Node services│
- │          ├─ agentfs init          (per CreateVolume, then exits)       │
+ │          │                       the supervisor: node records, node lock│
+ │          └─ agentfs init          (per CreateVolume, then exits)       │
+ └──────────┬───────────────────────────────┬───────────────────────────┘
+            │ start a host; a host exited    │ open, close, stop, ...
+            ▼ <nodeState>/run/keeper.sock    ▼ <nodeState>/run/hosts/<g>.sock
+ hosts DaemonSet agentfs-csi-hosts (every node)
+ ┌──────────────────────────────────────────────────────────────────────┐
+ │ tini ── agentfs-csi hosts         the host keeper                     │
  │          └─ agentfs host          (per volume in use on the node)      │
  │               └─ one view per published pod, at the kubelet's target   │
  └──────────────────────────────────────────────────────────────────────┘
 ```
+
+A pod's reads and writes go from the kernel to its volume's host. The node
+plugin is never on that path, so it can restart (a crash, an out-of-memory
+kill, a `kubectl delete`, a sidecar's update) while every host runs on and
+every file a pod holds open keeps working. This is how container runtimes
+survive a restart of their daemon: containerd's shims, CRI-O's conmon and
+Docker's live restore each parent a container by a small long-lived process,
+and the restarted daemon reconnects to it. The host keeper is that process.
 
 There is no stage step. **Every node plugin** serves all three CSI services,
 beside its own csi-provisioner in `--node-deployment` mode:
@@ -107,21 +122,43 @@ beside its own csi-provisioner in `--node-deployment` mode:
   the evicted replica's replacement never becomes Ready, so evict it by
   hand (`kubectl delete pod`) or set `controller.replicas: 1`. livenessprobe restarts an
   `agentfs-csi` that stops answering the CSI Probe call on its socket.
-- **The volume host.** For each volume in use on its node, the plugin runs one
-  child process:
+- **The volume host.** For each volume in use on its node, one process runs
+  in the node's hosts pod:
 
   ```sh
   agentfs --state <base>/<id>/state host --launcher csi --volume <name> \
-    --namespace <plugin namespace> --pod <plugin pod> --node <node>
+    --namespace <plugin namespace> --pod <hosts pod> --node <node>
   ```
 
   It is the volume's view host ([trees](trees.md#serving-views-on-request)).
-  The plugin drives it over the child's standard input, one end of a Unix
-  socket pair whose other end only the plugin holds (the control protocol is
-  in [library/filesystem](library/filesystem.md#the-view-host-command)). It
-  opens and closes views and creates and ends keyed forks on request. When the
-  plugin closes its end, the host drains and exits 0 once Volume releases the
-  volume, so a host never outlives its plugin.
+  The plugin decides every start and asks the host keeper for it; the keeper
+  binds the host's control socket, `<nodeState>/run/hosts/<generation>.sock`,
+  and hands it to the host as its standard input. The plugin drives the host
+  over that socket (the control protocol is in
+  [library/filesystem](library/filesystem.md#the-view-host-command)): it opens
+  and closes views and creates and ends keyed forks on request. The end of the
+  plugin's connection is not a stop: the host serves on, and the next plugin
+  connects again. The plugin stops a host with the protocol's `stop` once its
+  volume is idle; the host then drains and exits 0 once Volume releases the
+  volume.
+- **The host keeper**, `agentfs-csi hosts`, is the hosts pod's one process.
+  It starts each host on the plugin's request, parents it and reports its
+  exit, with the host's last lines. It holds no node record, no API token and
+  no CSI concept, so it rarely needs to change. It serves one plugin
+  connection at a time on `<nodeState>/run/keeper.sock`. On SIGTERM (its pod
+  deleted) it starts nothing more, sends SIGTERM to every host and exits once
+  every host has exited; each host also gets SIGTERM should the keeper die
+  first, so no host outlives its hosts pod.
+- **The node lock.** The plugin takes `<nodeState>/run/supervisor.lock` before
+  it reads a record or connects to the keeper, and holds it for its life. A
+  second plugin pod on the node (a delete and its replacement overlapping)
+  waits for it, with its CSI socket not yet bound, so only one plugin drives
+  the node's hosts. The keeper has its own lock, `run/keeper.lock`, so two
+  hosts pods that overlap never both start hosts.
+- **One release.** The plugin and the hosts pod run one image. The keeper
+  names its release, the SHA-256 of its `agentfs-csi` binary, when the plugin
+  connects, and the plugin drives only a keeper of its own release: a
+  re-tagged image is the same release, a rebuilt one is not (§9, "Upgrading").
 - **NodePublish** opens a view of the claim's tree (a FUSE mount, source
   `agentfs:<volume>`) directly at the kubelet's target path. The view is a
   client of its tree with the publishing pod's context and the label
@@ -133,9 +170,9 @@ beside its own csi-provisioner in `--node-deployment` mode:
   stops it: the host's exit 0 is Volume's verdict that the volume is released.
   The directory is then kept (§7).
 
-A crashed host does not take the plugin down: one child per volume follows
-the FUSE CSI drivers' practice, and the plugin restarts it (§8). `tini` reaps
-what the children leave: the plugin shares the host's pid namespace
+A crashed host takes neither pod down: one process per volume follows the
+FUSE CSI drivers' practice, and the plugin starts it again (§8). In both pods
+`tini` reaps what the children leave: each pod shares the node's pid namespace
 (`hostPID: true`), so `tini` is not PID 1 and runs as a subreaper (`-s`). The
 hosts need that namespace: FUSE reports a caller in a pod's own pid namespace
 as pid 0, and its supplementary groups (the pod's `fsGroup`) are then unknown.
@@ -157,11 +194,16 @@ fork claim's by its PV name:
 ```
 
 Under `--node-state` (default `/var/lib/agentfs-csi/node`, a hostPath that
-survives plugin restarts), one record per published claim, from which a
-restarted plugin opens every view again, and the remote-backed volumes'
-caches (§15):
+survives the pods' restarts), one record per published claim, from which a
+plugin opens every view a host does not serve, the remote-backed volumes'
+caches (§15), and the two pods' locks and sockets:
 
 ```
+<nodeState>/run/                      root's, mode 0700; never under a mount
+<nodeState>/run/supervisor.lock       the node lock, held by the one node plugin
+<nodeState>/run/keeper.lock           one host keeper per node
+<nodeState>/run/keeper.sock           the keeper's socket, renamed into place once it listens
+<nodeState>/run/hosts/<g>.sock        each host's control socket, by its generation
 <nodeState>/published/<handle>.json   target, tree, read-only flag, pod context, label
 <nodeState>/caches/<id>/              a remote-backed volume's cache: phase.json, state/, remotes/
 <nodeState>/locks/<id>                its lock: one host or one eviction at a time
@@ -197,6 +239,9 @@ The profiles are read from `--profiles-dir` (default
   mounted, and Kubernetes attaches them on their nodes once the controller
   runs: that is Kubernetes' behaviour for a driver that starts to attach,
   not tested here (no CI job upgrades a driver in place).
+- **Upgrading from a driver without the hosts pod.** Its node plugin parents
+  its hosts itself and never switches by itself: roll each node by hand once
+  ([runbook](runbooks/upgrading-the-csi-driver.md#from-a-release-without-the-hosts-pod)).
 
 ## 4. Install
 
@@ -239,7 +284,7 @@ is logged as not built at each start, and the volume serves anyway. Each
 start runs the volume's patch queue before it serves ([patches](patches.md)).
 
 **Credentials.** The `agentfs-csi-credentials` Secret is mounted into the node
-plugin at `/etc/agentfs-csi/credentials` (mode 0400), for a profile's
+plugin and the hosts pod at `/etc/agentfs-csi/credentials` (mode 0400), for a profile's
 `agentfsCredentials` and SSH keys, which each volume's host reads for its
 pushes. A pod's view never holds them: a host refuses to open a view at a
 target that is, or holds, a mirrored remote's credential file.
@@ -429,22 +474,50 @@ of DeleteVolume succeeds.
   waits for the lease to be free, not a timer, and starts it again. A restart
   that cannot start otherwise (a full disk, PID pressure) is tried again with
   the same backoff while the volume has records.
-- **The node plugin restarts** (an upgrade, a crash): its hosts' control
-  channels close, whether it stopped on SIGTERM or died. A host with no view
-  open drains and exits 0. A host with views open ends its git children, so
-  the volume's lease is free when it exits, and exits with status 3, leaving
-  each view's mount stale and its client attached, as a crash does:
-  the pods' mounts answer `ENOTCONN` meanwhile, and a fork claim keeps its one
-  writer. Every change a view took is already in the volume's journal. The new
-  plugin reconciles from `<nodeState>/published/`: records whose target the
-  kubelet removed are dropped, and every other volume gets a host that replays
-  its views, stacked over the stale mounts, as for a crashed host; one that
-  exits 75 is started again once the volume's lease is free. A
+- **The node plugin restarts** (a crash, an out-of-memory kill, a
+  `kubectl delete`, its liveness probe, a change of its own pod's template):
+  no host stops, and no pod's open file is touched. A plugin stopped by
+  SIGTERM ends its connections and stops no host. The new plugin takes the
+  node lock, waits for the keeper's socket (an inotify event, not a timer),
+  and reconnects to every running host: it reads the views each host serves,
+  opens each recorded view a host does not serve whose target is still there,
+  closes each view a host serves that no record names (its NodePublish never
+  answered, so the kubelet publishes it again if it still wants it), and
+  reconciles. It logs `reconnected to the host of volume <handle> (generation
+  <g>): <n> view(s) served` for each, then `reconciled: <n> host(s)
+  reconnected, ...`. A remote-backed host is never sent `publish` again: its
+  views are held until its cache serves, as at its start. Only then is the
+  CSI socket bound; until it is, the kubelet's calls fail and are retried, so
+  a pod that lands while no plugin runs waits (`FailedAttachVolume` or
+  `FailedMount`) and starts once the plugin is back. A plugin that dies
+  inside a NodePublish or NodeUnpublish leaves the host to finish the request;
+  the kubelet's retry is the same request asked again, which every host
+  answers as it answered the first ([host
+  protocol](library/filesystem.md#the-view-host-command)).
+- **The hosts pod is deleted, or its keeper dies**: every host on the node
+  ends with it. A host with no view open drains and exits 0; one with views
+  open ends its git children, so the volume's lease is free, and exits 3,
+  leaving each view's mount stale and its client attached, as a crash does.
+  The node's mounts answer `ENOTCONN` meanwhile, and a fork claim keeps its
+  one writer; every change a view took is already in the volume's journal.
+  The plugin sees its keeper connection end, logs `the host keeper is gone:
+  every host with it; exiting to open the views again` and exits 1. Its next
+  start waits for the next keeper and gives every volume with records a new
+  host that replays its views, stacked over the stale mounts, as for a crashed
+  host; one that exits 75 is started again once the volume's lease is free.
+  The kubelet's restart backoff, at least 10 s, adds to that cut. A
   remote-backed volume's host whose record says serving serves them at
   once, whatever its home (§15): a home that is down does not keep them
-  answering `ENOTCONN`. Because this interrupts the node's mounts, the
-  DaemonSet uses `updateStrategy: OnDelete`: roll it node by node
-  ([runbook](runbooks/csi-recovery.md)).
+  answering `ENOTCONN`. Two hosts pods that overlap on a node cut nothing:
+  the new keeper waits on its lock and starts nothing meanwhile.
+- **The plugin and the keeper are of different releases** (an operator
+  deleted only the plugin pod after a new release was applied): a keeper
+  with no host is switched at once, since nothing on the node is in use (§9,
+  "Upgrading"). A keeper with hosts is refused: the plugin drives none of
+  them and exits 1, naming the fix (`the host keeper on this node runs
+  release <r>, this plugin <r>: ...`). The pods' open files are untouched,
+  and the node's new mounts wait
+  ([runbook](runbooks/upgrading-the-csi-driver.md#a-plugin-refuses-its-hosts-pod)).
 - **The node reboots**: the kubelet publishes the volumes of the pods it
   restarts; the records left from before the reboot are reconciled. A
   remote-backed volume (§15) whose node reboots without a drain is
@@ -489,10 +562,12 @@ kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- \
 ```
 
 **The host process.** Each volume in use has one `agentfs ... host` process in
-the plugin's container:
+the node's hosts pod, a child of the host keeper:
 
 ```sh
-kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- pgrep -af ' host --launcher csi'
+HOSTS_POD=$(kubectl -n agentfs-csi get pod -l app.kubernetes.io/name=agentfs-csi-hosts \
+  --field-selector spec.nodeName=<node> -o name)
+kubectl -n agentfs-csi exec "$HOSTS_POD" -c agentfs-csi-hosts -- pgrep -af ' host --launcher csi'
 kubectl -n agentfs-csi exec "$NODE_POD" -c agentfs-csi -- agentfs probe <target>
 ```
 
@@ -500,38 +575,60 @@ A view at a kubelet target has the mount source `agentfs:<volume>` (`findmnt`
 on the node).
 
 **Logs.** `kubectl logs` of the node plugin's `agentfs-csi` container holds the
-plugin's own lines and every child's, prefixed with `[host <pv>]` or
-`[init <pv>]`: `published volume <pv> at <target>`, `unpublished volume ...`,
-`[host <pv>] exited: ...; restarting in 1s`, `kept volume ...`, and at each host
-start one `not built: <key> (<capability>): ...` line per setting not built.
-The provisioner's container, `csi-provisioner`, logs each CreateVolume and
-DeleteVolume answer.
+plugin's own lines and its `agentfs init` children's, prefixed `[init <pv>]`:
+`published volume <pv> at <target>`, `unpublished volume ...`,
+`[host <pv>] exited: ...; restarting in 1s`, `kept volume ...`, `reconnected
+to the host of volume ...`, and what the node's switch does. The hosts pod's
+`agentfs-csi-hosts` container holds the keeper's lines (`host keeper serving
+<n> host(s) on <socket>`) and every host's, prefixed `[host <pv>]`, among them
+one `not built: <key> (<capability>): ...` line per setting not built at each
+host start. The provisioner's container, `csi-provisioner`, logs each
+CreateVolume and DeleteVolume answer.
 
-**Telemetry.** The plugin passes its `OTEL_*` variables on to every host,
+**Telemetry.** The hosts pod passes its `OTEL_*` variables on to every host,
 which exports its metrics, the `agentfs.not_built` gauge per volume among
-them ([telemetry](telemetry.md)); the alert `AgentfsNotBuilt` fires on it.
-`deploy/csi` sets `OTEL_SDK_DISABLED=true`: point the variables at your
-collector to turn it on. The plugin itself exports nothing.
+them, and `agentfs.host.open_files` and `agentfs.host.quiet`, which show how
+often a node could switch to a new release ([telemetry](telemetry.md)); the
+alert `AgentfsNotBuilt` fires on the first. `deploy/csi` sets
+`OTEL_SDK_DISABLED=true` in both pods: point the variables at your collector
+to turn it on. The plugin and the keeper export nothing themselves.
 
 **Kept volumes.** A deleted root claim's directory stays on its node with
 `csi.retained.json` beside its state. Mount it again through a static PV
 (§5), or, once its history is archived (a `git bundle` of
 `state/history.git`), remove `<base>/<id>` by hand.
 
-**Upgrading the node plugin.** A node plugin's restart stops that node's hosts
-(their FUSE sessions cannot be handed to another process), so the DaemonSet is
-`updateStrategy: OnDelete`: upgrade node by node, stopping the node's agentfs
-pods first ([runbook](runbooks/csi-recovery.md#upgrading-the-node-plugin)).
-A node plugin of a release before remote-backed volumes reports no
+**Upgrading.** A host's FUSE sessions cannot be handed to another process,
+so a node runs one release at a time and switches to a new one only once
+none of its volumes is in use. Both DaemonSets are `updateStrategy:
+OnDelete`, so no controller replaces either pod by itself; applying a new
+release (`kubectl apply -k deploy/csi`, `helm upgrade`) makes a node's pods
+**outdated**: older than their DaemonSet's newest revision. Each node plugin
+watches its node's two agentfs pods and their DaemonSets, and judges:
+
+| State | When | What happens |
+|---|---|---|
+| current | both pods match their DaemonSets | nothing |
+| plugin outdated | only the plugin pod is outdated (a change of its sidecars or its own flags) | the plugin deletes its own pod at once; the new plugin reconnects to the running hosts, cutting nothing |
+| waiting | the hosts pod is outdated, and a host or an `agentfs init` runs on the node | starts are admitted as usual; the plugin logs what holds the node |
+| switching | the hosts pod is outdated, and nothing holds the node | no start is admitted (`UNAVAILABLE`, which the kubelet and the provisioner retry); the plugin deletes the hosts pod, then its own pod, each with a uid precondition |
+
+A node whose workloads never all stop stays on its release: drain it, or
+restart its workloads, to let it switch. A delete that fails returns the node
+to admitting starts, and the next change judges again. Each host's
+`agentfs.host.quiet` counts the moments its volume had no file open, which
+shows how often a node could switch. The procedure, and what to do when a
+node does not switch, are in the
+[upgrade runbook](runbooks/upgrading-the-csi-driver.md). A node plugin of a release before remote-backed volumes reports no
 `topology.agentfs.mcurcio.github.io/plugin` key, so its node has no such
 label and no remote-backed volume's pod is scheduled there: delete every node
 plugin pod after the upgrade, before creating remote-backed volumes.
 
 ## 10. Security
 
-**RBAC inventory** (`deploy/csi/rbac.yaml`). Nothing reads pods or
-snapshots through the API, and Secrets only as below for the chart's git
-server.
+**RBAC inventory** (`deploy/csi/rbac.yaml`). Only the node plugin's switch
+reads pods, nothing reads snapshots through the API, and Secrets only as
+below for the chart's git server.
 
 | Subject | Role | Resources | Verbs | Why |
 |---|---|---|---|---|
@@ -541,6 +638,9 @@ server.
 | | | events | list, watch, create, update, patch | report provisioning |
 | | | csinodes, nodes | get, list, watch | `WaitForFirstConsumer` and per-node topology |
 | | | volumeattachments | get, list, watch | wait for a volume's attachments to go before deleting it |
+| `agentfs-csi-node` (`agentfs-csi` in each node plugin pod) | Role `agentfs-csi-node-switch` (driver namespace) | daemonsets, controllerrevisions | get, list, watch | tell whether its node's two agentfs pods are outdated |
+| | | pods | get, list, watch, delete | watch its node's two agentfs pods, and delete them for the node's switch (§9) |
+| `agentfs-csi-hosts` (the hosts pod) | none | | | its pod mounts no token |
 | `agentfs-csi-attacher` (csi-attacher in the controller Deployment) | ClusterRole `agentfs-csi-attacher` | volumeattachments | get, list, watch, patch | mark this driver's VolumeAttachments attached or detached |
 | | | volumeattachments/status | patch | the same, on their status |
 | | | persistentvolumes | get, list, watch, patch | keep a finalizer on each attached volume's PV |
@@ -561,7 +661,15 @@ install Secret, used only by its `setup` init container.
 The node plugin pod sets `automountServiceAccountToken: false` and mounts a
 projected token only into csi-provisioner and `agentfs-csi`, whose eviction
 watch lists and watches this driver's PVs and evicts a node's settled cache of
-a remote-backed volume once no PV names it. That gives `agentfs-csi` nothing
+a remote-backed volume once no PV names it, and whose switch watches and
+deletes its node's two agentfs pods. RBAC cannot scope a delete to a node, so
+the admission policy `agentfs-node-switch`
+(`deploy/csi/node-switch-admission.yaml`) admits a pod's delete by the node
+plugin's account only for a pod in the driver's namespace labelled
+`app.kubernetes.io/name` `agentfs-csi-node` or `agentfs-csi-hosts`, on the node
+the request's pod-bound token names (`authentication.kubernetes.io/node-name`):
+a compromised node plugin can delete only its own node's two agentfs pods.
+The hosts pod holds no token at all: its keeper and hosts reach no API. That gives `agentfs-csi` nothing
 it could not already reach: its mount of the kubelet's directory holds
 csi-provisioner's projected token. The controller pod mounts a token
 only into csi-attacher; its `agentfs-csi` holds none. The
@@ -644,7 +752,7 @@ its repository), and the PV rules in `agentfs-provisioner` (above). The node
 plugin cannot `get` Secrets: CreateVolume learns whether a volume's Secret
 exists by a dry-run create, never by reading it. A NetworkPolicy,
 `server.networkPolicy` (on by default), admits connections to the server's
-pod only from the chart's node plugin pods on its HTTPS port. It holds only
+pod only from the chart's node plugin and hosts pods on its HTTPS port. It holds only
 where the cluster's CNI enforces NetworkPolicy (Calico, Cilium and kind's
 kindnet among others; on one that does not, the logins are the only
 boundary). A patch producer outside the driver's pods reaches
@@ -658,14 +766,19 @@ login.
 
 | Namespace | Pod | Level | Why |
 |---|---|---|---|
-| `agentfs-csi` (enforce `privileged`, warn and audit `baseline`) | node plugin `agentfs-csi` | privileged, root, `hostPID` | FUSE `mount(2)`, the workloads' real pids so views know their callers' supplementary groups, `Bidirectional` propagation into `/var/lib/kubelet`, stacking a view over a stale mount (`CAP_SYS_ADMIN`), hostPath volumes, giving new files to their callers (`CAP_CHOWN`, `CAP_FOWNER`) |
+| `agentfs-csi` (enforce `privileged`, warn and audit `baseline`) | hosts pod `agentfs-csi-hosts` | privileged, root, `hostPID`, no token | FUSE `mount(2)`, the workloads' real pids so views know their callers' supplementary groups, `Bidirectional` propagation into `/var/lib/kubelet`, stacking a view over a stale mount (`CAP_SYS_ADMIN`), hostPath volumes, giving new files to their callers (`CAP_CHOWN`, `CAP_FOWNER`) |
+| | node plugin `agentfs-csi` | privileged, root, `hostPID` | `Bidirectional` propagation into `/var/lib/kubelet` (it makes and removes targets, and detaches views no host serves), hostPath volumes, `agentfs init` |
 | | csi-provisioner, node-driver-registrar, livenessprobe | root, no capabilities, read-only root filesystem | reach the root-owned 0660 CSI socket |
 | | controller `agentfs-csi --controller-only`, csi-attacher, livenessprobe | non-root (65532), no capabilities, read-only root filesystem, `RuntimeDefault` seccomp | they share a socket in an `emptyDir` and need nothing of the node |
 | workloads (e.g. `agentfs-example`, enforce `restricted`) | anything | restricted | they only mount a claim |
 
-**The control channel.** A host takes requests only on its standard input,
-one end of a socket pair the plugin made when it started the host. It has no
-socket path, so nothing else on the node, and nothing in a pod, can reach it.
+**The control channels.** A host takes requests only on its control socket,
+`<nodeState>/run/hosts/<generation>.sock`, a listener its keeper bound and
+handed to it as its standard input; the keeper takes requests only on
+`<nodeState>/run/keeper.sock`. Both are under `<nodeState>/run/`, a directory
+of root's with mode 0700 that is never under a mount, so only root on the
+node (the two agentfs pods among it) can reach them, and nothing in a
+workload's pod. No peer credential is checked beyond that.
 A pod sees only its view: no state area, history, journal or credential is
 reachable through the mount.
 
@@ -729,9 +842,18 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   view, wait on that host until the CO's deadline; the host logs
   `tree DrainBlocked` with the clients it waits for
   ([runbook](runbooks/csi-recovery.md#a-host-never-exits)).
-- Restarting the node plugin interrupts that node's mounts until it has opened
-  them again (seconds); containers without `HostToContainer` propagation need a
-  restart to see the new mount.
+- A node plugin's restart cuts nothing, but a host's crash cuts its volume's
+  mounts, and the hosts pod's loss cuts every mount on its node, until new
+  hosts have opened them again (seconds, plus the plugin's restart backoff
+  after the hosts pod's loss); containers without `HostToContainer`
+  propagation need a restart to see the new mount.
+- A new release reaches a node only once none of its volumes is in use: a
+  busy node keeps its release until it is drained or its workloads restart
+  (§9). Handing a live FUSE session to a new host, and running hosts of
+  another release than the plugin, are not built.
+- One more always-on privileged pod per node, the hosts pod, with no resource
+  limit: an out-of-memory kill of a limit would take every host of the node
+  at once.
 - No inline ephemeral volumes: a pod author would choose the parameters.
 - Recording-format volumes made by an older driver are never served
   ([moving](runbooks/moving.md)).
@@ -742,8 +864,15 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 
 - **Unit and integration tests** (`cargo nextest run -p agentfs-csi`): parameters
   (static PV attributes and every refusal), layout, records, the host client
-  and the supervisor with a fake launcher and mounter (one pod per claim,
-  restarts with backoff and views replayed, reconcile after a plugin restart).
+  and the supervisor with fake hosts and mounter (one pod per claim,
+  restarts with backoff and views replayed, a plugin's reconnect opening only
+  the views a host does not serve and closing the ones no record names, a
+  shutdown that stops no host, every host request repeated after a dropped
+  connection answered as the first); the host keeper with real children
+  (`tests/keeper.rs`: one connection at a time, its hello listing hosts started
+  earlier, exits reported with their generation and last lines, a keeper of
+  another release refused, a plugin that waits for its keeper and learns its
+  loss); the node's switch over every order of its events (`node_switch`).
 - **The real binary** (`crates/agentfs-cli/tests/csi_trees.rs`): the Controller and
   Node services over a gRPC socket with real `agentfs init` and `agentfs host`
   children. Without root: CreateVolume makes a tree volume with the templated
@@ -768,11 +897,29 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   `agentfs:<volume>`) of its volume's one host, its files in the history with
   its pod's trailers, the profile's remote logged `(alarms)` and the git
   server given the volume's prefix root at its root commit and no other
-  ref, a second pod refused, `kill -9` of the host and deletion
-  of the node plugin pod each recovered with a new write recorded, the refusals
+  ref, a second pod refused, `kill -9` of the host recovered with a new write
+  recorded, a deletion of the node plugin pod that keeps the host (the same
+  pid, the reconnect line, a write that lands), a deletion of the hosts pod
+  recovered with a new host and a new write recorded, the refusals
   of inline volumes, `ReadWriteMany`, `onDelete: delete` and `startFrom`, and
   teardown: no view and no host left, the PV deleted and the directory kept
   with its history.
+- **Plugin restarts on kind** (`ci/e2e-csi-plugin-restart.sh`, its own job
+  of the image workflow): a writer holds one file open and appends a numbered
+  line with fsync every 100 ms through a deletion of the plugin pod, a `kill
+  -9` of `agentfs-csi`, a roll of the plugin onto a re-tagged image, and a
+  second pod that lands while no plugin runs on the node. It passes when the
+  writer saw no error, every line it confirmed is in the volume's history,
+  the second pod runs, the host kept its pid, each new plugin logged one
+  reconnect line and none opened a view again.
+- **The switch on kind** (`ci/e2e-csi-upgrade.sh`, its own job of the image
+  workflow): the admission policy admitting a delete of the node's own hosts
+  pod with the plugin's token and refusing one on another node; a change of
+  the plugin's sidecar alone rolling only the plugin pod; both DaemonSets set
+  to a new image while a writer appends, both pods staying on the old release
+  meanwhile; the writer's restart letting the node switch, its new host
+  started by the new keeper. It passes when no writer saw an error, every
+  confirmed line is in history, and no event or log names `ENOTCONN`.
 - **Fork claims on kind** (`ci/e2e-csi-forks.sh`, the `e2e-csi-forks` job of
   the image workflow): a fork claim of a source claim in use, served in the
   source's volume (its own directory holds only `csi.json`); the fork pod's
@@ -880,8 +1027,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   on a network filesystem is recognised from the mount table and refused,
   naming the type.
 - **Not tested**: a base path on a real NFS export, Talos and other hardened
-  node images, node reboots, the node plugin upgrade procedure, the moving
-  runbook as written, and homes on GitHub, GitLab or Gitea.
+  node images, node reboots, an upgrade from a release before the hosts pod,
+  the moving runbook as written, and homes on GitHub, GitLab or Gitea.
 
 ## 14. Forks
 
@@ -1180,11 +1327,13 @@ no view, and a line another pod took meanwhile fences the cache, which
 keeps recording under `fenced/<its hold>/`. An Unpublish meanwhile closes
 the views at once; the release waits for the confirm's answer. With no host running,
 NodeUnpublish reads the record: settled (or no record) answers OK, anything
-else starts a host and answers `ABORTED`. At plugin start every cache whose
-record is not settled gets a host; the replay opens the recorded views and
-never sends `publish`, and the plugin's shutdown closes each host's channel
-and never sends `unpublish`, so neither takes nor releases a line. A
-host's end of input leaves its record and its line for the next host. A
+else starts a host and answers `ABORTED`. At plugin start every running
+host is reconnected to, and every cache whose record is not settled and
+has no host gets one; the reconnect and the replay open the recorded views
+a host does not serve and never send `publish`, and the plugin's shutdown
+ends its connections and never sends `unpublish`, so none of them takes or
+releases a line. A host stopped with views open (its hosts pod's end)
+leaves its record and its line for the next host. A
 remote-backed claim's published record whose target is gone is kept for
 the kubelet's NodeUnpublish, never dropped: its cache may hold what its
 home lacks.

@@ -839,7 +839,7 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   pod restart that logs the not built lines again.
 - **csi**: Hermes and docker-in-docker in one pod on a claim of the CSI
   driver ([csi.md](csi.md)), with a `hermes` profile holding these
-  rules: the volume's `agentfs host` in the node plugin, the import
+  rules: the volume's `agentfs host` in the node's hosts pod, the import
   recorded, the remote logged as not built and the patch source not, then a
   restart onto a new host: with Hermes scaled to zero, `state.db` and its
   journals in the volume are its group's last point in history, which
@@ -853,9 +853,11 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
   `ABORTED` until the home is back and the release lands, and the pod on
   the other worker lays out at the last point, where `state.db` passes
   `integrity_check` and holds every turn answered before the drain. A
-  restart of that node's plugin, which interrupts the node's mounts as any
-  plugin restart does ([csi.md](csi.md#8-recovery)): the line stays held by
-  the pod, and the new plugin sends no publish and no unpublish. A forced
+  restart of that node's plugin under the live chat loop
+  ([csi.md](csi.md#8-recovery)): the new plugin reconnects to the running
+  host, whose pid does not change, opens no view again and sends no publish
+  and no unpublish; the line stays held by the pod, and Hermes' log names no
+  `Errno 107`. A forced
   detach (the worker stopped and tainted `out-of-service`): the pod starts
   on the first worker, which takes the line and saves the old hold's value
   under `fenced/`; the stopped worker, started again, saves its tail under
@@ -868,12 +870,8 @@ mount, the fence pod across a restart of the sidecar alone, Hermes' file
 tools under the fence's `HERMES_WRITE_SAFE_ROOT`, adopting the databases of
 a volume migrated under older rules, and a database put back from history
 into Hermes' volume. A fork's database landing whole is tested on a plain
-source volume (`ci/e2e-csi-forks.sh`), not on Hermes. The csi-home job's
-plugin restart and forced detach have not passed under Hermes: the job
-expects Hermes to keep answering through the restart, which drops the node's
-mounts until the new plugin's host serves them again
-([csi.md](csi.md#8-recovery)), so its run stops there. The forced detach is
-tested without Hermes (`ci/e2e-csi-node-death.sh`).
+source volume (`ci/e2e-csi-forks.sh`), not on Hermes. The forced detach is
+also tested without Hermes (`ci/e2e-csi-node-death.sh`).
 
 ## 11. Limitations
 

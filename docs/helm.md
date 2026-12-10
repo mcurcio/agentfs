@@ -17,7 +17,7 @@ checks that they do (§5).
 
 | Chart | Type | What |
 |---|---|---|
-| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner admission policy that narrows it, the node plugin DaemonSet with its per-node csi-provisioner, profiles, credentials, the class admission policy and StorageClasses; optionally a minimal git server (§2) |
+| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, profiles, credentials, the class admission policy and StorageClasses; optionally a minimal git server (§2) |
 | [`charts/agentfs-sidecar`](../charts/agentfs-sidecar) | library | Helpers that add the sidecar ([deployment.md](deployment.md)) to a workload's own chart |
 | [`deploy/examples/helm-sidecar`](../deploy/examples/helm-sidecar) | application, not published | A workload using the helpers: `deploy/sidecar` as Helm renders it |
 
@@ -73,7 +73,11 @@ The release notes (`helm status`) warn when the namespace enforces a Pod
 Security level other than `privileged`, and when no profile or
 StorageClass is set.
 
-The DaemonSet runs on every node, and each node's csi-provisioner
+Two DaemonSets run on every node: the node plugin (`agentfs-csi-node`) and
+the hosts pod (`agentfs-csi-hosts`), whose host keeper parents every
+volume's `agentfs host`, so the plugin restarts without cutting a pod's open
+files (csi.md §2). The hosts pod takes the plugin's paths, image and
+`OTEL_*` settings, mounts no API token and sets no resources. Each node's csi-provisioner
 (`--node-deployment`) provisions the claims whose pods are scheduled there,
 on that node's disk under `basePath.path` (csi.md §2, §11). The controller
 Deployment (`controller.*`, unprivileged) runs csi-attacher and livenessprobe beside
@@ -92,11 +96,14 @@ on its CSIDriver, which is immutable: run
 `kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
 to such a release's successor. Volumes in use stay mounted, and Kubernetes
 attaches them on their nodes once the controller runs: that is Kubernetes'
-behaviour for a driver that starts to attach, not tested here (csi.md §3). The node plugin's update strategy is `OnDelete`, as in
-`deploy/csi`: `helm upgrade` changes the DaemonSet, and each node takes
-the new plugin when you delete its pod, one drained node at a time
-([runbooks/csi-recovery.md](runbooks/csi-recovery.md)). Profiles reach
-the running pods without a restart (csi.md §4).
+behaviour for a driver that starts to attach, not tested here (csi.md §3). Both
+DaemonSets' update strategy is `OnDelete`, as in `deploy/csi`: `helm upgrade`
+changes them, and each node switches to the new release by itself once none
+of its volumes is in use; a change to the plugin's pod alone rolls it at
+once, cutting nothing (csi.md §9). Never delete a node's plugin pod by hand
+during an upgrade
+([runbooks/upgrading-the-csi-driver.md](runbooks/upgrading-the-csi-driver.md)).
+Profiles reach the running pods without a restart (csi.md §4).
 
 ### The git server
 
@@ -174,7 +181,7 @@ chart, and off by default.
   and the server only its two objects.
 - **Network.** `server.networkPolicy.enabled` (on by default) adds a
   NetworkPolicy that admits connections to the server's pod only from the
-  chart's node plugin pods, on its HTTPS port. It holds only on a CNI that
+  chart's node plugin and hosts pods, on its HTTPS port. It holds only on a CNI that
   enforces NetworkPolicy ([csi](csi.md#10-security)).
 - **Another cluster** names this server with `homeServer.url` (its
   `extraNames` must cover the name) and copies the CA ConfigMap. Its install
@@ -185,8 +192,8 @@ chart, and off by default.
   `ipBlock` of the addresses they arrive from or a `namespaceSelector` and
   `podSelector`.
 
-Node plugins already running when `homeServer` is first set reach the server
-only after their pod is deleted (`OnDelete`, above).
+Nodes already running when `homeServer` is first set reach the server once
+they switch to the changed DaemonSets (`OnDelete`, above).
 
 What it does not do: there is one replica. If its node is lost and its claim
 is on that node's disk, every volume homed on it stops until the node
