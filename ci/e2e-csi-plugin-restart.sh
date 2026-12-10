@@ -405,6 +405,9 @@ pass "the second pod runs"
 
 step "every confirmed line is in the volume's history"
 writer_ok "the end"
+# Before the writer goes: its claim is the volume's only publish, so
+# NodeUnpublish stops the host once the pod is deleted (docs/csi.md).
+assert_eq "$HOST" "$(host_pids)" "the volume's host kept its pid through every restart"
 ka logs writer >"$LOGS/writer.log"
 LAST=$(sed -n 's/^write //p' "$LOGS/writer.log" | tail -n 1)
 [ -n "$LAST" ] || fail "no confirmed line"
@@ -412,4 +415,3 @@ ka delete pod writer --wait --timeout=60s
 confirmed() { [ "$(hgit show "$(file_rev lines.txt)" 2>/dev/null | sed -n "1,${LAST}p")" = "$(seq 1 "$LAST")" ]; }
 wait_for 120 confirmed || fail "the history lacks some of lines 1..$LAST: $(hgit show "$(file_rev lines.txt)" | tail -n 3)"
 pass "lines 1..$LAST, each confirmed, are in the history"
-assert_eq "$HOST" "$(host_pids)" "the volume's host kept its pid through every restart"
