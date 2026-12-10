@@ -221,14 +221,24 @@ as_plugin() {
   kubectl --kubeconfig=/dev/null --server="$SERVER" --insecure-skip-tls-verify \
     --token="$TOKEN" -n "$DNS" "$@"
 }
+# A policy just applied takes effect once the API server has loaded it:
+# the refusal is waited for, as ci/e2e-csi.sh waits for it, before the
+# admitted delete is checked.
+refused=
+deadline=$((SECONDS + 90))
+while [ $SECONDS -lt $deadline ]; do
+  if ! as_plugin delete pod hosts-elsewhere --dry-run=server >"$LOGS/refused.log" 2>&1; then
+    refused=yes
+    break
+  fi
+  sleep 3
+done
+[ -n "$refused" ] || fail "the plugin's token may delete another node's hosts pod"
+assert_contains "$(cat "$LOGS/refused.log")" "agentfs-node-switch" \
+  "a delete of another node's hosts pod is refused by agentfs-node-switch"
 as_plugin delete pod "$HOSTS" --dry-run=server >"$LOGS/admitted.log" 2>&1 ||
   fail "the plugin's token may not delete its own node's hosts pod: $(cat "$LOGS/admitted.log")"
 pass "a delete of this node's hosts pod is admitted (dry run)"
-if as_plugin delete pod hosts-elsewhere --dry-run=server >"$LOGS/refused.log" 2>&1; then
-  fail "the plugin's token deleted another node's hosts pod"
-fi
-assert_contains "$(cat "$LOGS/refused.log")" "agentfs-node-switch" \
-  "a delete of another node's hosts pod is refused by agentfs-node-switch"
 kd delete pod hosts-elsewhere --ignore-not-found --wait=false
 
 step "a writer holding one file open"

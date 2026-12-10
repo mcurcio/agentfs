@@ -65,8 +65,10 @@ plugin_log() { kubectl -n agentfs-csi logs "$(plugin_pod "$1")" -c agentfs-csi; 
    on <socket>`.
 
 A change only to the plugin's pod (one of its sidecars, its own flags) needs
-none of this: the plugin, outdated alone, deletes its own pod at once, and
-the new one reconnects to the running hosts. Every open file stays open.
+none of this: the plugin, outdated alone, deletes its own pod once the
+hosts DaemonSet's controller has taken its newest template (so a release
+applied to both DaemonSets is never taken for a plugin-only change), and the
+new one reconnects to the running hosts. Every open file stays open.
 
 **Never delete a node's plugin pod by hand during an upgrade.** A new plugin
 of a new release meets the old keeper; with hosts running it refuses them

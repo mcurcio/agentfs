@@ -608,8 +608,8 @@ watches its node's two agentfs pods and their DaemonSets, and judges:
 
 | State | When | What happens |
 |---|---|---|
-| current | both pods match their DaemonSets | nothing |
-| plugin outdated | only the plugin pod is outdated (a change of its sidecars or its own flags) | the plugin deletes its own pod at once; the new plugin reconnects to the running hosts, cutting nothing |
+| current | both pods match their DaemonSets, or only the plugin pod is outdated while the hosts DaemonSet's controller has not yet taken its newest template (its `metadata.generation` above its `status.observedGeneration`) | nothing: a release applied to both DaemonSets may show the plugin's new revision first, and the next change judges again |
+| plugin outdated | only the plugin pod is outdated (a change of its sidecars or its own flags), and the hosts DaemonSet's newest template is taken | the plugin deletes its own pod at once; the new plugin reconnects to the running hosts, cutting nothing |
 | waiting | the hosts pod is outdated, and a host or an `agentfs init` runs on the node | starts are admitted as usual; the plugin logs what holds the node |
 | switching | the hosts pod is outdated, and nothing holds the node | no start is admitted (`UNAVAILABLE`, which the kubelet and the provisioner retry); the plugin deletes the hosts pod, then its own pod, each with a uid precondition |
 

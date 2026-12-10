@@ -16,7 +16,7 @@
 //! `close` that has not ended holds a resource it names ([`Resources`]), or
 //! behind an earlier waiting request that names one of them; every other
 //! request is answered at once. A duplicate id in flight is a malformed
-//! line. Ids are unique within a connection, and a reply goes only to the
+//! line: the host ends that connection and serves on. Ids are unique within a connection, and a reply goes only to the
 //! connection that asked: requests of a connection that ended are carried
 //! out and their replies dropped. Every request is safe to repeat on a
 //! later connection.

@@ -168,14 +168,10 @@ pub(super) fn host(
             );
         }
         drop(otel);
-        return Ok(ExitCode::from(driver.exit(if held {
-            EXIT_LEFT_OPEN
-        } else {
-            0
-        })));
+        return Ok(ExitCode::from(if held { EXIT_LEFT_OPEN } else { 0 }));
     }
     let finished = serving.finish(args.push_grace);
     drop(otel);
     finished?;
-    Ok(ExitCode::from(driver.exit(0)))
+    Ok(ExitCode::SUCCESS)
 }

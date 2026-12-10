@@ -1275,15 +1275,19 @@ fn a_held_close_waits_alone() {
     assert_eq!(status.code(), Some(0), "{log}");
 }
 
-/// (p) An id already in flight is a malformed line: the host stops with
-/// exit 2 (and, with a view open, leaves it stale).
+/// (p) An id already in flight ends its connection, not the host: the
+/// close in flight is still carried out, a new connection's hello comes,
+/// and its close of the view answers `closed` (safe to repeat).
+///
+/// Mutation: the host stops on an id in flight, as in v3 → red.
 #[test]
 #[ignore = "needs root and /dev/fuse: ci/fuse-tests.sh"]
-fn a_duplicate_id_in_flight_is_malformed() {
+fn a_duplicate_id_in_flight_ends_its_connection() {
     let Some(v) = Volume::mounted() else { return };
     let a = mkdir(&v, "a");
     let mut host = v.host(&[]);
-    // Only guards a hang: a host that does not stop answers nothing here.
+    // Only guards a hang: a host that does not end the connection answers
+    // nothing here.
     host.reader
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_secs(60)))
@@ -1297,23 +1301,28 @@ fn a_duplicate_id_in_flight_is_malformed() {
     let held = std::fs::File::open(a.join("f")).unwrap();
     host.send_as(5, &close(&a));
     host.send_as(5, &Request::Reconcile);
-    assert_eq!(host.line(), None, "no reply: the host stopped");
-    let (status, log) = host.wait();
+    assert_eq!(host.line(), None, "no reply: the connection is ended");
+    assert!(host.logs("id 5 is already in flight"));
     drop(held);
-    assert_eq!(status.code(), Some(2), "{log}");
-    assert!(log.contains("id 5 is already in flight"), "{log}");
-    agentfs_fuse::stale::detach_stale_layers(&a, 4).unwrap();
+    host.reconnect();
+    assert_eq!(host.ask(&close(&a)), Reply::Closed);
+    let (status, log) = host.stop();
+    assert_eq!(status.code(), Some(0), "{log}");
 }
 
-/// (p) An id a waiting request holds is in flight too: the host stops with
-/// exit 2, so no two replies carry one id.
+/// (p) An id a waiting request holds is in flight too: its connection
+/// ends, so no two replies carry one id; the waiting open is still carried
+/// out, and repeated on a new connection it answers as the first.
+///
+/// Mutation: the host stops on an id in flight, as in v3 → red.
 #[test]
 #[ignore = "needs root and /dev/fuse: ci/fuse-tests.sh"]
-fn a_duplicate_of_a_waiting_id_is_malformed() {
+fn a_duplicate_of_a_waiting_id_ends_its_connection() {
     let Some(v) = Volume::mounted() else { return };
     let a = mkdir(&v, "a");
     let mut host = v.host(&[]);
-    // Only guards a hang: a host that does not stop answers nothing here.
+    // Only guards a hang: a host that does not end the connection answers
+    // nothing here.
     host.reader
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_secs(60)))
@@ -1329,20 +1338,32 @@ fn a_duplicate_of_a_waiting_id_is_malformed() {
     // Waits behind a's close: it names a's mount.
     host.send_as(6, &open(TreeRef::Root, &a, "a2", PodContext::default()));
     host.send_as(6, &Request::Reconcile);
-    assert_eq!(host.line(), None, "no reply: the host stopped");
-    let (status, log) = host.wait();
+    assert_eq!(host.line(), None, "no reply: the connection is ended");
+    assert!(host.logs("id 6 is already in flight"));
     drop(held);
-    assert_eq!(status.code(), Some(2), "{log}");
-    assert!(log.contains("id 6 is already in flight"), "{log}");
-    agentfs_fuse::stale::detach_stale_layers(&a, 4).unwrap();
+    host.reconnect();
+    assert!(matches!(
+        host.ask(&open(TreeRef::Root, &a, "a2", PodContext::default())),
+        Reply::Opened { .. }
+    ));
+    assert_eq!(host.ask(&close(&a)), Reply::Closed);
+    let (status, log) = host.stop();
+    assert_eq!(status.code(), Some(0), "{log}");
 }
 
-/// (q) An id may be used again once its reply is written; a missing id is
-/// a malformed line (exit 2).
+/// (q) An id may be used again once its reply is written. A line without
+/// one is malformed: its connection ends and the host serves on, as it
+/// does when its writer dies mid-line (an unterminated last line).
+///
+/// Mutation: the host stops on a malformed line, as in v3 → red.
 #[test]
-fn ids_are_answered_and_a_line_without_one_is_malformed() {
+fn ids_are_answered_and_a_malformed_line_ends_only_its_connection() {
     let v = Volume::new();
     let mut host = v.host(&[]);
+    host.reader
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
     host.hello();
     for _ in 0..2 {
         host.send_as(9, &Request::Reconcile);
@@ -1350,9 +1371,18 @@ fn ids_are_answered_and_a_line_without_one_is_malformed() {
     }
     let control = host.control.as_mut().unwrap();
     writeln!(control, r#"{{"op":"reconcile"}}"#).unwrap();
-    assert_eq!(host.line_or_end(), None);
-    let (status, log) = host.wait();
-    assert_eq!(status.code(), Some(2), "{log}");
+    assert_eq!(host.line_or_end(), None, "the connection is ended");
+    assert!(host.logs("the connection is ended, the host serves on"));
+    assert_eq!(host.reconnect().views.len(), 0);
+    let control = host.control.as_mut().unwrap();
+    write!(control, r#"{{"id":3,"body":{{"op":"rec"#).unwrap();
+    host.reconnect();
+    assert_eq!(
+        host.ask(&Request::Reconcile),
+        Reply::Reconciled { ended: 0 }
+    );
+    let (status, log) = host.stop();
+    assert_eq!(status.code(), Some(0), "{log}");
 }
 
 /// The end of a connection is not a stop: the host goes on serving, and a

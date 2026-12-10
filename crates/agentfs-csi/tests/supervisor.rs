@@ -2039,6 +2039,7 @@ fn hosts_outdated(outdated: bool) -> SwitchEvent {
     SwitchEvent::Rollout(RolloutState {
         plugin: pod("plugin", false),
         hosts: Some(pod("hosts", outdated)),
+        hosts_pending: false,
     })
 }
 

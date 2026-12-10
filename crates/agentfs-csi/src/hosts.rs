@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agentfs_contracts::name::VolumeName;
-use agentfs_os::file_lock::{FileLock, Mode};
+use agentfs_os::file_lock::{Attempt, FileLock, Mode};
 use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
@@ -95,8 +95,10 @@ pub enum HostsError {
 /// keeper's, `Layout::keeper_lock`), waiting while another process holds it:
 /// the wait runs on a thread of its own, never the blocking pool (whose
 /// threads the runtime's shutdown waits for), as the supervisor's lease wait
-/// does. The lock is held until the returned value is dropped, and the
-/// kernel releases it when the holder dies.
+/// does. A lock another process holds is logged (`PATH is held by another
+/// process: waiting for it`) before the wait. The lock is held until the
+/// returned value is dropped, and the kernel releases it when the holder
+/// dies.
 ///
 /// # Errors
 ///
@@ -105,7 +107,14 @@ pub async fn take_run_lock(path: &Path) -> io::Result<FileLock> {
     if let Some(dir) = path.parent() {
         make_private_dir(dir)?;
     }
-    let file = FileLock::open(path)?;
+    let file = match FileLock::try_lock(FileLock::open(path)?, Mode::Exclusive)? {
+        Attempt::Taken(lock) => return Ok(lock),
+        Attempt::Busy(file) => file,
+    };
+    eprintln!(
+        "{} is held by another process: waiting for it",
+        path.display()
+    );
     let (tx, rx) = oneshot::channel();
     std::thread::Builder::new()
         .name("run-lock-wait".into())

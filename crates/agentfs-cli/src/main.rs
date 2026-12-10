@@ -155,10 +155,10 @@ enum Command {
     /// one line each. Exit 0 when no flag stands, 2 when one does, 1 on an
     /// error, 75 while another process holds the volume.
     Verify(launcher::VerifyArgs),
-    /// Serve one tree volume's views on its launcher's requests, read from
-    /// the standard input (a Unix socket the launcher holds the other end
-    /// of). Its EOF, SIGTERM or SIGINT drains it. Exit 1 refused, 2 not run
-    /// by a launcher or told a malformed line, 75 busy.
+    /// Serve one tree volume's views on its launcher's requests, read on
+    /// its control socket (a listening Unix socket on the standard input).
+    /// The `stop` request, SIGTERM or SIGINT drains it; a connection's end
+    /// does not. Exit 1 refused, 2 not run by a launcher, 75 busy.
     Host(launcher::HostArgs),
     /// A front of a recording volume's history service (no launcher starts
     /// it): mount BACKING at MOUNTPOINT and record every change through the service,

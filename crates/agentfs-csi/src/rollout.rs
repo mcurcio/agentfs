@@ -1,7 +1,8 @@
 //! The node's two agentfs pods as the Kubernetes API shows them
 //! (docs/csi.md): [`NodeRollout`]
 //! watches this node's pods of the namespace, the driver's two DaemonSets
-//! and their ControllerRevisions, and sends a
+//! (whether the hosts DaemonSet's controller has taken its newest
+//! template) and their ControllerRevisions, and sends a
 //! [`crate::node_switch::RolloutState`] at its start and at every change;
 //! it deletes the node's hosts pod and the plugin's own pod with a uid
 //! precondition. Its RBAC is a Role in the driver's namespace, and an
@@ -68,6 +69,11 @@ impl NodeRollout {
         )
     }
 
+    /// The namespace's DaemonSets.
+    fn daemonsets(&self) -> String {
+        format!("/apis/apps/v1/namespaces/{}/daemonsets", self.namespace)
+    }
+
     /// The namespace's ControllerRevisions.
     fn revisions(&self) -> String {
         format!(
@@ -78,7 +84,8 @@ impl NodeRollout {
 
     /// Lists, then watches from the lists' resource versions, and sends
     /// one state now and one for every change of either DaemonSet's newest
-    /// revision or of the node's two pods; a watch the server ends is
+    /// revision, of the hosts DaemonSet's pending template, or of the
+    /// node's two pods; a watch the server ends is
     /// resumed from its resource version, and a version the server no
     /// longer holds is listed again. Returns when `states` is closed.
     ///
@@ -87,18 +94,22 @@ impl NodeRollout {
     /// [`RolloutError`]; the caller starts it again on a backoff, as the
     /// eviction watch is (`crate::evict`).
     pub async fn watch(&self, states: mpsc::Sender<RolloutState>) -> Result<(), RolloutError> {
-        let (pods_path, revisions_path) = (self.pods(), self.revisions());
+        let (pods_path, revisions_path, sets_path) =
+            (self.pods(), self.revisions(), self.daemonsets());
         let mut sent: Option<RolloutState> = None;
         loop {
             let (pods, mut pods_at) = self.kube.list(&pods_path).await.map_err(error)?;
             let (revisions, mut revisions_at) =
                 self.kube.list(&revisions_path).await.map_err(error)?;
+            let (sets, mut sets_at) = self.kube.list(&sets_path).await.map_err(error)?;
             let mut pods = by_uid(pods);
             let mut revisions = by_uid(revisions);
+            let mut sets = by_uid(sets);
             loop {
                 let state = state_of(
                     &pods.values().cloned().collect::<Vec<_>>(),
                     &revisions.values().cloned().collect::<Vec<_>>(),
+                    &sets.values().cloned().collect::<Vec<_>>(),
                     &self.plugin_pod,
                 );
                 if let Some(state) = state
@@ -109,18 +120,23 @@ impl NodeRollout {
                     }
                     sent = Some(state);
                 }
-                let (pod_events, revision_events) = tokio::join!(
+                let (pod_events, revision_events, set_events) = tokio::join!(
                     self.kube.watch(&pods_path, &pods_at),
-                    self.kube.watch(&revisions_path, &revisions_at)
+                    self.kube.watch(&revisions_path, &revisions_at),
+                    self.kube.watch(&sets_path, &sets_at)
                 );
                 let mut pod_events = Box::pin(pod_events.map_err(error)?);
                 let mut revision_events = Box::pin(revision_events.map_err(error)?);
+                let mut set_events = Box::pin(set_events.map_err(error)?);
                 let mut on = true;
                 while let Some(event) = pod_events.next().await {
                     on &= follow(&mut pods, &mut pods_at, event);
                 }
                 while let Some(event) = revision_events.next().await {
                     on &= follow(&mut revisions, &mut revisions_at, event);
+                }
+                while let Some(event) = set_events.next().await {
+                    on &= follow(&mut sets, &mut sets_at, event);
                 }
                 if !on {
                     break;
@@ -223,9 +239,15 @@ fn deleting(object: &Value) -> bool {
 
 /// The node's two agentfs pods among `pods` (this node's), judged against
 /// `revisions`: the plugin's own pod by its name `plugin_pod`, and the
-/// hosts pod by its `app.kubernetes.io/name`, one not being deleted. None
-/// while the plugin's own pod is not listed.
-pub fn state_of(pods: &[Value], revisions: &[Value], plugin_pod: &str) -> Option<RolloutState> {
+/// hosts pod by its `app.kubernetes.io/name`, one not being deleted; and
+/// whether the hosts DaemonSet among `daemonsets` has a template pending
+/// ([`pending`]). None while the plugin's own pod is not listed.
+pub fn state_of(
+    pods: &[Value],
+    revisions: &[Value],
+    daemonsets: &[Value],
+    plugin_pod: &str,
+) -> Option<RolloutState> {
     let node_pod = |pod: &Value| {
         Some(NodePod {
             name: str_at(pod, &["metadata", "name"])?.to_owned(),
@@ -244,7 +266,34 @@ pub fn state_of(pods: &[Value], revisions: &[Value], plugin_pod: &str) -> Option
                 && !deleting(pod)
         })
         .find_map(node_pod);
-    Some(RolloutState { plugin, hosts })
+    let hosts_pending = daemonsets
+        .iter()
+        .filter(|set| str_at(set, &["metadata", "name"]) == Some(HOSTS_DAEMONSET))
+        .any(pending);
+    Some(RolloutState {
+        plugin,
+        hosts,
+        hosts_pending,
+    })
+}
+
+/// Whether `daemonset`'s controller has not yet taken its newest template:
+/// its `metadata.generation` above its `status.observedGeneration` (none
+/// observed yet counts as below). The controller writes the template's
+/// ControllerRevision before it records the generation as observed, so a
+/// DaemonSet not pending has its newest revision listed.
+pub fn pending(daemonset: &Value) -> bool {
+    let at = |path: &[&str]| {
+        path.iter()
+            .try_fold(daemonset, |v, key| v.get(key))
+            .and_then(Value::as_i64)
+    };
+    match at(&["metadata", "generation"]) {
+        Some(generation) => {
+            at(&["status", "observedGeneration"]).is_none_or(|seen| seen < generation)
+        }
+        None => false,
+    }
 }
 
 /// Whether `pod` is older than its DaemonSet's newest revision: its
@@ -328,18 +377,54 @@ mod tests {
             gone,
             pod("hosts-y", HOSTS_DAEMONSET, "ds-h", "h3"),
         ];
-        let state = state_of(&pods, &revisions, "plugin-x").unwrap();
+        let state = state_of(&pods, &revisions, &[], "plugin-x").unwrap();
         assert_eq!(state.plugin.name, "plugin-x");
         assert_eq!(state.plugin.uid, PodUid("u-plugin-x".into()));
         assert!(!state.plugin.outdated);
         let hosts = state.hosts.unwrap();
         assert_eq!(hosts.name, "hosts-y");
         assert!(hosts.outdated);
-        assert_eq!(state_of(&pods, &revisions, "plugin-z"), None);
+        assert!(!state.hosts_pending, "no DaemonSet listed");
+        assert_eq!(state_of(&pods, &revisions, &[], "plugin-z"), None);
         assert_eq!(
-            state_of(&pods[..1], &revisions, "plugin-x").unwrap().hosts,
+            state_of(&pods[..1], &revisions, &[], "plugin-x")
+                .unwrap()
+                .hosts,
             None
         );
+    }
+
+    fn daemonset(name: &str, generation: i64, observed: Option<i64>) -> Value {
+        let mut set = json!({
+            "metadata": {"name": name, "uid": format!("d-{name}"), "generation": generation},
+            "status": {},
+        });
+        if let Some(observed) = observed {
+            set["status"]["observedGeneration"] = json!(observed);
+        }
+        set
+    }
+
+    /// The hosts DaemonSet's template is pending while its generation is
+    /// above the one its controller observed; the plugin's DaemonSet
+    /// pending is not the hosts'.
+    ///
+    /// Mutation: `pending` always false → red.
+    #[test]
+    fn the_hosts_template_is_pending_until_its_controller_takes_it() {
+        let pods = [pod("plugin-x", PLUGIN_DAEMONSET, "ds-n", "n2")];
+        let pending_of = |sets: &[Value]| {
+            state_of(&pods, &[], sets, "plugin-x")
+                .unwrap()
+                .hosts_pending
+        };
+        assert!(pending_of(&[daemonset(HOSTS_DAEMONSET, 3, Some(2))]));
+        assert!(pending_of(&[daemonset(HOSTS_DAEMONSET, 1, None)]));
+        assert!(!pending_of(&[daemonset(HOSTS_DAEMONSET, 3, Some(3))]));
+        assert!(!pending_of(&[
+            daemonset(PLUGIN_DAEMONSET, 5, Some(4)),
+            daemonset(HOSTS_DAEMONSET, 2, Some(2)),
+        ]));
     }
 
     /// Events change the objects; a gone version or a failure lists again.

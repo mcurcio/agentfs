@@ -53,8 +53,8 @@ use super::{context, found, guard, settings};
 use crate::otel::Identity;
 use crate::pod_args::PodArgs;
 
-/// Exit status of a host given no listening control socket, or told a
-/// malformed line.
+/// Exit status of a host given no listening control socket, or the
+/// launcher name reserved for integrators.
 const EXIT_USAGE: u8 = 2;
 
 /// Exit status of a host stopped with views open: they are left stale for
@@ -126,7 +126,8 @@ pub(super) enum Line {
         conn: u64,
         request: Envelope<Request>,
     },
-    /// The last line of its connection read: a stop, exit 2, as in v3.
+    /// The last line read on its connection: the host ends that
+    /// connection and goes on serving.
     Malformed { conn: u64, error: String },
     /// The connection ended (EOF, a read error, or the host ended it after
     /// a failed write): the host goes on serving.
@@ -143,8 +144,8 @@ pub(super) fn control_listener() -> Option<Listener> {
 
 /// One thread: accepts a connection, sends `Connected`, its lines, then
 /// `Disconnected` at its end, and only then accepts the next. A malformed
-/// line is the last one read: the host stops on it. A failed accept stops
-/// the host.
+/// line is the last one read on its connection, which ends; the host goes
+/// on serving. A failed accept stops the host.
 ///
 /// # Errors
 ///
@@ -194,8 +195,11 @@ pub(super) fn serve_connections(
                             true,
                         ),
                     };
-                    if sender.send(Trigger::Own(trigger)).is_err() || last {
+                    if sender.send(Trigger::Own(trigger)).is_err() {
                         return;
+                    }
+                    if last {
+                        break;
                     }
                 }
                 if sender
@@ -215,8 +219,7 @@ pub(super) fn serve_connections(
 /// volume staged and its domains restored as `--launcher`, and the view
 /// host started; then each connection served, [`Hello`] first, until a
 /// stop. Exits 0 once the volume is released, 1 for a refusal at boot or a
-/// stopped actor, 2 without a listening control socket or after a malformed
-/// line,
+/// stopped actor, 2 without a listening control socket,
 /// 3 when stopped with views open (left stale), 75 while another process
 /// holds the volume. At each status it makes itself (0, 1, 2, 3) the host
 /// leaves no process holding the volume's lease, so the lease is free when
@@ -270,12 +273,12 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
              client attached, for the next host to rebind and stack over"
         );
         drop(otel);
-        return Ok(ExitCode::from(driver.exit(EXIT_LEFT_OPEN)));
+        return Ok(ExitCode::from(EXIT_LEFT_OPEN));
     }
     let finished = serving.finish(args.push_grace);
     drop(otel);
     finished?;
-    Ok(ExitCode::from(driver.exit(0)))
+    Ok(ExitCode::SUCCESS)
 }
 
 /// A view the parent opened, by where it is mounted.
@@ -318,7 +321,6 @@ pub(super) struct HostDriver {
     /// each with its connection.
     waiting: VecDeque<(u64, Envelope<Request>)>,
     stopping: bool,
-    malformed: bool,
 }
 
 /// Whether a stop leaves the views mounted rather than draining: some view
@@ -378,20 +380,12 @@ impl Driver<Line> for HostDriver {
                 };
                 self.write_line(conn, &hello);
             }
+            Line::Request { conn, .. } if !self.serves(conn) => {}
             Line::Request { conn, request } if self.in_flight(conn, request.id) => {
-                eprintln!(
-                    "error: host request: id {} is already in flight",
-                    request.id
-                );
-                self.malformed = true;
-                self.stop(serving);
+                self.end(conn, &format!("id {} is already in flight", request.id));
             }
             Line::Request { conn, request } => self.arrive(serving, conn, request),
-            Line::Malformed { conn, error } => {
-                eprintln!("error: host request on connection {conn}: {error}");
-                self.malformed = true;
-                self.stop(serving);
-            }
+            Line::Malformed { conn, error } => self.end(conn, &error),
             Line::Disconnected { conn } => {
                 if self.current.as_ref().is_some_and(|(c, _)| *c == conn) {
                     self.current = None;
@@ -425,7 +419,6 @@ impl HostDriver {
             closing: BTreeMap::new(),
             waiting: VecDeque::new(),
             stopping: false,
-            malformed: false,
         }
     }
 
@@ -442,9 +435,26 @@ impl HostDriver {
             .collect()
     }
 
-    /// The exit status: `code`, or 2 after a malformed line.
-    pub(super) fn exit(&self, code: u8) -> u8 {
-        if self.malformed { EXIT_USAGE } else { code }
+    /// Whether `conn` is the connection served now: a request read on a
+    /// connection the host has ended is not answered.
+    fn serves(&self, conn: u64) -> bool {
+        self.current.as_ref().is_some_and(|(c, _)| *c == conn)
+    }
+
+    /// Ends connection `conn` after a line the protocol refuses (`why`): a
+    /// malformed line, or an id already in flight. The host goes on serving
+    /// its views, and the next connection gets its hello; a request of
+    /// `conn` already in flight is still carried out, its reply dropped.
+    fn end(&mut self, conn: u64, why: &str) {
+        eprintln!(
+            "error: host request on connection {conn}: {why}; the connection is ended, the host \
+             serves on"
+        );
+        if self.serves(conn)
+            && let Some((_, stream)) = self.current.take()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     /// Whether a request of connection `conn` with `id` is unanswered: its
@@ -516,7 +526,7 @@ impl HostDriver {
         }
     }
 
-    /// A stop of the host's own: `stop`, or a malformed line.
+    /// A stop of the host's own: the `stop` request.
     fn stop(&mut self, serving: &mut Serving<Line>) {
         if !self.stopping {
             self.stopping = true;

@@ -76,7 +76,7 @@ Every multi-node access mode is refused.
 | `keeper_protocol` | The keeper's wire: `KeeperHello` (its `Release` and running hosts), `KeeperRequest::Start`, `KeeperReply`, `HostExited` |
 | `keeper_client` | `KeeperClient`: the plugin's end of the keeper's socket, the plugin's `Hosts`; `lost`, which resolves when the keeper's connection ends |
 | `node_switch` | `NodeSwitch`: the pure judge of the node's switch to a new release, its states, events and steps |
-| `rollout` | `NodeRollout`: the watch of the node's two agentfs pods, their DaemonSets and revisions (`outdated`), and each pod's delete with a uid precondition |
+| `rollout` | `NodeRollout`: the watch of the node's two agentfs pods, their DaemonSets and revisions (`outdated`, and the hosts DaemonSet's template `pending`), and each pod's delete with a uid precondition |
 | `launcher` | `Launcher` and `AgentfsLauncher`: spawns `agentfs init` and `agentfs host` (`init_spec`, `host_spec`, `home_host_spec`) from one long-lived thread with a parent-death signal, a host's standard input its control socket, a listener bound for it |
 | `mounter` | `Mounter` and `KernelMounter`: what is mounted at a target, and lazy detaches of views no host serves |
 | `params` | StorageClass and PV parameters (`VolumeParams`), the refusals' texts, the pod context of a publish |

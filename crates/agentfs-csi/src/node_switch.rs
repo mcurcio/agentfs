@@ -5,7 +5,8 @@
 //! once no host and no plugin child runs on it, and then both of the node's
 //! agentfs pods are deleted, the hosts pod first (the owner, 2026-12-09,
 //! "Q3. no", in OWNER-GUIDANCE.md). A plugin pod that alone is outdated
-//! deletes itself at once: its hosts keep running and the next plugin
+//! deletes itself at once, once the hosts DaemonSet's controller has taken
+//! its newest template: its hosts keep running and the next plugin
 //! reconnects to them. Every step follows an event: a [`RolloutState`] from
 //! the API watch (`crate::rollout`), a host started or ended, a delete that
 //! failed. Nothing here polls or waits on a timer.
@@ -35,10 +36,18 @@ pub struct RolloutState {
     pub plugin: NodePod,
     /// The node's hosts pod; none while it is being replaced.
     pub hosts: Option<NodePod>,
+    /// The hosts DaemonSet holds a template its controller has not taken
+    /// yet (`metadata.generation` above `status.observedGeneration`), so
+    /// whether the hosts pod is outdated is not known: a release applied to
+    /// both DaemonSets may show the plugin's new revision before the
+    /// hosts'. A plugin pod outdated alone waits for the next state.
+    pub hosts_pending: bool,
 }
 
 /// What holds the node on its release: a host, running or starting, or a
-/// child of the plugin (`agentfs init`, `agentfs evict`).
+/// child of the plugin that `admit` admitted (`agentfs init`). An `agentfs
+/// evict` is no holder: a pod delete cuts it as a plugin crash would, and
+/// the next plugin's list of PersistentVolumes runs it again.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Holder {
     /// A volume's host, by the volume's handle.
@@ -50,9 +59,12 @@ pub enum Holder {
 /// Where the node's switch stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchState {
-    /// No state from the API yet, or both pods match their DaemonSets.
+    /// No state from the API yet, both pods match their DaemonSets, or the
+    /// plugin pod is outdated while the hosts DaemonSet's newest template
+    /// is still pending.
     Current,
-    /// Only the plugin pod is outdated: it deletes itself at once.
+    /// Only the plugin pod is outdated, and the hosts DaemonSet's template
+    /// is taken: it deletes itself at once.
     PluginOutdated,
     /// The hosts pod is outdated and something holds the node: starts are
     /// admitted as usual, and the holders are logged.
@@ -182,7 +194,9 @@ impl NodeSwitch {
                     SwitchState::Switching
                 }
             }
-            _ if rollout.plugin.outdated && !self.failed => SwitchState::PluginOutdated,
+            _ if rollout.plugin.outdated && !rollout.hosts_pending && !self.failed => {
+                SwitchState::PluginOutdated
+            }
             _ => SwitchState::Current,
         }
     }
@@ -227,6 +241,16 @@ mod tests {
         SwitchEvent::Rollout(RolloutState {
             plugin: pod("plugin", plugin),
             hosts: hosts.map(|outdated| pod("hosts", outdated)),
+            hosts_pending: false,
+        })
+    }
+
+    /// As [`rollout`], the hosts DaemonSet's template pending.
+    fn pending(plugin: bool, hosts: bool) -> SwitchEvent {
+        SwitchEvent::Rollout(RolloutState {
+            plugin: pod("plugin", plugin),
+            hosts: Some(pod("hosts", hosts)),
+            hosts_pending: true,
         })
     }
 
@@ -348,5 +372,32 @@ mod tests {
         // No hosts pod at all: the plugin alone.
         let mut s = NodeSwitch::new(BTreeSet::new());
         assert_eq!(s.on(rollout(true, None)), plugin);
+    }
+
+    /// A release applied to both DaemonSets, its plugin revision seen
+    /// before the hosts DaemonSet's controller took its template: the
+    /// plugin pod does not delete itself (the next plugin would meet a
+    /// keeper of the old release running hosts, and exit); once the hosts
+    /// pod shows outdated, the node switches as one.
+    ///
+    /// Mutation: `hosts_pending` ignored by `judge` → red.
+    #[test]
+    fn a_plugin_outdated_waits_for_the_hosts_template() {
+        let mut s = NodeSwitch::new(BTreeSet::from([host("a")]));
+        assert_eq!(s.on(pending(true, false)), None);
+        assert_eq!(s.state(), &SwitchState::Current);
+        assert_eq!(s.on(SwitchEvent::Released(host("a"))), None);
+        // The hosts pod now outdated, nothing holding: both deleted.
+        assert_eq!(s.on(rollout(true, Some(true))), Some(both()));
+        // Pending, then taken with the hosts pod current: the plugin alone.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        assert_eq!(s.on(pending(true, false)), None);
+        assert_eq!(
+            s.on(rollout(true, Some(false))),
+            Some(SwitchStep::DeletePlugin(pod("plugin", true)))
+        );
+        // A hosts pod known outdated switches whatever is pending.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        assert_eq!(s.on(pending(true, true)), Some(both()));
     }
 }

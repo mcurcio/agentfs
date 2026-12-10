@@ -268,3 +268,72 @@ async fn the_plugin_waits_for_its_keeper_and_learns_its_loss() {
             .is_err()
     );
 }
+
+/// A second node plugin on one node waits for the node lock before it
+/// reaches its keeper or binds its CSI socket, and serves once the lock is
+/// free: the real binary, the lock held by this test as a first plugin
+/// would hold it.
+///
+/// Mutation: `main.rs` without its `take_run_lock` (the plugin serves while
+/// the lock is held) → red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_plugin_waits_for_the_node_lock() {
+    let node = Node::new();
+    let first = within(
+        "the node lock",
+        agentfs_csi::hosts::take_run_lock(&node.layout.supervisor_lock()),
+    )
+    .await
+    .unwrap();
+    std::fs::create_dir_all(&node.layout.profiles).unwrap();
+    let socket = node.dir.path().join("csi.sock");
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
+        .arg(format!("--endpoint=unix://{}", socket.display()))
+        .arg("--node-id=node-1")
+        .arg("--profiles-dir")
+        .arg(&node.layout.profiles)
+        .arg("--base-path")
+        .arg(&node.layout.base)
+        .arg("--node-state")
+        .arg(&node.layout.node_state)
+        .arg("--agentfs-bin")
+        .arg(node.dir.path().join("agentfs"))
+        .env_remove("NODE_NAME")
+        .env_remove("CSI_ENDPOINT")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let stderr = plugin.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let mut until = async |needle: &str| {
+        while let Some(line) = lines.recv().await {
+            let found = line.contains(needle);
+            seen.push(line);
+            if found {
+                return true;
+            }
+        }
+        false
+    };
+    let waited = within("the plugin's wait", until("is held by another process")).await;
+    assert!(waited, "the plugin never waited for the node lock");
+    assert!(
+        !socket.exists(),
+        "the CSI socket was bound under a held lock"
+    );
+    drop(first);
+    let served = within("the plugin's start", until("serving on")).await;
+    let _ = plugin.kill();
+    let _ = plugin.wait();
+    assert!(served, "the plugin never served: {seen:#?}");
+}

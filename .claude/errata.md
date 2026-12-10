@@ -3629,3 +3629,22 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   take: a take's line commit names one parent, the previous line commit (`parents` in
   `agentfs-contracts/src/replication/line.rs`), which `read()` fetched just before. The host's arm stays as a guard;
   the lease's classification is tested at the lease.
+
+## 2026-12-10, hosts-pod milestone fix round: deviations recorded, none stopping
+
+- **`KeeperClientError::OtherRelease` gained `hosts: usize`** (crates/agentfs-csi/src/keeper_client.rs). The
+  design's keeper error names only `{keeper, plugin}` releases. The count is what lets a plugin facing a keeper of
+  another release with no hosts switch the node at once (`switch_at_once` in main.rs), as the idle-node switch
+  ("Q3. no", 2026-12-09) needs. Recorded here, not reverted.
+- **An idle node is "no host and no `agentfs init`", not "no plugin child".** The design says no plugin child;
+  `agentfs evict` children never go through `admit`. Kept so: an evict cut by the plugin pod's delete is the same
+  as one cut by a plugin crash, and the next plugin's PV list runs it again. The `Holder` doc comment now says so;
+  docs/csi.md already did.
+- **A malformed host line ends only its connection.** The v4 page kept v3's "a malformed line stops the host
+  (exit 2)". With EOF meaning "the supervisor left", a supervisor killed mid-line could stop its hosts and cut their
+  views, against the design's failure table ("Plugin dies mid-NodePublish: unaffected"). The host now ends that
+  connection and serves on; exit 2 is only "not run by a launcher".
+- **A plugin outdated alone waits for the hosts DaemonSet's template.** The design deletes a plugin pod outdated
+  alone at once. When a release is applied to both DaemonSets, the plugin's new ControllerRevision can be seen
+  before the hosts'; the plugin deleted itself and its successor exited on the old keeper running hosts, wedging the
+  node. The judge now waits while the hosts DaemonSet's `generation` is above its `observedGeneration`.

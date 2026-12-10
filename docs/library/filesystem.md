@@ -577,7 +577,7 @@ no daemon answering. Fronts take no lock. `init`, `mount`, `fork end`,
 |---|---|
 | 0 | Done |
 | 1 | Refused or failed. The message, on stderr after `error: `, says why and, where there is one, the next command |
-| 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
+| 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
 | 75 | The state area, or the cache lock, is busy, or a remote is being pushed (`push --lease`): try again |
 | 127 | `mount -- COMMAND`: the command could not start |
 | 130 | A second signal arrived during shutdown (`front`), or during a tree `mount`'s drain (the first signal stops the mount, or leaves a drain its command's exit began going on): the process exits at once |
@@ -816,8 +816,10 @@ another tree, label or access), `draining` and `stopped` (the actor stopped
 after a recording failure), `not_home` (`publish` or `unpublish` to a
 node-homed host) and `not_serving` (a remote-backed host's cache can no
 longer serve: leaving, fenced or removed). The message carries the real error. A malformed
-line, and a request whose id is already in flight, is the last one read: the
-host stops and exits 2.
+line, and a request whose id is already in flight, is the last one read on its
+connection: the host ends that connection and serves on, so a parent that dies
+mid-line (an unterminated last line) cuts no view. Requests of that connection
+already in flight are carried out and their replies dropped.
 
 **Opening a view.** `at` is an existing empty directory, or a stale agentfs
 mount of the view's own source, which the view stacks over
@@ -854,7 +856,7 @@ host: exit 3 while the node holds a cache, 0 when it holds none. Only
 `unpublish` releases the line.
 
 **Exit status.** 0 once the volume is released; 1 for a refusal at boot or a
-stopped actor; 2 without a control channel or after a malformed line; 3 when
+stopped actor; 2 without a control channel; 3 when
 stopped with views open (left stale, the volume not released, its processes
 ended); 75 while another process holds the volume, a killed host's git
 children among them until each has exited. At each status the host makes

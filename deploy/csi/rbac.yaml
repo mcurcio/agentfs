@@ -3,10 +3,12 @@
 # switch at an idle node (below): credentials are a Secret mounted into the
 # driver's own pods, never read through the API.
 #
-# The node plugin's account is used by one container only, csi-provisioner
+# The node plugin's account is used by csi-provisioner
 # (`--node-deployment`), which provisions and deletes the volumes of its
-# own node: the DaemonSet does not mount the token, and projects it into
-# that sidecar alone, never into agentfs-csi. RBAC cannot scope PVs by
+# own node, and by agentfs-csi: its eviction watch (PVs) and its switch at
+# an idle node (its node's two agentfs pods, below). The account mounts no
+# token by itself: node.yaml projects one into those two containers, and
+# none into the hosts pod. RBAC cannot scope PVs by
 # driver or node: provisioner-admission.yaml narrows these rights to this
 # driver's PVs on the token's own node and remote-backed volumes' PVs,
 # which every node's provisioner may create and delete.

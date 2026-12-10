@@ -9,11 +9,14 @@
 //! [`crate::hosts::KeptHost::exited`]. A control connection to a host is a
 //! connect to its socket.
 //!
-//! The keeper is a required dependency: when its connection ends, every host
-//! has ended with it, and [`KeeperClient::lost`] resolves. The plugin then
-//! exits, and its next start waits for the next keeper and opens every view
-//! again, stacked over the stale mounts (crash-only: one path for every
-//! recovery).
+//! The keeper is a required dependency: when its connection ends,
+//! [`KeeperClient::lost`] resolves and the plugin exits. The connection ends
+//! when the keeper ends, and every host with it; the next plugin waits for
+//! the next keeper and opens every view again, stacked over the stale mounts
+//! (crash-only: one path for every recovery). It also ends when the keeper
+//! refuses a line or could not tell every exit (`crate::keeper`), while its
+//! hosts run on: the next plugin reconnects to them, as after any plugin
+//! restart.
 
 use std::collections::HashMap;
 use std::future::Future;
