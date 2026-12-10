@@ -97,7 +97,9 @@ that point to it.
 built are under `target-architecture/`; the baseline pages are listed above. When
 a slice is built, its page is deleted and the behaviour is in the pages above.
 The plan from today's two engines to one is
-[One engine](target-architecture/future/one-engine.md).
+[One engine](target-architecture/future/one-engine.md). Keeping a pod's open
+files through a restart of the CSI node plugin is
+[Hosts pod](target-architecture/future/csi-hosts-pod.md).
 
 ## The project
 

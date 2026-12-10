@@ -52,8 +52,10 @@ pub struct ProcessSpec {
     pub control: bool,
 }
 
-/// How a child ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a child ended. On the wire in the host keeper's exit events
+/// (`crate::keeper_protocol::HostExited`): `{"code":0}`, `{"signal":9}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Exit {
     Code(i32),
     Signal(i32),
@@ -314,8 +316,10 @@ pub fn home_init_spec(
 }
 
 /// A remote-backed volume's host: what its start needs, from its claim
-/// record and the profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// record and the profile. On the wire in the host keeper's start request
+/// (`crate::hosts::HostSpec`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HomeHost {
     pub home: RemoteName,
     pub id: VolumeId,

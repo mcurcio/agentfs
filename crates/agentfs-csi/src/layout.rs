@@ -16,6 +16,9 @@
 //!   published/<handle>.json       the claim's published target
 //!   locks/<id>, caches/<id>/      a remote-backed volume's cache, its host's
 //!                                 `--cache` root (agentfs_engine::cache)
+//!   run/                          0700: the node lock, the host keeper's lock
+//!                                 and socket, the hosts' control sockets
+//!                                 (docs/target-architecture/future/csi-hosts-pod.md)
 //! <profiles>/<profile>.config|.exclude|.attributes
 //! ```
 
@@ -101,6 +104,37 @@ impl Layout {
     /// brought it.
     pub fn login(&self, handle: &str) -> PathBuf {
         self.logins_dir().join(handle)
+    }
+
+    /// `<node_state>/run`, mode 0700, root's: the node lock, the host
+    /// keeper's lock and socket, and the hosts' control sockets. Never
+    /// under a mount (docs/target-architecture/future/csi-hosts-pod.md).
+    pub fn run_dir(&self) -> PathBuf {
+        todo!("slice S1")
+    }
+
+    /// `<node_state>/run/hosts/<generation>.sock`: a host's control socket,
+    /// bound by its starter before the host is spawned.
+    #[allow(unused_variables, reason = "slice S1 writes the body")]
+    pub fn host_socket(&self, generation: crate::hosts::Generation) -> PathBuf {
+        todo!("slice S1")
+    }
+
+    /// `<node_state>/run/supervisor.lock`: the node lock. Only its holder
+    /// starts hosts or talks to them.
+    pub fn supervisor_lock(&self) -> PathBuf {
+        todo!("slice S2")
+    }
+
+    /// `<node_state>/run/keeper.lock`: one host keeper per node.
+    pub fn keeper_lock(&self) -> PathBuf {
+        todo!("slice S2")
+    }
+
+    /// `<node_state>/run/keeper.sock`: the host keeper's socket, renamed
+    /// into place only once it listens.
+    pub fn keeper_socket(&self) -> PathBuf {
+        todo!("slice S2")
     }
 
     /// The settings a volume on the chart's git server includes first,

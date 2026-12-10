@@ -121,6 +121,46 @@ impl Listener {
         Stopper::of(self.socket.as_fd(), &self.guard.stopped)
     }
 
+    /// The listener handed to one child process that takes it over as its
+    /// standard input (socket activation, as systemd's `Accept=no` and
+    /// inetd's `wait` hand a listening socket to the service they start):
+    /// consumed without a shutdown, so the child goes on listening once this
+    /// process's copy is closed, and a connect made before the child accepts
+    /// queues until it does. The caller passes the descriptor as the child's
+    /// standard input (`std::process::Stdio::from`) and drops it once the
+    /// child is spawned. Every stopper of this listener is disarmed with it.
+    ///
+    /// The interface is frozen by the hosts pod's interface commit
+    /// (docs/target-architecture/future/csi-hosts-pod.md); slice S1 writes the
+    /// body.
+    ///
+    /// # Errors
+    ///
+    /// Never today; the `Result` is the descriptor's duplication, should
+    /// the body need one.
+    pub fn hand_over(self) -> io::Result<OwnedFd> {
+        todo!("slice S1 of docs/target-architecture/future/csi-hosts-pod.md")
+    }
+
+    /// The listener a parent handed this process (see
+    /// [`Listener::hand_over`]), adopted from `fd`: a Unix stream socket that
+    /// listens (`SO_ACCEPTCONN`), held from now on as every [`Listener`] is,
+    /// shut down when stopped or dropped. The caller takes `fd` off its
+    /// standard input with a close-on-exec copy, so no child it starts
+    /// inherits the listener.
+    ///
+    /// The interface is frozen by the hosts pod's interface commit
+    /// (docs/target-architecture/future/csi-hosts-pod.md); slice S1 writes the
+    /// body.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when `fd` is no listening Unix stream socket.
+    pub fn from_inherited(fd: OwnedFd) -> io::Result<Self> {
+        let _ = fd;
+        todo!("slice S1 of docs/target-architecture/future/csi-hosts-pod.md")
+    }
+
     /// The listener for tokio, registered with the runtime this is called
     /// in. Its stoppers carry over.
     pub fn into_async(self) -> io::Result<AsyncListener> {
