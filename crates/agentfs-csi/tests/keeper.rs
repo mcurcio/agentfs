@@ -231,7 +231,7 @@ async fn a_keeper_of_another_release_is_refused() {
     .await
     .unwrap_err();
     assert!(
-        matches!(&refused, KeeperClientError::OtherRelease { keeper, plugin }
+        matches!(&refused, KeeperClientError::OtherRelease { keeper, plugin, hosts: 0 }
             if *keeper == Node::release().0 && *plugin == other.0),
         "{refused:?}"
     );

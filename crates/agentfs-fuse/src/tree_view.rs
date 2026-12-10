@@ -28,7 +28,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,6 +65,41 @@ pub enum HostEvent {
     /// The view's mount is gone (unmounted, by `close` or from outside) and
     /// its session joined: every file it had open is released.
     ViewEnded(ViewId),
+}
+
+/// Files open across every view of one host: counted at each OPEN that
+/// returns a handle and each RELEASE of one (a view that ends with handles
+/// left releases them). A moment the count falls to zero is a quiet one: no
+/// file of the host is open then, the measure of how often its node could
+/// switch to a new release (docs/telemetry.md).
+#[derive(Debug, Default)]
+pub struct OpenFiles {
+    open: AtomicI64,
+    quiet: AtomicU64,
+}
+
+impl OpenFiles {
+    /// A handle returned.
+    pub fn open(&self) {
+        self.open.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A handle released; a quiet moment counted when it was the last.
+    pub fn release(&self) {
+        if self.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.quiet.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Files open now.
+    pub fn now(&self) -> i64 {
+        self.open.load(Ordering::Acquire)
+    }
+
+    /// Times the open files fell to zero.
+    pub fn quiet(&self) -> u64 {
+        self.quiet.load(Ordering::Acquire)
+    }
 }
 
 /// Where each open view is mounted, and its kernel channel.
@@ -111,6 +146,8 @@ pub struct ViewHost {
     metrics: Option<JoinHandle<io::Result<()>>>,
     /// Each view's thread: it joins the view's session, then `ViewEnded`.
     joins: Vec<JoinHandle<()>>,
+    /// Files open across every view.
+    files: Arc<OpenFiles>,
 }
 
 impl ViewHost {
@@ -189,7 +226,21 @@ impl ViewHost {
             stop,
             metrics,
             joins: Vec::new(),
+            files: Arc::default(),
         })
+    }
+
+    /// Counts the files open across every view it opens from now on in
+    /// `files`, shared with its owner's telemetry.
+    #[must_use]
+    pub fn with_open_files(mut self, files: Arc<OpenFiles>) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// The files open across every view.
+    pub fn open_files(&self) -> Arc<OpenFiles> {
+        Arc::clone(&self.files)
     }
 
     /// After every view ended: stops and joins the metrics worker and each
@@ -344,10 +395,7 @@ impl Views for ViewHost {
             saves: Arc::clone(&saves),
             members: Arc::clone(&members),
             session,
-            handles: Arc::new(Mutex::new(Handles {
-                next: 1,
-                entries: BTreeMap::new(),
-            })),
+            handles: Arc::new(Mutex::new(Handles::new(Arc::clone(&self.files)))),
             untracked: Arc::new(Untracked::new(area, give)),
             notifier: Arc::default(),
             #[cfg(test)]
@@ -528,6 +576,46 @@ type DurableHook = Box<dyn Fn() -> Result<()> + Send>;
 struct Handles {
     next: u64,
     entries: BTreeMap<u64, Open>,
+    /// The host's count of open files: every entry is one.
+    files: Arc<OpenFiles>,
+}
+
+impl Handles {
+    fn new(files: Arc<OpenFiles>) -> Self {
+        Self {
+            next: 1,
+            entries: BTreeMap::new(),
+            files,
+        }
+    }
+
+    /// Keeps `entry` under a new handle, counted open.
+    fn add(&mut self, entry: Open) -> u64 {
+        let fh = self.next;
+        self.next += 1;
+        if self.entries.insert(fh, entry).is_none() {
+            self.files.open();
+        }
+        fh
+    }
+
+    /// The entry of handle `fh`, taken out and counted released.
+    fn take(&mut self, fh: u64) -> Option<Open> {
+        let entry = self.entries.remove(&fh);
+        if entry.is_some() {
+            self.files.release();
+        }
+        entry
+    }
+}
+
+impl Drop for Handles {
+    /// A view's end releases what it still held.
+    fn drop(&mut self) {
+        for _ in 0..self.entries.len() {
+            self.files.release();
+        }
+    }
 }
 enum Open {
     /// A read-only open's snapshot: the saved file's map at open, read with
@@ -1008,18 +1096,11 @@ impl View {
     }
     /// Keeps an untracked open's descriptor: its handle.
     fn keep_untracked(&self, fd: OwnedFd, flags: i32) -> Result<u64> {
-        let mut handles = self.handles()?;
-        let fh = handles.next;
-        handles.next += 1;
-        handles.entries.insert(
-            fh,
-            Open::Untracked(AreaOpen {
-                fd: Arc::new(fd),
-                append: flags & libc::O_APPEND != 0,
-                moved: false,
-            }),
-        );
-        Ok(fh)
+        Ok(self.handles()?.add(Open::Untracked(AreaOpen {
+            fd: Arc::new(fd),
+            append: flags & libc::O_APPEND != 0,
+            moved: false,
+        })))
     }
     /// The tree path of a named file, link or directory (`""` the root).
     fn path(&self, v: &SessionGuard<'_>, ino: INodeNo) -> Result<String> {
@@ -1161,10 +1242,7 @@ impl View {
             (Open::Read(v.open_map(path).map_err(errno)?), object)
         };
         let (entry, object) = entry;
-        let mut handles = self.handles()?;
-        let fh = handles.next;
-        handles.next += 1;
-        handles.entries.insert(fh, entry);
+        let fh = self.handles()?.add(entry);
         Ok((fh, object))
     }
     /// A setattr's changes, in one order: the metadata (one `set_meta`),
@@ -1598,13 +1676,13 @@ impl View {
     fn finish(&self, fh: FileHandle) -> Result<()> {
         if self.untracked_fd(fh)?.is_some() {
             // Closing the descriptor is all an untracked release does.
-            self.handles()?.entries.remove(&fh.0);
+            self.handles()?.take(fh.0);
             return Ok(());
         }
         // The handles' lock, then the actor's, never both. The close is
         // begun here, under the lock, so this view's later requests find it
         // begun; its save is decided and landed on the view's save worker.
-        let entry = self.handles()?.entries.remove(&fh.0).ok_or(Errno::EBADF)?;
+        let entry = self.handles()?.take(fh.0).ok_or(Errno::EBADF)?;
         let Open::Write { handle, .. } = entry else {
             return Ok(());
         };
@@ -1859,19 +1937,12 @@ impl Filesystem for View {
                     }
                     let handle = v.anonymous_open(attrs).map_err(errno)?;
                     let object = v.open_object(handle).map_err(errno)?;
-                    let mut handles = view.handles()?;
-                    let fh = handles.next;
-                    handles.next += 1;
-                    handles.entries.insert(
-                        fh,
-                        Open::Write {
-                            handle,
-                            append: flags & libc::O_APPEND != 0,
-                            readable: flags & libc::O_ACCMODE == libc::O_RDWR,
-                            sync: sync_flags(flags),
-                        },
-                    );
-                    drop(handles);
+                    let fh = view.handles()?.add(Open::Write {
+                        handle,
+                        append: flags & libc::O_APPEND != 0,
+                        readable: flags & libc::O_ACCMODE == libc::O_RDWR,
+                        sync: sync_flags(flags),
+                    });
                     let ino = tracked_inode(object)?;
                     Ok((fh, view.attr(&v, ino, Some(FileHandle(fh)))?))
                 })()
@@ -2584,14 +2655,55 @@ mod tests {
             saves: Arc::new(SaveWorker::start(session.tree()).unwrap()),
             members: Arc::default(),
             session,
-            handles: Arc::new(Mutex::new(Handles {
-                next: 1,
-                entries: BTreeMap::new(),
-            })),
+            handles: Arc::new(Mutex::new(Handles::new(Arc::default()))),
             untracked: Arc::new(Untracked::new(area, false)),
             notifier: Arc::default(),
             in_durable: Arc::default(),
         }
+    }
+
+    /// Two views of one host count their files together: 2 open, then 0
+    /// once both are released, and that fall to zero is one quiet moment; a
+    /// view that ends with a file open releases it.
+    ///
+    /// Mutation: each view counted on its own (`Handles::new` ignoring the
+    /// host's count) → red.
+    #[test]
+    fn open_files_are_counted_across_the_views_of_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sessions = Sessions::new(new_actor(tmp.path()));
+        let files = Arc::new(OpenFiles::default());
+        let counted = |label: &str, sessions: &mut Sessions| {
+            let mut view = view(writing(sessions, label));
+            view.handles = Arc::new(Mutex::new(Handles::new(Arc::clone(&files))));
+            view
+        };
+        let (a, b) = (counted("a", &mut sessions), counted("b", &mut sessions));
+        let open = |view: &View, name: &str| {
+            let mut v = view.actor().unwrap();
+            let (fh, _) = view
+                .open_file(&mut v, name, libc::O_WRONLY | libc::O_CREAT, Some(ATTRS))
+                .unwrap();
+            fh
+        };
+        let (fa, fb) = (open(&a, "a.txt"), open(&b, "b.txt"));
+        assert_eq!((files.now(), files.quiet()), (2, 0));
+        a.finish(FileHandle(fa)).unwrap();
+        assert_eq!((files.now(), files.quiet()), (1, 0));
+        b.finish(FileHandle(fb)).unwrap();
+        assert_eq!((files.now(), files.quiet()), (0, 1), "one quiet moment");
+        let again = open(&a, "a.txt");
+        assert_eq!(files.now(), 1);
+        assert!(b.finish(FileHandle(again)).is_err(), "not b's handle");
+        assert_eq!(files.now(), 1);
+        a.saves.drain();
+        b.saves.drain();
+        drop((a, b));
+        assert_eq!(
+            (files.now(), files.quiet()),
+            (0, 2),
+            "a view's end releases"
+        );
     }
 
     fn host(sessions: &Sessions, state: &Path) -> ViewHost {

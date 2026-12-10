@@ -1,6 +1,7 @@
 # The driver's whole RBAC inventory (docs/csi.md
-# "Security"). No rule grants pods or snapshots, and secrets only for the
-# chart's git server (below, and server.yaml). The node plugin's account is
+# "Security"). No rule grants snapshots, pods only for the switch at an
+# idle node (below), and secrets only for the chart's git server (below,
+# and server.yaml). The node plugin's account is
 # used by csi-provisioner (`--node-deployment`), and by agentfs-csi only
 # when it reaches the chart's git server; the attacher's account
 # (below) is used by csi-attacher alone. RBAC cannot scope PVs by
@@ -155,6 +156,43 @@ subjects:
 roleRef:
   kind: Role
   name: agentfs-csi-attacher
+  apiGroup: rbac.authorization.k8s.io
+---
+# The switch at an idle node (docs/csi.md): agentfs-csi watches its node's
+# two agentfs pods and their DaemonSets' revisions, and deletes the hosts
+# pod, then its own pod, once a new release is applied and nothing on the
+# node is in use. RBAC cannot scope a delete to a node:
+# node-switch-admission.yaml admits only a delete of this driver's two pods
+# on the token's own node.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-node-switch
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [daemonsets, controllerrevisions]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-node-switch
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: agentfs-csi-node-switch
   apiGroup: rbac.authorization.k8s.io
 {{- if include "agentfs-csi.homeServerUrl" . }}
 ---

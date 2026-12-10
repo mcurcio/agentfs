@@ -54,7 +54,13 @@ pub enum KeeperClientError {
          plugin and the hosts pod run one release; delete the node's hosts pod (it cuts the \
          node's open files), or bring the node plugin back to the hosts pod's release"
     )]
-    OtherRelease { keeper: String, plugin: String },
+    OtherRelease {
+        keeper: String,
+        plugin: String,
+        /// How many hosts that keeper runs: with none, nothing on the node
+        /// is in use, and the node switches at once.
+        hosts: usize,
+    },
     /// The keeper wrote something that is no hello of any release.
     #[error("the host keeper wrote no hello: {0}")]
     Malformed(String),
@@ -180,6 +186,7 @@ impl KeeperClient {
             return Err(KeeperClientError::OtherRelease {
                 keeper: hello.release.0,
                 plugin: release.0.clone(),
+                hosts: hello.hosts.len(),
             });
         }
         let shared = Arc::new(Mutex::new(Shared {

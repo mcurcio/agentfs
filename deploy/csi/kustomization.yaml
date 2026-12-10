@@ -18,6 +18,9 @@ resources:
   # parameters, the node plugin's Secret creates, the server's setup's
   # writes (docs/csi.md "Security").
   - home-admission.yaml
+  # The switch at an idle node: the node plugin's account deletes only its
+  # own node's two agentfs pods (docs/csi.md "Security").
+  - node-switch-admission.yaml
   - credentials.yaml
   - node.yaml
   # The hosts pod: the host keeper, which starts and keeps every volume's

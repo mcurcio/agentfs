@@ -1,6 +1,7 @@
 # The driver's whole RBAC inventory (docs/csi.md
-# "Security"). No rule grants secrets, pods or snapshots: credentials are
-# a Secret mounted into the driver's own pods, never read through the API.
+# "Security"). No rule grants secrets or snapshots, and pods only for the
+# switch at an idle node (below): credentials are a Secret mounted into the
+# driver's own pods, never read through the API.
 #
 # The node plugin's account is used by one container only, csi-provisioner
 # (`--node-deployment`), which provisions and deletes the volumes of its
@@ -146,4 +147,37 @@ subjects:
 roleRef:
   kind: Role
   name: agentfs-csi-attacher
+  apiGroup: rbac.authorization.k8s.io
+---
+# The switch at an idle node (docs/csi.md): agentfs-csi watches its node's
+# two agentfs pods and their DaemonSets' revisions, and deletes the hosts
+# pod, then its own pod, once a new release is applied and nothing on the
+# node is in use. RBAC cannot scope a delete to a node:
+# node-switch-admission.yaml admits only a delete of this driver's two pods
+# on the token's own node.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-node-switch
+  namespace: agentfs-csi
+rules:
+  - apiGroups: [apps]
+    resources: [daemonsets, controllerrevisions]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-node-switch
+  namespace: agentfs-csi
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: agentfs-csi
+roleRef:
+  kind: Role
+  name: agentfs-csi-node-switch
   apiGroup: rbac.authorization.k8s.io

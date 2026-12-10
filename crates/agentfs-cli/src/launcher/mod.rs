@@ -34,6 +34,7 @@ pub use self::verify::{VerifyArgs, verify};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentfs_contracts::TreeId;
@@ -53,6 +54,7 @@ use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::state_area::TreeStateArea;
 use agentfs_engine::telemetry;
 use agentfs_engine::tree_actor::{self, Upkeep};
+use agentfs_fuse::tree_view::OpenFiles;
 use agentfs_service::{Domains, Launcher, ServiceError};
 use anyhow::{Context, Result, bail};
 use opentelemetry::metrics::Meter;
@@ -137,6 +139,42 @@ fn observe_home(meter: &Meter, watch: agentfs_service::HomeWatch) -> HomeGauge {
     telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&read));
     read
 }
+
+/// The host's open files, registered on `meter` and read from `files` at
+/// each collection while the returned handle lives (docs/telemetry.md):
+/// `agentfs.host.open_files` (gauge, unit `{file}`), the files open now
+/// across every view of the host, and `agentfs.host.quiet` (counter, unit
+/// `{moment}`), the times that number fell to zero, the moments the host's
+/// node could have switched to a new release.
+fn observe_open_files(meter: &Meter, files: Arc<OpenFiles>) -> OpenFilesGauge {
+    let read: OpenFilesGauge = Arc::new(move || (files.now(), files.quiet()));
+    let (now, quiet) = (Arc::downgrade(&read), Arc::downgrade(&read));
+    meter
+        .i64_observable_gauge("agentfs.host.open_files")
+        .with_unit("{file}")
+        .with_description("Files open now across every view of the host")
+        .with_callback(move |observer| {
+            if let Some(read) = now.upgrade() {
+                observer.observe(read().0, &[]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("agentfs.host.quiet")
+        .with_unit("{moment}")
+        .with_description("Times the host's open files fell to zero")
+        .with_callback(move |observer| {
+            if let Some(read) = quiet.upgrade() {
+                observer.observe(read().1, &[]);
+            }
+        })
+        .build();
+    read
+}
+
+/// What keeps the host's open files read: its count now, and its quiet
+/// moments.
+type OpenFilesGauge = Arc<dyn Fn() -> (i64, u64) + Send + Sync>;
 
 /// What keeps the gauges of [`observe_volume`] read.
 struct VolumeGauges {

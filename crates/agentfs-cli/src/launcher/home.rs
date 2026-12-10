@@ -144,6 +144,7 @@ pub(super) fn host(
     });
     let home = HomeServing::new(host, by, boot.settings, state, observe);
     let mut serving = Serving::home(home, sender.clone(), triggers);
+    let _files = super::observe_open_files(otel.meter(), serving.open_files());
     let mut driver = HostDriver::new(true, identity.name.clone(), id);
     serve_connections(control, sender)?;
     let served = serving

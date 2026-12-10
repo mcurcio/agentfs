@@ -30,7 +30,7 @@ use agentfs_contracts::views::{MountOptions, MountPoint, ViewError, ViewId, View
 use agentfs_contracts::volume::VolumeError;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
-use agentfs_fuse::tree_view::{HostEvent, ViewHost};
+use agentfs_fuse::tree_view::{HostEvent, OpenFiles, ViewHost};
 use agentfs_service::{
     CredentialUnderView, Domains, HomeEvent, HomeHost, HomeTurn, HostWork, Launcher, ServiceError,
     TakeEvent, Unstaged,
@@ -251,6 +251,8 @@ pub(super) struct Serving<T> {
     metrics_output: Option<PathBuf>,
     /// A remote-backed host's failure, which ends the loop.
     failed: Option<anyhow::Error>,
+    /// Files open across every view of every view host it starts.
+    files: Arc<OpenFiles>,
 }
 
 impl<T: Send + 'static> Serving<T> {
@@ -309,7 +311,13 @@ impl<T: Send + 'static> Serving<T> {
             state: state.to_path_buf(),
             metrics_output: None,
             failed: None,
+            files: Arc::default(),
         }
+    }
+
+    /// Files open across every view it serves, for the host's telemetry.
+    pub(super) fn open_files(&self) -> Arc<OpenFiles> {
+        Arc::clone(&self.files)
     }
 
     /// The view host started on the staged domains, and the take worker
@@ -325,6 +333,7 @@ impl<T: Send + 'static> Serving<T> {
         let state = self.state.clone();
         let metrics = self.metrics_output.clone();
         let took = self.sender.clone();
+        let files = Arc::clone(&self.files);
         let domains = self.domains();
         let host = ViewHost::new(
             domains.sessions().clone(),
@@ -332,7 +341,8 @@ impl<T: Send + 'static> Serving<T> {
             metrics.as_deref(),
             notify,
         )
-        .context("serving tree views")?;
+        .context("serving tree views")?
+        .with_open_files(files);
         let drop_pages = host.page_dropper();
         domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| match event {
             TakeEvent::Changed(changed) => drop_pages(changed),

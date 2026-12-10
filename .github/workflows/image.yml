@@ -197,6 +197,51 @@ jobs:
           kind delete cluster --name agentfs-restart || true
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
 
+  # The switch at an idle node (ci/e2e-csi-upgrade.sh): a new release
+  # applied while a writer holds a file open leaves both of the node's
+  # agentfs pods on the old release; once the writer's pod ends, the node
+  # deletes its hosts pod, then its plugin pod, and the new writer is served
+  # by the new release. The admission policy refuses the plugin's token a
+  # delete of another node's hosts pod.
+  e2e-csi-upgrade:
+    name: e2e (CSI node switches to a new release once idle)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/docker-hub-mirror
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentfs-image
+          path: ${{ runner.temp }}
+      - name: FUSE, nginx and fcgiwrap
+        run: |
+          sudo modprobe fuse
+          ls -l /dev/fuse
+          ci/apt-install.sh nginx fcgiwrap
+      - name: install kind and kubectl
+        uses: ./.github/actions/kind
+      - name: create the cluster
+        run: |
+          ci/kind-cluster.sh agentfs-upgrade ci/kind/cluster.yaml 120s
+          kind load image-archive "$RUNNER_TEMP/agentfs-image.tar" --name agentfs-upgrade
+          docker load -i "$RUNNER_TEMP/agentfs-image.tar"
+          kubectl get nodes -o wide
+      - name: start git server
+        run: |
+          GIT_SERVER_EXTRA_LISTEN=$(ci/e2e-csi-upgrade.sh gateway) \
+            ci/git-http-server.sh start "$RUNNER_TEMP/git-server" >>"$GITHUB_ENV"
+      - run: ci/e2e-csi-upgrade.sh
+      - name: diagnose
+        if: failure()
+        run: ci/e2e-csi-upgrade.sh diagnose
+      - name: clean up
+        if: always()
+        run: |
+          kind delete cluster --name agentfs-upgrade || true
+          ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
+
   # The tree views' tracer (ci/e2e-trees-tracer.sh): `init` and `mount` in
   # the built image, a uid 10000 workload in another container, and the
   # release figures of its step 4, with the state area on a fresh loop

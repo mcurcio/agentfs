@@ -259,6 +259,7 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     };
     let _gauges = super::observe_volume(otel.meter(), &staged.domains, staged.patches)?;
     let (mut serving, sender) = Serving::start(staged, state, None)?;
+    let _files = super::observe_open_files(otel.meter(), serving.open_files());
     let mut driver = HostDriver::new(false, volume.name.clone(), volume.id);
     serve_connections(control, sender)?;
     serving.run(&mut driver)?;

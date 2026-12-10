@@ -74,6 +74,15 @@
 //!   at once, whatever its home: a home that is down holds no view, and
 //!   only a cache being laid out holds them until it serves.
 //!
+//! - **The switch at an idle node** (`crate::node_switch`): every start of
+//!   a host or of a plugin child (`agentfs init`) is admitted by the node's
+//!   one judge of its release, which counts what holds the node until the
+//!   host's exit or the child's is seen. Once the hosts pod is outdated and
+//!   nothing holds the node, no start is admitted (`UNAVAILABLE`, the
+//!   kubelet asks again) and the judge names the deletes of both of the
+//!   node's agentfs pods, which the plugin's caller carries out
+//!   ([`Supervisor::switch_steps`]).
+//!
 //! Locks, each named for what it orders:
 //!
 //! - **A claim's lock** is held by its publish or unpublish, from the
@@ -115,7 +124,7 @@ use agentfs_contracts::volume::VolumeId;
 use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::{OperatorSettings, RuleFiles, install_rules};
 use agentfs_engine::state_area::TreeStateArea;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch};
 
 use crate::error::Error;
 use crate::host_client::{HostClient, HostGone, PhaseReply, StartError};
@@ -123,6 +132,7 @@ use crate::hosts::{Generation, HostSpec, Hosts, HostsError, KeptHost};
 use crate::launcher::{self, Exit, HomeHost, Launcher, PluginIdentity, RecentLog, Spawned};
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
+use crate::node_switch::{Holder, NodeSwitch, SwitchEvent, SwitchState, SwitchStep};
 use crate::params::VolumeParams;
 use crate::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
 use crate::server_admin::write_atomic;
@@ -324,6 +334,11 @@ pub struct Supervisor {
     starts: Locks,
     using: Mutex<Using>,
     shutting_down: AtomicBool,
+    /// The node's judge of its release: what holds the node, and whether
+    /// it switches.
+    switch: Mutex<NodeSwitch>,
+    /// Where the judge's steps go, once the caller asked for them.
+    steps: Mutex<Option<mpsc::UnboundedSender<SwitchStep>>>,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -446,6 +461,24 @@ fn lock_of(locks: &Locks, name: &str) -> Arc<AsyncMutex<()>> {
         .clone()
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The holders of a node, as a log line names them.
+fn describe_holders(holders: &BTreeSet<Holder>) -> String {
+    holders
+        .iter()
+        .map(|holder| match holder {
+            Holder::Host(volume) => format!("the host of volume {volume}"),
+            Holder::Child(label) => format!("`agentfs {label}`"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// What a start the port refused is to the CO.
 fn not_started(volume: &str, e: HostsError) -> NotStarted {
     match e {
@@ -487,7 +520,88 @@ impl Supervisor {
             starts: Mutex::new(HashMap::new()),
             using: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            switch: Mutex::new(NodeSwitch::new(BTreeSet::new())),
+            steps: Mutex::new(None),
         })
+    }
+
+    // ----- the switch at an idle node -------------------------------------
+
+    /// The steps the node's switch names from now on: the deletes of its
+    /// agentfs pods, for the caller to carry out, reporting a failure as
+    /// [`SwitchEvent::DeleteFailed`] ([`Supervisor::on_switch`]).
+    pub fn switch_steps(&self) -> mpsc::UnboundedReceiver<SwitchStep> {
+        let (sender, steps) = mpsc::unbounded_channel();
+        *lock(&self.steps) = Some(sender);
+        steps
+    }
+
+    /// Feeds the node's switch one event (a rollout state, a failed
+    /// delete), and sends the step it names.
+    pub fn on_switch(&self, event: SwitchEvent) {
+        let step = {
+            let mut switch = lock(&self.switch);
+            let before = switch.state().clone();
+            let step = switch.on(event);
+            let after = switch.state();
+            if *after != before {
+                match after {
+                    SwitchState::Current => {}
+                    SwitchState::PluginOutdated => eprintln!(
+                        "this node plugin's pod is older than its DaemonSet: it is deleted, and \
+                         the next plugin reconnects to the running hosts"
+                    ),
+                    SwitchState::Waiting { holders } => eprintln!(
+                        "the hosts pod is older than its DaemonSet: node {} switches to the new \
+                         release once nothing holds it; held by {}",
+                        self.cfg.node_id,
+                        describe_holders(holders)
+                    ),
+                    SwitchState::Switching => eprintln!(
+                        "nothing holds node {}: it switches to the new release, its hosts pod \
+                         deleted, then this plugin's pod; no start is admitted meanwhile",
+                        self.cfg.node_id
+                    ),
+                }
+            }
+            step
+        };
+        if let Some(step) = step {
+            match lock(&self.steps).as_ref() {
+                Some(steps) if steps.send(step.clone()).is_ok() => {}
+                _ => eprintln!("the node's switch named {step:?}, and nothing carries it out"),
+            }
+        }
+    }
+
+    /// Where the node's switch stands.
+    pub fn switch_state(&self) -> SwitchState {
+        lock(&self.switch).state().clone()
+    }
+
+    /// Admits a start that holds the node, under `using`: refused
+    /// (`UNAVAILABLE`) while the node switches.
+    fn admit(&self, holder: Holder) -> Result<(), Error> {
+        let _using = self.using();
+        lock(&self.switch)
+            .admit(holder, &self.cfg.node_id)
+            .map_err(|e| Error::Unavailable(e.to_string()))
+    }
+
+    /// The holder admitted no longer holds the node.
+    fn release_holder(&self, holder: Holder) {
+        self.on_switch(SwitchEvent::Released(holder));
+    }
+
+    /// The host admitted holds the node until its exit is seen.
+    fn hold_until_exit(self: &Arc<Self>, volume: &str, mut exited: watch::Receiver<Option<Exit>>) {
+        let this = Arc::clone(self);
+        let holder = Holder::Host(volume.to_owned());
+        tokio::spawn(async move {
+            // A sender dropped with no exit (the keeper gone) ends the hold too.
+            let _ = exited.wait_for(Option::is_some).await;
+            this.release_holder(holder);
+        });
     }
 
     pub fn config(&self) -> &NodeConfig {
@@ -646,15 +760,8 @@ impl Supervisor {
                 .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
         }
         let spec = launcher::init_spec(layout, handle, params, &self.cfg.plugin);
-        let Spawned {
-            mut exited,
-            recent_log,
-            ..
-        } = self
-            .launcher
-            .spawn(spec)
-            .map_err(|e| Error::io("starting agentfs init", e))?;
-        match wait_exit(&mut exited).await {
+        let (exit, recent_log) = self.run_child(spec).await?;
+        match exit {
             Exit::Code(0) => {}
             Exit::Code(75) => {
                 return Err(Error::Unavailable(format!(
@@ -749,16 +856,8 @@ impl Supervisor {
             &self.cfg.plugin,
             first.as_deref(),
         );
-        let spawned = self
-            .launcher
-            .spawn(spec)
-            .map_err(|e| Error::io("starting agentfs init", e));
-        let made = match spawned {
-            Ok(Spawned {
-                mut exited,
-                recent_log,
-                ..
-            }) => match wait_exit(&mut exited).await {
+        let made = match self.run_child(spec).await {
+            Ok((exit, recent_log)) => match exit {
                 Exit::Code(0) => home_made(&launcher::recent(&recent_log)).ok_or_else(|| {
                     eprintln!(
                         "agentfs init of volume {handle} on its home {home} named no volume \
@@ -786,6 +885,25 @@ impl Supervisor {
         };
         remove()?;
         made
+    }
+
+    /// Runs a plugin child (`agentfs init`) to its exit, admitted by the
+    /// node's switch and holding the node meanwhile: its exit and its last
+    /// lines.
+    async fn run_child(&self, spec: launcher::ProcessSpec) -> Result<(Exit, RecentLog), Error> {
+        let holder = Holder::Child(spec.label.clone());
+        self.admit(holder.clone())?;
+        let spawned = self.launcher.spawn(spec);
+        let ran = match spawned {
+            Ok(Spawned {
+                mut exited,
+                recent_log,
+                ..
+            }) => Ok((wait_exit(&mut exited).await, recent_log)),
+            Err(e) => Err(Error::io("starting agentfs init", e)),
+        };
+        self.release_holder(holder);
+        ran
     }
 
     /// The chart's git server this plugin reaches; `FAILED_PRECONDITION`
@@ -937,11 +1055,15 @@ impl Supervisor {
         backoff: Option<Duration>,
     ) -> Result<Started, NotStarted> {
         let (spec, name, remote) = self.host_spec_of(volume)?;
-        let kept = self
-            .port
-            .start(spec)
-            .await
-            .map_err(|e| not_started(volume, e))?;
+        self.admit(Holder::Host(volume.to_owned()))?;
+        let kept = match self.port.start(spec).await {
+            Ok(kept) => kept,
+            Err(e) => {
+                self.release_holder(Holder::Host(volume.to_owned()));
+                return Err(not_started(volume, e));
+            }
+        };
+        self.hold_until_exit(volume, kept.exited.clone());
         let KeptHost {
             mut exited,
             recent_log,
@@ -2043,6 +2165,13 @@ impl Supervisor {
     /// claim no record names forgotten, unreadable records and
     /// recording-format volumes named and left alone.
     pub async fn reconcile(self: &Arc<Self>, running: Vec<KeptHost>) -> ReconcileReport {
+        // The running hosts hold the node from before the first rollout
+        // state: the caller starts the switch's watch after the reconcile.
+        for kept in &running {
+            // Not admitted: it runs already, whatever the switch says.
+            self.on_switch(SwitchEvent::Held(Holder::Host(kept.volume.clone())));
+            self.hold_until_exit(&kept.volume, kept.exited.clone());
+        }
         let mut reconnected = 0;
         for kept in running {
             let volume = kept.volume.clone();

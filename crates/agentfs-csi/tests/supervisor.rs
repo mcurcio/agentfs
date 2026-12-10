@@ -30,6 +30,9 @@ use agentfs_csi::launcher::{
 };
 use agentfs_csi::layout::{Layout, target_key};
 use agentfs_csi::mounter::Mounter;
+use agentfs_csi::node_switch::{
+    Holder, NodePod, PodUid, RolloutState, SwitchEvent, SwitchState, SwitchStep,
+};
 use agentfs_csi::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor, ViewSpec};
 use agentfs_fuse::MountState;
@@ -2024,4 +2027,106 @@ async fn a_remote_backed_hosts_adoption_asks_no_publish() {
         asked,
         [format!("open {}", a.display()), "reconcile".to_owned()]
     );
+}
+
+/// The node's two pods: the plugin's current, the hosts pod `outdated`.
+fn hosts_outdated(outdated: bool) -> SwitchEvent {
+    let pod = |name: &str, outdated| NodePod {
+        name: name.into(),
+        uid: PodUid(format!("uid-{name}")),
+        outdated,
+    };
+    SwitchEvent::Rollout(RolloutState {
+        plugin: pod("plugin", false),
+        hosts: Some(pod("hosts", outdated)),
+    })
+}
+
+/// An outdated hosts pod with a host running: starts are admitted while
+/// the host runs; once the last view's unpublish stops it, the node
+/// switches (both deletes named, once), and a start after is refused
+/// `UNAVAILABLE` and starts no host; a failed delete admits it again.
+///
+/// Mutations: the host's hold released at its start rather than its exit;
+/// no admit before a host's start → red.
+#[tokio::test(start_paused = true)]
+async fn the_node_switches_once_its_last_host_ends() {
+    let n = Node::new();
+    n.volume("v");
+    n.volume("w");
+    let mut steps = n.sup.switch_steps();
+    let (a, b, c) = (n.target("a"), n.target("b"), n.target("c"));
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    n.sup.on_switch(hosts_outdated(true));
+    assert!(
+        matches!(n.sup.switch_state(), SwitchState::Waiting { holders }
+            if holders == BTreeSet::from([Holder::Host("v".into())])),
+        "{:?}",
+        n.sup.switch_state()
+    );
+    // Waiting admits: a second volume's host starts, and ends.
+    n.sup.publish(n.view("w", "w", &b)).await.unwrap();
+    n.sup.unpublish("w", &b).await.unwrap();
+    settle().await;
+    assert!(steps.try_recv().is_err(), "a host still runs");
+    n.sup.unpublish("v", &a).await.unwrap();
+    settle().await;
+    assert!(
+        matches!(
+            steps.try_recv(),
+            Ok(SwitchStep::DeleteBoth { hosts, plugin })
+                if hosts.name == "hosts" && plugin.name == "plugin"
+        ),
+        "{:?}",
+        n.sup.switch_state()
+    );
+    assert!(steps.try_recv().is_err(), "named once");
+    assert_eq!(n.sup.switch_state(), SwitchState::Switching);
+    let hosts = n.fake.hosts();
+    let refused = n.sup.publish(n.view("v", "v", &c)).await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Unavailable(m) if m.contains("node node-1 is switching")),
+        "{refused:?}"
+    );
+    assert_eq!(n.fake.hosts(), hosts, "no host started while switching");
+    assert!(!n.layout.published("v").exists());
+    let ensured = n
+        .sup
+        .ensure("pvc-1", &node_params("apps.data.pvc-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(ensured, Error::Unavailable(_)), "{ensured:?}");
+    // The delete failed: starts are admitted again.
+    n.sup.on_switch(SwitchEvent::DeleteFailed);
+    n.sup.publish(n.view("v", "v", &c)).await.unwrap();
+    assert_eq!(n.fake.hosts(), hosts + 1);
+}
+
+/// The hosts a restarted plugin reconnects to hold the node from its
+/// first rollout state: an outdated hosts pod waits for them.
+///
+/// Mutation: the running hosts not held at the reconcile → red.
+#[tokio::test(start_paused = true)]
+async fn a_reconnected_host_holds_the_node() {
+    let n = Node::new();
+    n.volume("v");
+    let a = n.target("a");
+    n.sup.publish(n.view("a", "v", &a)).await.unwrap();
+    n.sup.shutdown().await;
+    let restarted = n.restart();
+    let mut steps = restarted.switch_steps();
+    restarted.reconcile(n.fake.running()).await;
+    restarted.on_switch(hosts_outdated(true));
+    assert!(
+        matches!(restarted.switch_state(), SwitchState::Waiting { .. }),
+        "{:?}",
+        restarted.switch_state()
+    );
+    assert!(steps.try_recv().is_err());
+    restarted.unpublish("a", &a).await.unwrap();
+    settle().await;
+    assert!(matches!(
+        steps.try_recv(),
+        Ok(SwitchStep::DeleteBoth { .. })
+    ));
 }

@@ -32,12 +32,14 @@ use agentfs_csi::controller::ControllerService;
 use agentfs_csi::hosts::take_run_lock;
 use agentfs_csi::identity::IdentityService;
 use agentfs_csi::keeper::KeeperConfig;
-use agentfs_csi::keeper_client::KeeperClient;
+use agentfs_csi::keeper_client::{KeeperClient, KeeperClientError};
 use agentfs_csi::keeper_protocol::Release;
 use agentfs_csi::launcher::{AgentfsLauncher, PluginIdentity};
 use agentfs_csi::layout::{Layout, validate_node};
 use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
+use agentfs_csi::node_switch::{NodeSwitch, SwitchEvent, SwitchState, SwitchStep};
+use agentfs_csi::rollout::NodeRollout;
 use agentfs_csi::server;
 use agentfs_csi::server_admin::{Admin, ServerRoot};
 use agentfs_csi::server_home::ServerConfig;
@@ -337,9 +339,14 @@ async fn run(cli: Cli) -> Result<(), String> {
         .await
         .map_err(|e| format!("taking the node lock {}: {e}", lock.display()))?;
     let release = Release::of_this_binary().map_err(|e| format!("reading this binary: {e}"))?;
-    let (keeper, running) = KeeperClient::connect(&layout, &release)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (keeper, running) = match KeeperClient::connect(&layout, &release).await {
+        Ok(connected) => connected,
+        Err(e @ KeeperClientError::OtherRelease { hosts: 0, .. }) => {
+            // Nothing on the node is in use: it switches at once.
+            return switch_at_once(&cli, &node_id, e, signalled).await;
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     eprintln!(
         "connected to the host keeper: {} host(s) running",
         running.len()
@@ -363,6 +370,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         report.unreadable.len()
     );
     watch_evictions(&layout, &node_id, &cli.agentfs_bin);
+    let abandoned = Arc::new(tokio::sync::Notify::new());
+    watch_rollout(&cli, &node_id, &supervisor, &abandoned);
     eprintln!(
         "agentfs-csi {} serving on {} for node {node_id} (base path {})",
         env!("CARGO_PKG_VERSION"),
@@ -373,17 +382,28 @@ async fn run(cli: Cli) -> Result<(), String> {
     let lost = keeper.lost();
     let stop = {
         let gone = gone.clone();
+        let supervisor = supervisor.clone();
         async move {
+            tokio::pin!(signalled);
             tokio::select! {
-                () = signalled => {}
-                () = lost => {
-                    eprintln!(
-                        "the host keeper is gone: every host with it; exiting to open the views \
-                         again"
-                    );
-                    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                () = &mut signalled => return,
+                () = lost => {}
+            }
+            if supervisor.switch_state() == SwitchState::Switching {
+                // The switch deleted the hosts pod: this pod's delete follows.
+                eprintln!(
+                    "the host keeper is gone with the hosts pod the node's switch deleted; this \
+                     plugin's pod is deleted next"
+                );
+                tokio::select! {
+                    () = &mut signalled => return,
+                    () = abandoned.notified() => {}
                 }
             }
+            eprintln!(
+                "the host keeper is gone: every host with it; exiting to open the views again"
+            );
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     };
     let result = match server::bind(&socket) {
@@ -439,12 +459,17 @@ async fn keeper(cli: &Cli) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// The first delay before an API watch starts again after a failure.
+const BACKOFF_FIRST: Duration = Duration::from_secs(5);
+/// The longest delay, once a watch keeps failing.
+const BACKOFF_MOST: Duration = Duration::from_secs(300);
+
 /// The eviction watch (`agentfs_csi::evict`), on its own task: started
 /// again after a failure on a backoff that doubles to five minutes, as
 /// only a failing API server backs off. Outside a pod it is not run.
 fn watch_evictions(layout: &Layout, node: &str, agentfs: &std::path::Path) {
-    const FIRST: Duration = Duration::from_secs(5);
-    const MOST: Duration = Duration::from_secs(300);
+    const FIRST: Duration = BACKOFF_FIRST;
+    const MOST: Duration = BACKOFF_MOST;
     let kube = match agentfs_csi::kube::Kube::in_cluster() {
         Ok(kube) => kube,
         Err(e) => {
@@ -473,6 +498,174 @@ fn watch_evictions(layout: &Layout, node: &str, agentfs: &std::path::Path) {
             }
         }
     });
+}
+
+/// This node's rollout, as the plugin pod `cli.pod` sees it; none outside a
+/// pod.
+fn node_rollout(cli: &Cli, node: &str) -> Result<NodeRollout, String> {
+    if cli.pod.is_empty() || cli.namespace.is_empty() {
+        return Err("AGENTFS_CSI_POD and AGENTFS_CSI_NAMESPACE are not set".into());
+    }
+    let kube = agentfs_csi::kube::Kube::in_cluster().map_err(|e| e.to_string())?;
+    Ok(NodeRollout::new(
+        kube,
+        cli.namespace.clone(),
+        node.to_owned(),
+        cli.pod.clone(),
+    ))
+}
+
+/// The rollout watch (`agentfs_csi::rollout`) feeding the node's switch,
+/// on its own task, started again after a failure on the eviction watch's
+/// backoff; and the switch's steps carried out on another: a delete that
+/// fails is reported back, and a failed delete of this plugin's pod after
+/// its hosts pod's wakes `abandoned` (the keeper is gone: the plugin
+/// exits). Outside a pod neither runs.
+fn watch_rollout(
+    cli: &Cli,
+    node: &str,
+    supervisor: &Arc<Supervisor>,
+    abandoned: &Arc<tokio::sync::Notify>,
+) {
+    let rollout = match node_rollout(cli, node) {
+        Ok(rollout) => rollout,
+        Err(e) => {
+            eprintln!("this node does not switch to a new release by itself: {e}");
+            return;
+        }
+    };
+    let (states, mut received) = tokio::sync::mpsc::channel(8);
+    {
+        let rollout = rollout.clone();
+        tokio::spawn(async move {
+            let mut delay = BACKOFF_FIRST;
+            loop {
+                let started = std::time::Instant::now();
+                match rollout.watch(states.clone()).await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        if started.elapsed() > BACKOFF_MOST {
+                            delay = BACKOFF_FIRST;
+                        }
+                        eprintln!(
+                            "the watch of this node's agentfs pods stopped: {e}; it starts again \
+                             in {delay:?}"
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(BACKOFF_MOST);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let supervisor = supervisor.clone();
+        tokio::spawn(async move {
+            while let Some(state) = received.recv().await {
+                supervisor.on_switch(SwitchEvent::Rollout(state));
+            }
+        });
+    }
+    let mut steps = supervisor.switch_steps();
+    let (supervisor, abandoned) = (supervisor.clone(), abandoned.clone());
+    tokio::spawn(async move {
+        while let Some(step) = steps.recv().await {
+            match carry_out(&rollout, &step).await {
+                Carried::Done => {}
+                Carried::Failed => supervisor.on_switch(SwitchEvent::DeleteFailed),
+                Carried::HostsOnly => {
+                    supervisor.on_switch(SwitchEvent::DeleteFailed);
+                    abandoned.notify_one();
+                }
+            }
+        }
+    });
+}
+
+/// How far a step of the switch went.
+enum Carried {
+    Done,
+    /// Nothing was deleted.
+    Failed,
+    /// The hosts pod was deleted, this plugin's pod not.
+    HostsOnly,
+}
+
+/// Carries out one step of the node's switch, logging each delete.
+async fn carry_out(rollout: &NodeRollout, step: &SwitchStep) -> Carried {
+    let delete = |pod: &agentfs_csi::node_switch::NodePod, what: &'static str| {
+        let (rollout, pod) = (rollout.clone(), pod.clone());
+        async move {
+            eprintln!("deleting {what} {} for the node's switch", pod.name);
+            match rollout.delete(&pod).await {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("{what} {} was not deleted: {e}", pod.name);
+                    false
+                }
+            }
+        }
+    };
+    match step {
+        SwitchStep::DeletePlugin(plugin) => {
+            if delete(plugin, "this plugin's pod").await {
+                Carried::Done
+            } else {
+                Carried::Failed
+            }
+        }
+        SwitchStep::DeleteBoth { hosts, plugin } => {
+            if !delete(hosts, "the hosts pod").await {
+                Carried::Failed
+            } else if delete(plugin, "this plugin's pod").await {
+                Carried::Done
+            } else {
+                Carried::HostsOnly
+            }
+        }
+    }
+}
+
+/// A keeper of another release with no host: nothing on the node is in
+/// use, so the node switches at once, by the first rollout state: the
+/// outdated pods deleted, then this plugin waits for its own pod's delete.
+/// When neither pod is outdated, `refused` stands.
+async fn switch_at_once(
+    cli: &Cli,
+    node: &str,
+    refused: KeeperClientError,
+    signalled: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    let rollout = match node_rollout(cli, node) {
+        Ok(rollout) => rollout,
+        Err(e) => return Err(format!("{refused}; it does not switch by itself: {e}")),
+    };
+    let (states, mut received) = tokio::sync::mpsc::channel(1);
+    let watch = {
+        let rollout = rollout.clone();
+        tokio::spawn(async move { rollout.watch(states).await })
+    };
+    let first = received.recv().await;
+    drop(received);
+    let Some(state) = first else {
+        let why = match watch.await {
+            Ok(Err(e)) => e.to_string(),
+            _ => "the watch ended".to_owned(),
+        };
+        return Err(format!("{refused}; its pods were not read: {why}"));
+    };
+    let step = NodeSwitch::new(std::collections::BTreeSet::new()).on(SwitchEvent::Rollout(state));
+    let Some(step) = step else {
+        return Err(refused.to_string());
+    };
+    eprintln!("{refused}; it runs no host, so the node switches at once");
+    match carry_out(&rollout, &step).await {
+        Carried::Done => {
+            signalled.await;
+            Ok(())
+        }
+        Carried::Failed | Carried::HostsOnly => Err("the node's switch failed".into()),
+    }
 }
 
 /// `agentfs-csi server-setup`.

@@ -322,7 +322,9 @@ docker tag agentfs:ci agentfs:ci-b
 kind load docker-image agentfs:ci-b --name "$KIND_CLUSTER"
 kd set image daemonset/agentfs-csi-node agentfs-csi=agentfs:ci-b
 OLD=$PLUGIN
-kd delete pod "$OLD" --wait --timeout=120s
+# The plugin's pod, now older than its DaemonSet, may delete itself first
+# (the switch at an idle node, its plugin outdated alone).
+kd delete pod "$OLD" --ignore-not-found --wait --timeout=120s
 new_plugin "$OLD"
 assert_eq agentfs:ci-b "$(kd get pod "$PLUGIN" -o jsonpath='{.spec.containers[?(@.name=="agentfs-csi")].image}')" \
   "the new plugin runs agentfs:ci-b"
@@ -332,7 +334,7 @@ step "(4) no plugin on the node while a second pod starts"
 kd patch daemonset agentfs-csi-node --type merge \
   -p '{"spec":{"template":{"spec":{"nodeSelector":{"agentfs.ci/no-node":"none"}}}}}'
 OLD=$PLUGIN
-kd delete pod "$OLD" --wait --timeout=120s
+kd delete pod "$OLD" --ignore-not-found --wait --timeout=120s
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Pod

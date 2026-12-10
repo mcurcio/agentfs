@@ -4,7 +4,9 @@
 //! created by CreateVolume on the chart's git server, which never reads
 //! one, the server's setup reading and publishing its own install's
 //! login and publishing its CA, and the node plugin's eviction watch
-//! listing and watching PersistentVolumes (`crate::evict`). REST over
+//! listing and watching PersistentVolumes (`crate::evict`), and the node's
+//! switch to a new release watching its two agentfs pods and their
+//! DaemonSets' revisions, and deleting those pods (`crate::rollout`). REST over
 //! HTTPS with the pod's projected token and
 //! the cluster's CA, both read at each call (a projected token rotates).
 //! Every other call is csi-provisioner's. A watch is one request the API
@@ -63,6 +65,15 @@ pub enum Made {
     Created,
     /// The object was there already: it is left as it is.
     AlreadyExists,
+}
+
+/// What a delete found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+    Deleted,
+    /// The object was gone already, or is another object of that name now
+    /// (its uid differs from the precondition's).
+    Gone,
 }
 
 /// The API server reached from inside the cluster.
@@ -222,8 +233,7 @@ impl Kube {
         from: &str,
     ) -> Result<impl tokio_stream::Stream<Item = Result<WatchEvent, KubeError>> + use<>, KubeError>
     {
-        let query =
-            format!("{path}?watch=true&resourceVersion={from}&timeoutSeconds={WATCH_SECONDS}");
+        let query = watch_path(path, from);
         let (status, bytes) = self.send("GET", &query, None).await?;
         let events = match status {
             200 => watch_events(&String::from_utf8_lossy(&bytes)),
@@ -234,6 +244,25 @@ impl Kube {
             }
         };
         Ok(tokio_stream::iter(events))
+    }
+
+    /// Deletes the object at `path` if its uid is still `uid`
+    /// (`preconditions.uid`): an object deleted and made again under its
+    /// name is never deleted by a stale request. 404 and 409 are
+    /// [`Deleted::Gone`].
+    ///
+    /// # Errors
+    ///
+    /// [`KubeError`].
+    pub async fn delete(&self, path: &str, uid: &str) -> Result<Deleted, KubeError> {
+        let (status, body) = self
+            .call("DELETE", path, Some(&delete_options(uid)))
+            .await?;
+        match status {
+            200 | 202 => Ok(Deleted::Deleted),
+            404 | 409 => Ok(Deleted::Gone),
+            _ => Err(Self::refused(&format!("DELETE {path}"), status, &body)),
+        }
     }
 
     /// The data of the install's own login Secret ([`INSTALL_SECRET`]) in
@@ -355,6 +384,22 @@ fn create_path(collection: &str, dry_run: bool) -> String {
     } else {
         collection.to_owned()
     }
+}
+
+/// The path of a watch of `path` (which may carry a query of its own) from
+/// the resource version `from`.
+fn watch_path(path: &str, from: &str) -> String {
+    let join = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{join}watch=true&resourceVersion={from}&timeoutSeconds={WATCH_SECONDS}")
+}
+
+/// A delete's body: only an object of uid `uid` is deleted.
+fn delete_options(uid: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "DeleteOptions",
+        "preconditions": {"uid": uid},
+    })
 }
 
 /// A list's items and resource version.
@@ -488,6 +533,32 @@ mod tests {
             Err(KubeError::Refused { status: 500, .. })
         ));
         assert_eq!(events.len(), 4);
+    }
+
+    /// A watch of a path with a query of its own keeps it; a delete names
+    /// its uid as its precondition.
+    ///
+    /// Mutation: always join with `?` → red.
+    #[test]
+    fn a_watch_keeps_its_query_and_a_delete_its_uid() {
+        assert_eq!(
+            watch_path("/api/v1/persistentvolumes", "7"),
+            format!(
+                "/api/v1/persistentvolumes?watch=true&resourceVersion=7&timeoutSeconds={WATCH_SECONDS}"
+            )
+        );
+        assert_eq!(
+            watch_path(
+                "/api/v1/namespaces/n/pods?fieldSelector=spec.nodeName%3Dk",
+                "7"
+            ),
+            format!(
+                "/api/v1/namespaces/n/pods?fieldSelector=spec.nodeName%3Dk&watch=true&\
+                 resourceVersion=7&timeoutSeconds={WATCH_SECONDS}"
+            )
+        );
+        assert_eq!(delete_options("u-1")["preconditions"]["uid"], "u-1");
+        assert_eq!(delete_options("u-1")["kind"], "DeleteOptions");
     }
 
     #[test]

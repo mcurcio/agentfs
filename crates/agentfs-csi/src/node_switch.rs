@@ -10,15 +10,7 @@
 //! the API watch (`crate::rollout`), a host started or ended, a delete that
 //! failed. Nothing here polls or waits on a timer.
 //!
-//! The interface is frozen by the hosts pod's interface commit; slice S4
-//! writes the bodies.
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "the hosts pod's interface commit froze the interface; slice S4 writes the bodies"
-)]
-
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A pod's `metadata.uid`: the precondition of its delete, so a pod already
 /// replaced is never deleted again.
@@ -108,19 +100,91 @@ pub struct Switching {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSwitch {
     state: SwitchState,
+    /// The last state of the node's pods; none before the first.
+    rollout: Option<RolloutState>,
+    /// What holds the node, each with how many times it was admitted and
+    /// not yet released: a host's start for a volume whose host runs, at a
+    /// plugin start, is a second hold of one holder.
+    holders: BTreeMap<Holder, usize>,
+    /// A delete failed: starts are admitted until the next rollout state
+    /// or release judges again.
+    failed: bool,
 }
 
 impl NodeSwitch {
     /// The judge at plugin start, before the first rollout state:
     /// `Current`, holding `holders` (the keeper's running hosts).
     pub fn new(holders: BTreeSet<Holder>) -> Self {
-        todo!("slice S4")
+        Self {
+            state: SwitchState::Current,
+            rollout: None,
+            holders: holders.into_iter().map(|h| (h, 1)).collect(),
+            failed: false,
+        }
     }
 
     /// Takes one event, and names the step it calls for, if any. A step is
     /// named once per entry into `PluginOutdated` or `Switching`.
+    /// `Switching` is left only by a failed delete: its pods are being
+    /// replaced.
     pub fn on(&mut self, event: SwitchEvent) -> Option<SwitchStep> {
-        todo!("slice S4")
+        match event {
+            SwitchEvent::Rollout(rollout) => {
+                self.rollout = Some(rollout);
+                self.failed = false;
+            }
+            SwitchEvent::Held(holder) => *self.holders.entry(holder).or_default() += 1,
+            SwitchEvent::Released(holder) => {
+                if let Some(n) = self.holders.get_mut(&holder) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.holders.remove(&holder);
+                    }
+                }
+                self.failed = false;
+            }
+            SwitchEvent::DeleteFailed => self.failed = true,
+        }
+        if self.state == SwitchState::Switching && !self.failed {
+            return None;
+        }
+        let next = self.judge();
+        let step = match (&self.state, &next, &self.rollout) {
+            (SwitchState::PluginOutdated, SwitchState::PluginOutdated, _)
+            | (SwitchState::Switching, SwitchState::Switching, _)
+            | (_, _, None) => None,
+            (_, SwitchState::PluginOutdated, Some(rollout)) => {
+                Some(SwitchStep::DeletePlugin(rollout.plugin.clone()))
+            }
+            (_, SwitchState::Switching, Some(rollout)) => {
+                rollout.hosts.clone().map(|hosts| SwitchStep::DeleteBoth {
+                    hosts,
+                    plugin: rollout.plugin.clone(),
+                })
+            }
+            _ => None,
+        };
+        self.state = next;
+        step
+    }
+
+    /// The state the pods and the holders call for.
+    fn judge(&self) -> SwitchState {
+        let Some(rollout) = &self.rollout else {
+            return SwitchState::Current;
+        };
+        let holders = || self.holders.keys().cloned().collect();
+        match &rollout.hosts {
+            Some(hosts) if hosts.outdated => {
+                if self.failed || !self.holders.is_empty() {
+                    SwitchState::Waiting { holders: holders() }
+                } else {
+                    SwitchState::Switching
+                }
+            }
+            _ if rollout.plugin.outdated && !self.failed => SwitchState::PluginOutdated,
+            _ => SwitchState::Current,
+        }
     }
 
     pub fn state(&self) -> &SwitchState {
@@ -135,6 +199,154 @@ impl NodeSwitch {
     ///
     /// [`Switching`], naming `node`.
     pub fn admit(&mut self, holder: Holder, node: &str) -> Result<(), Switching> {
-        todo!("slice S4")
+        if self.state == SwitchState::Switching {
+            return Err(Switching {
+                node: node.to_owned(),
+            });
+        }
+        // A hold never enters `PluginOutdated` or `Switching`: no step.
+        let step = self.on(SwitchEvent::Held(holder));
+        debug_assert!(step.is_none(), "a hold named a step: {step:?}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pod(name: &str, outdated: bool) -> NodePod {
+        NodePod {
+            name: name.to_owned(),
+            uid: PodUid(format!("uid-{name}")),
+            outdated,
+        }
+    }
+
+    fn rollout(plugin: bool, hosts: Option<bool>) -> SwitchEvent {
+        SwitchEvent::Rollout(RolloutState {
+            plugin: pod("plugin", plugin),
+            hosts: hosts.map(|outdated| pod("hosts", outdated)),
+        })
+    }
+
+    fn host(v: &str) -> Holder {
+        Holder::Host(v.to_owned())
+    }
+
+    fn both() -> SwitchStep {
+        SwitchStep::DeleteBoth {
+            hosts: pod("hosts", true),
+            plugin: pod("plugin", true),
+        }
+    }
+
+    /// Every order of a hosts pod outdated, a host started and the host
+    /// ended: the node switches only once nothing holds it, the step named
+    /// once, and a start is refused only while switching.
+    ///
+    /// Mutation: `Switching` entered while a host starts (the holders not
+    /// counted) → red.
+    #[test]
+    fn the_node_switches_only_once_nothing_holds_it() {
+        // A host runs, then the hosts pod is outdated: waiting.
+        let mut s = NodeSwitch::new(BTreeSet::from([host("a")]));
+        assert_eq!(s.state(), &SwitchState::Current);
+        assert_eq!(s.on(rollout(true, Some(true))), None);
+        assert_eq!(
+            s.state(),
+            &SwitchState::Waiting {
+                holders: BTreeSet::from([host("a")])
+            }
+        );
+        // A second host is admitted while waiting.
+        s.admit(host("b"), "n").unwrap();
+        assert_eq!(s.on(SwitchEvent::Released(host("a"))), None);
+        assert!(matches!(s.state(), SwitchState::Waiting { .. }));
+        // The last holder gone: the deletes, once.
+        assert_eq!(s.on(SwitchEvent::Released(host("b"))), Some(both()));
+        assert_eq!(s.state(), &SwitchState::Switching);
+        assert_eq!(s.admit(host("c"), "n"), Err(Switching { node: "n".into() }));
+        assert_eq!(s.on(rollout(true, None)), None, "still switching");
+        assert_eq!(s.on(rollout(true, Some(false))), None);
+        assert_eq!(s.state(), &SwitchState::Switching);
+
+        // Outdated first, then a start before the last release: the start
+        // holds the node.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        s.admit(host("a"), "n").unwrap();
+        assert_eq!(s.on(rollout(false, Some(true))), None);
+        s.admit(host("a"), "n").unwrap();
+        assert_eq!(s.on(SwitchEvent::Released(host("a"))), None, "held twice");
+        assert!(matches!(s.state(), SwitchState::Waiting { .. }));
+        let step = s.on(SwitchEvent::Released(host("a")));
+        assert_eq!(
+            step,
+            Some(SwitchStep::DeleteBoth {
+                hosts: pod("hosts", true),
+                plugin: pod("plugin", false),
+            })
+        );
+
+        // A child holds the node as a host does.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        s.admit(Holder::Child("init v".into()), "n").unwrap();
+        assert_eq!(s.on(rollout(false, Some(true))), None);
+        assert_eq!(
+            s.on(SwitchEvent::Released(Holder::Child("init v".into()))),
+            Some(SwitchStep::DeleteBoth {
+                hosts: pod("hosts", true),
+                plugin: pod("plugin", false),
+            })
+        );
+
+        // Nothing held when the state comes: at once.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        assert_eq!(s.on(rollout(true, Some(true))), Some(both()));
+        // Current pods: nothing.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        assert_eq!(s.on(rollout(false, Some(false))), None);
+        assert_eq!(s.on(rollout(false, None)), None);
+        assert_eq!(s.state(), &SwitchState::Current);
+        s.admit(host("a"), "n").unwrap();
+    }
+
+    /// A failed delete admits starts again, and the next event judges anew.
+    ///
+    /// Mutation: `DeleteFailed` ignored → red.
+    #[test]
+    fn a_failed_delete_admits_starts_again() {
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        assert_eq!(s.on(rollout(true, Some(true))), Some(both()));
+        assert_eq!(s.on(SwitchEvent::DeleteFailed), None);
+        assert!(matches!(s.state(), SwitchState::Waiting { .. }));
+        s.admit(host("a"), "n").unwrap();
+        assert_eq!(s.on(rollout(true, Some(true))), None, "a holder now");
+        assert_eq!(s.on(SwitchEvent::Released(host("a"))), Some(both()));
+        // A failed plugin delete: the next state names it again.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        let plugin = Some(SwitchStep::DeletePlugin(pod("plugin", true)));
+        assert_eq!(s.on(rollout(true, Some(false))), plugin);
+        assert_eq!(s.on(SwitchEvent::DeleteFailed), None);
+        assert_eq!(s.state(), &SwitchState::Current);
+        assert_eq!(s.on(rollout(true, Some(false))), plugin);
+    }
+
+    /// A plugin pod outdated alone deletes itself, never the hosts pod,
+    /// whatever holds the node, and names its step once.
+    ///
+    /// Mutation: `DeletePlugin` and `DeleteBoth` swapped → red.
+    #[test]
+    fn a_plugin_outdated_alone_deletes_only_itself() {
+        let mut s = NodeSwitch::new(BTreeSet::from([host("a")]));
+        let plugin = Some(SwitchStep::DeletePlugin(pod("plugin", true)));
+        assert_eq!(s.on(rollout(true, Some(false))), plugin);
+        assert_eq!(s.state(), &SwitchState::PluginOutdated);
+        assert_eq!(s.on(rollout(true, Some(false))), None, "named once");
+        assert_eq!(s.on(SwitchEvent::Released(host("a"))), None);
+        s.admit(host("b"), "n").unwrap();
+        // No hosts pod at all: the plugin alone.
+        let mut s = NodeSwitch::new(BTreeSet::new());
+        assert_eq!(s.on(rollout(true, None)), plugin);
     }
 }
