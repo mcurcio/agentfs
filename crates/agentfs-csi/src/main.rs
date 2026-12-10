@@ -38,7 +38,7 @@ use agentfs_csi::launcher::{AgentfsLauncher, PluginIdentity};
 use agentfs_csi::layout::{Layout, validate_node};
 use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
-use agentfs_csi::node_switch::{NodeSwitch, SwitchEvent, SwitchState, SwitchStep};
+use agentfs_csi::node_switch::{NodeSwitch, RolloutState, SwitchEvent, SwitchState, SwitchStep};
 use agentfs_csi::rollout::NodeRollout;
 use agentfs_csi::server;
 use agentfs_csi::server_admin::{Admin, ServerRoot};
@@ -345,6 +345,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             // Nothing on the node is in use: it switches at once.
             return switch_at_once(&cli, &node_id, e, signalled).await;
         }
+        Err(e @ KeeperClientError::OtherRelease { .. }) => {
+            return Err(refuse_other_release(&cli, &node_id, e).await);
+        }
         Err(e) => return Err(e.to_string()),
     };
     eprintln!(
@@ -636,27 +639,18 @@ async fn switch_at_once(
     refused: KeeperClientError,
     signalled: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
-    let rollout = match node_rollout(cli, node) {
-        Ok(rollout) => rollout,
+    let (rollout, state) = match first_rollout(cli, node).await {
+        Ok(read) => read,
         Err(e) => return Err(format!("{refused}; it does not switch by itself: {e}")),
     };
-    let (states, mut received) = tokio::sync::mpsc::channel(1);
-    let watch = {
-        let rollout = rollout.clone();
-        tokio::spawn(async move { rollout.watch(states).await })
-    };
-    let first = received.recv().await;
-    drop(received);
-    let Some(state) = first else {
-        let why = match watch.await {
-            Ok(Err(e)) => e.to_string(),
-            _ => "the watch ended".to_owned(),
-        };
-        return Err(format!("{refused}; its pods were not read: {why}"));
-    };
+    let current = both_current(&state);
     let step = NodeSwitch::new(std::collections::BTreeSet::new()).on(SwitchEvent::Rollout(state));
     let Some(step) = step else {
-        return Err(refused.to_string());
+        return Err(if current {
+            another_build(node, &refused)
+        } else {
+            refused.to_string()
+        });
     };
     eprintln!("{refused}; it runs no host, so the node switches at once");
     match carry_out(&rollout, &step).await {
@@ -666,6 +660,78 @@ async fn switch_at_once(
         }
         Carried::Failed | Carried::HostsOnly => Err("the node's switch failed".into()),
     }
+}
+
+/// The node's first rollout state, read once.
+async fn first_rollout(cli: &Cli, node: &str) -> Result<(NodeRollout, RolloutState), String> {
+    let rollout = node_rollout(cli, node)?;
+    let (states, mut received) = tokio::sync::mpsc::channel(1);
+    let watch = {
+        let rollout = rollout.clone();
+        tokio::spawn(async move { rollout.watch(states).await })
+    };
+    let first = received.recv().await;
+    drop(received);
+    match first {
+        Some(state) => Ok((rollout, state)),
+        None => Err(format!(
+            "its pods were not read: {}",
+            match watch.await {
+                Ok(Err(e)) => e.to_string(),
+                _ => "the watch ended".to_owned(),
+            }
+        )),
+    }
+}
+
+/// Whether both of the node's pods run their DaemonSets' current
+/// templates: no switch is due, so a keeper of another build was not
+/// started by another release's template.
+fn both_current(state: &RolloutState) -> bool {
+    !state.plugin.outdated
+        && !state.hosts_pending
+        && state.hosts.as_ref().is_some_and(|h| !h.outdated)
+}
+
+/// A keeper of another build that runs hosts: the plugin does not replace
+/// it. When both pods run their current templates, the cause is named (one
+/// image reference resolved to two builds); otherwise the refusal stands,
+/// or its pods could not be read.
+async fn refuse_other_release(cli: &Cli, node: &str, refused: KeeperClientError) -> String {
+    match first_rollout(cli, node).await {
+        Ok((_, state)) if both_current(&state) => another_build(node, &refused),
+        Ok(_) => refused.to_string(),
+        Err(e) => format!("{refused}; {e}"),
+    }
+}
+
+/// The exit of a plugin whose keeper is another build while both pods run
+/// their DaemonSets' current templates: the image they name resolved to two
+/// builds (a mutable tag such as `latest` pulled again).
+fn another_build(node: &str, refused: &KeeperClientError) -> String {
+    let KeeperClientError::OtherRelease {
+        keeper,
+        plugin,
+        hosts,
+    } = refused
+    else {
+        return refused.to_string();
+    };
+    let short = |release: &str| release.chars().take(12).collect::<String>();
+    let replace = if *hosts == 0 {
+        "it runs no host, yet no switch is due".to_owned()
+    } else {
+        format!("the keeper runs {hosts} host(s), so the plugin does not replace it")
+    };
+    format!(
+        "node {node}: this plugin's agentfs-csi (sha256 {}) is another build than the host \
+         keeper's (sha256 {}), yet both pods run their DaemonSets' current templates: the image \
+         they name was re-pushed or re-resolved (a mutable tag such as latest). {replace}. Pin \
+         the image by version or digest (docs/helm.md \"Upgrades\"; \
+         docs/runbooks/upgrading-the-csi-driver.md \"A plugin refuses its hosts pod\").",
+        short(plugin),
+        short(keeper),
+    )
 }
 
 /// `agentfs-csi server-setup`.
@@ -867,5 +933,61 @@ mod reference_tests {
             stale.is_empty(),
             "docs/configuration.md documents agentfs-csi flags it does not have: {stale:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentfs_csi::keeper_client::KeeperClientError;
+    use agentfs_csi::node_switch::{NodePod, PodUid, RolloutState};
+
+    use super::{another_build, both_current};
+
+    fn state(plugin: bool, hosts: Option<bool>, hosts_pending: bool) -> RolloutState {
+        let pod = |name: &str, outdated| NodePod {
+            name: name.into(),
+            uid: PodUid(name.into()),
+            outdated,
+        };
+        RolloutState {
+            plugin: pod("plugin", plugin),
+            hosts: hosts.map(|outdated| pod("hosts", outdated)),
+            hosts_pending,
+        }
+    }
+
+    /// A keeper of another build while no pod is outdated: the exit names
+    /// a mutable image reference and the fix, with both builds; an outdated
+    /// or pending pod is a release being applied, not this.
+    #[test]
+    fn another_build_with_no_outdated_pod_names_the_mutable_tag() {
+        assert!(both_current(&state(false, Some(false), false)));
+        assert!(!both_current(&state(true, Some(false), false)));
+        assert!(!both_current(&state(false, Some(true), false)));
+        assert!(!both_current(&state(false, Some(false), true)));
+        assert!(!both_current(&state(false, None, false)));
+        let refused = KeeperClientError::OtherRelease {
+            keeper: "a".repeat(64),
+            plugin: "b".repeat(64),
+            hosts: 2,
+        };
+        let message = another_build("n1", &refused);
+        assert!(
+            message.starts_with(&format!(
+                "node n1: this plugin's agentfs-csi (sha256 {}) is another build than the host \
+                 keeper's (sha256 {}),",
+                "b".repeat(12),
+                "a".repeat(12)
+            )),
+            "{message}"
+        );
+        for part in [
+            "a mutable tag such as latest",
+            "the keeper runs 2 host(s), so the plugin does not replace it",
+            "Pin the image by version or digest",
+            "\"A plugin refuses its hosts pod\"",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
     }
 }
