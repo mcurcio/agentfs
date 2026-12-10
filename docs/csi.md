@@ -241,8 +241,9 @@ The profiles are read from `--profiles-dir` (default
   it as a volume on its node, so the attach step attaches it to the node its
   PV names, and NodePublish serves it from its claim record, or adopts a
   static PV that release never published when the volume on the disk has
-  the context's name (`adopted volume <pv> (agentfs volume <name>, profile
-  <p>) from a release before identity records`). A context with a key no
+  the context's name
+  (`adopted volume <pv> (agentfs volume <name>, profile <p>) from a release before identity records`).
+  A context with a key no
   release wrote still names no volume (`NotFound`, naming the key). CI
   upgrades a volume in use from main's driver this way
   (`ci/e2e-csi-upgrade-from-main.sh`).
