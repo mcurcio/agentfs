@@ -269,7 +269,10 @@ design was reviewed on 2026-10-12.
   from before this deletes the CSIDriver object
   (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
   `kubectl apply -k deploy/csi` or `helm upgrade` (docs/csi.md,
-  "Requirements"). Volumes in use stay mounted. A volume an earlier release
+  "Requirements"). Deleting the CSIDriver unmounts nothing, but rolling a
+  node of a release before the hosts pod stops its hosts: a pod left running
+  on one of its volumes reads `ENOTCONN` until it is deleted, so drain the
+  node first (docs/runbooks/upgrading-the-csi-driver.md). A volume an earlier release
   made, its context `{profile, volume}` (or a static PV's `volumeName` and
   `onDelete`) with no identity record, reads as a volume on its node: it is
   attached to the node its PV names, and NodePublish serves it, adopting a

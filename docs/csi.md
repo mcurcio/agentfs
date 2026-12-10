@@ -256,7 +256,9 @@ The profiles are read from `--profiles-dir` (default
 ```sh
 # 1. Edit the profiles (deploy/csi/profiles).
 kubectl apply -f deploy/csi/namespace.yaml
-# 2. Install the driver.
+# 2. Install the driver, its image pinned first (below).
+(cd deploy/csi &&
+  kustomize edit set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<version or 40-char sha>)
 kubectl apply -k deploy/csi
 # 3. A workload: a StorageClass, a claim and one pod.
 kubectl apply -k deploy/csi/example
@@ -270,9 +272,10 @@ With Helm instead: `charts/agentfs-csi`, published at
 the chart's `version`), never a moving tag: the node plugin and the hosts
 pod must run one build (§9), and a container restart pulls a moving tag
 again, which can bring another build. No image of a version exists until
-it is released: from `main`, pin a commit's image first (`kustomize edit
-set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<40-char sha>` in
-`deploy/csi`), or a digest, which pins the content too. A published chart
+it is released: from `main`, pin a commit's image first, as step 2 does
+(`kustomize edit` changes the kustomization of the directory it runs in),
+or a digest, which pins the content too; unpinned, every pod stays in
+`ImagePullBackOff`. A published chart
 pins its version by default ([helm.md](helm.md#7-publishing)). A repository
 test keeps `latest` out of `deploy/csi` and the chart.
 
@@ -545,8 +548,12 @@ of DeleteVolume succeeds.
   builds (a moving tag pulled again at a restart). The plugin exits 1,
   logging `node <n>: this plugin's agentfs-csi (sha256 <12 hex>) is another
   build than the host keeper's (sha256 <12 hex>), yet both pods run their
-  DaemonSets' current templates: ...`. Pin the image by version or digest
-  (§4; [runbook](runbooks/upgrading-the-csi-driver.md#a-plugin-refuses-its-hosts-pod)).
+  DaemonSets' current templates and name one image, <image>: ...`. Pin the
+  image by version or digest (§4;
+  [runbook](runbooks/upgrading-the-csi-driver.md#a-plugin-refuses-its-hosts-pod)).
+  When the two pods name different images (one DaemonSet changed without
+  the other), the exit names both images instead: apply one release to
+  both DaemonSets.
 - **The plugin and the keeper are of different releases** (an operator
   deleted only the plugin pod after a new release was applied): a keeper
   with no host is switched at once, since nothing on the node is in use (§9,

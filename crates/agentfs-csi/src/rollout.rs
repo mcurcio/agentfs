@@ -22,6 +22,9 @@ use crate::node_switch::{NodePod, PodUid, RolloutState};
 pub const PLUGIN_DAEMONSET: &str = "agentfs-csi-node";
 /// The DaemonSet of the hosts pod, and its pods' `app.kubernetes.io/name`.
 pub const HOSTS_DAEMONSET: &str = "agentfs-csi-hosts";
+/// The container of the plugin's pod that runs agentfs-csi; the hosts
+/// pod's is named [`HOSTS_DAEMONSET`].
+pub const PLUGIN_CONTAINER: &str = "agentfs-csi";
 
 /// A watch or a delete that did not happen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -248,24 +251,25 @@ pub fn state_of(
     daemonsets: &[Value],
     plugin_pod: &str,
 ) -> Option<RolloutState> {
-    let node_pod = |pod: &Value| {
+    let node_pod = |pod: &Value, container: &str| {
         Some(NodePod {
             name: str_at(pod, &["metadata", "name"])?.to_owned(),
             uid: PodUid(str_at(pod, &["metadata", "uid"])?.to_owned()),
             outdated: outdated(pod, revisions),
+            image: image_of(pod, container),
         })
     };
     let plugin = pods
         .iter()
         .find(|pod| str_at(pod, &["metadata", "name"]) == Some(plugin_pod))
-        .and_then(node_pod)?;
+        .and_then(|pod| node_pod(pod, PLUGIN_CONTAINER))?;
     let hosts = pods
         .iter()
         .filter(|pod| {
             str_at(pod, &["metadata", "labels", "app.kubernetes.io/name"]) == Some(HOSTS_DAEMONSET)
                 && !deleting(pod)
         })
-        .find_map(node_pod);
+        .find_map(|pod| node_pod(pod, HOSTS_DAEMONSET));
     let hosts_pending = daemonsets
         .iter()
         .filter(|set| str_at(set, &["metadata", "name"]) == Some(HOSTS_DAEMONSET))
@@ -275,6 +279,18 @@ pub fn state_of(
         hosts,
         hosts_pending,
     })
+}
+
+/// The image `pod`'s container `container` names in its spec.
+fn image_of(pod: &Value, container: &str) -> Option<String> {
+    pod.get("spec")?
+        .get("containers")?
+        .as_array()?
+        .iter()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(container))?
+        .get("image")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Whether `daemonset`'s controller has not yet taken its newest template:
@@ -372,18 +388,21 @@ mod tests {
         let revisions = [revision("ds-n", 2, "n2"), revision("ds-h", 4, "h4")];
         let mut gone = pod("hosts-old", HOSTS_DAEMONSET, "ds-h", "h3");
         gone["metadata"]["deletionTimestamp"] = json!("2026-12-10T00:00:00Z");
-        let pods = [
-            pod("plugin-x", PLUGIN_DAEMONSET, "ds-n", "n2"),
-            gone,
-            pod("hosts-y", HOSTS_DAEMONSET, "ds-h", "h3"),
-        ];
+        let mut plugin = pod("plugin-x", PLUGIN_DAEMONSET, "ds-n", "n2");
+        plugin["spec"] = json!({"containers": [
+            {"name": "csi-provisioner", "image": "registry.k8s.io/p:1"},
+            {"name": PLUGIN_CONTAINER, "image": "agentfs:2"},
+        ]});
+        let pods = [plugin, gone, pod("hosts-y", HOSTS_DAEMONSET, "ds-h", "h3")];
         let state = state_of(&pods, &revisions, &[], "plugin-x").unwrap();
         assert_eq!(state.plugin.name, "plugin-x");
+        assert_eq!(state.plugin.image.as_deref(), Some("agentfs:2"));
         assert_eq!(state.plugin.uid, PodUid("u-plugin-x".into()));
         assert!(!state.plugin.outdated);
         let hosts = state.hosts.unwrap();
         assert_eq!(hosts.name, "hosts-y");
         assert!(hosts.outdated);
+        assert_eq!(hosts.image, None, "no container listed");
         assert!(!state.hosts_pending, "no DaemonSet listed");
         assert_eq!(state_of(&pods, &revisions, &[], "plugin-z"), None);
         assert_eq!(

@@ -643,14 +643,10 @@ async fn switch_at_once(
         Ok(read) => read,
         Err(e) => return Err(format!("{refused}; it does not switch by itself: {e}")),
     };
-    let current = both_current(&state);
+    let current = both_current(&state).then(|| another_build(node, &refused, &state));
     let step = NodeSwitch::new(std::collections::BTreeSet::new()).on(SwitchEvent::Rollout(state));
     let Some(step) = step else {
-        return Err(if current {
-            another_build(node, &refused)
-        } else {
-            refused.to_string()
-        });
+        return Err(current.unwrap_or_else(|| refused.to_string()));
     };
     eprintln!("{refused}; it runs no host, so the node switches at once");
     match carry_out(&rollout, &step).await {
@@ -694,21 +690,23 @@ fn both_current(state: &RolloutState) -> bool {
 }
 
 /// A keeper of another build that runs hosts: the plugin does not replace
-/// it. When both pods run their current templates, the cause is named (one
-/// image reference resolved to two builds); otherwise the refusal stands,
-/// or its pods could not be read.
+/// it. When both pods run their current templates, the cause is named
+/// ([`another_build`]); otherwise the refusal stands, or its pods could not
+/// be read.
 async fn refuse_other_release(cli: &Cli, node: &str, refused: KeeperClientError) -> String {
     match first_rollout(cli, node).await {
-        Ok((_, state)) if both_current(&state) => another_build(node, &refused),
+        Ok((_, state)) if both_current(&state) => another_build(node, &refused, &state),
         Ok(_) => refused.to_string(),
         Err(e) => format!("{refused}; {e}"),
     }
 }
 
 /// The exit of a plugin whose keeper is another build while both pods run
-/// their DaemonSets' current templates: the image they name resolved to two
-/// builds (a mutable tag such as `latest` pulled again).
-fn another_build(node: &str, refused: &KeeperClientError) -> String {
+/// their DaemonSets' current templates. Both pods naming one image: it
+/// resolved to two builds (a mutable tag such as `latest` pulled again).
+/// Two images: the two DaemonSets were changed apart (one release applied
+/// to one of them). Either image unknown: the refusal stands.
+fn another_build(node: &str, refused: &KeeperClientError, state: &RolloutState) -> String {
     let KeeperClientError::OtherRelease {
         keeper,
         plugin,
@@ -717,17 +715,34 @@ fn another_build(node: &str, refused: &KeeperClientError) -> String {
     else {
         return refused.to_string();
     };
+    let (Some(plugin_image), Some(hosts_image)) = (
+        state.plugin.image.as_deref(),
+        state.hosts.as_ref().and_then(|h| h.image.as_deref()),
+    ) else {
+        return refused.to_string();
+    };
     let short = |release: &str| release.chars().take(12).collect::<String>();
     let replace = if *hosts == 0 {
-        "it runs no host, yet no switch is due".to_owned()
+        "It runs no host, yet no switch is due".to_owned()
     } else {
-        format!("the keeper runs {hosts} host(s), so the plugin does not replace it")
+        format!("The keeper runs {hosts} host(s), so the plugin does not replace it")
     };
+    if plugin_image != hosts_image {
+        return format!(
+            "node {node}: this plugin's agentfs-csi (sha256 {}, image {plugin_image}) is another \
+             build than the host keeper's (sha256 {}, image {hosts_image}): the two DaemonSets \
+             name different images, so one was changed without the other. {replace}. Apply one \
+             release to both DaemonSets (docs/runbooks/upgrading-the-csi-driver.md \"A plugin \
+             refuses its hosts pod\").",
+            short(plugin),
+            short(keeper),
+        );
+    }
     format!(
         "node {node}: this plugin's agentfs-csi (sha256 {}) is another build than the host \
-         keeper's (sha256 {}), yet both pods run their DaemonSets' current templates: the image \
-         they name was re-pushed or re-resolved (a mutable tag such as latest). {replace}. Pin \
-         the image by version or digest (docs/helm.md \"Upgrades\"; \
+         keeper's (sha256 {}), yet both pods run their DaemonSets' current templates and name \
+         one image, {plugin_image}: it was re-pushed or re-resolved (a mutable tag such as \
+         latest). {replace}. Pin the image by version or digest (docs/helm.md \"Upgrades\"; \
          docs/runbooks/upgrading-the-csi-driver.md \"A plugin refuses its hosts pod\").",
         short(plugin),
         short(keeper),
@@ -944,21 +959,41 @@ mod tests {
     use super::{another_build, both_current};
 
     fn state(plugin: bool, hosts: Option<bool>, hosts_pending: bool) -> RolloutState {
-        let pod = |name: &str, outdated| NodePod {
+        imaged(plugin, hosts, hosts_pending, "agentfs:1", "agentfs:1")
+    }
+
+    fn imaged(
+        plugin: bool,
+        hosts: Option<bool>,
+        hosts_pending: bool,
+        plugin_image: &str,
+        hosts_image: &str,
+    ) -> RolloutState {
+        let pod = |name: &str, outdated, image: &str| NodePod {
             name: name.into(),
             uid: PodUid(name.into()),
             outdated,
+            image: Some(image.into()),
         };
         RolloutState {
-            plugin: pod("plugin", plugin),
-            hosts: hosts.map(|outdated| pod("hosts", outdated)),
+            plugin: pod("plugin", plugin, plugin_image),
+            hosts: hosts.map(|outdated| pod("hosts", outdated, hosts_image)),
             hosts_pending,
         }
     }
 
-    /// A keeper of another build while no pod is outdated: the exit names
-    /// a mutable image reference and the fix, with both builds; an outdated
-    /// or pending pod is a release being applied, not this.
+    fn other_release(hosts: usize) -> KeeperClientError {
+        KeeperClientError::OtherRelease {
+            keeper: "a".repeat(64),
+            plugin: "b".repeat(64),
+            hosts,
+        }
+    }
+
+    /// A keeper of another build while no pod is outdated and both name
+    /// one image: the exit names a mutable image reference and the fix,
+    /// with both builds; an outdated or pending pod is a release being
+    /// applied, not this.
     #[test]
     fn another_build_with_no_outdated_pod_names_the_mutable_tag() {
         assert!(both_current(&state(false, Some(false), false)));
@@ -966,12 +1001,7 @@ mod tests {
         assert!(!both_current(&state(false, Some(true), false)));
         assert!(!both_current(&state(false, Some(false), true)));
         assert!(!both_current(&state(false, None, false)));
-        let refused = KeeperClientError::OtherRelease {
-            keeper: "a".repeat(64),
-            plugin: "b".repeat(64),
-            hosts: 2,
-        };
-        let message = another_build("n1", &refused);
+        let message = another_build("n1", &other_release(2), &state(false, Some(false), false));
         assert!(
             message.starts_with(&format!(
                 "node n1: this plugin's agentfs-csi (sha256 {}) is another build than the host \
@@ -982,12 +1012,43 @@ mod tests {
             "{message}"
         );
         for part in [
+            "name one image, agentfs:1",
             "a mutable tag such as latest",
-            "the keeper runs 2 host(s), so the plugin does not replace it",
+            "The keeper runs 2 host(s), so the plugin does not replace it",
             "Pin the image by version or digest",
             "\"A plugin refuses its hosts pod\"",
         ] {
             assert!(message.contains(part), "{part}: {message}");
         }
+    }
+
+    /// Both pods current but naming two images (the plugin's DaemonSet
+    /// changed before the hosts DaemonSet): the exit names the two images
+    /// and a release applied to both, not a mutable tag; an image not read
+    /// leaves the refusal as it is.
+    ///
+    /// Mutation: the images not compared → "a mutable tag" for two images.
+    #[test]
+    fn another_build_of_two_images_names_the_daemonsets() {
+        let message = another_build(
+            "n1",
+            &other_release(1),
+            &imaged(false, Some(false), false, "agentfs:2", "agentfs:1"),
+        );
+        assert!(!message.contains("mutable tag"), "{message}");
+        for part in [
+            "image agentfs:2",
+            "image agentfs:1",
+            "the two DaemonSets name different images",
+            "Apply one release to both DaemonSets",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        let mut unread = state(false, Some(false), false);
+        unread.plugin.image = None;
+        assert_eq!(
+            another_build("n1", &other_release(1), &unread),
+            other_release(1).to_string()
+        );
     }
 }

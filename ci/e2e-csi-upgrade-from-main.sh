@@ -2,9 +2,10 @@
 # The upgrade from main's driver (docs/runbooks/upgrading-the-csi-driver.md,
 # "From a release without the hosts pod"; docs/csi.md "Upgrading from a
 # driver without the attach step"). In a one-node kind cluster, main's
-# deploy/csi and CI overlay (ci/k8s-csi/driver) from the main commit this
-# tree builds on (the merge base with origin/main; on main itself, the
-# commit before), with main's image of that commit
+# deploy/csi and CI overlay (ci/k8s-csi/driver) from the last commit of main
+# without the hosts pod (FROM_MAIN, fixed: every later commit has one, so a
+# merge base would stop being that release once this path merged), with
+# main's image of that commit
 # (ghcr.io/mcurcio/agentfs:<commit>, built from the commit when it cannot
 # be pulled), a claim on main's class agentfs-ci and a pod `across` that
 # writes and syncs before.txt and then reads it once a second. Then the
@@ -23,7 +24,7 @@
 # whether they came back before it was deleted) is printed and written to
 # the step summary: the runbook states it, the test does not gate on it.
 #
-# Needs docker, kind, kubectl and git with origin/main fetched, a kind
+# Needs docker, kind, kubectl and git with FROM_MAIN fetched, a kind
 # cluster $KIND_CLUSTER (default agentfs-from-main) with the image
 # agentfs:ci loaded, and the git server from ci/git-http-server.sh started
 # with GIT_SERVER_EXTRA_LISTEN set to the kind network's gateway
@@ -110,9 +111,9 @@ summary() { # line
 }
 
 step "main's commit and image"
-MAIN=$(git merge-base origin/main HEAD) || fail "no merge base with origin/main: fetch it"
-# On main itself the merge base is this commit: upgrade from the one before.
-[ "$MAIN" != "$(git rev-parse HEAD)" ] || MAIN=$(git rev-parse HEAD^)
+# The release without the hosts pod this path upgrades from.
+FROM_MAIN=b797cf308466f3d6d2d02ede2fccec30f0072fce
+MAIN=$(git rev-parse --verify "$FROM_MAIN^{commit}") || fail "no commit $FROM_MAIN: fetch the full history"
 echo "main: $(git log -1 --format='%h %s' "$MAIN")"
 git archive "$MAIN" deploy/csi ci/k8s-csi | tar -x -C "$WORK"
 [ ! -e "$WORK/deploy/csi/hosts.yaml" ] ||

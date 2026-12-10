@@ -204,7 +204,8 @@ helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
 where `storageclasses.yaml` names the StorageClasses and their
 parameters ([docs/helm.md](docs/helm.md#2-install-the-csi-driver) has
 one). Workloads then mount a claim of such a class. Without Helm,
-`kubectl apply -k deploy/csi` installs the same driver. How it works,
+`kubectl apply -k deploy/csi` installs the same driver once its image is
+pinned to one that exists ([docs/csi.md](docs/csi.md#4-install)). How it works,
 parameters, recovery and security: [docs/csi.md](docs/csi.md).
 
 ### Kubernetes: the sidecar

@@ -50,7 +50,7 @@ images:
   # never a moving tag: the node plugin and the hosts pod must run one
   # build, and a restart re-resolves a moving tag (docs/helm.md
   # "Upgrades"). A release's manifests name its own version; from main,
-  # pin a commit's image:
+  # no image of it exists yet: pin a commit's image, run in this directory:
   #   kustomize edit set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<40-char sha>
   # A digest (`digest: sha256:...`) pins the content too.
   - name: ghcr.io/mcurcio/agentfs

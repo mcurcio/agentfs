@@ -37,8 +37,13 @@ plugin_log() { kubectl -n agentfs-csi logs "$(plugin_pod "$1")" -c agentfs-csi; 
 
 ## Upgrade
 
-1. **Apply the release**: `kubectl apply -k deploy/csi` with the new image in
-   the kustomization's `images`, or `helm upgrade` with the new chart. Both
+1. **Apply the release**: from `deploy/csi`, pin the new image
+   (`kustomize edit set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<version or 40-char sha>`;
+   `kustomize edit` changes the kustomization of the directory it runs in)
+   and `kubectl apply -k .`, or `helm upgrade` with the new chart. A
+   checkout of `main` names a version no image has until it is released
+   ([csi.md](../csi.md#4-install)), so a bare `kubectl apply -k deploy/csi`
+   from it leaves every replaced pod in `ImagePullBackOff`. Both
    DaemonSets are `updateStrategy: OnDelete`, so no pod is replaced by a
    controller. Change the hosts DaemonSet no later than the plugin's: both
    commands apply `agentfs-csi-hosts` before `agentfs-csi-node`. With
@@ -108,12 +113,19 @@ never shows this.
 **One image, two builds.** When the log says instead `node <n>: this
 plugin's agentfs-csi (sha256 <12 hex>) is another build than the host
 keeper's (sha256 <12 hex>), yet both pods run their DaemonSets' current
-templates: the image they name was re-pushed or re-resolved (a mutable tag
-such as latest)`, no release was applied: both DaemonSets name a moving tag,
-and a container restart pulled a newer build. Pin the image by version or
-digest in both DaemonSets (the hosts DaemonSet first), then let the node
-switch: stop the node's agentfs workloads (or drain it), delete its hosts
-pod, then its plugin pod, and uncordon it. Recovery 2 below does the same.
+templates and name one image, <image>: it was re-pushed or re-resolved (a
+mutable tag such as latest)`, no release was applied: both DaemonSets name
+a moving tag, and a container restart pulled a newer build. Pin the image
+by version or digest in both DaemonSets (the hosts DaemonSet first), then
+let the node switch: stop the node's agentfs workloads (or drain it),
+delete its hosts pod, then its plugin pod, and uncordon it. Recovery 2
+below does the same.
+
+**Two images.** When it says `... (sha256 <12 hex>, image <a>) is another
+build than the host keeper's (sha256 <12 hex>, image <b>): the two
+DaemonSets name different images`, one DaemonSet was changed without the
+other. Apply one release to both, hosts first; the node then switches as
+in [Upgrade](#upgrade).
 
 **Recovery**, either:
 
@@ -133,6 +145,10 @@ says `attachRequired: false`, which is immutable, so delete the CSIDriver
 before applying the new release ([csi.md](../csi.md#3-requirements)):
 
 ```sh
+# Pin an image that exists first (Upgrade, step 1): a pod replaced with an
+# image that cannot be pulled leaves its node with no driver.
+(cd deploy/csi &&
+  kustomize edit set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<version or 40-char sha>)
 kubectl delete csidriver agentfs.mcurcio.github.io
 kubectl apply -k deploy/csi    # or helm upgrade
 ```
@@ -162,14 +178,17 @@ done
 
 Both releases label the plugin pod `app.kubernetes.io/name=agentfs-csi-node`.
 
-Deleting an old plugin pod stops its hosts, as that release always did:
-pods still using its volumes see `ENOTCONN` until the new plugin, through
-the new keeper, has opened their views again, stacked over the stale
-mounts. Later releases switch by themselves. CI runs this path from main's
-driver on one node, with a pod using a volume through the plugin's
-replacement (`ci/e2e-csi-upgrade-from-main.sh`): the volume attaches, a new
-pod reads what the old one wrote, and the history holds both writes. What
-the running pod sees meanwhile is logged there, not checked.
+Deleting an old plugin pod stops its hosts, as that release always did, so
+drain the node or stop its agentfs workloads first. A pod still using one
+of its volumes keeps a dead mount: its reads fail with `ENOTCONN` (`Transport
+endpoint is not connected`) until the pod is deleted or restarted. The new
+plugin opens the view again at the kubelet's target, but a container
+without `mountPropagation: HostToContainer` on that volume never sees the
+new mount. Later releases switch by themselves. CI runs this path from
+main's driver on one node (`ci/e2e-csi-upgrade-from-main.sh`): the volume
+attaches, a new pod reads what the old one wrote, and the history holds
+both writes; the pod left running across the upgrade saw `ENOTCONN` on
+every read until it was deleted.
 
 ## Related
 

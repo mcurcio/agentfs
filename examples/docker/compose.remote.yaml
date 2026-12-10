@@ -71,6 +71,8 @@ services:
     depends_on:
       git-server-tls:
         condition: service_completed_successfully
+    # Its entrypoint exits when fcgiwrap or nginx does: started again.
+    restart: unless-stopped
 
 secrets:
   # Mounted at /run/secrets/origin: `username=` and `password=` lines.

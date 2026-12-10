@@ -91,8 +91,12 @@ While no plugin runs, new mounts on the node wait (`FailedAttachVolume` or
   this node runs release <r>, this plugin <r>`: the two pods are of
   different releases; or `this plugin's agentfs-csi (sha256 ...) is another
   build than the host keeper's ...`: one moving image tag resolved to two
-  builds ([upgrade
+  builds, or the two DaemonSets name different images ([upgrade
   runbook](upgrading-the-csi-driver.md#a-plugin-refuses-its-hosts-pod)).
+- **It waits at start, logging nothing:** another
+  plugin process holds the node lock (`<nodeState>/run/supervisor.lock`),
+  or no keeper has bound `<nodeState>/run/keeper.sock`. Check that the
+  node's hosts pod runs: `kubectl -n agentfs-csi get $HOSTS_POD`.
 
 ## A view not served after a restart
 
@@ -129,10 +133,6 @@ kubelet's NodeUnpublish removes the record, detaches the agentfs mounts
 left at the target and stops the host once the volume is idle; the new pod is
 published afresh. Every change the view took before the restart is
 already in the volume's journal.
-- **It waits at start, logging nothing:** another
-  plugin process holds the node lock (`<nodeState>/run/supervisor.lock`),
-  or no keeper has bound `<nodeState>/run/keeper.sock`. Check that the
-  node's hosts pod runs: `kubectl -n agentfs-csi get $HOSTS_POD`.
 
 ## A lost hosts pod
 

@@ -155,6 +155,10 @@ serve() {
 # Starts fcgiwrap with $GIT_SERVER_CGI_WORKERS processes (as www-data when
 # root) and waits for its socket; its pid in $fcgiwrap.
 start_fcgiwrap() {
+  # As PID 1 a TERM with no handler is ignored: one during the start (the
+  # socket wait) stops what has started; supervise replaces the trap.
+  fcgiwrap=
+  trap '[ -z "$fcgiwrap" ] || stop_fcgiwrap; echo "git-server: stopped"; exit 0' TERM INT
   cgi=${GIT_SERVER_CGI_WORKERS:-16}
   case "$cgi" in
   '' | *[!0-9]* | 0) die "GIT_SERVER_CGI_WORKERS must be a number of processes above 0, not $cgi" ;;

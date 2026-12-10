@@ -2067,6 +2067,7 @@ fn hosts_outdated(outdated: bool) -> SwitchEvent {
         name: name.into(),
         uid: PodUid(format!("uid-{name}")),
         outdated,
+        image: None,
     };
     SwitchEvent::Rollout(RolloutState {
         plugin: pod("plugin", false),
@@ -2177,8 +2178,10 @@ fn holders(n: &Node) -> Option<BTreeSet<Holder>> {
 /// it exits, then the node switches; the scratch area is removed by the
 /// work the call left running.
 ///
-/// Mutation: the init's hold released only after the call's own await (the
-/// old `release_holder`) → the node stays held by `init v` forever.
+/// Mutation: the create awaited in the caller's future, not run as a task
+/// of its own (`detached`) → the init's hold is dropped with the cancelled
+/// call, or never released when released after its await. The hold's own
+/// release on drop is `a_dropped_hold_releases_once`'s.
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_create_releases_the_node() {
     let n = Node::new();
@@ -2396,4 +2399,61 @@ async fn a_replay_retry_stops_when_the_host_is_replaced() {
     assert_eq!(asked(&n, 1, &open_a), 3);
     assert_eq!(asked(&n, 2, &open_a), 1, "{:?}", n.fake.events());
     assert_eq!(records::load_published(&n.layout).0.len(), 1);
+}
+
+/// A retry of a refused replayed open falls due while a NodeUnpublish of
+/// that view has asked its close (a no-op: the host does not serve it) and
+/// not yet removed its record: the retry leaves the claim alone, so the
+/// host never serves the view at a target the unpublish then detaches and
+/// deletes. Another view keeps the host running, as it would keep the
+/// stale view.
+///
+/// Mutation: the retry opens without taking the claim's lock → the view
+/// is opened again after its close, on a host that outlives the unpublish.
+#[tokio::test(start_paused = true)]
+async fn a_replay_retry_never_reopens_a_view_being_unpublished() {
+    let n = Node::new();
+    n.volume("v");
+    let (a, b) = (n.target("a"), n.target("b"));
+    n.sup.publish(n.view("a", "v", &a)).await.unwrap();
+    n.sup.publish(n.view("b", "v", &b)).await.unwrap();
+    let (open_a, close_a) = (
+        format!("open {}", a.display()),
+        format!("close {}", a.display()),
+    );
+    n.fake
+        .world
+        .lock()
+        .unwrap()
+        .open_refusals
+        .insert(a.clone(), VecDeque::from([RefusalKind::MountFailed]));
+    n.fake.kill(0);
+    n.fake.until(&open_a, 2).await;
+    n.fake.hold(&close_a);
+    let unpublish = spawn_unpublish(&n, "a", &a);
+    n.fake.until(&close_a, 1).await;
+    // The retry falls due (after 1 s) while the close's answer is held.
+    for _ in 0..5 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        settle().await;
+    }
+    assert!(!unpublish.is_finished(), "its close is still held");
+    n.fake.release(&close_a);
+    unpublish.await.unwrap().unwrap();
+    // Further rounds find no record of a.
+    for _ in 0..30 {
+        n.sup.in_use("v").await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        asked(&n, 1, &open_a),
+        1,
+        "only the replay's refused open: {:?}",
+        n.fake.events()
+    );
+    assert!(!a.exists());
+    let records = records::load_published(&n.layout).0;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].handle, "b");
+    assert!(!n.fake.events().contains(&"stop host v".to_owned()));
 }

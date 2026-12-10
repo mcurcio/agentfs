@@ -1541,8 +1541,9 @@ impl Supervisor {
     /// `pending` its first open was refused for a reason that can pass:
     /// after `delay`, doubled to the backoff's cap each round, until none is
     /// left. A view NodeUnpublish ended, or whose target is gone, is
-    /// dropped from the round; a host stopped or replaced ends it (the new
-    /// host replays every record itself).
+    /// dropped from the round; one whose claim a publish or unpublish holds
+    /// is left for the next round; a host stopped or replaced ends it (the
+    /// new host replays every record itself).
     async fn retry_unserved(
         self: Arc<Self>,
         volume: String,
@@ -1569,6 +1570,14 @@ impl Supervisor {
                 .collect();
             pending = records.iter().map(|r| r.target.clone()).collect();
             for record in &records {
+                // A publish or unpublish of the claim runs: the unpublish
+                // may have closed the view already and wait for the start
+                // lock to remove its record, so an open now would leave
+                // the host serving a target the plugin detaches. Its next
+                // round sees what that call left.
+                let Ok(_claim) = self.lock_claim(&record.handle) else {
+                    continue;
+                };
                 match reopen(&volume, &client, record, delay).await {
                     Ok(Reopened::Served) => {
                         eprintln!(
@@ -2746,6 +2755,7 @@ mod tests {
             name: name.into(),
             uid: PodUid(name.into()),
             outdated,
+            image: None,
         };
         let (a, b) = (hold(), hold());
         for _ in 0..2 {

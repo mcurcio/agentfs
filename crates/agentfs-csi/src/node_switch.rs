@@ -27,6 +27,9 @@ pub struct NodePod {
     /// newest ControllerRevision's (`crate::rollout::outdated`). Under
     /// `OnDelete` this stays true until the pod is deleted.
     pub outdated: bool,
+    /// The image its agentfs container names (`spec`, as written: a tag
+    /// or a digest), when the pod lists that container.
+    pub image: Option<String>,
 }
 
 /// The node's two agentfs pods.
@@ -234,6 +237,7 @@ mod tests {
             name: name.to_owned(),
             uid: PodUid(format!("uid-{name}")),
             outdated,
+            image: None,
         }
     }
 

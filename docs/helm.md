@@ -97,7 +97,12 @@ evict every pod on the node.
 **Upgrades.** A release before the attach step had `attachRequired: false`
 on its CSIDriver, which is immutable: run
 `kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
-to such a release's successor. Volumes in use stay mounted. A volume such a
+to such a release's successor. Deleting the CSIDriver unmounts nothing;
+rolling a node of a release before the hosts pod stops its hosts, and a pod
+left running on one of its volumes reads `ENOTCONN` until it is deleted, so
+drain each node first
+([runbook](runbooks/upgrading-the-csi-driver.md#from-a-release-without-the-hosts-pod)).
+A volume such a
 release made has no identity record in its context: the driver reads it as
 a volume on its node and attaches it there, and NodePublish serves it
 (csi.md §3; CI upgrades a volume in use from main's driver,

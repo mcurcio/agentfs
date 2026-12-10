@@ -104,7 +104,16 @@ jobs:
           base=$(sed -n 's/^version: //p' charts/agentfs-csi/Chart.yaml)
           case "$BRANCH" in
           main) version=$base-main.$image_number app=$SHA ;;
-          *) version=${BRANCH#v} app=${BRANCH#v} ;;
+          *)
+            version=${BRANCH#v} app=${BRANCH#v}
+            # deploy/csi and the chart's appVersion name the Chart.yaml
+            # version (crates/agentfs-repo images.rs): a tag of another
+            # version would publish manifests naming an image it never built.
+            [ "$version" = "$base" ] || {
+              echo "::error::tag $BRANCH is not charts/agentfs-csi/Chart.yaml's version $base: bump the version, then tag"
+              exit 1
+            }
+            ;;
           esac
           {
             echo "publish=true"

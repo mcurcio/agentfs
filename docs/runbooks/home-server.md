@@ -309,7 +309,11 @@ kubectl -n agentfs-csi logs agentfs-git-server-0 -c git-server
   kubectl -n agentfs-csi logs agentfs-git-server-0 -c git-server --previous
   ```
 
-  Readiness and liveness ask `GET /healthz`, which nginx answers itself.
+  Readiness and liveness ask `GET /healthz`, which nginx answers itself, so
+  a busy pool never unreadies the only replica; they do not see fcgiwrap.
+  A server that is Ready while every git request hangs or fails (`502` or
+  `504` in its log) has fcgiwrap alive but stuck, or its socket gone:
+  delete the pod.
   An out-of-memory kill points at too many git processes for
   `server.resources`: lower `server.cgiWorkers` or raise the limit.
 - **Slow under load.** The server runs `server.cgiWorkers` git requests at

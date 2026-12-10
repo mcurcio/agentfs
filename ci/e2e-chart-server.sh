@@ -61,7 +61,8 @@
 #   n. a claim made while the server is down binds once it is back;
 #   o. concurrency: while one push is held in its pre-receive hook past
 #      60 s, another volume's ls-remote is answered, and the held push
-#      gets its hook's answer, not nginx's timeout;
+#      gets its hook's answer, not nginx's timeout (its repository sends
+#      no keepalive meanwhile, so nginx reads nothing for 70 s);
 #   p. supervision: fcgiwrap killed, the container restarts (its log names
 #      fcgiwrap), the pod is Ready again and a writer's login reads its
 #      repository.
@@ -742,13 +743,16 @@ step "(o) one held push does not hold up another volume"
 port_forward
 # east/$PROBE (k) is a throwaway: its own pre-receive, which holds a push
 # 70 s, past nginx's 60 s default, and refuses it, replaces agentfs's (a
-# repository's core.hooksPath overrides the server's).
+# repository's core.hooksPath overrides the server's). receive.keepAlive 0:
+# git otherwise sends a keepalive every 5 s while the hook runs, which
+# keeps nginx's read timeout from ever firing.
 PROBE_GIT=/srv/git/repos/east/$PROBE.git
 HELD=/run/git-server/held-push
 kd exec "$SERVER-0" -c admin -- sh -c "mkdir -p $PROBE_GIT/held-hooks &&
   printf '#!/bin/sh\ntouch $HELD\nsleep 70\necho held by the test hook >&2\nexit 1\n' >$PROBE_GIT/held-hooks/pre-receive &&
   chmod 755 $PROBE_GIT/held-hooks/pre-receive &&
-  git --git-dir $PROBE_GIT config core.hooksPath $PROBE_GIT/held-hooks"
+  git --git-dir $PROBE_GIT config core.hooksPath $PROBE_GIT/held-hooks &&
+  git --git-dir $PROBE_GIT config receive.keepAlive 0"
 g "$EAST_VOL" -C "$WORK/stray" push "$(repo_url "east/$PROBE")" "HEAD:refs/agentfs/probe/v0/root" \
   >"$WORK/held.log" 2>&1 &
 held=$!
@@ -764,7 +768,8 @@ wait "$held" || status=$?
 grep -q "held by the test hook" "$WORK/held.log" ||
   fail "the held push did not get its hook's answer: $(cat "$WORK/held.log")"
 pass "the held push gets its hook's answer"
-kd exec "$SERVER-0" -c admin -- sh -c "git --git-dir $PROBE_GIT config --unset core.hooksPath && rm -r $PROBE_GIT/held-hooks"
+kd exec "$SERVER-0" -c admin -- sh -c "git --git-dir $PROBE_GIT config --unset core.hooksPath &&
+  git --git-dir $PROBE_GIT config --unset receive.keepAlive && rm -r $PROBE_GIT/held-hooks"
 kd exec "$SERVER-0" -c git-server -- rm -f "$HELD"
 
 step "(p) a dead fcgiwrap restarts the server"

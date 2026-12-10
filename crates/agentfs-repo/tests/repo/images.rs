@@ -14,19 +14,24 @@ fn chart_field(key: &str) -> String {
         .unwrap_or_else(|| panic!("charts/agentfs-csi/Chart.yaml has no {key}:"))
 }
 
-/// The `newTag` of `image` in deploy/csi/kustomization.yaml's `images:`.
-fn kustomize_tag(image: &str) -> Option<String> {
+/// The `newTag` and `digest` of `image` in deploy/csi/kustomization.yaml's
+/// `images:`.
+fn kustomize_pin(image: &str) -> (Option<String>, Option<String>) {
     let text = std::fs::read_to_string(root().join("deploy/csi/kustomization.yaml")).unwrap();
+    let (mut tag, mut digest) = (None, None);
     let mut in_image = false;
     for line in text.lines() {
         let line = line.trim();
+        let value = |v: &str| Some(v.trim().trim_matches('"').to_string());
         if let Some(name) = line.strip_prefix("- name:") {
             in_image = name.trim() == image;
-        } else if in_image && let Some(tag) = line.strip_prefix("newTag:") {
-            return Some(tag.trim().trim_matches('"').to_string());
+        } else if in_image && let Some(v) = line.strip_prefix("newTag:") {
+            tag = value(v);
+        } else if in_image && let Some(v) = line.strip_prefix("digest:") {
+            digest = value(v);
         }
     }
-    None
+    (tag, digest)
 }
 
 #[test]
@@ -39,13 +44,21 @@ fn shipped_agentfs_images_pin_the_version() {
             "charts/agentfs-csi/Chart.yaml: appVersion {app_version}, not the version {version}"
         ));
     }
-    match kustomize_tag("ghcr.io/mcurcio/agentfs") {
-        Some(tag) if tag == version => {}
-        Some(tag) => problems.push(format!(
+    // The version, or a digest (which pins the content; a tag beside it is
+    // then informational, as the sidecars' are).
+    match kustomize_pin("ghcr.io/mcurcio/agentfs") {
+        (_, Some(digest)) if digest.starts_with("sha256:") => {}
+        (_, Some(digest)) => problems.push(format!(
+            "deploy/csi/kustomization.yaml: ghcr.io/mcurcio/agentfs digest {digest} is not sha256:<hex>"
+        )),
+        (Some(tag), None) if tag == version => {}
+        (Some(tag), None) => problems.push(format!(
             "deploy/csi/kustomization.yaml: ghcr.io/mcurcio/agentfs newTag {tag}, not the version {version}"
         )),
-        None => problems
-            .push("deploy/csi/kustomization.yaml: no newTag for ghcr.io/mcurcio/agentfs".into()),
+        (None, None) => problems.push(
+            "deploy/csi/kustomization.yaml: neither newTag nor digest for ghcr.io/mcurcio/agentfs"
+                .into(),
+        ),
     }
     // No moving tag in what the driver ships: its manifests and the
     // chart's defaults.
