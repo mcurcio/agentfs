@@ -6,8 +6,8 @@ name: image
 # once the test passes (docs/deployment.md). The CSI chart's git server
 # image (examples/docker/git-server) likewise, published to
 # ghcr.io/mcurcio/agentfs-git-server (docs/helm.md). A tag vX.Y.Z publishes
-# both as X.Y.Z, the appVersion of its CSI chart, which helm.yml publishes
-# only once this workflow's run has passed.
+# both as X.Y.Z, the appVersion of its CSI chart, which charts-publish.yml
+# publishes once this workflow has ended, and only if both images exist.
 
 on:
   push:

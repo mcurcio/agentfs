@@ -479,8 +479,12 @@ Four more workflows test what ships beside the binary:
   job each ([deployment.md](deployment.md#how-it-is-tested)).
 - [`.github/workflows/helm.yml`](../.github/workflows/helm.yml), on every
   push: the charts linted and checked against `deploy/`, the CSI chart
-  installed on kind and put through `ci/e2e-csi.sh`, and the charts
-  published from `main` ([helm.md](helm.md#6-how-it-is-tested)).
+  installed on kind and put through `ci/e2e-csi.sh`
+  ([helm.md](helm.md#6-how-it-is-tested)).
+- [`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml),
+  when the helm or the image workflow of a push to `main` or a `v*` tag
+  completes: the charts published once both have ended
+  ([helm.md](helm.md#7-publishing)).
 - [`.github/workflows/alerts.yml`](../.github/workflows/alerts.yml), on
   pushes that touch the rules or the telemetry code: promtool checks and
   unit tests of the example alert rules, and the rules against a tree

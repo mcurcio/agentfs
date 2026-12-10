@@ -403,25 +403,38 @@ and an install in another cluster reaching the server.
 
 ## 7. Publishing
 
-After lint and e2e pass on a push to `main` or a `v*` tag, the `publish`
-job packages both charts and pushes them with the workflow's
-`GITHUB_TOKEN` (`packages: write`) to `oci://ghcr.io/mcurcio/charts`:
+The `charts-publish` workflow
+([`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml))
+packages both charts and pushes them with the workflow's `GITHUB_TOKEN`
+(`packages: write`) to `oci://ghcr.io/mcurcio/charts`, for a push to `main`
+or a `v*` tag:
 
 | Push | Chart version | `agentfs-csi` appVersion | Images image.yml publishes |
 |---|---|---|---|
-| `main` | `<Chart.yaml version>-main.<run number>` | the commit | `:<commit>` and `:latest` |
+| `main` | `<Chart.yaml version>-main.<image.yml's run number>` | the commit | `:<commit>` and `:latest` |
 | tag `vX.Y.Z` | `X.Y.Z` | `X.Y.Z` | `:<commit>` and `:X.Y.Z` |
 
 The appVersion is the default tag of both images the CSI chart runs,
 `ghcr.io/mcurcio/agentfs` and `ghcr.io/mcurcio/agentfs-git-server`, which
 image.yml publishes from the same push once its own tests pass. A release
-chart pins its images by its version. A main preview keeps the commit: the
-run number in its version is helm.yml's, which image.yml's run cannot
-know, while both runs know the commit. The `publish` job waits for
-image.yml's run of the same push to end, then checks that both images
-exist under the appVersion, and publishes nothing if either is missing.
-A digest (`image.digest`, `server.image.digest`) stays optional: it pins
-an image's content as well as its tag. Nothing here creates tags.
+chart pins its images by its version. A main preview keeps the commit,
+which both workflows know; its run number is image.yml's run for that
+commit.
+
+GitHub starts `charts-publish` when the helm or the image workflow of a
+push completes (its `workflow_run` event). The run started by the first to
+end finds the other still running and publishes nothing. The run started
+by the second publishes if the helm workflow (lint and e2e, §6) passed and
+both images exist under the appVersion; otherwise it publishes nothing. It
+does not wait on image.yml's conclusion, which can be a failure of a job
+the images do not depend on; a cancelled run, superseded by a newer push,
+publishes nothing. A version already in the registry is kept, not pushed
+again. A tag push is told from a branch named like a tag by the tag
+existing at the commit. GitHub runs a `workflow_run` workflow from the
+default branch's copy of its file, so a change to it takes effect once it
+is on `main`, and no pull request runs it. A digest (`image.digest`,
+`server.image.digest`) stays optional: it pins an image's content as well
+as its tag. Nothing here creates tags.
 
 ```sh
 helm show values oci://ghcr.io/mcurcio/charts/agentfs-csi --version <version>
