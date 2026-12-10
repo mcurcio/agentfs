@@ -28,7 +28,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,6 +65,41 @@ pub enum HostEvent {
     /// The view's mount is gone (unmounted, by `close` or from outside) and
     /// its session joined: every file it had open is released.
     ViewEnded(ViewId),
+}
+
+/// Files open across every view of one host: counted at each OPEN that
+/// returns a handle and each RELEASE of one (a view that ends with handles
+/// left releases them). A moment the count falls to zero is a quiet one: no
+/// file of the host is open then, the measure of how often its node could
+/// switch to a new release (docs/telemetry.md).
+#[derive(Debug, Default)]
+pub struct OpenFiles {
+    open: AtomicI64,
+    quiet: AtomicU64,
+}
+
+impl OpenFiles {
+    /// A handle returned.
+    pub fn open(&self) {
+        self.open.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A handle released; a quiet moment counted when it was the last.
+    pub fn release(&self) {
+        if self.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.quiet.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Files open now.
+    pub fn now(&self) -> i64 {
+        self.open.load(Ordering::Acquire)
+    }
+
+    /// Times the open files fell to zero.
+    pub fn quiet(&self) -> u64 {
+        self.quiet.load(Ordering::Acquire)
+    }
 }
 
 /// Where each open view is mounted, and its kernel channel.
@@ -111,6 +146,8 @@ pub struct ViewHost {
     metrics: Option<JoinHandle<io::Result<()>>>,
     /// Each view's thread: it joins the view's session, then `ViewEnded`.
     joins: Vec<JoinHandle<()>>,
+    /// Files open across every view.
+    files: Arc<OpenFiles>,
 }
 
 impl ViewHost {
@@ -189,7 +226,21 @@ impl ViewHost {
             stop,
             metrics,
             joins: Vec::new(),
+            files: Arc::default(),
         })
+    }
+
+    /// Counts the files open across every view it opens from now on in
+    /// `files`, shared with its owner's telemetry.
+    #[must_use]
+    pub fn with_open_files(mut self, files: Arc<OpenFiles>) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// The files open across every view.
+    pub fn open_files(&self) -> Arc<OpenFiles> {
+        Arc::clone(&self.files)
     }
 
     /// After every view ended: stops and joins the metrics worker and each
@@ -344,10 +395,7 @@ impl Views for ViewHost {
             saves: Arc::clone(&saves),
             members: Arc::clone(&members),
             session,
-            handles: Arc::new(Mutex::new(Handles {
-                next: 1,
-                entries: BTreeMap::new(),
-            })),
+            handles: Arc::new(Mutex::new(Handles::new(Arc::clone(&self.files)))),
             untracked: Arc::new(Untracked::new(area, give)),
             notifier: Arc::default(),
             #[cfg(test)]
@@ -528,6 +576,46 @@ type DurableHook = Box<dyn Fn() -> Result<()> + Send>;
 struct Handles {
     next: u64,
     entries: BTreeMap<u64, Open>,
+    /// The host's count of open files: every entry is one.
+    files: Arc<OpenFiles>,
+}
+
+impl Handles {
+    fn new(files: Arc<OpenFiles>) -> Self {
+        Self {
+            next: 1,
+            entries: BTreeMap::new(),
+            files,
+        }
+    }
+
+    /// Keeps `entry` under a new handle, counted open.
+    fn add(&mut self, entry: Open) -> u64 {
+        let fh = self.next;
+        self.next += 1;
+        if self.entries.insert(fh, entry).is_none() {
+            self.files.open();
+        }
+        fh
+    }
+
+    /// The entry of handle `fh`, taken out and counted released.
+    fn take(&mut self, fh: u64) -> Option<Open> {
+        let entry = self.entries.remove(&fh);
+        if entry.is_some() {
+            self.files.release();
+        }
+        entry
+    }
+}
+
+impl Drop for Handles {
+    /// A view's end releases what it still held.
+    fn drop(&mut self) {
+        for _ in 0..self.entries.len() {
+            self.files.release();
+        }
+    }
 }
 enum Open {
     /// A read-only open's snapshot: the saved file's map at open, read with
@@ -1008,18 +1096,11 @@ impl View {
     }
     /// Keeps an untracked open's descriptor: its handle.
     fn keep_untracked(&self, fd: OwnedFd, flags: i32) -> Result<u64> {
-        let mut handles = self.handles()?;
-        let fh = handles.next;
-        handles.next += 1;
-        handles.entries.insert(
-            fh,
-            Open::Untracked(AreaOpen {
-                fd: Arc::new(fd),
-                append: flags & libc::O_APPEND != 0,
-                moved: false,
-            }),
-        );
-        Ok(fh)
+        Ok(self.handles()?.add(Open::Untracked(AreaOpen {
+            fd: Arc::new(fd),
+            append: flags & libc::O_APPEND != 0,
+            moved: false,
+        })))
     }
     /// The tree path of a named file, link or directory (`""` the root).
     fn path(&self, v: &SessionGuard<'_>, ino: INodeNo) -> Result<String> {
@@ -1161,18 +1242,16 @@ impl View {
             (Open::Read(v.open_map(path).map_err(errno)?), object)
         };
         let (entry, object) = entry;
-        let mut handles = self.handles()?;
-        let fh = handles.next;
-        handles.next += 1;
-        handles.entries.insert(fh, entry);
+        let fh = self.handles()?.add(entry);
         Ok((fh, object))
     }
     /// A setattr's changes, in one order: the metadata (one `set_meta`),
     /// the size, then the times (one `set_times`, which builds no commit). A
     /// file no name reaches has no path to record metadata or times at. A
-    /// path truncate or a time set of a file with a pending save is refused:
-    /// `changes` is left holding what is not done, for the caller to retry
-    /// once that save has landed, so its landing does not undo a time set.
+    /// path truncate of a file with a pending save is refused: `changes` is
+    /// left holding what is not done, for the caller to retry once that
+    /// save has landed. A time set does not wait: a save's landing moves no
+    /// time.
     fn set_attrs(
         &self,
         v: &mut SessionGuard<'_>,
@@ -1208,16 +1287,12 @@ impl View {
         }
         if times.0.is_some() || times.1.is_some() {
             let path = self.path(v, ino).map_err(|_| Errno::EOPNOTSUPP)?;
-            if let PathStep::WaitFor(pending) =
-                v.set_times(&path, times.0, times.1).map_err(errno)?
-            {
-                return Ok(PathStep::WaitFor(pending));
-            }
+            v.set_times(&path, times.0, times.1).map_err(errno)?;
         }
         self.attr(v, ino, fh).map(PathStep::Done)
     }
     /// A setattr, answered by `reply`: retried once the pending saves its
-    /// path truncate or time set waits for have landed, with what it did
+    /// path truncate waits for have landed, with what it did
     /// already left out of the retry; `refused` is the retry's first
     /// refusal, None for the first try.
     fn setattr_then(
@@ -1601,13 +1676,13 @@ impl View {
     fn finish(&self, fh: FileHandle) -> Result<()> {
         if self.untracked_fd(fh)?.is_some() {
             // Closing the descriptor is all an untracked release does.
-            self.handles()?.entries.remove(&fh.0);
+            self.handles()?.take(fh.0);
             return Ok(());
         }
         // The handles' lock, then the actor's, never both. The close is
         // begun here, under the lock, so this view's later requests find it
         // begun; its save is decided and landed on the view's save worker.
-        let entry = self.handles()?.entries.remove(&fh.0).ok_or(Errno::EBADF)?;
+        let entry = self.handles()?.take(fh.0).ok_or(Errno::EBADF)?;
         let Open::Write { handle, .. } = entry else {
             return Ok(());
         };
@@ -1862,19 +1937,12 @@ impl Filesystem for View {
                     }
                     let handle = v.anonymous_open(attrs).map_err(errno)?;
                     let object = v.open_object(handle).map_err(errno)?;
-                    let mut handles = view.handles()?;
-                    let fh = handles.next;
-                    handles.next += 1;
-                    handles.entries.insert(
-                        fh,
-                        Open::Write {
-                            handle,
-                            append: flags & libc::O_APPEND != 0,
-                            readable: flags & libc::O_ACCMODE == libc::O_RDWR,
-                            sync: sync_flags(flags),
-                        },
-                    );
-                    drop(handles);
+                    let fh = view.handles()?.add(Open::Write {
+                        handle,
+                        append: flags & libc::O_APPEND != 0,
+                        readable: flags & libc::O_ACCMODE == libc::O_RDWR,
+                        sync: sync_flags(flags),
+                    });
                     let ino = tracked_inode(object)?;
                     Ok((fh, view.attr(&v, ino, Some(FileHandle(fh)))?))
                 })()
@@ -2587,14 +2655,55 @@ mod tests {
             saves: Arc::new(SaveWorker::start(session.tree()).unwrap()),
             members: Arc::default(),
             session,
-            handles: Arc::new(Mutex::new(Handles {
-                next: 1,
-                entries: BTreeMap::new(),
-            })),
+            handles: Arc::new(Mutex::new(Handles::new(Arc::default()))),
             untracked: Arc::new(Untracked::new(area, false)),
             notifier: Arc::default(),
             in_durable: Arc::default(),
         }
+    }
+
+    /// Two views of one host count their files together: 2 open, then 0
+    /// once both are released, and that fall to zero is one quiet moment; a
+    /// view that ends with a file open releases it.
+    ///
+    /// Mutation: each view counted on its own (`Handles::new` ignoring the
+    /// host's count) → red.
+    #[test]
+    fn open_files_are_counted_across_the_views_of_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sessions = Sessions::new(new_actor(tmp.path()));
+        let files = Arc::new(OpenFiles::default());
+        let counted = |label: &str, sessions: &mut Sessions| {
+            let mut view = view(writing(sessions, label));
+            view.handles = Arc::new(Mutex::new(Handles::new(Arc::clone(&files))));
+            view
+        };
+        let (a, b) = (counted("a", &mut sessions), counted("b", &mut sessions));
+        let open = |view: &View, name: &str| {
+            let mut v = view.actor().unwrap();
+            let (fh, _) = view
+                .open_file(&mut v, name, libc::O_WRONLY | libc::O_CREAT, Some(ATTRS))
+                .unwrap();
+            fh
+        };
+        let (fa, fb) = (open(&a, "a.txt"), open(&b, "b.txt"));
+        assert_eq!((files.now(), files.quiet()), (2, 0));
+        a.finish(FileHandle(fa)).unwrap();
+        assert_eq!((files.now(), files.quiet()), (1, 0));
+        b.finish(FileHandle(fb)).unwrap();
+        assert_eq!((files.now(), files.quiet()), (0, 1), "one quiet moment");
+        let again = open(&a, "a.txt");
+        assert_eq!(files.now(), 1);
+        assert!(b.finish(FileHandle(again)).is_err(), "not b's handle");
+        assert_eq!(files.now(), 1);
+        a.saves.drain();
+        b.saves.drain();
+        drop((a, b));
+        assert_eq!(
+            (files.now(), files.quiet()),
+            (0, 2),
+            "a view's end releases"
+        );
     }
 
     fn host(sessions: &Sessions, state: &Path) -> ViewHost {
@@ -2898,11 +3007,10 @@ mod tests {
         }
     }
 
-    /// A time set of a file with a pending save waits for it, with nothing
-    /// done and the times left to retry: the save's landing, which moves
-    /// the modification time, does not undo it.
+    /// A time set of a file with a pending save is done at once, and the
+    /// save's landing keeps it: a landing moves no time.
     #[test]
-    fn a_time_set_of_a_pending_file_waits_for_its_save() {
+    fn a_time_set_of_a_pending_file_is_kept_by_its_landing() {
         let tmp = tempfile::tempdir().unwrap();
         let mut sessions = Sessions::new(new_actor(tmp.path()));
         let view = view(writing(&mut sessions, "client"));
@@ -2916,22 +3024,17 @@ mod tests {
         };
         {
             let mut volume = view.actor().unwrap();
-            let step = view
+            let PathStep::Done(attr) = view
                 .set_attrs(&mut volume, ino, &mut changes, None)
-                .unwrap();
-            assert!(matches!(step, PathStep::WaitFor(_)), "the time set ran");
+                .unwrap()
+            else {
+                panic!("the time set waited");
+            };
+            assert_eq!(attr.mtime, at);
         }
-        assert!(changes.mode.is_none(), "the mode, done, is not retried");
-        assert!(changes.mtime.is_some(), "the time is retried");
         save.finish().unwrap();
-        let mut volume = view.actor().unwrap();
-        let PathStep::Done(attr) = view
-            .set_attrs(&mut volume, ino, &mut changes, None)
-            .unwrap()
-        else {
-            panic!("refused after the landing");
-        };
-        assert_eq!(attr.mtime, at);
+        let volume = view.actor().unwrap();
+        assert_eq!(volume.node("a").unwrap().meta.mode.bits(), 0o600);
         assert_eq!(
             volume.node("a").unwrap().times.mtime_ns,
             1_000_000_000_000_000_005
@@ -3717,6 +3820,41 @@ mod tests {
         assert!(area.join("t.db").exists() && !area.join("s.db").exists());
     }
 
+    /// A backing file's number that an unlink freed before the view
+    /// forgot its name, given by the area's filesystem to a new file at
+    /// another name, is a new inode: one inode is never two files. The
+    /// unlinked file's inode keeps its name until the view forgets it, and
+    /// that forget leaves the new file's inode. A hard link's second name
+    /// is the same inode.
+    #[test]
+    fn a_reused_file_number_is_a_new_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sessions = Sessions::new(groups_volume(tmp.path()));
+        let view = view(writing(&mut sessions, "client"));
+        let area = view.session.untracked_area().unwrap().path().to_owned();
+        std::fs::create_dir(area.join("a")).unwrap();
+        std::fs::create_dir(area.join("b")).unwrap();
+        std::fs::write(area.join("a/x.log"), b"x").unwrap();
+        let old = view.untracked.lookup("a/x.log").unwrap().unwrap().ino;
+        std::fs::hard_link(area.join("a/x.log"), area.join("b/l.log")).unwrap();
+        let linked = view.untracked.lookup("b/l.log").unwrap().unwrap().ino;
+        assert_eq!(linked, old, "a hard link's second name is its inode");
+        std::fs::remove_file(area.join("b/l.log")).unwrap();
+        view.untracked.forget("b/l.log");
+        let st = rustix::fs::stat(area.join("a/x.log")).unwrap();
+        // The engine's unlink, its forget not yet run; the area's next
+        // file has the number it freed.
+        std::fs::remove_file(area.join("a/x.log")).unwrap();
+        std::fs::write(area.join("b/y.log"), b"y").unwrap();
+        let new = view.untracked.attr("b/y.log", &st).ino;
+        assert_ne!(new, old, "a reused number is a new inode");
+        assert_eq!(view.untracked.path(old), Ok("a/x.log".to_owned()));
+        view.untracked.forget("a/x.log");
+        assert_eq!(view.untracked.path(old), Err(Errno::ENOENT));
+        assert_eq!(view.untracked.path(new), Ok("b/y.log".to_owned()));
+        assert_eq!(view.untracked.attr("b/y.log", &st).ino, new);
+    }
+
     /// Set in [`member_kill_worker`]'s process: the volume's state area.
     const MEMBER_WORKER: &str = "AGENTFS_TREE_VIEW_MEMBER_WORKER";
 
@@ -3844,7 +3982,7 @@ mod tests {
 
     /// Set in a worker process: `<state>\n<mount point>`.
     const STALE_WORKER: &str = "AGENTFS_STALE_VIEW_WORKER";
-    /// What a worker prints once its view is up and written.
+    /// What a worker prints once its view is up.
     const STALE_READY: &str = "agentfs-stale-view-ready";
 
     /// Fails loudly unless this process may mount and stack.
@@ -3855,8 +3993,14 @@ mod tests {
     }
 
     /// In a worker: serves the volume at `state` with a writable root view
-    /// at the mount point, writes `kept`, says so, and waits to be killed.
-    /// Outside one: nothing.
+    /// at the mount point, says so, and waits to be killed. Outside one:
+    /// nothing.
+    ///
+    /// A serving process never holds a file on its own mount: a tree Git
+    /// child it forks inherits the open file, and after the kill that
+    /// child's close sends a FLUSH that waits forever, on a connection the
+    /// child's own inherited `/dev/fuse` keeps alive while it holds the
+    /// lease. So the test writes through the view, not the worker.
     fn stale_worker() {
         let Ok(spec) = std::env::var(STALE_WORKER) else {
             return;
@@ -3870,7 +4014,6 @@ mod tests {
         binding.grant = Grant::live_read_write(TreeId::Root, Consistency::PerFile);
         host.open(MountPoint(PathBuf::from(at)), binding, OPTIONS)
             .unwrap();
-        std::fs::write(Path::new(at).join("kept"), b"kept\n").unwrap();
         println!("{STALE_READY}");
         loop {
             std::thread::park();
@@ -3878,8 +4021,10 @@ mod tests {
     }
 
     /// Leaves a stale view of the volume at `state` on `at`: a worker
-    /// process serves it, and is killed once it said it wrote. Returns once
-    /// the volume's lease is free ([`kill_worker`]).
+    /// process serves it, this process writes `kept` through it, and the
+    /// worker is killed. The write is this process's, never the worker's
+    /// ([`stale_worker`]). Returns once the volume's lease is free
+    /// ([`kill_worker`]).
     fn leave_stale_view(test: &str, state: &Path, at: &Path) {
         use std::io::BufRead as _;
         let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
@@ -3902,8 +4047,13 @@ mod tests {
             .lines()
             .map_while(io::Result::ok)
             .any(|l| l.contains(STALE_READY));
+        let wrote = ready.then(|| std::fs::write(at.join("kept"), b"kept\n"));
         kill_worker(&mut worker, state);
         assert!(ready, "the worker never served its view");
+        assert!(
+            matches!(wrote, Some(Ok(()))),
+            "kept was written through the view: {wrote:?}"
+        );
         assert!(
             matches!(stale::mount_state(at).unwrap(), MountState::Stale { .. }),
             "the killed worker's view is stale"

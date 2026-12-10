@@ -1,6 +1,6 @@
 //! Replication's contract (docs/remotes.md): how a volume's record is named on a
-//! remote, the one port a remote is reached through, and what one attempt
-//! settled. Every remote gets the volume's carried refs under its prefix,
+//! remote and what one attempt settled. A remote is reached through the ports
+//! in [`crate::remote`]. Every remote gets the volume's carried refs under its prefix,
 //! `refs/agentfs/<volume>/v<MAJOR>/` and `refs/notes/agentfs/<volume>/v<MAJOR>/`;
 //! a remote with a published name also gets the root as the plain branch
 //! `refs/heads/<published name>`. A ref is only created or fast-forwarded: no
@@ -11,9 +11,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::name::{PublishedName, RemoteName, VolumeName};
+use crate::name::{Label, PublishedName, RemoteName, VolumeName};
+use crate::remote::AlarmLabel;
 use crate::tree::{ForkId, TreeId};
 use crate::volume::VolumeId;
+
+pub mod line;
 
 /// The release major, a level of every prefix: history stays compatible
 /// within a major (the owner, 2026-11-02), so another major's refs are never
@@ -151,6 +154,68 @@ impl Prefix {
         RemoteRef(format!("{under}diverged/{}/{found}", of.path()))
     }
 
+    /// `refs/agentfs/<volume>/v<MAJOR>/line`: on a home, the line's
+    /// snapshot ([`LineSnapshot`]), one commit whose parents are every
+    /// carried ref's tip, moved by every push of the line and leased at the
+    /// value its writer last read. Never carried, laid out or sent to a
+    /// mirror.
+    pub fn line(&self) -> RemoteRef {
+        RemoteRef(format!("{}line", self.refs()))
+    }
+
+    /// Where a fenced writer's value of `of` goes on its home, when the
+    /// home's line lacks it: `refs/agentfs/<volume>/v<MAJOR>/fenced/<hold>/`
+    /// `<root, or rows/<chain>>`, and for a notes ref
+    /// `refs/notes/agentfs/<volume>/v<MAJOR>/fenced/<hold>/<verify or
+    /// verify-evidence>`. Named after the writer's own hold, so two fenced
+    /// writers never share one, and a retry or a restart finds the same
+    /// name.
+    pub fn fenced(&self, hold: &Label, of: CarriedRef) -> RemoteRef {
+        let under = match of {
+            CarriedRef::Verify | CarriedRef::Evidence => self.notes(),
+            CarriedRef::Root | CarriedRef::Row(_) => self.refs(),
+        };
+        RemoteRef(format!("{under}fenced/{hold}/{}", of.path()))
+    }
+
+    /// `refs/agentfs/<volume>/v<MAJOR>/fenced/<hold>/line`: where a take
+    /// from a held line whose value is not a take saves the value it
+    /// replaced, created once, so the hold it fenced keeps a ref that
+    /// reaches its last landed write.
+    pub fn fenced_line(&self, hold: &Label) -> RemoteRef {
+        RemoteRef(format!("{}fenced/{hold}/line", self.refs()))
+    }
+
+    /// Where a fenced writer's collision ref goes on its home:
+    /// `refs/agentfs/<volume>/v<MAJOR>/fenced/<hold>/collisions/<tree>/<loser>`.
+    pub fn fenced_collision(&self, hold: &Label, tree: TreeId, loser: CommitId) -> RemoteRef {
+        RemoteRef(format!(
+            "{}fenced/{hold}/collisions/{tree}/{loser}",
+            self.refs()
+        ))
+    }
+
+    /// What one listed name under this prefix is on a home; none for a
+    /// name outside it. The one reader of the names the methods above
+    /// build.
+    pub fn classify(&self, name: &str) -> Option<HomeName> {
+        if let Some(rest) = name.strip_prefix(&self.notes()) {
+            return Some(match rest {
+                "verify" | "verify-evidence" => HomeName::Carried,
+                _ if rest.starts_with("fenced/") => HomeName::Fenced,
+                _ => HomeName::Other,
+            });
+        }
+        let rest = name.strip_prefix(&self.refs())?;
+        Some(match rest {
+            "root" => HomeName::Carried,
+            "line" => HomeName::Line,
+            _ if rest.starts_with("rows/") || rest.starts_with("collisions/") => HomeName::Carried,
+            _ if rest.starts_with("fenced/") => HomeName::Fenced,
+            _ => HomeName::Other,
+        })
+    }
+
     /// `refs/agentfs/<volume>/v<MAJOR>/inbox/<n>`: where patch `n` is
     /// queued, on a remote and in the volume's `inbox.git` alike
     /// (docs/patches.md). Never deleted; `patch submit --replace` and `--skip` move it,
@@ -164,6 +229,34 @@ impl Prefix {
         format!("{}inbox/", self.refs())
     }
 
+    /// `name` as one of this prefix's refs, when a home's listing returned
+    /// it under [`Prefix::refs`] or [`Prefix::notes`]; none for any other
+    /// name.
+    pub fn under(&self, name: &str) -> Option<RemoteRef> {
+        name.strip_prefix(&self.refs())
+            .or_else(|| name.strip_prefix(&self.notes()))
+            .filter(|rest| !rest.is_empty())
+            .map(|_| RemoteRef(name.to_owned()))
+    }
+
+    /// What every client row's name under the prefix starts with:
+    /// `<refs>rows/clients/`.
+    pub fn client_rows(&self) -> String {
+        format!("{}rows/clients/", self.refs())
+    }
+
+    /// What every fork's row name under the prefix starts with, its fork
+    /// number after it: `<refs>rows/trees/fork/`.
+    pub fn fork_rows(&self) -> String {
+        format!("{}rows/trees/fork/", self.refs())
+    }
+
+    /// `atomic-probe`: the ref a home's dry-run push names to read whether
+    /// it advertises atomic pushes; never written.
+    pub fn atomic_probe(&self) -> RemoteRef {
+        RemoteRef(format!("{}atomic-probe", self.refs()))
+    }
+
     /// `refs/agentfs/<volume>/v<MAJOR>/`: where the prefix's refs live.
     pub fn refs(&self) -> String {
         format!("refs/agentfs/{}/v{MAJOR}/", self.volume)
@@ -174,6 +267,20 @@ impl Prefix {
     pub fn notes(&self) -> String {
         format!("refs/notes/agentfs/{}/v{MAJOR}/", self.volume)
     }
+}
+
+/// What a name under a volume's prefix is on its home ([`Prefix::classify`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeName {
+    /// `root`, `rows/*`, `collisions/*`, `verify` or `verify-evidence`: the
+    /// line's own refs.
+    Carried,
+    /// `line`.
+    Line,
+    /// `fenced/<hold>/...`: a fenced writer's saves.
+    Fenced,
+    /// Anything else under the prefix (`inbox/*`, a mirror's `diverged/*`).
+    Other,
 }
 
 impl RowRef {
@@ -227,61 +334,19 @@ impl RemoteRef {
         Self(format!("refs/heads/{name}"))
     }
 
+    /// Whether this is a published branch: every other ref a volume writes
+    /// is under its [`Prefix`], never under `refs/heads/`.
+    pub fn is_published(&self) -> bool {
+        self.0.starts_with("refs/heads/")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// How a remote ref may move: the only two. There is no deletion and no force.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Rule {
-    /// Created if absent; left if it holds the commit already; else the
-    /// claim fails. Collision refs.
-    CreateOnly,
-    /// Created if absent, or moved from a commit on this volume's history
-    /// (the value or an ancestor of it) to the value; else the claim fails.
-    FastForward,
-}
-
-/// One ref a push sends. `new` is always a commit, so no push deletes (the
-/// tree engine's own `RefUpdate`, which may delete, is a local ref write and
-/// never reaches a remote).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RefPush {
-    pub name: RemoteRef,
-    pub new: CommitId,
-    pub rule: Rule,
-}
-
-/// What a remote did with one sent update.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Applied {
-    Created,
-    FastForwarded {
-        from: CommitId,
-    },
-    /// It held the commit already.
-    UpToDate,
-    /// The remote refused this ref (a hook, a protected branch): its message.
-    Refused(String),
-}
-
-/// What one push did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PushReport {
-    /// Every claim held, judged on the values the remote reported in the
-    /// push's own connection: each update with what the remote did.
-    Sent(Vec<(RemoteRef, Applied)>),
-    /// At least one claim failed: each such ref with the commit the remote
-    /// held. Nothing was sent. On a local or `file://` remote the claims are
-    /// judged in the negotiation but the update does not compare and swap
-    /// (libgit2's local transport), so a writer racing between the two is
-    /// overwritten there; a smart HTTP or SSH server compares, and a lost
-    /// race is that ref's [`Applied::Refused`].
-    Stopped(Vec<(RemoteRef, CommitId)>),
-}
-
-/// Who made a remote's commit, from its [`crate::volume::VOLUME_ID_TRAILER`].
+/// Who made a remote's commit, from its [`crate::volume::VOLUME_ID_TRAILER`]
+/// ([`crate::remote::LineObjects::owner`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TipOwner {
     Volume(VolumeId),
@@ -315,11 +380,15 @@ pub enum PushFailureKind {
     /// `agentfsMaxPushSize`, so it can never be pushed in
     /// steps; nothing was sent.
     TooLarge,
+    /// The remote answered with an HTTP redirect, which is never followed
+    /// so a credential never reaches another host: the remote's URL must be
+    /// the one it redirects to.
+    Redirected,
 }
 
 impl PushFailureKind {
     /// `unreachable`, `auth`, `untrusted_host`, `non_fast_forward`, `refused`,
-    /// `local`, `too_large`.
+    /// `local`, `too_large`, `redirected`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unreachable => "unreachable",
@@ -329,6 +398,7 @@ impl PushFailureKind {
             Self::Refused => "refused",
             Self::Local => "local",
             Self::TooLarge => "too_large",
+            Self::Redirected => "redirected",
         }
     }
 }
@@ -341,47 +411,62 @@ impl std::fmt::Display for PushFailureKind {
     }
 }
 
-/// Why a call on a [`Remote`] reached no result.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum RemoteError {
-    /// No result was read. Before the update starts nothing changed; a
-    /// connection lost after a smart server applied the update may have
-    /// moved refs, which the next attempt reads from what the remote then
-    /// holds. `message` is scrubbed of any userinfo in the remote's URL.
-    #[error("{message}")]
-    Failed {
-        kind: PushFailureKind,
-        message: String,
-    },
-    /// The stop cancelled the call before it sent anything. Not a failure.
-    #[error("cancelled by the stop")]
-    Cancelled,
+/// The counters a laid-out cache's journal continues past: the highest each
+/// carries on its home's line (docs/remotes.md, "Homes"). Read from the
+/// line's tips: `events` from each tip's `Agentfs-Event`, `opens` from the
+/// root tip's `Agentfs-Open`, `forks` from the `rows/trees/fork/<n>` names,
+/// `clients` from the clients rows' ordinals. A journal record, an open, a
+/// fork and a client are each numbered by the step that made them, so one
+/// floor of record numbers covers all four; each is kept apart so a
+/// counter that stops sharing the steps keeps its own floor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Floors {
+    pub events: u64,
+    pub opens: u64,
+    pub forks: u64,
+    pub clients: u64,
 }
 
-/// Replication's port to one remote; `agentfs-transport` implements it over
-/// git's smart protocols and local paths.
-pub trait Remote {
-    /// One push of `updates`: connect, read what the remote holds of each in
-    /// this connection, judge each by its [`Rule`] against this volume's
-    /// history (a commit the volume's store lacks is not on it), and send
-    /// only if every claim holds. Never forces, never deletes.
-    ///
-    /// # Errors
-    ///
-    /// [`RemoteError`]: no result reached (unreachable, refused credentials,
-    /// an untrusted host, a refused push), or cancelled.
-    fn push(&mut self, pushes: &[RefPush]) -> Result<PushReport, RemoteError>;
+impl Floors {
+    /// The first record number a laid-out journal may hand out: one past
+    /// the highest floor.
+    pub fn next_record(&self) -> u64 {
+        self.events
+            .max(self.opens)
+            .max(self.forks)
+            .max(self.clients)
+            .saturating_add(1)
+    }
+}
 
-    /// Whose commit `tip` is, the commit the remote's `at` held in a stopped
-    /// push: read from the volume's store when it holds it; from a local or
-    /// `file://` remote read in place, opened read-only; else fetched alone
-    /// (depth 1) from the remote into scratch space, never into the volume's
-    /// store. A stop cancels the fetch.
-    ///
-    /// # Errors
-    ///
-    /// As [`Remote::push`].
-    fn owner_of(&mut self, at: &RemoteRef, tip: CommitId) -> Result<TipOwner, RemoteError>;
+/// A home's `line` (docs/remotes.md, "Homes"), read whole: the one commit
+/// fetched by name, with full history, whose parents are every carried
+/// ref's tip, each named by an `Agentfs-Line-Ref` trailer. The token every
+/// push of the line leases, and what a cache is laid out from: a listing's
+/// ref values never are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSnapshot {
+    /// The `line` commit: the value its next push leases.
+    pub value: CommitId,
+    /// `root`'s tip on the line.
+    pub root: CommitId,
+    /// The volume whose commit the root tip is, by its
+    /// [`crate::volume::VOLUME_ID_TRAILER`].
+    pub owner: TipOwner,
+    /// Every carried ref on the line and its tip, root, rows, collisions and
+    /// notes refs included; never `line` or a save.
+    pub carried: Vec<(RemoteRef, CommitId)>,
+    pub floors: Floors,
+}
+
+impl LineSnapshot {
+    /// The tip the line holds for `at`, if any.
+    pub fn tip(&self, at: &RemoteRef) -> Option<CommitId> {
+        self.carried
+            .iter()
+            .find(|(name, _)| name == at)
+            .map(|(_, tip)| *tip)
+    }
 }
 
 /// The refs a mirror carries to every remote, as built at one point: read
@@ -403,7 +488,7 @@ pub struct Carried {
 }
 
 /// One remote as the operator configured it and the transport admitted
-/// (`agentfs_transport::git_remote::check`): where pushes go, the published
+/// (`agentfs_transport::program::check`): where pushes go, the published
 /// name, and where its secrets lie. Paths only, and a URL with no password
 /// and no token: no secret byte is held here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,7 +504,7 @@ pub struct RemoteSpec {
     pub proxy: Option<ProxySpec>,
 }
 
-/// Where one remote's secrets lie, each an absolute path.
+/// Where one remote's secrets and trust anchors lie, each an absolute path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialFiles {
     /// `agentfsCredentials`.
@@ -432,6 +517,10 @@ pub struct CredentialFiles {
     pub ssh_agent: Option<PathBuf>,
     /// `agentfsKnownHosts`.
     pub known_hosts: Option<PathBuf>,
+    /// `agentfsCAInfo`: the certificates an `https` home's server
+    /// certificate is checked against, in place of the system's. Read only
+    /// by a home (the `git` program, docs/remotes.md "Homes").
+    pub ca_info: Option<PathBuf>,
 }
 
 impl CredentialFiles {
@@ -444,6 +533,7 @@ impl CredentialFiles {
             ("agentfsSshKeyPassphrase", &self.ssh_key_passphrase),
             ("agentfsSshAgent", &self.ssh_agent),
             ("agentfsKnownHosts", &self.known_hosts),
+            ("agentfsCAInfo", &self.ca_info),
         ]
         .into_iter()
         .filter_map(|(key, path)| path.as_deref().map(|path| (key, path)))
@@ -514,8 +604,9 @@ pub enum Outcome {
     /// nothing was sent.
     HeldBy { holder: VolumeId },
     /// No push reached a result; the next attempt waits `retry_in`.
+    /// `label` is the alarm's, from what the remote or this side said.
     Failed {
-        kind: PushFailureKind,
+        label: AlarmLabel,
         message: String,
         retry_in: Duration,
     },
@@ -542,6 +633,29 @@ mod tests {
 
     fn prefix() -> Prefix {
         Prefix::of(&VolumeName::parse("vol-a").unwrap())
+    }
+
+    /// The first record past a lay-out is one past the highest floor,
+    /// whichever counter holds it.
+    #[test]
+    fn the_next_record_is_past_every_floor() {
+        let zero = Floors::default();
+        assert_eq!(zero.next_record(), 1);
+        for (n, floors) in [
+            Floors { events: 9, ..zero },
+            Floors { opens: 9, ..zero },
+            Floors { forks: 9, ..zero },
+            Floors { clients: 9, ..zero },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let floors = Floors {
+                events: floors.events.max(3),
+                ..floors
+            };
+            assert_eq!(floors.next_record(), 10, "field {n}: {floors:?}");
+        }
     }
 
     #[test]
@@ -609,10 +723,82 @@ mod tests {
             p.collision(TreeId::Fork(7), commit(1)).as_str(),
             format!("refs/agentfs/vol-a/{v}/collisions/fork/7/{}", commit(1))
         );
+        assert_eq!(p.line().as_str(), format!("refs/agentfs/vol-a/{v}/line"));
+        assert_eq!(
+            p.carried(CarriedRef::Row(RowRef::Trees(fork)))
+                .as_str()
+                .strip_prefix(&p.fork_rows()),
+            Some("7")
+        );
+        assert!(
+            p.carried(CarriedRef::Row(RowRef::Clients(TreeId::Root)))
+                .as_str()
+                .starts_with(&p.client_rows())
+        );
+        assert_eq!(
+            p.atomic_probe().as_str(),
+            format!("refs/agentfs/vol-a/{v}/atomic-probe")
+        );
+        let hold = Label::parse("pod-1").unwrap();
+        assert_eq!(
+            p.fenced(&hold, CarriedRef::Row(RowRef::Volume)).as_str(),
+            format!("refs/agentfs/vol-a/{v}/fenced/pod-1/rows/volume")
+        );
+        assert_eq!(
+            p.fenced(&hold, CarriedRef::Verify).as_str(),
+            format!("refs/notes/agentfs/vol-a/{v}/fenced/pod-1/verify")
+        );
+        assert_eq!(
+            p.fenced_collision(&hold, TreeId::Fork(7), commit(1))
+                .as_str(),
+            format!(
+                "refs/agentfs/vol-a/{v}/fenced/pod-1/collisions/fork/7/{}",
+                commit(1)
+            )
+        );
         assert_eq!(
             RemoteRef::published(&PublishedName::parse("main").unwrap()).as_str(),
             "refs/heads/main"
         );
+    }
+
+    /// Every name a home holds is classified as the method that built it.
+    #[test]
+    fn every_name_on_a_home_is_classified() {
+        let p = prefix();
+        let hold = Label::parse("pod-1").unwrap();
+        let cases = [
+            (p.carried(CarriedRef::Root), Some(HomeName::Carried)),
+            (
+                p.carried(CarriedRef::Row(RowRef::Patches)),
+                Some(HomeName::Carried),
+            ),
+            (p.carried(CarriedRef::Evidence), Some(HomeName::Carried)),
+            (
+                p.collision(TreeId::Root, commit(1)),
+                Some(HomeName::Carried),
+            ),
+            (p.line(), Some(HomeName::Line)),
+            (p.fenced(&hold, CarriedRef::Root), Some(HomeName::Fenced)),
+            (p.fenced(&hold, CarriedRef::Verify), Some(HomeName::Fenced)),
+            (
+                p.fenced_collision(&hold, TreeId::Root, commit(1)),
+                Some(HomeName::Fenced),
+            ),
+            (
+                p.diverged(CarriedRef::Root, commit(2)),
+                Some(HomeName::Other),
+            ),
+            (
+                p.inbox(crate::patches::PatchNumber::new(1).unwrap()),
+                Some(HomeName::Other),
+            ),
+        ];
+        for (name, want) in cases {
+            assert_eq!(p.classify(name.as_str()), want, "{}", name.as_str());
+        }
+        assert_eq!(p.classify("refs/heads/main"), None);
+        assert_eq!(p.classify("refs/agentfs/vol-ab/v0/root"), None);
     }
 
     /// Every save is named by its ref and the found commit: no two refs,

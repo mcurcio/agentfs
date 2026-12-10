@@ -2,8 +2,9 @@
 //! claim, and hands them to the [`Supervisor`]. There is no stage step:
 //! NodePublish opens the pod's view at the kubelet's target on the volume's
 //! host. NodeGetInfo reports this node's topology
-//! ([`crate::identity::TOPOLOGY_KEY`]), which the kubelet puts on the node
-//! as a label and the PVs' node affinity matches.
+//! ([`crate::identity::TOPOLOGY_KEY`]) and the plugin's
+//! ([`crate::identity::PLUGIN_TOPOLOGY_KEY`]), which the kubelet puts on
+//! the node as labels and the PVs' node affinity matches.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,8 +30,12 @@ use agentfs_contracts::name::ForkKey;
 use crate::controller::{inspect, recording_format};
 use crate::error::Error;
 use crate::layout::validate_handle;
-use crate::params::{VolumeParams, is_ephemeral, pod_context};
+use agentfs_contracts::identity::{IDENTITY_KEY, LoginKind};
+use agentfs_contracts::volume::VolumeHome;
+
+use crate::params::{LegacyVolume, VolumeContext, VolumeParams, is_ephemeral, pod_context};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
+use crate::server_home::Login;
 use crate::supervisor::{Supervisor, ViewSpec};
 use crate::volume::check_capability;
 
@@ -89,30 +94,155 @@ fn node_capability(t: rpc::Type) -> NodeServiceCapability {
     }
 }
 
+/// What a volume context tells NodePublish, read by
+/// [`VolumeContext::parse`].
+#[derive(Debug, Clone)]
+enum NodeClaim {
+    /// An identity record: today's claim.
+    Claim(VolumeParams),
+    /// A context of a release before identity records: node-homed, its
+    /// claim record (or, with none, its state's name) decides.
+    Legacy(LegacyVolume),
+    /// A fork claim's, or a context with no identity record that names no
+    /// volume: the claim record decides.
+    None,
+}
+
+impl NodeClaim {
+    fn params(&self) -> Option<&VolumeParams> {
+        match self {
+            Self::Claim(params) => Some(params),
+            Self::Legacy(_) | Self::None => None,
+        }
+    }
+}
+
+/// The claim a volume context names. An identity record that does not
+/// parse, or whose volume id is not the handle, is `INVALID_ARGUMENT`.
+fn claim(handle: &str, context: &HashMap<String, String>) -> Result<NodeClaim, Error> {
+    match VolumeContext::parse(handle, context) {
+        Ok(VolumeContext::Claim(params)) => Ok(NodeClaim::Claim(params)),
+        Ok(VolumeContext::Legacy(legacy)) => Ok(NodeClaim::Legacy(legacy)),
+        Ok(VolumeContext::Fork { .. }) => Ok(NodeClaim::None),
+        Err(e) if context.contains_key(IDENTITY_KEY) => Err(Error::InvalidArgument(e.to_string())),
+        Err(_) => Ok(NodeClaim::None),
+    }
+}
+
 impl NodeService {
-    /// The view NodePublish opens: the claim's own volume, or a fork
-    /// claim's fork in its source's, from its `csi.json`, or a static PV over a kept volume, adopted (its
-    /// `csi.json` written) only over a tree volume of the asked name.
-    async fn resolve(
+    /// For a volume homed or mirrored on the chart's git server
+    /// (`serverMirror`), the volume's writer login as the kubelet
+    /// brought it from the Secret the PV names (`nodePublishSecretRef`),
+    /// stored before the host starts: `FAILED_PRECONDITION` when it is
+    /// missing, or its user is not the writer of this claim's volume id
+    /// (another volume's Secret). The producer's login is never written on
+    /// a node.
+    fn store_server_login(
         &self,
         handle: &str,
-        volume_context: &HashMap<String, String>,
-    ) -> Result<(String, TreeRef), Error> {
+        params: &VolumeParams,
+        secrets: &HashMap<String, String>,
+    ) -> Result<(), Error> {
+        if !matches!(params.home(), VolumeHome::Server(_))
+            && params.identity.server_mirror.is_none()
+        {
+            return Ok(());
+        }
+        let login = Login::from_secrets(secrets).ok_or_else(|| {
+            Error::FailedPrecondition(format!(
+                "volume {handle} is on the chart's git server, and NodePublish brought no login: \
+                 its PV must name its own Secret agentfs-home-<pv> (nodePublishSecretRef, which \
+                 the class's csi.storage.k8s.io/node-publish-secret-name sets)"
+            ))
+        })?;
+        match login.user() {
+            Ok(user) if user.volume == params.id() && user.kind == LoginKind::Writer => {}
+            _ => {
+                return Err(Error::FailedPrecondition(format!(
+                    "volume {handle}'s login is {:?}, not a writer of volume {handle}: its PV \
+                     names another volume's Secret",
+                    login.username
+                )));
+            }
+        }
+        self.supervisor.store_login(handle, &login)
+    }
+
+    /// The view NodePublish opens: the claim's own volume, or a fork
+    /// claim's fork in its source's, from its `csi.json`; a remote-backed
+    /// volume's root (its identity names a home), its `csi.json` written so
+    /// its host lays the cache out; or a static PV over a kept volume,
+    /// adopted (its `csi.json` written) only over a tree volume of the
+    /// identity's name and id.
+    async fn resolve(&self, handle: &str, claim: &NodeClaim) -> Result<(String, TreeRef), Error> {
+        let params = claim.params();
         let config = self.supervisor.config();
         let layout = &config.layout;
         let found = inspect(layout, handle)?;
         if found == Found::Other {
             return Err(recording_format(layout, handle));
         }
+        let remote_context = params.is_some_and(VolumeParams::is_remote);
         if let Some(record) = records::load_claim(layout, handle)? {
+            // The claim record is this node's knowledge of the volume: a
+            // context that says remote-backed never turns a node-homed
+            // volume or a fork claim into one.
+            if remote_context && !matches!(record.claim, ClaimKind::Remote { .. }) {
+                return Err(Error::FailedPrecondition(format!(
+                    "volume {handle} is not remote-backed on node {}: its claim record names \
+                     a node-homed volume or a fork claim, and the PV's context names a home",
+                    config.node_id
+                )));
+            }
             return match record.claim {
                 ClaimKind::Volume { .. } => Ok((handle.to_owned(), TreeRef::Root)),
+                // A remote-backed volume's cache, served or laid out by its host.
+                ClaimKind::Remote { .. } => Ok((handle.to_owned(), TreeRef::Root)),
                 // A fork claim's view: its fork, on its source volume's host.
                 ClaimKind::Fork { source } => {
                     let key = ForkKey::parse(handle).map_err(|e| Error::Internal(e.to_string()))?;
                     Ok((source, TreeRef::Fork(key)))
                 }
             };
+        }
+        if let Some(params) = params.filter(|p| p.is_remote()) {
+            if matches!(found, Found::Volume(_)) {
+                // A node-homed volume's state with no claim record (a kept
+                // volume): never served as a remote-backed cache.
+                return Err(Error::FailedPrecondition(format!(
+                    "volume {handle} is not remote-backed on node {}: a node-homed volume's \
+                     state is here, and the PV's context names a home",
+                    config.node_id
+                )));
+            }
+            let home = params.home().remote().ok_or_else(|| {
+                Error::Internal(format!(
+                    "volume {handle}: a remote-backed home names no remote"
+                ))
+            })?;
+            let install = match params.home() {
+                VolumeHome::Server(repo) => Some(repo.install().as_str().to_owned()),
+                _ => None,
+            };
+            // A remote-backed volume: its claim record names its home, and
+            // its host lays the cache out (or serves the one left here).
+            crate::volume::profile_config(layout, &params.profile)?;
+            records::store_claim(
+                layout,
+                handle,
+                &ClaimRecord {
+                    v: RECORD_VERSION,
+                    capacity_bytes: 0,
+                    claim: ClaimKind::Remote {
+                        name: params.name().clone(),
+                        profile: params.profile.clone(),
+                        home,
+                        id: params.id(),
+                        install,
+                    },
+                },
+            )?;
+            return Ok((handle.to_owned(), TreeRef::Root));
         }
         let Found::Volume(identity) = found else {
             return Err(Error::NotFound(format!(
@@ -121,15 +251,38 @@ impl NodeService {
                 layout.base.display()
             )));
         };
-        let params = VolumeParams::from_static(handle, volume_context)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        if identity.name != params.name {
+        let adopted;
+        let (params, from) = match claim {
+            NodeClaim::Claim(params) => (params, "through a static PV"),
+            // A release before identity records: its state's name is the
+            // context's (its id is the state's own, which it chose).
+            NodeClaim::Legacy(legacy) => {
+                if identity.name != legacy.name {
+                    return Err(Error::AlreadyExists(format!(
+                        "volume {handle} holds agentfs volume {}, not {}",
+                        identity.name, legacy.name
+                    )));
+                }
+                adopted = VolumeParams::node_homed(legacy.profile.clone(), identity.clone());
+                (&adopted, "from a release before identity records")
+            }
+            NodeClaim::None => {
+                return Err(Error::InvalidArgument(format!(
+                    "volume {handle}: its volume context has no {IDENTITY_KEY} record, so names \
+                     no claim"
+                )));
+            }
+        };
+        if identity.name != *params.name() || identity.id != params.id() {
             return Err(Error::AlreadyExists(format!(
-                "volume {handle} holds agentfs volume {}, not {}",
-                identity.name, params.name
+                "volume {handle} holds agentfs volume {} ({}), not {} ({})",
+                identity.name,
+                identity.id.0.hyphenated(),
+                params.name(),
+                params.handle()
             )));
         }
-        self.supervisor.ensure(handle, &params).await?;
+        self.supervisor.ensure(handle, params).await?;
         records::store_claim(
             layout,
             handle,
@@ -137,14 +290,15 @@ impl NodeService {
                 v: RECORD_VERSION,
                 capacity_bytes: 0,
                 claim: ClaimKind::Volume {
-                    name: params.name.clone(),
+                    name: params.name().clone(),
                     profile: params.profile.clone(),
                 },
             },
         )?;
         eprintln!(
-            "adopted volume {handle} (agentfs volume {}, profile {}) through a static PV",
-            params.name, params.profile
+            "adopted volume {handle} (agentfs volume {}, profile {}) {from}",
+            params.name(),
+            params.profile
         );
         Ok((handle.to_owned(), TreeRef::Root))
     }
@@ -184,7 +338,11 @@ impl Node for NodeService {
         let handle = handle(&req.volume_id)?.to_owned();
         let pod = pod_context(&req.volume_context, &self.supervisor.config().node_id)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let (volume, tree) = self.resolve(&handle, &req.volume_context).await?;
+        let claim = claim(&handle, &req.volume_context)?;
+        if let Some(params) = claim.params() {
+            self.store_server_login(&handle, params, &req.secrets)?;
+        }
+        let (volume, tree) = self.resolve(&handle, &claim).await?;
         self.supervisor
             .publish(ViewSpec {
                 handle,
@@ -229,7 +387,7 @@ impl Node for NodeService {
     ) -> Result<Response<NodeGetInfoResponse>, Status> {
         let node_id = self.supervisor.config().node_id.clone();
         Ok(Response::new(NodeGetInfoResponse {
-            accessible_topology: Some(crate::controller::topology(&node_id)),
+            accessible_topology: Some(crate::controller::node_topology(&node_id)),
             node_id,
             max_volumes_per_node: 0,
         }))

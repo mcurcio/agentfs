@@ -1,5 +1,5 @@
 //! The recording engine's two pure deciders beside the branch rule's claim
-//! (`agentfs_transport::claim`; F8 "one branch per worktree", rule 2).
+//! (`crate::remote::claim`; F8 "one branch per worktree", rule 2).
 //!
 //! - [`start_branch_moved`]: has the branch a started volume came from
 //!   (its [`StartPoint`]) moved past the commit it was pinned at, to

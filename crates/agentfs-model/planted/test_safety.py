@@ -127,6 +127,19 @@ class NeverACatch(unittest.TestCase):
         asserted = libtest("r1_x", run.SCENARIOS, "assertion failed: collisions empty")
         self.assertEqual(run.classify(101, asserted), ("caught", [("r1_x", "assert")]))
 
+    def test_the_home_models_checks_are_catches_and_its_panics_are_not(self):
+        named = libtest("random_home_runs", run.HOME,
+                        "seed 3, step 4: home_i3: node 0's unpublish answered OK")
+        self.assertEqual(run.classify(101, named), ("caught", [("random_home_runs", "home_i3")]))
+        panicked = libtest("a_x", "crates/agentfs-model/src/home.rs", "a laid-out cache has a tip")
+        self.assertEqual(run.classify(101, panicked)[0], "SURVIVED")
+
+    def test_a_home_bug_runs_the_home_target_first(self):
+        src = ROOT / "crates/agentfs-model/src"
+        self.assertEqual(run.targets(src / "home/check.rs", src)[0], "home")
+        self.assertEqual(run.targets(src / "home.rs", src)[0], "home")
+        self.assertEqual(run.targets(src / "world.rs", src), run.LANDING)
+
 
 class Compare(unittest.TestCase):
     """A missing digest or a missing shard fails ci/model-digest.sh compare."""

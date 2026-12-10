@@ -674,23 +674,18 @@ impl SessionGuard<'_> {
         self.actor.set_meta(self.tree, path, attrs, by)
     }
 
-    /// `utimensat(2)` ([`TreeActor::set_times`]): refused with nothing done
-    /// while the file at `path` has a pending save, whose landing sets the
-    /// modification time; so a time set after a close is not undone by
-    /// that close's later landing.
+    /// `utimensat(2)` ([`TreeActor::set_times`]). It does not wait for a
+    /// pending save of the file: a save's landing moves no time (each
+    /// write moved them at its call), so a time set after a write, on the
+    /// open or after its close, is kept.
     pub fn set_times(
         &mut self,
         path: &str,
         atime: Option<SetTime>,
         mtime: Option<SetTime>,
-    ) -> Result<PathStep<()>> {
+    ) -> Result<()> {
         let by = self.writes_as.as_ref().ok_or(Error::ReadOnly)?;
-        if let Some(pending) = self.actor.pending_save(self.tree, path, self.retrying) {
-            return Ok(PathStep::WaitFor(pending));
-        }
-        self.actor
-            .set_times(self.tree, path, atime, mtime, by)
-            .map(PathStep::Done)
+        self.actor.set_times(self.tree, path, atime, mtime, by)
     }
 
     /// The pending save of the file at `path`, if it has one in flight:

@@ -476,7 +476,7 @@ and `restore` and `revert` refuse a recording state area, naming the
 |---|---|
 | `init` | Creates a tree volume, or finds it under the same name; prints `<name> <id> created\|found`. Safe to run at every start. Exit 1 for another name or format, 75 busy. `--include` sets the operator settings' includes; `--owner` the new root's owner |
 | `mount` | Serves a tree volume's root, and optionally a fork, as tree views until SIGINT, SIGTERM, the exit of `-- COMMAND` or an unmount |
-| `host` | Serves a tree volume's views on its parent's requests over its standard input, until EOF, SIGINT or SIGTERM ([below](#the-view-host-command)). The CSI node plugin runs one per volume in use |
+| `host` | Serves a tree volume's views on request over its control socket, a listening socket handed to it as its standard input, until a `stop` request, SIGINT or SIGTERM ([below](#the-view-host-command)). The CSI driver's host keeper runs one per volume in use |
 | `verify` | Checks every save history flagged unverified again with this binary, one line per standing flag ([trees](../trees.md#when-history-cannot-check-a-save)). Exit 0 when no flag stands, 2 when one does, 1 on an error, 75 busy ([configuration](../configuration.md#commands)) |
 | `front` | Recording engine. A front of a history service: a FUSE mount of a recording volume's backing tree whose records go to the service. No launcher starts it |
 | `run` | Recording engine. Runs the commit and push loops in the foreground with no mount, serving `push` on the control socket |
@@ -577,7 +577,7 @@ no daemon answering. Fronts take no lock. `init`, `mount`, `fork end`,
 |---|---|
 | 0 | Done |
 | 1 | Refused or failed. The message, on stderr after `error: `, says why and, where there is one, the next command |
-| 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher, or told a malformed line. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
+| 2 | Every command: a usage error (an unknown, malformed or missing flag or argument), which the argument parser prints as `error: ...` with the usage before anything runs. `verify`: a flag stands. `host`: not run by a launcher. A script that reads 2 from `verify` or `host` tells these apart by passing well-formed arguments |
 | 75 | The state area, or the cache lock, is busy, or a remote is being pushed (`push --lease`): try again |
 | 127 | `mount -- COMMAND`: the command could not start |
 | 130 | A second signal arrived during shutdown (`front`), or during a tree `mount`'s drain (the first signal stops the mount, or leaves a drain its command's exit began going on): the process exits at once |
@@ -664,7 +664,7 @@ directories and regular files with their recorded modes ([trees](../trees.md)).
 ```sh
 agentfs --state STATE init --volume NAME [--include FILE]... [--owner UID:GID]
 agentfs --state STATE mount ROOT [--fork-mount FORK [--fork-key KEY]] [-- COMMAND...]
-agentfs --state STATE host --launcher ID --volume NAME    # stdin: a Unix socket
+agentfs --state STATE host --launcher ID --volume NAME    # stdin: a listening Unix socket
 agentfs --state STATE fork end --fork-key KEY
 ```
 
@@ -700,21 +700,35 @@ drains it.
 
 ### The view host command
 
-`agentfs host` serves one tree volume's views on request: a parent process
-opens and closes views on it, and creates and ends keyed forks, over the
-host's standard input. It is the integration point for a launcher that serves
-views of one volume to several consumers over time; the CSI driver is one
-([library/kubernetes](kubernetes.md)). The transport follows the LSP and MCP
-stdio transports and Erlang ports: a parent drives its child with JSON
-messages over the child's own stdio. The messages are pure values in
+`agentfs host` serves one tree volume's views on request: a client opens and
+closes views on it, and creates and ends keyed forks, over the host's control
+socket. It is the integration point for a launcher that serves views of one
+volume to several consumers over time, and whose own process may restart
+while the views stay open; the CSI driver is one
+([library/kubernetes](kubernetes.md)). The messages are JSON lines, as the
+LSP and MCP transports carry them, and pure values in
 `agentfs_contracts::host`.
 
-**The control channel.** The standard input must be a Unix stream socket, one
-end of a socket pair whose other end only the parent holds. Anything else
-exits 2 before the state area is touched (`agentfs host is run by a launcher
-that controls it over its standard input, a Unix socket`). No socket path
-exists, so only the parent can reach it. The parent closing its end (EOF) is
-a stop, as SIGTERM and SIGINT are, so a host never outlives its parent. With
+**The control socket.** The standard input must be a **listening** Unix
+stream socket, bound by the host's starter before the host is spawned and
+handed over, as systemd's socket activation (`Accept=no`) does. A connect made
+before the host accepts queues until it does, so a starter needs no timer to
+know when the host is ready. Anything else on the standard input, a connected
+socket among them, exits 2 before the state area is touched (`agentfs host is
+run by a starter that hands it a listening Unix stream socket as its standard
+input, its control socket`). Who can connect is who can reach the socket's
+path: keep it in a directory only the starter's user can enter.
+
+**Connections.** The host accepts one connection at a time, and the next only
+once the current one has ended. Each opens with a `Hello` that lists the
+views the host serves now. The end of a connection (EOF, a read error, a
+failed write) is not a stop: the host serves on. Requests of an ended
+connection still waiting or closing are carried out, and their replies are
+dropped; a reply goes only to the connection that asked.
+
+**Stopping.** A `stop` request is answered `stopping`; SIGTERM and SIGINT do
+the same. A `stop` repeated on a later connection is answered `stopping`
+again, and any other request of a stopping host is refused `draining`. With
 no view open the host drains and exits 0 once Volume releases the volume. With
 a view open it exits 3, logging `stopped with N view(s) open`: each
 view's mount is left stale and its client attached, as a crash leaves them,
@@ -733,27 +747,33 @@ format, 75 while another process holds it) and checked against `--volume`,
 the operator settings read and each key not built logged and counted by
 `agentfs.not_built`, the volume staged and its domains restored as that
 launcher, what a kill left of a restore or a revert finished, and the view
-host started. It then writes `Hello` and reads
-requests. `--namespace`, `--pod`, `--pod-uid` and `--node` are its own
+host started. It then accepts connections, writing `Hello` on each and
+reading its requests. `--namespace`, `--pod`, `--pod-uid` and `--node` are its own
 events' pod context and its telemetry resource's; each view's writer carries
 the pod context its `open` names.
 
-**Protocol, version 2.** One JSON object per line. The host writes `Hello`
-once (`{"v":2,"volume":NAME,"id":ID}`). After it, every request and every
-reply travels in an envelope with an id, as JSON-RPC's and LSP's do:
+**Protocol, version 4.** One JSON object per line. The host writes `Hello`
+first on each connection, with the views it serves (`at`, `tree`, `label`,
+`read_only`; none before a remote-backed host serves). After it, every
+request and every reply travels in an envelope with an id, as JSON-RPC's and
+LSP's do:
 
 ```text
+{"v":4,"volume":"vol-a","id":"01234567-89ab-4def-8123-456789abcdef","views":[{"at":"/m","tree":"root","label":"csi-0123456789abcdef","read_only":false}]}
 {"id":7,"body":{"op":"close","at":"/m"}}
 {"id":7,"body":"closed"}
+{"id":8,"body":{"op":"stop"}}
+{"id":8,"body":"stopping"}
 ```
 
-The parent picks each request's id, unique among its requests still
-unanswered, and need not wait for a reply before it sends the next. The host
-answers each request once, in an envelope that echoes its id, in any order.
-A parent reads `v` first and refuses another version: the CSI driver's
-plugin answers `FAILED_PRECONDITION` (`the host of volume <v> speaks host
-protocol v<n>, this plugin v2`) and never starts that host again, because the
-node plugin's image and its `agentfs` binary must be of one release.
+The client picks each request's id, unique among its requests still
+unanswered on its connection, and need not wait for a reply before it sends
+the next. The host answers each request once, in an envelope that echoes its
+id, in any order. A client reads `v` first and refuses another version: the
+CSI driver's plugin answers `FAILED_PRECONDITION` (`the host of volume <v>
+speaks host protocol v<n>, this plugin v4`) and never starts that host again,
+because the node plugin's image and its `agentfs` binary must be of one
+release.
 
 **What a request waits for.** A request is answered at once unless a `close`
 whose view has not ended holds a resource it names, or a request already
@@ -783,6 +803,9 @@ for.
 | `reconcile` | | `{"reconciled":{"ended":N}}`: the launcher's clients that no open view uses are ended |
 | `fork_create` | `upstream` (a tree as in `open`), `key`, `settings` (Trees' `ForkSettings`) | `{"forked":{"tree":..}}` |
 | `fork_end` | `key` | `"ended"` |
+| `publish` | `pod` | `{"phase":{"record":RECORD,"answer":ANSWER}}`: a remote-backed volume's cache, its phase record after the step (`null`: no cache on this node) and the CSI answer, `"ok"` (serving), `{"unavailable":WHY}` or `{"aborted":WHY}` (`WHY` the wait, or `null`) |
+| `unpublish` | | as `publish`: `"ok"` once the cache has settled |
+| `stop` | | `"stopping"`; the exit follows (**Stopping**, above) |
 
 Any request may instead get `{"refused":{"kind":KIND,"message":TEXT}}`. The
 kinds are exhaustive, so a parent maps each: `fork_taken` (the fork has had
@@ -790,9 +813,13 @@ its one writer), `key_unknown`, `key_ended`, `nested_not_built` (forks of
 forks), `approval_not_built` (`Landing::Approval`), `mount_failed`, `stale`
 (another source's stale mount at `at`), `occupied` (a view is open there with
 another tree, label or access), `draining` and `stopped` (the actor stopped
-after a recording failure). The message carries the real error. A malformed
-line, and a request whose id is already in flight, is the last one read: the
-host stops and exits 2.
+after a recording failure), `not_home` (`publish` or `unpublish` to a
+node-homed host) and `not_serving` (a remote-backed host's cache can no
+longer serve: leaving, fenced or removed). The message carries the real error. A malformed
+line, and a request whose id is already in flight, is the last one read on its
+connection: the host ends that connection and serves on, so a parent that dies
+mid-line (an unterminated last line) cuts no view. Requests of that connection
+already in flight are carried out and their replies dropped.
 
 **Opening a view.** `at` is an existing empty directory, or a stale agentfs
 mount of the view's own source, which the view stacks over
@@ -809,8 +836,27 @@ choices (`--writer`, `--read-only`, `--on-stale-mount`) are not used: the
 request names the label and access, and a stale mount of the view's own
 source is always stacked over.
 
+**A remote-backed volume** (`--home REMOTE --volume-id UUID --cache
+ROOT`). The host takes the lock `<ROOT>/locks/<id>` (exit 75 while another
+holds it), resumes the cache `<ROOT>/caches/<id>/` from its phase record,
+and writes `Hello` before anything is laid out. `publish` names the pod: the
+host takes the home's `line` for it, lays the cache out, runs the patch
+queue and opens the views, answering `unavailable` until it serves.
+`unpublish` closes the views and releases the line once every record is
+built and no fork is live, answering `aborted` until the cache has settled;
+then the cache is kept, its record `settled`, and the host exits 0. A later
+host's `publish` reopens a kept cache while the home's line is the one it
+settled at, else lays it out over its kept history. `agentfs evict --cache
+ROOT --volume-id UUID` removes a settled cache, its record last (exit 75
+while a host holds it; refused for a cache not settled); the node plugin runs
+it once no PV names the volume. `open`, `reconcile` and the
+fork requests wait until the cache serves, then are answered in arrival
+order. End of input or a signal leaves the record and the line for the next
+host: exit 3 while the node holds a cache, 0 when it holds none. Only
+`unpublish` releases the line.
+
 **Exit status.** 0 once the volume is released; 1 for a refusal at boot or a
-stopped actor; 2 without a control channel or after a malformed line; 3 when
+stopped actor; 2 without a control channel; 3 when
 stopped with views open (left stale, the volume not released, its processes
 ended); 75 while another process holds the volume, a killed host's git
 children among them until each has exited. At each status the host makes
@@ -901,7 +947,7 @@ its pending saves ([trees](../trees.md#pending-saves)). An open (`open_map` or
 the path after the open (a rename may come between), and the view's table of
 open handles is locked only after the open, never across the release. A call refused with
 `PathStep::WaitFor` (`unlink`, a rename onto a pending file, a move in onto one,
-a setattr's path truncate or time set) and a move out of the tree of a file
+a setattr's path truncate) and a move out of the tree of a file
 with a pending save (`SessionGuard::pending_save`) drop the guard and hand a
 retry of the whole request to `TreeSession::when_saved_then`, replying only from
 the retry, which locks with `TreeSession::lock_retrying` and the first refusal, so
@@ -921,7 +967,11 @@ call to one half in `tree_view`, with the untracked half in
 - **Inodes.** A tracked entry's inode is its node number + 2; an untracked
   entry's is `1 << 62 | n`, `n` from the view's table keyed by the backing
   file, with the paths it is known by (more than one after a hard link), kept
-  through renames, links and unlinks. The ranges never meet: a tracked number
+  through renames, links and unlinks. A backing file is its known inode only
+  while one of those paths still leads to it: a number the area's filesystem
+  freed at an unlink and gave to a new file before the view forgot the old
+  name (another group's call on another thread) is a new inode, so one inode
+  is never two files. The ranges never meet: a tracked number
   whose inode would fall in `[1 << 62, 1 << 63)` answers `EOVERFLOW`.
 - **Names.** `lookup` finds the tracked entry first, then the area's. A new
   name (`create`, a regular file's `mknod`, `mkdir`, `symlink`) goes to the

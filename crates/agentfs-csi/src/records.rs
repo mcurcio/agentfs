@@ -15,8 +15,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use agentfs_contracts::host::TreeRef;
-use agentfs_contracts::name::{ClientLabel, VolumeName};
+use agentfs_contracts::name::{ClientLabel, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::volume::VolumeId;
 
 use crate::error::Error;
 use crate::layout::Layout;
@@ -28,14 +29,28 @@ pub const RECORD_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClaimKind {
-    /// A tree volume of its own in `<base>/<handle>/state`.
+    /// A tree volume of its own in `<base>/<id>/state`.
     Volume { name: VolumeName, profile: String },
     /// A fork in `source`'s volume under the key `<handle>` (the fork-claim
     /// slice builds it).
     Fork { source: String },
+    /// A remote-backed volume, written by NodePublish before its host
+    /// starts and removed with the directory once its cache on this node
+    /// has settled: the claim itself lives on its home, never on a node,
+    /// and its cache is under the node state (`Layout::cache_root`).
+    Remote {
+        name: VolumeName,
+        profile: String,
+        home: RemoteName,
+        id: VolumeId,
+        /// On the chart's git server, the install whose repository,
+        /// `<install>/<id>.git`, holds the volume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        install: Option<String>,
+    },
 }
 
-/// `<base>/<handle>/csi.json`.
+/// `<base>/<id>/csi.json` (a fork claim's `<base>/<pv>/csi.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimRecord {
@@ -100,7 +115,9 @@ pub fn load_volume_claim(
         None => load::<ClaimRecord>(&layout.retained_json(volume))?,
     };
     Ok(match record.map(|r| r.claim) {
-        Some(ClaimKind::Volume { name, profile }) => Some((name, profile)),
+        Some(ClaimKind::Volume { name, profile } | ClaimKind::Remote { name, profile, .. }) => {
+            Some((name, profile))
+        }
         Some(ClaimKind::Fork { .. }) | None => None,
     })
 }

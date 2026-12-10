@@ -178,11 +178,15 @@ mount to the host, so it is not supported.
 ### Kubernetes: the CSI driver with Helm
 
 The driver gives pods agentfs volumes as ordinary claims, with no
-privilege in the workload. Each claim is a tree volume on the disk of the
-node its first pod runs on, served to one pod by one `agentfs host` per
-volume; a fork claim gives a second pod a fork whose saves land in the
-volume. Each volume's host pushes to the remotes its profile names, and a
-deleted claim's volume is kept on its node. Create the
+privilege in the workload. Each claim is a tree volume served to one pod
+by one `agentfs host` per volume. On an ordinary class the volume lives on
+the disk of the node its first pod runs on, and a deleted claim's volume is
+kept there; a fork claim gives a second pod a fork whose saves land in the
+volume. On a **remote-backed** class (`homeRemote: <remote>`) the volume
+lives on a git remote, its home, and a node holds only a cache laid out
+from it: the pod may run on any node, and a drain moves it once the home
+holds every recorded change ([remote-backed volumes](docs/csi.md#15-remote-backed-volumes)).
+Each volume's host pushes to the remotes its profile names. Create the
 namespace and the credentials, then install the chart (the full steps
 and the values: [docs/helm.md](docs/helm.md)):
 
@@ -200,7 +204,8 @@ helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
 where `storageclasses.yaml` names the StorageClasses and their
 parameters ([docs/helm.md](docs/helm.md#2-install-the-csi-driver) has
 one). Workloads then mount a claim of such a class. Without Helm,
-`kubectl apply -k deploy/csi` installs the same driver. How it works,
+`kubectl apply -k deploy/csi` installs the same driver once its image is
+pinned to one that exists ([docs/csi.md](docs/csi.md#4-install)). How it works,
 parameters, recovery and security: [docs/csi.md](docs/csi.md).
 
 ### Kubernetes: the sidecar
@@ -280,7 +285,8 @@ The documentation is published at <https://mcurcio.github.io/agentfs/>;
 
 agentfs is young: version 0.1.0, with no tagged release yet. The image
 `ghcr.io/mcurcio/agentfs` is published from every commit of `main` that
-passes its tests, and the Helm charts as `<version>-main.<run>`.
+passes its tests, and the Helm charts as `<version>-main.<run>`; a tag
+`vX.Y.Z` publishes both as `X.Y.Z` ([Helm](docs/helm.md#7-publishing)).
 
 | Area | State |
 |---|---|
@@ -289,11 +295,12 @@ passes its tests, and the Helm charts as `<version>-main.<run>`.
 | On tree volumes: a mirror per remote, pushing the volume's prefix and optionally the root's history on a branch ([remotes](docs/remotes.md#tree-volumes)) | Built, tested in CI (the Docker, kind and chart git server examples); a failed push is a stderr line, not yet an alarm |
 | On tree volumes: the patch queue at each start, `patch submit`, `patch apply` and `patch status` ([patches](docs/patches.md)) | Built, tested in CI; landing approvals and serving the queue over git are not built |
 | On tree volumes: alarms for pushes, LFS, forked volumes and the sandbox overlay | Not built: each configured setting is logged at every boot and alarmed ([supported configurations](docs/supported-configurations.md#15-tree-volumes-the-sidecar-docker-the-cli-and-the-csi-driver)) |
-| The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes | Built, tested in CI on kind (with upstream Hermes) and csi-sanity |
-| Under the CSI driver: deleting a volume, several pods on one claim, moving a volume, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
+| The CSI driver on tree views: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes; open files kept through a node plugin restart (the hosts live in a hosts pod per node), and a node switched to a new release once none of its volumes is in use | Built, tested in CI on kind (with upstream Hermes) and csi-sanity; an upgrade from a release before the hosts pod is not tested |
+| Remote-backed CSI volumes (`homeRemote`): the volume on a git remote, a cache on whichever node its pod lands and kept there for its return, a drain that waits until the home holds everything and a new pod that starts only after it, a dead node's late pushes kept only as saves; the chart's git server as a full remote (a home or a mirror per claim, random logins per volume, patches through its inbox, logins rotated by generation) ([CSI driver](docs/csi.md#15-remote-backed-volumes)) | Built, tested in CI on kind (a move by a plain drain, the new pod held at the attach step until the old one's leaving settled, a node's death with its kubelet stopped, a git server on the runner as the home, the chart's git server as the home, upstream Hermes on a claim homed there through a drain, a plugin restart and a forced detach); homes on GitHub, GitLab or Gitea are not tested |
+| Under the CSI driver: deleting a volume, several pods on one claim, moving a node-homed volume, forks of remote-backed volumes, unlinked forks, landing approvals, forks of forks | Not built: refused with an error that says so ([CSI driver](docs/csi.md#12-limitations)) |
 | The recording engine (`serve-history`, `front`, `run` and the one-shot commands): push to any remote, the patch queue, recovery, Git LFS, databases, forked volumes | Built, on recording state areas; no launcher runs it. A recording-format CSI volume is never served ([moving](docs/runbooks/moving.md)) |
 | Docker examples, Helm charts, example alert rules | Built and tested in CI |
-| Several nodes writing one volume | Not supported: a volume has one node ([CSI driver](docs/csi.md)) |
+| Several nodes writing one volume | Not supported: a volume has one node at a time ([CSI driver](docs/csi.md)) |
 
 The measured costs and performance budget are in [docs/performance.md](docs/performance.md).
 Designs for work that is not built are in

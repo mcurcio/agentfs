@@ -269,6 +269,25 @@ pod can fill it for every volume on that node.
 
 ## Tree views
 
+**Remote-backed volumes.** A change is durable on the node as below, and
+durable beyond the node once the volume's home holds it. A planned move (a
+plain drain, a deleted pod) ends only once the home holds every recorded
+change, and the new pod starts only after that: Kubernetes attaches the
+volume to the new node only once the old node has unpublished it, so the
+move loses none of them. A Ready node is never detached by force, so the
+move waits for the home however long it takes; but a move held more than six
+minutes after the old pod left becomes a forced move if its node then turns
+unready, and the old node's tail then lands only as saves under
+`fenced/<its pod uid>/`, recovered by hand
+([divergence](runbooks/divergence.md#a-dead-nodes-tail)).
+kube-controller-manager's `--disable-force-detach-on-timeout` keeps the
+order then too. Only the pod that holds the volume's `line` moves its
+history on the home: every write moves `line`, leased at the value its
+writer last landed, so a pod whose line another took lands nothing there
+but saves under `fenced/` ([remotes](remotes.md#homes)). A move loses what history never holds: the
+untracked area, file times and inode numbers. A node's death loses what the
+home did not hold yet ([csi](csi.md#15-remote-backed-volumes)).
+
 The [tree views](trees.md) have their own limits, which that page lists. A tree
 view records every call in its journal before the call returns, so a returned call
 survives a crash of agentfs. A `close(2)` promises that and no more: it returns

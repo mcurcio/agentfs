@@ -32,6 +32,90 @@ on_exit() { # command
   trap "case \$BASHPID in $BASHPID) $1 ;; esac" EXIT
 }
 
+# Device-mapper devices. Every ci/ script creates and removes one here,
+# never by a bare `dmsetup create` or `dmsetup remove` (agentfs-repo's
+# `ci_device_mapper_goes_through_lib` refuses one elsewhere). A remove of an
+# open device fails with EBUSY, and a name left behind makes the next create
+# of it fail with EBUSY too (the kernel's dm_hash_insert refuses a name in
+# use): a cleanup that swallowed the first failed the next checkpoint
+# instead (phase-1 run 48319663547, `create ioctl on agentfs-tree-ck-3771
+# failed: Device or resource busy`). udev opens a dm device to probe it
+# (lvm2's 13-dm-disk.rules: blkid and an inotify watch), and `dmsetup remove
+# --retry` exists for that opener. So each step waits for udev's event queue,
+# a remove retries while the device is busy, and a failure prints who holds
+# the device and returns non-zero, never silently.
+
+# Waits until udev has handled every queued event, so no rule's probe still
+# holds a device open. A no-op where udev does not run.
+udev_settle() {
+  command -v udevadm >/dev/null || return 0
+  udevadm settle --timeout=60 || echo "udevadm settle: udev's queue did not empty in 60 s" >&2
+}
+
+# dm_exists <name>: a device-mapper device of that name exists.
+dm_exists() {
+  local names
+  names=$(dmsetup ls) || return 1
+  case $'\n'"$names" in *$'\n'"$1"[[:space:]]*) return 0 ;; esac
+  return 1
+}
+
+# dm_holders <name>: who holds the device <name> open, on stderr: its table,
+# open count and dependents, the processes with it or a filesystem on it
+# open, its mounts and udev's record of it.
+dm_holders() {
+  local dev majmin
+  {
+    echo "== device-mapper device $1"
+    dmsetup info "$1" || true
+    dmsetup table "$1" || true
+    dmsetup ls --tree || true
+    dev=$(readlink -f "/dev/mapper/$1") || dev=
+    majmin=$(dmsetup info -c --noheadings -o major,minor --separator : "$1") || majmin=
+    if [ -n "$dev" ] && [ -b "$dev" ]; then
+      echo "-- holders: $(ls "/sys/class/block/${dev##*/}/holders" 2>&1)"
+      echo "-- processes with $dev or a filesystem on it open:"
+      fuser -v "$dev" || true
+      fuser -vm "$dev" || true
+      if command -v lsof >/dev/null; then lsof "$dev" || true; fi
+      echo "-- udev:"
+      udevadm info --query=all --name="$dev" || true
+    fi
+    if [ -n "$majmin" ]; then
+      echo "-- mounts of $majmin:"
+      awk -v d="$majmin" '$3 == d' /proc/self/mountinfo || true
+    fi
+  } >&2
+}
+
+# dm_create <name> <table>: creates the device <name> from <table>, once
+# udev's queue is empty, and waits for udev's probe of it. Refuses a name
+# that exists, naming its holders.
+dm_create() {
+  udev_settle
+  if dm_exists "$1"; then
+    echo "dm_create: $1 exists already" >&2
+    dm_holders "$1"
+    return 1
+  fi
+  if ! dmsetup create "$1" --table "$2"; then
+    dm_holders "$1"
+    return 1
+  fi
+  udev_settle
+}
+
+# dm_remove <name>: removes the device <name> if it exists, once udev's queue
+# is empty, retrying while it is busy; on failure names its holders.
+dm_remove() {
+  dm_exists "$1" || return 0
+  udev_settle
+  if ! dmsetup remove --retry "$1"; then
+    dm_holders "$1"
+    return 1
+  fi
+}
+
 # Pinned downloads for the ci/install-*.sh scripts that cache what they
 # verified (docs/development.md, "Runners, images and runbooks").
 #
@@ -140,5 +224,67 @@ lfs_faults() { # locations
   until [ "$(pgrep -P "$master" | wc -l)" -le 1 ]; do
     [ $SECONDS -lt $deadline ] || fail "nginx's old worker did not exit after the reload"
     sleep 0.1
+  done
+}
+
+# A remote-backed volume's home (docs/remotes.md "Homes"): one trailer of a
+# `line` commit, `Agentfs-Line-<field>` (Kind, State, Hold, Previous, From),
+# read with the caller's `rgit` (git on the home's repository).
+line_field() { # commit field
+  rgit log -1 --format=%B "$1" | sed -n "s/^Agentfs-Line-$2: //p"
+}
+
+# The `take` commit that gave <hold> the line <ref> holds: the line's
+# values walked back through each `Agentfs-Line-Previous`. Prints nothing
+# when no take of that hold is on the line.
+line_take_of() { # ref hold
+  local at
+  at=$(rgit rev-parse -q --verify "$1") || return 0
+  while [ -n "$at" ]; do
+    if [ "$(line_field "$at" Kind)" = take ] && [ "$(line_field "$at" Hold)" = "$2" ]; then
+      echo "$at"
+      return 0
+    fi
+    at=$(line_field "$at" Previous)
+  done
+}
+
+# The phase of a remote-backed volume's cache on a kind node, from its
+# record `<node-state>/caches/<id>/phase.json` (docs/csi.md): `laying_out`,
+# `serving`, `leaving`, `settled`, `fenced` or `removing`; nothing when the
+# node holds no cache of it.
+cache_phase() { # node node-state id
+  docker exec "$1" cat "$2/caches/$3/phase.json" 2>/dev/null | jq -r '.phase.kind' 2>/dev/null || true
+}
+
+# A field of a CSI PV's identity (its `identity` attribute, the claim's
+# record in agentfs_contracts::identity's one JSON form), by jq path:
+# `.volume.name`, `.volume.id`, `.home.kind`, `.home.remote`, `.home.path`.
+pv_identity() { # pv jq-path
+  kubectl get pv "$1" -o jsonpath='{.spec.csi.volumeAttributes.identity}' | jq -r "$2"
+}
+
+# Creates the Secret <name> in <namespace> holding the runner's git server's
+# CA ($GIT_SERVER_DIR/tls/ca.crt, ci/git-http-server.sh) as <key>, before
+# the kustomization that names the Secret applies its other keys: apply
+# keeps a key it never managed. A remote's login goes over https:// only
+# (docs/remotes.md), so every CI remote with a login names that CA.
+runner_ca_secret() { # namespace name key
+  : "${GIT_SERVER_DIR:?start ci/git-http-server.sh first}"
+  kubectl -n "$1" create secret generic "$2" --from-file="$3=$GIT_SERVER_DIR/tls/ca.crt"
+}
+
+# The agentfs-csi logs of <node>, in the driver's namespace ($DNS, default
+# agentfs-csi): the node plugin's (the supervisor's lines), then the hosts
+# pod's (the host keeper's lines and every host's, each `[host <volume>]`).
+# A pod being deleted is skipped; a deleted pod's lines are gone.
+agentfs_node_log() { # node
+  local ns=${DNS:-agentfs-csi} name pod
+  for name in agentfs-csi-node:agentfs-csi agentfs-csi-hosts:agentfs-csi-hosts; do
+    pod=$(kubectl -n "$ns" get pod -l "app.kubernetes.io/name=${name%%:*}" \
+      --field-selector "spec.nodeName=$1" -o go-template \
+      --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+      sed -n 1p)
+    [ -z "$pod" ] || kubectl -n "$ns" logs "$pod" -c "${name#*:}" 2>/dev/null || true
   done
 }

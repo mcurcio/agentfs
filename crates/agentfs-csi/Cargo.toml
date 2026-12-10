@@ -38,6 +38,25 @@ sha2 = "0.11"
 thiserror = "2.0.21"
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "io-util", "fs"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
+# The chart's git server as a home (`server_home`, docs/csi.md): each
+# login 256 random bits (getrandom), its nginx line hashed as {SSHA}
+# (sha1, sha2 for the salt), both base64; the admin service over HTTP on a Unix
+# socket (hyper), and HTTPS to the server and the Kubernetes API (hyper's
+# client over tokio-rustls with ring: pure Rust plus ring's C, no OpenSSL,
+# no aws-lc; not reqwest, whose rustls feature would reach agentfs-cli's
+# telemetry client through feature unification); the setup's certificate
+# (rcgen on ring) and audit times (chrono).
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.15", features = ["std"] }
+sha1 = "0.11"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 
 [build-dependencies]
 # Compiles the vendored csi.proto without protoc.
@@ -45,6 +64,11 @@ protox = "0.10.0"
 tonic-prost-build = { version = "0.14.6", default-features = false, features = ["transport"] }
 
 [dev-dependencies]
+# The admission rules' `matches` patterns, run against the identity's one
+# form (tests/server_names.rs).
+regex = "1"
+# Volume ids built from numbers in the unit tests.
+uuid = { version = "1", default-features = false, features = ["std"] }
 # The markdown reader of the documentation tests (the `reference_tests` module of src/main.rs).
 agentfs-repo = { version = "0.0.0", path = "../agentfs-repo" }
 # A tonic client over a Unix socket in the gRPC tests.

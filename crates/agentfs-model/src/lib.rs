@@ -49,6 +49,7 @@ pub mod digest;
 pub mod entries;
 pub mod git;
 pub mod groups;
+pub mod home;
 pub mod mirror;
 pub mod nested;
 pub mod program;

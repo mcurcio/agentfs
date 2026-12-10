@@ -6,9 +6,11 @@ metadata:
   labels:
     {{- include "agentfs-csi.labels" . | nindent 4 }}
 spec:
-  # No attach step: a volume lives on one node's disk, and its PV's node
-  # affinity keeps its pods there.
-  attachRequired: false
+  # The attach step (controller.yaml): a volume is attached to one node at
+  # a time, so a remote-backed volume's new pod starts after its old pod's
+  # leaving has pushed everything to the home. Immutable: an upgrade from
+  # a chart before it deletes this object first (CHANGELOG).
+  attachRequired: true
   # NodePublish gets the pod's identity: its view records the pod's context.
   podInfoOnMount: true
   # PersistentVolumes only: inline volumes would let a pod author choose

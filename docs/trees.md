@@ -279,6 +279,16 @@ kubelet's target with that pod's context; a fork claim is a keyed fork of its
 source's root on the same host, under the claim's PV name. Deleting a root
 claim drains its volume and keeps the directory.
 
+A remote-backed claim's volume lives on its home, a git remote
+([remotes](remotes.md#homes)). Its node holds a **cache**: a state area that
+`agentfs host --home` lays out from the home's `line` with its whole
+history, whose counters (events, opens, forks, clients) continue past the
+highest that history carries, with a database group's members laid out
+whole at their last point. It serves only once its own `VolumeStaged` is on
+the line. The cache is served again while it is staged for the same pod,
+and removed once its stop released the line with every change it recorded
+([csi](csi.md#15-remote-backed-volumes)).
+
 ## Volume identity and trailers
 
 `init --volume NAME` gives a new volume a random id (RFC 9562 version 4) and
@@ -663,12 +673,12 @@ releases began, in the order they began. While a save is pending:
 
 | A call on the file | Waits? | What it sees |
 |---|---|---|
-| a stat, a lookup, a page fill | no | the size the view gives while the file has a write-open; the modification time moves when the save lands |
+| a stat, a lookup, a page fill | no | the size the view gives while the file has a write-open; the modification and change times each write, truncate and page write moved at its own call, before it returned. The landing moves no time |
 | an open by the file's own client, read-only or for writing | no | the file as that client's pending saves leave it: each save's own calls and the page-write pieces it takes, replayed on the saved bytes in close order. Another open's unsaved calls are not in it. A write-open's own save replays its calls on the saved head. One pending save whose base did not move and with no page write is its open's view, at no cost. Two or more, a moved base or page writes are folded at each such open: the actor's lock is held only to take a snapshot (the saved map, the saves' call counts, the file's page writes, a reader of the journal), and the saves' calls are read back and replayed with the lock released, so other views and the volume's other calls do not wait. The opening view does: it has one request thread, so its other requests wait for the fold, about a second for a million appends. A read-only open reads the file as of its snapshot; a write-open is recorded in the snapshot's hold and gets its view in a second hold, with any page write of the file made meanwhile on it |
 | an open by another client of the tree | no | the saved content |
 | a second close of the file | no | begun and answered at once; its save lands after the earlier one, so a file's saves land in the order its closes began. A client's end saves its open of the file after every save of it begun before the end |
 | a rename of the file | no | the file keeps its object, and the save lands at the new name; history commits the save before the rename, at the old name (below) |
-| an unlink of it, a rename onto it, a move from the untracked area onto it, a move of it out of the tree, a path `truncate(2)` of it, a time set (`utimensat(2)`) of it | **yes** | the call is retried from the save worker once every save of the file begun before the call has landed or failed. History holds those saves, then the delete. For every call but a move out, a save of the file begun after the call does not hold its retry: it lands after the call, so a client that keeps closing the file never keeps the call waiting. A time set is made after the landing of the saves it waited for; a save begun after it lands later and moves the modification time again. A move out of the tree waits for every save of the file, one begun after its refusal too, and copies the landed content into the area: the moved-out file carries every close answered before the move, and no save lands on the tree's file after its name is gone. A client that keeps closing the file keeps a move out of it waiting |
+| an unlink of it, a rename onto it, a move from the untracked area onto it, a move of it out of the tree, a path `truncate(2)` of it | **yes** | the call is retried from the save worker once every save of the file begun before the call has landed or failed. History holds those saves, then the delete. For every call but a move out, a save of the file begun after the call does not hold its retry: it lands after the call, so a client that keeps closing the file never keeps the call waiting. A move out of the tree waits for every save of the file, one begun after its refusal too, and copies the landed content into the area: the moved-out file carries every close answered before the move, and no save lands on the tree's file after its name is gone. A client that keeps closing the file keeps a move out of it waiting |
 
 **History builds a rename after its file's earlier saves.** History shows
 the calls in the order they were made, though a rename returns before the
@@ -1667,10 +1677,15 @@ link is renamed and removed like a file. Opening a link itself answers `ELOOP`.
 A regular file's `mknod` is a create; a FIFO or a socket is made in the
 untracked area (below), and a device answers `EPERM`.
 
-Times are each tree's own and never in history. A save (at its last close, not
-at each write) moves its file's mtime and ctime, and a create, rename or remove
-moves its directory's. `touch` and `utimensat` set atime and mtime as a step
-that builds no commit, so the head does not move; the times survive a restart.
+Times are each tree's own and never in history. Each call that changes a
+file's bytes (a write, a truncate by handle or path, an `O_TRUNC` open, a page
+write) moves its mtime and ctime to its own record's time before it returns; a
+save's landing moves neither, so a time set on the open after its last write
+(`cp -p`, `tar`) is kept, and a time set while a save is pending does not wait
+for it. A create, rename or remove moves its directory's. `touch` and
+`utimensat` set atime and mtime as a step that builds no commit, so the head
+does not move. The times survive a restart: a replay of the journal moves them
+at each call's record, as the call did.
 A time before the epoch answers `EINVAL`. atime is the last time set, else the
 time the entry was made: as on Linux a write does not move it, and reads do not
 either. The FUSE adapter uses zero entry and attribute TTLs and
@@ -1985,9 +2000,8 @@ What the tree views do not support:
   tracked file past an anonymous file's first answer `EPERM`; devices answer
   `EPERM`; FIFOs and sockets are untracked; extended attributes and ACLs are
   not supported.
-- **Times.** A file's mtime moves when its last close's save lands, not at each
-  write (close-to-open). Reads are not tracked: atime is the last time set, else
-  the time the entry was made. A checkout of history shows checkout times, as git does.
+- **Times.** Reads are not tracked: atime is the last time set, else the time
+  the entry was made. A checkout of history shows checkout times, as git does.
 - **A file no name reaches has no metadata steps.** `fchmod`, `fchown` and
   `futimens` of an `O_TMPFILE` file, or of a file unlinked while open, answer
   `EOPNOTSUPP`, so the `O_TMPFILE`, `fchmod`, `linkat` pattern fails at the

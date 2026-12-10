@@ -228,9 +228,17 @@ else
   printf '%s\n' "$point" >> "$CHECK_COUNT"
 fi
 fail() { printf 'FAIL\t%s\t%s\t%s\n' "$FS" "$point" "$*" >> "$RESULTS"; echo "tree replay checkpoint $point: $*" >&2; exit 1; }
-cleanup() { mountpoint -q "$CHECK_MNT" && umount "$CHECK_MNT" || true; dmsetup remove "$CHECK_DM" 2>/dev/null || true; }
+# The snapshot goes with this checkpoint: one left behind would refuse the
+# next checkpoint's create of its name, so a teardown that fails fails this
+# checkpoint, with its holders printed (dm_remove, ci/lib.sh).
+cleanup() {
+  local status=$? torn=1
+  if mountpoint -q "$CHECK_MNT" && ! umount "$CHECK_MNT"; then torn=0; fi
+  dm_remove "$CHECK_DM" || torn=0
+  [ "$torn" = 1 ] || [ "$status" != 0 ] || fail 'snapshot teardown'
+}
 on_exit cleanup
-dmsetup create "$CHECK_DM" --table "0 $(blockdev --getsz "$REPLAY_DEV") snapshot $REPLAY_DEV $COW_DEV N 8" || fail 'snapshot creation'
+dm_create "$CHECK_DM" "0 $(blockdev --getsz "$REPLAY_DEV") snapshot $REPLAY_DEV $COW_DEV N 8" || fail 'snapshot creation'
 mount "/dev/mapper/$CHECK_DM" "$CHECK_MNT" || fail 'filesystem mount'
 m=$CHECK_MNT
 if ! grep -qx S "$m/receipts" 2>/dev/null; then

@@ -14,7 +14,7 @@
 //! at its next progress callback and the caller goes on with the inbox refs
 //! it already has; libgit2's connect and I/O timeouts
 //! (`history::init_git`) bound how long the abandoned thread can
-//! linger. Authentication is the push's ([`agentfs_transport::remote_auth`]): the
+//! linger. Authentication is the push's ([`crate::remote::auth`]): the
 //! remote's credentials, SSH key and known hosts, for its push URL.
 
 use std::collections::BTreeSet;
@@ -29,9 +29,10 @@ use git2::{AutotagOption, ErrorCode, FetchOptions, FetchPrune, Repository};
 use super::{approved_prefix, inbox_prefix};
 use crate::config::RemoteSettings;
 use crate::history::init_git;
+use crate::remote::auth::{AuthState, RemoteAuth};
+use crate::remote::failure::classify;
 use agentfs_contracts::replication::PushFailureKind;
-use agentfs_transport::failure::{classify, redact_url};
-use agentfs_transport::remote_auth::{AuthState, RemoteAuth};
+use agentfs_transport::failure::redact_url;
 
 /// How one fetch went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +144,7 @@ fn fetch_now(
         let mut options = FetchOptions::new();
         options
             .remote_callbacks(callbacks)
-            .proxy_options(agentfs_transport::proxy::git_options(
+            .proxy_options(crate::remote::proxy::git_options(
                 remote.proxy.as_ref(),
                 url,
             ))
@@ -224,8 +225,8 @@ fn scrub(message: &str, url: &str) -> String {
 mod over_ssh {
     use std::time::Duration;
 
+    use crate::remote::ssh::test_server::{Fixture, Mode, TestServer, ed25519};
     use agentfs_contracts::replication::PushFailureKind;
-    use agentfs_transport::ssh_transport::test_server::{Fixture, Mode, TestServer, ed25519};
     use git2::Repository;
 
     use super::fetch_inbox;

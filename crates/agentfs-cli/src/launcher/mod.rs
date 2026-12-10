@@ -12,7 +12,8 @@
 //! releases and the mirrors' last push within `--push-grace` has run; a
 //! view where a mirrored remote's credential file is refuses the boot;
 //! `host` serves one volume's views on its parent's requests
-//! ([`host`]); `fork end` ends a keyed fork. `mount` and `host` share their
+//! ([`host`]), a remote-backed volume's through the host of its node's
+//! cache ([`home`]); `fork end` ends a keyed fork. `mount` and `host` share their
 //! boot and drain ([`serving`]). The volume is composed by the service
 //! (`agentfs_service`), whose one dispatcher hands each domain event to its
 //! consumers after the call that caused it returns; this module mints the
@@ -20,6 +21,7 @@
 //! It wires domains to adapters and decides nothing.
 
 mod command;
+mod home;
 mod host;
 mod mountpoint;
 mod serving;
@@ -32,25 +34,27 @@ pub use self::verify::{VerifyArgs, verify};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::clients::{Access, Binding, ClientError, ClientId, ClientSet};
-use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
+use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, RemoteName, VolumeName};
 use agentfs_contracts::patches::QueueCounts;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, StateArea};
 use agentfs_contracts::trees::{ForkSettings, Landing, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
 use agentfs_contracts::volume::{
-    EnsureOutcome, StartPoint, VolumeError, VolumeIdentity, VolumeSpec,
+    EnsureOutcome, StartPoint, VolumeError, VolumeId, VolumeIdentity, VolumeSpec,
 };
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::state_area::TreeStateArea;
 use agentfs_engine::telemetry;
 use agentfs_engine::tree_actor::{self, Upkeep};
+use agentfs_fuse::tree_view::OpenFiles;
 use agentfs_service::{Domains, Launcher, ServiceError};
 use anyhow::{Context, Result, bail};
 use opentelemetry::metrics::Meter;
@@ -75,10 +79,11 @@ const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 /// The volume's gauges, registered on `meter`: its flagged saves
 /// (`agentfs.history.unverified`), its failed takes
 /// (`agentfs.takes.failing`, `agentfs.takes.failed`), its landings that
-/// dropped a fork's save (`agentfs.takes.collided`) and its patch queue as
+/// dropped a fork's save (`agentfs.takes.collided`), its patch queue as
 /// the boot's run left it (`agentfs.patch.queue_depth`, `agentfs.patch.held`,
 /// `agentfs.patch.blocked`). They read the staged volume's counts while the
-/// returned handles live, never the actor's lock.
+/// returned handles live, never the actor's lock. A remote-backed volume's
+/// home figures are [`observe_home`]'s.
 ///
 /// # Errors
 ///
@@ -113,6 +118,64 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
     })
 }
 
+/// A remote-backed volume's home figures, registered on `meter` and read
+/// from its host's `watch` while the returned handle lives
+/// (`agentfs.home.unsettled_age`, `.fenced_saves`, `.stops_refused`,
+/// `.forks_left`, `.ref_locked`), from the host's start to its end.
+fn observe_home(meter: &Meter, watch: agentfs_service::HomeWatch) -> HomeGauge {
+    let remote = watch.remote().as_str().to_owned();
+    let read: HomeGauge = std::sync::Arc::new(move || {
+        let refused = watch.stops_refused();
+        telemetry::HomeReadings {
+            unsettled_age: watch.unsettled_for().as_secs_f64(),
+            fenced_saves: watch.fenced_saves(),
+            stops_refused_forks_live: refused.forks_live,
+            stops_refused_home_unreachable: refused.home_unreachable,
+            stops_refused_refused: refused.refused,
+            forks_left: watch.forks_left(),
+            ref_locked: watch.ref_locked(),
+        }
+    });
+    telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&read));
+    read
+}
+
+/// The host's open files, registered on `meter` and read from `files` at
+/// each collection while the returned handle lives (docs/telemetry.md):
+/// `agentfs.host.open_files` (gauge, unit `{file}`), the files open now
+/// across every view of the host, and `agentfs.host.quiet` (counter, unit
+/// `{moment}`), the times that number fell to zero, the moments the host's
+/// node could have switched to a new release.
+fn observe_open_files(meter: &Meter, files: Arc<OpenFiles>) -> OpenFilesGauge {
+    let read: OpenFilesGauge = Arc::new(move || (files.now(), files.quiet()));
+    let (now, quiet) = (Arc::downgrade(&read), Arc::downgrade(&read));
+    meter
+        .i64_observable_gauge("agentfs.host.open_files")
+        .with_unit("{file}")
+        .with_description("Files open now across every view of the host")
+        .with_callback(move |observer| {
+            if let Some(read) = now.upgrade() {
+                observer.observe(read().0, &[]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("agentfs.host.quiet")
+        .with_unit("{moment}")
+        .with_description("Times the host's open files fell to zero")
+        .with_callback(move |observer| {
+            if let Some(read) = quiet.upgrade() {
+                observer.observe(read().1, &[]);
+            }
+        })
+        .build();
+    read
+}
+
+/// What keeps the host's open files read: its count now, and its quiet
+/// moments.
+type OpenFilesGauge = Arc<dyn Fn() -> (i64, u64) + Send + Sync>;
+
 /// What keeps the gauges of [`observe_volume`] read.
 struct VolumeGauges {
     _unverified: UnverifiedGauge,
@@ -120,6 +183,9 @@ struct VolumeGauges {
     _collided: CollisionsGauge,
     _patches: PatchesGauge,
 }
+
+/// What keeps the home's figures (`agentfs.home.*`) read.
+type HomeGauge = std::sync::Arc<dyn Fn() -> telemetry::HomeReadings + Send + Sync>;
 
 /// What keeps `agentfs.history.unverified` read.
 type UnverifiedGauge = std::sync::Arc<dyn Fn() -> tree_actor::UnverifiedCounts + Send + Sync>;
@@ -173,6 +239,22 @@ pub struct InitArgs {
     /// only when the volume is created.
     #[arg(long, env = "AGENTFS_OWNER", value_name = "UID:GID")]
     pub owner: Option<FileOwner>,
+    /// Make a remote-backed volume on this remote of the included settings,
+    /// its home: created here, its Root commit and rows pushed in one atomic
+    /// push, every ref expected absent; a prefix there whose root names this
+    /// create's volume id (`--volume-id`) is adopted, and one of another id
+    /// refused. Prints `home created <id>` or `home adopted
+    /// <id>`. The state area is the caller's to remove: the home is the
+    /// create's record.
+    #[arg(long, value_name = "REMOTE")]
+    pub home: Option<String>,
+    /// The id a created volume is given, in place of a fresh random one;
+    /// with `--home`, a prefix whose root names another id is refused, so a
+    /// create retried with the same id adopts what the first made. Applies
+    /// only when the volume is created. The CSI driver passes every claim's
+    /// id, its CSI handle, node-homed or remote-backed.
+    #[arg(long, value_name = "UUID")]
+    pub volume_id: Option<String>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -370,7 +452,19 @@ struct ForkView {
 ///
 /// A failed recovery or write.
 pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
+    let home = args
+        .home
+        .as_deref()
+        .map(RemoteName::parse)
+        .transpose()
+        .context("reading --home")?;
     let at = context(&args.pod)?;
+    let id = args
+        .volume_id
+        .as_deref()
+        .map(str::parse::<VolumeId>)
+        .transpose()
+        .context("reading --volume-id")?;
     for include in &args.includes {
         if !include.is_absolute() {
             eprintln!(
@@ -388,11 +482,35 @@ pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
         }
     }
     let spec = VolumeSpec {
+        id,
         name: VolumeName::parse(&args.volume)?,
         start: StartPoint::Empty,
         root_owner: args.owner,
     };
     let launcher = root_launcher(minter, at)?;
+    if let Some(home) = home {
+        let id = match agentfs_service::init_on_home(state, spec, &launcher, &args.includes, &home)
+        {
+            Ok(id) => id,
+            Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(busy()),
+            Err(ServiceError::Volume(VolumeError::OtherFormat)) => {
+                return Ok(other_format(state));
+            }
+            Err(
+                e @ (ServiceError::Volume(_)
+                | ServiceError::NoHome(_)
+                | ServiceError::HomeProgram(_)
+                | ServiceError::HomeCreate(_)),
+            ) => {
+                eprintln!("error: {e}");
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Made, or adopted from a retried create: the home holds the line.
+        println!("home created {}", id.0.hyphenated());
+        return Ok(ExitCode::SUCCESS);
+    }
     let ensured = match agentfs_service::init(state, spec.clone(), &launcher, &args.includes) {
         Ok(ensured) => ensured,
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(busy()),
@@ -408,6 +526,9 @@ pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
         EnsureOutcome::Found => {
             if args.owner.is_some() {
                 eprintln!("found: --owner applies only when the volume is created");
+            }
+            if args.volume_id.is_some() {
+                eprintln!("found: --volume-id applies only when the volume is created");
             }
             "found"
         }
@@ -745,7 +866,7 @@ impl Mount {
                 }
             }
         }
-        serving.domains.detach_all(&unopened);
+        serving.domains().detach_all(&unopened);
         let mut driver = MountDriver {
             running: None,
             status: None,
@@ -775,7 +896,7 @@ impl Mount {
             }
         }
         drop(sender);
-        serving.run(&mut driver);
+        serving.run(&mut driver)?;
         if serving.left() {
             let open = serving.abandon();
             eprintln!(

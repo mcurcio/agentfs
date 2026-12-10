@@ -1,6 +1,8 @@
-//! The plugin's side of a host's control channel (docs/csi.md): the
-//! parent's end of `agentfs host`'s standard input, one JSON object per line
-//! ([`agentfs_contracts::host`], protocol v2).
+//! The plugin's side of one connection to a host's control socket
+//! (docs/csi.md): one JSON object per line ([`agentfs_contracts::host`],
+//! protocol v4). A remote-backed volume's
+//! host is asked [`HostClient::publish`] and [`HostClient::unpublish`],
+//! each answered with its cache's phase.
 //!
 //! Two tasks own the stream: a writer, which gives each call an id (from 1,
 //! never used again) and writes its request in an envelope, and a reader,
@@ -11,15 +13,17 @@
 //! call has is a broken protocol: every waiter gets [`HostGone`] and the
 //! stream closes.
 //!
-//! The stream closes, and the host sees EOF, when its owner calls
-//! [`HostClient::close`] (the supervisor, when it stops the host or the
-//! plugin shuts down), whatever clones other tasks still hold; or once
-//! every clone is dropped.
+//! The stream closes when its owner calls [`HostClient::close`] (the
+//! plugin's shutdown), whatever clones other tasks still hold, or once every
+//! clone is dropped: the host goes on serving, and the next supervisor
+//! connects again. A host is stopped only by [`HostClient::stop`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agentfs_contracts::host::{Envelope, HOST_PROTOCOL, Hello, Reply, Request};
+use agentfs_contracts::host::{Envelope, HOST_PROTOCOL, Hello, Refusal, Reply, Request};
+use agentfs_contracts::phase::{Answer, PhaseRecord};
+use agentfs_contracts::pod::PodContext;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -44,6 +48,31 @@ pub enum StartError {
          the plugin's release"
     )]
     Version { host: u32, plugin: u32 },
+}
+
+/// A home host's answer to a `publish` or an `unpublish`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhaseReply {
+    /// The cache's phase record after the step (none: no cache on this
+    /// node), and the CSI answer it gives.
+    Phase {
+        record: Option<Box<PhaseRecord>>,
+        answer: Answer,
+    },
+    /// Not carried out: a node-homed host (`not_home`), or another refusal.
+    Refused(Refusal),
+    /// A reply that answers no `publish` or `unpublish`: a broken host.
+    Other(Reply),
+}
+
+impl PhaseReply {
+    fn of(reply: Reply) -> Self {
+        match reply {
+            Reply::Phase { record, answer } => Self::Phase { record, answer },
+            Reply::Refused(refusal) => Self::Refused(refusal),
+            other => Self::Other(other),
+        }
+    }
 }
 
 /// What the writer task is asked: a call, or to close the stream.
@@ -126,8 +155,45 @@ impl HostClient {
         answer.await.map_err(|_| HostGone)?
     }
 
-    /// Closes the stream, whatever clones remain: the host sees EOF, and
-    /// every call in flight or to come gets [`HostGone`].
+    /// The plugin's NodePublish of a remote-backed volume's pod: the take
+    /// grant of `pod`'s uid, answered with the cache's phase.
+    ///
+    /// # Errors
+    ///
+    /// [`HostGone`], as [`HostClient::call`].
+    pub async fn publish(&self, pod: PodContext) -> Result<PhaseReply, HostGone> {
+        self.call(Request::Publish { pod })
+            .await
+            .map(PhaseReply::of)
+    }
+
+    /// The plugin's NodeUnpublish of a remote-backed volume, answered with
+    /// the cache's phase.
+    ///
+    /// # Errors
+    ///
+    /// [`HostGone`], as [`HostClient::call`].
+    pub async fn unpublish(&self) -> Result<PhaseReply, HostGone> {
+        self.call(Request::Unpublish).await.map(PhaseReply::of)
+    }
+
+    /// `stop`, answered `stopping`; the exit arrives on the host's watch.
+    ///
+    /// # Errors
+    ///
+    /// [`HostGone`], as [`HostClient::call`], or any other answer.
+    pub async fn stop(&self) -> Result<(), HostGone> {
+        match self.call(Request::Stop).await? {
+            Reply::Stopping => Ok(()),
+            other => {
+                eprintln!("the host answered a stop with {other:?}");
+                Err(HostGone)
+            }
+        }
+    }
+
+    /// Ends this connection, whatever clones remain: the host goes on
+    /// serving, and every call in flight or to come gets [`HostGone`].
     pub fn close(&self) {
         let _ = self.calls.send(Call::Close);
     }

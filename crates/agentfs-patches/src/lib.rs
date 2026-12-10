@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod admit;
 mod run;
 
 pub use run::{Next, PatchRun, Take, counts, fork_key};

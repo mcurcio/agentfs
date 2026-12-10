@@ -317,7 +317,7 @@ impl Drop for SaveToDecide {
 
 /// A path call refused, nothing done, because a file it would delete or
 /// replace has a pending save: an `unlink(2)`, a `rename(2)` onto it, a
-/// whole-file replace of it, a path `truncate(2)`, a time set, a move out
+/// whole-file replace of it, a path `truncate(2)`, a move out
 /// of the tree. Made only by the core; handed to
 /// [`Recording::when_saved_then`] to retry the call once the saves it
 /// waits for have landed or failed (the owner, 2026-11-23: the delete
@@ -595,6 +595,23 @@ impl Recording {
         Self::serve(TreeActor::create_with(
             root, identity, root_owner, service, upkeep,
         )?)
+    }
+
+    /// Writes a volume's state area laid out at a home's line, as
+    /// `TreeActor::lay_out` does: nothing is served; open it after. Answers
+    /// the forks left on the home.
+    ///
+    /// # Errors
+    ///
+    /// As `TreeActor::lay_out`.
+    pub(crate) fn lay_out(
+        root: &Path,
+        identity: &VolumeIdentity,
+        line: &agentfs_contracts::replication::LineSnapshot,
+        objects: &Path,
+        rules: crate::operator_settings::RuleFiles<'_>,
+    ) -> Result<Vec<TreeId>, Error> {
+        TreeActor::lay_out(root, identity, line, objects, rules)
     }
 
     /// Recovers a volume as [`TreeActor::open`] does, then serves it.

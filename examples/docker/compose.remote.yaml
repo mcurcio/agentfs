@@ -1,5 +1,8 @@
 # Adds a remote to compose.yaml: a local git server (git-server/) named in
 # config/remote, with the credentials in secrets/origin (docs/docker.md).
+# The server speaks HTTPS, as agentfs never sends a login over http://,
+# with a certificate from a throwaway CA that git-server-tls makes on the
+# first run; agentfs trusts that CA (agentfsCAInfo in config/remote).
 #
 #   docker compose -f examples/docker/compose.yaml -f examples/docker/compose.remote.yaml up -d
 #   docker compose -f examples/docker/compose.yaml -f examples/docker/compose.remote.yaml \
@@ -13,7 +16,17 @@
 # failures are not alarmed yet.
 #
 # For a real remote, keep config/remote's [remote] section with your URL,
-# drop the git-server service, and put your token in the secret.
+# drop the git-server services, the CA volume and agentfsCAInfo (unless
+# your host's certificate needs a CA of your own), and put your token in
+# the secret.
+
+# The git server's image, built on the agentfs image the `agentfs`
+# service runs (AGENTFS_IMAGE, as in compose.yaml), so the server's
+# pre-receive hook is the same agentfs release (git-server/Dockerfile).
+x-git-server-build: &git-server-build
+  context: ./git-server
+  args:
+    AGENTFS_IMAGE: ${AGENTFS_IMAGE:-ghcr.io/mcurcio/agentfs:latest}
 
 services:
   agentfs-init:
@@ -23,18 +36,43 @@ services:
   agentfs:
     volumes:
       - ./config/remote:/etc/agentfs/config:ro
+      # The git server's CA (agentfsCAInfo in config/remote).
+      - git-server-ca:/etc/agentfs/git-server-ca:ro
     secrets: [origin]
     depends_on:
       git-server:
         condition: service_started
 
-  # A throwaway smart-HTTP git server with basic auth, for trying the
-  # example. Not hardened: use your own git host in real use.
+  # Makes the git server's certificate for the name `git-server`, and the
+  # CA that signed it, on the first run; finds them on every later one.
+  git-server-tls:
+    build: *git-server-build
+    command: [tls]
+    environment:
+      GIT_SERVER_TLS_DIR: /tls
+      GIT_SERVER_CA_DIR: /ca
+      GIT_SERVER_TLS_NAMES: git-server
+    volumes:
+      - git-server-tls:/tls
+      - git-server-ca:/ca
+    restart: "no"
+
+  # A throwaway smart-HTTP git server with basic auth over HTTPS on 8443,
+  # for trying the example. Not hardened: use your own git host in real
+  # use.
   git-server:
-    build: ./git-server
+    build: *git-server-build
+    environment:
+      GIT_SERVER_TLS_DIR: /tls
     secrets: [origin]
     volumes:
       - remote:/srv/git
+      - git-server-tls:/tls:ro
+    depends_on:
+      git-server-tls:
+        condition: service_completed_successfully
+    # Its entrypoint exits when fcgiwrap or nginx does: started again.
+    restart: unless-stopped
 
 secrets:
   # Mounted at /run/secrets/origin: `username=` and `password=` lines.
@@ -43,3 +81,7 @@ secrets:
 
 volumes:
   remote:
+  # The server's certificate and key; only the git server mounts it.
+  git-server-tls:
+  # The CA's certificate alone, for agentfs to trust.
+  git-server-ca:

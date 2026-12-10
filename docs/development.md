@@ -281,6 +281,13 @@ read, beside each:
   re-export of std (none in the graph today). A local `cargo clippy -p
   agentfs-referee --all-targets` turns `io` on through the crate's
   dev-dependency, so only that build alone refuses a call into it.
+- **The transport without libgit2** (`check-deps.sh`'s `ok   transport`
+  and `ok   transport alone`). The first refuses `git2`, `libgit2-sys`,
+  `russh` and `tokio` among what `agentfs-transport` links; the second
+  builds it alone, so `agentfs-git` without its `libgit2` feature must
+  build. Not read: a dev-dependency of the transport, and the workspace
+  build, where cargo turns `libgit2` on for the crates that take its
+  default.
 - **Cargo commands** (`cargo_commands_name_what_the_workspace_has`). A
   stale `cargo test` or `cargo nextest run -p agentfs`, meant for the
   binary, is in form a right use of the library crate, and so is one in
@@ -342,7 +349,9 @@ Every push runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
   `test-util` or `failpoints` feature; and that the landing rules
   (`agentfs-referee`) and the storage forms (`agentfs-forms`) each build
   alone, without `agentfs-lines`' `io` feature, and link no git, libc,
-  rustix or OpenTelemetry. Then the library as a consumer builds
+  rustix or OpenTelemetry; and that `agentfs-transport` links no `git2`,
+  `libgit2-sys`, `russh` or `tokio` and builds alone, with `agentfs-git`'s
+  `libgit2` feature off. Then the library as a consumer builds
   it, without `test-util`: clippy of `agentfs-engine`, `agentfs-service`
   and `agentfs`'s libraries, and `agentfs`'s doctest.
 - **test:** the workspace tests under nextest's `ci` profile, then the
@@ -470,8 +479,12 @@ Four more workflows test what ships beside the binary:
   job each ([deployment.md](deployment.md#how-it-is-tested)).
 - [`.github/workflows/helm.yml`](../.github/workflows/helm.yml), on every
   push: the charts linted and checked against `deploy/`, the CSI chart
-  installed on kind and put through `ci/e2e-csi.sh`, and the charts
-  published from `main` ([helm.md](helm.md#6-how-it-is-tested)).
+  installed on kind and put through `ci/e2e-csi.sh`
+  ([helm.md](helm.md#6-how-it-is-tested)).
+- [`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml),
+  when the helm or the image workflow of a push to `main` or a `v*` tag
+  completes: the charts published once both have ended
+  ([helm.md](helm.md#7-publishing)).
 - [`.github/workflows/alerts.yml`](../.github/workflows/alerts.yml), on
   pushes that touch the rules or the telemetry code: promtool checks and
   unit tests of the example alert rules, and the rules against a tree
@@ -627,7 +640,13 @@ evidence. CI scripts judge the build:
   archive alone (`/etc/apt/sources.list.d/ubuntu.sources`), never the
   third-party sources the runner image preinstalls, such as
   packages.microsoft.com, so one of them answering 403 cannot fail the
-  job. kind and kubectl come from the
+  job. When that file names no package index apt can read (a runner once
+  ran `apt-get update` over it and fetched nothing), the script reads the
+  Ubuntu archive and its security pocket from a sources file it writes
+  itself, signed by the archive keyring the runner's file names, and
+  raises a warning on the run. It prints the sources file it reads, and
+  fails when `apt-get update` fetched no package index, before `apt-get
+  install` can report a missing package. kind and kubectl come from the
   [`kind`](../.github/actions/kind/action.yml) action around
   [`ci/install-kind.sh`](../ci/install-kind.sh), the one home of their
   versions and SHA-256s. The action restores both binaries from the
@@ -681,6 +700,13 @@ evidence. CI scripts judge the build:
   fallback; Docker Hub's mirror for
   images; and the Python packages of chart-testing. The next refusal
   among them extends this pattern to its host.
+- **Device-mapper devices go through `ci/lib.sh`.** `dm_create` and
+  `dm_remove` wait for udev's event queue (`udevadm settle`), remove with
+  `dmsetup remove --retry`, and on failure print who holds the device and
+  return non-zero. A remove of an open device fails, and the name it
+  leaves makes the next create of it fail, so a teardown that fails fails
+  its own step. A test (`ci_device_mapper_goes_through_lib`) refuses a
+  bare `dmsetup create` or `dmsetup remove` elsewhere in `ci/`.
 - **The image is published after the kind jobs pass.** The `image`
   workflow publishes to `ghcr.io/mcurcio/agentfs` as the commit sha and
   `latest`, only from main and only after both kind end-to-end jobs

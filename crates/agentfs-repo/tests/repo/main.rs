@@ -1,4 +1,4 @@
-//! Checks over the whole repository, one program in three modules:
+//! Checks over the whole repository, one program in four modules:
 //!
 //! - [`docs`]: every member's modules are in docs/architecture.md's module
 //!   map, and its "Ranks" table is the workspace's; every relative link and
@@ -28,6 +28,8 @@
 //!   every failpoint call is in `agentfs_failpoints::POINTS`, and the tree
 //!   engine (agentfs-engine) starts `git` only through
 //!   `agentfs_git::git_cli::counted`.
+//! - [`images`]: the CSI driver's manifests (deploy/csi) and chart name the
+//!   agentfs image by the repository's version, never by a moving tag.
 //!
 //! The configuration keys and operator attributes are checked by
 //! `agentfs-core`'s `tests/config_reference.rs`; the flags and environment
@@ -42,6 +44,7 @@ use std::path::{Path, PathBuf};
 mod ci;
 mod crates;
 mod docs;
+mod images;
 
 pub(crate) use agentfs_repo::workspace::root;
 

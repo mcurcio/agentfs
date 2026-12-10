@@ -1,0 +1,25 @@
+# The chart's git server's fixed settings for every repository
+# (GIT_CONFIG_SYSTEM, nginx-homes.conf), so no repository needs its own.
+[core]
+	# agentfs's pre-receive (hooks/pre-receive) judges each push whole by
+	# its login and the repository's role, and refuses every deletion:
+	# receive.denyDeletes guards only refs/heads/, never a volume's refs.
+	hooksPath = /etc/git-server/hooks
+	# Loose objects are synced before a ref names them (entrypoint.sh).
+	fsync = committed
+	# The admin service makes the repositories; git http-backend, in the
+	# same group, writes them.
+	sharedRepository = group
+	# Every ref update in the reflog, its committer the login nginx passed
+	# (git http-backend names REMOTE_USER): which login last moved `line`,
+	# what a rotation's finish reads (agentfs-csi server-admin rotate).
+	logAllRefUpdates = always
+[http]
+	receivepack = true
+[safe]
+	# The repositories belong to the admin service's user.
+	directory = *
+# Every pushed object is checked, every fsck id of this git ignored but
+# hasDotgit (fsck.gitconfig).
+[include]
+	path = /etc/git-server/fsck.gitconfig

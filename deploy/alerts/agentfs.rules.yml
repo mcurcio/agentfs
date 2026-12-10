@@ -133,6 +133,80 @@ groups:
             {{ $labels.remote }}. agentfs saved its own head under a diverged
             ref and stopped pushing there; nothing was overwritten.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/divergence.md
+      - alert: AgentfsHomeUnsettled
+        expr: agentfs_home_unsettled_age_seconds > 900
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "home {{ $labels.remote }} has lacked recorded changes of a remote-backed volume for over 15 minutes ({{ $labels.instance }})"
+          description: >-
+            The home {{ $labels.remote }} has not held every change the
+            volume recorded for {{ $value | humanizeDuration }}. Those changes
+            are only in the node's cache: the node's death loses them, and a
+            drain of the node waits until the home holds them. The host's log
+            says why (tree HomeUnreachable, HomeWriteUnresolved, HomeRetry,
+            HomeRefused or HomeRefLocked lines).
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
+      - alert: AgentfsHomeFencedSaves
+        expr: |
+          increase(agentfs_home_fenced_saves_total[10m]) > 0
+            or (agentfs_home_fenced_saves_total > 0 unless agentfs_home_fenced_saves_total offset 10m)
+        labels:
+          severity: critical
+        annotations:
+          summary: "a remote-backed volume's changes reached home {{ $labels.remote }} only under fenced/ ({{ $labels.instance }})"
+          description: >-
+            Another host took the volume's line on home {{ $labels.remote }}
+            (a forced move: a node's death, or a drain or a reboot whose node
+            was down past six minutes), so changes this host recorded and the
+            line lacks were saved under the volume's fenced/ refs, not on its
+            line. Nothing was overwritten; read them and copy what is wanted
+            through the live pod's mount.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/divergence.md#a-dead-nodes-tail
+      - alert: AgentfsHomeStopRefused
+        expr: |
+          increase(agentfs_home_stops_refused_total[10m]) > 0
+            or (agentfs_home_stops_refused_total > 0 unless agentfs_home_stops_refused_total offset 10m)
+        labels:
+          severity: warning
+        annotations:
+          summary: "a remote-backed volume's planned stop waits ({{ $labels.reason }}) ({{ $labels.instance }})"
+          description: >-
+            A planned stop of a volume homed on {{ $labels.remote }} could
+            not release its line yet, and its cache is kept
+            ({{ $labels.reason }}: forks_live is a fork not dropped,
+            home_unreachable a home that cannot be reached, refused a home
+            that refused the write). The pod's move waits; the host tries
+            again.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
+      - alert: AgentfsHomeForksLeft
+        expr: agentfs_home_forks_left > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "forks of a remote-backed volume were left on home {{ $labels.remote }} ({{ $labels.instance }})"
+          description: >-
+            The cache's lay-out left {{ $value }} fork(s) whose rows on the
+            home were not dropped (a pod moved off without its stop):
+            their changes not landed in the root are not in the volume.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling
+      - alert: AgentfsHomeRefLocked
+        expr: |
+          increase(agentfs_home_ref_locked_total[10m]) > 0
+            or (agentfs_home_ref_locked_total > 0 unless agentfs_home_ref_locked_total offset 10m)
+        labels:
+          severity: critical
+        annotations:
+          summary: "a stale ref lock on home {{ $labels.remote }} refuses a remote-backed volume's writes ({{ $labels.instance }})"
+          description: >-
+            A push to home {{ $labels.remote }} that was killed left a ref
+            lock (a *.lock file in the home's repository), and git refuses
+            every write to that ref until it is removed. The volume's
+            recorded changes stay only in the node's cache, and its planned
+            stops wait. The host's log has tree HomeRefLocked lines naming
+            the lock.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home
       - alert: AgentfsRemoteMisconfigured
         expr: agentfs_remote_misconfigured > 0
         labels:
@@ -214,3 +288,21 @@ groups:
             Exports of {{ $labels.signal }} to the collector failed; alarm
             logs or spans may be missing. Telemetry never stops agentfs.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/operator-guide.md#15-troubleshooting
+      - alert: AgentfsGitServerDiskLow
+        expr: |
+          kubelet_volume_stats_available_bytes{persistentvolumeclaim=~"repos-agentfs-git-server-[0-9]+"}
+            / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"repos-agentfs-git-server-[0-9]+"}
+            < 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the chart's git server has {{ $value | humanizePercentage }} of its disk free ({{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }})"
+          description: >-
+            The claim {{ $labels.persistentvolumeclaim }} of the chart's git
+            server, which holds every repository homed or mirrored there, has
+            less than a tenth of its space free. A full disk refuses pushes:
+            volumes keep recording and retry, but nothing reaches the server.
+            The claim's size is fixed at install; see
+            docs/runbooks/home-server.md.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/home-server.md

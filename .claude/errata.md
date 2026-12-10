@@ -3139,3 +3139,512 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   Hermes `state.db` restore in `ci/` have no test; S1c's redundant boot `finish_integrations` is kept untested;
   serve-git vs `patch submit` needs the owner's call (one-engine.md now says half delivered); OWNER-GUIDANCE
   "Applies to" lines need the owner's say-so; the end-of-M6 full model sweep has not run.
+
+## 2026-12-08, PR 54 Q1/Q2 (q1q2-design.md revision 2): where the build departs from the design
+
+- **Stage → Fetch is not inline.** The design's start diagram re-fetches and re-lays-out inside one start when
+  the stage push's line lease is lost. A lay-out consumes the launcher's `Minter` (not `Clone`), so one start cannot
+  stage twice. Built instead: a stage that does not land removes the cache, never served, and the start waits
+  (`tree StageNotLanded`); the kubelet's retry finds `holder` still its own (`LayOut`) and lays out without taking
+  again. Proved by `a_start_serves_only_once_its_stage_lands` (crates/agentfs-service/tests/mirrors.rs).
+- **A leaving stages nothing.** The design says a leaving restarted after its release "writes nothing"; staging a
+  leaving recorded a new `VolumeStaged` and release the line lacked, which the fenced judge then saved under
+  `fenced/`. Built: `Settle { hold }` resumes the cache as it was left (`HomeStage::resume`), a released cache starts
+  released. Proved by `a_leaving_restarted_after_its_release_writes_nothing`.
+- **The published branch on a home.** The design does not say where a home's published branch goes once pushes
+  carry `line`. Built: after a `Held` attempt, in a push of its own, never leased with the line; a moved branch is
+  `Held { published: Some(..) }`. Proved by `a_stopped_published_branch_never_fails_a_home_attempt` (replication)
+  and `a_moved_published_branch_never_holds_a_home` (service).
+- **A ref moved under the holder** (written by hand without `line`) ends an attempt as `Failed { non_fast_forward }`
+  after three lost leases, not `LineMoved`: `LineMoved` is only a value off the line's own history.
+- **Not built from the design:** mirrors offered only the home's snapshot (data-loss-04); the plugin's leaving age
+  and fenced-saves counter, `agentfs.home.fenced_tails`, `agentfs.home.forks_left_on_home` and their alerts
+  (leftover c); a distinct exit for a fenced stop; the torn-listing test with a reference-transaction hook (the
+  torn read is covered by `fetch_line_brings_full_history_and_only_what_the_line_names`); the take test over smart
+  HTTP; `a_take_then_crash_lays_out_without_taking_again` (failpoint) and
+  `a_patch_on_an_older_base_lands_after_a_move`; `a_leaving_names_its_hold_from_its_cache` as its own test (covered
+  by the engine's `a_caches_hold_is_its_last_stage` and the leaving tests).
+
+## 2026-12-08, PR 54 Q1/Q2 leftovers: where the close-out departs from q1q2-design.md
+
+- **Alarms from the hosts, not the node plugin.** The design put `agentfs_csi_leaving_age_seconds` and
+  `agentfs_csi_fenced_saves_total` in the node plugin, which exports no metrics. Built instead, on each
+  `agentfs host` of a remote-backed volume, flushed at its exit: `agentfs.home.fenced_saves`,
+  `agentfs.home.stops_refused{reason}` (`forks_live`, `unsettled`) and `agentfs.home.forks_left`, with
+  `AgentfsHomeFencedSaves`, `AgentfsHomeStopRefused` (counter rules that match a first sample) and
+  `AgentfsHomeForksLeft`. A leaving's age is not exported. `agentfs.home.fenced_tails` (from a listing) is
+  not built: the counter covers a fenced tail when it lands.
+- **Mirrors are still offered the local built point** (design: only the home's snapshot). With full
+  history a lagging mirror catches up after a move (`a_lagging_mirror_catches_up_after_a_move_*`); a mirror
+  that led the home before a forced move diverges and saves under `diverged/` (documented, not tested).
+- **Bug found by the overtaken-take test:** a stage that did not land dropped its domains with the home's
+  mirror still in a fenced attempt, which re-created `<state>/replication/home.git` after the cache was
+  removed (7 of 12 runs), so the next start would find a state area of another format. The not-landed path
+  now stops and joins the mirrors before the removal (`Mirrors::stop_and_join`).
+- **`Replica::settled` renamed `stop_may_end`** (tests-8): a fenced home's stop may end without the home
+  being settled.
+
+## 2026-12-08, PR 54 fix round after the Q1/Q2 review: where the build departs from q1q2-design.md
+
+- **Every line push leases `holder`.** The design leased `holder` only at a take and a release, so an old
+  holder's attempt that read the home before a take could land a ref (a new client row) after it, which the new
+  cache's stage then adopted through a refetch: floors wrong, and every later push `LineMoved`. Built: every
+  `push_line` leases `holder` at the value read (a no-op update unless releasing), and a line fetched past the
+  snapshot a hold knows is compared with it: a ref it does not carry, new or moved, is `LineMoved`, never taken
+  in. Proved by `a_line_push_after_another_take_lands_nothing` (transport),
+  `every_line_push_leases_the_holder_read` and `a_ref_new_on_the_line_since_the_snapshot_is_a_moved_line`
+  (replication). Cost: git sends no command for a ref already at its value, so the `holder` lease is checked
+  against the advertisement only, a window of one push's update; the comparison with the known snapshot covers
+  that window for the stage.
+- **Mirrors trail the home** (replaces "Mirrors are still offered the local built point" above). A remote-backed
+  volume's other mirrors are sent only values built at or before the home's last `Held` point, and nothing once
+  the home finds the hold fenced (`tree MirrorHeldBack`). Cost: while the home is unreachable the mirrors wait
+  with it, and a stop's last mirror push needs the home settled within `--push-grace`.
+- **A stage that never served saves nothing** when fenced (design test `home::a_lost_take_lands_and_keeps_nothing`).
+- **The published branch on a home** refused or unreached is `Held { published: Some(PublishedMiss::NotPushed) }`,
+  not a failed attempt.
+- **A home's attempt is due at any carried value's change**, not only root, collisions and the volume row.
+- **The CO's reason was never read.** `wait_reason` looked for `the start waits: `, a line no host prints; the host
+  prints `tree StartWaits: <why>`. Both sides now use `StartBlocked::line` and `StartBlocked::named_in`; a redirect
+  (`StartBlocked::Redirected`) and a start that lost every take (`StartBlocked::Raced`) have their own waits.
+
+## 2026-12-08, PR 54, the chart's git server as a home (q3-design.md): where the build departs from the design
+
+- **The install's name on CreateVolume comes from the install login's username**, not from a flag of the node
+  plugin. The Secret `agentfs-git-server-install` already names it (the server checks the login against that
+  user), so a `--server-install` flag would be a second source that could disagree with it. The node plugin
+  records it in the context (`install`), and NodePublish checks the volume's Secret against it.
+- **The CA reaches a home's `git` through a new remote key, `remote.<name>.agentfsCAInfo`** (contracts'
+  `CredentialFiles::ca_info`, in the per-volume settings file), passed as `http.<url>.sslCAInfo` in
+  `GIT_CONFIG_*`. The design named `sslCAInfo` only; a key of agentfs's own travels with
+  `agentfsCredentials` (refused under a view, confined as a credential) instead of a bare git key the operator
+  settings do not read. A libgit2 mirror that sets it logs `tree CAInfoIgnored`.
+- **The per-volume settings file sets `agentfs.patchRemote = none`** and is included before the profile; a
+  profile naming the reserved `agentfs-server` as a remote or patch remote is refused at CreateVolume.
+- **A born repository is adopted without running init** when its id matches (nothing written); the design's
+  table had `born` write nothing, which is kept, but the create then answers at once.
+- **The admin answers `badRequest` with 400**, and the admin service is a hyper server in `agentfs-csi
+  server-admin serve`, not a CGI.
+- **The design's test names** map as: `node::publish_uses_the_install_in_the_context` and
+  `…_writes_the_login_under_node_state_0600` are one grpc test, `publish_writes_the_login_under_node_state_0600`
+  (a Secret of another install is refused); `admin_client_reads_the_ca_per_request` is
+  `server_home::the_ca_file_is_read_at_each_request`; `server_names_match_chart_and_cel` and
+  `hook_patterns_match_prefix` are agentfs-csi integration tests, not agentfs-repo's.
+- **Not built (deferred by the design):** a producer-only login, a NetworkPolicy, an overlap window for a CA
+  rotation. `server.tls.certManager` and `existingSecret` are rendered only in CI.
+
+## 2026-12-09, PR 54, remote-backed rework S3 (remote-backed-rework.md, frozen page "S3: the tracer, the cutover"): the frozen `HomeHost` surface cannot be built; S3 stopped before any edit
+
+- **`HomeHost::open` takes no `Launcher`, so `HomeHost` cannot stage the volume.** Effects `LayOut`, `Stage` and
+  `OpenView` need the volume's domains staged (`Domains::stage_area`). Staging takes the `Minter`, the
+  `LaunchCap` and the launcher's `PodContext` (`Launcher::into_parts`). `open(cache, lock, volume, home,
+  settings)` receives none of these, and the frozen page lists no other way to hand them over.
+- **`publish(pod, grant)` needs a grant on every Publish, but the `Minter` cannot be in two places.** The page
+  says "the host mints a `TakeGrant` with its `Minter` on each `Publish` request". `Minter` is neither `Clone` nor
+  `Copy`. `Launcher::new` consumes it, and the staged `Domains` keeps it for Clients. Once the domains are
+  staged, the CLI has no minter left to mint a grant for the kubelet's retried Publish, or for a second pod's
+  Publish. Only `main` may call `Minter::new` (clippy.toml), and doing so twice would be a second source of
+  capabilities.
+- **Proposed fix (one erratum, then a re-cut of the frozen page):**
+  - `HomeHost::open(cache, lock, volume, home, settings, launcher: Launcher)`.
+  - `HomeHost::grant(&self, pod: Label) -> TakeGrant`, which lends the launcher's minter, or the domains' once
+    they are staged. The CLI calls it on each `Publish` request, so `publish(pod, grant)` keeps its signature.
+  - Alternatively, `publish(pod)` mints the grant inside the service and the `grant` parameter goes.
+- **The surface also needs two more public items, which the page should name:**
+  - A way for the CLI's serving loop to reach the staged domains, so that the host's `open`, `close` and
+    `fork_*` requests keep working on a home volume. For example `HomeHost::domains_mut() -> Option<&mut Domains>`.
+  - A way to feed the engine's own events into `phase::step`: `Built`, `ForkEnded`, `ViewClosed`, and a failing
+    home's retry. For example `HomeHost::on(&mut self, event)`. Today only `publish`, `unpublish` and `resume`
+    exist, so no stage after `Built` and no release after the journal is built could ever be sent.
+- **The land command omits `Cargo.lock`.** The tracer, `stale_writer_refused_under_a_paused_push` and
+  `lost_reply_sent_again` run "end to end on the supervisor harness" against a `TestHome` with a pause. That
+  needs `agentfs-test-home` as a dev-dependency of `agentfs-csi` (and of `agentfs-service` for its own tests).
+  Today only `agentfs-transport` has it. Adding it changes `Cargo.lock`, which the page's `git add -A -- crates
+  ci deploy charts docs/...` does not stage. Add `Cargo.lock` to the land paths.
+- **A note, not a blocker (S3 owns the host protocol):** `Hello` is "written once the volume is staged". A home
+  host must write it before anything is laid out, because `Publish` arrives after it. Protocol v3 redefines
+  `Hello` for a host started with `--home`.
+- **Resolved (2026-12-09, the frozen page re-cut as S3a and S3b in remote-backed-rework.md):**
+  - `HomeHost::open(cache, lock, volume: HomeVolume, settings, launcher: Launcher, publish: PublishCap, notify)`:
+    the host stages the domains itself from the `Launcher`, so the one `Minter` stays in Clients. Each Publish's
+    grant comes from a `PublishCap` the composition root mints beside its launcher's capability (as it mints the
+    `IntegratorCap`); `TakeGrant::attached` now takes `&PublishCap`. Neither the erratum's `grant()` (which would
+    lend Clients' minter) nor minting from the service's own minter was taken. Committed as interface code with
+    the page.
+  - `publish(pod)` and `unpublish()` answer at once; `on(HomeEvent)` is the one method for the caller's work done
+    (`PatchesRun`, `ViewOpened`, `ViewClosed`), `ForkEnded`, and the host's own wakes (a worker's result, a built
+    point, a retry), which come back through a `HomeNotify` callback. `resume()` is gone: `open` resumes from the
+    record. `domains()` reaches the staged domains; `HostWork` names the three effects the caller carries out.
+  - Hello in protocol v3 is written by a home host once `open` returns, before any lay-out (S3b).
+  - The land paths of S3a and S3b include `Cargo.lock` and every file each changes.
+  - S3 is split: S3a, the host in the service, additive and green alone (the built protocol stays live); S3b, the
+    cutover of the CLI, the plugin, the scripts and the alerts, and the deletion. A split at the protocol (CLI with
+    S3a, plugin with S3b) was not taken: the CLI's new host breaks the plugin unless both paths are kept.
+
+## 2026-12-09, PR 54, S3b e2e (ci/e2e-csi-home.sh step b): Unpublish of a `Serving` cache with a stage pending stays `Serving`; §5 says `Leaving`
+
+- **The spec** (remote-backed-rework.md §5, the phase table): `Serving | Unpublish | Leaving`, with no condition; and
+  `LayingOut | unpublished ... while one is pending | Leaving`. `Phase::Leaving` carries `pending`.
+- **The code** (S2, `crates/agentfs-volume/src/phase.rs`, `serving()`: `(PhaseEvent::Unpublished, Some(_)) => stay(now,
+  vec![], Some(Answer::Aborted(None)))`; likewise for `LayingOut` with a pending, pinned by
+  `phase/tests.rs` `laying_out_after_take_leaves`, "A take or a stage pending holds the cache until it resolves"):
+  a stage or take pending at the Unpublish keeps the earlier phase and answers `Aborted(None)`; the kubelet's next
+  NodeUnpublish after the pending resolves moves it to `Leaving`. The code's reason: `leaving()` treats any
+  `pending` as its release (`Written(Landed p)` settles), so a stage pending carried into `Leaving` would settle
+  the cache on the stage's landing, with no release on the line.
+- **What it broke:** `ci/e2e-csi-home.sh` (b) cuts the home off right after the pod's writes, so the stage is
+  pending when the drain's Unpublish comes; it asserts `phase.json` is `leaving` while cut off and reads `serving`
+  (CI job 148234984717 on 600a78c, "A's cache is leaving: its line not released: expected 'leaving', got
+  'serving'"). Which phase is right is timing-dependent today (a stage that landed before the cut gives `leaving`).
+  I3/H4 hold either way: NodeUnpublish answers `Aborted` and the drain waits.
+- **Needs a decision:** either the §5 table gains "with no write pending" on both rows (the code's choice, and the
+  script asserts "serving with a pending, or leaving": the line not released), or the step changes so `Leaving`
+  can carry a pending stage and release after it lands (a change to S2's approved machine and its model). The
+  script is not changed until then. Stopped here.
+- **Resolved, 2026-12-09:** the spec follows the code (coordinator's decision): S2's rule stands, an Unpublish while
+  a take or stage is pending answers `Aborted` and the cache stays `Serving` or `LayingOut`, so `Leaving`'s pending
+  is always its release; R1, I3 and H4 unchanged. §5's table and docs/csi.md say so; `ci/e2e-csi-home.sh` (b)
+  asserts either phase with the line unreleased while the home is cut off.
+
+## 2026-12-09, PR 54, S7: `agentfs-transport` cannot reach "no `git2`, no `libgit2-sys`" while it uses `agentfs-git`
+
+- **The spec** (remote-backed-rework.md §13, S7): done when "`agentfs-transport` reaches no `git2` and no `russh`";
+  the gate is `ci/check-deps.sh`: "`cargo tree -p agentfs-transport -e normal` holds no `git2`, `libgit2-sys`,
+  `russh` or `tokio`". The same page (§ on `GitProgram`, and S6) has `GitProgram` start git through
+  `agentfs_git::git_cli::command`, and `program.rs` reads `agentfs_git::{SERVER_CONNECT_TIMEOUT_MS,
+  SERVER_IO_TIMEOUT_MS}` and `git_cli::{find_git, GIT_PATH}`.
+- **The code:** `crates/agentfs-git/Cargo.toml` depends on `git2` and `libgit2-sys` unconditionally (its `setup.rs`,
+  `init`, is the process's one libgit2 setup, called by core and the engine). So any crate that uses
+  `agentfs_git::git_cli` links libgit2, and `cargo tree -p agentfs-transport -e normal` lists `git2` and
+  `libgit2-sys` after every move S7 owns. Checked on 5d6f39f: the transport's only remaining git2 users are the
+  modules S7 moves, but `agentfs-git` brings it back.
+- **Why it stops S7:** the fix is in `crates/agentfs-git`, which S7 does not own (and S5 runs beside it). Dropping
+  the gate's `git2|libgit2-sys` check would water down the done condition; copying `git_cli` into the transport
+  breaks DRY.
+- **Options for the coordinator:** (a) S7 also owns `crates/agentfs-git/Cargo.toml` and `src/lib.rs`: `setup`
+  (`init`, `git2`, `libgit2-sys`) behind a feature `libgit2` (default on), and the transport takes `agentfs-git`
+  with `default-features = false`; the timeouts stay plain constants outside the feature. (b) The gate checks only
+  `russh` and `tokio` for the transport until M9, and the done condition reads "the transport's own code calls no
+  `git2`".
+- **Two smaller findings, workable inside S7's files:** `connection::check_keyed` and `connection::HTTPS` read the
+  transport's `https`/`ssh` features, which S7 deletes; they are the recording engine's build check and move to
+  core (`remote::check_keyed`), with `connection::check_rules` and `ConnectionError` staying. And
+  `docs/library/agentfs-transport.md` does not exist; the page is `docs/library/transport.md` (as S6 found).
+- Stopped here; no S7 code changed.
+- **Resolved (2026-12-09, the S7 frozen page re-cut in remote-backed-rework.md):** option (a). S7 also owns
+  `crates/agentfs-git/{Cargo.toml,src/lib.rs,src/setup.rs}`: `git2` and `libgit2-sys` become optional behind a
+  feature `libgit2` (default on, so core, the engine, the service and the CLI keep `init` unchanged), the two
+  timeouts move out of `setup.rs` to the crate root, and the transport takes `agentfs-git` with
+  `default-features = false`. Probed on 5d6f39f in a scratch worktree: `cargo tree -p agentfs-transport -e normal`
+  then lists no `git2`, `libgit2-sys`, `russh` or `tokio`, and `agentfs-git` checks with and without the feature.
+  `check-deps.sh` also gains `cargo check -p agentfs-transport --lib` ("transport alone"). Option (b) was not taken:
+  it weakens the done condition. The build-feature check moves to core as `remote::{HTTPS, SSH}` and
+  `ConfigError::{HttpsUnsupported, SshUnsupported}` (beside `LfsHttpsUnsupported`, same messages); no
+  `remote::check_keyed`. `connection::{check, check_keyed, HTTPS}` and the two `ConnectionError` variants go.
+  `PushStop::enter` returns a new `stop::Cancelled`. A further error in the page, found in the re-cut:
+  `agentfs_test_home::ssh` cannot carry the moved SSH tests (no host certificates, no `git-lfs-authenticate`, one
+  fixed host key), so `ssh_transport::test_server` moves to core as `remote::ssh::test_server` under
+  `#[cfg(test)]`, unchanged. The library pages are `docs/library/transport.md` and `docs/library/core.md`, both
+  S7's. No owner question: the frame (Q3 "A") is unchanged.
+
+## 2026-12-09, PR 54, S4 logins (remote-backed-rework.md §7 "Logins" and S4's contract points): the Secret's read-back cannot be granted
+
+- **Wrong in the page:** "The provisioner writes the Secret first (on `AlreadyExists` it reads it and checks its
+  volume)". The node plugin's account holds `create` on secrets and `get` on `agentfs-git-server-install` alone;
+  RBAC cannot grant `get` on the dynamic `agentfs-home-<pv>` names, so every retry after a failure past the Secret
+  answered 403 and the claim never bound (f8 `ci/e2e-chart-server.sh` step (c)).
+- **Built instead (page edited in place):** the Secret is the create's last write and is never read. Under the
+  volume's start lock, held once and handed to `init`: a dry-run create (`dryRun=All`) probes it (found: OK, nothing
+  touched); otherwise new logins, `revoke`, `ensure`, `init`, then the Secret (409 there: `INTERNAL`). The probe
+  carries the Secret's annotations and labels without its data: the admission policy `agentfs-home-secrets` judges
+  dry runs too, and refuses a node-account Secret without the repository annotation, so a metadata-only probe
+  (name alone) would be refused on every first create. No RBAC change.
+
+## 2026-12-09, PR 54, S10: the regression seeds cannot reach a serving step with PowerCut out of scope
+
+- **The spec** (remote-backed-rework.md §13, S10): `scope` answers `Outside("power-loss job")` for `PowerCut`, and an
+  out-of-scope action "ends the replay of that trace where it occurs"; done when `home_regression_seeds_replay`
+  holds: "every seed of `REGRESSION` replays with no disagreement and at least one serving step each".
+- **The probe** (S10's replay on 257ff74 plus S8's committed phase): `home::run` picks `PowerCut` (weight 1, enabled
+  on any node with a cache) before the first serving step in 9 of the 12 regression seeds. Replay ended at / first
+  serving step: seed 2 28/31, 3 17/51, 4 50/66, 5 18/23, 6 10/15, 7 8/17, 8 21/44, 9 10/20, 17 3/43. Only seeds 1,
+  10 and 13 reach a serving step before a power cut. So the done condition cannot hold with the frozen `scope`,
+  whatever the replay does.
+- **A second gap, same page:** "Lose is `kill_client_keep_server`". The model's Lose of a push in flight makes its
+  host judge and send again at its next Attempt, before the first push applies (`a_lost_reply_is_sent_again_and_lands_once`).
+  On the real side the push is held in the home's `pre-receive` (the Attempt/Apply contract). Killing its `git push`
+  client there did not make the host send again within 20 s (observed, the scenario trace at its step 11); the likely
+  cause, not proven: the `file://` client's `receive-pack` keeps the worker's stderr pipe open while it waits in the
+  hook, so the host hears nothing until the Apply. `kill_client_keep_server` itself only arms the *next* push, so it
+  cannot lose a push already held.
+- **Why it stops S10:** both are the frozen contract, not the slice's code; changing `scope` or the done condition is
+  the coordinator's call.
+- **Options for the coordinator:** (a) `scope` replays `PowerCut` as a `Crash` when the model's node has every record
+  built (nothing is lost) and only the rest is `Outside`; this needs the world (a `scope(action, world)` or a model
+  accessor for "records built"). (b) The done condition reads "no disagreement up to each seed's first out-of-scope
+  step, and the seeds together reach serving, leaving and fenced steps" (a tally floor like the model's). (c) A Lose
+  of a held push is replayed by killing the client and its `receive-pack` only after the Apply lets it go (the reply
+  lost after the server applied, as `kill_client_keep_server` does), with the model's resend checked at the next
+  Attempt; or Lose of a held push is `Outside`.
+- **Where the attempt is:** `wip/s10` (the model's `home::run`, `REGRESSION`, `HomeWorld::line` and accessors; the
+  corpus's `bytes_point_after` re-anchored, `--anchors-only` clean; the replay and its tests, red as above).
+- **Resolved (2026-12-09, the S10 frozen page re-cut in remote-backed-rework.md):** option (a) for the power cut, and
+  a held front for Lose; no owner question (the model, its rules and the ledger are unchanged).
+  - `HomeWorld::lost()` (records the last step's PowerCut dropped unbuilt) and `scope(action, after: &HomeWorld)`: a
+    PowerCut that lost nothing is the model's own Crash step (`records = built` is a no-op, then `restart`) and is
+    replayed as one; only a PowerCut that lost records is `Outside`. Records are made only while serving, so no seed
+    ends before its first serving step. Probed on `wip/s10`'s `home::run`: only seeds 5 and 13 reach a lossy power cut,
+    at steps 32 and 21, after first serving at 23 and 7. Option (b) (a tally floor) was not taken: it weakens the
+    per-seed rule.
+  - The cause of the second gap is proven: a `file://` push's `receive-pack` is the client's child and inherits its
+    standard error, so a caller reading it waits until the hook releases the push even after `git push` is killed;
+    with standard error not piped it returns at once. Lose of a held push occurs in 6 seeds (seed 8 at step 5, before
+    serving), and Lose of a reply already applied but not taken in 7 (seeds 2, 4, 8 before serving), so `Outside` for
+    either breaks the done condition, and killing the client after the Apply (option (c)) cannot model a Lose before
+    the next Attempt. Instead each node's host reaches the home through its own `agentfs_test_home::HeldFront` (HTTP,
+    on the test home's `git http-backend` runner): a receive-pack request held unsent until `HeldPush::apply`, its
+    answer held until `deliver` (the model's host takes its reply at its next Attempt), `lose` closing the client's
+    connection. Probed: an HTTP push whose connection closed while the home held it returns at once, and the home
+    applied it on release. No `pre-receive` hook is used, which also removes the one-shot pause's re-arm window (the
+    wip re-arms after the arrival message is pumped; a push in between goes unheld), a likely cause of the
+    timing-dependent step-24 failure, not proven.
+  - `step(action, after)` takes the model's world after the action, so the waits the attempt did in `agrees` belong
+    to `step`; `agrees` only compares. The departures the attempt made (accessors `pod`, `pending`, `taken`, `saved`,
+    `flights`, `waiting`; `STEPS` public; a `PublishCap` and launcher minted per host opening; a lay-out not yet begun
+    agreeing with no record, its real Publish at the model's first Attempt) are now on the page.
+  - S10 also owns `crates/agentfs-test-home/src/lib.rs`. The changed `scope` and `step` and the `HeldFront`/`HeldPush`
+    skeletons are committed as interface code with the page; `wip/s10` must take them over its working tree's edits.
+
+## 2026-12-09, S10 class 3 (model): a plugin restart now restarts the host, and every home seed draws anew
+
+- **Built:** `HomeWorld::step` makes `PluginRestart(n)` the same step as `Crash(n)` (`restart(n)`, counted in
+  `crashes`), and `enabled` offers it only where a crash is offered (a cache, `crashes < CRASHES`). Red first:
+  `a_plugin_restart_restarts_the_host_which_confirms_before_it_stages`; the old no-op is the planted bug
+  `home_plugin_restart_keeps_the_host` (H3), caught by that test's assertion.
+- **Where the plan is wrong:** the class-verdicts' acceptance seeds (class 1: 2, 7, 9 at steps 45, 34, 46; class 2:
+  1, 4; class 3: 6, 8, 13; class 4: 3, 17) and the S10 page's power-cut figures (seeds 5 and 13 at steps 32 and 21)
+  were read off the old generator. Moving `PluginRestart` under the crash bound changes the enabled list, so every
+  seed of `random_home_runs` (and `home::run`, once S10 moves it) draws a different trace; those numbers no longer
+  name those traces. Re-read them on the new generator before accepting a class by seed.
+- **The floor moved:** on the old `REGRESSION` the runs reached a fenced cache in 2 seeds (floor 3). Measured at
+  seeds 1..=200 on the new generator: all reach a leaving cache, 29 a fenced one (3, 9, 22, 27, ...); seed 22 joins
+  `REGRESSION` in `tests/home.rs`. S10's `wip/s10` moves `REGRESSION` into `src/home.rs`: it must carry 22.
+- **The frozen page's tables** ("eleven planted bugs" in S9's test table) now have twelve home bugs in the corpus;
+  left for the page's owner, not edited here.
+
+## 2026-12-09, PR 54, S10 (after the re-cut): the regression seeds disagree past the first restart
+
+- **The spec** (remote-backed-rework.md §13, S10, re-cut): done when `home_regression_seeds_replay` replays every
+  regression seed "with no disagreement until its end or a power cut that lost records"; PluginRestart and Crash "drop
+  the host and open it again on the same root"; a push the model does not count as a flight "is delivered at once".
+- **The probe** (`wip/s10` at this entry, on 782a2a4): the held front, `lost()`, `scope(action, after)` and
+  `step(action, after)` are built; the six scenarios replay green; seeds 5 and 10 replay green (5 ends at its lossy cut,
+  step 32). The two re-cut fixes hold (no Lose or PowerCut failure remains). Two replay gaps were fixed in the replay:
+  the patch queue now runs at `RunPatches` (it was answered without running, so a stage never carried a patch and the
+  model's `diverged/root/*` was missing, seed 2 step 29), and the producer's patch is a real one (a ten-digit
+  `inbox/<n>`, its file under history's `files/<aa>/<bb>/` layout). Ten seeds still disagree, in four classes:
+  1. **A restart's confirm dropped by a phase change: the host errors.** Seeds 2 (step 45), 7 (34), 9 (46): a host
+     reopened on a `Serving` record queues `Confirm`; an Unpublish before its answer moves it to `Leaving` (the kind
+     change clears the queue and the answer's epoch is stale), so `landed` is never set and the next `Release` hits
+     `refuse` ("the phase machine refused Failed(Refused) in Leaving: a bug in the host"). The model keeps
+     `host.confirm` across the phase change. Reached by Crash as well as PluginRestart (seeds 7 and 9 fail the same
+     way with PluginRestart made a no-op).
+  2. **The model's view is open before a restarted host confirms.** Seeds 1 (step 45), 4 (70): after a Crash with the
+     home down, the model enables Record (`view_open` is any `Serving`); the real host opens no view until its confirm
+     reaches the home, so there is nothing to record in.
+  3. **PluginRestart: the model's host keeps running, the spec's replay restarts it.** Seeds 6 (42), 8 (57), 13 (12):
+     the model's PluginRestart is a no-op (no confirm), so its next Attempt stages; the reopened real host must
+     confirm first, and a record built across the restart is not staged at that Attempt. Seeds 8 and 13 replay past
+     these steps when PluginRestart is made a no-op; seed 6 does not (a Crash then a Return precede it).
+  4. **The real side runs ahead of the model's step granularity.** Seed 3 (65): an overtaken serving host goes to
+     `Fenced` in the step where the model only sends its stage (the model judges at a later Attempt). Seed 17 (69): a
+     fenced save the model has not made yet is pushed by the worker and, not counted as a flight, "delivered at once",
+     so the home holds `fenced/pod-2/root` before the model does (seed 17 replays green with PluginRestart a no-op;
+     seed 3 does not).
+- **Why it stops S10:** classes 1 and 2 are differences between the model's rules and `agentfs-service`/`agentfs-volume`
+  (one is a host error), class 3 is the page against the model (`PluginRestart`), and class 4 is the page's arrival
+  rule against the model's step granularity. None is in S10's files; changing the model's rules needs the ledger and
+  the full sweep, changing the host is another slice's.
+- **Options for the coordinator:** (a) fix class 1 in the host (keep a pending confirm across a phase change, or set
+  `landed` before Unpublish is taken) and decide class 2 (the model's `view_open` waits for the confirm, or the host
+  opens the view before it); (b) make the replay's PluginRestart a no-op, as the model's comment says ("The host keeps
+  running"), and re-cut the page; (c) hold every push the model does not yet show until the step that shows it, rather
+  than delivering it at once; (d) scope the done condition to each seed's first restart (a weaker per-seed rule).
+
+## 2026-12-09, S10 class 4 (replay): built; three seeds still disagree, none in S10's files
+
+- **Built** (conformance and test-home only): every push is held at the front; a line push is a flight only once the
+  model sends it (`early` until then); a fenced save is applied in the first step whose world shows each ref it writes
+  (`HeldPush::updates`, `shows`); a push still held at a trace's end is a disagreement (`HomeReplay::finish`); a send
+  `git` refused on the advertisement stands for the model's flight when the model has one more in flight. PluginRestart
+  is replayed as Crash (loses the node's held pushes). One gap of the replay itself was closed too: it never observed
+  its domains' takes, so a patch's fork was never settled and every leaving cache that had run a patch was blocked
+  `ForksLive` (seeds 1, 6, 17 at steps 86, 85, 24); it now settles each landed or failed take and feeds `ForkEnded`, as
+  the binary's host does (`launcher/serving.rs`, `Trigger::Took`).
+- **Where the class-4 plan was wrong:** "a send the client refused ... stands for the model's flight" holds only when
+  the model sends in that step. A restarted host judges at its open, before the model's Apply of a lost push; it reads
+  NotLanded and sends again, `git` refuses that send, and the model (judging after the Apply) sends nothing (seed 10,
+  step 12). Such a refusal's answer is handed straight to the host. The page now says so.
+- **Seeds 1-7, 9, 13 and 17 replay green; 8, 10 and 22 do not.** Each was reduced to a scenario on the replay
+  (`HomeReplay` + `HomeWorld` stepped together, as `tests/home.rs` does):
+  1. **Seed 10, step 25 (host): a restarted host never stages what it built before it stopped.** Serve N0; Record,
+     Build, Crash, Attempt (the confirm), Attempt: the model stages (tip is not the line's root), the real host stays
+     `Serving` with no pending. Also with the records unbuilt at the stop (Record, Crash or Die, ..., Build). A second
+     record after the restart stages both. Cause: `home_host.rs`'s built-points watch takes its first read
+     (`refs.carried()`) as its baseline and wakes only on a later point, so points built before the watch started
+     (before the stop, or from the journal at the reopen) never wake `Built`. R1 is at stake: those records reach the
+     home only at the next write or the release.
+  2. **Seed 8, step 67 (host): a lay-out cut short by an Unpublish is kept with no history, and its reopen is
+     refused.** Publish N0, Attempt, Apply, Attempt (the take judged landed; the host's `FetchHistory` answer still
+     held), Unpublish, then N0's host to the end (the release lands, `CacheKept`), Unpublish, Publish, Attempt, Apply,
+     Attempt: `PhaseRefused` ("the phase machine refused Failed(Refused) in LayingOut { line: Some, kept: Some }: a bug
+     in the host"). `reopen` refuses because `cache.history()` does not exist: the cache settled as kept though it was
+     never laid out. The model lays the cache out in the take's own step, so it has nothing to say here; the host
+     should keep only a laid-out cache (or lay out from the line when the kept one has no history).
+  3. **Seed 22, step 68 (model): the model's fenced save writes a tip the home's line already reaches.**
+     `HomeWorld::save_fenced` pushes the cache's tip to `fenced/<hold>/root` unconditionally; its own doc and the real
+     `HomeLease::save_fenced` save only "what the home lacks" (a tip the line reaches is skipped). Seed 22: N1 served
+     with nothing after its last stage, died, N2 took the line; N1, back and overtaken, saves: the model writes
+     `fenced/pod-2/root`, the real host writes nothing there. Fix in `agentfs-model/src/home.rs` (skip the push when the
+     line's root reaches the tip, then re-measure the regression seeds and the corpus: it changes the enabled list).
+- **Observed, not reproduced since:** seed 22 failed three times at step 18 with "the cache's own objects: writing a
+  line commit: fatal: <id> is not a valid object" (node 2), the last with pushes already held; since takes are settled
+  it has not recurred in three runs. Not explained.
+- **Why it stops S10:** classes 1 and 2 above are `agentfs-service` (home_host.rs) and 3 is `agentfs-model/src/home.rs`;
+  none is S10's. The done condition is not weakened: `home_regression_seeds_replay` stays red on seeds 8, 10 and 22.
+
+## 2026-12-09, S10 host bugs (seed 8): §5 and S8 settle a cache at a line it cannot reopen
+
+- **The gap:** §5's table takes `LayingOut`, unpublished after a take landed, to `Leaving`, and `Leaving` settles at its
+  release. S8 reads `Settled { line: Some(l) }` as "a cache kept at `l`", and a Publish whose take follows `l` emits
+  `Reopen`. When the Unpublish came before the lay-out finished, no state area exists, so that reopen is refused
+  (`PhaseRefused`). The pure machine cannot tell the two `Leaving`s apart: `LaidOut` changes no field of the phase.
+- **Built:** the host (`home_host.rs`), at `Effect::Keep` and when it resumes such a record, steps `PhaseEvent::Evict`
+  for a cache settled at a line with no `state/history.git`: it is removed, and the next Publish lays out anew.
+  This follows the table's own words for `Settled`: "evicted (at once while no cache is kept)". The cost: a
+  `fetch.git` the lay-out had begun is removed with it, so the next lay-out fetches in full.
+- **For the page's owner:** §5 (or S8's contract points) should say so. `docs/configuration.md` (`--home`,
+  `homeRemote`) says a settled cache "is kept on the node", which this case now qualifies. That file was outside
+  this slice's scope and was not edited.
+
+## 2026-12-09, D4 docs step: S11's plugin-restart step and the built restart disagree
+
+- **The spec:** S11's frozen page, step 2: "A plugin restart on the serving node: Hermes keeps writing".
+- **What is built:** a node plugin's restart ends its hosts with views open (exit 3), leaving each view's mount
+  stale until the new plugin's host replays it (`docs/csi.md`, "Recovery", "The node plugin restarts"): the pod's
+  mounts answer `ENOTCONN` meanwhile and open files on them fail. A serving remote-backed cache serves its views
+  again at once, whatever its home, but the gap is there.
+- **Docs:** describe the built behaviour (`docs/deployment.md`, csi-home; `docs/csi.md`). Whether Hermes must keep
+  writing through a plugin restart is the owner's call; the design page's S11 text went with S11's landing.
+
+## 2026-12-09, milestone 2 fix round: the volume Secret as CreateVolume's commit record
+
+- **The spec:** S4 makes the Secret `agentfs-home-<pv>` CreateVolume's commit record, its last write: a Secret a
+  dry-run create finds is a finished create, answered OK with nothing touched (`create_on_server`).
+- **Where it is wrong:** the start lock that serialises a create is the node plugin's own (`hold_start`), so two
+  node plugins can run one claim's create at once (a claim rescheduled while a cancelled create still runs). Each
+  revokes the server's logins first, so the order B ensures, A ensures, B creates the Secret, A finds it
+  (`AlreadyExists`, `INTERNAL`) leaves the server holding A's logins and the Secret B's. A's retry finds the
+  Secret and answers OK: the PV is bound to a writer login the server does not hold, and every NodePublish fails
+  authentication with nothing re-checking it.
+- **Not fixed in this round:** every fix needs a choice the page does not make: (a) a cluster-wide start lock (a
+  `coordination.k8s.io` Lease per volume) so two creates never interleave; (b) the node plugin's account may `get`
+  `agentfs-home-*`, and a found Secret's logins are checked against the server (`ensure` compares hashes with a
+  salt, so it would need a check by password); (c) the server records which create's logins it holds, and
+  `ensure` refuses a revoke-and-replace once a Secret names them. (b) widens what every node reads.
+
+## 2026-12-09, milestone 2 closing round 2: SEC-4 resolved, the server as the record of a Secret's logins
+
+- **The spec:** the entry above ("the volume Secret as CreateVolume's commit record") left three options open.
+- **Where it was wrong:** none of (a) to (c) as written closes the class. (a) A Lease is a timer: a holder paused
+  past its expiry (the erratum's own case, a cancelled create still running) writes on, and neither the server nor
+  the Secret create can check a fencing token. (c) as worded ("refuse a revoke-and-replace once a Secret names
+  them") still lets a loser's revoke land before the winner's Secret, because the Secret and the server are two
+  stores and the Secret is never read. The revoke itself was the defect.
+- **Resolved by:** the server only adds until a commit. Each attempt ensures its own generation of logins beside
+  the held ones (a held user is never overwritten; a taken generation is passed over); the Secret's create-once
+  is the one arbiter; the create that made it commits its logins (`/admin/v1/commit`, removing the others), and a
+  create that finds the Secret seals (commit naming none). A committed repository takes no new login until a
+  revoke. No RBAC change; nothing reads a Secret. Cost: a crash between the Secret and the commit leaves other
+  attempts' logins (no password anywhere) until a rotation (docs/runbooks/home-server.md, "A create's leftover
+  logins").
+
+## 2026-12-09, S10 land (after a961060 and 701c954): seed 22 alone, a release the cache cannot write
+
+- **Merged:** `wip/s10-replay` into `claude/bold-hopper-72ixu2` (a1fbdcc). The replay uses `HomeWoke::is_send_answer`.
+  One replay gap closed: an Attempt now also waits until every `fenced/<hold>/*` ref the model shows is on the home
+  or held at the node's front (`owes_save`). A fenced host saves at its wake on a new built point; the model saves at
+  its next Attempt, and the replay used to return before handing that wake over (seed 22, step 74, red without it).
+- **With it, `home_regression_seeds_replay` is green over the regression list in one process** (seeds 8 and 10 are
+  fixed by a961060, 22's step 68 by 701c954). **Seed 22 alone (`AGENTFS_MODEL_SEED=22`) is red, 5 runs of 5**, at
+  step 18 (Attempt N2): `the cache's own objects: writing a line commit: fatal: <root tip> is not a valid object`.
+  This is the failure the class-4 entry recorded as "observed, not reproduced since".
+- **Mechanism (host, `agentfs-service/src/home_host.rs`):** N2 publishes. Its take lands, and the Attempt at step 6
+  judges it landed. The lay-out's `FetchHistory` is issued, but the replay's step ends on the phase's shape. The home
+  goes down (step 7) before that fetch. The Unpublish (8) makes it `Leaving` with no state area and an empty
+  `fetch.git`, then a Crash (10) and a reopen. After HomeUp (15), the release's line commit is written with the
+  line's tips as parents. The root tip was never fetched into the cache: the take commit's only parent is the
+  previous line value. `write_line` fails, and `failed` ends the host (`LeaseError::Local`), a permanent stop.
+  The inspected cache held `remotes/home.git`, with the create value, the take and the empty tree, and an empty
+  `fetch.git`. In the full list the fetch wins the race before HomeDown, so the seed passes.
+- **Why it stops S10:** the release needs objects the host never fetched, and the host treats that as fatal. A home
+  outage between the take landing and the lay-out's fetch, then an Unpublish, ends the host. That breaks "keep
+  operating" (AGENTS.md principle 5). The fix belongs in `home_host.rs`: fetch the line's tips before writing a release
+  from a cache with no history, or treat missing tip objects as a home failure to retry. That is not S10's file. The
+  replay could wait for `FetchHistory` in the take's step, since the model lays out in that step, and seed 22 alone
+  would then pass. That would hide this host bug, so it was not done. The done condition is not weakened.
+
+## 2026-12-09, milestone 2 closing round 2, item 4: the brief's fact count
+
+- **What the brief says:** docs/library/transport.md names 15 of the design's 23 git facts; F6, F9, F13, F16, D5 and
+  D6 are unnamed, and "F7 only in agentfs-os".
+- **Where it is wrong:** the design's table (8f793d9, the removed page's fact list) has 24 rows (transport.md named 16), and F14 was also
+  unnamed by its id (transport.md said only "its fsck list"). The `F7` in `crates/agentfs-os/src/shared_fs.rs` is
+  not the design's F7 ("only `pre-receive` sees every command"): it is an older decision's label, a reference to
+  no page; left as it is (not a docs file of this item).
+- **Done:** F6, F7, F13, D5 and D6 are tests in `crates/agentfs-transport/tests/home/facts.rs`; F9, F14 and F16
+  are named in transport.md with the tests that check them where they run (CI scripts, `agentfs-csi`).
+
+## 2026-12-09, milestone 2 closing round 2, fix round: SEC-4's prune and seed 22's guard
+
+- **SEC-4, the docs' claim:** csi.md, the admin module and the runbook said the create that made the Secret
+  "removes every other attempt's" logins at its commit, and that only a crash between the Secret and the commit
+  leaves them. A loser's seal could land first and mark the repository committed, so the winner's commit then
+  removed nothing (reproduced red by `controller::tests::a_seal_before_the_secrets_commit_leaves_only_the_secrets_logins`
+  on the real admin). Fixed: `agentfs.loginsCommitted` is `sealed` after a seal (adds refused, nothing removed) and
+  `true` once a commit naming logins removed the others; the first such commit prunes even after a seal. Still left
+  by design: a create that stops between the Secret and its commit (a crash, a lost reply to the Secret's create,
+  a commit failed on one of two repositories) leaves the other attempts' logins, which the runbook's rotation
+  removes; the docs now name all three.
+- **SEC-4, repositories made before the commit record (review finding 2):** not a defect. `server_admin.rs` is not
+  on main; no repository the old code made exists outside this unmerged branch, and the owner's rule is no
+  backwards compatibility. A setup step marking uncommitted repositories would also seal a create interrupted by a
+  server restart, which then fails with "Secret is gone".
+- **Seed 22's guard:** the brief's "red 5/5" overstates the replay as a guard. Under the S22-1 mutation the
+  replay alone was red 2 of 4 runs (verifier). Unmutated it is green; the deterministic guards are the service test
+  `a_release_over_unfetched_tips_fetches_them` and the lease tests `a_line_over_missing_tips_fetches_them_first`
+  and `a_missing_parent_with_no_line_to_fetch_is_local`. Why the replay reaches the window only sometimes is not
+  found yet.
+- **Seed 22, a take's `TakeRefused::Remote` from the fetch (verifier probe S22-4):** unreachable through a real
+  take: a take's line commit names one parent, the previous line commit (`parents` in
+  `agentfs-contracts/src/replication/line.rs`), which `read()` fetched just before. The host's arm stays as a guard;
+  the lease's classification is tested at the lease.
+
+## 2026-12-10, hosts-pod milestone fix round: deviations recorded, none stopping
+
+- **`KeeperClientError::OtherRelease` gained `hosts: usize`** (crates/agentfs-csi/src/keeper_client.rs). The
+  design's keeper error names only `{keeper, plugin}` releases. The count is what lets a plugin facing a keeper of
+  another release with no hosts switch the node at once (`switch_at_once` in main.rs), as the idle-node switch
+  ("Q3. no", 2026-12-09) needs. Recorded here, not reverted.
+- **An idle node is "no host and no `agentfs init`", not "no plugin child".** The design says no plugin child;
+  `agentfs evict` children never go through `admit`. Kept so: an evict cut by the plugin pod's delete is the same
+  as one cut by a plugin crash, and the next plugin's PV list runs it again. The `Holder` doc comment now says so;
+  docs/csi.md already did.
+- **A malformed host line ends only its connection.** The v4 page kept v3's "a malformed line stops the host
+  (exit 2)". With EOF meaning "the supervisor left", a supervisor killed mid-line could stop its hosts and cut their
+  views, against the design's failure table ("Plugin dies mid-NodePublish: unaffected"). The host now ends that
+  connection and serves on; exit 2 is only "not run by a launcher".
+- **A plugin outdated alone waits for the hosts DaemonSet's template.** The design deletes a plugin pod outdated
+  alone at once. When a release is applied to both DaemonSets, the plugin's new ControllerRevision can be seen
+  before the hosts'; the plugin deleted itself and its successor exited on the old keeper running hosts, wedging the
+  node. The judge now waits while the hosts DaemonSet's `generation` is above its `observedGeneration`.

@@ -2,9 +2,9 @@
 """Runs the planted-bug corpus (VERIFYING.md, "Planting bugs") and checks matrix.tsv.
 
 For each bug: a copy of the repository with one find-and-replace applied, its own target
-directory, and the model's two test targets. A bug counts as caught only when a named
-check fails (an invariant of check.rs, the random runs' oracle or the ledger) or an
-explicit assertion in a test file does. A panic in the model or the harness never counts,
+directory, and the model's three test targets. A bug counts as caught only when a named
+check fails (an invariant of check.rs or home/check.rs, the random runs' oracle or the
+ledger) or an explicit assertion in a test file does. A panic in the model or the harness never counts,
 in either test binary: a model panic in a scenario panics outside the test files, and one
 in a random run is a "harness panic". An anchor that does not match exactly once reports
 STALE and stops the run before any bug runs; a mutant nothing catches reports SURVIVED; a
@@ -12,7 +12,8 @@ bug past its time limit reports TIMEOUT; a run that could not start a process re
 HARNESS; each fails the run.
 
 Fast mode (the default) runs each test in its own process, the scenarios first, then the
-random runs, in name order, and stops at the first test that catches the bug. `--full`
+random runs, in name order, and stops at the first test that catches the bug; a bug in the
+home protocol's model (src/home.rs, src/home/) runs tests/home.rs first. `--full`
 runs every test of both targets once and records the check that tripped first most often.
 The random runs take the regression seeds (tests/regression-seeds.txt) by default: the
 fast tier, which must catch every bug (VERIFYING.md, "Tiers"). `--sweep` runs the full
@@ -61,11 +62,13 @@ BUDGET = MODEL / "planted/budget.json"
 # A pass may take this many times its budgeted seconds.
 SLACK = 1.5
 # The names a failure can carry, read from the code so a new check is never
-# missed: check.rs's invariants (each reported through `named("...")`), and the
-# random runs' oracle and the ledger (tests/interleavings.rs, tests/gitledger),
-# whose messages start `oracle_<name>: ` or `ledger: `.
+# missed: check.rs's invariants (each reported through `named("...")`), the home
+# protocol's (home/check.rs, each printed `home_<invariant>: `), and the random runs'
+# oracle and the ledger (tests/interleavings.rs, tests/gitledger), whose messages
+# start `oracle_<name>: ` or `ledger: `.
 CHECKS = sorted(
     set(re.findall(r'named\(\s*"(\w+)"', (SRC / "check.rs").read_text()))
+    | set(re.findall(r'"(home_\w+)"', (SRC / "home/check.rs").read_text()))
     | {
         name
         for test in [MODEL / "tests/interleavings.rs", *(MODEL / "tests/gitledger").glob("*.rs")]
@@ -77,6 +80,7 @@ CHECK_RE = re.compile(r"(?:^|[\s:\"])(" + "|".join(CHECKS) + r"): ")
 PANIC_AT = re.compile(r"panicked at (\S+?):\d+:\d+:")
 # The test files whose explicit assertions count; a random run reports one line per seed.
 SCENARIOS = "crates/agentfs-model/tests/scenarios.rs"
+HOME = "crates/agentfs-model/tests/home.rs"
 INTERLEAVINGS = "crates/agentfs-model/tests/interleavings.rs"
 SEED_LINE = re.compile(r"seed \d+, step \d+: ")
 # One bug's limit: a hang fails the run instead of sitting silently.
@@ -156,7 +160,7 @@ def first_checks(output):
                 names = CHECK_RE.findall(line)
                 if names and "harness panic" not in line:
                     found.append((test, names[0]))
-        elif where == SCENARIOS:
+        elif where in (SCENARIOS, HOME):
             names = CHECK_RE.findall("\n".join(body))
             found.append((test, names[0] if names else "assert"))
         # Anywhere else (the model's sources, a helper): a panic, not a catch.
@@ -198,11 +202,22 @@ def run_limited(cmd, cwd, env, deadline):
 
 
 CARGO = ["cargo", "test", "--locked", "-p", "agentfs-model", "--test", "scenarios",
-         "--test", "interleavings"]
+         "--test", "interleavings", "--test", "home"]
+# The test targets in the order fast mode runs them: a bug in the home protocol's
+# model (src/home*) runs its own target first, every other bug the landing model's.
+LANDING = ("scenarios", "interleavings", "home")
+HOMES = ("home", "scenarios", "interleavings")
 
 
-def fast(dst, env, deadline):
-    """(status, hits, log): each test alone, scenarios first, stopping at the first catch."""
+def targets(path, src):
+    """The order fast mode runs the targets in for a bug planted in path under src."""
+    rel = path.relative_to(src)
+    return HOMES if rel.parts[0] in ("home", "home.rs") else LANDING
+
+
+def fast(dst, env, deadline, order=LANDING):
+    """(status, hits, log): each test alone, in `order`'s targets, stopping at the first
+    catch."""
     code, built = run_limited(CARGO + ["--no-run"], dst, env, deadline)
     if code is None:
         return "TIMEOUT", [], built
@@ -210,7 +225,7 @@ def fast(dst, env, deadline):
         return ("HARNESS" if SPAWN_FAILED in built else "BUILD"), [], built
     bins = dict(re.findall(r"Executable tests/(\w+)\.rs \((.+)\)", built))
     log = [built]
-    for target in ("scenarios", "interleavings"):
+    for target in order:
         listed = subprocess.run([bins[target], "--list"], capture_output=True, text=True,
                                 check=True).stdout
         for test in sorted(l[:-len(": test")] for l in listed.splitlines() if l.endswith(": test")):
@@ -247,7 +262,11 @@ def run_bug(work, bug, model, mode, sweep=False):
         env["AGENTFS_MODEL_SWEEP"] = "1"
         if bug["seeds"] != 64:
             env["AGENTFS_MODEL_SEEDS"] = str(bug["seeds"])
-    status, hits, log = (fast if mode.startswith("fast") else full)(dst, env, start + BUG_SECONDS)
+    if mode.startswith("fast"):
+        order = targets(path, dst / "crates/agentfs-model/src")
+        status, hits, log = fast(dst, env, start + BUG_SECONDS, order)
+    else:
+        status, hits, log = full(dst, env, start + BUG_SECONDS)
     (work / f"{bug['id']}.log").write_text(log)
     shutil.rmtree(dst, ignore_errors=True)
     shutil.rmtree(target, ignore_errors=True)

@@ -41,12 +41,47 @@ image: {{ include "agentfs-csi.image" (dict "image" .image "tag" "") }}
 {{- end }}
 
 {{/*
-The git server's Secret (server.yaml): `htpasswd` for the server, `token`
-for the profiles, mounted into the node plugin as credentials key
-`agentfs-server` (node.yaml). One Secret, one source of the password.
+The chart's git server as the home of remote-backed volumes, for the node
+plugins: its URL (homeServer.url, else the chart's own Service with
+server.enabled, else empty: no server home). Its names, each built in one
+place in agentfs-csi's server_home, are matched by ci/e2e-chart-server.sh
+and agentfs-repo's chart tests.
 */}}
-{{- define "agentfs-csi.serverSecret" -}}
-{{- .Values.server.credentials.existingSecret | default "agentfs-git-server" }}
+{{- define "agentfs-csi.homeServerUrl" -}}
+{{- if .Values.homeServer.url -}}
+{{- .Values.homeServer.url -}}
+{{- else if .Values.server.enabled -}}
+{{- printf "https://agentfs-git-server.%s.svc:%v" .Release.Namespace .Values.server.service.port -}}
+{{- end -}}
+{{- end }}
+
+{{/* The DNS names of the server's certificate: the Service's, then extraNames. */}}
+{{- define "agentfs-csi.serverNames" -}}
+{{- $ns := .Release.Namespace -}}
+{{- $names := list "agentfs-git-server" (printf "agentfs-git-server.%s" $ns) (printf "agentfs-git-server.%s.svc" $ns) (printf "agentfs-git-server.%s.svc.cluster.local" $ns) -}}
+{{- concat $names .Values.server.tls.extraNames | toJson -}}
+{{- end }}
+
+{{/* The Secret the server serves its certificate from, when not the setup's. */}}
+{{- define "agentfs-csi.serverTlsSecret" -}}
+{{- if .Values.server.tls.existingSecret -}}
+{{- .Values.server.tls.existingSecret -}}
+{{- else if .Values.server.tls.certManager.issuerRef -}}
+agentfs-git-server-tls
+{{- end -}}
+{{- end }}
+
+{{/*
+A server-homed class's four secret parameters: the install login for
+CreateVolume and DeleteVolume, and each volume's own login for NodePublish
+(`agentfs-home-${pv.name}`, agentfs-csi's server_home::secret_name). The
+admission policy agentfs-home-class requires them exactly.
+*/}}
+{{- define "agentfs-csi.homeSecretParameters" -}}
+csi.storage.k8s.io/provisioner-secret-name: agentfs-git-server-install
+csi.storage.k8s.io/provisioner-secret-namespace: {{ .Release.Namespace }}
+csi.storage.k8s.io/node-publish-secret-name: agentfs-home-${pv.name}
+csi.storage.k8s.io/node-publish-secret-namespace: {{ .Release.Namespace }}
 {{- end }}
 
 {{- define "agentfs-csi.serverImage" -}}
@@ -64,7 +99,7 @@ securityContext:
   readOnlyRootFilesystem: true
 {{- end }}
 
-{{/* The token of csi-provisioner (never mounted into agentfs-csi). */}}
+{{/* A pod's projected API token, mounted only into the containers that call the API server. */}}
 {{- define "agentfs-csi.apiTokenVolume" -}}
 - name: api-token
   projected:

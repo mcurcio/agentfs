@@ -9,7 +9,7 @@
 # Each line is one assertion:
 #
 #   a. a pod on worker A writes f: it is recorded in A's
-#      <base>/<pv>/state, the PV's node affinity names A, and B holds no
+#      <base>/<id>/state (<id> the PV's handle), the PV's node affinity names A, and B holds no
 #      directory of the volume;
 #   b. a claim of a start class (`startFrom: origin:agentfs/<V1>@<commit>`)
 #      stays Pending, with a ProvisioningFailed event naming the refusal
@@ -52,7 +52,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 60
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=100 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -85,7 +85,7 @@ on() { # node command...
 plugin_log() { kd logs "$(plugin_on "$1")" -c agentfs-csi 2>/dev/null; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }
 # git on V1's history, in A's node plugin.
-hgit() { on "$NODE_A" git --git-dir "$BASE/$PV1/state/history.git" "$@"; }
+hgit() { on "$NODE_A" git --git-dir "$BASE/$ID1/state/history.git" "$@"; }
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
 
@@ -212,16 +212,19 @@ writer writer-1 v1 "$NODE_A"
 ka wait --for=condition=Ready pod/writer-1 --timeout=300s >/dev/null || fail "writer-1 never became Ready"
 PV1=$(ka get pvc v1 -o jsonpath='{.spec.volumeName}')
 [ -n "$PV1" ] || fail "the claim v1 is not bound"
-created=$(plugin_log "$NODE_A" | grep -F "created volume $PV1 on node $NODE_A (agentfs volume " || true)
-[ -n "$created" ] || fail "A's plugin never logged: created volume $PV1 on node $NODE_A"
+# The volume's id, its CSI handle, names its directory.
+ID1=$(kubectl get pv "$PV1" -o jsonpath='{.spec.csi.volumeHandle}')
+[ -n "$ID1" ] || fail "the PV $PV1 has no handle"
+created=$(plugin_log "$NODE_A" | grep -F "created volume $ID1 for claim $PV1 on node $NODE_A (agentfs volume " || true)
+[ -n "$created" ] || fail "A's plugin never logged: created volume $ID1 for claim $PV1 on node $NODE_A"
 V1=$(sed -n 's/.*(agentfs volume \([^,]*\), profile ci).*/\1/p' <<<"$created" | sed -n 1p)
 [ -n "$V1" ] || fail "no agentfs volume in: $created"
 echo "V1: $V1 ($PV1) on $NODE_A"
 assert_eq "$NODE_A" "$(kubectl get pv "$PV1" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')" \
   "V1's PV is pinned to A, whose disk holds its volume"
 in_pod writer-1 'printf f > /data/f.txt'
-until_ok 120 "f is recorded in $BASE/$PV1/state on A" history_file_is f.txt f
-docker exec "$NODE_B" test ! -e "$BASE/$PV1" || fail "V1's directory is on B's disk"
+until_ok 120 "f is recorded in $BASE/$ID1/state on A" history_file_is f.txt f
+docker exec "$NODE_B" test ! -e "$BASE/$ID1" || fail "V1's directory is on B's disk"
 pass "V1's directory is on A's disk only"
 F=$(hgit rev-parse root)
 echo "f $F"
@@ -251,14 +254,14 @@ step "(c) deleting A's claim keeps its directory on A"
 ka delete pod writer-1 --wait --timeout=180s
 ka delete pvc v1 --wait --timeout=180s
 until_ok 180 "V1's PV is deleted" pv_gone "$PV1"
-docker exec "$NODE_A" test -f "$BASE/$PV1/csi.retained.json" ||
-  fail "$BASE/$PV1/csi.retained.json is missing on A: the volume was not kept"
-if docker exec "$NODE_A" test -e "$BASE/$PV1/csi.json"; then
-  fail "$BASE/$PV1/csi.json is still on A: the volume is not marked kept"
+docker exec "$NODE_A" test -f "$BASE/$ID1/csi.retained.json" ||
+  fail "$BASE/$ID1/csi.retained.json is missing on A: the volume was not kept"
+if docker exec "$NODE_A" test -e "$BASE/$ID1/csi.json"; then
+  fail "$BASE/$ID1/csi.json is still on A: the volume is not marked kept"
 fi
-pass "V1's directory is kept on A ($BASE/$PV1/csi.retained.json)"
+pass "V1's directory is kept on A ($BASE/$ID1/csi.retained.json)"
 assert_eq f "$(hgit show "$(file_rev f.txt)")" "the kept history has f"
-docker exec "$NODE_B" test ! -e "$BASE/$PV1" || fail "V1's directory appeared on B"
+docker exec "$NODE_B" test ! -e "$BASE/$ID1" || fail "V1's directory appeared on B"
 pass "B still holds no directory of V1"
 
 step "e2e-csi-move passed"

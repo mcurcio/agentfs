@@ -15,20 +15,25 @@ agentfs-clients = { version = "0.1.0", path = "../agentfs-clients" }
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
 # An integrator's change's failpoints (`service.integrate_attached`,
-# `service.integrate_applied`, `service.patch_integrated`); a no-op without
-# `failpoints`.
+# `service.integrate_applied`, `service.patch_integrated`) and a settling
+# stop's (`service.settle_history_stopped`); a no-op without `failpoints`.
 agentfs-failpoints = { version = "0.1.0", path = "../agentfs-failpoints" }
+# The `git` program, run once to make a lay-out's `fetch.git` (home_host).
+agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
 # The Patches domain: the queue's order and verdicts at a run.
 agentfs-patches = { version = "0.1.0", path = "../agentfs-patches" }
 # The Replication domain: each remote's mirror.
 agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }
-# Each mirror's remote, over libgit2, and the stop that cancels it.
+# Each mirror's remote and the patch fetch, through the `git` program, and
+# the stop that cancels them.
 agentfs-transport = { version = "0.1.0", path = "../agentfs-transport" }
 agentfs-trees = { version = "0.1.0", path = "../agentfs-trees" }
 agentfs-volume = { version = "0.1.0", path = "../agentfs-volume" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+# A home on real git for the host of a cache's tests (tests/home_host.rs).
+agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 tempfile = "3.27.0"
 # The mirrors' tests' smart HTTP git server (tests/support/git_http.rs), as
 # `agentfs serve-git` runs `git http-backend`.
@@ -38,8 +43,3 @@ tiny_http = "0.12.0"
 # Test builds only: the engine's and the service's failpoints, and the take
 # worker's gate (`AGENTFS_TAKE_GATE`). Never in a release or image.
 failpoints = ["agentfs-engine/failpoints", "agentfs-failpoints/failpoints"]
-# Mirror to https:// remotes: agentfs-transport's `https` (OpenSSL).
-https = ["agentfs-transport/https"]
-# Mirror to ssh:// and scp-like remotes: agentfs-transport's `ssh` (russh
-# with ring; no OpenSSL).
-ssh = ["agentfs-transport/ssh"]

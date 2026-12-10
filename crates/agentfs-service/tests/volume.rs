@@ -32,6 +32,7 @@ fn launcher() -> Launcher {
 
 fn spec() -> VolumeSpec {
     VolumeSpec {
+        id: None,
         name: VolumeName::parse("notes").unwrap(),
         start: StartPoint::Empty,
         root_owner: None,
@@ -369,8 +370,7 @@ fn the_engine_pages_directory_example_runs_through_a_session()
     let moved = g.rename("bin", "tools", RenameMode::Replace)?; // everything under it moves
     assert!(matches!(moved, PathStep::Done(())));
     g.symlink("run", "tools/run.sh", me)?;
-    let timed = g.set_times("run", None, Some(SetTime::At(0)))?; // no commit
-    assert!(matches!(timed, PathStep::Done(())));
+    g.set_times("run", None, Some(SetTime::At(0)))?; // no commit, never waits
     for entry in g.children("", 0, 100)? {
         /* name, number, kind */
         let _ = entry;
@@ -629,6 +629,11 @@ fn in_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) -> Option<String> {
     std::io::Seek::rewind(&mut output).unwrap();
     std::io::Read::read_to_string(&mut output, &mut text).unwrap();
     assert!(status.success(), "{text}");
+    // Exactly that one test ran: a name that runs nothing fails.
+    assert!(
+        text.contains("test result: ok. 1 passed;"),
+        "the child ran no test named {name}:\n{text}"
+    );
     Some(text)
 }
 

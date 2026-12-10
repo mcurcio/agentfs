@@ -3,15 +3,22 @@
 //! ```text
 //! <base>/                         --base-path: a directory on this node's own
 //!                                 disk, never a network filesystem
-//!   <handle>/                     a claim's volume directory (the PV name), 0700
+//!   <handle>/                     a claim's volume directory (its id; a fork claim's PV name), 0700
 //!     state/                      the tree state area (history in state/history.git)
 //!     csi.json                    the claim record (CreateVolume, or a static
-//!                                 PV over a kept volume)
+//!                                 PV over a kept volume; a remote-backed
+//!                                 claim's, written by NodePublish, is the
+//!                                 directory's one file)
 //!     csi.retained.json           the record once DeleteVolume kept the volume
 //!                                 (a fork claim's directory holds only its
 //!                                 csi.json: its fork is in its source's state)
 //! <node-state>/                   --node-state: on the node, survives plugin restarts
 //!   published/<handle>.json       the claim's published target
+//!   locks/<id>, caches/<id>/      a remote-backed volume's cache, its host's
+//!                                 `--cache` root (agentfs_engine::cache)
+//!   run/                          0700: the node lock, the host keeper's lock
+//!                                 and socket, the hosts' control sockets
+//!                                 (docs/csi.md)
 //! <profiles>/<profile>.config|.exclude|.attributes
 //! ```
 
@@ -54,6 +61,13 @@ impl Layout {
         self.volume_dir(handle).join("state")
     }
 
+    /// The root of the remote-backed volumes' caches on this node, a home
+    /// host's `--cache`: the node state, whose `caches/<id>/` is a cache
+    /// and `locks/<id>` its lock (`agentfs_engine::cache::CacheDir`).
+    pub fn cache_root(&self) -> &Path {
+        &self.node_state
+    }
+
     /// The claim record; the claim exists while it does.
     pub fn csi_json(&self, handle: &str) -> PathBuf {
         self.volume_dir(handle).join("csi.json")
@@ -77,6 +91,63 @@ impl Layout {
     /// `<profiles>/<profile>.<ext>` (`config`, `exclude`, `attributes`).
     pub fn profile_file(&self, profile: &str, ext: &str) -> PathBuf {
         self.profiles.join(format!("{profile}.{ext}"))
+    }
+
+    /// The directory of the logins of volumes on the chart's git server
+    /// (mode 0700): never under the base path, which a view's state is in.
+    pub fn logins_dir(&self) -> PathBuf {
+        self.node_state.join("logins")
+    }
+
+    /// A volume's login on the chart's git server,
+    /// `<node_state>/logins/<handle>` (mode 0600), as NodePublish last
+    /// brought it.
+    pub fn login(&self, handle: &str) -> PathBuf {
+        self.logins_dir().join(handle)
+    }
+
+    /// `<node_state>/run`, mode 0700, root's: the node lock, the host
+    /// keeper's lock and socket, and the hosts' control sockets. Never
+    /// under a mount (docs/csi.md).
+    pub fn run_dir(&self) -> PathBuf {
+        self.node_state.join("run")
+    }
+
+    /// `<node_state>/run/hosts`: the hosts' control sockets, cleared by
+    /// each new host keeper.
+    pub fn hosts_dir(&self) -> PathBuf {
+        self.run_dir().join("hosts")
+    }
+
+    /// `<node_state>/run/hosts/<generation>.sock`: a host's control socket,
+    /// bound by its starter before the host is spawned.
+    pub fn host_socket(&self, generation: crate::hosts::Generation) -> PathBuf {
+        self.hosts_dir().join(format!("{}.sock", generation.0))
+    }
+
+    /// `<node_state>/run/supervisor.lock`: the node lock. Only its holder
+    /// starts hosts or talks to them.
+    pub fn supervisor_lock(&self) -> PathBuf {
+        self.run_dir().join("supervisor.lock")
+    }
+
+    /// `<node_state>/run/keeper.lock`: one host keeper per node.
+    pub fn keeper_lock(&self) -> PathBuf {
+        self.run_dir().join("keeper.lock")
+    }
+
+    /// `<node_state>/run/keeper.sock`: the host keeper's socket, renamed
+    /// into place only once it listens.
+    pub fn keeper_socket(&self) -> PathBuf {
+        self.run_dir().join("keeper.sock")
+    }
+
+    /// The settings a volume on the chart's git server includes first,
+    /// `<node_state>/homes/<handle>.config`: its remote, login and CA.
+    pub fn home_settings(&self, handle: &str) -> PathBuf {
+        self.node_state
+            .join("homes")
+            .join(format!("{handle}.config"))
     }
 }
 
@@ -148,6 +219,17 @@ mod tests {
         assert_eq!(l.csi_json("v"), Path::new("/b/v/csi.json"));
         assert_eq!(l.retained_json("v"), Path::new("/b/v/csi.retained.json"));
         assert_eq!(l.published("v"), Path::new("/n/published/v.json"));
+        assert_eq!(l.cache_root(), Path::new("/n"));
         assert_eq!(l.profile_file("ci", "config"), Path::new("/p/ci.config"));
+        assert_eq!(l.login("v"), Path::new("/n/logins/v"));
+        assert_eq!(l.home_settings("v"), Path::new("/n/homes/v.config"));
+        assert_eq!(l.run_dir(), Path::new("/n/run"));
+        assert_eq!(
+            l.host_socket(crate::hosts::Generation(7)),
+            Path::new("/n/run/hosts/7.sock")
+        );
+        assert_eq!(l.supervisor_lock(), Path::new("/n/run/supervisor.lock"));
+        assert_eq!(l.keeper_lock(), Path::new("/n/run/keeper.lock"));
+        assert_eq!(l.keeper_socket(), Path::new("/n/run/keeper.sock"));
     }
 }

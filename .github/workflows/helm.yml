@@ -2,9 +2,9 @@ name: helm
 
 # The Helm charts (charts/, docs/helm.md): linted and checked against
 # deploy/ on every push and pull request, the CSI chart installed with
-# chart-testing on kind and put through ci/e2e-csi.sh, and both charts
-# published to oci://ghcr.io/mcurcio/charts from main and v* tags once
-# that passes.
+# chart-testing on kind and put through ci/e2e-csi.sh. charts-publish.yml
+# publishes both charts from main and v* tags once this workflow has passed
+# and image.yml has ended.
 
 on:
   push:
@@ -129,47 +129,3 @@ jobs:
         run: |
           kind delete cluster --name agentfs-csi || true
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
-
-  # From main: <version>-main.<run number>; from a tag vX.Y.Z: X.Y.Z. The
-  # CSI chart's appVersion is the commit, the image tag image.yml publishes.
-  publish:
-    needs: [lint, e2e]
-    if: >-
-      github.event_name == 'push' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
-        with:
-          version: ${{ env.HELM_VERSION }}
-      - name: package and push
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-          RUN: ${{ github.run_number }}
-        run: |
-          base=$(sed -n 's/^version: //p' charts/agentfs-csi/Chart.yaml)
-          case "$REF" in
-          refs/tags/v*) version=${REF#refs/tags/v} ;;
-          *) version=$base-main.$RUN ;;
-          esac
-          echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
-          mkdir dist
-          helm package charts/agentfs-csi --version "$version" --app-version "$SHA" -d dist
-          helm package charts/agentfs-sidecar --version "$version" -d dist
-          {
-            echo "### Published"
-            echo
-          } >>"$GITHUB_STEP_SUMMARY"
-          for chart in dist/*.tgz; do
-            out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1)
-            echo "$out"
-            digest=$(sed -n 's/^Digest: //p' <<<"$out")
-            echo "- \`$(basename "$chart" .tgz)\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
-          done

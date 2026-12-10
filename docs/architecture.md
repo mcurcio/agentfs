@@ -16,7 +16,7 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs` | library | The library under one name, the one crate a consumer depends on: re-exports only, the tree engine, the shared kernel, the domains and the service each as a module, whole ([library](library/agentfs.md)). No crate of the workspace depends on it |
 | `agentfs-fuse` | library | The FUSE layer: a passthrough filesystem over the backing tree that calls the engine at every change boundary |
 | `agentfs-cli` | binary | The `agentfs` command, the package's one binary (every subcommand is listed in [configuration](configuration.md#commands)); OpenTelemetry export |
-| `agentfs-csi` | library and binary | The CSI driver: `agentfs-csi`, one per node beside csi-provisioner, which makes each claim's tree volume with `agentfs init` and supervises one `agentfs host` per volume in use on the node, each pod's view opened on it at the kubelet's target ([csi](csi.md)) |
+| `agentfs-csi` | library and binary | The CSI driver: `agentfs-csi`, one per node beside csi-provisioner, which makes each claim's tree volume with `agentfs init` and supervises one `agentfs host` per volume in use on the node, each pod's view opened on it at the kubelet's target; as `agentfs-csi hosts`, the host keeper of the node's hosts pod, which parents those hosts so they outlive the plugin's restarts ([csi](csi.md)) |
 | `agentfs-rules` | library | The Rules domain of the tree views, pure: where each new name of a tree lives, recorded or in its untracked area, from the operator's `info/exclude` and `info/attributes` ([trees](trees.md#rules-and-the-untracked-area)). Depends on `gix-ignore` and `gix-attributes` only; both engines and `agentfs-fuse` depend on it |
 | `agentfs-referee` | library | The tree views' landing rules, pure and `no_std` outside its tests: every line, name, metadata and directory rule of a fork and its upstream as a plan (`land`, `sync`, `touches`), the queue's order and locks, and the values they read (event numbers, line versions, file identities, name histories). It reads history only through its `Landed` port. The tree engine is its one user; the crate `agentfs` does not re-export it |
 | `agentfs-forms` | library | The storage forms of the tree views, pure and `no_std` outside its tests: when a tracked file is recorded (the triggers, each answering what is due) and how history keeps it (the stores, over the engine's ports), each a sealed contract with two implementations, lines and a database group's points and pieces, and one dispatch on each ([forms](library/forms.md)). Lines are every tracked file's but a member's; the points and pieces are a database group's members' ([members and points](trees.md#members-and-points)). The tree engine is its one user; the crate `agentfs` does not re-export it |
@@ -31,9 +31,10 @@ is. The libraries behind it, and why each was chosen, are under
 | `agentfs-trees` | library | The Trees domain, pure over its ports: each fork's lifecycle |
 | `agentfs-patches` | library | The Patches domain, pure over the contract's values and `no_std` outside its tests: the queue's order at mount (gaps, barriers, duplicates, skips, holds final per tip), each patch taken as a keyed fork at its parent, and the row's next value; how the queue stands after a run (`counts`) |
 | `agentfs-replication` | library | The Replication domain, pure over its ports and `no_std` outside its tests: one mirror of a volume's carried refs on one remote: when an attempt is due, what it sends under the volume's prefix and as its published branch, and how it judges what the remote holds |
-| `agentfs-transport` | library | Git remotes: libgit2's smart HTTP(S) and local transports, agentfs's SSH transport, the credentials and host keys bound to each remote, and the fast-forward claim judged in each push's connection. It implements Replication's `Remote` port, and the recording engine pushes through it too ([library](library/transport.md)) |
-| `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18). Depends on `agentfs-engine` and `agentfs-model`; nothing depends on it |
+| `agentfs-transport` | library | Git remotes through the `git` program, as Replication's `Remote` and `LineObjects` ports, and what both engines' remotes share: each remote's rules, credential and known_hosts files, proxies, URL redaction and the push stop. It links no libgit2, russh or tokio; the recording engine's libgit2 and SSH transports are `agentfs-core`'s own (`remote`) ([library](library/transport.md)) |
+| `agentfs-conformance` | library and binary, tests only | The model's recorded calls against the real tree library and real mounts (git-model §18), and the home model's traces against real hosts of a cache (`crates/agentfs-model/VERIFYING.md`). Depends on `agentfs-engine` and `agentfs-model`, and for the home replay on `agentfs-service`, `agentfs-replication`, `agentfs-transport` and `agentfs-test-home`; nothing depends on it |
 | `agentfs-test-metrics` | library, tests only | The one in-memory reader of OpenTelemetry metrics the engines' tests share: a meter over the SDK's in-memory exporter, and the point of a metric by name and exact attributes. Depends on no other agentfs crate |
+| `agentfs-test-home` | library, tests only | A home on real git for the lease's, the transport's and the home replay's tests: a bare repository with or without `atomic`, a push paused in `pre-receive`, a client killed mid-push, a planted ref lock, an HTTP front that redirects and logs logins, and a front that holds each push and its reply (`HeldFront`). Depends on no other agentfs crate |
 | `agentfs-repo` | library, tests only | Checks over the whole repository, as its tests: the documentation against the code, the workflows and CI scripts, the sources' repository-wide rules, the crates and their ranks. Its library is what the documentation tests share: a reader of the markdown in `docs/` and of the workspace as `cargo metadata` describes it. Its library depends on no other agentfs crate |
 
 Which crate may depend on which is set by the ranks below, and a test
@@ -70,7 +71,7 @@ and this table against the workspace manifest.
 | `domain` | `shared-kernel` | yes | the library | The pure domains over the shared kernel's ports, and the tree views' rules; no domain depends on another |
 | `landing-rules` | `line-identity`, `shared-kernel` | yes | the library | The tree views' landing rules: how a fork's changes land in its upstream and what a sync shows, pure over the line maps and the shared kernel. The engine carries out their plans; no rank but `forms`, `engine` and `tests` uses it, so they are not the library's consumer API |
 | `forms` | `line-identity`, `shared-kernel`, `landing-rules` | yes | the library | The storage forms: when a tracked file is recorded and how history keeps it, pure over the engine's ports, giving the landing rules' values. No rank but `engine` and `tests` uses it |
-| `transport` | `leaf`, `shared-kernel` | no | the library | Git remotes behind Replication's `Remote` port: transports, credentials, host keys and the fast-forward claim. Both engines' pushes use it, so it ranks below them; it knows no volume layout |
+| `transport` | `leaf`, `shared-kernel` | no | the library | Git remotes behind Replication's `Remote` port through the `git` program, and each remote's rules, credentials, host keys, proxies and push stop. Both engines' remotes use it, so it ranks below them; it knows no volume layout |
 | `engine` | `line-identity`, `leaf`, `shared-kernel`, `domain`, `landing-rules`, `forms`, `transport` | no | the library | What implements the ports and owns the state on disk; no engine depends on another |
 | `service` | `leaf`, `shared-kernel`, `domain`, `transport`, `engine` | no | the library | One volume composed: the domains wired onto the engine's store, the one place a volume is composed, which the binary and the crate `agentfs` both use |
 | `filesystem` | `leaf`, `shared-kernel`, `domain`, `transport`, `engine`, `service`, `filesystem` | no | the filesystem | The FUSE layer and `agentfs-cli`, whose binary `agentfs` is the composition root |
@@ -96,13 +97,17 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `clients.rs` | The Clients domain's contract: client ids, grants, bindings, errors, events and the `Clients` trait |
 | `forms.rs` | A tracked file's form, Rules' answer for its name (`Form`: when it is recorded, `When`, and how history keeps it, `Keep`), and where a name's bytes are served between steps (`Serving`), the views' only answer |
 | `host.rs` | The view host's control messages, one JSON object per line on `agentfs host`'s standard input and back: the hello, requests (open, close, reconcile, fork create, fork end), replies and refusal kinds |
+| `identity.rs` | A claim's identity record, the volume context's one key `identity` and its one parser (`parse`, `ClaimIdentity`); a claim's volume id (`claim_id`, UUIDv5 of its request name), the CSI handle of every volume; the names the chart's git server gives a volume: its repository (`ServerRepo`, `<install>/<id>.git`, one `Role`) and its logins (`LoginUser`, `<id>-<kind>.<generation>`) |
 | `meta.rs` | An entry's metadata as history records it: its kind (file, link, directory), permission bits (`Perm`, four octal digits, else `NotAPerm`) and owner (`Meta`, compared whole), and what a create or chmod gives (`Attrs`) |
 | `name.rs` | Validated names and labels (volume, pod field, writer, client, launcher, fork key, remote, published name) and the one safe-name rule |
 | `paths.rs` | Repository-relative paths (`RepoPath`), a tree's names (`TreeName`: any `.git` spelling allowed) and how history stores one (`stored_at`, `StoredAt`: named, or keyed where git refuses it, `is_dotgit`), the part of a path inside its first `.git` (`within_git_dir`), the directory holding a path (`parent_of`) and the names git refuses to store |
 | `patches.rs` | The Patches domain's contract: patch numbers, an inbox patch's facts, `agentfs.patchAccept`, verdicts and hold reasons, where a run stopped, the row on `refs/agentfs/patches` and its events |
 | `pod.rs` | The pod context a writer ran in, and a writer with it (`WriterAt`), as commits name them |
+| `phase.rs` | A remote-backed volume's cache phase on one node: the phase record (`PhaseRecord`, `phase.json`) with its audit stamps, the plugin's one rule (`PhaseRecord::settled`), the host's answer (`Answer`), the record's port (`PhaseStore`) and `Recorded`, a pending line only it makes, and the summaries of a home write the transition function reads (`LineSummary`, `WriteOutcome`, `Judgment`) |
 | `ports.rs` | The ports adapters implement: the state area, each domain's rows as journal steps, queue facts, sessions and the event sink |
+| `remote.rs` | The ports a home is reached through: `Remote` (list, fetch, push) and `LineObjects` (the kept repository's line commits); `RefUpdate`, whose one lease only `line` carries; `AlarmLabel`, what a remote's answer says for an alarm, never a verdict |
 | `replication.rs` | Replication's contract: a volume's prefix and the names of its refs on a remote (`Prefix`, `RemoteRef`), the two rules a ref moves by, the `Remote` port, the refs a mirror carries (`Carried`), a remote as configured (`RemoteSpec`), the retry schedule and what an attempt settled (`PushSettled`) |
+| `replication/line.rs` | A home's `line` as a commit: its codec (`encode`, `decode`, `parents`, a take's one parent its previous value), `LineCommit` with one constructor per kind, and `LineValue`, the fencing token made only from a decoded message |
 | `settings.rs` | Keys deleted from the git-config settings (`DELETED_KEYS`, `deleted`), the one table both engines refuse at any value |
 | `tree.rs` | A tree's identity, `root` or `fork/<n>`, and a fork's number: the text history, refs and checkouts name a tree by |
 | `trees.rs` | The Trees domain's contract: fork settings, facts, phases, errors, events and the `Trees` trait |
@@ -181,9 +186,9 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 
 | Module | Role |
 |---|---|
-| `lib.rs` | Crate root: git as both engines use it |
+| `lib.rs` | Crate root: git as both engines use it, and the remote timeouts libgit2 and the `git` program share |
 | `git_cli.rs` | Running the `git` program on a state area's git directory, in an environment of its own: the one home for both engines' repacks and the patch merge; every repack's memory bounds (`PACK_CONFIG`); `counted`, the one site that starts the tree engine's Git children, and their count |
-| `setup.rs` | The process's one libgit2 setup (`init`): fsync, cleared config search paths and home directory, and the remote timeouts; `clippy.toml` disallows every libgit2 option setter elsewhere |
+| `setup.rs` | The `libgit2` feature (on by default; the transport turns it off): the process's one libgit2 setup (`init`): fsync, cleared config search paths and home directory, and the remote timeouts; `clippy.toml` disallows every libgit2 option setter elsewhere |
 
 ### `agentfs-lines`
 
@@ -198,6 +203,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `lib.rs` | Crate root: the Volume domain's overview |
 | `ensure.rs` | `ensure`'s one decision from what the state area holds |
 | `release.rs` | The release verdict, pure: every blocker, and the `Cleared` proof only `decide` builds |
+| `phase.rs` | A remote-backed volume's cache phase machine, pure: `step` from the record's phase and one event to the next phase, the host's effects and the plugin's answer; every pair of phase and event decided, an impossible one refused |
 | `service.rs` | The Volume domain over its ports: ensure, stage, unstage and the Stop drain |
 
 ### `agentfs-clients`
@@ -219,34 +225,35 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: the Patches domain's overview |
+| `admit.rs` | The inbox's one judge (`admit::inbox`), shared by `serve-git` and the chart's git server: a producer's push admitted whole only when every update creates or replaces an `inbox/<n>` not landed, whose tip reads as a fit patch, by a producer with the rights it needs |
 | `run.rs` | One run of the queue (`PatchRun`): the next action from the row and the inbox (`Next`: take, decide, stop, done), each judgement's next row and event, a patch's fork key (`fork_key`), and the queue's counts the gauges read (`counts`) |
 
 ### `agentfs-replication`
 
 | Module | Role |
 |---|---|
-| `lib.rs` | Crate root: the Replication domain's overview |
-| `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for, an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, and the stop's last attempt |
+| `lib.rs` | Crate root: the Replication domain's overview, and `Replica`, the calls a driver makes of either mirror |
+| `admit.rs` | What a writer's push may change on the chart's git server, judged whole before git keeps it: a home by Rule L (`admit::home`: every changed tip the new line's, `line` moved only to the value naming it as previous, fenced and diverged saves created or moved forward), a plain repository (`admit::plain`: the volume's refs and its published branch, created or moved forward); nothing deleted |
+| `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for (`Book`, shared with the home's mirror), an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, the stop's last attempt, and whether an outcome settles (`settles`) |
+| `lease.rs` | Rule L on a home (`HomeLease`): create, read, take under a grant, stage and release, each send of the one recorded pending, its judgement by a read of `line`, overtaken by content, a take's save of the line it fenced, divergences saved under `diverged/`, fenced saves |
 
 ### `agentfs-transport`
 
 | Module | Role |
 |---|---|
-| `lib.rs` | Crate root: the module list and the process's git setup for remotes (`init`: libgit2's, then the SSH transport's registration, once) |
-| `git_remote.rs` | `GitRemote`, the `Remote` port over libgit2: pushes of explicit refspecs from a volume's store with each claim judged in the push negotiation, and a foreign commit's owner read from its trailer, each connection authenticated by `remote_auth.rs` through the remote's proxy; on a local remote, the stale ref locks under a volume's prefix removed (`clear_stale_locks`); `check`, the one verdict on whether a configured remote can be bound (no secret in its URL, then `connection.rs`) |
-| `connection.rs` | The transport's rules for one remote, their one home: an SSH remote's known_hosts, key or agent and no password or token, and no SSH key on any other remote (`ConnectionError`), checked for both engines |
-| `remote_auth.rs` | Credentials and host-key checks for one remote, shared by the recording engine's push and patch fetch and by `GitRemote`, and the scope that hands an SSH remote to the transport |
-| `git_remote/fetch.rs` | A tree volume's inbox fetched (`GitRemote::fetch_inbox`): the refs under a volume's prefix's `inbox/` into its inbox repository, each updated patch named (`FetchedInbox`): the remote's refs listed first (a name that is no patch number is never fetched), the objects downloaded, then every ref set in one transaction, on its own thread within the timeout, so a failed fetch leaves every local ref as it was |
-| `ssh_transport.rs` | `ssh` feature: agentfs's libgit2 subtransport for SSH URLs over russh: host key or certificate check before authentication, the key (decrypted) or ssh-agent identities, timeouts; `run_command` for `git-lfs-authenticate` |
-| `ssh_transport/test_server.rs` | Tests only (`test-util`, with `ssh`): an in-process russh server that runs the real git and answers `git-lfs-authenticate`, and a client fixture, shared by this crate's tests and the recording engine's |
+| `lib.rs` | Crate root: the module list |
+| `connection.rs` | The transport's rules for one remote, their one home: an SSH remote's known_hosts, key or agent and no password or token, and no SSH key on any other remote (`ConnectionError`), checked for both engines (`check_rules`) |
 | `remote_url.rs` | Pure URL helpers: transport, host, port, userinfo, SSH path, as libgit2 sees them |
-| `proxy.rs` | `http.proxy` and `remote.<name>.proxy`: parsing, and libgit2's proxy options |
+| `proxy.rs` | `http.proxy` and `remote.<name>.proxy`: parsing and the one rule for a remote's proxy (`for_remote`), and which URLs libgit2 sends through it (`git_uses_proxy`) |
 | `credentials.rs` | Credential, SSH key and passphrase files for remotes |
 | `known_hosts.rs` | OpenSSH known_hosts parsing and matching, and `@cert-authority` host certificate checks |
 | `watched.rs` | Files re-read when their stat stamp changes: credentials, keys, known_hosts |
-| `claim.rs` | The branch rule's pure decider: `claim` (create or fast-forward, from the remote's value in the connection), shared by the recording engine's pushes and `GitRemote` |
-| `stop.rs` | A push's phase (idle, attempting, updating a local remote, finishing) under one lock, and cancelling it at shutdown: nothing is sent after the cancel, and a local push already updating the remote's pack and refs is waited for until it reports, at most `LOCAL_UPDATE_CAP`, never cut off |
-| `failure.rs` | A failed push's kind (`classify`) and a remote URL's userinfo taken out of what is shown (`redact_url`, `scrub_userinfo`) |
+| `stop.rs` | A remote's push phase (idle, attempting, updating a local remote, finishing) under one lock, and cancelling it at shutdown: nothing is sent after the cancel (`enter` refuses with `Cancelled`), and a local push already updating the remote's pack and refs is waited for until it reports, at most `LOCAL_UPDATE_CAP`, never cut off; `run` and `run_within`, the one way a `git` child of `GitProgram` starts: in its own process group, refused once cancelled, a network child killed with its group by the cancel or its time limit |
+| `failure.rs` | A remote URL's userinfo taken out of what is shown (`redact_url`, `scrub_userinfo`) |
+| `program.rs` | `GitProgram`, the one transport of tree-volume remotes: the `git` program as the `Remote` and `LineObjects` ports of a home, a mirror and a patch remote; a login only through a credential helper scoped to its URL, a CA file and proxy per URL, SSH by OpenSSH with the remote's own known hosts and key, no redirect followed, git's text an alarm label only; a kept repository borrowing the objects of the repository every full fetch lands in; `check`, the one verdict on whether a configured remote can be bound; `fetch_inbox`, a tree volume's patch queue fetched into its inbox (`FetchedInbox`) |
+| `program/tests/ssh.rs` | Tests only: tree remotes over OpenSSH against the test home's SSH server: the host key checked before any key is offered, a key's passphrase, a stall, no user configuration read |
+| `program/tests/stop.rs` | Tests only: the stop on `git` children: a call refused once cancelled, a path push run to its end, a network push killed with its group |
+| `program/tests/inbox.rs` | Tests only: the inbox fetch: only numbered inbox refs fetched, a failed fetch leaving the inbox as it was, a fetch past its timeout killed |
 
 ### `agentfs-engine`
 
@@ -261,6 +268,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `tree_actor/history/mod.rs` | Tree history: the store opened and created in one place, snapshots read from commits with each tree's object numbers, what a batch moved of each tree's object numbers and locals (`TreeMoved`), the owners of direct saves streamed from one `git log`, private checkouts, and the clean-up of a cut-short build's packs |
 | `tree_actor/history/builder.rs` | The builder, on its own thread: reads durable records from its own cursor along the segments, replays each step on the built trees with the actor's transitions, packs a batch's commits with `git fast-import` (a file's blob streamed from its map), then installs pack, built-log entry (with what the batch moved of each tree's object numbers and locals), refs, `config` and checkouts in that order, and rebases the checked-out files' maps onto their checkouts for the actor to take; a rename's earlier saves of its file built just ahead of it, never split from it by a batch's end; a replay that disagrees with its record stops building (`Disagrees`) |
 | `tree_actor/history/built_log.rs` | The built log, the builder's own file: one fsynced entry per batch naming the built point, the value each step's build gave its pointers, and what the batch moved of each tree's object numbers and locals |
+| `tree_actor/lay_out.rs` | A remote-backed volume's cache laid out from its home's `line`: the state area a create writes, with the line's whole history, at its root instead of an empty root, its counters past the history's floors, every directory it writes synced, each file's form from how history keeps it (`FileValue::laid_out_form`), a database group's members laid out at the open |
 | `tree_actor/history/compactor.rs` | History's compactor thread: at a built event, once the journal's linked files pass the due length (the due rule's one home), one compaction at the built point, never taking the actor's lock: wait until every record at or below it is durable, fold them, carry live frames, publish the checkpoint, tell History, unlink what is covered; then History is told the compactor is done with that event |
 | `tree_actor/history/ports.rs` | The engine's side of the stores' ports, the one engine source that names the line maps' alignment and versions: `AlignDiffer` (git's histogram diff through the state area's `align/`, counted per state area in test builds), `FeedEntries` (a file's layout fed to the batch's packer), `GitCommit` (a commit read back through Git) and `PrivateCheckout` (a tree's checkout for the views) |
 | `tree_actor/history/feed.rs` | The builder's packer: one `git fast-import` child per batch, fed blobs and commits; fsyncs the pack files it installed and their directory |
@@ -305,6 +313,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `inbox.rs` | A volume's inbox repository (`InboxRepo`, `<state>/inbox.git`, borrowing `history.git`'s objects as an alternate): its patches read from their refs, each from its commit alone (`InboxPatch`: base, author, barrier, empty, unfit), and a patch's plan, the `files/` and `dirs/` entries its tip changed from its parent; what a producer reads of the volume under its prefix (`producer_refs`) |
 | `patch_store.rs` | The Patches domain's row on `refs/agentfs/patches` as history built it, read with no lock (`read_built`), as `patch status` reads it |
 | `built_refs.rs` | `BuiltRefs`: the refs a remote's mirror carries, at built points: the root's head, collision refs and row tips from the built event's pointers, the notes tips from the store; waits for the next built event or a retry's end, cancelled by the stop; History held weakly |
+| `cache.rs` | One remote-backed volume's cache on a node: its lock (`CacheLock`, never removed), its directory, state area and kept repositories (`CacheDir`), a lay-out's `fetch.git`, and the phase record's adapter (`PhaseStore`), each write whole and durable, the record removed last; a landed line's lay-out input (`line_snapshot`: its tips, the root's owner, the journal's floors) |
 
 ### `agentfs-core`
 
@@ -338,7 +347,15 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `identity.rs` | Committer and author identities from templates |
 | `service.rs` | The background loops: commit loop, one push loop per remote, repack |
 | `push.rs` | Pushing the volume's own refs to each remote, with per-remote state and backoff |
-| `push/lease.rs` | The recording engine's pure deciders beside the branch rule's claim (`agentfs_transport::claim`): `start_branch_moved` (the start-branch alarm) and `lease_claim` (what the operator's lease push may drop) |
+| `remote.rs` | The recording engine's git remotes over libgit2: the process's git setup for remotes (`init`: libgit2's, then the SSH transport's registration, once), and the build's transports (`HTTPS`, `SSH`), which `config` refuses a remote without |
+| `remote/auth.rs` | Credentials and host-key checks for one remote, for the recording engine's push and patch fetch, and the scope that hands an SSH remote to the SSH transport |
+| `remote/claim.rs` | The branch rule's pure decider: `claim` (create or fast-forward, from the remote's value in the connection), of the recording engine's pushes |
+| `remote/failure.rs` | A failed libgit2 push's kind (`classify`) |
+| `remote/proxy.rs` | libgit2's proxy options for one connection (`git_options`) |
+| `remote/stop.rs` | The push stop as libgit2's push negotiation reads it (`enter`: the transport's `Cancelled` as a libgit2 error) |
+| `remote/ssh.rs` | `ssh` feature: agentfs's libgit2 subtransport for SSH URLs over russh: host key or certificate check before authentication, the key (decrypted) or ssh-agent identities, timeouts; `run_command` for `git-lfs-authenticate` |
+| `remote/ssh/test_server.rs` | Tests only (with `ssh`): an in-process russh server that runs the real git and answers `git-lfs-authenticate`, and a client fixture, shared by the recording engine's tests over SSH |
+| `push/lease.rs` | The recording engine's pure deciders beside the branch rule's claim (`remote::claim`): `start_branch_moved` (the start-branch alarm) and `lease_claim` (what the operator's lease push may drop) |
 | `release.rs` | The one deletion decider: delete, keep or wait for a worktree, from its remotes mode, what each remote advertises, the journal's backlog, `onDelete` and a fork's status |
 | `push_size.rs` | Measuring a push's git pack against `agentfsMaxPushSize` before connecting, and the first-parent step that fits |
 | `repack.rs` | Periodic `git repack --geometric=2` of the history |
@@ -393,6 +410,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `launch.rs` | `Launcher` (the minter, capability, pod context, upkeep and mirrors' retry schedule its caller's composition root made), `init` (Volume's `ensure`, the recovery every start makes, the operator settings' includes under its lock) and `end_fork` (Trees and Clients restored with no Volume, a keyed fork ended) |
 | `domains.rs` | `Domains`: the volume staged through the Volume domain (its overlay limit set from the operator settings), or opened with nothing serving it (`open`: its state area's lock held, no Volume, take worker or mirror), Trees and Clients restored on one store, the one dispatcher that hands each domain event to its consumers, a view's client rebound or attached, forks made, found and ended, `unstage`, which begins the drain (`Unstaged`), and `abandon`, the stop with no drain, which ends the engine's git children and forgets the domains |
 | `error.rs` | `ServiceError`: what the service's calls refuse with |
+| `hooks.rs` | The two `pre-receive` hooks of a volume's repository, each judging a whole push before git keeps it: the chart's git server's (`server_pre_receive`: the login's user against the repository's volume, a writer by the repository's role, a producer by the inbox's one judge) and `serve-git`'s (`inbox_pre_receive`); the pushed objects read in quarantine, the repository's volume and role from its git config |
 | `shared.rs` | One domain service shared on the service's thread (`Shared`): Trees, asked `facts` by Clients; Clients, asked `attached_any` by Volume (none until restored) |
 | `events.rs` | The in-process event queue (`DomainEvents`): every domain service of a volume publishes to one, in order |
 | `takes.rs` | A staged volume's take worker (`tree-takes`): the takes that land each fork in its upstream and sync it, one at a time, woken by built and failed events; its observer (`TakeEvent`, `observe_takes`) hears the files each take changed, then `Landed` or `Failed`; in a failpoints build the engine's take gate (`Recording::run_take_gate`, `AGENTFS_TAKE_GATE`) first |
@@ -400,6 +418,8 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `integrate.rs` | An integrator's change written and judged: a keyed fork made at its base, its Apply step by the integrator's client (one left by a kill rebound), the root's takes run on the caller's thread until none can land now (`take_until_quiet`, `TakeFailing`), its outcome read from history (`Integrated`), and what a kill left finished from the keys alone (`finish_integrations`) |
 | `recover.rs` | Restore and revert on a stopped volume: a commit resolved, a restore's plan written at the root's head (`Restored`), a revert integrated on its keyed fork (`revert_key`) |
 | `patches.rs` | The queue at mount: the inbox fetched, each patch decided by `agentfs-patches`'s run, taken through `integrate`, and its verdict on the row (`QueueRun`); `queue_status`, the row and counts read with no lock |
+| `home.rs` | A remote-backed volume made on its home: `init_on_home` (the volume made in a scratch state area, then created on its home by Rule L in one atomic push, or adopted when the prefix's line names the same id) and `home_spec` (the home's remote spec from the included settings) |
+| `home_host.rs` | The host of one remote-backed volume's cache on a node (`HomeHost`): the phase record kept through the cache's store, each event stepped by the Volume domain's phase machine, the home's reads and writes by Rule L on a worker thread, the lay-out, the domains staged, the followers gated on the landed line, the cache kept once it settles (removed once fenced and saved, and by `evict` once its volume is gone); the patch queue's run and the views' open and close left to its caller (`HostWork`), its answers and wakes stepped in its caller's loop; an answer of a phase since left dropped, a failing home retried on the launcher's schedule |
 
 ### `agentfs`
 
@@ -442,6 +462,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `launcher/mod.rs` | The tree engine's composition root: the launcher minted (`Launcher`, with the upkeep of a failpoints build's compaction gate), then `init`, `mount` and `fork end` through the service (`agentfs-service`; `mount` prepares its mount points, reads the operator settings, stages the volume; a fork; per view a client rebound or attached, the rest reconciled, each served by the view host and detached as its view ends; SIGTERM, SIGINT, the command's exit or the last view's end unstages, and it exits once Volume releases) |
 | `launcher/serving.rs` | What `mount` and `host` share: the volume staged through the service with the settings read at boot, the patch queue run before any view (`patch_cmd::at_boot`, its counts the patch gauges read), the stop on signals installed, the view host started and its page dropper given to the service's take worker, the domains settled at each landing and failed take, each view's client detached as its view ends, and every unstage, closing the views once the drain begins, until Volume releases, or the stop with views open (`abandon`: the engine's git children ended, the domains and the view host forgotten, every mount left stale); one channel carries every trigger of the loop, and each command adds its own |
 | `launcher/host.rs` | `agentfs host`: its standard input checked as a Unix stream socket, the boot as `mount`'s under `--launcher`, the hello line, then each request of its parent answered in order (a view opened, rebinding or attaching its client with the request's pod context and stacking over a stale mount of its own source; closed once it has ended; reconcile; a keyed fork created or ended); EOF, SIGTERM or SIGINT drains it |
+| `launcher/home.rs` | `agentfs host --home`: the cache's lock taken under `--cache` (exit 75 while another host holds it), the cache's `HomeHost` opened from its record, the hello written before any lay-out, then the shared loop: `publish` and `unpublish` answered with the cache's phase, the host's work carried out (the patch run, the views opened and closed), view requests held until it serves; EOF or a signal abandons it (exit 3 with a record, 0 without), the cache's removal ends it (exit 0) |
 | `launcher/mountpoint.rs` | Each view's mount point before staging: a live or foreign mount refused, a stale one refused, held or stacked over (`--on-stale-mount`), a bare one created, checked empty and sealed |
 | `launcher/settings.rs` | The operator settings at every mount, read once: includes under a view refused, missing ones warned of, a bad overlay limit refused, each not-built key logged and counted; the volume is staged with the settings read |
 | `launcher/verify.rs` | `agentfs verify`: every save history flagged unverified whose flag stands checked again by this release, one line per flag, and the one home of its exit status (0 none standing, 2 one standing, 1 an error, 75 the volume in use) |
@@ -453,9 +474,11 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `front.rs` | `agentfs front`: a front of a history service, which only the CSI node plugin starts, and `record --history-service` |
 | `serve_history.rs` | `agentfs serve-history`: the history service of a volume |
 | `serve_git.rs` | `agentfs serve-git`: a tree volume as a git server for its patch queue (`git http-backend` behind an HTTP server), fetches from a scratch repository per request holding the refs a producer reads (`inbox::producer_refs`), pushes into `inbox.git`, and its `pre-receive` hook, which admits a whole push by the pushers' rights and `InboxRepo::read_patch` over the quarantined objects |
+| `server_hook.rs` | `agentfs server-hook pre-receive`: the chart's git server's hook, the push's input and `REMOTE_USER` handed to `agentfs_service::server_pre_receive`, a refusal relayed to the pusher |
 | `hold.rs` | `mount --on-stale-mount hold`: a restarted sidecar waiting out a stale mount (`recover`, which stacks over it, is the view host's) |
 | `control.rs` | The control socket of a running daemon (`run`, `serve-history`), through which `push`, `checkpoint` and `fork finish` act |
 | `push_now.rs` | `agentfs push` through a running daemon: the daemon's handler and the client |
+| `evict_cmd.rs` | `agentfs evict`: a settled cache of a remote-backed volume removed from this node under its lock, its phase record last (`agentfs_service::evict`); the node plugin runs it once the volume's PersistentVolume is gone |
 | `recovery.rs` | `agentfs restore` and `agentfs revert` on a stopped tree volume: the composition root that mints the `cli` launcher and the integrator's capability, opens the volume (`Domains::open`), makes one service call and reports |
 | `patch_cmd.rs` | `agentfs patch` on a tree volume: `submit` (one commit in the volume's layout pushed to the next inbox number, leased, through the producer's `git`), `apply` (the queue run on a stopped volume), `status` (the row and counts with no lock), and the queue's run at a `mount`'s or `host`'s boot, which never fails it |
 | `recording_patches.rs` | The recording engine's patch queue as `serve-history` still runs it at its start |
@@ -485,6 +508,9 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `referee/whole.rs` | The referee's whole: a change lands whole or loses whole |
 | `entries.rs` | Directories, metadata and links: what a tree holds beside its files' lines, how a landing judges it, what a sync keeps |
 | `groups.rs` | Database groups (rule 16): members and their forms, the records a point writes, a group's one version at a landing and a sync, its lock key, and each tree's members and opens |
+| `home.rs` | The home protocol of remote-backed volumes on the real `git`: nodes with caches and phase records, mirrors, a producer, each push split into Send and Apply (`HomeWorld`, `Action`), the invariants checked after every step (`check`), Kubernetes' attachments (`kube`) |
+| `home/check.rs` | The home protocol's invariants I1 to I6 and liveness, read from the home's refs and the records after every step |
+| `home/kube.rs` | Kubernetes' attach-detach as the home protocol sees it: one attachment per handle, a detach after an OK unpublish or a forced one of an unhealthy node |
 | `world/points.rs` | Database groups' calls on a tree (rule 16): each member call, the point it makes and at which moment, and a take's write of a group into a tree |
 | `nested.rs` | Nested repositories (rule 17): which files are kept whole, which git directory a path is in (a `.git` or a bare repository), and how its files cross between a fork and its upstream |
 | `content.rs` | File content as a sequence of lines, each a version of a line identity |
@@ -506,10 +532,19 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `compact_turns.rs` | Compaction under a replay: the volume compacts at every built event, and its compactor is parked at each gap of a compaction in turn while one whole replayed call runs. The library replay's compaction gate, and the thread that answers a mount's FIFO gate |
 | `engine_names.rs` | `EngineNames`: the engine's `TreeId` of each tree of a trace, the root as `root`, fork n as the n-th fork made |
 | `git_history.rs` | Its own reader of the engine's commits (`git cat-file`, `git hash-object` for the hashed folders, `lines/` and `names/`, the keyed entries of a nested repository's files and their whole leaves), and `EngineHistory`: the collisions and heads a replay compares, read from git |
+| `home.rs` | `HomeReplay`: the model's home traces (`agentfs_model::home`) replayed on real hosts of a cache against a `TestHome`, compared after each step: the home's refs, the line's kind and hold, each node's phase; out-of-scope actions end a trace's replay, counted (`scope`, `replay_seed`) |
 | `library.rs` | `Library`: the shared calls on `Volume`, seeded as the model's first commit |
 | `mounted.rs` | `Mounted`: the shared calls as real system calls on a mount of a failpoints build, each take through the take gate |
 | `invariants.rs` | What must hold in the real system, read from `git`, its own reader of line maps and name histories and its own byte oracle, never `tree_actor` |
 | `bin/phase1-replay.rs` | `phase1-replay model\|library\|mount DIR [--record OUT]`: replays the traces, with floors, against `open-findings.txt`; `--record` writes what the system did with each |
+
+### `agentfs-test-home`
+
+| Module | Role |
+|---|---|
+| `lib.rs` | Crate root: `TestHome`, `Pause` and `HttpHome`, a home on real git the lease's tests drive, and `HeldFront`, an HTTP front that holds each receive-pack request unsent until `HeldPush::apply`, its answer until `deliver`, and closes the client's connection at `lose` (the home replay's network) |
+| `ssh.rs` | `SshHome`: an in-process SSH server over a `TestHome` that runs the real git and logs each key offered, a stalling server, and `SshClient`, a key made with `ssh-keygen`, with or without a passphrase |
+| `tls.rs` | `HttpsHome`: the HTTP front behind TLS, its certificate from a fresh private CA whose file a test hands to `agentfsCAInfo` |
 
 ### `agentfs-test-metrics`
 
@@ -530,21 +565,33 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root, the driver name and overview |
-| `main.rs` | The `agentfs-csi` command (`Cli`): one node plugin serving every service; refuses a base path on a network filesystem |
+| `main.rs` | The `agentfs-csi` command (`Cli`): one node plugin serving every service, after it takes the node lock, connects to the host keeper and reconnects to its hosts; it exits when the keeper is gone, and carries out the node's switch; refuses a base path on a network filesystem. With `--controller-only`, the controller Deployment's Identity and attach step; `hosts`, the host keeper; the subcommands `server-setup` and `server-admin` of the chart's git server |
 | `csi.rs` | The CSI v1 protocol, generated at build time |
 | `server.rs` | Serving the CSI services on a Unix socket |
 | `identity.rs` | The CSI Identity service and the topology key |
-| `controller.rs` | The Controller service on each node: CreateVolume runs `agentfs init` on this node (topology); DeleteVolume refuses a volume in use, drains it through its host and keeps it; a recording-format volume is refused |
+| `controller.rs` | The Controller service on each node: CreateVolume runs `agentfs init` on this node (topology); DeleteVolume refuses a volume in use, drains it through its host and keeps it; a recording-format volume is refused; on the chart's git server, the repository ensured and the volume's login written to its Secret before the init |
+| `attach.rs` | The attach step: ControllerPublish's verdict (a remote-backed volume on any node, a node-homed one on its own), ControllerUnpublish, and the controller Deployment's Controller service |
 | `node.rs` | The Node service: validates calls, resolves the claim (a static PV adopted over a kept volume), hands publishes to the supervisor; this node's topology |
-| `supervisor.rs` | One `agentfs host` per volume in use: views opened at the kubelet's targets, one pod per claim, the host restarted with its views replayed when it crashes, stopped after its last view; release by the host's drain |
-| `launcher.rs` | Starting the `agentfs` children: `init`, and `host` with a socket pair as its standard input |
-| `host_client.rs` | The plugin's end of a host's control channel: one task owns the stream, calls answered in order, cancel-safe |
+| `supervisor.rs` | One `agentfs host` per volume in use, reached through the `Hosts` port: the running hosts reconnected to at start (the recorded views a host does not serve opened, the served views no record names closed), hosts stopped by `stop` and none at shutdown, every start admitted by the node's switch; views opened at the kubelet's targets, one pod per claim, the host restarted with its views replayed when it crashes, stopped after its last view; release by the host's drain. A remote-backed volume's host is sent the pod's `Publish` (`UNAVAILABLE` while it lays out) and `Unpublish` (`ABORTED` until its cache settles); with no host the cache's phase record answers, a host that exits unsettled is restarted, and at the plugin's start every unsettled cache gets a host that is never sent `Publish` |
+| `launcher.rs` | Starting the `agentfs` children from one long-lived thread, each with a parent-death signal: `init`, and `host` with its control socket, a listener bound here, as its standard input |
+| `host_client.rs` | The plugin's end of one connection to a host's control socket: one task owns the stream, calls answered by id, cancel-safe; `stop`, and `close`, which ends the connection and leaves the host serving |
+| `hosts.rs` | The supervisor's port to the node's hosts (`Hosts`: start one, or find it running; connect to its control socket) and its implementation over the launcher, each host a child whose control socket is a listener handed to it as its standard input. ([csi](csi.md#2-architecture)) |
+| `keeper.rs` | The host keeper, `agentfs-csi hosts`, the hosts pod's one process: it starts and parents every host of its node and reports their exits, one supervisor connection at a time. ([csi](csi.md#2-architecture)) |
+| `keeper_protocol.rs` | The host keeper's wire: its hello (its release and running hosts), the start request and its replies, the hosts' exit events. |
+| `keeper_client.rs` | The plugin's end of the host keeper's socket, the plugin's `Hosts`: waits for the socket by an inotify event, refuses a keeper of another release, sends each host's exit on its watch. |
+| `node_switch.rs` | The node's switch to a new release, a pure judge: both agentfs pods deleted once nothing holds the node, a plugin pod outdated alone deleted at once, no start admitted while switching. ([csi](csi.md#9-operations)) |
+| `rollout.rs` | The node's two agentfs pods as the API shows them: a watch of their pods, DaemonSets and revisions, and each pod's delete with a uid precondition. |
 | `mounter.rs` | The node plugin's mount operations: what is mounted at a target, lazy detaches |
 | `params.rs` | StorageClass and PersistentVolume parameters, with the refusals of what is not built; a view's pod context |
 | `volume.rs` | The supported access modes and a profile's config file |
 | `records.rs` | The driver's persisted records: the claim record (`csi.json`) and the published records |
+| `evict.rs` | The node plugin's eviction watch: this driver's PersistentVolumes listed, then watched, and `agentfs evict` run for each settled cache whose volume none names (`gone`, the pure decision) |
 | `layout.rs` | Where the driver keeps things |
 | `error.rs` | Errors mapped onto gRPC status codes |
+| `server_home.rs` | The chart's git server as a remote, on the driver's side: every name on the server (install, repository, Secret, ConfigMap), the volumes' random logins and their hashes, the admin's `ensure` and `revoke` requests and their answers, the HTTPS admin client, and the per-volume settings a host includes ([csi](csi.md#15-remote-backed-volumes)) |
+| `server_admin.rs` | `agentfs-csi server-admin`: the server's repositories, each with its role, and its logins' hashes on its claim; a login's rotation by generation; a save's resolve; and the admin requests served on a Unix socket |
+| `server_setup.rs` | `agentfs-csi server-setup`: the server pod's init step: the install's random login, the default certificate, the stale ref locks cleared, and the CA ConfigMap and install Secret it publishes |
+| `kube.rs` | A minimal in-cluster Kubernetes client over the pod's token: create, get and replace of Secrets and ConfigMaps, list and watch, and a delete with a uid precondition |
 
 ## Data flow
 
@@ -637,7 +684,7 @@ order:
    set, carries these requests and libgit2's `http(s)` connections below;
 3. **refs**: the branch and the volume's `diverged/*` and `accepted/*`
    refs, never forced. In libgit2's push negotiation, from the branch's
-   old value in that connection, `agentfs_transport::claim` decides: the branch is
+   old value in that connection, `agentfs_core::remote::claim` decides: the branch is
    created or fast-forwarded only; one another worktree wrote stops the
    push before anything is sent, and is a divergence.
    The push state records the last pushed commit. For a started volume
@@ -654,7 +701,7 @@ order:
 The tree engine's push path ([remotes](remotes.md#tree-volumes)). At
 `stage`, the service (`agentfs-service`'s `mirrors.rs`) starts one thread per
 remote the operator settings mirror (`operator_settings.rs`, `remotes()`,
-each remote checked by agentfs-transport's `git_remote::check`):
+each remote checked by agentfs-transport's `program::check`):
 
 ```text
 tree actor's builder ── built event ──▶ built_refs.rs BuiltRefs (root, collision refs, rows: History's
@@ -663,11 +710,11 @@ tree actor's builder ── built event ──▶ built_refs.rs BuiltRefs (root,
                                               ▼
  mirrors.rs Driver (tree-mirror-<remote>) ── offer ──▶ agentfs-replication mirror.rs Mirror: due? which refs,
                                                        which rule; a stopped ref's owner; a save's name
-                                                              │ Remote::push / owner_of
+                                                              │ Remote::list / push, LineObjects::owner
                                                               ▼
-                                               agentfs-transport git_remote.rs GitRemote: history.git read-only,
-                                               "<commit>:<ref>" refspecs, claim.rs in the negotiation,
-                                               remote_auth.rs credentials ─▶ remote
+                                               agentfs-transport program.rs GitProgram: the git program,
+                                               "<commit>:<ref>" refspecs leased at the listed values,
+                                               relisted after; stop.rs runs each child ─▶ remote
 ```
 
 The driver only waits as the mirror asks (a built point past the last, or
@@ -717,10 +764,11 @@ program where git does the job better.
 | Need | Choice | Why |
 |---|---|---|
 | FUSE | `fuser` 0.18, vendored with the upstream `FUSE_TMPFILE` dispatch backport | Multi-threaded dispatch with cloned fds and passthrough (`BackingId`). Its default features are pure Rust: `mount(2)` as root, `fusermount3` otherwise, no libfuse. The backport exposes anonymous file creation; provenance is in `vendor/fuser/AGENTFS-PATCH.md`. It sends the attribute inode number as the node id, so `st_ino` is the node id |
-| Git objects, commits, push, credentials | `git2` (libgit2), set up once per process by `agentfs_git::init` | It has no filter or merge-driver registration, and its fsync option is only reachable through `libgit2-sys`. libgit2's options are process-wide, so one function sets them all (fsync, no config outside the repository, no home directory, the remote timeouts) and `clippy.toml` disallows every setter elsewhere; `agentfs_transport::init` then registers the SSH transport, inside a `Once` every path that opens a remote passes first (agentfs-core's `init_git` calls it). `clippy.toml` also disallows every git2 call that creates a transport (a remote, a clone, a submodule's clone or update), so each site that opens one is marked: agentfs-transport's and the recording engine's; the tree engine opens none |
-| TLS and SSH transports | `git2`'s `https` feature (OpenSSL) behind agentfs's `https` cargo feature. For SSH, agentfs's own libgit2 subtransport over `russh` (ring and the pure-Rust `rsa` crate), with libgit2 built without libssh2 | `https` is a C library, so it is feature-gated and default builds stay free of OpenSSL. `ssh` needs no OpenSSL or libssh2 (`ci/check-deps.sh` checks), and russh gives the transport the host key before authentication, a host key algorithm preference and host certificates, which libssh2 cannot negotiate. The `rsa` crate has a timing side-channel advisory on private-key operations: Ed25519 keys are recommended |
-| Remotes for tree volumes | The recording engine's transports, credentials, host-key checks, proxies and branch claim, moved whole into `agentfs-transport` (by `git mv`, their rules and messages unchanged) and shared by both engines; `GitRemote` pushes explicit `<commit>:<ref>` refspecs on an anonymous remote, each claim judged in libgit2's push negotiation | Reuse over a rewrite: that code has carried the recording engine's pushes over smart HTTP(S), SSH and local paths with its alarms and runbooks, and its claim already judges create-or-fast-forward from the remote's own answer in the push's connection, which is the tree volumes' rule. A second client would have been a second set of host-key, credential-binding and proxy rules to keep equal. libgit2 is already linked for history; gitoxide has no push. Moving it out of agentfs-core lets the tree side use it without depending on the recording engine, which M9 deletes. The one new piece is the claim per ref and the owner read of a stopped ref's commit (`Agentfs-Volume-Id`), fetched alone at depth 1 when the remote is not local |
-| SSH host keys | agentfs's own known_hosts parser over `base64` and `sha1_smol` | Pure Rust. The transport checks host keys with it before any authentication and never reads `~/.ssh` |
+| Git objects, commits, push, credentials | `git2` (libgit2), set up once per process by `agentfs_git::init` | It has no filter or merge-driver registration, and its fsync option is only reachable through `libgit2-sys`. libgit2's options are process-wide, so one function sets them all (fsync, no config outside the repository, no home directory, the remote timeouts) and `clippy.toml` disallows every setter elsewhere; `agentfs_core::remote::init` then registers the SSH transport, inside a `Once` every path that opens a remote passes first (`history::init_git` calls it). `clippy.toml` also disallows every git2 call that creates a transport (a remote, a clone, a submodule's clone or update), so each site that opens one is marked: the recording engine's; the tree engine and agentfs-transport, which links no libgit2, open none |
+| TLS and SSH transports (recording engine) | `git2`'s `https` feature (OpenSSL) behind agentfs's `https` cargo feature. For SSH, agentfs's own libgit2 subtransport over `russh` (ring and the pure-Rust `rsa` crate), with libgit2 built without libssh2 | `https` is a C library, so it is feature-gated and default builds stay free of OpenSSL. `ssh` needs no OpenSSL or libssh2 (`ci/check-deps.sh` checks), and russh gives the transport the host key before authentication, a host key algorithm preference and host certificates, which libssh2 cannot negotiate. The `rsa` crate has a timing side-channel advisory on private-key operations: Ed25519 keys are recommended |
+| Remotes for tree volumes | the `git` program, one transport for a home, every mirror and the patch fetch (`GitProgram`): explicit `<commit>:<ref>` refspecs, each a fast-forward or a create expected absent, and the remote relisted after a push to judge what landed; SSH by OpenSSH through `GIT_SSH_COMMAND` (`-F /dev/null`, the remote's `agentfsKnownHosts` with strict checking, its one key or agent, no prompts); login through a credential helper scoped to the URL, the CA file and proxy per URL, all through `GIT_CONFIG_*`, never the global config | One client for every tree remote: git's own transports carry smart HTTP(S), SSH and paths, its lease compares and swaps on every transport (libgit2's local transport updates without comparing), and OpenSSH checks the host key before any key is offered. Whether a push landed is read by listing the remote, never from git's text, so a lost reply or a killed child is judged the same way. The recording engine keeps its libgit2 transports until M9 deletes it |
+| A remote-backed volume's pushes to its home | the `git` program: `git push --atomic --porcelain --no-verify` with explicit refspecs, `line` leased (`--force-with-lease=<ref>:<value>`) at the value its writer last landed and each tip a plain fast-forward; `git fetch` of `line` by name, its full history (the owner, 2026-12-08: "Q2. Full history"); credentials, CA file and proxy as for every tree remote | Each write to a home lands whole or not at all (the owner, 2026-12-07: "1. A"), so the home's push is atomic. libgit2 never asks for the `atomic` capability (1.9.7, the pinned version, requests only `report-status`, `push-options` and `side-band-64k`), and git's lease is the per-ref expected value the rule needs. |
+| SSH host keys (recording engine) | agentfs's own known_hosts parser over `base64` and `sha1_smol` | Pure Rust. The transport checks host keys with it before any authentication and never reads `~/.ssh` |
 | Ignore and attribute rules | `gix-ignore`, `gix-attributes` | Pure Rust, fed only buffers agentfs reads itself, so nothing global can leak in. libgit2's rules cannot do this: it always loads every working-tree `.gitignore` on the path, merges every source by git's precedence without saying which file an attribute came from, takes `core.excludesFile` from the merged system and global config, and `git2::Repository` is not `Sync`. gitoxide has no push, so it does not replace `git2` |
 | LFS | agentfs's own client over `ureq` 3 and `sha2` | No LFS client library exists. `ureq` is pure Rust with no TLS by default and proxies through its built-in `CONNECT` support. The `https` feature adds its `native-tls` (OpenSSL). agentfs builds `ureq`'s connector chain itself, through `ureq`'s `unversioned::transport` API, which is outside its semver promise: a `ureq` upgrade must check the chain against `ureq`'s `DefaultConnector`. The reason is that `ureq`'s TCP transport fails a read that returns `EINTR`, and Linux never restarts such a read after a signal |
 | Telemetry | `opentelemetry` (API) in the core; `opentelemetry_sdk` and `opentelemetry-otlp` in the binary, with `tokio` (one worker, started only for gRPC). The `otlp-tls` feature adds rustls (ring) | OTLP http/protobuf, http/json and gRPC. The default build is pure Rust with no OpenSSL, ring, aws-lc, cmake or protoc. `otlp-tls` adds ring only. `ci/check-deps.sh` checks both |
@@ -737,9 +785,11 @@ program where git does the job better.
 | Front and CSI gRPC | `tonic` and `prost`, on `tokio`. The front's client is `hyper`'s HTTP/2 over the Unix socket | A request `hyper` hands back unsent is known never to have left, which tonic's `channel` would hide. No TLS: the sockets are node-local. `ci/check-deps.sh` checks the default build links no ring or rustls |
 | gRPC codegen | `protox` and `tonic-prost-build` in `build.rs` | A pure-Rust protobuf compiler: no `protoc` on build hosts or in the image |
 | Signals | `signal-hook`'s `iterator::Signals` on a thread of its own | SIGTERM and SIGINT become messages on a channel the command already waits on (`run`'s wake channel, `mount`'s loop): a signal is an event, never a flag a loop polls, and nothing runs in the handler. The standard crate for safe signal handling in Rust |
-| Volume ids | the `uuid` crate (version 4, random) | The standard Rust implementation of RFC 9562: parsing and the hyphenated text in `agentfs-contracts`, generation (its `v4` feature, the OS's random source) only in the state-area adapter that creates a volume |
+| Volume ids | the `uuid` crate (version 4, random; version 5 for a remote-backed CSI volume) | The standard Rust implementation of RFC 9562: parsing and the hyphenated text in `agentfs-contracts`, random generation (its `v4` feature, the OS's random source) only in the state-area adapter that creates a volume. `agentfs-csi` derives a remote-backed volume's id from its handle (`v5`, a namespace of its own) and passes it to `agentfs init --volume-id`, so a create retried on any node makes the same id and adopts only its own prefix |
+| The chart's git server's logins and TLS | `getrandom` for the logins (256 random bits each), `sha1` and `sha2` for their hashes in nginx's `{SSHA}` form (the salt drawn from the password, so one password has one hash), `rcgen` on `ring` for the default certificate, `hyper`'s HTTP/1 client over `tokio-rustls` (ring) for the admin and Kubernetes calls, one connection each, `hyper` for the admin service on a Unix socket, two REST calls for Kubernetes | The server holds only hashes, so the Secret is a password's one copy and no login crosses the network after its create; a retried create sends the hash the server holds. No OpenSSL in `agentfs-csi`. A Kubernetes client crate (kube-rs) would bring far more than create, get and replace of two kinds of object. Not `reqwest`: its rustls feature, unified across the workspace, would leave `agentfs-cli`'s telemetry client with rustls and no crypto provider. nginx keeps auth and git's smart HTTP; the admin service is the only new endpoint |
 | CSI spec | `csi.proto` v1.13.0, vendored in `crates/agentfs-csi/proto` | Pinned by copy; updating it is a deliberate change |
-| CSI sidecars | csi-provisioner (`--node-deployment`, in the node plugin pod), csi-node-driver-registrar and livenessprobe from `registry.k8s.io/sig-storage` | Pinned by digest in `deploy/csi/kustomization.yaml` |
+| CSI sidecars | csi-provisioner (`--node-deployment`, in the node plugin pod), csi-node-driver-registrar and livenessprobe from `registry.k8s.io/sig-storage`; csi-attacher in a controller Deployment of its own, with its own account | Pinned by digest in `deploy/csi/kustomization.yaml` |
+| Ordering a remote-backed volume's nodes | Kubernetes' attach step: `attachRequired: true`, external-attacher with leader election, a ControllerPublish that does no work ([library/kubernetes](library/kubernetes.md#the-attach-step)) | The attach-detach controller already attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time, and detaches it only after the old node's kubelet has unpublished it, so the new pod waits for the old one's leaving with no agentfs code; the scheduler's ReadWriteOncePod check does not, since it drops a pod whose phase is terminal before its volumes are torn down. Forced detach (the out-of-service taint, or a node not Ready six minutes after the detach was asked for; never a Ready node) is a node's death, or a planned move held until its node turned unready, which the home's fence already covers. The attacher patches PV finalizers of every node, so it runs under its own account rather than the node plugin's, whose admission policy limits it to its own node's PVs and to PVs shaped as remote-backed (a handle `<pv>.home-<remote>` and a `volumeId`), which are cluster-wide ([CSI](csi.md#10-security)) |
 
 ## Crash model
 

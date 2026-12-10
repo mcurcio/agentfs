@@ -1,7 +1,7 @@
 //! The CSI Identity service: the driver's name and version,
 //! and its capabilities: the Controller service, served by every node
-//! plugin, and volume accessibility constraints, since a volume
-//! lives on one node's disk ([`TOPOLOGY_KEY`]).
+//! plugin, and volume accessibility constraints, since a node-homed
+//! volume lives on one node's disk ([`TOPOLOGY_KEY`]).
 
 use std::collections::HashMap;
 
@@ -15,11 +15,20 @@ use crate::csi::v1::{
     GetPluginInfoResponse, PluginCapability, ProbeRequest, ProbeResponse,
 };
 
-/// The topology key of every agentfs volume: the node whose disk holds
-/// it. NodeGetInfo reports it (the kubelet labels the node with it), and
-/// CreateVolume answers it, so the PV's node affinity keeps a volume's
-/// pods on its node.
+/// The topology key of every node-homed agentfs volume: the node whose
+/// disk holds it. NodeGetInfo reports it (the kubelet labels the node with
+/// it), and CreateVolume answers it, so the PV's node affinity keeps a
+/// node-homed volume's pods on its node. A remote-backed volume is not
+/// tied to a node: its PV names [`PLUGIN_TOPOLOGY_KEY`] instead.
 pub const TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/node";
+
+/// The topology key every node plugin reports as `"true"` from
+/// NodeGetInfo, so the kubelet labels each node once the plugin has
+/// registered there (the label stays when the plugin leaves; a plugin of an
+/// older release reports no such key, so its node lacks it until its pod is
+/// replaced: docs/csi.md). A remote-backed volume's PV selects it: any node lays the
+/// volume out from its home, but only a node running agentfs can serve it.
+pub const PLUGIN_TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/plugin";
 
 #[derive(Debug, Clone, Default)]
 pub struct IdentityService;

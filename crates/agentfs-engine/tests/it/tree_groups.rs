@@ -2184,3 +2184,297 @@ fn a_fork_of_a_root_just_fast_forwarded_keeps_the_database() {
     let head = head_of(tmp.path(), &branch);
     assert_eq!(member_at(tmp.path(), &head, "g.db").unwrap(), bytes);
 }
+
+/// The git program, `args` in `dir`, with no system or global config.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A cache laid out from a home's line (docs/remotes.md, "Homes"): the
+/// source volume's refs pushed under its prefix, fetched with full history,
+/// laid out in a new state area and opened, its whole history there. The root's files read back, the
+/// database's members are in the untracked area as history holds them, and
+/// a save continues the home's history past its floors.
+#[test]
+fn a_cache_laid_out_from_its_homes_tips_serves_the_root() {
+    use agentfs_contracts::ports::StateArea as _;
+    use agentfs_contracts::replication::{CommitId, Floors, LineSnapshot, Prefix, TipOwner};
+    use agentfs_contracts::volume::Cache as _;
+    use agentfs_engine::state_area::TreeStateArea;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    volume(&src);
+    let built = {
+        let run = open(&src);
+        let db = run.open_member("w.db");
+        run.write("w.db", db, 0, &[page(1), page(2)].concat());
+        run.close("w.db", db);
+        {
+            let mut v = run.recording.actor().unwrap();
+            let h = v
+                .write_open(ROOT, "a.txt", &writer("w"), Some(ATTRS))
+                .unwrap();
+            v.write(h, 0, b"one\ntwo\n", false).unwrap();
+            v.close(h).unwrap();
+        }
+        run.recording.settle().unwrap().get()
+    };
+    let prefix = Prefix::of(&identity().name);
+    let home = tmp.path().join("home.git");
+    fs::create_dir_all(&home).unwrap();
+    git_in(&home, &["init", "--quiet", "--bare"]);
+    let store = src.join("history.git");
+    let refs = prefix.refs();
+    git_in(
+        &store,
+        &[
+            "push",
+            "--quiet",
+            home.to_str().unwrap(),
+            &format!("refs/heads/root:{refs}root"),
+        ],
+    );
+    let fetched = tmp.path().join("fetch.git");
+    fs::create_dir_all(&fetched).unwrap();
+    git_in(&fetched, &["init", "--quiet", "--bare"]);
+    git_in(
+        &fetched,
+        &[
+            "fetch",
+            "--quiet",
+            &format!("file://{}", home.display()),
+            &format!("{refs}*:{refs}*"),
+        ],
+    );
+    let listed = git_in(
+        &fetched,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let carried: Vec<_> = listed
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (
+                prefix.under(name).unwrap(),
+                oid.parse::<CommitId>().unwrap(),
+            )
+        })
+        .collect();
+    let root = carried
+        .iter()
+        .find(|(name, _)| name.as_str().ends_with("/root"))
+        .unwrap()
+        .1;
+    let tips = LineSnapshot {
+        value: root,
+        root,
+        owner: TipOwner::Volume(identity().id),
+        carried,
+        floors: Floors {
+            events: built,
+            ..Floors::default()
+        },
+    };
+    let rules = tmp.path().join("attributes");
+    fs::write(&rules, RULES).unwrap();
+    let cache = tmp.path().join("cache");
+    let mut area = TreeStateArea::at(&cache).with_rules(None, Some(rules));
+    assert_eq!(
+        area.lay_out(&identity(), &tips, &fetched, &PodContext::default())
+            .unwrap()
+            .identity,
+        identity()
+    );
+    let history = cache.join("history.git");
+    assert_eq!(
+        git_in(&history, &["rev-parse", "--is-shallow-repository"]).trim(),
+        "false"
+    );
+    assert!(!history.join("shallow").exists());
+    assert_eq!(
+        git_in(&history, &["rev-list", "--count", &root.to_string()]),
+        git_in(&store, &["rev-list", "--count", "refs/heads/root"]),
+        "the whole history"
+    );
+    git_in(&history, &["fsck", "--connectivity-only", "--no-dangling"]);
+    let recording = area.recording().unwrap();
+    {
+        let v = recording.actor().unwrap();
+        assert_eq!(v.read(ROOT, "a.txt").unwrap(), b"one\ntwo\n");
+    }
+    assert_eq!(
+        fs::read(cache.join("untracked/root/w.db")).unwrap(),
+        [page(1), page(2)].concat(),
+        "the database laid out from history"
+    );
+    // A save continues the home's history, numbered past its floors.
+    {
+        let mut v = recording.actor().unwrap();
+        let h = v
+            .write_open(ROOT, "a.txt", &writer("w"), Some(ATTRS))
+            .unwrap();
+        v.write(h, 8, b"three\n", false).unwrap();
+        v.close(h).unwrap();
+    }
+    recording.settle().unwrap();
+    let head = git_in(
+        &cache.join("history.git"),
+        &["log", "-1", "--format=%P%n%B", "root"],
+    );
+    let mut lines = head.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        root.to_string(),
+        "on the home's root"
+    );
+    let event: u64 = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Agentfs-Event: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(event > built, "event {event} past the floor {built}");
+    drop(recording);
+    drop(area);
+    // Opened again, it is the same volume, its database in place.
+    let mut again = TreeStateArea::at(&cache);
+    assert_eq!(again.open(&PodContext::default()).unwrap(), identity());
+    let recording = again.recording().unwrap();
+    let v = recording.actor().unwrap();
+    assert_eq!(v.read(ROOT, "a.txt").unwrap(), b"one\ntwo\nthree\n");
+}
+
+/// A home whose tips carry the row of a fork that is not dropped (its holder
+/// was moved off without a stop): the cache is laid out without that row, so
+/// the volume starts; forks do not move with their volume.
+#[test]
+fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
+    use agentfs_contracts::replication::{CommitId, Floors, LineSnapshot, Prefix, TipOwner};
+    use agentfs_contracts::trees::{ForkSettings, Landing, Trees};
+    use agentfs_contracts::volume::Cache as _;
+    use agentfs_engine::state_area::TreeStateArea;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    volume(&src);
+    let built = {
+        let run = open_on(&src, |forks| {
+            forks
+                .create(
+                    ROOT,
+                    None,
+                    ForkSettings {
+                        landing: Landing::Automatic,
+                    },
+                    &cap(),
+                    &PodContext::default(),
+                )
+                .unwrap()
+                .into()
+        });
+        run.recording.settle().unwrap().get()
+    };
+    let prefix = Prefix::of(&identity().name);
+    let home = tmp.path().join("home.git");
+    fs::create_dir_all(&home).unwrap();
+    git_in(&home, &["init", "--quiet", "--bare"]);
+    let refs = prefix.refs();
+    git_in(
+        &src.join("history.git"),
+        &[
+            "push",
+            "--quiet",
+            home.to_str().unwrap(),
+            &format!("refs/heads/root:{refs}root"),
+            &format!("refs/agentfs/*:{refs}rows/*"),
+        ],
+    );
+    let fetched = tmp.path().join("fetch.git");
+    fs::create_dir_all(&fetched).unwrap();
+    git_in(&fetched, &["init", "--quiet", "--bare"]);
+    git_in(
+        &fetched,
+        &[
+            "fetch",
+            "--quiet",
+            &format!("file://{}", home.display()),
+            &format!("{refs}*:{refs}*"),
+        ],
+    );
+    let listed = git_in(
+        &fetched,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let carried: Vec<_> = listed
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (
+                prefix.under(name).unwrap(),
+                oid.parse::<CommitId>().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        carried
+            .iter()
+            .any(|(name, _)| name.as_str().contains("/rows/trees/fork/")),
+        "the fork's row is on the home: {listed}"
+    );
+    let root = carried
+        .iter()
+        .find(|(name, _)| name.as_str().ends_with("/root"))
+        .unwrap()
+        .1;
+    let tips = LineSnapshot {
+        value: root,
+        root,
+        owner: TipOwner::Volume(identity().id),
+        carried,
+        floors: Floors {
+            events: built,
+            forks: 1,
+            ..Floors::default()
+        },
+    };
+    let cache = tmp.path().join("cache");
+    let mut area = TreeStateArea::at(&cache);
+    assert_eq!(
+        area.lay_out(&identity(), &tips, &fetched, &PodContext::default())
+            .unwrap()
+            .identity,
+        identity()
+    );
+    let local = git_in(
+        &cache.join("history.git"),
+        &["for-each-ref", "--format=%(refname)", "refs/agentfs/trees/"],
+    );
+    assert!(local.trim().is_empty(), "no fork row laid out: {local}");
+    // Its Trees restore with no fork, and a new fork takes a number past
+    // the one the home keeps.
+    let recording = area.recording().unwrap();
+    let mut forks =
+        TreesService::restore(TreeStore::new(Arc::clone(&recording)), Events::default()).unwrap();
+    let fork = forks
+        .create(
+            ROOT,
+            None,
+            ForkSettings {
+                landing: Landing::Automatic,
+            },
+            &cap(),
+            &PodContext::default(),
+        )
+        .unwrap();
+    assert_ne!(TreeId::from(fork).to_string(), "fork/1");
+}

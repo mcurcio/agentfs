@@ -63,7 +63,7 @@ fn replacing_needs_a_number_not_landed_and_a_barrier_needs_its_right() {
     let out = s.git(&p, &["push", &plain, &format!("{barrier}:{}", inbox(2))]);
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("plain may not offer barrier patch 0000000002"),
+        text(&out.stderr).contains("may not offer or replace barrier patch 0000000002"),
         "{}",
         text(&out.stderr)
     );
@@ -77,7 +77,7 @@ fn replacing_needs_a_number_not_landed_and_a_barrier_needs_its_right() {
     );
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("plain may not replace barrier patch 0000000002"),
+        text(&out.stderr).contains("may not offer or replace barrier patch 0000000002"),
         "{}",
         text(&out.stderr)
     );
@@ -118,11 +118,11 @@ fn deletes_and_other_refs_are_refused_whole() {
         (format!(":{}", inbox(1)), "deleting"),
         (
             format!("{one}:refs/heads/root"),
-            "refs/heads/root is not a ref pushers write",
+            "refs/heads/root is not a ref producers write",
         ),
         (
             format!("{one}:refs/agentfs/notes/v0/inbox/1"),
-            "is not a ref pushers write",
+            "is not a ref producers write",
         ),
     ] {
         let out = s.git(

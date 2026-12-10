@@ -1,5 +1,5 @@
-//! The Volume domain over its ports: `ensure` (slice S1), `stage`, `unstage`
-//! and the Stop drain (slice S6; docs/trees.md, "Volume lifecycle"). Its
+//! The Volume domain over its ports: `ensure` (slice S1), `stage` (and
+//! `stage_for` a workload pod), `unstage` and the Stop drain (slice S6; docs/trees.md, "Volume lifecycle"). Its
 //! invariants' labels (VO1 to VO6) are docs/library/domains.md's.
 
 use agentfs_contracts::audit::Principal;
@@ -118,6 +118,36 @@ where
             Err(_) => Ok(state),
         }
     }
+
+    /// A remote-backed volume's start that lays a cache out from its home
+    /// (docs/remotes.md, "Homes"; `Take`, `LayOut`): as `stage_for`, but
+    /// `VolumeStaged` is recorded whatever the row holds. A row laid out from
+    /// a home whose last holder died is `Staged` for that holder's pod; the
+    /// new `VolumeStaged` names this cache's own hold, and its push is the
+    /// stage the start waits for before it serves. A start that serves its
+    /// own cache for the same pod (`ServeCache`) uses `stage_for`, which
+    /// writes nothing while staged.
+    ///
+    /// # Errors
+    ///
+    /// As `stage`.
+    pub fn stage_anew(
+        &mut self,
+        at: &PodContext,
+        pod: &PodContext,
+        by: &LaunchCap,
+    ) -> Result<VolumeState, VolumeError> {
+        if by.may() != LaunchScope::Root {
+            return Err(VolumeError::NotPermitted);
+        }
+        self.area.open(at)?;
+        self.served_at = pod.clone();
+        self.record(
+            VolumeState::Staged,
+            VolumeEvent::VolumeStaged,
+            &Principal::Launcher(by.launcher().clone()),
+        )
+    }
 }
 
 impl<A, C, E> Volume for VolumeService<A, C, E>
@@ -142,7 +172,8 @@ where
             }),
             EnsureStep::Refuse(refused) => Err(refused),
             EnsureStep::Create => {
-                let (identity, outcome) = self.area.create(&spec.name, spec.root_owner, at)?;
+                let (identity, outcome) =
+                    self.area.create(&spec.name, spec.id, spec.root_owner, at)?;
                 // Another launcher may have created it since `inspect`: judge
                 // what it made by the same rule.
                 match outcome {
@@ -162,11 +193,21 @@ where
 
     /// A crash while staged leaves it staged: nothing is written.
     fn stage(&mut self, at: &PodContext, by: &LaunchCap) -> Result<VolumeState, VolumeError> {
+        self.stage_for(at, at, by)
+    }
+
+    /// The launcher's row steps carry `pod` from here on.
+    fn stage_for(
+        &mut self,
+        at: &PodContext,
+        pod: &PodContext,
+        by: &LaunchCap,
+    ) -> Result<VolumeState, VolumeError> {
         if by.may() != LaunchScope::Root {
             return Err(VolumeError::NotPermitted);
         }
         self.area.open(at)?;
-        self.served_at = at.clone();
+        self.served_at = pod.clone();
         match self.state()? {
             VolumeState::Staged => Ok(VolumeState::Staged),
             VolumeState::Released(_) | VolumeState::Draining(_) => self.record(
@@ -249,6 +290,7 @@ mod tests {
         fn create(
             &mut self,
             name: &VolumeName,
+            id: Option<VolumeId>,
             root_owner: Option<FileOwner>,
             _: &PodContext,
         ) -> Result<(VolumeIdentity, EnsureOutcome), VolumeError> {
@@ -259,7 +301,7 @@ mod tests {
             self.root_owners.push(root_owner);
             let identity = VolumeIdentity {
                 name: name.clone(),
-                id: VolumeId(uuid::Uuid::from_u128(u128::from(self.creates))),
+                id: id.unwrap_or(VolumeId(uuid::Uuid::from_u128(u128::from(self.creates)))),
             };
             self.held = Some(identity.clone());
             Ok((identity, EnsureOutcome::Created))
@@ -342,6 +384,7 @@ mod tests {
 
     fn spec(name: &str) -> VolumeSpec {
         VolumeSpec {
+            id: None,
             name: VolumeName::parse(name).unwrap(),
             start: StartPoint::Empty,
             root_owner: None,
@@ -537,6 +580,76 @@ mod tests {
         volume.stage(&pod, &root).unwrap();
         volume.unstage(&root).unwrap();
         assert_eq!(volume.area.ats, [Some(pod.clone()), Some(pod), None]);
+    }
+
+    /// `stage_for` a workload pod: the launcher's steps carry the pod, not
+    /// the history service's context.
+    #[test]
+    fn a_stage_for_a_pod_carries_the_pods_context() {
+        let mut volume = service(Area::default());
+        let root = cap(LaunchScope::Root);
+        let label = |text| Some(agentfs_contracts::name::Label::parse(text).unwrap());
+        let service_at = PodContext {
+            pod: label("plugin"),
+            ..PodContext::default()
+        };
+        let workload = PodContext {
+            pod: label("w-0"),
+            pod_uid: label("u-1"),
+            ..PodContext::default()
+        };
+        volume.ensure(spec("t"), &service_at, &root).unwrap();
+        assert_eq!(
+            volume.stage_for(&service_at, &workload, &root),
+            Ok(VolumeState::Staged)
+        );
+        volume.unstage(&root).unwrap();
+        assert_eq!(
+            volume.area.ats,
+            [Some(workload.clone()), Some(workload), None]
+        );
+        assert_eq!(
+            service(Area::default()).stage_for(
+                &service_at,
+                &PodContext::default(),
+                &cap(LaunchScope::ForksItCreates)
+            ),
+            Err(VolumeError::NotPermitted)
+        );
+    }
+
+    /// `stage_anew`: a start that takes a remote-backed volume's line moves
+    /// the row even while it is staged (laid out from a holder that died
+    /// staged), its step carrying the new pod; a fork launcher may not.
+    #[test]
+    fn a_start_that_takes_the_line_records_its_stage_while_staged() {
+        let mut volume = staged();
+        let root = cap(LaunchScope::Root);
+        let pod = PodContext {
+            pod_uid: Some(agentfs_contracts::name::Label::parse("u-2").unwrap()),
+            ..PodContext::default()
+        };
+        assert_eq!(
+            volume.stage_anew(&PodContext::default(), &pod, &root),
+            Ok(VolumeState::Staged)
+        );
+        assert_eq!(
+            volume.area.steps,
+            [
+                (VolumeState::Staged, VolumeEvent::VolumeStaged),
+                (VolumeState::Staged, VolumeEvent::VolumeStaged)
+            ]
+        );
+        assert_eq!(volume.area.ats.last(), Some(&Some(pod.clone())));
+        assert_eq!(
+            volume.stage_anew(
+                &PodContext::default(),
+                &pod,
+                &cap(LaunchScope::ForksItCreates)
+            ),
+            Err(VolumeError::NotPermitted)
+        );
+        assert_eq!(volume.area.steps.len(), 2);
     }
 
     /// docs/trees.md, "Volume lifecycle": `stage` during a Stop drain cancels it, `Staged` again

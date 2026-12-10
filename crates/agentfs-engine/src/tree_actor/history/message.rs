@@ -310,6 +310,36 @@ pub(in crate::tree_actor) fn tree_of(message: &[u8]) -> Result<Option<TreeId>> {
         .transpose()
 }
 
+/// A row commit's event: its `Agentfs-Kind` and pod trailers; `None` for a
+/// commit with no kind, or a message that is not UTF-8.
+///
+/// # Errors
+///
+/// [`Error::Format`] for a pod value that does not parse.
+pub(in crate::tree_actor) fn row_event(message: &[u8]) -> Result<Option<(String, PodContext)>> {
+    let Some(all) = lines(message) else {
+        return Ok(None);
+    };
+    let first = |key: &str| all.clone().find_map(|line| line.strip_prefix(key));
+    let Some(kind) = first(KIND) else {
+        return Ok(None);
+    };
+    let label = |key: &str| {
+        first(key)
+            .map(|text| Label::parse(text).map_err(|_| Error::Format))
+            .transpose()
+    };
+    Ok(Some((
+        kind.to_owned(),
+        PodContext {
+            namespace: label(NAMESPACE)?,
+            pod: label(POD)?,
+            pod_uid: label(POD_UID)?,
+            node: label(NODE)?,
+        },
+    )))
+}
+
 /// The first `Agentfs-Writer` and the first of each pod trailer: `None` if no writer trailer or
 /// the message is not UTF-8.
 ///

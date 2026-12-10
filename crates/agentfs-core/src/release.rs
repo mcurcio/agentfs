@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Remotes, Settings};
 use crate::fork::finish::ForkState;
 use crate::push::Unreachable;
-use agentfs_transport::claim::Claim;
+use crate::remote::claim::Claim;
 
 /// What the class (or a static PV) says DeleteVolume does with the
 /// worktree once nothing would be lost: the `onDelete` parameter.

@@ -65,6 +65,7 @@ impl Volume {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let spec = VolumeSpec {
+            id: None,
             name: VolumeName::parse("notes").unwrap(),
             start: StartPoint::Empty,
             root_owner: None,

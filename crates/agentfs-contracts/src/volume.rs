@@ -1,14 +1,17 @@
 //! The Volume domain's contract (docs/trees.md, "Volume identity and trailers",
 //! "Volume lifecycle"): identity, spec, `ensure`, `stage`, `unstage`, the Stop
-//! drain and the release verdict. The start line, the upgrade drain and
-//! settlement by remotes are not built (docs/target-architecture/domains/volume.md).
+//! drain and the release verdict; a remote-backed volume's home and the
+//! lay-out of its cache from the home's line (docs/remotes.md, "Homes"; the
+//! cache's phase is `crate::phase`). The upgrade drain is not built
+//! (docs/target-architecture/domains/volume.md).
 
 use serde::{Deserialize, Serialize};
 
 use crate::caps::LaunchCap;
 use crate::clients::{ClientSet, FileOwner};
-use crate::name::VolumeName;
+use crate::name::{RemoteName, VolumeName};
 use crate::pod::PodContext;
+use crate::replication::LineSnapshot;
 use crate::tree::TreeId;
 
 /// The trailer every tree commit names its volume's id in, its one home: the
@@ -21,6 +24,15 @@ pub const VOLUME_ID_TRAILER: &str = "Agentfs-Volume-Id";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VolumeId(pub uuid::Uuid);
 
+/// A UUID's text, as a claim's volume context carries it.
+impl std::str::FromStr for VolumeId {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, uuid::Error> {
+        uuid::Uuid::parse_str(text).map(Self)
+    }
+}
+
 /// The volume identity file's content (`volume` in the state area, beside
 /// `format`): written once at create, read before any write at every start.
 /// Every commit's `Agentfs-Volume` and `Agentfs-Volume-Id` trailers.
@@ -30,11 +42,44 @@ pub struct VolumeIdentity {
     pub id: VolumeId,
 }
 
-/// What a launcher asks for, built from its configuration. No id: `ensure`
-/// assigns it.
+/// Where a volume's history lives for good: fixed at create, like its name,
+/// and carried by its claim (the PV's volume context), never by its state
+/// area.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VolumeHome {
+    /// The state area on the disk that created it: the node's.
+    Node,
+    /// A remote-backed volume: its home is this remote of the volume's
+    /// operator settings, and a node holds only a cache of it.
+    Remote(RemoteName),
+    /// A remote-backed volume whose home is its repository on the chart's
+    /// git server, reached as the remote
+    /// [`crate::identity::SERVER_REMOTE`] of its own settings.
+    Server(crate::identity::ServerRepo),
+}
+
+impl VolumeHome {
+    /// The remote of the volume's settings its history lives on: none for a
+    /// node-homed volume, [`crate::identity::SERVER_REMOTE`] on the chart's
+    /// git server.
+    pub fn remote(&self) -> Option<RemoteName> {
+        match self {
+            Self::Node => None,
+            Self::Remote(remote) => Some(remote.clone()),
+            Self::Server(_) => RemoteName::parse(crate::identity::SERVER_REMOTE).ok(),
+        }
+    }
+}
+
+/// What a launcher asks for, built from its configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeSpec {
     pub name: VolumeName,
+    /// The id `ensure` gives the volume when it creates it; `None` is a
+    /// fresh random id. A remote-backed volume's create names one derived
+    /// from its request, so a retry on any node makes the same volume.
+    /// Never compared with a found volume's id.
+    pub id: Option<VolumeId>,
     pub start: StartPoint,
     /// The root directory's owner when `ensure` creates the volume; `None`
     /// is the creating process's effective uid and gid. Never compared and
@@ -179,6 +224,12 @@ pub enum VolumeError {
     /// is reopened.
     #[error("the volume has stopped; reopen it")]
     Stopped,
+    /// A cache could not be laid out from its home's line (no root on it,
+    /// a tip's objects missing): nothing was served, and the
+    /// partial state area is removed. A fork row that is not dropped is
+    /// not one: the lay-out leaves it out (`tree ForkLeftOnHome`).
+    #[error("the home's record cannot be laid out: {0}")]
+    HomeUnfit(String),
 }
 
 impl From<crate::ports::StoreError> for VolumeError {
@@ -192,6 +243,45 @@ impl From<crate::ports::StoreError> for VolumeError {
             StoreError::Stopped | StoreError::Damaged(_) | StoreError::Refused(_) => Self::Stopped,
         }
     }
+}
+
+/// A remote-backed volume's cache, as the Volume domain reaches it: a new
+/// state area laid out from a home's line (docs/remotes.md, "Homes").
+pub trait Cache {
+    /// A new state area at this cache's path, laid out at the home's
+    /// `line`: the identity file holding `identity`; the history repository
+    /// holding the objects of `objects` (the bare repository the line was
+    /// fetched into, full history); each carried ref's tip as its built
+    /// pointer; the root's tree read whole, every file and directory on a
+    /// new node number and with times now; a journal whose first record is
+    /// `line.floors.next_record()`. Then `format`, as `create` writes it
+    /// last. Opened, as `StateArea::open` does, with `at`. A cut-short lay-out
+    /// is cleared as a cut-short create is. A fork whose row on the line is
+    /// not dropped is left out, with its clients row, and named in
+    /// [`LaidOut::forks_left`].
+    ///
+    /// # Errors
+    ///
+    /// `OtherFormat` for a directory that is no empty one; `Busy`;
+    /// `HomeUnfit`; `NotDurable`.
+    fn lay_out(
+        &mut self,
+        identity: &VolumeIdentity,
+        line: &LineSnapshot,
+        objects: &std::path::Path,
+        at: &PodContext,
+    ) -> Result<LaidOut, VolumeError>;
+}
+
+/// A cache laid out from its home's line ([`Cache::lay_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaidOut {
+    /// The volume's identity, as opened.
+    pub identity: VolumeIdentity,
+    /// The forks whose rows on the line were not dropped, left out of the
+    /// cache (forks do not move with their volume): their changes not
+    /// landed in the root are only on the home.
+    pub forks_left: Vec<TreeId>,
 }
 
 /// Published by Volume, each once its row is durable.
@@ -229,6 +319,21 @@ pub trait Volume {
     ///
     /// `NotCreated`, `OtherFormat`, `Busy`, `NotPermitted`, `NotDurable`.
     fn stage(&mut self, at: &PodContext, by: &LaunchCap) -> Result<VolumeState, VolumeError>;
+
+    /// `stage` for a workload pod: the launcher's own row steps
+    /// (`VolumeStaged`, the drain's `VolumeDraining`) carry `pod`, the
+    /// history service's commits `at`. A remote-backed volume's start stages
+    /// this way, so its `VolumeStaged` names the pod it is staged for.
+    ///
+    /// # Errors
+    ///
+    /// As `stage`.
+    fn stage_for(
+        &mut self,
+        at: &PodContext,
+        pod: &PodContext,
+        by: &LaunchCap,
+    ) -> Result<VolumeState, VolumeError>;
 
     /// `Staged` → `Draining(Stop)` (`VolumeDraining`); then each consumed event
     /// re-judges, and `Released` once nothing blocks. Idempotent.

@@ -1,0 +1,11 @@
+#!/bin/sh
+# The chart's git server's one hook (homes.gitconfig; docs/csi.md
+# "Security"): agentfs judges each push whole before git keeps it, by the
+# login nginx passed (REMOTE_USER) and the repository's role in its config
+# (`agentfs server-hook pre-receive`). A writer's push to a volume's home
+# keeps Rule L (every tip moves with `line`, `line` only to its next value),
+# a writer's push to a plain repository only creates or moves forward the
+# volume's refs, and a producer's push only adds or replaces patches in the
+# volume's inbox. Nothing is ever deleted. The image copies the binary from
+# the agentfs image of the same release (Dockerfile, AGENTFS_IMAGE).
+exec agentfs server-hook pre-receive

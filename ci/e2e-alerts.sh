@@ -9,11 +9,17 @@
 # - a promoted resource attribute (agentfs.volume) becomes a label;
 # - AgentfsNotBuilt goes pending or firing for a volume whose operator
 #   settings name a remote (capability alarms: its pushes run, its
-#   failures are only logged).
+#   failures are only logged);
+# - a remote-backed volume's host whose home refuses its release exports
+#   agentfs_home_unsettled_age_seconds, labelled with its home, above zero
+#   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test);
+#   once the home takes the release, the cache is kept, settled, until
+#   `agentfs evict` (the node plugin's, once no PersistentVolume names the
+#   volume) removes it.
 #
 # Needs PROMETHEUS (the prometheus binary, ci/install-prometheus.sh), curl,
-# jq, /dev/fuse and fusermount3. Runs as any user: the mount is
-# --no-allow-other.
+# jq, python3, git, /dev/fuse and fusermount3. Runs as any user: the mount
+# is --no-allow-other.
 
 . "$(dirname "$0")/lib.sh"
 
@@ -80,6 +86,97 @@ on_exit 'kill "$MOUNT" "$PROM_PID" 2>/dev/null || true'
 wait_for 30 grep '^mounted volume alerts' "$MOUNT_LOG" || { cat "$MOUNT_LOG"; fail "the mount never served"; }
 assert_contains "$(cat "$MOUNT_LOG")" "not built: remote.origin.url (alarms): " "the mount logs the remote as mirrored, its failures only logged"
 
+step "a remote-backed volume whose home refuses its pushes"
+# Made on a local home, then hosted by `agentfs host --home` (as the CSI
+# driver's host keeper starts it: its standard input a listening Unix
+# socket, its control socket, which the test connects to)
+# from a cache under --cache. The plugin's `publish` is sent until the host
+# serves; then a pre-receive hook refuses every push, and `unpublish` is
+# sent, as a planned move does: the host's release of the line is refused,
+# so its cache stays `leaving` and the host keeps exporting its metrics.
+HOME_GIT=$WORK/home.git
+git init -q --bare "$HOME_GIT"
+printf '[remote "home"]\n\turl = %s\n' "$HOME_GIT" >"$WORK/home.conf"
+made=$("$AGENTFS_BIN" --state "$WORK/made" init --volume homed --include "$WORK/home.conf" --home home)
+HOME_ID=$(awk '$1 == "home" && $2 == "created" { print $3 }' <<<"$made")
+[ -n "$HOME_ID" ] || fail "init --home printed no id: $made"
+rm -rf "$WORK/made"
+# The home refuses every push once the host serves: the hook is closed
+# after the host's publish is answered `ok`.
+CLOSED=$WORK/home-closed
+printf '#!/bin/sh\n[ -e "%s" ] || exit 0\necho "refused for the alerts test" >&2\nexit 1\n' "$CLOSED" \
+  >"$HOME_GIT/hooks/pre-receive"
+chmod +x "$HOME_GIT/hooks/pre-receive"
+HOST_LOG=$WORK/host.log
+HOST_PID_FILE=$WORK/host.pid
+PHASE=$WORK/node/caches/$HOME_ID/phase.json
+# --state is not read by a home host.
+python3 - "$HOST_PID_FILE" "$CLOSED" "$WORK/host.sock" "$AGENTFS_BIN" --state "$WORK/unused" host --launcher csi --volume homed \
+  --home home --volume-id "$HOME_ID" --cache "$WORK/node" --include "$WORK/home.conf" --node node-a \
+  2>"$HOST_LOG" <<'PY' &
+import json, socket, subprocess, sys, time
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(sys.argv[3])
+listener.listen()
+host = subprocess.Popen(sys.argv[4:], stdin=listener, stdout=subprocess.DEVNULL)
+listener.close()
+ours = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ours.connect(sys.argv[3])
+with open(sys.argv[1], "w") as f:
+    f.write(str(host.pid))
+reader = ours.makefile("rb")
+reader.readline()  # the hello, before anything is laid out
+asked = 0
+def ask(body):
+    # One request, and its reply; None once the host has ended.
+    global asked
+    asked += 1
+    try:
+        ours.sendall((json.dumps({"id": asked, "body": body}) + "\n").encode())
+    except BrokenPipeError:
+        return None
+    while True:
+        line = reader.readline()
+        if not line:
+            return None
+        reply = json.loads(line)
+        if reply.get("id") == asked:
+            return reply["body"]
+pod = {"namespace": "alerts", "pod": "p", "pod_uid": "uid-1", "node": "node-a"}
+# The kubelet's NodePublish, asked again until the host serves.
+while True:
+    reply = ask({"op": "publish", "pod": pod})
+    if reply is None:
+        sys.exit("the host ended before it served")
+    if reply.get("phase", {}).get("answer") == "ok":
+        break
+    time.sleep(0.2)
+open(sys.argv[2], "w").close()  # the home refuses from here
+# The kubelet's NodeUnpublish, asked again until it is answered `ok`, or
+# the host ends once its cache is settled.
+while True:
+    reply = ask({"op": "unpublish"})
+    if reply is None or reply.get("phase", {}).get("answer") == "ok":
+        break
+    time.sleep(1)
+# The end of a connection is no stop: the host is asked to stop.
+ask({"op": "stop"})
+while reader.readline():
+    pass
+sys.exit(host.wait())
+PY
+HOLDER=$!
+on_exit 'kill "$(cat "$HOST_PID_FILE" 2>/dev/null)" "$HOLDER" "$MOUNT" "$PROM_PID" 2>/dev/null || true'
+leaving() { jq -e '.phase.kind == "leaving"' "$PHASE" >/dev/null 2>&1; }
+wait_for 60 leaving || { cat "$HOST_LOG"; cat "$PHASE"; fail "the cache never began leaving"; }
+pass "the unpublished cache is leaving: the refusing home does not take its release"
+wait_for 60 has_series 'agentfs_home_unsettled_age_seconds{agentfs_volume="homed",remote="home"} > 0' || {
+  query 'agentfs_home_unsettled_age_seconds'
+  cat "$HOST_LOG"
+  fail "agentfs_home_unsettled_age_seconds did not rise for the refused home"
+}
+pass "agentfs_home_unsettled_age_seconds rises while the home lacks the volume's changes"
+
 step "every metric the rules name is in Prometheus"
 # agentfs_volume is a label (the promoted agentfs.volume), checked below.
 NAMES=$(grep -o 'agentfs_[a-z_]*' "$RULES" | grep -v -x agentfs_volume | sort -u)
@@ -110,5 +207,17 @@ pass "AgentfsNotBuilt"
 
 kill -TERM "$MOUNT"
 wait "$MOUNT" || { cat "$MOUNT_LOG"; fail "the mount did not exit cleanly"; }
+# The home takes pushes again: the host's retry of its release lands, the
+# cache settles and is kept on the node, and the host ends cleanly. Only
+# `agentfs evict`, which the node plugin runs once no PersistentVolume names
+# the volume, removes it.
+rm "$HOME_GIT/hooks/pre-receive"
+wait_for 150 sh -c "! kill -0 $HOLDER 2>/dev/null" || { cat "$HOST_LOG"; fail "the host did not end once its home took the pushes"; }
+wait "$HOLDER" || { cat "$HOST_LOG"; fail "the host did not end cleanly once its home took the pushes"; }
+assert_eq settled "$(jq -r '.phase.kind' "$PHASE")" "the released cache is kept on the node, settled"
+evicted=$("$AGENTFS_BIN" evict --cache "$WORK/node" --volume-id "$HOME_ID" --node node-a) ||
+  fail "agentfs evict did not remove the settled cache: $evicted"
+assert_eq "evicted $HOME_ID" "$evicted" "agentfs evict removes the settled cache"
+[ ! -e "$WORK/node/caches/$HOME_ID" ] || fail "the evicted cache is still on the node"
 on_exit 'kill "$PROM_PID" 2>/dev/null || true'
 pass "the mount drained"

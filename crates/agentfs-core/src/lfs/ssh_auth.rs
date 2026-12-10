@@ -11,7 +11,7 @@
 //! ```
 //!
 //! agentfs runs it over its own SSH transport
-//! ([`agentfs_transport::ssh_transport::run_command`], `ssh` feature), bound to the
+//! ([`crate::remote::ssh::run_command`], `ssh` feature), bound to the
 //! push URL's host and port with the remote's known_hosts, key or agent
 //! and user, the host checked before any key is offered. The path is the
 //! SSH URL's, without a leading `/`, sent unquoted as git-lfs sends it; a
@@ -205,7 +205,7 @@ pub(crate) fn authenticate(
     path: &str,
     direction: Direction,
 ) -> Result<Authentication, LfsError> {
-    use agentfs_transport::remote_auth::{AuthState, RemoteAuth};
+    use crate::remote::auth::{AuthState, RemoteAuth};
     let command = command_for(path, direction)?;
     let auth = RemoteAuth::new(&remote.spec());
     let Some(ssh) = auth.ssh_remote() else {
@@ -217,24 +217,23 @@ pub(crate) fn authenticate(
     let state = AuthState::new();
     let name = &remote.name;
     let shown = agentfs_transport::failure::redact_url(ssh_url);
-    let output =
-        agentfs_transport::ssh_transport::run_command(ssh, &state, ssh_url, &command, MAX_RESPONSE)
-            .map_err(|e| {
-                let kind = if state.host_key_failure().is_some() {
-                    PushFailureKind::UntrustedHost
-                } else if state.auth_failed() {
-                    PushFailureKind::Auth
-                } else {
-                    PushFailureKind::Unreachable
-                };
-                let why = state
-                    .host_key_failure()
-                    .unwrap_or_else(|| e.message().to_owned());
-                LfsError::new(
-                    kind,
-                    format!("running git-lfs-authenticate over {shown} (remote {name}): {why}"),
-                )
-            })?;
+    let output = crate::remote::ssh::run_command(ssh, &state, ssh_url, &command, MAX_RESPONSE)
+        .map_err(|e| {
+            let kind = if state.host_key_failure().is_some() {
+                PushFailureKind::UntrustedHost
+            } else if state.auth_failed() {
+                PushFailureKind::Auth
+            } else {
+                PushFailureKind::Unreachable
+            };
+            let why = state
+                .host_key_failure()
+                .unwrap_or_else(|| e.message().to_owned());
+            LfsError::new(
+                kind,
+                format!("running git-lfs-authenticate over {shown} (remote {name}): {why}"),
+            )
+        })?;
     match output.status {
         Some(0) => {}
         status => {
@@ -385,10 +384,10 @@ mod tests {
 mod over_ssh {
     use std::fs;
 
-    use agentfs_contracts::replication::PushFailureKind;
-    use agentfs_transport::ssh_transport::test_server::{
+    use crate::remote::ssh::test_server::{
         Fixture, LfsAnswer, Mode, PrivateKey, TestServer, ed25519, openssh,
     };
+    use agentfs_contracts::replication::PushFailureKind;
 
     use crate::config::RemoteSettings;
     use crate::lfs::fake::FakeLfs;

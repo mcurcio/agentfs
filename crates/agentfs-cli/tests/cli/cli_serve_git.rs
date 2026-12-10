@@ -476,7 +476,7 @@ fn a_pusher_without_offer_is_refused_whole() {
     assert!(!out.status.success());
     let err = text(&out.stderr);
     assert!(
-        err.contains("ops may not offer patch 0000000001 (the `offer` right is needed)"),
+        err.contains("may not offer patch 0000000001 (the offer right is needed)"),
         "{err}"
     );
     assert_eq!(s.inbox_refs(), "");
@@ -625,7 +625,7 @@ fn a_fetch_shows_the_root_the_row_and_the_inbox() {
     );
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("ops may not offer patch 0000000003"),
+        text(&out.stderr).contains("may not offer patch 0000000003"),
         "{}",
         text(&out.stderr)
     );

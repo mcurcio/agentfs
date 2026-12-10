@@ -14,11 +14,12 @@ use agentfs_contracts::clients::{
     Access, AttachedLookup as _, Binding, ClientError, ClientEvent, ClientId, ClientSet, Clients,
     Consistency, Grant,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey};
+use agentfs_contracts::name::{ClientLabel, ForkKey, RemoteName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, Found, StateArea as _};
+use agentfs_contracts::replication::RetrySchedule;
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError, Trees, TreesEvent};
-use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent};
+use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent, VolumeState};
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::session::Sessions;
 use agentfs_engine::state_area::TreeStateArea;
@@ -39,6 +40,21 @@ type ClientsOf = ClientsService<TreeStore, Sessions, Shared<Forks>, DomainEvents
 /// Clients as Volume asks it: empty until restored after `stage`.
 pub(crate) type ClientsSlot = Shared<Option<ClientsOf>>;
 type VolumeOf = VolumeService<TreeStateArea, ClientsSlot, DomainEvents>;
+
+/// How a [`crate::HomeHost`] stages its cache ([`Domains::stage_area`]):
+/// the home is no mirror, and the host opens the other mirrors' gate.
+pub(crate) struct HomeStage<'a> {
+    /// The volume's home, which the host leads.
+    pub(crate) home: &'a RemoteName,
+    /// The pod it is staged for.
+    pub(crate) pod: &'a PodContext,
+    /// A lay-out's: `VolumeStaged` recorded whatever the row holds
+    /// (`VolumeService::stage_anew`).
+    pub(crate) anew: bool,
+    /// A restart's cache, in the state it was left: resumed as it is, never
+    /// staged again, so it records no `VolumeStaged` of its own.
+    pub(crate) resume: Option<VolumeState>,
+}
 
 /// The volume the state area opened, served. An invariant: `open` keeps
 /// what it recovered, so a state area that opened serves it.
@@ -124,15 +140,43 @@ impl Domains {
         settings: &OperatorSettings,
     ) -> Result<Self, ServiceError> {
         let (minter, cap, at, upkeep, retry) = launcher.into_parts();
+        Self::stage_area(
+            state,
+            TreeStateArea::at(state).with_upkeep(upkeep),
+            (minter, cap, at, retry),
+            settings,
+            None,
+        )
+    }
+
+    /// [`Domains::stage`] on `area`: staged as the launcher, or for `home`'s
+    /// pod when it names one (`stage_anew` for a lay-out, else `stage_for`),
+    /// with no mirror of `home`, which its host leads.
+    pub(crate) fn stage_area(
+        state: &Path,
+        area: TreeStateArea,
+        (minter, cap, at, retry): (Minter, LaunchCap, PodContext, RetrySchedule),
+        settings: &OperatorSettings,
+        home: Option<HomeStage<'_>>,
+    ) -> Result<Self, ServiceError> {
         let events = DomainEvents::default();
         let clients = ClientsSlot::new(None);
-        let mut volume = VolumeService::new(
-            TreeStateArea::at(state).with_upkeep(upkeep),
-            clients.clone(),
-            events.clone(),
-        );
+        let mut volume = VolumeService::new(area, clients.clone(), events.clone());
         let overlay_limit = settings.overlay_limit()?;
-        volume.stage(&at, &cap)?;
+        let resumed = home.as_ref().and_then(|h| h.resume);
+        match home.as_ref().map(|h| (h.pod, h.anew)) {
+            _ if resumed.is_some() => {}
+            Some((pod, true)) => {
+                volume.stage_anew(&at, pod, &cap)?;
+            }
+            Some((pod, false)) => {
+                volume.stage_for(&at, pod, &cap)?;
+            }
+            None => {
+                volume.stage(&at, &cap)?;
+            }
+        }
+        let home = home.map(|h| h.home);
         let identity = match volume.area().inspect()? {
             Found::Volume(identity) => identity,
             Found::Nothing | Found::Other => return Err(VolumeError::NotCreated.into()),
@@ -145,12 +189,15 @@ impl Domains {
             &identity,
             settings.remotes().mirrored,
             retry,
+            home,
         )?;
         let takes = Takes::start(&recording)?;
         let mut domains =
             Self::restored(recording, (minter, cap, at), events, clients, Some(volume))?;
         domains.mirrors = mirrors;
         domains.takes = takes;
+        // A restart's cache whose release was recorded: nothing to drain.
+        domains.released = matches!(resumed, Some(VolumeState::Released(_)));
         Ok(domains)
     }
 
@@ -413,6 +460,18 @@ impl Domains {
         };
         self.dispatch();
         answered
+    }
+
+    /// Every fork not dropped, with its phase: a fork does not move with its
+    /// volume, so none may live when a remote-backed cache's line is
+    /// released.
+    pub(crate) fn live_forks(&self) -> Vec<(TreeId, ForkPhase)> {
+        self.trees
+            .get_mut()
+            .all()
+            .filter(|facts| facts.phase != ForkPhase::Dropped)
+            .map(|facts| (TreeId::from(facts.fork), facts.phase))
+            .collect()
     }
 
     /// Ends every unkeyed fork no client is attached to and drops every

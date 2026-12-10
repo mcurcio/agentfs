@@ -31,7 +31,7 @@ use crate::events::DomainEvents;
 pub struct Launcher {
     minter: Minter,
     cap: LaunchCap,
-    at: PodContext,
+    pub(crate) at: PodContext,
     upkeep: Upkeep,
     retry: RetrySchedule,
 }
@@ -74,8 +74,13 @@ impl Launcher {
         Self { upkeep, ..self }
     }
 
+    /// The schedule a failing remote is retried on.
+    pub(crate) fn retry(&self) -> RetrySchedule {
+        self.retry
+    }
+
     /// The state area at `state`, served with this launcher's upkeep.
-    fn area(&self, state: &Path) -> TreeStateArea {
+    pub(crate) fn area(&self, state: &Path) -> TreeStateArea {
         TreeStateArea::at(state).with_upkeep(self.upkeep.clone())
     }
 

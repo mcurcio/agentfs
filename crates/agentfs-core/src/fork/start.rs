@@ -32,11 +32,12 @@ use crate::config::{ConfigError, RemoteSettings, Remotes, Settings};
 use crate::history::HistoryError;
 use crate::lfs::fetch::Fetcher;
 use crate::non_empty::NonEmpty;
+use crate::remote::auth::{AuthState, RemoteAuth};
+use crate::remote::failure::classify;
 use crate::restore::RestoreError;
 use crate::volume::{self, StateDir, VolumeError};
 use agentfs_contracts::replication::PushFailureKind;
-use agentfs_transport::failure::{classify, scrub_userinfo};
-use agentfs_transport::remote_auth::{AuthState, RemoteAuth};
+use agentfs_transport::failure::scrub_userinfo;
 
 use super::identity::{StartPoint, accepted_ref};
 
@@ -239,7 +240,7 @@ pub(crate) fn fetch_branch(
         let mut options = FetchOptions::new();
         options
             .remote_callbacks(auth.callbacks(&state))
-            .proxy_options(agentfs_transport::proxy::git_options(
+            .proxy_options(crate::remote::proxy::git_options(
                 remote.proxy.as_ref(),
                 url,
             ))

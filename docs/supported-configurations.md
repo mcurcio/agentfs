@@ -86,7 +86,7 @@ sharing-one-volume world.
 | One daemon, two mount points: the main mount and the sandbox overlay | A program linking `agentfs-fuse` with `MountConfig::overlay` ([library/filesystem](library/filesystem.md#the-sandbox-overlay)) | One set of names, one set of open files, one recorder. The overlay shows only recordable files and keeps other new files in a private tmp layer | **not built** on any launcher: tree volumes do not build it and fronts never served it (example 12) |
 | Several pods through the sidecar | | The sidecar is one pod per volume ([deployment.md](deployment.md#11-limitations)) | **not built**; a CSI fork claim gives a second pod a fork |
 | Several nodes, one volume | `ReadWriteMany`, `ReadOnlyMany` | Refused: the claim stays Pending. Pods on other nodes read the history from a remote | **not supported** |
-| A volume moving between nodes | | A CSI volume stays on its node for good; `startFrom` is refused (example 10) | **not built** ([moving.md](runbooks/moving.md)) |
+| A volume moving between nodes | A CSI class with `homeRemote` and a `ReadWriteOncePod` claim; a plain `kubectl drain` or a deleted pod | A remote-backed volume moves with its pod: the old node pushes until its home holds every change, and the attach step holds the new pod until then (example 10). A node-homed volume stays on its node for good; `startFrom` is refused | **built** for remote-backed volumes ([csi.md](csi.md#15-remote-backed-volumes)); **not built** for node-homed ones ([moving.md](runbooks/moving.md)) |
 
 ### 1.3 Remote topology
 
@@ -188,7 +188,8 @@ The CSI driver on tree volumes ([csi.md](csi.md)):
 | Deleting a volume (`onDelete: delete`) | **not built**: the directory is kept | CreateVolume: `onDelete: delete is not built on tree volumes: ...` |
 | Several pods on one claim | **not built** | NodePublish: `several pods on one volume are not built` |
 | A second pod of a fork claim after its writer detached | **not built** | the fork `has had its writer` |
-| Moving a volume (`startFrom`) | **not built** | CreateVolume: `startFrom is not built on tree volumes: ...` |
+| A remote-backed volume moving with its pod (`homeRemote`, `ReadWriteOncePod`, a plain drain) | **built** ([csi.md](csi.md#15-remote-backed-volumes)) | the new pod's `FailedAttachVolume` event until the old node's leaving settles; `volume <pv> left this node: ...` in the old node's plugin log |
+| Moving a node-homed volume (`startFrom`) | **not built** | CreateVolume: `startFrom is not built on tree volumes: ...` |
 | `workloadMounts` | **not built** | CreateVolume: `workloadMounts is not built on tree volumes: ...` |
 | Unlinked forks (`link: unlinked`, `remotes`) | **not built** | CreateVolume: `unlinked forks are not built` |
 | Landing approvals (`landing: approval`) | **not built** | CreateVolume, from Trees: `landing approvals are not built` |
@@ -335,7 +336,8 @@ and a Deployment of one replica with `strategy: Recreate`.
 - **History:** the branch `root` in `<base>/<pv>/state/history.git` on
   the node. Each save carries `Agentfs-Pod`, `Agentfs-Namespace`,
   `Agentfs-Pod-Uid` and `Agentfs-Node` trailers.
-- **Limits:** one node for good; draining it leaves the pod Pending.
+- **Limits:** a node-homed claim stays on one node for good; draining it
+  leaves the pod Pending (a remote-backed class moves it, example 10).
   Multi-node access modes are refused. A RollingUpdate on a
   `ReadWriteOnce` claim stalls on the one-pod refusal. A second pod that
   needs the files gets a fork claim (example 5)
@@ -505,21 +507,42 @@ agentfs --state <state> revert <commit>
 
 ### Example 10: a CSI volume continued on another node
 
-**Not built.** A tree volume stays on the node that created it. A class
-with `startFrom` is refused at CreateVolume (`startFrom is not built on
-tree volumes: a volume starts empty; moving a volume between nodes is not
-built (docs/runbooks/moving.md)`), and the claim stays Pending with a
-`ProvisioningFailed` event.
+**Built for remote-backed volumes; not built for node-homed ones.** A class
+with `homeRemote: <remote>` makes volumes whose history lives on that
+remote of the profile, their home; a claim on it must be
+`ReadWriteOncePod`, and its PV names no node
+([csi.md](csi.md#15-remote-backed-volumes)). A plain `kubectl drain` of the
+pod's node, or a deleted pod, moves it: nothing is cordoned or pinned.
 
 | Dimension | Value |
 |---|---|
 | Integration point | Kubernetes adapter |
-| Sharing | the new claim: one pod, on the new node |
-| Remotes | the profile's; the old volume's refs stay on them, and the new claim's volume pushes beside them under its own name |
+| Sharing | one pod per claim, on whichever node it lands |
+| Remotes | the home holds the volume's history under `refs/agentfs/<volume>/v0/`; the profile's other remotes stay mirrors, sent only what the home's line holds |
 
-- **What an operator can do:** copy the files out through the old
-  volume's mount into a new claim on the other node; the history does
-  not continue, and the old directory stays kept on its node
+- **The workload sees** its files on the new node at the old pod's last
+  change.
+- **History:** the old node's NodeUnpublish answers `Aborted` until its
+  host has pushed every recorded change to the home, with no deadline. The
+  attach step (`attachRequired: true`, the controller Deployment) holds the
+  new pod in `ContainerCreating` with a `FailedAttachVolume` event until
+  then, and the new node lays its cache out from the home. The old node
+  keeps its settled cache until the claim is deleted, so a pod that comes
+  back fetches only the difference. The home may be the chart's git server
+  (`homeRemote: agentfs-server`), each volume in a repository of its own
+  with logins of its own ([helm](helm.md#the-git-server)).
+- **Limits:** a home that does not take the pushes holds the drain. A
+  Ready node is never detached by force, but a move held more than six
+  minutes after the old pod left becomes a forced one if the node turns
+  unready, and the old node's tail then lands only as saves under
+  `fenced/<its pod uid>/` ([divergence](runbooks/divergence.md#a-dead-nodes-tail)).
+  Forks of remote-backed volumes are refused.
+- **A node-homed volume** (no `homeRemote`) stays on the node that created
+  it. A class with `startFrom` is refused at CreateVolume (`startFrom is
+  not built on tree volumes: ...`), and the claim stays Pending with a
+  `ProvisioningFailed` event. An operator can copy the files out through
+  the old volume's mount into a new claim; the history does not continue,
+  and the old directory stays kept on its node
   ([moving.md](runbooks/moving.md)).
 - **A recording-format volume** made by an older driver is never served;
   the same runbook archives its history and moves its files onto a tree

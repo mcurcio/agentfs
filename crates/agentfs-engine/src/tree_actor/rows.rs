@@ -129,7 +129,15 @@ impl RowWrite {
 /// Each chain's current row, as the journal's records leave them: the one
 /// apply the call and the replay share.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::tree_actor) struct SavedRows(BTreeMap<Chain, String>);
+pub(in crate::tree_actor) struct SavedRows(BTreeMap<Chain, String>, BTreeMap<Chain, LastEvent>);
+
+/// A chain's last event: its kind (`VolumeStaged`, ...) and the pod
+/// context it carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tree_actor) struct LastEvent {
+    pub(in crate::tree_actor) kind: String,
+    pub(in crate::tree_actor) at: PodContext,
+}
 
 impl SavedRows {
     /// The rows of one step, in order: each chain's last is its row.
@@ -141,6 +149,13 @@ impl SavedRows {
         for row in rows {
             let chain = refs::chain_of_row(&row.chain).ok_or(super::Error::Format)?;
             self.0.insert(chain, row.row.clone());
+            self.1.insert(
+                chain,
+                LastEvent {
+                    kind: row.kind.clone(),
+                    at: row.at.clone(),
+                },
+            );
         }
         Ok(())
     }
@@ -148,6 +163,17 @@ impl SavedRows {
     /// One chain's row as built: what a start reads from each built chain's tip.
     pub fn insert(&mut self, chain: Chain, row: String) {
         self.0.insert(chain, row);
+    }
+
+    /// One chain's last event as built: what a start reads from the chain's
+    /// tip commit.
+    pub fn insert_event(&mut self, chain: Chain, event: LastEvent) {
+        self.1.insert(chain, event);
+    }
+
+    /// One chain's last event, as the journal's records leave it.
+    pub fn event(&self, chain: Chain) -> Option<&LastEvent> {
+        self.1.get(&chain)
     }
 
     pub fn get(&self, chain: Chain) -> Option<String> {

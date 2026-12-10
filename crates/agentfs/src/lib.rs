@@ -39,6 +39,7 @@
 //! let launcher = Launcher::new(minter, cap, PodContext::default());
 //! let spec = VolumeSpec {
 //!     name: VolumeName::parse("notes")?,
+//!     id: None,
 //!     start: StartPoint::Empty,
 //!     root_owner: None,
 //! };

@@ -47,12 +47,6 @@ pub enum ConnectionError {
         key: String,
         value: String,
     },
-    SshUnsupported {
-        key: String,
-    },
-    HttpsUnsupported {
-        key: String,
-    },
 }
 
 impl ConnectionError {
@@ -67,9 +61,7 @@ impl ConnectionError {
             | Self::SshPassphraseWithoutKey { key, .. }
             | Self::SshCredentials { key }
             | Self::SshPassword { key }
-            | Self::SshUrl { key, .. }
-            | Self::SshUnsupported { key }
-            | Self::HttpsUnsupported { key } => key,
+            | Self::SshUrl { key, .. } => key,
         }
     }
 
@@ -100,32 +92,13 @@ impl ConnectionError {
             Self::SshUrl { value, .. } => format!(
                 "{value:?} is not a valid ssh URL (it needs a host, and a numeric port if any)"
             ),
-            Self::SshUnsupported { .. } => {
-                "ssh remotes need agentfs built with the `ssh` cargo feature".to_owned()
-            }
-            Self::HttpsUnsupported { .. } => {
-                "https remotes need agentfs built with the `https` cargo feature".to_owned()
-            }
         }
     }
 }
 
-/// Whether this build pushes to `https://` remotes (the `https` feature,
-/// which cargo unifies across a build): without it [`check_keyed`] refuses
-/// them.
-pub const HTTPS: bool = cfg!(feature = "https");
-
-/// [`check_keyed`], naming the push URL's key `remote.<name>.url`.
-///
-/// # Errors
-///
-/// As [`check_keyed`].
-pub fn check(spec: &RemoteSpec) -> Result<(), ConnectionError> {
-    check_keyed(spec, &format!("remote.{}.url", spec.name.as_str()))
-}
-
 /// Checks `spec`'s credential files and keys against its push URL's
-/// transport; `url_key` is the key that set the push URL
+/// transport: the rules the `git` program ([`crate::program::check`]) and
+/// the recording engine share. `url_key` is the key that set the push URL
 /// (`remote.<name>.pushurl` or `remote.<name>.url`), which the URL's
 /// messages name.
 ///
@@ -133,7 +106,7 @@ pub fn check(spec: &RemoteSpec) -> Result<(), ConnectionError> {
 ///
 /// [`ConnectionError`]: the first rule `spec` breaks, in the order the
 /// variants are listed for an ssh remote, else `SshOnly`.
-pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionError> {
+pub fn check_rules(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionError> {
     let key = |k: &str| format!("remote.{}.{k}", spec.name.as_str());
     let url = spec.push_url.as_str();
     let files = &spec.files;
@@ -151,11 +124,6 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
             if set {
                 return Err(ConnectionError::SshOnly { key: key(k) });
             }
-        }
-        if transport == Transport::Https && !HTTPS {
-            return Err(ConnectionError::HttpsUnsupported {
-                key: url_key.to_owned(),
-            });
         }
         return Ok(());
     }
@@ -200,9 +168,6 @@ pub fn check_keyed(spec: &RemoteSpec, url_key: &str) -> Result<(), ConnectionErr
         return Err(ConnectionError::SshNeeds {
             key: key("agentfsKnownHosts"),
         });
-    }
-    if !cfg!(feature = "ssh") {
-        return Err(ConnectionError::SshUnsupported { key: url_key });
     }
     Ok(())
 }

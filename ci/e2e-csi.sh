@@ -4,20 +4,29 @@
 # and ci/k8s-csi/apps, and checks, from real pods:
 #
 #   (a) deploy/csi passes server-side validation;
-#   (b) the driver registers on the node with its topology;
+#   (b) the driver registers on the node with its topology (its node's
+#       key and the plugin's);
 #   (c) the RBAC inventory holds (`kubectl auth can-i`: the node plugin's
-#       account is csi-provisioner's, and its token reaches no other
-#       container), the class admission policy refuses a class with reclaim
-#       policy Retain, and the provisioner policy refuses that account
-#       another driver's PV, and this driver's without a token naming the
-#       PV's node (every claim below is provisioned and deleted through it,
-#       with the real token);
+#       account is csi-provisioner's and the node plugin's eviction
+#       watch's, which holds its token and lists and watches PVs;
+#       csi-attacher's is the controller's, and its token never reaches
+#       the controller's agentfs-csi; the node plugin's account reads its
+#       namespace's pods, DaemonSets and ControllerRevisions and deletes
+#       pods there, for the switch at an idle node, and reads or writes no
+#       pod elsewhere), the class admission policy refuses a class with reclaim
+#       policy Retain, the switch policy refuses that account's delete of
+#       a pod not the driver's own, and the provisioner policy refuses that account
+#       another driver's PV, this driver's without a token naming the
+#       PV's node, and, with a token bound to the node plugin's pod, a PV
+#       that claims to be remote-backed without an identity whose home is
+#       a remote and whose id is its handle (every claim below is
+#       provisioned and deleted through it, with the real token);
 #   (d) one restricted writer (uid 10000, primary group 3000, fsGroup 3001)
 #       on a RWO claim, its PV pinned to the node by the driver's topology;
 #       one `agentfs host` runs the volume, and the writer's /data is a view
 #       of it (source agentfs:<volume>) at the kubelet's target;
 #   (e) the writer's files, created through its fsGroup, are in the
-#       volume's history (`<base>/<pv>/state/history.git`, ref root), with
+#       volume's history (`<base>/<id>/state/history.git`, ref root), with
 #       Agentfs-Pod and Agentfs-Namespace trailers naming the pod;
 #   (f) the profile's remote (HTTP with credentials) is mirrored: logged
 #       `(alarms)` at the host's boot, and the runner's git server gets the
@@ -28,8 +37,12 @@
 #   (h) kill -9 of the volume's host: the plugin starts a new one, the
 #       writer's mount comes back live (HostToContainer), and a new write
 #       is recorded;
-#   (i) deleting the node plugin pod: the new one reconciles, the writer's
-#       mount comes back live, and a new write is recorded;
+#   (i) deleting the node plugin pod: the new one reconnects to the
+#       running host (the same pid, no new boot of it, its reconnect line
+#       logged), and a new write is recorded;
+#   (i2) deleting the hosts pod: the old host goes with its keeper, the
+#       plugin exits on the keeper's loss, the new keeper boots a new host,
+#       the writer's mount comes back live, and a new write is recorded;
 #   (j) an inline (ephemeral) volume and a ReadWriteMany claim are refused,
 #       and claims of classes with onDelete: delete and startFrom stay
 #       Pending, each with a ProvisioningFailed event naming the refusal;
@@ -82,6 +95,8 @@ diagnose() {
   step "diagnose"
   kubectl get nodes -o wide
   kubectl get pods -A -o wide
+  kubectl get volumeattachment -o wide
+  kubectl -n agentfs-csi logs deployment/agentfs-csi-controller --all-containers --tail=200
   kubectl get csidriver,csinode,pv -o wide
   ka get pvc,pods -o wide
   ka describe pods
@@ -90,7 +105,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 60
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner node-driver-registrar; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner node-driver-registrar; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=100 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -115,7 +130,7 @@ diagnose) diagnose; exit 0 ;;
 *) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
 esac
 
-: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}"
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
 REMOTE=$GIT_SERVER_REPOS/history.git
 
 set_password() { # user password
@@ -131,10 +146,11 @@ plugin_pod() {
     sed -n 1p
 }
 in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
-plugin_log() { kd logs "$(plugin_pod)" -c agentfs-csi; }
+# The node's agentfs-csi logs: the plugin's and the hosts pod's.
+plugin_log() { agentfs_node_log "$NODE"; }
 
 # git on the volume's history, in the node plugin.
-hgit() { in_plugin git --git-dir "$BASE/$PV/state/history.git" "$@"; }
+hgit() { in_plugin git --git-dir "$BASE/$HANDLE/state/history.git" "$@"; }
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
 
@@ -211,7 +227,7 @@ node_kill() { # pattern
 }
 
 # The volume's host: `agentfs --state <base>/<pv>/state host ...`.
-host_pattern() { echo "*--state $BASE/$PV/state host *"; }
+host_pattern() { echo "*--state $BASE/$HANDLE/state host *"; }
 host_pids() { node_procs "$(host_pattern)" | cut -d' ' -f1; }
 # Waits until exactly one host of the volume runs, other than pid <old>;
 # sets HOST_PID.
@@ -232,7 +248,7 @@ wait_host() { # [old-pid] [seconds]
 # How many times the plugin's log has the host's line for the profile's
 # mirrored remote: once per boot of the host under this plugin.
 not_built_lines() {
-  plugin_log | grep -cF "[host $PV] not built: remote.origin.url (alarms): " || true
+  plugin_log | grep -cF "[host $HANDLE] not built: remote.origin.url (alarms): " || true
 }
 
 # The node's mounts whose source is the volume's view (agentfs:<volume>).
@@ -272,11 +288,17 @@ ports:
   - name: http
     port: 8080
     protocol: TCP
+  - name: https
+    port: 8443
+    protocol: TCP
 endpoints:
   - addresses: ["$GW"]
 EOF
 case "${CSI_INSTALL:-kustomize}" in
-kustomize) kubectl apply -k ci/k8s-csi/driver ;;
+kustomize)
+  runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
+  kubectl apply -k ci/k8s-csi/driver
+  ;;
 chart) helm status agentfs-csi -n "$DNS" >/dev/null || fail "no agentfs-csi release (ci/helm-csi-install.sh)" ;;
 *) fail "CSI_INSTALL is kustomize or chart, not $CSI_INSTALL" ;;
 esac
@@ -288,6 +310,20 @@ done
 kd wait --for=condition=Ready pod -l "$PLUGIN_LABEL" --timeout=300s >/dev/null ||
   fail "the node plugin never became Ready"
 pass "the node plugin is Ready"
+kd rollout status deployment/agentfs-csi-controller --timeout=300s >/dev/null ||
+  fail "the controller (csi-attacher) never became Ready"
+pass "the controller is Ready"
+# Each controller pod's livenessprobe answers from the CSI Probe call on
+# the controller's socket (the API server's proxy reaches the pod's port).
+for pod in $(kd get pod -l app.kubernetes.io/name=agentfs-csi-controller \
+  -o jsonpath='{.items[*].metadata.name}'); do
+  assert_eq ok "$(kubectl get --raw "/api/v1/namespaces/$DNS/pods/$pod:9808/proxy/healthz")" \
+    "controller pod $pod's livenessprobe answers"
+done
+assert_eq 1 "$(kd get pdb agentfs-csi-controller -o jsonpath='{.spec.maxUnavailable}')" \
+  "the controller's disruption budget lets a drain evict one pod at a time"
+assert_eq true "$(kubectl get csidriver "$DRIVER" -o jsonpath='{.spec.attachRequired}')" \
+  "the CSIDriver requires the attach step"
 deadline=$((SECONDS + 120))
 until kubectl get csinode "$NODE_NAME" -o jsonpath='{.spec.drivers[*].name}' | grep -w "$DRIVER" >/dev/null; do
   [ $SECONDS -lt $deadline ] || fail "the CSINode of $NODE_NAME never listed $DRIVER"
@@ -297,30 +333,72 @@ pass "CSINode $NODE_NAME lists $DRIVER"
 assert_eq "$NODE_NAME" "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.drivers[?(@.name==\"$DRIVER\")].nodeID}")" \
   "the node id is the node's name"
 TOPOLOGY=topology.agentfs.mcurcio.github.io/node
-assert_eq "$TOPOLOGY" "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.drivers[?(@.name==\"$DRIVER\")].topologyKeys[0]}")" \
-  "the driver's topology key"
+PLUGIN_TOPOLOGY=topology.agentfs.mcurcio.github.io/plugin
+assert_eq "$TOPOLOGY $PLUGIN_TOPOLOGY" \
+  "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.drivers[?(@.name==\"$DRIVER\")].topologyKeys[*]}" | tr ' ' '\n' | sort | xargs)" \
+  "the driver's topology keys: the node's and the plugin's"
 deadline=$((SECONDS + 60))
 until [ "$(kubectl get node "$NODE_NAME" -o go-template="{{index .metadata.labels \"$TOPOLOGY\"}}")" = "$NODE_NAME" ]; do
   [ $SECONDS -lt $deadline ] || fail "the node never got the label $TOPOLOGY=$NODE_NAME"
   sleep 1
 done
 pass "the node is labelled $TOPOLOGY=$NODE_NAME"
+assert_eq true "$(kubectl get node "$NODE_NAME" -o go-template="{{index .metadata.labels \"$PLUGIN_TOPOLOGY\"}}")" \
+  "the node is labelled $PLUGIN_TOPOLOGY=true, which a remote-backed PV selects"
 
 step "(c) the RBAC inventory"
-for check in "get secrets" "list secrets" "create pods" "get pods" "get volumeattachments.storage.k8s.io" "update leases.coordination.k8s.io"; do
+for check in "get secrets" "list secrets" "create pods" "patch volumeattachments.storage.k8s.io" "update leases.coordination.k8s.io"; do
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-node $check)" "the node plugin's account cannot $check"
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-node $check $APPS)" "the node plugin's account cannot $check in $APPS"
 done
+# The switch at an idle node (Role agentfs-csi-node-switch): the plugin
+# reads its namespace's pods and DaemonSets and deletes pods there, which
+# the switch policy, checked below, narrows to its own node's two pods.
+for check in "get pods" "list pods" "watch pods" "delete pods" \
+  "get daemonsets.apps" "list daemonsets.apps" "watch daemonsets.apps" \
+  "get controllerrevisions.apps" "list controllerrevisions.apps" "watch controllerrevisions.apps"; do
+  # shellcheck disable=SC2086
+  assert_eq yes "$(can_i agentfs-csi-node $check)" "the node plugin's account can $check in $DNS, for the switch"
+done
+for check in "update pods" "patch pods" "update daemonsets.apps" "patch daemonsets.apps" \
+  "create daemonsets.apps" "delete daemonsets.apps"; do
+  # shellcheck disable=SC2086
+  assert_eq no "$(can_i agentfs-csi-node $check)" "the node plugin's account cannot $check"
+done
+for ns in "$APPS" default kube-system; do
+  for check in "get pods" "list pods" "delete pods"; do
+    # shellcheck disable=SC2086
+    assert_eq no "$(can_i agentfs-csi-node $check "$ns")" "the node plugin's account cannot $check in $ns"
+  done
+done
+for check in "get pods" "list pods" "delete pods"; do
+  # shellcheck disable=SC2086
+  assert_eq no "$(kubectl auth can-i $check --all-namespaces --as "system:serviceaccount:$DNS:agentfs-csi-node" 2>/dev/null || true)" \
+    "the node plugin's account cannot $check cluster-wide"
+done
 assert_eq yes "$(can_i agentfs-csi-node create persistentvolumes)" "csi-provisioner (the node plugin's account) creates PVs"
 assert_eq yes "$(can_i agentfs-csi-node list nodes)" "and reads the nodes' topology"
-kd get serviceaccount agentfs-csi-controller >/dev/null 2>&1 &&
-  fail "an agentfs-csi-controller account exists: there is no controller Deployment"
-pass "no controller account"
-in_plugin test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
-  fail "the agentfs-csi container holds an API token"
-pass "the agentfs-csi container holds no API token"
+assert_eq yes "$(can_i agentfs-csi-node list persistentvolumes)" "the eviction watch lists PVs"
+assert_eq yes "$(can_i agentfs-csi-node watch persistentvolumes)" "and watches them"
+assert_eq yes "$(can_i agentfs-csi-node list volumeattachments.storage.k8s.io)" \
+  "and reads VolumeAttachments, to delete no attached volume"
+for check in "get secrets" "create pods" "get pods" "delete persistentvolumes" "create persistentvolumes" "update persistentvolumeclaims"; do
+  # shellcheck disable=SC2086
+  assert_eq no "$(can_i agentfs-csi-attacher $check)" "csi-attacher's account cannot $check"
+done
+assert_eq yes "$(can_i agentfs-csi-attacher patch volumeattachments.storage.k8s.io)" \
+  "csi-attacher's account marks VolumeAttachments"
+assert_eq yes "$(can_i agentfs-csi-attacher update leases.coordination.k8s.io)" \
+  "csi-attacher's account holds its leader lease"
+kd exec deployment/agentfs-csi-controller -c agentfs-csi -- \
+  test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
+  fail "the controller's agentfs-csi container holds an API token"
+pass "the controller's agentfs-csi container holds no API token"
+in_plugin test -s /var/run/secrets/kubernetes.io/serviceaccount/token ||
+  fail "the node plugin's agentfs-csi holds no API token: its eviction watch cannot list PVs"
+pass "the node plugin's agentfs-csi holds its token, for the eviction watch"
 denied=
 deadline=$((SECONDS + 90))
 while [ $SECONDS -lt $deadline ]; do
@@ -379,6 +457,105 @@ assert_contains "$denied" "agentfs-provisioner" "another driver's PV is denied t
 assert_contains "$denied" "PVs of the agentfs driver" "named as another driver's"
 out=$(pv_as_node "$DRIVER") && fail "a PV created with a token naming no node was admitted: $out"
 assert_contains "$out" "pinned to its own node" "this driver's PV needs a token bound to a pod on its node"
+# A remote-backed PV pins no node, so the policy checks that it is one: an
+# identity (agentfs_contracts::identity's one JSON form) whose home is a
+# remote or the git server and whose id is the handle. As the node
+# plugin's account with a token bound to its pod (one that names the
+# node), a server-side dry run.
+PLUGIN_POD=$(plugin_pod)
+NODE_TOKEN=$(kd create token agentfs-csi-node --duration 10m --bound-object-kind Pod \
+  --bound-object-name "$PLUGIN_POD" --bound-object-uid "$(kd get pod "$PLUGIN_POD" -o jsonpath='{.metadata.uid}')")
+NODE_KUBECONFIG=$(mktemp)
+kubectl config view --raw --minify -o go-template='apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: {{(index .clusters 0).cluster.server}}
+    certificate-authority-data: {{index (index .clusters 0).cluster "certificate-authority-data"}}
+users:
+- name: u
+  user: {}
+contexts:
+- name: c
+  context: { cluster: c, user: u }
+current-context: c
+' >"$NODE_KUBECONFIG"
+remote_pv_as_node() { # handle identity [affinity key, which must be "true"] [Secret the PV names]
+  local affinity='' secret=''
+  [ -z "${4:-}" ] || secret="    nodePublishSecretRef: { name: $4, namespace: $DNS }"
+  [ -z "${3:-}" ] || affinity="  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: $3, operator: In, values: [\"true\"] }"
+  kubectl --kubeconfig "$NODE_KUBECONFIG" --token "$NODE_TOKEN" create --dry-run=server -f - 2>&1 <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: agentfs-ci-remote
+spec:
+  capacity: { storage: 1Gi }
+  accessModes: [ReadWriteOncePod]
+  persistentVolumeReclaimPolicy: Delete
+  storageClassName: ""
+$affinity
+  csi:
+    driver: $DRIVER
+    volumeHandle: "$1"
+    volumeAttributes:
+      profile: ci
+      identity: '$2'
+$secret
+EOF
+}
+identity() { # id home-json
+  printf '{"version":1,"volume":{"name":"ci.remote.pv-x","id":"%s"},"home":%s,"serverMirror":null}' "$1" "$2"
+}
+ID=0123abcd-0000-4000-8000-000000000001
+OTHER=0123abcd-0000-4000-8000-000000000002
+ORIGIN='{"kind":"remote","remote":"origin"}'
+out=$(remote_pv_as_node "$ID" "$(identity "$ID" "$ORIGIN")") ||
+  fail "a remote-backed PV was denied to the node plugin's token: $out"
+pass "a remote-backed PV (its identity's id the handle) is admitted with the node plugin's token"
+out=$(remote_pv_as_node "$ID" "$(identity "$ID" "$ORIGIN")" "$PLUGIN_TOPOLOGY") ||
+  fail "a remote-backed PV that selects $PLUGIN_TOPOLOGY was denied: $out"
+pass "a remote-backed PV that selects $PLUGIN_TOPOLOGY is admitted"
+for bad in "$ID|$(identity "$ID" '{"kind":"node"}')|a node-homed identity" \
+  "$ID|$(identity "$OTHER" "$ORIGIN")|an identity of another id" \
+  "pv-x|$(identity pv-x "$ORIGIN")|a handle that is no UUID" \
+  "$ID|$(identity "$ID" "$ORIGIN" | sed 's/"version":1/"version":2/')|an identity of another version"; do
+  IFS='|' read -r handle claim what <<<"$bad"
+  out=$(remote_pv_as_node "$handle" "$claim") &&
+    fail "$what was admitted as a remote-backed PV: $out"
+  assert_contains "$out" "agentfs-provisioner" "$what is denied as a remote-backed PV"
+done
+# Whatever its identity says, a PV the node plugin's account writes names
+# no Secret but its own login, so no kubelet fetches another volume's.
+out=$(remote_pv_as_node "$ID" "$(identity "$ID" "$ORIGIN")" "" agentfs-home-pv-victim) &&
+  fail "a remote-backed PV naming another volume's login Secret was admitted: $out"
+assert_contains "$out" "no Secret on a PV but the PV's own" "a PV naming another volume's login is denied"
+# RBAC lets that account delete any pod of the driver's namespace; the
+# switch policy narrows it to its own node's agentfs-csi-node and
+# agentfs-csi-hosts pods. With the plugin pod's bound token (one that names
+# its node), a delete of the controller's pod, on any node, is refused (a
+# server-side dry run; ci/e2e-csi-upgrade.sh checks another node's hosts pod
+# and the admitted delete of its own).
+CONTROLLER_POD=$(kd get pod -l app.kubernetes.io/name=agentfs-csi-controller -o jsonpath='{.items[0].metadata.name}')
+[ -n "$CONTROLLER_POD" ] || fail "no controller pod"
+denied=
+deadline=$((SECONDS + 90))
+while [ $SECONDS -lt $deadline ]; do
+  if ! out=$(kubectl --kubeconfig "$NODE_KUBECONFIG" --token "$NODE_TOKEN" -n "$DNS" \
+    delete pod "$CONTROLLER_POD" --dry-run=server 2>&1); then
+    denied=$out
+    break
+  fi
+  sleep 3
+done
+[ -n "$denied" ] || fail "the node plugin's token may delete the controller's pod"
+assert_contains "$denied" "agentfs-node-switch" "a delete of a pod not the driver's own two is refused by agentfs-node-switch"
+rm -f "$NODE_KUBECONFIG"
 
 step "(d) one restricted writer on a claim"
 kubectl apply -k ci/k8s-csi/apps
@@ -387,19 +564,25 @@ ka wait --for=condition=Ready pod/writer --timeout=300s >/dev/null ||
 pass "the writer is Ready (admitted under restricted)"
 PV=$(ka get pvc shared -o jsonpath='{.spec.volumeName}')
 [ -n "$PV" ] || fail "the claim is not bound"
+# The volume's id, its CSI handle, names its directory.
+HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
+[ -n "$HANDLE" ] || fail "the PV $PV has no handle"
 WRITER_UID=$(ka get pod writer -o jsonpath='{.metadata.uid}')
 assert_eq "$TOPOLOGY $NODE_NAME" \
   "$(kubectl get pv "$PV" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].key} {.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')" \
   "the PV is pinned to the node that holds its volume"
-created=$(plugin_log | grep -F "created volume $PV on node $NODE_NAME (agentfs volume " || true)
-[ -n "$created" ] || fail "the plugin never logged: created volume $PV on node $NODE_NAME"
+assert_eq "true $NODE_NAME" \
+  "$(kubectl get volumeattachment -o jsonpath="{range .items[?(@.spec.source.persistentVolumeName==\"$PV\")]}{.status.attached} {.spec.nodeName}{end}")" \
+  "the volume is attached to its node (a VolumeAttachment, the attach step)"
+created=$(plugin_log | grep -F "created volume $HANDLE for claim $PV on node $NODE_NAME (agentfs volume " || true)
+[ -n "$created" ] || fail "the plugin never logged: created volume $HANDLE for claim $PV on node $NODE_NAME"
 VOLUME=$(sed -n 's/.*(agentfs volume \([^,]*\), profile ci).*/\1/p' <<<"$created" | sed -n 1p)
 [ -n "$VOLUME" ] || fail "no agentfs volume or profile ci in: $created"
 pass "created volume $PV (agentfs volume $VOLUME, profile ci)"
 echo "volume $PV ($VOLUME), writer $WRITER_UID"
-docker exec "$NODE" test -f "$BASE/$PV/csi.json" || fail "no $BASE/$PV/csi.json on the node"
-docker exec "$NODE" test -d "$BASE/$PV/state/history.git" || fail "no $BASE/$PV/state/history.git on the node"
-pass "the volume is at $BASE/$PV (csi.json, state/history.git)"
+docker exec "$NODE" test -f "$BASE/$HANDLE/csi.json" || fail "no $BASE/$HANDLE/csi.json on the node"
+docker exec "$NODE" test -d "$BASE/$HANDLE/state/history.git" || fail "no $BASE/$HANDLE/state/history.git on the node"
+pass "the volume is at $BASE/$HANDLE (csi.json, state/history.git)"
 wait_host
 assert_contains "$(node_procs "$(host_pattern)")" "host --launcher csi --volume $VOLUME" \
   "the host runs under launcher csi, guarded by the volume's name"
@@ -439,7 +622,7 @@ PREFIX_ROOT=refs/agentfs/$VOLUME/v0/root
 # volume's root commit.
 deadline=$((SECONDS + 120))
 until want=$(hgit rev-parse root) && [ "$(git --git-dir "$REMOTE" rev-parse --verify --quiet "$PREFIX_ROOT" 2>/dev/null)" = "$want" ]; do
-  [ $SECONDS -lt $deadline ] || fail "the runner's git server never held $PREFIX_ROOT at $(hgit rev-parse root): $(git ls-remote "$REMOTE"); $(plugin_log | grep -F "[host $PV] tree Push" || true)"
+  [ $SECONDS -lt $deadline ] || fail "the runner's git server never held $PREFIX_ROOT at $(hgit rev-parse root): $(git ls-remote "$REMOTE"); $(plugin_log | grep -F "[host $HANDLE] tree Push" || true)"
   sleep 1
 done
 pass "the runner's git server holds $PREFIX_ROOT at the volume's root"
@@ -472,18 +655,10 @@ in_pod writer 'printf after > /data/after-host-crash.txt' || fail "the writer co
 wait_history after-host-crash.txt after
 assert_eq 10000 "$(history_uid after-host-crash.txt)" "the write after the crash is recorded as the writer's"
 
-step "(i) restart the node plugin: reconcile"
+step "(i) restart the node plugin: it reconnects to the running host"
 OLD_PLUGIN=$(plugin_pod)
-OLD_HOST=$HOST_PID
-kd logs -f "$OLD_PLUGIN" -c agentfs-csi >"$LOGS/old-plugin.log" 2>&1 &
-FOLLOWER=$!
+LINES=$(not_built_lines)
 kd delete pod "$OLD_PLUGIN" --wait --timeout=120s
-for _ in $(seq 30); do kill -0 "$FOLLOWER" 2>/dev/null || break; sleep 1; done
-kill "$FOLLOWER" 2>/dev/null || true
-if docker exec "$NODE" kill -0 "$OLD_HOST" 2>/dev/null; then
-  fail "the old plugin's host (pid $OLD_HOST) outlived it"
-fi
-pass "the old plugin's host exited with it"
 deadline=$((SECONDS + 300))
 until NEW_PLUGIN=$(plugin_pod) && [ -n "$NEW_PLUGIN" ] && [ "$NEW_PLUGIN" != "$OLD_PLUGIN" ]; do
   [ $SECONDS -lt $deadline ] || fail "the node plugin was not recreated"
@@ -492,12 +667,55 @@ done
 kd wait --for=condition=Ready "pod/$NEW_PLUGIN" --timeout=300s >/dev/null ||
   fail "the new node plugin never became Ready"
 pass "new node plugin $NEW_PLUGIN"
-wait_host "$OLD_HOST" 300
-wait_live 180
+reconnected() {
+  kd logs "$NEW_PLUGIN" -c agentfs-csi 2>/dev/null |
+    grep -F "reconnected to the host of volume $HANDLE (generation "
+}
+wait_for 120 reconnected || fail "the new plugin never logged its reconnect to the host of $HANDLE"
+pass "$(reconnected)"
+assert_eq "$HOST_PID" "$(host_pids)" "the host that served the old plugin serves the new one"
+wait_live 60
 in_pod writer 'printf again > /data/after-plugin-restart.txt' || fail "the writer could not write after the plugin's restart"
 wait_history after-plugin-restart.txt again
-[ "$(not_built_lines)" -ge 1 ] || fail "the new plugin's host never logged its not-built line"
-pass "the new plugin's host logged its not-built line"
+assert_eq "$LINES" "$(not_built_lines)" "the host did not boot again (no new not-built line)"
+
+step "(i2) delete the hosts pod: the plugin exits, a new keeper boots a new host"
+hosts_pod() {
+  kd get pod -l app.kubernetes.io/name=agentfs-csi-hosts -o go-template \
+    --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+    sed -n 1p
+}
+OLD_HOSTS=$(hosts_pod)
+OLD_HOST=$HOST_PID
+kd logs -f "$OLD_HOSTS" -c agentfs-csi-hosts >"$LOGS/old-hosts.log" 2>&1 &
+FOLLOWER=$!
+kd delete pod "$OLD_HOSTS" --wait --timeout=120s
+for _ in $(seq 30); do kill -0 "$FOLLOWER" 2>/dev/null || break; sleep 1; done
+kill "$FOLLOWER" 2>/dev/null || true
+if docker exec "$NODE" kill -0 "$OLD_HOST" 2>/dev/null; then
+  fail "the old keeper's host (pid $OLD_HOST) outlived it"
+fi
+pass "the old keeper's host exited with it"
+gone() {
+  kd logs "$NEW_PLUGIN" -c agentfs-csi --previous 2>/dev/null |
+    grep -F "the host keeper is gone: every host with it; exiting to open the views again"
+}
+wait_for 120 gone || fail "the plugin never logged the keeper's loss and exited"
+pass "the plugin exited on the keeper's loss"
+deadline=$((SECONDS + 300))
+until NEW_HOSTS=$(hosts_pod) && [ -n "$NEW_HOSTS" ] && [ "$NEW_HOSTS" != "$OLD_HOSTS" ]; do
+  [ $SECONDS -lt $deadline ] || fail "the hosts pod was not recreated"
+  sleep 1
+done
+kd wait --for=condition=Ready "pod/$NEW_HOSTS" --timeout=300s >/dev/null ||
+  fail "the new hosts pod never became Ready"
+pass "new hosts pod $NEW_HOSTS"
+wait_host "$OLD_HOST" 300
+wait_live 180
+in_pod writer 'printf anew > /data/after-hosts-restart.txt' || fail "the writer could not write after the hosts pod's restart"
+wait_history after-hosts-restart.txt anew
+[ "$(not_built_lines)" -ge 1 ] || fail "the new keeper's host never logged its not-built line"
+pass "the new keeper's host logged its not-built line"
 
 step "(j) refused: inline volumes, ReadWriteMany, onDelete: delete, startFrom"
 kubectl apply -k ci/k8s-csi/negative
@@ -533,14 +751,14 @@ while kubectl get pv "$PV" >/dev/null 2>&1; do
   sleep 1
 done
 pass "DeleteVolume succeeded: the PV $PV is gone"
-docker exec "$NODE" test -f "$BASE/$PV/csi.retained.json" ||
-  fail "$BASE/$PV/csi.retained.json is missing: the volume was not kept"
-if docker exec "$NODE" test -e "$BASE/$PV/csi.json"; then
-  fail "$BASE/$PV/csi.json is still there: the volume is not marked kept"
+docker exec "$NODE" test -f "$BASE/$HANDLE/csi.retained.json" ||
+  fail "$BASE/$HANDLE/csi.retained.json is missing: the volume was not kept"
+if docker exec "$NODE" test -e "$BASE/$HANDLE/csi.json"; then
+  fail "$BASE/$HANDLE/csi.json is still there: the volume is not marked kept"
 fi
-pass "the volume's directory is kept ($BASE/$PV/csi.retained.json)"
+pass "the volume's directory is kept ($BASE/$HANDLE/csi.retained.json)"
 assert_eq final "$(hgit show "$(file_rev final.txt)")" "the kept history has the final write"
-assert_contains "$(plugin_log)" "kept volume $PV at " "the plugin logged the kept volume"
+assert_contains "$(plugin_log)" "kept volume $HANDLE at " "the plugin logged the kept volume"
 assert_eq "$(hgit rev-parse root)" "$(git --git-dir "$REMOTE" rev-parse "$PREFIX_ROOT")" \
   "the runner's git server's prefix root is the kept history's last root commit"
 

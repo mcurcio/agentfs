@@ -3,7 +3,7 @@
 #   promtool test rules deploy/alerts/agentfs.rules.test.yml
 #
 # Series are as Prometheus stores agentfs's OTLP metrics; `_` is no sample,
-# so `_x5 1x30` is a counter that first appears at its first count. Four
+# so `_x5 1x30` is a counter that first appears at its first count. Eight
 # alerts are checked with their annotations (the templates); the rest
 # through the ALERTS series, labels only.
 rule_files:
@@ -143,6 +143,124 @@ tests:
         eval_time: 250m
         exp_samples: []
 
+  # A remote-backed volume's home: unsettled for over 15 minutes, held 5
+  # minutes, is critical; a home that settles (its age back to 0) resolves
+  # it, and a settled home never raises it.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_home_unsettled_age_seconds{job="agentfs",instance="node-a",agentfs_volume="v",remote="origin"}'
+        values: '0+60x30 0x30'
+      - series: 'agentfs_home_unsettled_age_seconds{job="agentfs",instance="node-a",agentfs_volume="w",remote="origin"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AgentfsHomeUnsettled
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: AgentfsHomeUnsettled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: origin}
+            exp_annotations:
+              summary: "home origin has lacked recorded changes of a remote-backed volume for over 15 minutes (node-a)"
+              description: "The home origin has not held every change the volume recorded for 21m 0s. Those changes are only in the node's cache: the node's death loses them, and a drain of the node waits until the home holds them. The host's log says why (tree HomeUnreachable, HomeWriteUnresolved, HomeRetry, HomeRefused or HomeRefLocked lines)."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
+      - eval_time: 32m
+        alertname: AgentfsHomeUnsettled
+        exp_alerts: []
+
+  # A remote-backed volume's fenced saves: caught at the counter's first
+  # sample (a fenced host that saves its tail and exits), with its annotations;
+  # a host that counts none never raises it.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_home_fenced_saves_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home"}'
+        values: '_x5 1x3'
+      - series: 'agentfs_home_fenced_saves_total{job="agentfs",instance="node-b",agentfs_volume="v",remote="home"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AgentfsHomeFencedSaves
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: AgentfsHomeFencedSaves
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: home}
+            exp_annotations:
+              summary: "a remote-backed volume's changes reached home home only under fenced/ (node-a)"
+              description: "Another host took the volume's line on home home (a forced move: a node's death, or a drain or a reboot whose node was down past six minutes), so changes this host recorded and the line lacks were saved under the volume's fenced/ refs, not on its line. Nothing was overwritten; read them and copy what is wanted through the live pod's mount."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/divergence.md#a-dead-nodes-tail
+      - eval_time: 20m
+        alertname: AgentfsHomeFencedSaves
+        exp_alerts: []
+
+  # A planned stop's wait, by reason, at the counter's first count; a
+  # reason never counted stays quiet. Forks left on a home warn while the
+  # gauge is above zero.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_home_stops_refused_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home",reason="forks_live"}'
+        values: '_x2 1 _x2 2'
+      - series: 'agentfs_home_stops_refused_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home",reason="home_unreachable"}'
+        values: '0x10'
+      - series: 'agentfs_home_forks_left{job="agentfs",instance="node-b",agentfs_volume="v",remote="home"}'
+        values: '0x2 1x5 0x3'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AgentfsHomeStopRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, job: agentfs, instance: node-a, agentfs_volume: v, remote: home, reason: forks_live}
+            exp_annotations:
+              summary: "a remote-backed volume's planned stop waits (forks_live) (node-a)"
+              description: "A planned stop of a volume homed on home could not release its line yet, and its cache is kept (forks_live: forks_live is a fork not dropped, home_unreachable a home that cannot be reached, refused a home that refused the write). The pod's move waits; the host tries again."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#homes
+      - eval_time: 1m
+        alertname: AgentfsHomeForksLeft
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: AgentfsHomeForksLeft
+        exp_alerts:
+          - exp_labels: {severity: warning, job: agentfs, instance: node-b, agentfs_volume: v, remote: home}
+            exp_annotations:
+              summary: "forks of a remote-backed volume were left on home home (node-b)"
+              description: "The cache's lay-out left 1 fork(s) whose rows on the home were not dropped (a pod moved off without its stop): their changes not landed in the root are not in the volume."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling
+      - eval_time: 9m
+        alertname: AgentfsHomeForksLeft
+        exp_alerts: []
+
+  # A stale ref lock on a home: critical from the counter's first sample (a
+  # host whose first write met it), and again on each later refusal; a home
+  # without a lock never raises it, on any remote.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_home_ref_locked_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home"}'
+        values: '_x3 1x3 2x20'
+      - series: 'agentfs_home_ref_locked_total{job="agentfs",instance="node-a",agentfs_volume="w",remote="other"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AgentfsHomeRefLocked
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: AgentfsHomeRefLocked
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: home}
+            exp_annotations:
+              summary: "a stale ref lock on home home refuses a remote-backed volume's writes (node-a)"
+              description: "A push to home home that was killed left a ref lock (a *.lock file in the home's repository), and git refuses every write to that ref until it is removed. The volume's recorded changes stay only in the node's cache, and its planned stops wait. The host's log has tree HomeRefLocked lines naming the lock."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home
+      - eval_time: 12m
+        alertname: AgentfsHomeRefLocked
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: home}
+            exp_annotations:
+              summary: "a stale ref lock on home home refuses a remote-backed volume's writes (node-a)"
+              description: "A push to home home that was killed left a ref lock (a *.lock file in the home's repository), and git refuses every write to that ref until it is removed. The volume's recorded changes stay only in the node's cache, and its planned stops wait. The host's log has tree HomeRefLocked lines naming the lock."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home
+      - eval_time: 25m
+        alertname: AgentfsHomeRefLocked
+        exp_alerts: []
+
   # The push backlog: an hour old warns, six hours is critical; the age is 0
   # when nothing is unpushed.
   - interval: 1m
@@ -269,4 +387,32 @@ tests:
               runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing
       - eval_time: 12m
         alertname: AgentfsTakeFailing
+        exp_alerts: []
+
+  # The git server's disk fires after 10 minutes below a tenth free, only
+  # on the server's own claim: another claim as full never fires.
+  - interval: 1m
+    input_series:
+      - series: 'kubelet_volume_stats_available_bytes{namespace="agentfs",persistentvolumeclaim="repos-agentfs-git-server-0"}'
+        values: '5x15 50x5'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="agentfs",persistentvolumeclaim="repos-agentfs-git-server-0"}'
+        values: '100x20'
+      - series: 'kubelet_volume_stats_available_bytes{namespace="apps",persistentvolumeclaim="data"}'
+        values: '5x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="apps",persistentvolumeclaim="data"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AgentfsGitServerDiskLow
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: AgentfsGitServerDiskLow
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: agentfs, persistentvolumeclaim: repos-agentfs-git-server-0}
+            exp_annotations:
+              summary: "the chart's git server has 5% of its disk free (agentfs/repos-agentfs-git-server-0)"
+              description: "The claim repos-agentfs-git-server-0 of the chart's git server, which holds every repository homed or mirrored there, has less than a tenth of its space free. A full disk refuses pushes: volumes keep recording and retry, but nothing reaches the server. The claim's size is fixed at install; see docs/runbooks/home-server.md."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/home-server.md
+      - eval_time: 18m
+        alertname: AgentfsGitServerDiskLow
         exp_alerts: []

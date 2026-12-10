@@ -1,23 +1,32 @@
 //! `agentfs host` (docs/library/filesystem.md, "The view host command"): one
-//! tree volume's view host, run by a parent that opens and closes views on
-//! it and creates and ends keyed forks, over the host's standard input (a
-//! Unix socket only the parent holds the other end of), one JSON object per
-//! line ([`agentfs_contracts::host`]). It boots as `mount` does, then writes
-//! [`Hello`] and answers each request by its id: at once, unless a `close`
-//! whose view has not ended holds a resource the request names, or an
-//! earlier waiting request names one of them (per resource, in arrival
-//! order; a `reconcile` also waits for every open before it). A `close` is
-//! answered once its view has ended and its client is detached; then the
-//! waiting requests are looked at again, in order. The parent closing its end
-//! (EOF), SIGTERM or SIGINT stops it: with no view open it drains; with a
-//! view open it exits at once, each view's mount left stale and its client
-//! attached, as a crash leaves them, so the next host rebinds and stacks
-//! over them (the views belong to pods the parent does not own). The last
-//! view ending does not stop it. Prior art: the LSP and MCP stdio
-//! transports, Erlang ports.
+//! tree volume's view host, run by a starter that hands it a listening Unix
+//! stream socket as its standard input (socket activation), over which a
+//! parent opens and closes views on it and creates and ends keyed forks, one
+//! JSON object per line ([`agentfs_contracts::host`]). It boots as `mount`
+//! does, then accepts one connection at a time, writes [`Hello`] on each
+//! (the views it serves now), and answers each request by its id: at once,
+//! unless a `close` whose view has not ended holds a resource the request
+//! names, or an earlier waiting request names one of them (per resource, in
+//! arrival order; a `reconcile` also waits for every open before it). A
+//! `close` is answered once its view has ended and its client is detached;
+//! then the waiting requests are looked at again, in order. A reply goes
+//! only to the connection that asked: the end of a connection (EOF, a read
+//! error, a failed write) leaves the host serving, and the requests of that
+//! connection still waiting or closing are carried out, their replies
+//! dropped. `stop`, SIGTERM or SIGINT stops it: with no view open it drains;
+//! with a view open it exits at once, each view's mount left stale and its
+//! client attached, as a crash leaves them, so the next host rebinds and
+//! stacks over them (the views belong to pods the parent does not own). The
+//! last view ending does not stop it. A remote-backed volume's host
+//! (`--home`) serves its node's cache through [`super::home`]: it answers the
+//! plugin's `publish` and `unpublish` with the cache's phase, holds the view
+//! requests until its views are served and refuses them once they cannot be;
+//! a node-homed host refuses `publish` and `unpublish`. Prior art: systemd's
+//! socket activation, the LSP and MCP transports, Erlang ports.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::Shutdown;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -28,13 +37,15 @@ use agentfs_contracts::TreeId;
 use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::{Access, ClientError, ClientSet};
 use agentfs_contracts::host::{
-    Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, Resources, TreeRef,
-    ViewRequest,
+    Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, Resources, ServedView,
+    TreeRef, ViewRequest,
 };
-use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId};
+use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
+use agentfs_contracts::volume::VolumeId;
 use agentfs_engine::telemetry;
+use agentfs_os::listening_socket::Listener;
 use anyhow::{Context as _, Result};
 
 use super::serving::{self, Driver, OpenError, Serving, Trigger};
@@ -42,14 +53,16 @@ use super::{context, found, guard, settings};
 use crate::otel::Identity;
 use crate::pod_args::PodArgs;
 
-/// Exit status of a host not run by a launcher, or told a malformed line.
+/// Exit status of a host given no listening control socket, or the
+/// launcher name reserved for integrators.
 const EXIT_USAGE: u8 = 2;
 
 /// Exit status of a host stopped with views open: they are left stale for
 /// the next host, and the volume is not released. The host has ended its
 /// git children first ([`Serving::abandon`]), so the volume's lease is free
-/// once it has exited.
-const EXIT_LEFT_OPEN: u8 = 3;
+/// once it has exited. A remote-backed host stopped with a cache on its
+/// node exits so too: its record and line are left for the next host.
+pub(super) const EXIT_LEFT_OPEN: u8 = 3;
 
 /// What `host --launcher integrator` says: that launcher is agentfs's own.
 const RESERVED: &str = "--launcher integrator is reserved: it is the launcher of agentfs's own \
@@ -72,36 +85,141 @@ pub struct HostArgs {
     /// views open (exit 3) makes no last push.
     #[arg(long, default_value = "5s", value_parser = agentfs_contracts::units::duration_arg)]
     pub push_grace: std::time::Duration,
+    /// A remote-backed volume: the remote of its settings (`--include`)
+    /// that is its home. The host then serves the volume's cache under
+    /// `--cache`, laid out from the home on the plugin's `publish` and
+    /// removed on its `unpublish` once the home holds every recorded
+    /// change; `--state` is not read.
+    #[arg(long, value_name = "REMOTE", requires_all = ["volume_id", "cache"])]
+    pub home: Option<String>,
+    /// With `--home`: the volume's id, as its claim carries it.
+    #[arg(long, value_name = "UUID", requires = "home")]
+    pub volume_id: Option<String>,
+    /// With `--home`: the plugin's node state directory (an absolute
+    /// path), whose `caches/<id>/` is the volume's cache and `locks/<id>`
+    /// its lock (exit 75 while another host holds it).
+    #[arg(long, value_name = "ROOT", requires = "home")]
+    pub cache: Option<PathBuf>,
+    /// With `--home`: an operator settings file a laid-out cache includes
+    /// (an absolute path); repeatable, as `init --include`.
+    #[arg(long = "include", value_name = "FILE", requires = "home")]
+    pub includes: Vec<PathBuf>,
+    /// With `--home`: the operator's `info/exclude` a laid-out cache
+    /// installs (as the CSI driver's profile gives it).
+    #[arg(long, value_name = "FILE", requires = "home")]
+    pub exclude: Option<PathBuf>,
+    /// With `--home`: the operator's `info/attributes` a laid-out cache
+    /// installs before it reads each file's form.
+    #[arg(long, value_name = "FILE", requires = "home")]
+    pub attributes: Option<PathBuf>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
 
-/// The host's own triggers: each line its parent wrote.
-enum Line {
-    Request(Envelope<Request>),
-    Malformed(String),
+/// The host's own triggers: each connection to its control socket, and
+/// each line read on it.
+pub(super) enum Line {
+    /// A connection accepted: the hello goes on it, and it is the one
+    /// replies go to until it ends.
+    Connected { conn: u64, stream: UnixStream },
+    Request {
+        conn: u64,
+        request: Envelope<Request>,
+    },
+    /// The last line read on its connection: the host ends that
+    /// connection and goes on serving.
+    Malformed { conn: u64, error: String },
+    /// The connection ended (EOF, a read error, or the host ended it after
+    /// a failed write): the host goes on serving.
+    Disconnected { conn: u64 },
 }
 
-/// The control channel: the standard input, when it is a Unix stream
-/// socket, through an owned clone of it.
-fn control_channel() -> Option<UnixStream> {
+/// The standard input, when it is a listening Unix stream socket: taken off
+/// fd 0 by a close-on-exec copy, so no child of the host inherits it.
+pub(super) fn control_listener() -> Option<Listener> {
     let stdin = std::io::stdin();
-    let socket_type = rustix::net::sockopt::socket_type(stdin.as_fd()).ok()?;
-    if socket_type != rustix::net::SocketType::STREAM {
-        return None;
-    }
-    let stream = UnixStream::from(stdin.as_fd().try_clone_to_owned().ok()?);
-    // A stream socket of another family has no Unix address.
-    stream.local_addr().ok()?;
-    Some(stream)
+    let fd = stdin.as_fd().try_clone_to_owned().ok()?;
+    Listener::from_inherited(fd).ok()
 }
 
-/// `agentfs host`: the control channel checked before the state area is
+/// One thread: accepts a connection, sends `Connected`, its lines, then
+/// `Disconnected` at its end, and only then accepts the next. A malformed
+/// line is the last one read on its connection, which ends; the host goes
+/// on serving. A failed accept stops the host.
+///
+/// # Errors
+///
+/// The thread not started.
+pub(super) fn serve_connections(
+    listener: Listener,
+    sender: mpsc::Sender<Trigger<Line>>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("host-control".into())
+        .spawn(move || {
+            let mut conn: u64 = 0;
+            loop {
+                let stream = match listener.accept() {
+                    Ok(Some(stream)) => stream,
+                    Ok(None) => return,
+                    Err(e) => {
+                        eprintln!("error: accepting a control connection: {e}");
+                        let _ = sender.send(Trigger::Stop);
+                        return;
+                    }
+                };
+                conn += 1;
+                let reader = match stream.try_clone() {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        eprintln!("error: a control connection: {e}");
+                        continue;
+                    }
+                };
+                // The receiver goes only once the loop has ended.
+                if sender
+                    .send(Trigger::Own(Line::Connected { conn, stream }))
+                    .is_err()
+                {
+                    return;
+                }
+                for line in BufReader::new(reader).lines() {
+                    let Ok(line) = line else { break };
+                    let (trigger, last) = match serde_json::from_str::<Envelope<Request>>(&line) {
+                        Ok(request) => (Line::Request { conn, request }, false),
+                        Err(e) => (
+                            Line::Malformed {
+                                conn,
+                                error: e.to_string(),
+                            },
+                            true,
+                        ),
+                    };
+                    if sender.send(Trigger::Own(trigger)).is_err() {
+                        return;
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                if sender
+                    .send(Trigger::Own(Line::Disconnected { conn }))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .context("starting the control thread")?;
+    Ok(())
+}
+
+/// `agentfs host`: the control socket checked before the state area is
 /// touched; then the volume checked, its operator settings logged, the
-/// volume staged and its domains restored as `--launcher`, the view host
-/// started and [`Hello`] written; then each request answered until a stop.
-/// Exits 0 once the volume is released, 1 for a refusal at boot or a
-/// stopped actor, 2 without a control channel or after a malformed line,
+/// volume staged and its domains restored as `--launcher`, and the view
+/// host started; then each connection served, [`Hello`] first, until a
+/// stop. Exits 0 once the volume is released, 1 for a refusal at boot or a
+/// stopped actor, 2 without a listening control socket,
 /// 3 when stopped with views open (left stale), 75 while another process
 /// holds the volume. At each status it makes itself (0, 1, 2, 3) the host
 /// leaves no process holding the volume's lease, so the lease is free when
@@ -115,15 +233,18 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
         eprintln!("error: {RESERVED}");
         return Ok(ExitCode::from(EXIT_USAGE));
     }
-    let Some(control) = control_channel() else {
+    let Some(control) = control_listener() else {
         eprintln!(
-            "error: agentfs host is run by a launcher that controls it over its standard input, \
-             a Unix socket"
+            "error: agentfs host is run by a starter that hands it a listening Unix stream \
+             socket as its standard input, its control socket"
         );
         return Ok(ExitCode::from(EXIT_USAGE));
     };
     let at = context(&args.pod)?;
     let launcher = LauncherId::parse(&args.launcher).context("reading --launcher")?;
+    if args.home.is_some() {
+        return super::home::host(&args, control, launcher, at, minter);
+    }
     let volume = match found(state)? {
         Ok(volume) => volume,
         Err(code) => return Ok(code),
@@ -141,22 +262,10 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     };
     let _gauges = super::observe_volume(otel.meter(), &staged.domains, staged.patches)?;
     let (mut serving, sender) = Serving::start(staged, state, None)?;
-    let mut driver = HostDriver {
-        control: control.try_clone().context("cloning the control channel")?,
-        open: BTreeMap::new(),
-        closing: BTreeMap::new(),
-        waiting: VecDeque::new(),
-        stopping: false,
-        malformed: false,
-    };
-    let hello = Hello {
-        v: HOST_PROTOCOL,
-        volume: volume.name.clone(),
-        id: volume.id,
-    };
-    driver.write_line(&mut serving, &hello);
-    read_requests(control, sender)?;
-    serving.run(&mut driver);
+    let _files = super::observe_open_files(otel.meter(), serving.open_files());
+    let mut driver = HostDriver::new(false, volume.name.clone(), volume.id);
+    serve_connections(control, sender)?;
+    serving.run(&mut driver)?;
     if serving.left() {
         let open = serving.abandon();
         eprintln!(
@@ -164,44 +273,12 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
              client attached, for the next host to rebind and stack over"
         );
         drop(otel);
-        return Ok(ExitCode::from(if driver.malformed {
-            EXIT_USAGE
-        } else {
-            EXIT_LEFT_OPEN
-        }));
+        return Ok(ExitCode::from(EXIT_LEFT_OPEN));
     }
     let finished = serving.finish(args.push_grace);
     drop(otel);
     finished?;
-    Ok(if driver.malformed {
-        ExitCode::from(EXIT_USAGE)
-    } else {
-        ExitCode::SUCCESS
-    })
-}
-
-/// Reads the parent's lines on a thread of its own, each a trigger of the
-/// loop. EOF or a failed read is a stop; a malformed line is the last one
-/// read.
-fn read_requests(control: UnixStream, sender: mpsc::Sender<Trigger<Line>>) -> Result<()> {
-    std::thread::Builder::new()
-        .name("host-requests".into())
-        .spawn(move || {
-            for line in BufReader::new(control).lines() {
-                let Ok(line) = line else { break };
-                let (trigger, last) = match serde_json::from_str::<Envelope<Request>>(&line) {
-                    Ok(request) => (Line::Request(request), false),
-                    Err(e) => (Line::Malformed(e.to_string()), true),
-                };
-                // The receiver goes only once the loop has ended.
-                if sender.send(Trigger::Own(trigger)).is_err() || last {
-                    return;
-                }
-            }
-            let _ = sender.send(Trigger::Stop);
-        })
-        .context("starting the request thread")?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// A view the parent opened, by where it is mounted.
@@ -217,30 +294,49 @@ struct OpenView {
 
 /// A `close` whose view has not ended.
 struct Closing {
-    id: u64,
+    /// Each close of it asked, by connection and id: a close repeated on a
+    /// later connection is answered there too.
+    replies: Vec<(u64, u64)>,
     holds: Resources,
 }
 
-/// The host's part of the shared loop: each request answered by its id.
-/// The ids in flight are those of `closing` and `waiting`: every other
-/// request is answered within the trigger that brought it.
-struct HostDriver {
-    control: UnixStream,
+/// The host's part of the shared loop: each request answered by its id, on
+/// the connection that asked. The ids in flight are those of `closing` and
+/// `waiting`: every other request is answered within the trigger that
+/// brought it.
+pub(super) struct HostDriver {
+    /// A remote-backed volume's host: `publish` and `unpublish` are its,
+    /// and every stop leaves.
+    home: bool,
+    /// What each hello names.
+    volume: VolumeName,
+    id: VolumeId,
+    /// The connection served now, by number: the one replies go to.
+    current: Option<(u64, UnixStream)>,
     open: BTreeMap<PathBuf, OpenView>,
-    /// Each close whose view has not ended: its request id and what the
-    /// view holds.
+    /// Each close whose view has not ended: who asked and what the view
+    /// holds.
     closing: BTreeMap<ViewId, Closing>,
-    /// Requests waiting on a closing view's resources, in arrival order.
-    waiting: VecDeque<Envelope<Request>>,
+    /// Requests waiting on a closing view's resources, in arrival order,
+    /// each with its connection.
+    waiting: VecDeque<(u64, Envelope<Request>)>,
     stopping: bool,
-    malformed: bool,
 }
 
 /// Whether a stop leaves the views mounted rather than draining: some view
 /// is open and the actor still records (a stopped actor's views are closed,
 /// as nothing more can be recorded through them).
-fn leaves(serving: &Serving<Line>) -> bool {
-    !serving.views.is_empty() && !serving.domains.stopped()
+fn leaves(home: bool, serving: &mut Serving<Line>) -> bool {
+    home || (!serving.views.is_empty() && !serving.stopped())
+}
+
+/// Whether `request` is one of the views' (`open`, `close`, `reconcile`,
+/// `fork_*`), which a remote-backed host answers only while it serves.
+fn of_views(request: &Request) -> bool {
+    !matches!(
+        request,
+        Request::Publish { .. } | Request::Unpublish | Request::Stop
+    )
 }
 
 fn refused(kind: RefusalKind, message: impl ToString) -> Reply {
@@ -253,7 +349,7 @@ fn refused(kind: RefusalKind, message: impl ToString) -> Reply {
 impl Driver<Line> for HostDriver {
     fn stopping(&mut self, serving: &mut Serving<Line>) {
         self.stopping = true;
-        if leaves(serving) {
+        if leaves(self.home, serving) {
             serving.leave();
         }
     }
@@ -261,41 +357,116 @@ impl Driver<Line> for HostDriver {
     fn view_ended(&mut self, serving: &mut Serving<Line>, view: ViewId) {
         self.open.retain(|_, open| open.view != view);
         if let Some(closing) = self.closing.remove(&view) {
-            self.write(serving, closing.id, Reply::Closed);
+            for (conn, id) in closing.replies {
+                self.write(serving, conn, id, Reply::Closed);
+            }
             // Each waiting request again, in arrival order: answered now
             // unless it still waits.
-            for request in std::mem::take(&mut self.waiting) {
-                self.arrive(serving, request);
+            for (conn, request) in std::mem::take(&mut self.waiting) {
+                self.arrive(serving, conn, request);
             }
         }
     }
 
     fn own(&mut self, serving: &mut Serving<Line>, trigger: Line) {
         match trigger {
-            Line::Request(request) if self.in_flight(request.id) => {
-                eprintln!(
-                    "error: host request: id {} is already in flight",
-                    request.id
-                );
-                self.malformed = true;
-                self.stop(serving);
+            Line::Connected { conn, stream } => {
+                self.current = Some((conn, stream));
+                let hello = Hello {
+                    v: HOST_PROTOCOL,
+                    volume: self.volume.clone(),
+                    id: self.id,
+                    views: self.served(),
+                };
+                self.write_line(conn, &hello);
             }
-            Line::Request(request) => self.arrive(serving, request),
-            Line::Malformed(e) => {
-                eprintln!("error: host request: {e}");
-                self.malformed = true;
-                self.stop(serving);
+            Line::Request { conn, .. } if !self.serves(conn) => {}
+            Line::Request { conn, request } if self.in_flight(conn, request.id) => {
+                self.end(conn, &format!("id {} is already in flight", request.id));
+            }
+            Line::Request { conn, request } => self.arrive(serving, conn, request),
+            Line::Malformed { conn, error } => self.end(conn, &error),
+            Line::Disconnected { conn } => {
+                if self.current.as_ref().is_some_and(|(c, _)| *c == conn) {
+                    self.current = None;
+                }
+            }
+        }
+    }
+
+    /// A remote-backed host's views began, or can no longer be, served:
+    /// the held requests again, in arrival order.
+    fn serving_changed(&mut self, serving: &mut Serving<Line>) {
+        if !self.waiting.is_empty() && (serving.serves() || serving.cannot_serve()) {
+            for (conn, request) in std::mem::take(&mut self.waiting) {
+                self.arrive(serving, conn, request);
             }
         }
     }
 }
 
 impl HostDriver {
-    /// Whether a request with `id` is unanswered: its view closing, or it
-    /// waiting.
-    fn in_flight(&self, id: u64) -> bool {
-        self.closing.values().any(|closing| closing.id == id)
-            || self.waiting.iter().any(|request| request.id == id)
+    /// The driver of the host of `volume` (`id`); `home`: a remote-backed
+    /// volume's. Writes the hello on each `Connected`; replies only to the
+    /// connection that asked; a failed write ends that connection only.
+    pub(super) fn new(home: bool, volume: VolumeName, id: VolumeId) -> Self {
+        Self {
+            home,
+            volume,
+            id,
+            current: None,
+            open: BTreeMap::new(),
+            closing: BTreeMap::new(),
+            waiting: VecDeque::new(),
+            stopping: false,
+        }
+    }
+
+    /// The views served now, as the hello lists them.
+    fn served(&self) -> Vec<ServedView> {
+        self.open
+            .iter()
+            .map(|(at, open)| ServedView {
+                at: at.clone(),
+                tree: open.tree,
+                label: open.label.clone(),
+                read_only: open.access == Access::ReadOnly,
+            })
+            .collect()
+    }
+
+    /// Whether `conn` is the connection served now: a request read on a
+    /// connection the host has ended is not answered.
+    fn serves(&self, conn: u64) -> bool {
+        self.current.as_ref().is_some_and(|(c, _)| *c == conn)
+    }
+
+    /// Ends connection `conn` after a line the protocol refuses (`why`): a
+    /// malformed line, or an id already in flight. The host goes on serving
+    /// its views, and the next connection gets its hello; a request of
+    /// `conn` already in flight is still carried out, its reply dropped.
+    fn end(&mut self, conn: u64, why: &str) {
+        eprintln!(
+            "error: host request on connection {conn}: {why}; the connection is ended, the host \
+             serves on"
+        );
+        if self.serves(conn)
+            && let Some((_, stream)) = self.current.take()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Whether a request of connection `conn` with `id` is unanswered: its
+    /// view closing, or it waiting.
+    fn in_flight(&self, conn: u64, id: u64) -> bool {
+        self.closing
+            .values()
+            .any(|closing| closing.replies.contains(&(conn, id)))
+            || self
+                .waiting
+                .iter()
+                .any(|(c, request)| *c == conn && request.id == id)
     }
 
     /// Whether `request` waits: a closing view holds a resource it names,
@@ -303,50 +474,63 @@ impl HostDriver {
     /// arrival order). A `reconcile` names nothing, but also waits for the
     /// opens before it: it ends the clients no live view uses, and a
     /// waiting open is about to bind one.
-    fn waits(&self, request: &Request) -> bool {
+    /// A remote-backed host's view request waits too until its views are
+    /// served, or can no longer be.
+    fn waits(&self, serving: &Serving<Line>, request: &Request) -> bool {
+        if of_views(request) && !serving.serves() && !serving.cannot_serve() {
+            return true;
+        }
         let names = request.names();
         self.closing
             .values()
             .any(|closing| names.overlaps(&closing.holds))
-            || self.waiting.iter().any(|earlier| {
+            || self.waiting.iter().any(|(_, earlier)| {
                 names.overlaps(&earlier.body.names())
                     || (matches!(request, Request::Reconcile)
                         && matches!(earlier.body, Request::Open(_)))
             })
     }
 
-    /// A request that has arrived, or is looked at again: queued while it
-    /// waits, else answered.
-    fn arrive(&mut self, serving: &mut Serving<Line>, request: Envelope<Request>) {
-        if self.waits(&request.body) {
-            self.waiting.push_back(request);
+    /// A request of connection `conn` that has arrived, or is looked at
+    /// again: queued while it waits, else answered.
+    fn arrive(&mut self, serving: &mut Serving<Line>, conn: u64, request: Envelope<Request>) {
+        if self.waits(serving, &request.body) {
+            self.waiting.push_back((conn, request));
         } else {
-            self.handle(serving, request);
+            self.handle(serving, conn, request);
         }
     }
 
-    /// Writes one reply to the parent, with its request's id.
-    fn write(&mut self, serving: &mut Serving<Line>, id: u64, body: Reply) {
-        self.write_line(serving, &Envelope { id, body });
+    /// Writes one reply, with its request's id, to the connection that
+    /// asked; a connection that has ended gets none.
+    fn write(&mut self, _serving: &mut Serving<Line>, conn: u64, id: u64, body: Reply) {
+        self.write_line(conn, &Envelope { id, body });
     }
 
-    /// Writes one line to the parent. A failed write (the parent gone) is a
-    /// stop.
-    fn write_line(&mut self, serving: &mut Serving<Line>, value: &impl serde::Serialize) {
+    /// Writes one line to connection `conn`, if it is the one served now. A
+    /// failed write ends that connection only: the reader then sees its end.
+    fn write_line(&mut self, conn: u64, value: &impl serde::Serialize) {
+        let Some((current, stream)) = self.current.as_mut() else {
+            return;
+        };
+        if *current != conn {
+            return;
+        }
         let written = serde_json::to_string(value)
             .map_err(std::io::Error::from)
-            .and_then(|line| writeln!(self.control, "{line}"));
+            .and_then(|line| writeln!(stream, "{line}"));
         if let Err(e) = written {
-            eprintln!("error: host reply: {e}");
-            self.stop(serving);
+            eprintln!("error: host reply: {e}; the connection is ended, the host serves on");
+            let _ = stream.shutdown(Shutdown::Both);
+            self.current = None;
         }
     }
 
-    /// A stop of the host's own (EOF is the reader's [`Trigger::Stop`]).
+    /// A stop of the host's own: the `stop` request.
     fn stop(&mut self, serving: &mut Serving<Line>) {
         if !self.stopping {
             self.stopping = true;
-            if leaves(serving) {
+            if leaves(self.home, serving) {
                 serving.leave();
             } else {
                 serving.stop();
@@ -354,15 +538,29 @@ impl HostDriver {
         }
     }
 
-    /// Answers `request`; a `close` of an open view answers once it ends.
-    fn handle(&mut self, serving: &mut Serving<Line>, request: Envelope<Request>) {
+    /// Answers `request` on connection `conn`; a `close` of an open view
+    /// answers once it ends; a `stop` answers `stopping`, then stops.
+    fn handle(&mut self, serving: &mut Serving<Line>, conn: u64, request: Envelope<Request>) {
         let Envelope { id, body: request } = request;
+        if matches!(request, Request::Stop) {
+            self.write(serving, conn, id, Reply::Stopping);
+            self.stop(serving);
+            return;
+        }
+        if !of_views(&request) {
+            return self.phase(serving, conn, id, request);
+        }
         let reply = if self.stopping {
             Some(refused(
                 RefusalKind::Draining,
                 "the volume is draining: no more requests",
             ))
-        } else if serving.domains.stopped() {
+        } else if serving.cannot_serve() {
+            Some(refused(
+                RefusalKind::NotServing,
+                "the volume's cache is leaving, fenced or removed: its views are not served",
+            ))
+        } else if serving.stopped() {
             self.stop(serving);
             Some(refused(
                 RefusalKind::Stopped,
@@ -371,11 +569,12 @@ impl HostDriver {
         } else {
             match request {
                 Request::Open(request) => Some(self.open(serving, request)),
-                Request::Close { at } => self.close(serving, id, &at),
+                Request::Close { at } => self.close(serving, conn, id, &at),
                 Request::Reconcile => {
                     let live: ClientSet = serving.views.values().cloned().collect();
-                    let ended = serving.domains.reconcile(&live);
-                    serving.domains.settle();
+                    let ended = serving.domains().reconcile(&live);
+                    serving.domains().settle();
+                    self.fork_ended(serving);
                     Some(Reply::Reconciled { ended })
                 }
                 Request::ForkCreate {
@@ -384,10 +583,74 @@ impl HostDriver {
                     settings,
                 } => Some(fork_create(serving, &upstream, key, settings)),
                 Request::ForkEnd { key } => Some(fork_end(serving, &key)),
+                Request::Publish { .. } | Request::Unpublish | Request::Stop => None,
             }
         };
+        let ended = matches!(reply, Some(Reply::Ended));
         if let Some(reply) = reply {
-            self.write(serving, id, reply);
+            self.write(serving, conn, id, reply);
+        }
+        if ended {
+            self.fork_ended(serving);
+        }
+    }
+
+    /// A remote-backed host told that a fork may have ended; its failure
+    /// ends the loop.
+    fn fork_ended(&mut self, serving: &mut Serving<Line>) {
+        if let Err(e) = serving.fork_ended(self) {
+            serving.fail(e);
+        }
+    }
+
+    /// `publish` and `unpublish`: a remote-backed host's phase stepped and
+    /// answered at once (`Reply::Phase`), then the step's work carried out;
+    /// a node-homed host refuses them (`NotHome`). A host that failed ends
+    /// the loop with no reply: the plugin restarts it.
+    fn phase(&mut self, serving: &mut Serving<Line>, conn: u64, id: u64, request: Request) {
+        if self.stopping {
+            return self.write(
+                serving,
+                conn,
+                id,
+                refused(
+                    RefusalKind::Draining,
+                    "the volume is draining: no more requests",
+                ),
+            );
+        }
+        let Some(host) = serving.home_host() else {
+            return self.write(
+                serving,
+                conn,
+                id,
+                refused(
+                    RefusalKind::NotHome,
+                    "this volume has no home: publish and unpublish are a remote-backed host's",
+                ),
+            );
+        };
+        let turn = match request {
+            Request::Publish { pod } => host.publish(pod),
+            _ => host.unpublish(),
+        };
+        let mut turn = match turn {
+            Ok(turn) => turn,
+            Err(e) => return serving.fail(anyhow::Error::new(e).context("the cache's phase")),
+        };
+        if let Some(answer) = turn.answer.take() {
+            self.write(
+                serving,
+                conn,
+                id,
+                Reply::Phase {
+                    record: answer.record.map(Box::new),
+                    answer: answer.answer,
+                },
+            );
+        }
+        if let Err(e) = serving.home_turn(self, turn) {
+            serving.fail(e);
         }
     }
 
@@ -423,7 +686,7 @@ impl HostDriver {
         }
         let binding =
             match serving
-                .domains
+                .domains()
                 .bind(tree, request.label.clone(), access, request.pod.clone())
             {
                 Ok(binding) => binding,
@@ -450,7 +713,7 @@ impl HostDriver {
                 Reply::Opened { tree, stacked }
             }
             Err(e) => {
-                serving.domains.detach_all(&[client]);
+                serving.domains().detach_all(&[client]);
                 let kind = match e {
                     OpenError::View(ViewError::Stale { .. }) => RefusalKind::Stale,
                     OpenError::View(ViewError::MountFailed(_) | ViewError::UnknownSession)
@@ -462,16 +725,28 @@ impl HostDriver {
     }
 
     /// `close`: an unknown mount point is closed already; an open view's
-    /// reply, with the request's `id`, waits for its end, and the view's
-    /// resources are held until then.
-    fn close(&mut self, serving: &mut Serving<Line>, id: u64, at: &Path) -> Option<Reply> {
+    /// reply, with the request's `id` on `conn`, waits for its end, and the
+    /// view's resources are held until then. A view already closing (its
+    /// close asked on a connection that ended) is not closed again: this
+    /// close is answered at its end too.
+    fn close(
+        &mut self,
+        serving: &mut Serving<Line>,
+        conn: u64,
+        id: u64,
+        at: &Path,
+    ) -> Option<Reply> {
         let Some(open) = self.open.get(at) else {
             return Some(Reply::Closed);
         };
+        if let Some(closing) = self.closing.get_mut(&open.view) {
+            closing.replies.push((conn, id));
+            return None;
+        }
         self.closing.insert(
             open.view,
             Closing {
-                id,
+                replies: vec![(conn, id)],
                 holds: open.holds.clone(),
             },
         );
@@ -487,7 +762,7 @@ fn resolve(serving: &mut Serving<Line>, tree: &TreeRef) -> Result<TreeId, Reply>
         TreeRef::Root => return Ok(TreeId::Root),
         TreeRef::Fork(key) => key,
     };
-    match serving.domains.keyed(key) {
+    match serving.domains().keyed(key) {
         Some((tree, ForkPhase::Open)) => Ok(tree),
         Some(_) => Err(refused(
             RefusalKind::KeyEnded,
@@ -511,7 +786,7 @@ fn fork_create(
         Ok(tree) => tree,
         Err(refusal) => return refusal,
     };
-    match serving.domains.fork(upstream, Some(key), settings) {
+    match serving.domains().fork(upstream, Some(key), settings) {
         Ok(tree) => Reply::Forked { tree },
         Err(refusal) => tree_refusal(&refusal),
     }
@@ -519,9 +794,9 @@ fn fork_create(
 
 /// `fork_end`: the keyed fork ends, and drops once nothing holds it.
 fn fork_end(serving: &mut Serving<Line>, key: &ForkKey) -> Reply {
-    match serving.domains.end_keyed(key) {
+    match serving.domains().end_keyed(key) {
         Ok(()) => {
-            serving.domains.settle();
+            serving.domains().settle();
             Reply::Ended
         }
         Err(refusal) => tree_refusal(&refusal),

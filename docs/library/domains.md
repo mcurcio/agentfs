@@ -133,13 +133,45 @@ decision is the mirror's. What it does on a remote is in
 |---|---|
 | `Mirror::new(remote, published, volume, retry, port)` | A mirror of the volume (`VolumeIdentity`: its name and UUID) on `remote`, its root also published as `published` (`agentfsRootBranch`), failures retried on `retry` (`RetrySchedule::DEFAULT`: 60 s doubling to 15 min) |
 | `wait()` | What the driver waits for next: `Wait::Built { after }`, a built point past the last offered, or `Wait::Retry { at_most }` after a failure |
-| `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root or collision refs changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
+| `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root, the collision refs or the volume row changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
 | `finish(&carried)` | The stop's last attempt, never retried; none when the last attempt carried the same values and either pushed with nothing diverged or refused, or found the prefix held by another volume |
+| `settle(&carried)` | A settling stop's attempt: one attempt unless `stop_may_end(carried.at)`. Unlike `finish`, a last `HeldBy` is attempted again, because it does not settle |
+| `stop_may_end(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
 | `last()`, `seen()`, `remote()` | The last `PushSettled`, the last built point offered, the remote's name |
+
+A remote-backed volume's home ([remotes](../remotes.md#homes)) is never a
+mirror. Every write to it moves the volume's `line`, leased: the home's
+compare-and-swap is the lock. `agentfs_replication::HomeLease` is that rule
+over Replication's `Remote` and `LineObjects` ports (the transport's `GitProgram` implements both), as one hold (a pod uid):
+
+| Call | What it does |
+|---|---|
+| `create(&tips)` | Makes the volume there: its tips and a released `line` naming them, every ref expected absent, in one atomic push. A prefix whose line names this volume's id is adopted (`CreateRefused` otherwise) |
+| `read()` | The `line` as the home holds it (`LineSeen`), or none |
+| `prepare_take`, `prepare_stage`, `prepare_release` | The next line value built from a landed one: a take under a `TakeGrant`, a stage of new tips, the release of the last ones. The caller records it (`PhaseStore::record`) before it is sent. No line commit is written over a parent the cache lacks (the tips a take landed, before its lay-out fetched them): the line's full history is fetched first, and a fetch with no result is a `Remote` failure, retried. With no line on the home to fetch from, or a parent still missing after the fetch, it is a `Local` failure (a `create`'s too) |
+| `send(&pending)` | One atomic push of the changed refs and the new `line`, every ref leased: `WriteResult::Landed`, or a result to judge |
+| `judge(&pending)`, `confirm(&last)` | Whether a sent value landed, read back from the line: landed, overtaken by another hold, or not landed |
+| `reaches_all(&tips)`, `fetch_history(&at)` | Whether the line's history holds every tip; the line's full history fetched into the cache's objects |
+| `save_fenced(&tips)` | An overtaken cache's tips the line lacks, saved under `fenced/<hold>/` (create or forward), the line untouched |
+| `exceptions()` | Every `fenced/*` and `diverged/*` ref under the prefix |
+
+Volume decides each cache's phase on a node:
+`agentfs_volume::phase::step(now, event)` is pure, from the cache's phase
+record and one event (a Publish with its grant, an Unpublish, a write's
+outcome, a lay-out, a view opened or closed, a save) to the next phase,
+the effects to carry out in order and the CSI answer
+([csi](../csi.md#15-remote-backed-volumes) has the phases and the
+NodeUnpublish answers). `Volume::stage_for(at, pod, by)` stages for a
+workload pod: its `VolumeStaged` names the pod, and a volume already staged
+records nothing. `Volume::stage_anew(at, pod, by)` always records a
+`VolumeStaged`, so a lay-out's stage names its own hold even over a row
+staged for a pod that died.
 
 The shared kernel's values say where every ref goes. `Prefix::of(&name)`
 gives `refs/agentfs/<volume>/v<MAJOR>/` and the notes prefix: `carried`,
-`collision` and `diverged` build each `RemoteRef`, which has a private field,
+`collision`, `diverged`, `line`, `fenced`, `fenced_line` and `fenced_collision`
+build each `RemoteRef`, which has a private field (`classify(name)` names
+what a ref under the prefix is),
 and `RemoteRef::published` the plain branch. `MAJOR` is the package's major
 version. An attempt's `Outcome` is `Pushed { root_held, diverged, refused }`,
 `HeldBy { holder }`, `Failed { kind, message, retry_in }` or `Cancelled`;

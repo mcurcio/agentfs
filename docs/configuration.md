@@ -147,9 +147,9 @@ libgit2, which follows the includes, and:
   than `branch` (a tree volume pushes every commit, so a remote limited to
   checkpoints is not pushed to), a proxy the recording engine refuses
   (with a user or password, `https://` or SOCKS; a bad `http.proxy` leaves
-  out every remote), or a URL or credential the transport refuses, an
-  `https://` or SSH URL in a binary built without the `https` or `ssh`
-  feature among them (the URL and proxy shown without their password). A
+  out every remote), or a URL or credential the transport refuses, a
+  protocol the `git` program is not let serve (`git://`) among them (the
+  URL and proxy shown without their password). A
   section missing a key it needs prints `<key>: <why>`, with no value: an
   SSH remote with neither `agentfsSshKey` nor `agentfsSshAgent` prints
   `remote.<name>.agentfsSshKey: must be set for an ssh remote, or else
@@ -157,7 +157,8 @@ libgit2, which follows the includes, and:
   once. The volume serves anyway, and that remote's `url` is logged `push`;
 - refuses a view at a mount point that is, or holds, a mirrored remote's
   credential file (`agentfsCredentials`, `agentfsSshKey`,
-  `agentfsSshKeyPassphrase`, `agentfsSshAgent`, `agentfsKnownHosts`): the
+  `agentfsSshKeyPassphrase`, `agentfsSshAgent`, `agentfsKnownHosts`,
+  `agentfsCAInfo`): the
   workload could read the secret. `mount` exits 1 before serving, naming
   the remote, key and path; `host` refuses the open (`mount_failed`).
 
@@ -171,10 +172,11 @@ delaying a save, and gets one last push within `--push-grace` at a stop
 | Key | Type | Default | Meaning and validation |
 |---|---|---|---|
 | `agentfs.overlayLimit` | positive size | `32m` | Bounds each tree's overlay: the memory the actor holds for changes history has not built yet, estimated per changed entry ([trees](trees.md#history-trails-the-files)). Over it, a call that starts new work in that tree waits for the builder, as over the lag limit. Read at every mount and host; the last value set wins. A value that is not a positive size (`0`, `-1`, `x`) refuses the mount (exit 1) |
-| `remote.<name>.url` | URL or path | none: a section without one is no remote | A remote the volume mirrors: a path, `file://`, `http://`, `https://` or SSH URL (the last two need the binary's `https` and `ssh` features, [Transports](#transports)). Its pushes run; a failed, diverged or refused push is logged on stderr (`tree PushFailed`, `tree PushDiverged`, `tree PushRefused`, `tree PushHeldBy`, then `tree PushSettled` once it clears), never alarmed: logged `not built: remote.<name>.url (alarms)`. A URL with a password, or an `http(s)` URL with a user, leaves the remote out |
+| `remote.<name>.url` | URL or path | none: a section without one is no remote | A remote the volume mirrors: a path, `file://`, `http://`, `https://` or SSH URL, each reached through the `git` program, SSH by OpenSSH; no build feature is needed ([remotes](remotes.md#which-remotes-a-tree-volume-mirrors)). Its pushes run; a failed, diverged or refused push is logged on stderr (`tree PushFailed`, `tree PushDiverged`, `tree PushRefused`, `tree PushHeldBy`, then `tree PushSettled` once it clears), never alarmed: logged `not built: remote.<name>.url (alarms)`. A URL with a password, or an `http(s)` URL with a user, leaves the remote out |
 | `remote.<name>.pushurl` | URL or path | `url` | Where pushes go; wins over `url`, as in git |
 | `remote.<name>.agentfsRootBranch` | branch name | unset: the volume's refs only | Also push the volume's root to `refs/heads/<value>` on this remote, created or fast-forwarded, never forced. A short branch name by git's rules; `HEAD`, a leading `-`, `refs/...`, `agentfs` and `agentfs/...` leave the remote out. A new value never deletes or moves the branch under the old one ([the published branch](remotes.md#the-published-branch)) |
 | `remote.<name>.agentfsCredentials` | absolute path | none | HTTP and HTTPS only: a token or `username=`/`password=` lines, as for the recording engine ([HTTPS](#https-and-http-remotes)) |
+| `remote.<name>.agentfsCAInfo` | absolute path | none: the system's CAs | HTTPS only: a PEM file of the CAs the remote's certificate is checked against (a home, a mirror or the patch remote alike), given to its `git` as `http.<url>.sslCAInfo` through the environment and read at each call ([remotes](remotes.md#http-and-https)) |
 | `remote.<name>.agentfsSshKey` | absolute path | none | SSH only: the private key ([SSH](#ssh-remotes)); exactly one of this and `agentfsSshAgent` |
 | `remote.<name>.agentfsSshKeyPassphrase` | absolute path | none | SSH only, with `agentfsSshKey`: the key's passphrase |
 | `remote.<name>.agentfsSshAgent` | absolute path | none | SSH only: an ssh-agent's Unix socket |
@@ -995,7 +997,11 @@ section. A subcommand with its own subcommands lists them after it.
   its standard input, a Unix socket`), the state area untouched. Its exit
   statuses are in
   [library/filesystem](library/filesystem.md#the-view-host-command)
-  ("Exit status"). It never creates a volume.
+  ("Exit status"). It never creates a volume. With `--home` it hosts a
+  remote-backed volume's cache: it writes its hello before anything is laid
+  out, answers the launcher's `publish` and `unpublish` with the cache's
+  phase, holds view requests until the cache serves, and refuses them once
+  it cannot serve; a node-homed host refuses `publish` and `unpublish`.
 - `front`: a front of a history service: a FUSE mount of a backing tree
   whose records go to the service. No launcher starts it: the CSI driver runs
   `agentfs host` on tree volumes ([csi](csi.md)).
@@ -1009,6 +1015,20 @@ section. A subcommand with its own subcommands lists them after it.
   history, pushes go into its inbox. It takes no lock. Its `pre-receive`
   hook, `admit`, is hidden from help. A recording state area is refused
   (exit 1), naming the upgrading runbook.
+- `evict`: remove a remote-backed volume's settled cache from this node
+  (`caches/<id>/` under `--cache`), its phase record last. The node plugin
+  runs it for each cache whose volume no PersistentVolume names any more
+  ([csi](csi.md)). It takes the cache's lock: exit 75 while a host holds
+  it; exit 1, the cache left as it is, when the cache is not settled (it
+  may hold what its home lacks); exit 0 when it is removed (`evicted <id>`)
+  or there is none (`absent <id>`).
+- `server-hook`: its one subcommand, `pre-receive`, is the hook of the CSI
+  chart's git server (its `homes.gitconfig` names it), hidden from help. It reads the
+  push on stdin, the pusher in `REMOTE_USER` and the repository in
+  `GIT_DIR`, and judges it as the repository's `agentfs.role` and the
+  login's kind say: a writer's by its home or plain rules, a producer's as
+  a patch in the inbox. A refusal prints `agentfs: push refused: <why>`,
+  which git relays, and exits 1.
 - `probe`: report what is mounted at a mount point: a live agentfs mount
   (exit 0), a stale one whose daemon died (exit 1, or 0 with
   `--allow-stale`), nothing, or another filesystem (exit 1). It takes no
@@ -1051,8 +1071,8 @@ section. A subcommand with its own subcommands lists them after it.
 - `start`: for a volume started from another worktree's branch
   ([moving](runbooks/moving.md)), with `accept`, which accepts a tip of
   the start branch and clears the start-branch alarm. It takes no lock.
-`init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert`, `patch` and `probe` are the tree engine's (`probe`
-reads no state area). Every other command runs the recording engine and
+`init`, `mount`, `host`, `fork end`, `verify`, `restore`, `revert`, `patch`, `evict` and `probe` are the tree engine's (`probe`
+reads no state area; `evict` reads the node plugin's cache, not a state area). Every other command runs the recording engine and
 refuses a tree volume before it reads or writes
 anything: `` error: `agentfs push` runs on the recording engine only; <state>
 is a tree volume, where it is not built yet (docs/trees.md) ``, exit 1.
@@ -1088,7 +1108,12 @@ templates' variables, the commit trailers and the telemetry resource:
 |---|---|---|---|
 | `--volume NAME` | `AGENTFS_VOLUME` | none: required by `init` | `init`: the volume's name, kept in its identity file. A new state area gets a new id; the same name finds it and writes nothing; another name, or another format (a recording state area, or the trial's format 3), exits 1 with nothing written. Prints `<name> <id> created\|found`, then recovers the volume. Exit 75 while another process holds it. `mount`: optional, a guard: another name exits 1 before anything is written. `host`: required, the same guard |
 | `--launcher ID` | | none: required | `host`: the launcher its clients and forks are recorded under, a launcher id (a safe name); a restarted host rebinds the clients of this launcher, tree, label and access, so a fork's one writer survives a crash. The volume's own scope, as `mount`'s `cli`. `integrator` is reserved, the launcher of every restore's and revert's client: exit 2 before anything is read |
-| `--include FILE` (repeatable) | | keep the existing includes | `init`: an absolute path that exists (else exit 1, nothing written); these become exactly the `include.path` lines of `<state>/config` ([operator settings](#tree-volumes-the-operator-settings-file)), written under the volume's lock |
+| `--include FILE` (repeatable) | | keep the existing includes | `init`: an absolute path that exists (else exit 1, nothing written); these become exactly the `include.path` lines of `<state>/config` ([operator settings](#tree-volumes-the-operator-settings-file)), written under the volume's lock. `host` with `--home`: the settings a cache laid out from its home includes, written as `init` writes them |
+| `--home REMOTE` | | none: a node-homed volume | `init`: make a remote-backed volume on this remote of the included settings, its home: its Root commit, rows and first `line` pushed in one atomic push, every ref expected absent; a prefix there whose root names the created volume's id is adopted, nothing sent, and one whose root names another id exits 1. Prints `home created <id>` or `home adopted <id>`; the caller removes the state area. A home whose receive-pack does not advertise `atomic`, or an SSH home, exits 1. `host`: the volume is remote-backed, its cache under `--cache` (`--state` is not read). The host takes the cache's lock, resumes from its phase record and writes its hello before anything is laid out. The plugin's `publish` takes the home's `line` for the pod and lays the cache out from it, answering that it waits until the cache serves; `unpublish` closes the views and releases the line once the home holds every recorded change, answering `ABORTED` until then, and the host exits 0 once the cache is settled: it is kept on the node, so a later `publish` whose take follows the line it settled at serves it again as it is, and any other lays it out over its kept history, fetching only the difference; a cache settled before its lay-out finished has nothing to reopen and is removed. `evict` removes it. The end of input or a signal leaves the record and the line for the next host and exits 3 while a cache is on the node; only an `unpublish` releases the line ([remotes](remotes.md#homes)) |
+| `--volume-id UUID` | | `init`: a fresh random id; `host`: none, required with `--home`; `evict`: none, required | `init`: the id a created volume is given (ignored for a found one); with `--home`, a home prefix whose root names another id is refused, so a create retried with the same id adopts what the first made. `host`: the remote-backed volume's id, as its claim carries it; a cache or a home prefix of another id is refused. `evict`: the volume whose cache is removed |
+| `--cache ROOT` | | none: required with `--home`, and by `evict` | `host` with `--home`, `evict`: an absolute path, the node plugin's node state directory: `caches/<id>/` is the volume's cache (its phase record `phase.json` and its state area `state/`) and `locks/<id>` its lock; a host started while another holds the lock exits 75, and so does an `evict` |
+| `--node NAME` | `AGENTFS_NODE` | empty: `unnamed-node` | `evict`: the node the cache's last phase record names |
+| `--exclude FILE`, `--attributes FILE` | | none: no rules | `host` with `--home`: the operator's `info/exclude` and `info/attributes` a cache laid out from its home is written with; a cache already laid out keeps its own |
 | `--owner UID:GID` | `AGENTFS_OWNER` | the creating process's uid and gid | `init`: the owner the new volume's root directory is recorded with. A found volume is never compared or changed: it prints `found: --owner applies only when the volume is created` |
 | `--no-allow-other` | | FUSE `allow_other` on | `mount`: only the mounting user reaches the views. With `allow_other`, a mount by a user other than root needs `user_allow_other` in `/etc/fuse.conf`. `front`: only the mounting user can use the mount |
 | `--fork-mount DIR` | | no fork mount | `mount`: also mount a fork of the root: a new one, ended when its last client detaches, or with `--fork-key` the open fork under that key (made the first time). Prints `fork tree: fork/N` on stderr |
@@ -1291,32 +1316,56 @@ remotes and rules come from a **profile** in the driver's
 the keys of this page, included by the volume's state area like
 `init --include` does; `<profile>.exclude` and `<profile>.attributes`
 become its `info/exclude` and `info/attributes`. Credentials files are
-under `/etc/agentfs-csi/credentials/` in the driver's pods; with the
-chart's git server on (the `server.*` values: `enabled`, `image`,
-`storage`, `credentials.existingSecret`, `service.port` and the pod's
-scheduling, listed in the [chart's README](../charts/agentfs-csi/README.md)),
-`agentfs-server` there is its credentials file, for a profile's
-`agentfsCredentials` ([helm.md](helm.md#the-git-server)). Each claim's
-tree volume (`<base>/<pv>/state`, its history in `state/history.git`)
+under `/etc/agentfs-csi/credentials/` in the driver's pods. The chart's
+git server (the `server.*` values: `enabled`, `install`, `image`,
+`storage`, `tls.existingSecret`, `tls.certManager.issuerRef`,
+`tls.extraNames`, `service.port`, `producerMaxBytes` (the largest push a
+producer may send to a volume's inbox, 64 MiB by default; a volume's
+writer has no bound), `cgiWorkers` (how many git requests the server runs
+at once, of every volume together, 16 by default; the server image's
+`GIT_SERVER_CGI_WORKERS`, [docker](docker.md)), `networkPolicy.enabled` (on by
+default; it holds only on a CNI that enforces NetworkPolicy),
+`networkPolicy.extraPeers` (another cluster's or install's nodes or
+pods, which must be added there) and the pod's scheduling; and
+`homeServer.url` and `homeServer.caConfigMap`, listed in the [chart's
+README](../charts/agentfs-csi/README.md)) is the home of a class with
+`homeRemote: agentfs-server`, a name no profile may use for a remote
+([helm.md](helm.md#the-git-server)), and of each claim's mirror on a class
+with `serverMirror: "true"`. Every volume's id, its CSI handle,
+is the version 5 UUID of its PV name, so a retried CreateVolume names the
+same volume and a claim made again a new one. A node-homed claim's tree
+volume (`<base>/<id>/state`, its history in `state/history.git`)
 lives on the disk of the node that created it, for good. Each volume's
 host pushes to the remotes its profile mirrors ([tree volumes'
 settings](#tree-volumes-the-operator-settings-file)); `pushInterval` and
 the other push settings tree volumes do not build are logged as not
 built.
 
-**StorageClass parameters** (or a static PV's `volumeAttributes`, where unknown keys are refused too):
+**StorageClass parameters:**
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `profile` | required | the profile, a DNS label: CreateVolume runs `agentfs init --include <profile>.config` and installs `<profile>.exclude` and `<profile>.attributes`; a host installs them again each time it starts. A missing `<profile>.config` is `INVALID_ARGUMENT` |
-| `volumeName` | `{pvcNamespace}.{pvcName}.{pvName}`, else the PV name | the agentfs volume name; a template over `{pvcNamespace}`, `{pvcName}`, `{pvName}` that must contain `{pvName}` (`INVALID_ARGUMENT` otherwise): each claim is a volume of its own, and a claim deleted and created again is a new one. There is no `branch` parameter. In a static PV's attributes, a literal name (`volume` is the same key), default the volume handle; it must be the name the kept volume holds (`ALREADY_EXISTS` otherwise) |
+| `volumeName` | `{pvcNamespace}.{pvcName}.{pvName}`, else the PV name | the agentfs volume name; a template over `{pvcNamespace}`, `{pvcName}`, `{pvName}` that must contain `{pvName}` (`INVALID_ARGUMENT` otherwise): each claim is a volume of its own, and a claim deleted and created again is a new one. There is no `branch` parameter |
 | `onDelete` | `retain` | `retain` only: DeleteVolume drains the volume and keeps its directory (`csi.json` becomes `csi.retained.json`). `delete` is refused, not built: a deleted claim's volume is kept, because no remote is sure to hold all of its history |
-| `startFrom` | none | refused, not built: a volume starts empty; moving a volume between nodes is not built ([runbooks/moving.md](runbooks/moving.md)) |
+| `startFrom` | none | refused, not built: `startFrom is not built on tree volumes: a volume starts empty; moving a node-homed volume between nodes is not built (docs/runbooks/moving.md); a remote-backed class (homeRemote) makes volumes that move with their pod (docs/csi.md, Remote-backed volumes)` ([runbooks/moving.md](runbooks/moving.md), [csi](csi.md#15-remote-backed-volumes)) |
 | `workloadMounts` | none | refused, not built: tree volumes record nested repositories as written, without the workload's mount points |
-| `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source: `profile`, `volumeName`, `onDelete`, `startFrom`, `branch` and `workloadMounts` are refused in it. Not a static PV attribute |
-| `landing` | `automatic` | a fork class only (`INVALID_ARGUMENT` in any other): `automatic` lands the fork's saves in its source as they are made. `approval` is refused, not built (`INVALID_ARGUMENT`: landing approvals are not built), and no fork is made. Not a static PV attribute |
-| `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built). Not a static PV attribute |
-| `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter. Not a static PV attribute |
+| `homeRemote` | none: a node-homed volume | `agentfs-server`: the chart's git server (`--server-url`), each volume in a repository `<install>/<id>.git` with random logins of its own (a writer and a producer, kept in the Secret `agentfs-home-<pv>`; the server holds only their hashes); the class must carry the four secret parameters of [csi](csi.md#5-parameters). DeleteVolume revokes the volume's logins and keeps its repository. Otherwise a remote of the profile that is the volume's home: a remote-backed volume, whose history lives on that remote and whose pods may land on any node ([csi](csi.md)). CreateVolume makes the volume there (`agentfs init --home`), answers its identity in the volume context and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`), refuses (`FAILED_PRECONDITION`) any access mode but ReadWriteOncePod, an unreachable home and one that does not advertise `atomic`, and refuses (`INVALID_ARGUMENT`) a profile whose home sets `agentfsRootBranch`. A fork class takes its source's (`INVALID_ARGUMENT`). Its NodePublish starts the host with `--home` and sends it the pod's `publish`, answering `UNAVAILABLE` while the cache is laid out; its NodeUnpublish answers `ABORTED` until the home holds every recorded change, then the cache is kept on the node, settled, so a pod that comes back reopens it or fetches only the difference (a cache settled before its lay-out finished is removed). Each node plugin lists and watches this driver's PersistentVolumes and evicts (`agentfs evict`) a settled cache once no PersistentVolume names its volume |
+| `serverMirror` | `"false"` | `"true"`: a plain repository for each claim on the chart's git server, `<install>/<id>.git`, beside its home (a node or a profile's remote; with `homeRemote: agentfs-server` it is `INVALID_ARGUMENT`), with the volume's own logins in the Secret `agentfs-home-<pv>`; CreateVolume makes it with no volume in it, and the class must carry the four secret parameters of [csi](csi.md#5-parameters), which the chart adds. Any other value is `INVALID_ARGUMENT` |
+| `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source: `profile`, `volumeName`, `onDelete`, `startFrom`, `branch` and `workloadMounts` are refused in it |
+| `landing` | `automatic` | a fork class only (`INVALID_ARGUMENT` in any other): `automatic` lands the fork's saves in its source as they are made. `approval` is refused, not built (`INVALID_ARGUMENT`: landing approvals are not built), and no fork is made |
+| `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built) |
+| `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter |
+
+**Volume context.** CreateVolume answers two keys, and every node call
+and the attach step read them back; a static PV's `volumeAttributes`
+carry the same two, its `volumeHandle` the identity's id, and any other
+key is refused (`INVALID_ARGUMENT`):
+
+| Key | Meaning |
+|---|---|
+| `profile` | the profile, as in the class |
+| `identity` | the claim's identity, JSON in one fixed form: `{"version":1,"volume":{"name":<volume name>,"id":<id>},"home":<home>,"serverMirror":null}`, where `<home>` is `{"kind":"node"}`, `{"kind":"remote","remote":<remote>}` or `{"kind":"server","install":<install>,"path":"<install>/<id>.git","role":"home"}`. Its id must be the PV's `volumeHandle`, and a version other than 1 is refused. The admission rules read it by this form |
 
 Every class of the driver must have `reclaimPolicy: Delete`, so that
 DeleteVolume always runs and drains the volume; the chart's
@@ -1328,14 +1377,59 @@ any other.
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--endpoint ADDR` | `CSI_ENDPOINT` | `unix:///csi/csi.sock` | the CSI socket (`unix://`, `unix:` or an absolute path) |
-| `--node-id NAME` | `NODE_NAME` | required | this node's name (`spec.nodeName`), its topology (`topology.agentfs.mcurcio.github.io/node`) |
-| `--base-path DIR` | | `/var/lib/agentfs-csi/volumes` | where this node's volumes live (`<base>/<pv>/state`, `csi.json`): a directory on the node's own disk, ideally a disk of its own (a full disk makes the kubelet evict every pod on the node). A network filesystem (NFS, SMB, CephFS, GlusterFS, Lustre, GPFS, AFS) is refused before anything is served, naming its type |
-| `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<pv>.json`); must survive plugin restarts |
+| `--node-id NAME` | `NODE_NAME` | required, except with `--controller-only` | this node's name (`spec.nodeName`), its topology (`topology.agentfs.mcurcio.github.io/node`) |
+| `--controller-only` | | off | serve only the Identity service and the attach step (ControllerPublish, ControllerUnpublish), holding no volume: the chart's controller Deployment, beside external-attacher ([csi](csi.md#7-what-each-csi-call-does)); every other flag but `--endpoint` is unused |
+| `--base-path DIR` | | `/var/lib/agentfs-csi/volumes` | where this node's volumes live (`<base>/<id>/state`, `csi.json`; a fork claim's `<base>/<pv>`): a directory on the node's own disk, ideally a disk of its own (a full disk makes the kubelet evict every pod on the node). A network filesystem (NFS, SMB, CephFS, GlusterFS, Lustre, GPFS, AFS) is refused before anything is served, naming its type |
+| `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<handle>.json`, the handle a volume's id or a fork claim's PV name), the remote-backed volumes' caches and their locks (`caches/<id>/`, `locks/<id>`), a server-homed or server-mirrored volume's writer login and settings (`logins/<id>`, `homes/<id>.config`), and the node's locks and sockets (`run/`: the node lock `supervisor.lock`, the host keeper's `keeper.lock` and `keeper.sock`, each host's `hosts/<generation>.sock`); must survive the pods' restarts, and be the same directory in the node plugin and the hosts pod |
 | `--profiles-dir DIR` | | `/etc/agentfs-csi/profiles` | the profiles |
-| `--agentfs-bin PATH` | | `/usr/local/bin/agentfs` | the `agentfs` binary the node plugin runs: `agentfs init` per CreateVolume, one `agentfs host` per volume in use on the node |
-| `--backoff-max DURATION` | | `30s` | the longest delay between restarts of a crashed host |
-| `--pod NAME`, `--namespace NAME` | `AGENTFS_CSI_POD`, `AGENTFS_CSI_NAMESPACE` | empty | the plugin pod's name and namespace, passed to `agentfs init` and `agentfs host` (their own identity in telemetry) |
+| `--agentfs-bin PATH` | | `/usr/local/bin/agentfs` | the `agentfs` binary: the node plugin runs `agentfs init` per CreateVolume, and the host keeper one `agentfs host` per volume in use on the node |
+| `--backoff-max DURATION` | | `30s` | the longest delay between restarts of a crashed host, and between opens of a replayed view its host refused for a reason that can pass |
+| `--pod NAME`, `--namespace NAME` | `AGENTFS_CSI_POD`, `AGENTFS_CSI_NAMESPACE` | empty | the pod's own name and namespace, passed to its children, `agentfs init` in the node plugin and `agentfs host` in the hosts pod (their own identity in telemetry); the namespace also holds the server-homed volumes' Secrets, and is where the node plugin's switch watches and deletes its node's two agentfs pods |
+| `--server-url URL` | | empty: no server | the chart's git server, `https://host:port`, the home of `homeRemote: agentfs-server`; any other scheme refuses to start. Empty: such a create or publish is `FAILED_PRECONDITION` |
+| `--server-ca PATH` | | `/etc/agentfs-csi/server-ca/ca.crt` | the PEM CA the server's certificate is checked against, read at each use; missing, server-homed calls are `UNAVAILABLE` naming `homeServer.caConfigMap` |
 
-The node plugin passes its `OTEL_*` variables on to every host; it
-removes inherited `AGENTFS_*` variables, so the per-volume flags it sets
-are the only ones.
+**`agentfs-csi hosts`**, the host keeper, the one process of the hosts
+DaemonSet's pod ([csi](csi.md#2-architecture)): it starts and parents every
+volume's `agentfs host` on its node on the node plugin's requests, and
+reports their exits. It takes no flag of its own and reads the flags above:
+`--base-path`, `--node-state`, `--profiles-dir`, `--agentfs-bin`,
+`--node-id` (`NODE_NAME`), `--pod` and `--namespace`; the others are unused.
+Run it with the same values as the node plugin of its node. It passes its
+`OTEL_*` variables on to every host.
+
+**`agentfs-csi server-setup`**, the chart's git server's init container
+([helm.md](helm.md#the-git-server)): makes the install's random login
+once (the server keeps only its hash, and a login in the Secret that
+matches it is kept) and the default certificate when the names change,
+then writes the ConfigMap
+`agentfs-git-server-ca` and the Secret `agentfs-git-server-install`
+through the pod's token. Each start also removes every ref lock
+(`refs/**/*.lock`, `packed-refs.lock`) under the server's repositories,
+which only a push the last pod's stop cut short can have left, and
+prints each one it removed.
+
+| Flag | Environment | Default | Meaning |
+|---|---|---|---|
+| `--root DIR` | | `/srv/git` | the server's claim |
+| `--namespace NAME` | `AGENTFS_CSI_NAMESPACE` | required | where the ConfigMap and Secret go |
+| `--install NAME` | | required | this install's name on the server, a DNS label; added and marked the setup's when missing, refused when `install add` made it |
+| `--tls SOURCE` | | `generated` | `generated`: make the certificate and publish its CA; `external`: a Secret the server mounts (`server.tls`), whose CA ConfigMap is the operator's |
+| `--name NAME` | | none | a DNS name of the default certificate; repeatable |
+| `--git PATH` | | `git` | the `git` program |
+
+**`agentfs-csi server-admin`** (`--root DIR`, `--git PATH`, as above), run
+in the server's `admin` container ([home-server.md](runbooks/home-server.md)):
+
+| Subcommand | Does |
+|---|---|
+| `serve [--socket PATH]` | serves `/admin/v1/ensure` (make a volume's repository and add its logins' hashes beside the ones held; a login the server holds with another hash is refused, never overwritten, and none is added once the logins are committed), `/admin/v1/commit` (commit the logins a volume's Secret names, removing every other login of the repository; with none named, a seal that removes nothing) and `/admin/v1/revoke` (remove a volume's logins and uncommit them, the repository kept) on a Unix socket (default `/run/git-server/admin/admin.sock`), for nginx |
+| `list <install>` | the install's repositories: each one's path, volume, role and login users |
+| `install add <name>` | adds an install and prints its login; a taken name is refused |
+| `install rotate <name>` | prints a new login for an install, the old one refused at once; an install never added is refused |
+| `rotate begin --repository <install>/<id>.git --kind writer\|producer` | adds the next generation of the volume's login of that kind and prints it; the older ones still work |
+| `rotate finish --repository <install>/<id>.git --kind writer\|producer` | removes the older generations; on a home, a writer's only once the line was last moved by the newest generation, released, or never made, and no fenced save is left, else exit 75 and nothing removed |
+| `resolve --repository <install>/<id>.git --ref <ref>` | deletes one save, a `fenced/` or `diverged/` ref under the volume's prefix, recording who and when in the repository's config; any other ref is refused |
+
+The node plugin and the host keeper pass their `OTEL_*` variables on to
+their children; they remove inherited `AGENTFS_*` variables, so the
+per-volume flags they set are the only ones.

@@ -11,7 +11,8 @@
 //! ([`patch_cmd`]), and `serve-git` serves the volume over git's smart HTTP
 //! as its patch source: fetches from its history, pushes into its inbox,
 //! each push admitted whole or refused by its `pre-receive` hook
-//! ([`serve_git`]); it takes no lock. `probe` reports
+//! ([`serve_git`]); it takes no lock. `evict` removes a remote-backed
+//! volume's settled cache from its node ([`evict_cmd`]). `probe` reports
 //! whether a mount point holds a live agentfs mount, for Kubernetes probes;
 //! `mount --on-stale-mount recover` makes a sidecar restarted after a crash
 //! mount over the stale mount its predecessor left, and `hold` makes it wait
@@ -56,6 +57,7 @@
 mod checkpoint_cmd;
 mod control;
 mod daemon;
+mod evict_cmd;
 mod fork_cmd;
 mod front;
 mod hold;
@@ -72,6 +74,7 @@ mod recovery;
 mod reference_tests;
 mod serve_git;
 mod serve_history;
+mod server_hook;
 mod start_cmd;
 
 use std::os::unix::fs::PermissionsExt;
@@ -152,10 +155,10 @@ enum Command {
     /// one line each. Exit 0 when no flag stands, 2 when one does, 1 on an
     /// error, 75 while another process holds the volume.
     Verify(launcher::VerifyArgs),
-    /// Serve one tree volume's views on its launcher's requests, read from
-    /// the standard input (a Unix socket the launcher holds the other end
-    /// of). Its EOF, SIGTERM or SIGINT drains it. Exit 1 refused, 2 not run
-    /// by a launcher or told a malformed line, 75 busy.
+    /// Serve one tree volume's views on its launcher's requests, read on
+    /// its control socket (a listening Unix socket on the standard input).
+    /// The `stop` request, SIGTERM or SIGINT drains it; a connection's end
+    /// does not. Exit 1 refused, 2 not run by a launcher, 75 busy.
     Host(launcher::HostArgs),
     /// A front of a recording volume's history service (no launcher starts
     /// it): mount BACKING at MOUNTPOINT and record every change through the service,
@@ -216,6 +219,20 @@ enum Command {
         listen: Option<String>,
         #[command(subcommand)]
         hook: Option<ServeGitHook>,
+    },
+    /// Remove a remote-backed volume's settled cache from this node, its
+    /// phase record last (the node plugin runs it once the volume's
+    /// PersistentVolume is gone). Exit 0 evicted or no cache, 1 not settled
+    /// (left as it is), 75 while a host holds the cache.
+    Evict(evict_cmd::EvictArgs),
+    /// The chart's git server's hook (`pre-receive`), which git runs in a
+    /// volume's repository: it reads the login from `REMOTE_USER` and the
+    /// repository's volume and role from its config, and needs no state
+    /// area.
+    #[command(hide = true)]
+    ServerHook {
+        #[command(subcommand)]
+        hook: ServerHookCommand,
     },
     /// Push the volume's refs to its remotes once. With a daemon running
     /// (`run`, `serve-history`), asks it to commit and push now
@@ -307,6 +324,15 @@ enum Command {
         #[command(subcommand)]
         command: start_cmd::StartCommand,
     },
+}
+
+/// The chart's git server's hooks, run by `git receive-pack` in a volume's
+/// repository on the server.
+#[derive(Subcommand)]
+enum ServerHookCommand {
+    /// `pre-receive`: admit the whole push by its login and the
+    /// repository's role, or refuse it (exit 1, the reason on stderr).
+    PreReceive,
 }
 
 /// `serve-git`'s git hook, run by `git receive-pack` in the inbox.
@@ -436,6 +462,7 @@ fn real_main() -> Result<ExitCode> {
         Command::Init(args) => return launcher::init(&cli.state, args, minter),
         Command::Mount(args) => return launcher::mount(&cli.state, args, minter),
         Command::Host(args) => return launcher::host(&cli.state, args, minter),
+        Command::Evict(args) => return evict_cmd::evict(&args.cache, args.volume_id, &args.node),
         Command::Verify(args) => return launcher::verify(&cli.state, args),
         Command::Status(_pod) => {
             // Read-only: no recovery, no lock, so it is safe beside a
@@ -601,6 +628,14 @@ fn real_main() -> Result<ExitCode> {
                 Some(ServeGitHook::Admit) => serve_git::admit_hook(&cli.state),
             };
         }
+        Command::ServerHook {
+            hook: ServerHookCommand::PreReceive,
+        } => {
+            // git runs the hook in the repository, `GIT_DIR` naming it.
+            let git_dir =
+                std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+            return server_hook::pre_receive(&git_dir);
+        }
         Command::Push {
             remotes,
             timeout,
@@ -714,6 +749,8 @@ fn recording_command(command: &Command) -> Option<&'static str> {
         | Command::Revert(_)
         | Command::Patch { .. }
         | Command::ServeGit { .. }
+        | Command::ServerHook { .. }
+        | Command::Evict(_)
         | Command::Probe { .. } => None,
         Command::Fork {
             command: fork_cmd::ForkCommand::End(_),

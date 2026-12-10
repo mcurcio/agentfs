@@ -12,6 +12,16 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A database's first create could fail `ENOENT` with its file made.** A
+  tree view numbered an untracked file or a group member by its backing
+  file, and forgot an unlinked name only after the unlink returned. A file
+  made meanwhile at another name, by another group's call on another thread,
+  could get the number the unlink freed and so the unlinked file's inode,
+  which the kernel still held. Its create failed `ENOENT` though the file was
+  made, and SQLite then opened the database, its `-wal` or its `-shm`
+  read-only (`attempt to write a readonly database`). A reused number whose
+  known names no longer lead to it is now a new inode.
+
 - **A killed push no longer stops a local remote's pushes for good.** A
   tree volume's process killed inside libgit2's ref update on a path or
   `file://` remote left `<ref>.lock`, and every later push of that ref was
@@ -30,6 +40,33 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **The chart's git server homes each volume in a repository of its own,
+  over HTTPS, with a login of its own** (the owner, 2026-12-08). A class with
+  `homeRemote: agentfs-server` keeps each volume in `<install>/<volume>.git`
+  on the server `homeServer.url` names (the chart's own by default). Its
+  login, made by the server at CreateVolume and written by the node plugin to
+  the Secret `agentfs-home-<pv>`, reaches that repository alone, and the
+  server's hook takes only the volume's prefix. The server serves HTTPS only,
+  with a certificate it makes at run time (or `server.tls.existingSecret`, or
+  cert-manager), and its CA in the ConfigMap `agentfs-git-server-ca`; nothing
+  is made by Helm's `lookup`. `server.install` names the install in every
+  name on the server, so two installs share one server apart. Such a PV's
+  name must hold a UUID. New: `agentfs-csi server-setup` and `server-admin`,
+  the flags `--server-url` and `--server-ca`, and the remote key
+  `agentfsCAInfo`. Removed, with no upgrade path: the one shared
+  `history.git`, `server.credentials` and the `agentfs-server` credentials
+  key; delete server-homed claims before upgrading
+  (docs/runbooks/home-server.md). The server runs `server.cgiWorkers` git
+  requests at once (16 by default; the image's `GIT_SERVER_CGI_WORKERS`)
+  and waits up to an hour for each; its probes ask `GET /healthz`, which
+  nginx answers itself, and the container exits when fcgiwrap or nginx
+  does, so a dead fcgiwrap restarts it.
+- **`deploy/csi` and the CSI chart pin the agentfs image by version.**
+  Both name `0.1.0`, the chart's `version`, never `latest`: the node plugin
+  and the hosts pod must run one build, and a restart pulled `latest`
+  again. From `main`, pin a commit's image or a digest (docs/csi.md,
+  "Install"). A plugin whose keeper is another build while both pods run
+  their current templates names the moving tag as the cause.
 - **A tree volume's stop does not wait for a take that keeps failing.** The
   release no longer waits on a tree whose queue take is failing (a failed
   builder's included): the volume is released with that tree's entries still
@@ -124,7 +161,10 @@ design was reviewed on 2026-10-12.
   kubelet's target with the pod's context (`Agentfs-Pod`, `Agentfs-Namespace`,
   `Agentfs-Pod-Uid`, `Agentfs-Node` trailers); there is no NodeStage. A crashed
   host, or a restarted plugin, opens every published view again, stacked over
-  the stale mounts, rebinding each client. One pod per claim: a second is
+  the stale mounts, rebinding each client. Only NodeUnpublish ends a view's
+  record: an open the new host refuses keeps it, and one refused for a
+  reason that can pass is tried again with backoff (docs/csi.md,
+  "Recovery"). One pod per claim: a second is
   refused (`several pods on one volume are not built`). DeleteVolume of a root
   claim drains the volume through a host and keeps its directory
   (`csi.retained.json`); a static PV mounts a kept volume again. A **fork
@@ -164,6 +204,81 @@ design was reviewed on 2026-10-12.
   workflows. The recording engine is covered by its Rust tests.
 
 ### Added
+
+- **Remote-backed CSI volumes.** A class with `homeRemote: <remote>` keeps
+  each volume's history on that remote of its profile, its home, and a node
+  only a cache: the PV names no node, so the pod lands on any node and a
+  drain moves it. CreateVolume makes the volume on the home (`agentfs init
+  --home`, a retry adopting the prefix of the same name) and keeps nothing on
+  the node; the handle is `<pv>.home-<remote>`, and only ReadWriteOncePod is
+  accepted. One ref on the home coordinates the nodes, `line`
+  (`refs/agentfs/<volume>/v<major>/line`): a commit whose
+  `Agentfs-Line-*` trailers name its kind (create, take, stage or release),
+  the pod uid that holds it (its hold) and every carried tip. A start takes
+  the line for its pod, leased at the value it read, lays the cache out from
+  the take's tips with full history, and serves only once its `VolumeStaged`
+  lands on the line (`agentfs host --home`); it waits (exit 69,
+  `Unavailable`) while the home cannot serve it. Every write to the home is
+  one `git push --atomic` of the changed tips and a new `line`, `line`
+  leased with `--force-with-lease` at the value the writer last landed and
+  each tip a fast-forward; a home must advertise `atomic`. A write whose
+  result is unknown is judged by reading `line` back, never sent again
+  blindly. A planned move's NodeUnpublish answers `Aborted` until the
+  home's line holds every recorded change and the line is released, with
+  no deadline. After a node's death the new pod takes the line, saving the
+  value it overtook under `fenced/<hold>/line`; the dead pod's later writes
+  land nothing (`tree HomeOvertaken`) and save only what the line lacks,
+  under `fenced/<its hold>/` (`tree PushFenced`). The volume's other
+  mirrors trail its home: they are sent only values at or before the last
+  stage or release that landed on the line, and nothing once the cache is
+  fenced (`tree MirrorHeldBack`). A start whose home redirects waits as
+  `Redirected`, and the CO is told to fix the URL. DeleteVolume keeps the
+  volume on its home. Homes made before this change are not read: replace
+  every node plugin pod (the chart uses `OnDelete`) before moving a
+  remote-backed volume.
+  `agentfs.home.unsettled_age` and the example alert `AgentfsHomeUnsettled`
+  report a home left behind; `agentfs.home.fenced_saves`
+  (`AgentfsHomeFencedSaves`) a forced move's tail saved under `fenced/`,
+  `agentfs.home.stops_refused` (`AgentfsHomeStopRefused`, by `reason`) a
+  planned stop refused for a live fork or an unsettled home, and
+  `agentfs.home.forks_left` (`AgentfsHomeForksLeft`) forks a lay-out left on
+  the home; a host flushes them at its exit. A lagging mirror of a
+  remote-backed volume catches up from the new node's cache after a move, a
+  patch on a base older than the move lands, a fenced tail or a stage never
+  served reaches no mirror, and a stop that ended without the home settled
+  is refused (service tests), which the host turns into a non-zero exit. The new pod of a
+  planned move starts only once the old node's leaving has settled: the
+  driver now has the attach step (below). Forks of remote-backed volumes and homes on a disk attached where
+  the pod lands are not built (docs/csi.md, "Remote-backed volumes").
+
+- **The CSI driver's attach step.** The CSIDriver says
+  `attachRequired: true`, and a controller Deployment runs csi-attacher
+  (pinned by digest, its own account, leader election) beside
+  `agentfs-csi --controller-only`, which answers ControllerPublish and
+  ControllerUnpublish and does no work. It runs two replicas that prefer
+  different nodes, at priority `system-cluster-critical`, with livenessprobe
+  on its socket and a PodDisruptionBudget of `maxUnavailable: 1`, so a
+  drain of the leader's node leaves the other replica to take the lease. Kubernetes attaches a ReadWriteOnce
+  or ReadWriteOncePod volume to one node at a time, and detaches it only once
+  the old node's kubelet has unpublished it, so a remote-backed volume's new
+  pod waits (a `FailedAttachVolume` event) until the home holds every change of the
+  old one, under a plain `kubectl drain`. A node-homed volume is attached
+  only to the node its PV names. The node plugin's account may now read
+  VolumeAttachments, as csi-provisioner needs for a driver that attaches.
+  `attachRequired` is immutable: an install
+  from before this deletes the CSIDriver object
+  (`kubectl delete csidriver agentfs.mcurcio.github.io`) before
+  `kubectl apply -k deploy/csi` or `helm upgrade` (docs/csi.md,
+  "Requirements"). Deleting the CSIDriver unmounts nothing, but rolling a
+  node of a release before the hosts pod stops its hosts: a pod left running
+  on one of its volumes reads `ENOTCONN` until it is deleted, so drain the
+  node first (docs/runbooks/upgrading-the-csi-driver.md). A volume an earlier release
+  made, its context `{profile, volume}` (or a static PV's `volumeName` and
+  `onDelete`) with no identity record, reads as a volume on its node: it is
+  attached to the node its PV names, and NodePublish serves it, adopting a
+  static PV that release never published when the volume on the disk has
+  its name. `ci/e2e-csi-upgrade-from-main.sh` upgrades a volume in use from
+  main's driver as the upgrade runbook says.
 
 - **Failed takes are visible.** A take that fails writes `tree TakeFailed`
   when it starts failing; the metrics `agentfs.takes.failing` and

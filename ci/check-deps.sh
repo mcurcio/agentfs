@@ -10,6 +10,10 @@
 # each built alone, so agentfs-lines' I/O half (its `io` feature) is off and
 # a call into it does not compile; and what each links holds no git, no
 # operating-system binding, no OpenTelemetry and never that feature.
+# The transport (agentfs-transport): it links no git2, libgit2-sys, russh or
+# tokio, and builds alone, so agentfs-git without its `libgit2` feature
+# builds; the recording engine's libgit2 and SSH transports are
+# agentfs-core's own (`remote`).
 # The recording engine is refused here, not by the ranks: its rank is the
 # tree engine's, until M9 deletes it (docs/development.md, "Build settings").
 # The ranks refuse the FUSE layer.
@@ -72,3 +76,10 @@ pure_links() { # label cargo-tree-output
 }
 pure_links referee "$(cargo tree --locked -p agentfs-referee -e normal,features --prefix none --format '{p}')"
 pure_links forms "$(cargo tree --locked -p agentfs-forms -e normal,features --prefix none --format '{p}')"
+
+found=$(cargo tree --locked -p agentfs-transport -e normal --prefix none --format '{p}' |
+  awk '{print $1}' | grep -Ex 'git2|libgit2-sys|russh|tokio' | sort -u || true)
+[ -z "$found" ] || fail "transport links $(echo "$found" | tr '\n' ' ')"
+echo "ok   transport"
+cargo check --locked --quiet -p agentfs-transport --lib || fail "transport alone does not build"
+echo "ok   transport alone"

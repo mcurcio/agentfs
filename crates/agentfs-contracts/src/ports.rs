@@ -14,7 +14,9 @@ use crate::pod::PodContext;
 use crate::replication::CommitId;
 use crate::tree::{ForkId, TreeId};
 use crate::trees::{ForkFacts, ForkSettings, TreesEvent};
-use crate::volume::{EnsureOutcome, IoKind, VolumeError, VolumeEvent, VolumeIdentity, VolumeState};
+use crate::volume::{
+    EnsureOutcome, IoKind, VolumeError, VolumeEvent, VolumeId, VolumeIdentity, VolumeState,
+};
 
 /// A store write or read that failed. A failed write changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,7 +57,7 @@ pub trait StateArea {
     fn inspect(&self) -> Result<Found, VolumeError>;
 
     /// Under the state area's lock, inspects again: still `Nothing`, writes the
-    /// identity file (a new id), the repository and its Root commit (carrying
+    /// identity file (`id`, else a new random id), the repository and its Root commit (carrying
     /// `at`), the journal, then `format`, all under the `initializing` marker,
     /// and answers `Created`; a volume there by now (another launcher raced),
     /// writes nothing and answers its identity with `Found`. The Root commit
@@ -68,6 +70,7 @@ pub trait StateArea {
     fn create(
         &mut self,
         name: &VolumeName,
+        id: Option<VolumeId>,
         root_owner: Option<FileOwner>,
         at: &PodContext,
     ) -> Result<(VolumeIdentity, EnsureOutcome), VolumeError>;

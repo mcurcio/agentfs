@@ -15,3 +15,8 @@ storageClasses:
   - name: agentfs-fork
     parameters:
       fork: "true"
+  - name: agentfs-home
+    parameters:
+      profile: example
+      volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
+      homeRemote: origin

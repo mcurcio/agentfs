@@ -1,36 +1,78 @@
 #!/usr/bin/env bash
-# End-to-end test of the CSI chart's git server (server.enabled,
-# docs/helm.md "The git server") on a one-node kind cluster: the chart from
-# this tree with charts/agentfs-csi/ci/server.yaml, its server on the
-# cluster's default StorageClass with the chart's own random password, and
-# a profile naming it as a remote with the credentials the chart wires
-# into the node plugin. The volume's host pushes its prefix to the server,
-# and a push from the runner shows the server takes other pushes too. Each
-# line is one assertion:
+# End-to-end test of the CSI chart's git server as a home (server.enabled,
+# docs/helm.md "The git server", docs/csi.md "Remote-backed volumes") on a
+# one-node kind cluster: the chart from this tree with
+# charts/agentfs-csi/ci/server.yaml, its server on the cluster's default
+# StorageClass with its default certificate, and the class
+# agentfs-server-home (homeRemote: agentfs-server). Each volume has a
+# repository and random logins of its own, over HTTPS. Each line is one
+# assertion:
 #
-#   a. rendering: with the server off, no server object and the plain
-#      credentials Secret; with it on, a Secret, Service and StatefulSet,
-#      and the node plugin projects the `token` key of the very Secret
-#      whose `htpasswd` key the server reads;
-#   b. the install's notes name the server's URL and the credentials key;
-#   c. a pod writes a file, recorded in the volume's history: the plugin
-#      logs `not built: remote.server.url (alarms): ` for the volume's host,
-#      and `git ls-remote` through `kubectl port-forward` to the Service
-#      shows the volume's prefix root (refs/agentfs/<volume>/v0/root) at
-#      the volume's root commit; a push from the runner with the chart's
-#      password succeeds; the repository has core.fsync committed (loose
-#      objects synced before the ref);
-#   d. a wrong password is refused, and the server logs the mismatch;
-#   e. the server pod is deleted and comes back with the runner's pushed
-#      ref and the volume's prefix root intact (its claim);
-#   f. `helm upgrade` keeps the password (the chart's lookup).
+#   a. rendering: no node plugin container mounts a key-bearing object (no
+#      Secret volume for the server's logins); the server's token reaches
+#      its setup alone; nothing is made by lookup (two renders are equal);
+#      the server's probes are GET /healthz and server.cgiWorkers reaches
+#      it;
+#      the TLS sources (existingSecret, cert-manager) render; the class
+#      carries its four secret parameters;
+#   b. TLS: plain HTTP is refused, the system's CAs refuse the certificate,
+#      the CA in ConfigMap agentfs-git-server-ca verifies it;
+#   c. a claim gets a repository <install>/<id>.git (<id> its identity's id,
+#      the PV's handle) and a Secret agentfs-home-<pv> whose writer login
+#      <id>-writer.1 reaches it; the login file on the node is 0600; the
+#      pod's write reaches the server after its leaving;
+#   d. two claims: volume 1's login is refused on volume 2's repository;
+#   e. the install login: refused by git on a repository; the admin's
+#      ensure answers an existing repository 200 with no login, refuses a
+#      login it holds with another hash (409) and a volumeId that is not
+#      the path's (400), and is forbidden under another install;
+#   f. the hook (agentfs server-hook pre-receive): a root moved without
+#      `line`, a deletion, a writer's inbox ref and refs outside the
+#      volume's prefix are refused, and the root is unchanged;
+#   g. a move: a new pod on the claim reads the old pod's write (the
+#      host's leased line updates are accepted); the volume's login and
+#      settings leave the node with it, and its cache stays there, settled;
+#   h. a deleted claim: DeleteVolume revokes its logins (refused at once)
+#      and keeps its repository and Secret, and the plugin's eviction
+#      watch removes the volume's settled cache; ensure with the Secret's
+#      hashes gives them back, a commit (/admin/v1/commit through nginx)
+#      keeps the install login from adding another, and a static PV of the same identity
+#      attaches the kept volume to a new claim whose pod reads the write;
+#   i. a new default certificate is published and a new claim is made
+#      with it; ref locks planted in a repository are gone after the
+#      server's restart, and its setup names each;
+#   j. admission: a class without its secret parameters is refused, and
+#      the node plugin's account may create no Secret but a home's;
+#   k. a second install (`install add`): its login creates only under its
+#      own name, with the hash of a login made here, and that login
+#      reaches nothing of the first's; `install rotate` refuses its old
+#      login and serves the new one;
+#   l. a writer's login rotated: `rotate finish` exits 75 while the pod
+#      serves with generation 1, and finishes once the restarted pod
+#      serves with generation 2 from the Secret, generation 1 then
+#      refused; many blobs, more than server.producerMaxBytes together,
+#      land in one stage of the writer's; a producer's patch, pushed to
+#      /inbox with the volume's producer login, lands with the restarted
+#      pod's stage, and the producer may not write the root;
+#   m. the NetworkPolicy: on by default, admitting the node plugin alone
+#      (every step above runs through it); a pod outside the
+#      chart cannot connect to the server until it is one of
+#      server.networkPolicy.extraPeers. kindnet, kind's CNI, enforces it.
+#   n. a claim made while the server is down binds once it is back;
+#   o. concurrency: while one push is held in its pre-receive hook past
+#      60 s, another volume's ls-remote is answered, and the held push
+#      gets its hook's answer, not nginx's timeout (its repository sends
+#      no keepalive meanwhile, so nginx reads nothing for 70 s);
+#   p. supervision: fcgiwrap killed, the container restarts (its log names
+#      fcgiwrap), the pod is Ready again and a writer's login reads its
+#      repository.
 #
-# Needs docker, kind, kubectl, helm and git, a kind cluster $KIND_CLUSTER
-# (default agentfs-server) made from ci/kind/cluster.yaml with the images
-# agentfs:ci and agentfs-git-server:ci loaded, and FUSE on the host.
-# Locally:
+# Needs docker, kind, kubectl, helm, curl, git and jq, a kind cluster
+# $KIND_CLUSTER (default agentfs-server) made from ci/kind/cluster.yaml
+# with the images agentfs:ci and agentfs-git-server:ci loaded, and FUSE on
+# the host. Locally:
 #
-#   docker build -t agentfs:ci . && docker build -t agentfs-git-server:ci examples/docker/git-server
+#   docker build -t agentfs:ci . && docker build -t agentfs-git-server:ci --build-arg AGENTFS_IMAGE=agentfs:ci examples/docker/git-server
 #   kind create cluster --name agentfs-server --config ci/kind/cluster.yaml --image "$KIND_NODE_IMAGE"
 #   kind load docker-image agentfs:ci agentfs-git-server:ci --name agentfs-server
 #   ci/e2e-chart-server.sh        # ci/e2e-chart-server.sh diagnose after a failure
@@ -42,13 +84,16 @@ DNS=agentfs-csi
 APPS=agentfs-csi-e2e-server
 CHART=charts/agentfs-csi
 VALUES=$CHART/ci/server.yaml
-BASE=/var/lib/agentfs-csi/volumes
 PLUGIN_LABEL=app.kubernetes.io/name=agentfs-csi-node
+NODE_STATE=/var/lib/agentfs-csi/node
 SERVER=agentfs-git-server
-PORT=18080
+HOST=$SERVER.$DNS.svc
+INSTALL=local
+PORT=18443
 WORK=$(mktemp -d)
+CA=$WORK/ca.crt
 PF=
-# A refused password fails git at once instead of prompting.
+# A refused login fails git at once instead of prompting.
 export GIT_TERMINAL_PROMPT=0
 
 kd() { kubectl -n "$DNS" "$@"; }
@@ -60,7 +105,7 @@ diagnose() {
   kubectl get nodes -o wide
   kubectl get pods -A -o wide
   kubectl get pv,storageclass -o wide
-  kd get statefulset,pvc,secret -o wide
+  kd get statefulset,pvc,secret,configmap -o wide
   ka get pvc,pods -o wide
   ka describe pvc
   ka describe pods
@@ -68,7 +113,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 40
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner init git-server; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner setup git-server admin; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=100 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -98,137 +143,114 @@ until_ok() { # seconds message command...
   done
   pass "$message"
 }
+# Fails unless <command...> fails.
+refused() { # message command...
+  local message=$1
+  shift
+  if "$@" >"$WORK/refused.log" 2>&1; then
+    fail "$message: it was accepted"
+  fi
+  pass "$message"
+}
 
 plugin() { kd get pod -l "$PLUGIN_LABEL" -o jsonpath='{.items[0].metadata.name}'; }
-plugin_log() { kd logs "$(plugin)" -c agentfs-csi; }
-# The volume's history, in the node plugin: <path>'s bytes at root
-# (docs/trees.md).
-history_file() { # pv path
-  kd exec "$(plugin)" -c agentfs-csi -- git --git-dir "$BASE/$1/state/history.git" \
-    show "root:files/$(tree_git_fanned "$2")"
+# The plugin's node's agentfs-csi logs: the plugin's and the hosts pod's.
+plugin_log() { agentfs_node_log "$(kd get pod "$(plugin)" -o jsonpath='{.spec.nodeName}')"; }
+render() { helm template agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" "$@"; }
+
+# A login: `<user>:<password>`, from a Secret's username and password.
+secret_login() { # secret
+  local user pass
+  user=$(kd get secret "$1" -o jsonpath='{.data.username}' | base64 -d)
+  pass=$(kd get secret "$1" -o jsonpath='{.data.password}' | base64 -d)
+  printf '%s:%s' "$user" "$pass"
 }
-history_file_is() { [ "$(history_file "$1" "$2" 2>/dev/null)" = "$3" ]; } # pv path content
-not_built_logged() { # pv
-  local said # captured first: grep -q closing a pipe would fail it (pipefail)
-  said=$(plugin_log 2>/dev/null)
-  grep -qF "[host $1] not built: remote.server.url (alarms): " <<<"$said"
+# git over the port-forward, by the Service's name, trusting the CA.
+g() { # login git-args...
+  local login=$1
+  shift
+  git -c "http.sslCAInfo=$CA" -c "http.curloptResolve=$HOST:$PORT:127.0.0.1" \
+    -c "http.extraHeader=Authorization: Basic $(printf %s "$login" | base64 -w0)" "$@"
 }
-# The volume's root commit, in the node plugin.
-history_root() { # pv
-  kd exec "$(plugin)" -c agentfs-csi -- git --git-dir "$BASE/$1/state/history.git" rev-parse root
-}
-# The server's volume prefix roots (refs/agentfs/<volume>/v0/root): one
-# `<oid> <ref>` line each.
-prefix_roots() {
+repo_url() { echo "https://$HOST:$PORT/git/$1.git"; } # <install>/<id>
+inbox_url() { echo "https://$HOST:$PORT/inbox/$1.git"; } # <install>/<id>
+# A ref's value on the server, read with <login>.
+remote_ref() { # login repo ref
   local said
-  said=$(git ls-remote --refs "$(url "$PASSWORD")") || return 1
-  grep -E '	refs/agentfs/[^/]+/v0/root$' <<<"$said" || true
-}
-# The server holds the volume's root commit as its prefix root.
-prefix_root_is() { # oid
-  local roots
-  roots=$(prefix_roots) || return 1
-  grep -q "^$1	" <<<"$roots"
-}
-# The token as the chart made it: `username=` and `password=` lines.
-token() { kd get secret "$SERVER" -o jsonpath='{.data.token}' | base64 -d; }
-url() { # password
-  echo "http://agentfs:$1@127.0.0.1:$PORT/git/history.git"
-}
-remote_ref() { # ref
-  local said
-  said=$(git ls-remote "$(url "$PASSWORD")" "$1") || return 1
+  said=$(g "$1" ls-remote "$(repo_url "$2")" "$3") || return 1
   awk '{print $1}' <<<"$said"
+}
+# A login's hash as the server holds it (server_home's LoginHash): {SSHA},
+# salt = SHA-256("agentfs login salt" + password)[..8].
+ssha() { # password
+  python3 -c 'import base64, hashlib, sys
+p = sys.argv[1].encode()
+salt = hashlib.sha256(b"agentfs login salt" + p).digest()[:8]
+print("{SSHA}" + base64.b64encode(hashlib.sha1(p + salt).digest() + salt).decode())' "$1"
+}
+# The `logins` of an ensure request: each `<user>:<password>` as its hash.
+logins_json() { # login...
+  local login out="" sep=""
+  for login in "$@"; do
+    out="$out$sep{\"user\":\"${login%%:*}\",\"hash\":\"$(ssha "${login#*:}")\"}"
+    sep=,
+  done
+  echo "[$out]"
+}
+# POST /admin/v1/ensure with <login>: prints `<status> <body>`.
+ensure() { # login install path volume volumeId [logins-json]
+  local status
+  status=$(curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -u "$1" \
+    -o "$WORK/ensure.json" -w '%{http_code}' -H 'content-type: application/json' \
+    --data "{\"install\":\"$2\",\"path\":\"$3\",\"role\":\"home\",\"volume\":\"$4\",\"volumeId\":\"$5\",\"logins\":${6:-[]}}" \
+    "https://$HOST:$PORT/admin/v1/ensure")
+  echo "$status $(cat "$WORK/ensure.json")"
+}
+# POST /admin/v1/commit with <login>: prints `<status> <body>`.
+commit() { # login install path logins-json
+  local status
+  status=$(curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -u "$1" \
+    -o "$WORK/commit.json" -w '%{http_code}' -H 'content-type: application/json' \
+    --data "{\"install\":\"$2\",\"path\":\"$3\",\"logins\":$4}" \
+    "https://$HOST:$PORT/admin/v1/commit")
+  echo "$status $(cat "$WORK/commit.json")"
 }
 port_forward() {
   [ -z "$PF" ] || kill "$PF" 2>/dev/null || true
-  kd port-forward "svc/$SERVER" "$PORT:8080" >"$WORK/port-forward.log" 2>&1 &
+  kd port-forward "svc/$SERVER" "$PORT:8443" >"$WORK/port-forward.log" 2>&1 &
   PF=$!
-  until_ok 60 "kubectl port-forward reaches the Service" git ls-remote "$(url "$PASSWORD")"
+  until_ok 60 "kubectl port-forward reaches the Service over TLS" \
+    curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -o /dev/null "https://$HOST:$PORT/"
 }
-in_pod() { ka exec writer -- sh -c "$1"; }
+fetch_ca() { kd get configmap agentfs-git-server-ca -o jsonpath='{.data.ca\.crt}' >"$CA"; }
 
-step "(a) rendering"
-helm lint --strict "$CHART" -f "$VALUES"
-off=$(helm template agentfs-csi "$CHART" --namespace "$DNS")
-if grep -q "name: $SERVER" <<<"$off"; then
-  fail "with server.enabled false the chart renders a server object"
-fi
-pass "the server is off by default: no server object"
-grep -q "secret: { secretName: agentfs-csi-credentials, defaultMode: 0400 }" <<<"$off" ||
-  fail "with the server off, the node plugin's credentials are not the plain Secret"
-pass "with the server off, the node plugin mounts the credentials Secret as before"
-on=$(helm template agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --show-only templates/server.yaml)
-for kind in Secret Service StatefulSet; do
-  grep -q "^kind: $kind$" <<<"$on" || fail "server.yaml renders no $kind"
-done
-pass "server.yaml renders a Secret, a Service and a StatefulSet"
-# The Secret the node plugin projects `token` from, and the one the server
-# reads `htpasswd` from (each captured first: grep -q closing a pipe would
-# fail it under pipefail).
-projected() { # rendered node.yaml
-  local said
-  said=$(grep -A2 -- "- secret:$" <<<"$1")
-  grep -A1 "name: " <<<"$said"
+# A claim on <class> and a pod `<claim>-writer` using it.
+claim_and_pod() { # claim class
+  claim "$1" "$2"
+  pod "$1"
 }
-render() { helm template agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" "$@"; }
-node=$(render --show-only templates/node.yaml)
-token_from=$(projected "$node")
-grep -qx "  *name: $SERVER" <<<"$token_from" || fail "the node plugin does not project Secret $SERVER"
-grep -q "items: \[{ key: token, path: agentfs-server }\]" <<<"$token_from" ||
-  fail "the node plugin does not mount key token of $SERVER as agentfs-server"
-htpasswd_from=$(grep -A1 "secretName: " <<<"$on")
-if ! grep -q "secretName: $SERVER$" <<<"$htpasswd_from" ||
-  ! grep -q "items: \[{ key: htpasswd, path: htpasswd }\]" <<<"$htpasswd_from"; then
-  fail "the server does not read key htpasswd of Secret $SERVER"
-fi
-pass "one Secret: the server reads its htpasswd, the node plugin its token as agentfs-server"
-on=$(render --show-only templates/server.yaml --set server.credentials.existingSecret=mine)
-if grep -q "^kind: Secret$" <<<"$on"; then
-  fail "with server.credentials.existingSecret the chart still makes its Secret"
-fi
-grep -q "secretName: mine$" <<<"$on" || fail "with server.credentials.existingSecret the server reads another Secret"
-token_from=$(projected "$(render --show-only templates/node.yaml --set server.credentials.existingSecret=mine)")
-grep -qx "  *name: mine" <<<"$token_from" ||
-  fail "with server.credentials.existingSecret the node plugin projects another Secret"
-pass "server.credentials.existingSecret replaces the chart's Secret for both"
-
-step "(b) install"
-kubectl apply -f deploy/csi/namespace.yaml
-helm install agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --wait --timeout 5m
-kd rollout status "statefulset/$SERVER" --timeout=180s
-kd wait --for=condition=Ready pod -l "$PLUGIN_LABEL" --timeout=180s
-notes=$(helm get notes agentfs-csi --namespace "$DNS")
-assert_contains "$notes" "url = http://$SERVER.$DNS.svc:8080/git/history.git" "the notes name the server's URL"
-assert_contains "$notes" "agentfsCredentials = /etc/agentfs-csi/credentials/agentfs-server" \
-  "the notes name the credentials key"
-PASSWORD=$(token | sed -n 's/^password=//p')
-[ ${#PASSWORD} = 32 ] || fail "the chart's password is not 32 characters"
-pass "the chart made a random password"
-kubectl apply -f - <<EOF
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: $APPS
-  labels:
-    pod-security.kubernetes.io/enforce: restricted
-EOF
-
-step "(c) a pod writes: the volume's host pushes its prefix; the runner's push works"
-ka apply -f - <<EOF
+claim() { # claim class
+  ka apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: data
+  name: $1
 spec:
-  storageClassName: agentfs-server
-  accessModes: [ReadWriteOnce]
+  storageClassName: $2
+  accessModes: [ReadWriteOncePod]
   resources: { requests: { storage: 1Gi } }
----
+EOF
+}
+pod() { # claim
+  pod_apply "$1"
+  pod_ready "$1"
+}
+pod_apply() { # claim
+  ka apply -f - <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
-  name: writer
+  name: $1-writer
 spec:
   automountServiceAccountToken: false
   terminationGracePeriodSeconds: 5
@@ -251,67 +273,527 @@ spec:
         - { name: data, mountPath: /data, mountPropagation: HostToContainer }
   volumes:
     - name: data
-      persistentVolumeClaim: { claimName: data }
+      persistentVolumeClaim: { claimName: $1 }
 EOF
-ka wait --for=condition=Ready pod/writer --timeout=300s >/dev/null || fail "the writer never became Ready"
-PV=$(ka get pvc data -o jsonpath='{.spec.volumeName}')
-[ -n "$PV" ] || fail "the claim is not bound"
-echo "volume $PV"
+}
+pod_ready() { # claim
+  ka wait --for=condition=Ready "pod/$1-writer" --timeout=300s >/dev/null ||
+    fail "the pod on claim $1 never became Ready"
+}
+# Deletes the pod on <claim> and waits for its volume's leaving to settle.
+leave() { # claim handle
+  local before
+  before=$(lefts "$2")
+  ka delete pod "$1-writer" --wait=true
+  until_ok 180 "the plugin logs: volume $2 left this node" left_since "$2" "$before"
+}
+# How many times the plugin logged <pv>'s volume leaving this node.
+lefts() { # handle
+  local said # captured first: grep closing a pipe would fail it (pipefail)
+  said=$(plugin_log 2>/dev/null)
+  grep -cF "volume $1 left this node" <<<"$said" || true
+}
+left_since() { [ "$(lefts "$1")" -gt "$2" ]; } # handle count
+# <path>'s content at <ref> of <repo> on the server, read with <login>.
+server_file() { # login repo ref path
+  rm -rf "$WORK/read.git"
+  git init -q --bare "$WORK/read.git"
+  g "$1" --git-dir "$WORK/read.git" fetch -q "$(repo_url "$2")" "$3:refs/read" || return 1
+  git --git-dir "$WORK/read.git" show "refs/read:files/$(tree_git_fanned "$4")"
+}
+# The phase of <id>'s cache on the plugin's node (as lib.sh's cache_phase,
+# through the plugin pod); nothing when the node holds no cache of it.
+server_cache_phase() { # id
+  kd exec "$(plugin)" -c agentfs-csi -- cat "$NODE_STATE/caches/$1/phase.json" 2>/dev/null |
+    jq -r '.phase.kind' 2>/dev/null || true
+}
+pv_of() { ka get pvc "$1" -o jsonpath='{.spec.volumeName}'; }
+handle_of() { kubectl get pv "$1" -o jsonpath='{.spec.csi.volumeHandle}'; } # pv
+
+step "(a) rendering"
+helm lint --strict "$CHART" -f "$VALUES"
+off=$(helm template agentfs-csi "$CHART" --namespace "$DNS")
+if grep -q "name: $SERVER$" <<<"$off"; then
+  fail "with server.enabled false the chart renders a server object"
+fi
+pass "the server is off by default: no server object"
+grep -q -- "--server-url" <<<"$off" && fail "with no server the node plugin is given --server-url"
+pass "with no server the node plugin is given no server"
+[ "$(render)" = "$(render)" ] || fail "two renders differ: the chart makes something at render time"
+pass "two renders are equal: nothing is made by lookup"
+rendered=$(render)
+secrets=$(grep -A2 "^kind: Secret$" <<<"$rendered" | grep "name:" || true)
+if grep -qE "name: agentfs-(git-server|home)" <<<"$secrets"; then
+  fail "the chart renders a login Secret: the logins are made at run time"
+fi
+pass "the chart renders no login Secret"
+node=$(render --show-only templates/node.yaml)
+for secret in agentfs-git-server-install agentfs-home; do
+  if grep -q "secretName: $secret" <<<"$node" || grep -q "name: $secret" <<<"$node"; then
+    fail "the node plugin mounts Secret $secret"
+  fi
+done
+pass "the node plugin mounts no login: it reads the install login per call, the kubelet hands it each volume's"
+grep -q -- "--server-url=https://$HOST:8443" <<<"$node" || fail "the node plugin is not given the server's HTTPS URL"
+pass "the node plugin is given --server-url=https://$HOST:8443"
+server=$(render --show-only templates/server.yaml)
+grep -q "automountServiceAccountToken: false" <<<"$server" || fail "the server pod automounts its token"
+assert_eq 1 "$(grep -c "name: api-token, mountPath:" <<<"$server")" "the server's token is mounted into one container"
+token_in=$(awk '/^        - name: /{c=$3} /name: api-token, mountPath:/{print c}' <<<"$server")
+assert_eq setup "$token_in" "that container is the setup"
+assert_eq 2 "$(grep -c 'httpGet: { path: /healthz, port: https, scheme: HTTPS }' <<<"$server")" \
+  "the server's readiness and liveness probes are GET /healthz over HTTPS"
+grep -q "tcpSocket" <<<"$server" && fail "the server keeps a TCP probe, which sees nginx alone"
+pass "and no TCP probe"
+workers=$(render --show-only templates/server.yaml --set server.cgiWorkers=5)
+grep -A1 "name: GIT_SERVER_CGI_WORKERS" <<<"$workers" | grep 'value: "5"' >/dev/null ||
+  fail "server.cgiWorkers does not reach the server's GIT_SERVER_CGI_WORKERS"
+pass "server.cgiWorkers reaches the server's GIT_SERVER_CGI_WORKERS"
+grep -q -- "--tls=generated" <<<"$server" || fail "the default certificate is not the setup's"
+pass "by default the setup makes the certificate"
+ext=$(render --show-only templates/server.yaml --set server.tls.existingSecret=mine)
+grep -q -- "--tls=external" <<<"$ext" || fail "with server.tls.existingSecret the setup still makes a certificate"
+grep -q "secretName: mine" <<<"$ext" || fail "with server.tls.existingSecret the server does not mount it"
+pass "server.tls.existingSecret: the server serves that Secret"
+cm=$(render --show-only templates/server.yaml --set server.tls.certManager.issuerRef.name=ca \
+  --set server.tls.certManager.issuerRef.kind=Issuer --set 'server.tls.extraNames[0]=git.example.test')
+grep -q "^kind: Certificate$" <<<"$cm" || fail "server.tls.certManager renders no Certificate"
+grep -q "git.example.test" <<<"$cm" || fail "the Certificate lacks server.tls.extraNames"
+grep -q "secretName: agentfs-git-server-tls" <<<"$cm" || fail "the Certificate's Secret is not the server's"
+pass "server.tls.certManager: a Certificate for the Service's names and extraNames (rendered only)"
+classes=$(render --show-only templates/storageclasses.yaml)
+for p in "csi.storage.k8s.io/provisioner-secret-name: agentfs-git-server-install" \
+  "csi.storage.k8s.io/node-publish-secret-name: agentfs-home-\${pv.name}"; do
+  grep -qF "$p" <<<"$classes" || fail "the class agentfs-server-home lacks $p"
+done
+pass "the class agentfs-server-home carries the install login and each volume's"
+
+policy=$(render --show-only templates/server.yaml | awk '/^kind: NetworkPolicy$/,/^---$/')
+assert_eq "agentfs-csi-node agentfs-csi-hosts" \
+  "$(sed -n 's/^ *app.kubernetes.io\/name: //p' <<<"$policy" | grep -v "^$SERVER$" | xargs)" \
+  "the server's NetworkPolicy admits the node plugin and the hosts pod alone"
+grep -q "port: 8443 }" <<<"$policy" || fail "the server's NetworkPolicy does not name the server's port"
+pass "on the server's port"
+no_policy=$(render --show-only templates/server.yaml --set server.networkPolicy.enabled=false)
+if grep -q "^kind: NetworkPolicy$" <<<"$no_policy"; then
+  fail "server.networkPolicy.enabled=false still renders the NetworkPolicy"
+fi
+pass "server.networkPolicy.enabled=false renders none"
+extra=$(render --show-only templates/server.yaml --set-json 'server.networkPolicy.extraPeers=[{"ipBlock":{"cidr":"192.0.2.0/24"}}]')
+grep -q "cidr: 192.0.2.0/24" <<<"$extra" || fail "server.networkPolicy.extraPeers are not admitted"
+pass "server.networkPolicy.extraPeers are admitted"
+
+step "(b) install, and TLS"
+kubectl apply -f deploy/csi/namespace.yaml
+helm install agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --wait --timeout 5m
+kd rollout status "statefulset/$SERVER" --timeout=180s
+kd wait --for=condition=Ready pod -l "$PLUGIN_LABEL" --timeout=180s
+notes=$(helm get notes agentfs-csi --namespace "$DNS")
+assert_contains "$notes" "https://$HOST:8443/git/$INSTALL/<volume>.git" "the notes name the repositories' URL"
+fetch_ca
+grep -q "BEGIN CERTIFICATE" "$CA" || fail "ConfigMap agentfs-git-server-ca holds no certificate"
+pass "the setup published the CA"
+INSTALL_LOGIN=$(secret_login agentfs-git-server-install)
+assert_eq "$INSTALL" "${INSTALL_LOGIN%%:*}" "the setup published the install login, user $INSTALL"
 port_forward
-in_pod 'printf one > /data/one.txt'
-until_ok 120 "the volume's history has one.txt" history_file_is "$PV" one.txt one
-until_ok 60 "the plugin logs: [host $PV] not built: remote.server.url (alarms): " not_built_logged "$PV"
-ROOT=$(history_root "$PV")
-until_ok 120 "the server holds the volume's root $ROOT as its prefix root" prefix_root_is "$ROOT"
-if git ls-remote --refs "$(url "$PASSWORD")" | cut -f2 | grep -v -E '^refs/(notes/)?agentfs/[^/]+/v0/'; then
-  fail "the server holds a ref outside the volume's prefix before the runner's push"
-fi
-pass "every ref on the server is under the volume's prefix"
-# The server works: a push from the runner with the chart's password.
-RUNNER=refs/heads/ci-runner
-git init -q "$WORK/runner"
-printf runner >"$WORK/runner/runner.txt"
-git -C "$WORK/runner" add runner.txt
-git -C "$WORK/runner" -c user.name=ci -c user.email=ci@example.invalid commit -q -m "from the runner"
-PUSHED=$(git -C "$WORK/runner" rev-parse HEAD)
-git -C "$WORK/runner" push -q "$(url "$PASSWORD")" "HEAD:$RUNNER" || fail "a push with the chart's password failed"
-assert_eq "$PUSHED" "$(remote_ref "$RUNNER")" "a push from the runner with the chart's password lands"
-# A small push arrives as loose objects, which git's default core.fsync
-# leaves unsynced while it syncs the ref (entrypoint.sh).
-assert_eq committed "$(kd exec "$SERVER-0" -c git-server -- git --git-dir /srv/git/history.git config core.fsync)" \
-  "the server fsyncs loose objects before the ref names them"
+refused "plain HTTP is refused" git ls-remote "http://127.0.0.1:$PORT/git/$INSTALL/x.git"
+refused "the system's CAs refuse the certificate" \
+  git -c http.sslCAInfo=/etc/ssl/certs/ca-certificates.crt -c "http.curloptResolve=$HOST:$PORT:127.0.0.1" \
+  ls-remote "$(repo_url "$INSTALL/x")"
+grep -qi "certificate" "$WORK/refused.log" || fail "the refusal is not the certificate's: $(cat "$WORK/refused.log")"
+pass "and the refusal names the certificate"
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: $APPS
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+EOF
 
-step "(d) a wrong password is refused"
-if git ls-remote "$(url wrong-password)" >"$WORK/wrong.log" 2>&1; then
-  fail "the server accepted a wrong password"
+step "(c) a claim gets a repository and a login of its own"
+claim_and_pod one agentfs-server-home
+PV1=$(pv_of one)
+VOL1=$(pv_identity "$PV1" .volume.name)
+ID1=$(handle_of "$PV1")
+REPO1=$INSTALL/$ID1
+echo "volume $PV1: $REPO1 ($VOL1)"
+assert_eq "$ID1 server $REPO1.git" \
+  "$(pv_identity "$PV1" .volume.id) $(pv_identity "$PV1" .home.kind) $(pv_identity "$PV1" .home.path)" \
+  "the PV's identity: its id the handle, its home the repository <install>/<id>.git"
+# Kept for (h), which attaches the volume again by it.
+IDENTITY1=$(kubectl get pv "$PV1" -o jsonpath='{.spec.csi.volumeAttributes.identity}')
+assert_eq "agentfs-home-$PV1" "$(kubectl get pv "$PV1" -o jsonpath='{.spec.csi.nodePublishSecretRef.name}')" \
+  "the PV names its own login, agentfs-home-<pv>"
+LOGIN1=$(secret_login "agentfs-home-$PV1")
+assert_eq "$ID1-writer.1" "${LOGIN1%%:*}" "Secret agentfs-home-$PV1 holds the volume's writer login"
+assert_eq "$REPO1.git" "$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')" \
+  "and names its repository"
+kd exec "$SERVER-0" -c admin -- test -d "/srv/git/repos/$REPO1.git" || fail "the server has no repository $REPO1.git"
+pass "the server has the repository $REPO1.git"
+assert_eq 600 "$(kd exec "$(plugin)" -c agentfs-csi -- stat -c %a "$NODE_STATE/logins/$ID1")" \
+  "the node keeps the volume's login under its node state, 0600"
+[ -n "$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")" ] || fail "the login does not read $REPO1's root"
+pass "the volume's login reads its repository's root"
+refs=$(g "$LOGIN1" ls-remote --refs "$(repo_url "$REPO1")" | cut -f2)
+if grep -v -E "^refs/(notes/)?agentfs/$VOL1/v0/" <<<"$refs"; then
+  fail "the repository holds a ref outside the volume's prefix"
 fi
-pass "git ls-remote with a wrong password fails"
-until_ok 30 "the server logs the password mismatch (401)" \
-  sh -c "kubectl -n $DNS logs $SERVER-0 -c git-server | grep 'user \"agentfs\": password mismatch' >/dev/null"
+pass "every ref of the repository is under the volume's prefix"
+ka exec one-writer -- sh -c 'printf homed > /data/homed.txt'
+leave one "$ID1"
+assert_eq homed "$(server_file "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root" homed.txt)" \
+  "the server holds the pod's write after its leaving"
+assert_eq settled "$(server_cache_phase "$ID1")" "the volume left the node, its cache kept there, settled"
 
-step "(e) the server pod is deleted and comes back with the repository"
-uid=$(kd get pod "$SERVER-0" -o jsonpath='{.metadata.uid}')
+step "(d) two claims: one volume's login reaches only its repository"
+claim_and_pod two agentfs-server-home
+PV2=$(pv_of two)
+VOL2=$(pv_identity "$PV2" .volume.name)
+ID2=$(handle_of "$PV2")
+REPO2=$INSTALL/$ID2
+LOGIN2=$(secret_login "agentfs-home-$PV2")
+[ "$LOGIN1" != "$LOGIN2" ] || fail "two volumes have one login"
+[ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "volume 2's login does not read its root"
+pass "volume 2's login reads its own repository"
+refused "volume 1's login is refused on volume 2's repository" g "$LOGIN1" ls-remote "$(repo_url "$REPO2")"
+refused "volume 2's login is refused on volume 1's repository" g "$LOGIN2" ls-remote "$(repo_url "$REPO1")"
+
+step "(e) the install login"
+refused "the install login is refused by git on a repository" g "$INSTALL_LOGIN" ls-remote "$(repo_url "$REPO1")"
+said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1")
+assert_eq 200 "${said%% *}" "ensure of an existing repository answers 200"
+grep -q "password" <<<"$said" && fail "ensure answered a password: $said"
+pass "and no login crosses the network"
+said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1" "$(logins_json "$ID1-writer.1:not-its-password")")
+assert_eq 409 "${said%% *}" "ensure of a login the server holds with another hash is refused"
+LOGIN1=$(secret_login "agentfs-home-$PV1")
+[ -n "$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")" ] || fail "the refused ensure changed the volume's login"
+pass "and the login it holds still reads the repository"
+said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" 00000000-0000-4000-8000-000000000000)
+assert_eq 400 "${said%% *}" "ensure with a volumeId that is not the path's is refused"
+said=$(ensure "$INSTALL_LOGIN" other-install "other-install/$ID1.git" "$VOL1" "$ID1")
+assert_eq 403 "${said%% *}" "ensure under another install is forbidden"
+said=$(ensure "x${INSTALL_LOGIN#?}" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1")
+assert_eq 401 "${said%% *}" "ensure with another user is unauthorized"
+
+step "(f) the hook takes only the volume's own prefix, forward"
+ROOT1=$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")
+git init -q "$WORK/stray"
+git -C "$WORK/stray" -c user.name=ci -c user.email=ci@example.invalid commit -q --allow-empty -m stray
+push1() { g "$LOGIN1" -C "$WORK/stray" push "$(repo_url "$REPO1")" "$@"; }
+refused "a non-fast-forward root is refused" push1 "+HEAD:refs/agentfs/$VOL1/v0/root"
+refused "a deletion is refused" push1 ":refs/agentfs/$VOL1/v0/line"
+refused "an inbox ref is refused" push1 "HEAD:refs/agentfs/$VOL1/v0/inbox/0000000001"
+refused "another volume's prefix is refused" push1 "HEAD:refs/agentfs/$VOL2/v0/root"
+grep -q "agentfs: push refused:" "$WORK/refused.log" || fail "the refusal is not the hook's: $(cat "$WORK/refused.log")"
+assert_eq "$ROOT1" "$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")" "the root is unchanged"
+
+step "(g) a move: a new pod reads the old pod's write"
+pod one
+assert_eq homed "$(ka exec one-writer -- cat /data/homed.txt)" "the new pod reads homed.txt"
+ka exec one-writer -- sh -c 'printf moved > /data/moved.txt'
+leave one "$ID1"
+assert_eq moved "$(server_file "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root" moved.txt)" \
+  "the server holds the new pod's write: its leased line updates landed"
+kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/logins/$ID1" ||
+  fail "the volume left the node, and its login stayed there"
+kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/homes/$ID1.config" ||
+  fail "the volume left the node, and its settings stayed there"
+pass "a volume that left the node took its login and settings with it"
+
+step "(h) a deleted claim: its logins revoked, its repository kept and attached again"
+ka delete pvc one --wait=true
+until_ok 120 "the PV $PV1 is gone" sh -c "! kubectl get pv $PV1"
+# No PersistentVolume names the volume: the plugin's eviction watch removes
+# its settled cache (`agentfs evict`), before the static PV below names it
+# again.
+no_cache1() { kd exec "$(plugin)" -c agentfs-csi -- test ! -e "$NODE_STATE/caches/$ID1"; }
+until_ok 120 "the plugin's eviction watch evicts the deleted volume's settled cache" no_cache1
+kept_line() { plugin_log | grep -F "kept volume $ID1 on agentfs-server: repository $REPO1.git kept, its logins revoked"; }
+until_ok 30 "the plugin logs the volume kept on agentfs-server, its logins revoked" kept_line
+kd get secret "agentfs-home-$PV1" >/dev/null || fail "the claim's deletion removed its Secret"
+kd exec "$SERVER-0" -c admin -- test -d "/srv/git/repos/$REPO1.git" || fail "the claim's deletion removed its repository"
+pass "the deleted claim's repository and Secret are kept"
+refused "the deleted claim's login is revoked" g "$LOGIN1" ls-remote "$(repo_url "$REPO1")"
+# The kept volume attached again: its Secret's logins given back to the
+# server (ensure with their hashes), then a static PV of the same identity.
+PRODUCER1="$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.data.producerUsername}' | base64 -d):$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.data.producerPassword}' | base64 -d)"
+said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1" "$(logins_json "$LOGIN1" "$PRODUCER1")")
+assert_eq 200 "${said%% *}" "ensure with the kept Secret's hashes gives its logins back"
+[ -n "$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")" ] || fail "the given-back login does not read the repository"
+pass "the given-back login reads the repository"
+said=$(commit "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$(logins_json "$LOGIN1" "$PRODUCER1")")
+assert_eq 200 "${said%% *}" "commit of the given-back logins answers 200"
+said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1" "$(logins_json "$ID1-writer.9:another-password")")
+assert_eq 409 "${said%% *}" "and the install login adds no login beside committed ones"
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: $PV1-again
+spec:
+  capacity: { storage: 1Gi }
+  accessModes: [ReadWriteOncePod]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: agentfs-server-home
+  claimRef: { namespace: $APPS, name: again }
+  csi:
+    driver: agentfs.mcurcio.github.io
+    volumeHandle: $ID1
+    volumeAttributes:
+      profile: server
+      identity: '$IDENTITY1'
+    nodePublishSecretRef: { name: agentfs-home-$PV1, namespace: $DNS }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: again
+  namespace: $APPS
+spec:
+  storageClassName: agentfs-server-home
+  volumeName: $PV1-again
+  accessModes: [ReadWriteOncePod]
+  resources: { requests: { storage: 1Gi } }
+EOF
+pod again
+assert_eq moved "$(ka exec again-writer -- cat /data/moved.txt)" "the attached claim's pod reads the kept history"
+leave again "$ID1"
+
+step "(i) a new default certificate"
+# A new default certificate: its names' record removed, the pod restarted.
+OLD_CA=$(cat "$CA")
+kd exec "$SERVER-0" -c admin -- rm /srv/git/tls/names
+# Ref locks a push cut short by a stop would leave: the restart's setup
+# removes them before the server serves.
+LOCKS="/srv/git/repos/$REPO2.git/refs/agentfs/$VOL2/v0/root.lock /srv/git/repos/$REPO2.git/packed-refs.lock"
+kd exec "$SERVER-0" -c admin -- sh -c "touch $LOCKS"
 kd delete pod "$SERVER-0" --wait=true
-until_ok 180 "a new server pod is Ready" sh -c \
-  "[ \"\$(kubectl -n $DNS get pod $SERVER-0 -o jsonpath='{.metadata.uid}')\" != '$uid' ] &&
-   kubectl -n $DNS wait --for=condition=Ready pod/$SERVER-0 --timeout=5s"
+kd wait --for=condition=Ready "pod/$SERVER-0" --timeout=180s >/dev/null || fail "the server never came back"
+kd exec "$SERVER-0" -c admin -- sh -c "for l in $LOCKS; do test ! -e \$l || exit 1; done" ||
+  fail "a planted ref lock outlived the server's restart"
+setup_log=$(kd logs "$SERVER-0" -c setup)
+for lock in $LOCKS; do
+  assert_contains "$setup_log" "server-setup: removed $lock" "the setup removed and named $lock"
+done
+fetch_ca
+[ "$(cat "$CA")" != "$OLD_CA" ] || fail "the setup did not publish a new CA"
+pass "the setup made a new certificate and published its CA"
 port_forward
-assert_eq "$PUSHED" "$(remote_ref "$RUNNER")" "the runner's pushed ref survived the pod (its claim)"
-git init -q --bare "$WORK/clone.git"
-git --git-dir "$WORK/clone.git" fetch -q "$(url "$PASSWORD")" "$RUNNER"
-assert_eq runner "$(git --git-dir "$WORK/clone.git" show "$PUSHED:runner.txt")" "and its commit holds runner.txt"
-# The volume's root may have moved on since (c): any prefix root, held.
-[ -n "$(prefix_roots)" ] || fail "the volume's prefix root did not survive the server pod"
-pass "the volume's prefix root survived the server pod (its claim)"
+claim_and_pod three agentfs-server-home
+pass "a claim is made and served once the nodes read the new CA"
+PV3=$(pv_of three)
+ka delete pod three-writer --wait=true
 
-step "(f) helm upgrade keeps the password"
-before=$(token)
-helm upgrade agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --wait --timeout 5m
-assert_eq "$before" "$(token)" "the token is unchanged after helm upgrade"
-git ls-remote "$(url "$PASSWORD")" >/dev/null || fail "the password no longer works after helm upgrade"
-pass "the password still works after helm upgrade"
+step "(j) admission"
+refused "a class on the server without its secret parameters is refused" kubectl apply -f - <<EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: agentfs-server-bare
+provisioner: agentfs.mcurcio.github.io
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  profile: server
+  homeRemote: agentfs-server
+EOF
+grep -q "must name the install login" "$WORK/refused.log" || fail "the refusal is not the class policy's: $(cat "$WORK/refused.log")"
+AS_NODE=(--as "system:serviceaccount:$DNS:agentfs-csi-node")
+assert_eq no "$(kd auth can-i get secrets "${AS_NODE[@]}" || true)" \
+  "the node plugin's account may not read a Secret: a create never reads a volume's login back"
+refused "the node plugin's account may not create another Secret" \
+  kd create secret generic not-a-home --from-literal=a=b "${AS_NODE[@]}"
+refused "nor a home's Secret that names no repository" \
+  kd create secret generic agentfs-home-pvc-x --from-literal=username=a --from-literal=password=b "${AS_NODE[@]}"
+
+step "(k) a second install"
+EAST=$(kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin install add east)
+EAST_LOGIN="$(sed -n 's/^username=//p' <<<"$EAST"):$(sed -n 's/^password=//p' <<<"$EAST")"
+assert_eq east "${EAST_LOGIN%%:*}" "install add prints the install's login"
+refused "a taken install name is refused" kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin install add east
+PROBE=6f1c2a3b-4d5e-4f60-8172-839405162738
+EAST_VOL="$PROBE-writer.1:$(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d =)"
+said=$(ensure "$EAST_LOGIN" east "east/$PROBE.git" probe "$PROBE" "$(logins_json "$EAST_VOL")")
+assert_eq 201 "${said%% *}" "the second install creates a repository under its own name, with a login's hash"
+said=$(ensure "$EAST_LOGIN" "$INSTALL" "$REPO2.git" "$VOL2" "$ID2")
+assert_eq 403 "${said%% *}" "the second install's login is forbidden under the first"
+refused "its volume's login is refused on the first install's repository" \
+  g "$EAST_VOL" ls-remote "$(repo_url "$REPO2")"
+g "$EAST_VOL" ls-remote "$(repo_url "east/$PROBE")" >/dev/null || fail "east/$PROBE's login does not reach its repository"
+pass "east/$PROBE's login reaches its own repository"
+ROT=$(kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin install rotate east)
+ROT_LOGIN="$(sed -n 's/^username=//p' <<<"$ROT"):$(sed -n 's/^password=//p' <<<"$ROT")"
+said=$(ensure "$EAST_LOGIN" east "east/$PROBE.git" probe "$PROBE")
+assert_eq 401 "${said%% *}" "a rotated install login refuses the old one"
+said=$(ensure "$ROT_LOGIN" east "east/$PROBE.git" probe "$PROBE")
+assert_eq 200 "${said%% *}" "and serves the new one"
+
+step "(l) a rotation, a stage of many blobs, and a producer's patch"
+# Generation 2 of volume 2's writer begins while its pod serves with 1.
+ROTATED=$(kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate begin --repository "$REPO2.git" --kind writer)
+NEW2="$(sed -n 's/^username=//p' <<<"$ROTATED"):$(sed -n 's/^password=//p' <<<"$ROTATED")"
+assert_eq "$ID2-writer.2" "${NEW2%%:*}" "rotate begin prints generation 2's login"
+finish2() { kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate finish --repository "$REPO2.git" --kind writer; }
+status=0
+finish2 || status=$?
+assert_eq 75 "$status" "rotate finish is pending while the pod serves with generation 1"
+# The operator's step: the new login in the Secret, for the next pod.
+kd patch secret "agentfs-home-$PV2" --type merge \
+  -p "{\"stringData\":{\"username\":\"${NEW2%%:*}\",\"password\":\"${NEW2#*:}\"}}"
+# Many blobs, each under server.producerMaxBytes (1 MiB here) and 8 MiB
+# together, written at once: the writer's location has no body bound.
+ka exec two-writer -- sh -c 'mkdir /data/blobs && for i in $(seq 64); do head -c 131072 /dev/urandom >/data/blobs/$i.bin; done'
+leave two "$ID2"
+rm -rf "$WORK/read.git"
+git init -q --bare "$WORK/read.git"
+g "$NEW2" --git-dir "$WORK/read.git" fetch -q "$(repo_url "$REPO2")" "refs/agentfs/$VOL2/v0/root:refs/read" ||
+  fail "generation 2's login does not read the repository"
+blobs=$(git --git-dir "$WORK/read.git" ls-tree -r --name-only refs/read files)
+assert_eq 64 "$(grep -c '/blobs/[0-9]*\.bin$' <<<"$blobs" || true)" "the server holds all 64 blobs"
+# A producer's patch, built with plain git on the root and pushed to the
+# inbox with the volume's producer login.
+PRODUCER2="$(kd get secret "agentfs-home-$PV2" -o jsonpath='{.data.producerUsername}' | base64 -d):$(kd get secret "agentfs-home-$PV2" -o jsonpath='{.data.producerPassword}' | base64 -d)"
+refused "the producer login is refused on the writers' location" g "$PRODUCER2" ls-remote "$(repo_url "$REPO2")"
+PG="$WORK/producer.git"
+rm -rf "$PG"
+git init -q --bare "$PG"
+g "$PRODUCER2" --git-dir "$PG" fetch -q "$(inbox_url "$REPO2")" "refs/agentfs/$VOL2/v0/root:refs/root" ||
+  fail "the producer login does not read the inbox's repository"
+blob=$(printf patched | git --git-dir "$PG" hash-object -w --stdin)
+export GIT_INDEX_FILE="$WORK/producer.index"
+git --git-dir "$PG" read-tree refs/root
+git --git-dir "$PG" update-index --add --cacheinfo "100644,$blob,files/$(tree_git_fanned patched.txt)"
+tree=$(git --git-dir "$PG" write-tree)
+unset GIT_INDEX_FILE
+patch=$(git --git-dir "$PG" -c user.name=producer -c user.email=producer@example.invalid \
+  commit-tree "$tree" -p refs/root -m "a producer's patch")
+refused "a producer may not write the root" \
+  g "$PRODUCER2" --git-dir "$PG" push "$(inbox_url "$REPO2")" "$patch:refs/agentfs/$VOL2/v0/root"
+g "$PRODUCER2" --git-dir "$PG" push -q "$(inbox_url "$REPO2")" "$patch:refs/agentfs/$VOL2/v0/inbox/0000000001" ||
+  fail "the producer's patch was refused"
+pass "the producer's patch is queued in the inbox"
+# The restarted pod: generation 2 from the Secret, the patch landed by
+# its lay-out, before its view opens.
+pod two
+assert_eq patched "$(ka exec two-writer -- cat /data/patched.txt)" "the restarted pod reads the producer's patch"
+assert_eq 64 "$(ka exec two-writer -- ls /data/blobs | wc -l)" "and the 64 blobs"
+until_ok 60 "rotate finish completes once the restarted pod moved the line" finish2
+refused "generation 1's login is removed" g "$LOGIN2" ls-remote "$(repo_url "$REPO2")"
+LOGIN2=$NEW2
+[ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "generation 2's login does not read the root"
+pass "generation 2 serves the volume"
+
+step "(m) the NetworkPolicy"
+ka apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 5
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    runAsGroup: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: probe
+      image: agentfs:ci
+      imagePullPolicy: IfNotPresent
+      command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 1; done"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+EOF
+ka wait --for=condition=Ready pod/probe --timeout=120s >/dev/null || fail "the probe pod never became Ready"
+# A TCP connection from the probe pod to the server's Service.
+reach() { ka exec probe -- timeout 5 bash -c "echo >/dev/tcp/$HOST/8443"; }
+refused "a pod outside the chart cannot connect to the server" reach
+peers="[{\"namespaceSelector\":{\"matchLabels\":{\"kubernetes.io/metadata.name\":\"$APPS\"}}}]"
+helm upgrade agentfs-csi "$CHART" --namespace "$DNS" -f "$VALUES" --wait --timeout 5m \
+  --set-json "server.networkPolicy.extraPeers=$peers"
+until_ok 60 "its namespace one of server.networkPolicy.extraPeers, the pod connects" reach
+
+step "(n) a claim made while the server is down binds once it is back"
+# Its creates fail before the Secret, the create's last write, and each
+# retry makes new logins; none is ever read back.
+kd scale "statefulset/$SERVER" --replicas=0
+kd wait --for=delete "pod/$SERVER-0" --timeout=120s
+claim down agentfs-server-home
+pod_apply down
+failed_down() {
+  ka get events --field-selector involvedObject.name=down,reason=ProvisioningFailed -o name | grep . >/dev/null
+}
+until_ok 180 "the claim's create fails while the server is down" failed_down
+assert_eq Pending "$(ka get pvc down -o jsonpath='{.status.phase}')" "the claim stays Pending while the server is down"
+kd scale "statefulset/$SERVER" --replicas=1
+kd rollout status "statefulset/$SERVER" --timeout=180s
+bound_down() { [ "$(ka get pvc down -o jsonpath='{.status.phase}')" = Bound ]; }
+until_ok 300 "the claim binds once the server is back" bound_down
+PV4=$(pv_of down)
+LOGIN4=$(secret_login "agentfs-home-$PV4")
+assert_eq "$(handle_of "$PV4")-writer.1" "${LOGIN4%%:*}" "its Secret holds the volume's writer login"
+pod_ready down
+pass "the pod on the claim made while the server was down is Ready"
+
+step "(o) one held push does not hold up another volume"
+port_forward
+# east/$PROBE (k) is a throwaway: its own pre-receive, which holds a push
+# 70 s, past nginx's 60 s default, and refuses it, replaces agentfs's (a
+# repository's core.hooksPath overrides the server's). receive.keepAlive 0:
+# git otherwise sends a keepalive every 5 s while the hook runs, which
+# keeps nginx's read timeout from ever firing.
+PROBE_GIT=/srv/git/repos/east/$PROBE.git
+HELD=/run/git-server/held-push
+kd exec "$SERVER-0" -c admin -- sh -c "mkdir -p $PROBE_GIT/held-hooks &&
+  printf '#!/bin/sh\ntouch $HELD\nsleep 70\necho held by the test hook >&2\nexit 1\n' >$PROBE_GIT/held-hooks/pre-receive &&
+  chmod 755 $PROBE_GIT/held-hooks/pre-receive &&
+  git --git-dir $PROBE_GIT config core.hooksPath $PROBE_GIT/held-hooks &&
+  git --git-dir $PROBE_GIT config receive.keepAlive 0"
+g "$EAST_VOL" -C "$WORK/stray" push "$(repo_url "east/$PROBE")" "HEAD:refs/agentfs/probe/v0/root" \
+  >"$WORK/held.log" 2>&1 &
+held=$!
+held_started() { kd exec "$SERVER-0" -c git-server -- test -e "$HELD"; }
+until_ok 60 "the push to east/$PROBE is held in its hook" held_started
+g "$LOGIN2" ls-remote "$(repo_url "$REPO2")" >/dev/null || fail "volume 2's ls-remote failed while a push was held"
+kill -0 "$held" 2>/dev/null ||
+  fail "volume 2's ls-remote was answered only once the held push ended: the server runs one git request at a time"
+pass "volume 2's ls-remote is answered while east/$PROBE's push is held"
+status=0
+wait "$held" || status=$?
+[ "$status" != 0 ] || fail "the held push was accepted"
+grep -q "held by the test hook" "$WORK/held.log" ||
+  fail "the held push did not get its hook's answer: $(cat "$WORK/held.log")"
+pass "the held push gets its hook's answer"
+kd exec "$SERVER-0" -c admin -- sh -c "git --git-dir $PROBE_GIT config --unset core.hooksPath &&
+  git --git-dir $PROBE_GIT config --unset receive.keepAlive && rm -r $PROBE_GIT/held-hooks"
+kd exec "$SERVER-0" -c git-server -- rm -f "$HELD"
+
+step "(p) a dead fcgiwrap restarts the server"
+restarts() { kd get pod "$SERVER-0" -o jsonpath='{.status.containerStatuses[?(@.name=="git-server")].restartCount}'; }
+before=$(restarts)
+# Every fcgiwrap process (the image has no pkill). The container exits with
+# fcgiwrap and may take this exec down with it, so its status is not read:
+# the restart below proves the kill.
+kd exec "$SERVER-0" -c git-server -- sh -c \
+  'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = fcgiwrap ] && kill -KILL ${p#/proc/}; done; true' ||
+  true
+restarted() { [ "$(restarts)" -gt "$before" ]; }
+until_ok 60 "the git-server container restarts once fcgiwrap is gone" restarted
+assert_contains "$(kd logs "$SERVER-0" -c git-server --previous)" \
+  "git-server: fcgiwrap exited" "its previous log names fcgiwrap"
+kd wait --for=condition=Ready "pod/$SERVER-0" --timeout=120s >/dev/null || fail "the server never became Ready again"
+pass "the server is Ready again"
+port_forward
+[ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "volume 2's login does not read its root after the restart"
+pass "volume 2's login reads its repository after the restart"
 
 step "clean up"
-ka delete pod writer --wait=true
-ka delete pvc data --wait=true
-pass "the chart's git server works"
+ka delete pod probe two-writer down-writer --wait=true
+ka delete pvc two again three down --wait=true
+kubectl delete pv "$PV1-again" --wait=true
+echo "kept: $PV2 $PV3 $PV4 on the server"
+pass "the chart's git server as a home works"

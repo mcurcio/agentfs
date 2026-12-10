@@ -43,30 +43,45 @@ csi_bin=$(cargo test --locked -p agentfs-cli --test csi_trees --no-run --message
 unit=$(cargo test --locked -p agentfs-fuse --lib --no-run --message-format=json 2>/dev/null |
   test_binary agentfs_fuse)
 
+# as_root PROGRAM ARGS...: runs a test program as root, bounded, its output
+# streamed to the job's log as it comes and kept in $OUT. Every root step
+# below finishes in seconds on CI (the slowest, csi_trees, in about 3 s; the
+# whole job in about 3.5 min), so a step still running after the bound is a
+# hang: it is killed, not left for the job's timeout, and timeout's --verbose
+# names the signal it sent. `timeout` runs under sudo, so it may signal the
+# root test and the Git children in its process group; --kill-after ends one
+# that ignores the TERM. Returns the program's status (124 for a hang), read
+# from the pipe's status, not tee's; the caller fails with its own message.
+root_bound=300
+root_log=$(mktemp)
+on_exit 'rm -f "$root_log"'
+as_root() {
+  local status=0
+  sudo --preserve-env=RUST_BACKTRACE,RUNNER_TEMP \
+    timeout --verbose --kill-after=30 "$root_bound" "$@" 2>&1 |
+    tee "$root_log" || status=${PIPESTATUS[0]}
+  OUT=$(cat "$root_log")
+  return "$status"
+}
+
 step "creating as the caller, as root (crates/agentfs-fuse/src/creds.rs)"
-OUT=$(sudo "$unit" creds:: --nocapture 2>&1) || { echo "$OUT"; fail "creds tests failed"; }
-echo "$OUT"
+as_root "$unit" creds:: --nocapture || fail "creds tests failed"
 case "$OUT" in *"skipped: needs root"*) fail "the root test did not run as root" ;; esac
 case "$OUT" in *"ok. 0 passed"*) fail "no creds test ran" ;; esac
 
 step "tree views stacked over a stale mount, as root (crates/agentfs-fuse/src/tree_view.rs)"
-OUT=$(sudo "$unit" tree_view::tests::stale_view --ignored --test-threads=1 --nocapture 2>&1) ||
-  { echo "$OUT"; fail "stale view tests failed"; }
-echo "$OUT"
+as_root "$unit" tree_view::tests::stale_view --ignored --test-threads=1 --nocapture ||
+  fail "stale view tests failed"
 case "$OUT" in *"test result: ok. 3 passed"*) ;; *) fail "the stale view tests did not all run" ;; esac
 
 step "agentfs mount, as root, kernel $(uname -r) (crates/agentfs-cli/tests/launcher_mount.rs)"
-sudo --preserve-env=RUST_BACKTRACE,RUNNER_TEMP "$bin" --ignored --test-threads=1 --nocapture "$@"
+as_root "$bin" --ignored --test-threads=1 --nocapture "$@" || fail "agentfs mount tests failed"
 
 step "agentfs host, as root (crates/agentfs-cli/tests/launcher_host.rs)"
-OUT=$(sudo --preserve-env=RUST_BACKTRACE,RUNNER_TEMP "$host_bin" --ignored --test-threads=1 --nocapture 2>&1) ||
-  { echo "$OUT"; fail "agentfs host tests failed"; }
-echo "$OUT"
+as_root "$host_bin" --ignored --test-threads=1 --nocapture || fail "agentfs host tests failed"
 case "$OUT" in *"skipped: needs root"*) fail "the host tests did not run as root" ;; esac
 
 step "the CSI driver on tree volumes, as root (crates/agentfs-cli/tests/csi_trees.rs)"
-OUT=$(sudo --preserve-env=RUST_BACKTRACE,RUNNER_TEMP "$csi_bin" --ignored --test-threads=1 --nocapture 2>&1) ||
-  { echo "$OUT"; fail "csi_trees root tests failed"; }
-echo "$OUT"
+as_root "$csi_bin" --ignored --test-threads=1 --nocapture || fail "csi_trees root tests failed"
 case "$OUT" in *"skipped: needs root"*) fail "the csi_trees tests did not run as root" ;; esac
 case "$OUT" in *"test result: ok. 1 passed"*) ;; *) fail "the csi_trees root test did not run" ;; esac

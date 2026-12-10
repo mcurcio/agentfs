@@ -5,11 +5,13 @@ description: >-
   history the workload cannot see.
 type: application
 # The repository's version. CI publishes main as <version>-main.<run> and
-# a tag vX.Y.Z as X.Y.Z, with appVersion set to the commit (docs/helm.md).
+# a tag vX.Y.Z as X.Y.Z (docs/helm.md).
 version: 0.1.0
-# The default agentfs image tag. Published charts carry the commit's id,
-# the immutable image tag image.yml publishes for it.
-appVersion: latest
+# The default tag of the agentfs and git server images: the version, never
+# a moving tag (both DaemonSets must run one build). CI sets it when it
+# publishes: a release X.Y.Z carries X.Y.Z, and a main preview its commit,
+# each an image tag image.yml publishes from the same push.
+appVersion: 0.1.0
 kubeVersion: ">=1.30.0-0"
 home: https://github.com/mcurcio/agentfs
 sources:

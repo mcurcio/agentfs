@@ -1,7 +1,14 @@
-//! Starting the `agentfs` children the node plugin runs (docs/csi.md): one
-//! `agentfs init` per CreateVolume (and per static PV adopted), and one
-//! `agentfs host` per volume in use on the node, driven over its standard
-//! input ([`crate::host_client`]).
+//! Starting the `agentfs` children of the node's two agentfs pods
+//! (docs/csi.md): the node plugin's `agentfs init` per CreateVolume (and per
+//! static PV adopted), and the host keeper's `agentfs host` per volume in use
+//! on the node, whose standard input is a listening control socket its
+//! starter binds and hands over ([`ProcessSpec::control`]); the supervisor
+//! connects to it ([`crate::host_client`]).
+//!
+//! Every child is spawned from one thread that lives as long as the
+//! launcher, with `PR_SET_PDEATHSIG` set to SIGTERM: the signal comes when
+//! the thread that forked a child ends, so a child never outlives its
+//! launcher, and a tokio worker thread ending never takes a child with it.
 //!
 //! A child per volume follows the FUSE CSI drivers' practice (one FUSE
 //! daemon per volume in its own process), so a crashed host never takes the
@@ -15,15 +22,17 @@ use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-use agentfs_contracts::name::VolumeName;
+use agentfs_contracts::name::{RemoteName, VolumeName};
+use agentfs_contracts::volume::VolumeId;
+use agentfs_os::listening_socket::Listener;
 use rustix::process::{Pid, Signal};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 use crate::layout::Layout;
@@ -46,13 +55,15 @@ pub struct ProcessSpec {
     /// Variables set for the child, after every inherited `AGENTFS_*` one
     /// is removed.
     pub env: Vec<(OsString, OsString)>,
-    /// Whether the child's standard input is a control channel: one end of
-    /// a Unix socket pair whose other end is [`Spawned::control`].
-    pub control: bool,
+    /// A control socket to bind (a stale socket there removed first) and
+    /// hand to the child as its standard input; none: `/dev/null`.
+    pub control: Option<PathBuf>,
 }
 
-/// How a child ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a child ended. On the wire in the host keeper's exit events
+/// (`crate::keeper_protocol::HostExited`): `{"code":0}`, `{"signal":9}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Exit {
     Code(i32),
     Signal(i32),
@@ -96,24 +107,74 @@ pub struct Spawned {
     /// `Some` once the child has exited.
     pub exited: watch::Receiver<Option<Exit>>,
     pub recent_log: RecentLog,
-    /// The parent's end of the control channel, when the spec asked for one.
-    pub control: Option<tokio::net::UnixStream>,
 }
 
 /// Starts and signals children. A trait so tests can fake processes.
 pub trait Launcher: Send + Sync + 'static {
     /// Starts a child. Called within a tokio runtime. With
-    /// [`ProcessSpec::control`], the child's standard input is one end of a
-    /// socket pair and [`Spawned::control`] the other.
+    /// [`ProcessSpec::control`], the child's standard input is a listening
+    /// socket at that path: a connect made at once queues until the child
+    /// accepts it.
     fn spawn(&self, spec: ProcessSpec) -> io::Result<Spawned>;
     /// Sends `signal` to a child.
     fn signal(&self, pid: u32, signal: Signal) -> io::Result<()>;
 }
 
+/// A command to start on the spawner thread, and where its child goes.
+type SpawnRequest = (Command, mpsc::Sender<io::Result<Child>>);
+
 /// Runs the `agentfs` binary.
 #[derive(Debug, Clone)]
 pub struct AgentfsLauncher {
     pub bin: PathBuf,
+    /// The one thread every child is spawned from, made at the first spawn
+    /// in the runtime of that call; it ends once every clone of the
+    /// launcher is gone.
+    spawner: Arc<OnceLock<mpsc::Sender<SpawnRequest>>>,
+}
+
+impl AgentfsLauncher {
+    /// A launcher of `bin`.
+    pub fn new(bin: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: bin.into(),
+            spawner: Arc::default(),
+        }
+    }
+
+    /// Spawns `cmd` on the spawner thread, which enters this call's
+    /// runtime, so the child is reaped by it.
+    fn spawn_on_thread(&self, cmd: Command) -> io::Result<Child> {
+        let spawner = match self.spawner.get() {
+            Some(spawner) => spawner.clone(),
+            None => {
+                let (tx, rx) = mpsc::channel::<SpawnRequest>();
+                let handle = tokio::runtime::Handle::current();
+                std::thread::Builder::new()
+                    .name("agentfs-spawner".into())
+                    .spawn(move || {
+                        let _entered = handle.enter();
+                        for (mut cmd, reply) in rx {
+                            let _ = reply.send(cmd.spawn());
+                        }
+                    })?;
+                // Another call may have made one first: the loser's thread
+                // ends at once, its sender dropped here.
+                let _ = self.spawner.set(tx);
+                self.spawner
+                    .get()
+                    .cloned()
+                    .ok_or_else(|| io::Error::other("no spawner thread"))?
+            }
+        };
+        let (reply, child) = mpsc::channel();
+        spawner
+            .send((cmd, reply))
+            .map_err(|_| io::Error::other("the spawner thread ended"))?;
+        child
+            .recv()
+            .map_err(|_| io::Error::other("the spawner thread ended"))?
+    }
 }
 
 impl Launcher for AgentfsLauncher {
@@ -122,26 +183,42 @@ impl Launcher for AgentfsLauncher {
         cmd.args(&spec.args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let ours = if spec.control {
-            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
-            cmd.stdin(Stdio::from(OwnedFd::from(theirs)));
-            ours.set_nonblocking(true)?;
-            Some(tokio::net::UnixStream::from_std(ours)?)
-        } else {
-            cmd.stdin(Stdio::null());
-            None
-        };
+        match &spec.control {
+            Some(path) => {
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+                let listener: OwnedFd = Listener::bind(path)?.hand_over()?;
+                cmd.stdin(Stdio::from(listener));
+            }
+            None => {
+                cmd.stdin(Stdio::null());
+            }
+        }
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("AGENTFS_") {
                 cmd.env_remove(key);
             }
         }
         cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
-        let mut child = cmd.spawn()?;
-        // The child's end of the socket pair went with `cmd`'s stdin: once
-        // `cmd` is dropped only the child holds it, so the child's exit is
-        // EOF on ours.
-        drop(cmd);
+        let parent = rustix::process::getpid();
+        // SAFETY: between fork and exec the closure makes two system calls
+        // and allocates nothing.
+        unsafe {
+            cmd.pre_exec(move || {
+                rustix::process::set_parent_process_death_signal(Some(Signal::TERM))?;
+                // The parent gone before the signal was armed: never run
+                // orphaned.
+                if rustix::process::getppid() != Some(parent) {
+                    return Err(io::Error::from(rustix::io::Errno::SRCH));
+                }
+                Ok(())
+            });
+        }
+        // The listener's descriptor goes with `cmd`, dropped on the spawner
+        // thread once the child is started: only the child holds it then.
+        let mut child = self.spawn_on_thread(cmd)?;
         let pid = child.id().unwrap_or(0);
         let recent: RecentLog = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_LINES)));
         let label = Arc::new(spec.label);
@@ -172,7 +249,6 @@ impl Launcher for AgentfsLauncher {
             pid,
             exited: rx,
             recent_log: recent,
-            control: ours,
         })
     }
 
@@ -203,8 +279,9 @@ pub fn push_line(recent: &RecentLog, line: String) {
     }
 }
 
-/// The node plugin's own identity, from the downward API: the children's
-/// `--namespace`, `--pod` and `--node`.
+/// The identity of the pod that starts the children, from the downward API:
+/// their `--namespace`, `--pod` and `--node` (the node plugin's for `agentfs
+/// init`, the hosts pod's for `agentfs host`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginIdentity {
     pub namespace: String,
@@ -227,9 +304,9 @@ fn identity_args(plugin: &PluginIdentity) -> [OsString; 6] {
     ]
 }
 
-/// `agentfs --state <base>/<h>/state init --volume <name> --include
-/// <profiles>/<p>.config --namespace .. --pod .. --node ..`, label
-/// `init <h>`.
+/// `agentfs --state <base>/<h>/state init --volume <name> --volume-id <id>
+/// --include <profiles>/<p>.config --namespace .. --pod .. --node ..`,
+/// label `init <h>`: every volume is created with its claim's id.
 pub fn init_spec(
     layout: &Layout,
     handle: &str,
@@ -241,7 +318,9 @@ pub fn init_spec(
         layout.state(handle).into_os_string(),
         os("init"),
         os("--volume"),
-        os(params.name.as_str()),
+        os(params.name().as_str()),
+        os("--volume-id"),
+        os(params.handle()),
         os("--include"),
         layout
             .profile_file(&params.profile, "config")
@@ -252,18 +331,19 @@ pub fn init_spec(
         label: format!("init {handle}"),
         args,
         env: Vec::new(),
-        control: false,
+        control: None,
     }
 }
 
 /// `agentfs --state <base>/<v>/state host --launcher csi --volume <name>
-/// --namespace .. --pod .. --node ..`, label `host <v>`, with a control
-/// channel.
+/// --namespace .. --pod .. --node ..`, label `host <v>`, its standard input
+/// the listening socket `control`.
 pub fn host_spec(
     layout: &Layout,
     volume: &str,
     name: &VolumeName,
     plugin: &PluginIdentity,
+    control: PathBuf,
 ) -> ProcessSpec {
     let mut args = vec![
         os("--state"),
@@ -279,8 +359,90 @@ pub fn host_spec(
         label: format!("host {volume}"),
         args,
         env: Vec::new(),
-        control: true,
+        control: Some(control),
     }
+}
+
+/// `init_spec` for a remote-backed volume (`homeRemote`): the same
+/// arguments (`--volume-id` the claim's id) and `--home <remote>`, so
+/// `agentfs init` makes the volume on its home and prints `home created
+/// <id>`; the caller removes `<base>/<h>` after it.
+///
+/// `first`, on the chart's git server, is the volume's own settings
+/// (`crate::server_home::home_settings`), included before the profile so
+/// the profile's keys win but no profile may name the server's remote.
+pub fn home_init_spec(
+    layout: &Layout,
+    handle: &str,
+    params: &VolumeParams,
+    home: &RemoteName,
+    plugin: &PluginIdentity,
+    first: Option<&Path>,
+) -> ProcessSpec {
+    let mut spec = init_spec(layout, handle, params, plugin);
+    if let Some(first) = first
+        && let Some(at) = spec.args.iter().position(|a| a == "--include")
+    {
+        spec.args
+            .splice(at..at, [os("--include"), first.as_os_str().to_os_string()]);
+    }
+    spec.args.extend([os("--home"), os(home.as_str())]);
+    spec
+}
+
+/// A remote-backed volume's host: what its start needs, from its claim
+/// record and the profile. On the wire in the host keeper's start request
+/// (`crate::hosts::HostSpec`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeHost {
+    pub home: RemoteName,
+    pub id: VolumeId,
+    /// What a laid-out cache includes, in order: on the chart's git server
+    /// the volume's own settings, then `<profiles>/<profile>.config`.
+    pub includes: Vec<PathBuf>,
+    /// The profile's `exclude` and `attributes`, when it has them: the
+    /// rules a laid-out cache is written with.
+    pub exclude: Option<PathBuf>,
+    pub attributes: Option<PathBuf>,
+}
+
+/// `host_spec` for a remote-backed volume: the same arguments (its
+/// `--state` is not read) and `--home <remote> --volume-id <id> --cache
+/// <node-state>`, an `--include` for each of its includes, and the
+/// profile's `--exclude` and `--attributes` it has. The cache's phase
+/// record decides what the host resumes; the plugin's `publish` names the
+/// pod.
+pub fn home_host_spec(
+    layout: &Layout,
+    volume: &str,
+    name: &VolumeName,
+    plugin: &PluginIdentity,
+    home: &HomeHost,
+    control: PathBuf,
+) -> ProcessSpec {
+    let mut spec = host_spec(layout, volume, name, plugin, control);
+    spec.args.extend([
+        os("--home"),
+        os(home.home.as_str()),
+        os("--volume-id"),
+        os(home.id.0.hyphenated().to_string()),
+        os("--cache"),
+        layout.cache_root().as_os_str().to_os_string(),
+    ]);
+    for include in &home.includes {
+        spec.args
+            .extend([os("--include"), include.clone().into_os_string()]);
+    }
+    for (flag, file) in [
+        ("--exclude", &home.exclude),
+        ("--attributes", &home.attributes),
+    ] {
+        if let Some(file) = file {
+            spec.args.extend([os(flag), file.clone().into_os_string()]);
+        }
+    }
+    spec
 }
 
 #[cfg(test)]
@@ -312,35 +474,118 @@ mod tests {
         }
     }
 
+    /// A claim `pvc-1` of profile `example`, homed on `home`.
+    fn params(home: Option<&str>) -> VolumeParams {
+        let mut parameters = std::collections::HashMap::from([
+            ("profile".to_owned(), "example".to_owned()),
+            ("volumeName".to_owned(), "apps.data.{pvName}".to_owned()),
+        ]);
+        if let Some(home) = home {
+            parameters.insert("homeRemote".into(), home.into());
+        }
+        VolumeParams::from_create("pvc-1", &parameters, None).unwrap()
+    }
+
+    /// Every volume is created with its claim's id.
     #[test]
     fn init_arguments() {
-        let params = VolumeParams {
-            profile: "example".into(),
-            name: VolumeName::parse("apps.data.pvc-1").unwrap(),
-        };
-        let spec = init_spec(&layout(), "pvc-1", &params, &plugin());
-        assert_eq!(spec.label, "init pvc-1");
-        assert!(!spec.control);
+        let params = params(None);
+        let id = params.handle();
+        let spec = init_spec(&layout(), &id, &params, &plugin());
+        assert_eq!(spec.label, format!("init {id}"));
+        assert!(spec.control.is_none());
         assert!(spec.env.is_empty());
         assert_eq!(
             strings(&spec).join(" "),
-            "--state /b/pvc-1/state init --volume apps.data.pvc-1 --include /p/example.config \
-             --namespace agentfs-csi --pod agentfs-csi-node-x --node n1"
+            format!(
+                "--state /b/{id}/state init --volume apps.data.pvc-1 --volume-id {id} --include \
+                 /p/example.config --namespace agentfs-csi --pod agentfs-csi-node-x --node n1"
+            )
         );
     }
 
     #[test]
     fn host_arguments() {
         let name = VolumeName::parse("apps.data.pvc-1").unwrap();
-        let spec = host_spec(&layout(), "pvc-1", &name, &plugin());
+        let spec = host_spec(
+            &layout(),
+            "pvc-1",
+            &name,
+            &plugin(),
+            "/n/run/hosts/1.sock".into(),
+        );
         assert_eq!(spec.label, "host pvc-1");
-        assert!(spec.control);
+        assert_eq!(spec.control, Some(PathBuf::from("/n/run/hosts/1.sock")));
         assert!(spec.env.is_empty());
         assert_eq!(
             strings(&spec).join(" "),
             "--state /b/pvc-1/state host --launcher csi --volume apps.data.pvc-1 --namespace \
              agentfs-csi --pod agentfs-csi-node-x --node n1"
         );
+    }
+
+    /// A remote-backed volume's children: `--home`, and the host's id,
+    /// cache root and includes.
+    #[test]
+    fn home_arguments() {
+        let name = VolumeName::parse("apps.data.pvc-1").unwrap();
+        let params = params(Some("server"));
+        let home = RemoteName::parse("server").unwrap();
+        let init = home_init_spec(&layout(), "pvc-1", &params, &home, &plugin(), None);
+        let args = strings(&init).join(" ");
+        assert!(args.ends_with("--node n1 --home server"), "{args}");
+        assert!(
+            args.contains(&format!("--volume-id {}", params.handle())),
+            "{args}"
+        );
+        let mut host = HomeHost {
+            home,
+            id: VolumeId(uuid::Uuid::from_u128(1)),
+            includes: vec!["/p/example.config".into()],
+            exclude: None,
+            attributes: Some("/p/example.attributes".into()),
+        };
+        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host, "/s".into());
+        assert!(spec.control.is_some());
+        assert!(
+            strings(&spec).join(" ").ends_with(
+                "--node n1 --home server --volume-id 00000000-0000-0000-0000-000000000001 \
+                 --cache /n --include /p/example.config --attributes /p/example.attributes"
+            ),
+            "{:?}",
+            strings(&spec)
+        );
+        // On the chart's git server the volume's own settings come first,
+        // so the profile's keys win.
+        host.includes.insert(0, "/n/homes/pvc-1.config".into());
+        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host, "/s".into());
+        assert!(
+            strings(&spec)
+                .join(" ")
+                .contains("--include /n/homes/pvc-1.config --include /p/example.config"),
+            "{:?}",
+            strings(&spec)
+        );
+        let init = home_init_spec(
+            &layout(),
+            "pvc-1",
+            &params,
+            &home_name(),
+            &plugin(),
+            Some(Path::new("/s/home.config")),
+        );
+        let args = strings(&init).join(" ");
+        let first = args
+            .find("--include /s/home.config")
+            .expect("first include");
+        let profile = args
+            .find("--include /p/example.config")
+            .expect("profile include");
+        assert!(first < profile, "{args}");
+    }
+
+    fn home_name() -> RemoteName {
+        RemoteName::parse("agentfs-server").unwrap()
     }
 
     #[test]
@@ -363,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn a_real_child_reports_its_output_exit_and_signals() {
         // AGENTFS_* in the parent must not reach it.
-        let launcher = AgentfsLauncher { bin: "sh".into() };
+        let launcher = AgentfsLauncher::new("sh");
         let spawned = launcher
             .spawn(ProcessSpec {
                 label: "test".into(),
@@ -372,10 +617,9 @@ mod tests {
                     os("echo out; echo err >&2; echo \"v=${AGENTFS_X:-unset} y=$Y\"; exit 7"),
                 ],
                 env: vec![(os("Y"), os("set"))],
-                control: false,
+                control: None,
             })
             .unwrap();
-        assert!(spawned.control.is_none());
         let mut exited = spawned.exited.clone();
         let exit = *exited.wait_for(Option::is_some).await.unwrap();
         assert_eq!(exit, Some(Exit::Code(7)));
@@ -388,7 +632,7 @@ mod tests {
                 label: "sleep".into(),
                 args: vec![os("-c"), os("exec sleep 30")],
                 env: Vec::new(),
-                control: false,
+                control: None,
             })
             .unwrap();
         launcher.signal(sleeper.pid, Signal::KILL).unwrap();
@@ -397,31 +641,55 @@ mod tests {
         assert_eq!(exit, Some(Exit::Signal(9)));
     }
 
-    /// The control channel is the child's standard input: what the parent
-    /// writes the child reads, what the child writes back on it the parent
-    /// reads, and the child's exit is EOF.
+    /// The control socket is the child's standard input, listening: a
+    /// connect made at once queues until the child accepts it, and what the
+    /// child writes on the connection the parent reads.
     #[tokio::test]
-    async fn the_control_channel_is_the_childs_stdin() {
-        let launcher = AgentfsLauncher { bin: "sh".into() };
+    async fn the_control_socket_is_the_childs_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("c.sock");
+        std::fs::write(&socket, "stale").unwrap();
+        let launcher = AgentfsLauncher::new("python3");
+        let script = "import socket,sys\n\
+            s=socket.socket(fileno=0)\n\
+            c,_=s.accept()\n\
+            c.sendall(b'got '+c.recv(64))\n";
         let spawned = launcher
             .spawn(ProcessSpec {
                 label: "echo".into(),
-                args: vec![os("-c"), os("read line; echo \"got $line\" >&0")],
+                args: vec![os("-c"), os(script)],
                 env: Vec::new(),
-                control: true,
+                control: Some(socket.clone()),
             })
             .unwrap();
-        let control = spawned.control.unwrap();
-        let (read, mut write) = control.into_split();
-        write.write_all(b"hello\n").await.unwrap();
-        let mut lines = tokio::io::BufReader::new(read).lines();
+        let mut control = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        control.write_all(b"hello\n").await.unwrap();
+        let mut lines = tokio::io::BufReader::new(control).lines();
         assert_eq!(
             lines.next_line().await.unwrap().as_deref(),
             Some("got hello")
         );
-        assert_eq!(lines.next_line().await.unwrap(), None, "EOF at the exit");
         let mut exited = spawned.exited.clone();
         let exit = *exited.wait_for(Option::is_some).await.unwrap();
         assert_eq!(exit, Some(Exit::Code(0)));
+    }
+
+    /// A child gets SIGTERM once its launcher's spawner thread ends with
+    /// the launcher.
+    #[tokio::test]
+    async fn a_child_ends_with_its_launcher() {
+        let launcher = AgentfsLauncher::new("sh");
+        let spawned = launcher
+            .spawn(ProcessSpec {
+                label: "sleep".into(),
+                args: vec![os("-c"), os("exec sleep 30")],
+                env: Vec::new(),
+                control: None,
+            })
+            .unwrap();
+        drop(launcher);
+        let mut exited = spawned.exited.clone();
+        let exit = *exited.wait_for(Option::is_some).await.unwrap();
+        assert_eq!(exit, Some(Exit::Signal(15)));
     }
 }

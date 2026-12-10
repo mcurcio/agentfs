@@ -9,7 +9,6 @@
 //! last record.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
@@ -70,14 +69,20 @@ impl Volume {
         cmd
     }
 
-    /// `agentfs host --launcher csi --volume t [EXTRA]` on a socket pair.
+    /// `agentfs host --launcher csi --volume t [EXTRA]`, its standard input
+    /// a listening control socket this test connects to.
     fn host(&self, extra: &[&str]) -> Host {
-        let (ours, theirs) = UnixStream::pair().unwrap();
+        let socket = self.p("host.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = agentfs_os::listening_socket::Listener::bind(&socket)
+            .unwrap()
+            .hand_over()
+            .unwrap();
         let mut child = self
             .command()
             .args(["host", "--launcher", "csi", "--volume", "t"])
             .args(extra)
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdin(Stdio::from(listener))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -95,6 +100,7 @@ impl Volume {
             all
         });
         let stdout = child.stdout.take().unwrap();
+        let ours = UnixStream::connect(&socket).unwrap();
         let mut host = Host {
             child,
             reader: BufReader::new(ours.try_clone().unwrap()),
@@ -105,7 +111,7 @@ impl Volume {
             next: 1,
         };
         let line = host.line().unwrap_or_else(|| {
-            let (code, out, log) = host.eof();
+            let (code, out, log) = host.stop();
             panic!("the host wrote no hello: {code:?}: {out}{log}")
         });
         let _: Hello = serde_json::from_str(&line).unwrap();
@@ -133,6 +139,15 @@ struct Host {
 }
 
 impl Host {
+    /// The next line; `None` at EOF or a reset.
+    fn line_or_end(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(n) if n > 0 => Some(line),
+            _ => None,
+        }
+    }
+
     fn line(&mut self) -> Option<String> {
         let mut line = String::new();
         let n = self.reader.read_line(&mut line).unwrap();
@@ -160,11 +175,18 @@ impl Host {
         );
     }
 
-    /// EOF on the control channel: the host drains and exits. Its exit
-    /// code, stdout and stderr.
-    fn eof(&mut self) -> (Option<i32>, String, String) {
-        if let Some(control) = self.control.take() {
-            control.shutdown(std::net::Shutdown::Write).unwrap();
+    /// `stop` (its reply read when the host still answers): the host
+    /// drains and exits. Its exit code, stdout and stderr.
+    fn stop(&mut self) -> (Option<i32>, String, String) {
+        if let Some(mut control) = self.control.take() {
+            let line = serde_json::to_string(&Envelope {
+                id: self.next,
+                body: Request::Stop,
+            })
+            .unwrap();
+            if writeln!(control, "{line}").is_ok() {
+                let _ = self.line_or_end();
+            }
         }
         let mut out = String::new();
         if let Some(mut stdout) = self.stdout.take() {
@@ -240,7 +262,7 @@ fn a_remote_gets_the_prefix_and_keeps_the_old_branch() {
     let remote = v.remote("origin");
     v.settings(&origin(&remote, Some("main")));
     let mut host = v.host(&[]);
-    let (code, out, log) = host.eof();
+    let (code, out, log) = host.stop();
     assert_eq!(code, Some(0), "{log}");
     assert!(
         log.contains("not built: remote.origin.url (alarms): pushes run"),
@@ -256,7 +278,7 @@ fn a_remote_gets_the_prefix_and_keeps_the_old_branch() {
 
     v.settings(&origin(&remote, Some("trunk")));
     let mut host = v.host(&[]);
-    let (code, _, log) = host.eof();
+    let (code, _, log) = host.stop();
     assert_eq!(code, Some(0), "{log}");
     let second = refs(&remote);
     assert_eq!(second.get("refs/heads/main"), Some(&root), "{second:?}");
@@ -289,7 +311,7 @@ fn the_stop_pushes_the_last_record() {
     let Reply::Forked { tree } = forked else {
         panic!("not forked: {forked:?}")
     };
-    let (code, out, log) = host.eof();
+    let (code, out, log) = host.stop();
     assert_eq!(code, Some(0), "{log}");
     assert!(out.contains("final push: origin: pushed"), "{out}{log}");
     let held = refs(&remote);
@@ -326,7 +348,7 @@ fn refused_remotes_are_left_out() {
         px.display()
     ));
     let mut host = v.host(&["--push-grace", "0s"]);
-    let (code, _, log) = host.eof();
+    let (code, _, log) = host.stop();
     assert_eq!(code, Some(0), "{log}");
     for warning in [
         "warning: remote bad is left out: remote.bad.agentfsRootBranch = \"agentfs/x\": ",
@@ -340,14 +362,9 @@ fn refused_remotes_are_left_out() {
     let s_line = "warning: remote s is left out: remote.s.agentfsSshKey: must be set for an ssh \
                   remote, or else remote.s.agentfsSshAgent: an absolute path\n";
     assert!(log.contains(s_line), "{log}");
-    if cfg!(feature = "https") {
-        assert!(!log.contains("remote sec is left out"), "{log}");
-    } else {
-        let sec_line = "warning: remote sec is left out: remote.sec.url = \
-                        \"https://127.0.0.1:9/x.git\": https remotes need agentfs built with the \
-                        `https` cargo feature\n";
-        assert!(log.contains(sec_line), "{log}");
-    }
+    // Tree volumes reach https remotes through the `git` program in every
+    // build: the `https` feature is the recording engine's.
+    assert!(!log.contains("remote sec is left out"), "{log}");
     assert!(!log.contains("s3cret"), "{log}");
     for name in ["bad", "cl", "px"] {
         assert!(
@@ -367,7 +384,9 @@ fn refused_remotes_are_left_out() {
 /// A mirrored remote's credential file under a view's mount point: `mount`
 /// exits 1 at boot naming the remote, key and path, before any mirror
 /// starts (no push attempted, no `final push:` line), and a host refuses the
-/// open (`mount_failed`) with the same, mounting nothing.
+/// open (`mount_failed`) with the same, mounting nothing. The remote is
+/// https: a login over http:// is never sent, so that remote is left out
+/// and its credentials never read.
 #[test]
 fn a_view_over_a_remotes_credentials_is_refused() {
     let v = Volume::new("");
@@ -375,7 +394,7 @@ fn a_view_over_a_remotes_credentials_is_refused() {
     std::fs::create_dir(&view).unwrap();
     let credentials = view.join("secrets/origin");
     v.settings(&format!(
-        "[remote \"origin\"]\n\turl = http://127.0.0.1:9/history.git\n\
+        "[remote \"origin\"]\n\turl = https://127.0.0.1:9/history.git\n\
          \tagentfsCredentials = {}\n",
         credentials.display()
     ));
@@ -418,7 +437,7 @@ fn a_view_over_a_remotes_credentials_is_refused() {
         }
         other => panic!("not refused: {other:?}"),
     }
-    let (code, _, log) = host.eof();
+    let (code, _, log) = host.stop();
     assert_eq!(code, Some(0), "{log}");
     assert!(
         agentfs_fuse::stale::mount_state(&view).unwrap()

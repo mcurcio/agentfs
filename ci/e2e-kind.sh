@@ -101,7 +101,7 @@ diagnose) diagnose; exit 0 ;;
 *) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
 esac
 
-: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}"
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
 REMOTE=$GIT_SERVER_REPOS/history.git
 rgit() { git --git-dir "$REMOTE" "$@"; }
 
@@ -205,9 +205,13 @@ ports:
   - name: http
     port: 8080
     protocol: TCP
+  - name: https
+    port: 8443
+    protocol: TCP
 endpoints:
   - addresses: ["$GW"]
 EOF
+runner_ca_secret "$NS" agentfs-credentials origin-ca
 kubectl apply -k ci/k8s
 wait_ready
 FIRST_POD=$POD

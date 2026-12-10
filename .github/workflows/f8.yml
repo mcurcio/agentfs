@@ -6,11 +6,17 @@ name: f8
 # (`startFrom`) is refused by design until its slice lands
 # (ci/e2e-csi-move.sh, docs/runbooks/moving.md), and a deleted claim's
 # directory is kept on its node. e2e-chart-server runs the chart's own git
-# server (server.enabled, ci/e2e-chart-server.sh, docs/helm.md): the
-# server works, and the volume's host pushes its prefix there.
+# server (server.enabled, ci/e2e-chart-server.sh, docs/helm.md) as the
+# home of remote-backed volumes: a repository and a login per volume over
+# HTTPS, refused across volumes and installs.
 # e2e-csi-fork-of-fork asserts that a fork claim of a fork claim is refused
 # by design until nested forks are built (ci/e2e-csi-fork-of-fork.sh,
-# docs/target-architecture/future/nested-forks.md).
+# docs/target-architecture/future/nested-forks.md). e2e-csi-home moves a
+# remote-backed volume's pod between the two workers through a drain, its
+# home the runner's git server (ci/e2e-csi-home.sh, docs/csi.md).
+# e2e-csi-node-death stops one worker's kubelet while its pod writes, and
+# checks that the dead node's pushes land only as saves
+# (ci/e2e-csi-node-death.sh, docs/runbooks/divergence.md).
 
 on:
   push:
@@ -78,8 +84,9 @@ jobs:
         run: kind delete cluster --name agentfs-move || true
 
   # The CSI chart's git server (server.enabled): ci/e2e-chart-server.sh on
-  # one kind node, with charts/agentfs-csi/ci/server.yaml. The server takes
-  # the runner's push and the volume's host's push of its prefix.
+  # one kind node, with charts/agentfs-csi/ci/server.yaml. It homes each
+  # remote-backed volume in a repository of its own, over HTTPS, with a
+  # login of its own.
   e2e-chart-server:
     name: e2e (the chart's git server)
     runs-on: ubuntu-24.04
@@ -103,7 +110,10 @@ jobs:
           cache-from: type=gha,scope=agentfs-image
           provenance: false
       - name: build the git server image
-        run: docker build -t agentfs-git-server:ci examples/docker/git-server
+        run: |
+          docker build -t agentfs-git-server:ci \
+            --build-arg AGENTFS_IMAGE=agentfs:ci \
+            examples/docker/git-server
       - name: FUSE
         run: |
           sudo modprobe fuse
@@ -171,4 +181,111 @@ jobs:
         if: always()
         run: |
           kind delete cluster --name agentfs-fork-of-fork || true
+          ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
+
+  # A remote-backed volume (ci/e2e-csi-home.sh) on the two workers of
+  # ci/kind/two-workers.yaml, its home the runner's git server
+  # (ci/git-http-server.sh): files and a SQLite database written on one
+  # worker, a drain that waits until the home holds them, the pod on the
+  # other worker reading them, and its host killed and served again.
+  e2e-csi-home:
+    name: e2e (CSI remote-backed volume)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: ./.github/actions/docker-hub-mirror
+        with:
+          buildx: true
+      # The image as image.yml builds it, from its cache (read only here).
+      - name: build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: agentfs:ci
+          cache-from: type=gha,scope=agentfs-image
+          provenance: false
+      - name: FUSE, nginx and fcgiwrap
+        run: |
+          sudo modprobe fuse
+          ls -l /dev/fuse
+          ci/apt-install.sh nginx fcgiwrap
+      - name: install kind and kubectl
+        uses: ./.github/actions/kind
+      - name: create the cluster
+        run: |
+          ci/kind-cluster.sh agentfs-home ci/kind/two-workers.yaml 180s
+          kind load docker-image agentfs:ci --name agentfs-home
+          kubectl get nodes -o wide
+      - name: start git server
+        run: |
+          GIT_SERVER_EXTRA_LISTEN=$(ci/e2e-csi-home.sh gateway) \
+            ci/git-http-server.sh start "$RUNNER_TEMP/git-server" >>"$GITHUB_ENV"
+      - run: ci/e2e-csi-home.sh
+      - name: diagnose
+        if: failure()
+        run: ci/e2e-csi-home.sh diagnose
+      - name: clean up
+        if: always()
+        run: |
+          kind delete cluster --name agentfs-home || true
+          ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
+
+  # A remote-backed volume's node death (ci/e2e-csi-node-death.sh) on the
+  # two workers of ci/kind/two-workers.yaml, its home the runner's git
+  # server: worker 1's kubelet stopped while its pod writes, the node
+  # tainted out of service, the pod served on worker 2, worker 1's pushes
+  # landing only as saves under diverged/, and worker 1 restarted: its
+  # tail saved, its cache removed.
+  e2e-csi-node-death:
+    name: e2e (CSI remote-backed volume, node death)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: ./.github/actions/docker-hub-mirror
+        with:
+          buildx: true
+      # The image as image.yml builds it, from its cache (read only here).
+      - name: build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: agentfs:ci
+          cache-from: type=gha,scope=agentfs-image
+          provenance: false
+      - name: FUSE, nginx and fcgiwrap
+        run: |
+          sudo modprobe fuse
+          ls -l /dev/fuse
+          ci/apt-install.sh nginx fcgiwrap
+      - name: install kind and kubectl
+        uses: ./.github/actions/kind
+      - name: create the cluster
+        run: |
+          ci/kind-cluster.sh agentfs-node-death ci/kind/two-workers.yaml 180s
+          kind load docker-image agentfs:ci --name agentfs-node-death
+          kubectl get nodes -o wide
+      - name: start git server
+        run: |
+          GIT_SERVER_EXTRA_LISTEN=$(ci/e2e-csi-node-death.sh gateway) \
+            ci/git-http-server.sh start "$RUNNER_TEMP/git-server" >>"$GITHUB_ENV"
+      - run: ci/e2e-csi-node-death.sh
+      - name: diagnose
+        if: failure()
+        run: ci/e2e-csi-node-death.sh diagnose
+      - name: clean up
+        if: always()
+        run: |
+          kind delete cluster --name agentfs-node-death || true
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"

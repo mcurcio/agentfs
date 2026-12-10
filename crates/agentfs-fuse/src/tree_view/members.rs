@@ -152,23 +152,16 @@ impl View {
         handle: u64,
         flags: i32,
     ) -> Result<u64> {
-        let mut handles = self.handles()?;
-        let fh = handles.next;
-        handles.next += 1;
-        handles.entries.insert(
-            fh,
-            Open::Member {
-                area: AreaOpen {
-                    fd: Arc::new(fd),
-                    append: flags & libc::O_APPEND != 0,
-                    moved: false,
-                },
-                handle,
-                sync: sync_flags(flags),
-                name: name.to_owned(),
+        Ok(self.handles()?.add(Open::Member {
+            area: AreaOpen {
+                fd: Arc::new(fd),
+                append: flags & libc::O_APPEND != 0,
+                moved: false,
             },
-        );
-        Ok(fh)
+            handle,
+            sync: sync_flags(flags),
+            name: name.to_owned(),
+        }))
     }
 
     /// A write-open of the existing member `path` in `call`: `opened`, the
@@ -343,7 +336,7 @@ impl View {
         fh: u64,
         then: impl FnOnce(Result<()>) + Send + 'static,
     ) {
-        let removed = self.handles().map(|mut h| h.entries.remove(&fh));
+        let removed = self.handles().map(|mut h| h.take(fh));
         let (area, handle, name) = match removed {
             Ok(Some(Open::Member {
                 area, handle, name, ..

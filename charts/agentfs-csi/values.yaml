@@ -4,10 +4,11 @@
 image:
   # -- The agentfs image: `agentfs-csi` and the `agentfs` it starts.
   repository: ghcr.io/mcurcio/agentfs
-  # -- Its tag; empty means the chart's appVersion (a published chart's
-  # commit id).
+  # -- Its tag; empty means the chart's appVersion: a release's version
+  # (`X.Y.Z`), or a main preview's commit id.
   tag: ""
-  # -- A digest (`sha256:...`); when set, it pins the image.
+  # -- A digest (`sha256:...`), optional; when set, it pins the image's
+  # content too, whatever its tag.
   digest: ""
   # -- The pull policy; empty leaves the Kubernetes default.
   pullPolicy: ""
@@ -40,9 +41,22 @@ sidecars:
       digest: sha256:b7fefd08651f00ac4df1a196ed4c621c2451fbb899297fe9fad9e36c667af0c0
     # -- node-driver-registrar's resources.
     resources: {}
+  attacher:
+    image:
+      # -- csi-attacher's image: in the controller Deployment, the attach
+      # step that orders a volume's nodes (docs/csi.md).
+      repository: registry.k8s.io/sig-storage/csi-attacher
+      # -- csi-attacher's tag.
+      tag: v4.13.1
+      # -- csi-attacher's digest.
+      digest: sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559
+    # -- More csi-attacher flags, e.g. `--timeout=30s`.
+    extraArgs: []
+    # -- csi-attacher's resources.
+    resources: {}
   livenessProbe:
     image:
-      # -- livenessprobe's image.
+      # -- livenessprobe's image, in the node plugin and the controller.
       repository: registry.k8s.io/sig-storage/livenessprobe
       # -- livenessprobe's tag.
       tag: v2.20.0
@@ -65,34 +79,89 @@ basePath:
 node:
   # -- The node plugin's priority class.
   priorityClassName: system-node-critical
-  # -- A stopping plugin closes each host's standard input: the hosts
-  # drain, making their last commits, and exit within this grace.
-  terminationGracePeriodSeconds: 60
+  # -- A stopping plugin stops no host: it ends its connections to them.
+  terminationGracePeriodSeconds: 30
   # -- Where the node keeps its published records
   # (`--node-state`); must survive plugin restarts.
   stateDir: /var/lib/agentfs-csi/node
   # -- More `agentfs-csi` flags (docs/configuration.md), e.g.
   # `--backoff-max=30s`.
   extraArgs: []
-  # -- Environment of the node plugin, inherited by every volume's
+  # -- Environment of the node plugin and its `agentfs init` children; the
+  # hosts take theirs from `hosts.env`.
+  env:
+    - name: OTEL_SDK_DISABLED
+      value: "true"
+  # -- The agentfs-csi container's resources. The hosts run in the hosts
+  # pod, outside these limits.
+  resources: {}
+  # -- Annotations on the node plugin's pods.
+  podAnnotations: {}
+  # -- The node selector of the node plugin and the hosts pod: the two run
+  # on the same nodes.
+  nodeSelector: {}
+  # -- The node plugin and the hosts pod run on every node by default.
+  tolerations:
+    - operator: Exists
+  # -- The affinity of the node plugin and the hosts pod.
+  affinity: {}
+
+# The hosts pod: `agentfs-csi hosts`, the host keeper, on every node of the
+# node plugin. It starts and parents each volume's `agentfs host`, so a
+# restart of the node plugin keeps every view open. It holds no API token
+# and has no liveness probe (a restart would cut every host).
+hosts:
+  # -- The hosts pod's priority class.
+  priorityClassName: system-node-critical
+  # -- A stopping keeper sends SIGTERM to each host: the hosts drain,
+  # making their last commits, and exit within this grace.
+  terminationGracePeriodSeconds: 60
+  # -- Environment of the host keeper, inherited by every volume's
   # `agentfs host`: the `OTEL_*` variables (docs/telemetry.md), which
   # export the `agentfs.not_built` gauge. Point
   # `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector to turn telemetry on.
   env:
     - name: OTEL_SDK_DISABLED
       value: "true"
-  # -- The agentfs-csi container's resources. Every `agentfs host` on the
-  # node runs in this container, inside these limits.
+  # -- The host keeper's container resources, one bound for every
+  # volume's `agentfs host` on the node together. Empty: no limit. A memory
+  # limit keeps a runaway host from starving its node, but its
+  # out-of-memory kill stops every host of the node at once; set it well
+  # above the node's hosts together.
   resources: {}
-  # -- Annotations on the node plugin's pods.
+  # -- Annotations on the hosts pods.
   podAnnotations: {}
-  # -- The node plugin's node selector.
+
+# The controller Deployment: csi-attacher beside agentfs-csi in its
+# controller-only mode, unprivileged, holding no volume. Kubernetes
+# attaches a volume to one node at a time through it (docs/csi.md).
+controller:
+  # -- Its replicas; one attacher acts at a time (leader election), and a
+  # disruption budget lets a drain evict one at a time, so a drain of the
+  # leader's node hands the lease to another replica.
+  replicas: 2
+  # -- Its priority class; while no controller runs, no new pod of the
+  # driver's volumes starts.
+  priorityClassName: system-cluster-critical
+  # -- The agentfs-csi container's resources.
+  resources: {}
+  # -- Annotations on the controller's pods.
+  podAnnotations: {}
+  # -- The controller's node selector.
   nodeSelector: {}
-  # -- The node plugin runs on every node by default.
-  tolerations:
-    - operator: Exists
-  # -- The node plugin's affinity.
-  affinity: {}
+  # -- The controller's tolerations.
+  tolerations: []
+  # -- The controller's affinity: by default its replicas prefer
+  # different nodes, so a drain of one node leaves an attacher running.
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: agentfs-csi-controller
 
 # -- Profiles: every setting of a volume, by name (docs/csi.md
 # "Profiles and credentials"). Each is `{config, exclude, attributes}`:
@@ -126,39 +195,93 @@ alerts:
   # ruleSelector (kube-prometheus-stack selects `release: <its release>`).
   labels: {}
 
-# The chart's minimal git server (docs/helm.md "The git server"): one pod
-# serving /git/history.git at
-# http://agentfs-git-server.<namespace>.svc:<server.service.port>, for
-# profiles to push to. A git remote, not a forge.
+# Where the node plugins reach the chart's git server as the home of
+# remote-backed volumes (docs/csi.md "Remote-backed volumes"): a class with
+# `homeRemote: agentfs-server` makes each claim's volume a repository of its
+# own there, `<install>/<id>.git` (`<id>` the volume's id, its CSI handle),
+# with random logins of its own, kept in the Secret `agentfs-home-<pv>` in
+# this namespace.
+homeServer:
+  # -- The server's URL, `https://host:port`. Empty: the chart's own server
+  # (`https://agentfs-git-server.<namespace>.svc:<server.service.port>`) when
+  # server.enabled, else none. Another install's server is named here, with
+  # its install login in the Secret `agentfs-git-server-install` and its CA
+  # in the ConfigMap `homeServer.caConfigMap` (docs/runbooks/home-server.md).
+  url: ""
+  # -- The ConfigMap (key `ca.crt`) in this namespace the nodes check the
+  # server's certificate against. With the default certificate the server's
+  # setup publishes `agentfs-git-server-ca`; with `server.tls.existingSecret`
+  # or cert-manager, the operator keeps it (or trust-manager's Bundle does).
+  caConfigMap: agentfs-git-server-ca
+
+# The chart's git server (docs/helm.md "The git server"): one pod serving
+# each remote-backed volume's repository over HTTPS, with one login per
+# volume. A home, not a forge, and never a mirror.
 server:
-  # -- Run the chart's minimal git server (smart HTTP, basic auth). Off by default.
+  # -- Run the chart's git server. Off by default.
   enabled: false
+  # -- This install's name on the server: its install login's username, a
+  # DNS label unique on the server. Every repository of this install is
+  # `<install>/<id>.git`.
+  install: local
   image:
     # -- The server's image (examples/docker/git-server).
     repository: ghcr.io/mcurcio/agentfs-git-server
-    # -- Empty: the chart's appVersion.
+    # -- Empty: the chart's appVersion, as `image.tag`.
     tag: ""
-    # -- A digest (`sha256:...`); when set, it pins the image.
+    # -- A digest (`sha256:...`), optional; when set, it pins the image's
+    # content too.
     digest: ""
     # -- The pull policy; empty leaves the Kubernetes default.
     pullPolicy: ""
   storage:
-    # -- StorageClass of the server's claim (any: NFS 4.0, iSCSI, local). Empty: the cluster default.
+    # -- StorageClass of the server's claim. Empty: the cluster default. As the
+    # home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI),
+    # never node-local and never an agentfs class, so that a drain of its node
+    # reschedules it.
     storageClassName: ""
     # -- The claim's size. Fixed at install: a StatefulSet's claim template
     # cannot change.
     size: 10Gi
     # -- The claim's access modes; one pod uses it.
     accessModes: [ReadWriteOnce]
-  credentials:
-    # -- An existing Secret with keys `htpasswd` (read by the server) and `token`
-    # (an agentfs credentials file, `username=` and `password=` lines,
-    # mounted for profiles at /etc/agentfs-csi/credentials/agentfs-server).
-    # Empty: the chart makes one with a random password, kept across upgrades (lookup).
+  tls:
+    # -- An existing Secret (`tls.crt`, `tls.key`) the server serves, reloaded
+    # when it changes. Empty: the default certificate, made by the server's
+    # setup and signed by a CA whose key is not kept.
     existingSecret: ""
+    certManager:
+      # -- A cert-manager issuer (`name`, `kind`, `group`) that signs the
+      # server's certificate (a `Certificate` into the Secret
+      # `agentfs-git-server-tls`). Optional: the chart never needs
+      # cert-manager. A namespaced CA Issuer is recommended; a SelfSigned one
+      # changes the trust anchor at every renewal.
+      issuerRef: {}
+    # -- More DNS names for the server's certificate, beside the Service's:
+    # the names another cluster reaches it by.
+    extraNames: []
   service:
-    # -- The Service's port.
-    port: 8080
+    # -- The Service's port (HTTPS).
+    port: 8443
+  # -- The largest push a producer may send to a volume's inbox
+  # (`/inbox/<install>/<id>.git`), in bytes: nginx's `client_max_body_size`
+  # and git's `receive.maxInputSize` there. A volume's own writer has no
+  # bound.
+  producerMaxBytes: 67108864
+  # -- How many git requests the server runs at once, of every volume
+  # together (fcgiwrap's processes); more wait for a free one. Each running
+  # request is one git process: its memory counts against
+  # `server.resources`.
+  cgiWorkers: 16
+  networkPolicy:
+    # -- A NetworkPolicy admitting traffic to the server's pod only from this
+    # chart's node plugin and hosts pods (the only ones that reach it), on
+    # its HTTPS port. It holds only on a CNI that enforces NetworkPolicy.
+    enabled: true
+    # -- More peers admitted to the server's HTTPS port, each a
+    # NetworkPolicyPeer (`ipBlock`, `namespaceSelector`, `podSelector`): the
+    # nodes or pods of another cluster or install that reach this server.
+    extraPeers: []
   # -- The server container's resources.
   resources: {}
   # -- The server's node selector.
@@ -179,5 +302,12 @@ server:
 # which picks the node first. A fork class (`fork: "true"`) takes only
 # `landing: automatic` (the default): its fork claims are forks of their
 # source's volume whose changes land in it. `link: unlinked`, `landing:
-# approval` and `startFrom` are refused as not built (docs/csi.md).
+# approval` and `startFrom` are refused as not built (docs/csi.md). A
+# remote-backed class (`homeRemote: <remote of the profile>`) keeps each
+# volume on that remote, its home, and its claims (ReadWriteOncePod) on any
+# node; `homeRemote: agentfs-server` keeps it on the chart's git server
+# (homeServer), and the chart adds the class's four secret parameters.
+# `serverMirror: "true"` on a class with any other home adds a plain
+# repository for each claim on the chart's git server, with its own logins,
+# and the same four secret parameters.
 storageClasses: []

@@ -71,7 +71,7 @@ diagnose() {
   ka get events --sort-by=.lastTimestamp | tail -n 60
   kd get events --sort-by=.lastTimestamp | tail -n 40
   for pod in $(kd get pods -o name); do
-    for c in agentfs-csi csi-provisioner; do
+    for c in agentfs-csi agentfs-csi-hosts csi-provisioner; do
       kd logs "$pod" -c "$c" --tail=200 2>/dev/null | sed "s|^|$pod/$c: |"
       kd logs "$pod" -c "$c" --previous --tail=60 2>/dev/null | sed "s|^|$pod/$c (previous): |"
     done
@@ -88,6 +88,7 @@ diagnose() {
   # leaf (a member's names its pieces) and pieces at its head (agentfs-l7g).
   local pv pod ref
   pv=$(ka get pvc source -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+  [ -z "$pv" ] || pv=$(kubectl get pv "$pv" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null)
   pod=$(kd get pod -l "$PLUGIN_LABEL" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
   if [ -n "$pv" ] && [ -n "$pod" ]; then
     dgit() { kd exec "$pod" -c agentfs-csi -- git --git-dir "$BASE/$pv/state/history.git" "$@"; }
@@ -115,7 +116,7 @@ diagnose) diagnose; exit 0 ;;
 *) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
 esac
 
-: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}"
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
 REMOTE=$GIT_SERVER_REPOS/history.git
 
 plugin_pod() {
@@ -127,13 +128,14 @@ plugin_ready() {
   kd wait --for=condition=Ready pod -l "$PLUGIN_LABEL" --timeout=300s >/dev/null ||
     fail "the node plugin never became Ready"
 }
-plugin_log() { kd logs "$(plugin_pod)" -c agentfs-csi; }
+# The node's agentfs-csi logs: the plugin's and the hosts pod's.
+plugin_log() { agentfs_node_log "$NODE"; }
 provisioner_log() { kd logs "$(plugin_pod)" -c csi-provisioner; }
 in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
 in_pod() { ka exec "$1" -- sh -c "$2"; }
 
 # git on the source's history, in the node plugin.
-hgit() { in_plugin git --git-dir "$BASE/$SOURCE_PV/state/history.git" "$@"; }
+hgit() { in_plugin git --git-dir "$BASE/$SOURCE_ID/state/history.git" "$@"; }
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
 # The message of the newest root commit that recorded <path>.
@@ -216,9 +218,13 @@ ports:
   - name: http
     port: 8080
     protocol: TCP
+  - name: https
+    port: 8443
+    protocol: TCP
 endpoints:
   - addresses: ["$GW"]
 EOF
+runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
 kubectl apply -k ci/k8s-csi/forks/driver
 until_ok 300 "a node plugin pod exists" has_plugin_pod
 plugin_ready
@@ -230,9 +236,12 @@ kubectl apply -k ci/k8s-csi/forks/apps
 ka wait --for=condition=Ready pod/writer --timeout=300s >/dev/null || fail "the writer never became Ready"
 SOURCE_PV=$(ka get pvc source -o jsonpath='{.spec.volumeName}')
 [ -n "$SOURCE_PV" ] || fail "the source claim is not bound"
+# The source volume's id, its CSI handle, names its directory and its host.
+SOURCE_ID=$(kubectl get pv "$SOURCE_PV" -o jsonpath='{.spec.csi.volumeHandle}')
+[ -n "$SOURCE_ID" ] || fail "the PV $SOURCE_PV has no handle"
 in_pod writer 'printf "from the source" > /data/shared.txt'
 until_ok 120 "the source's history has shared.txt" history_file_is shared.txt "from the source"
-until_ok 60 "the source's host logs its remote as mirrored" not_built_logged "$SOURCE_PV"
+until_ok 60 "the source's host logs its remote as mirrored" not_built_logged "$SOURCE_ID"
 kubectl apply -f "$HERE/k8s-csi/forks/fork.yaml"
 if ! ka wait --for=condition=Ready pod/fork --timeout=240s >/dev/null; then
   ka get events --field-selector involvedObject.name=fork-data -o wide || true

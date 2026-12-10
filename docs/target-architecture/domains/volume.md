@@ -10,6 +10,10 @@ model ([git-model.md](../git-model.md)) wins wherever the two disagree. Rust ske
 that lands the slice that builds these parts deletes this page and moves the behaviour into the library or operator
 docs.
 
+A remote-backed volume does not move this way: it continues its own line on its home, and a late push from an old
+node lands only as saves ([CSI](../../csi.md#15-remote-backed-volumes)). The start point here is for a new volume
+started from another's line.
+
 The owner's guidance that applies here is in `OWNER-GUIDANCE.md` at the repository root. Everything else on this page
 is a design choice.
 

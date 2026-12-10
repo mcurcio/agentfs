@@ -1,22 +1,49 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # The git server's entrypoint (Dockerfile):
 #
 #   git-server init    create the bare repository /srv/git/$GIT_REPO.git
 #                      (default history) if it is missing, and exit
-#   git-server serve   serve /srv/git with basic auth
+#   git-server serve   serve /srv/git with basic auth: over HTTPS on 8443
+#                      when $GIT_SERVER_TLS_DIR is set (its tls.crt and
+#                      tls.key), else over HTTP on 8080
 #   git-server         both (the Docker examples)
+#   git-server tls     make a throwaway CA and a certificate signed by it
+#                      for the names in $GIT_SERVER_TLS_NAMES (default
+#                      git-server), unless they exist, and exit:
+#                      tls.crt and tls.key in $GIT_SERVER_TLS_DIR, the
+#                      CA's ca.crt in $GIT_SERVER_CA_DIR (default the
+#                      same). The CA's key is discarded: it signs nothing
+#                      else (the Docker example with a remote)
+#   git-server serve-homes
+#                      the CSI chart's server: /srv/git/repos over HTTPS on
+#                      8443, two login files per repository under
+#                      /srv/git/logins (its writers' and its producers'),
+#                      the admin service's socket at
+#                      /run/git-server/admin/admin.sock (nginx-homes.conf).
+#                      A producer's push is bounded by
+#                      $GIT_SERVER_PRODUCER_MAX_BYTES (default 64 MiB).
+#                      The certificate's directory is $GIT_SERVER_TLS_DIR
+#                      (default /srv/git/tls, the setup's); with
+#                      GIT_SERVER_TLS_WATCH=true nginx reloads when the
+#                      mounted Secret there changes. Never as root.
 #
-# Users: $GIT_SERVER_HTPASSWD names an htpasswd file, which nginx reads as
-# it changes (the CSI chart mounts its Secret's `htpasswd` key there).
+# Users of `serve`: $GIT_SERVER_HTPASSWD names an htpasswd file, which nginx
+# reads at each request, so a mounted Secret's changes take effect.
 # Without it, the agentfs credentials file /run/secrets/origin
 # (`username=` and `password=` lines, the file agentfs pushes with) is
 # hashed into one at start (the Docker examples).
+#
+# Both servers run $GIT_SERVER_CGI_WORKERS (default 16) git processes at
+# most at once, one per request (fcgiwrap -c): one long push or fetch does
+# not hold up the others. nginx and fcgiwrap are this script's children:
+# when either exits, the other is stopped and the script exits with the
+# code of the first, so a container restarts rather than answer 502.
 #
 # Started as root, it gives /srv/git to www-data and runs fcgiwrap and
 # nginx's workers as www-data. Started as any other user (the chart: uid
 # 33, www-data, with a read-only root filesystem), it runs everything as
 # that user and needs /srv/git and /run/git-server writable.
-set -eu
+set -euo pipefail
 
 repo=/srv/git/${GIT_REPO:-history}.git
 run=/run/git-server
@@ -38,6 +65,11 @@ init() {
   # branch and deleted its own copy (docs/csi.md §7). Set at every init,
   # so an existing repository gets it too.
   git --git-dir "$repo" config core.fsync committed
+  # GIT_SERVER_DENY_DELETES=true refuses a branch's deletion over the
+  # network. git applies receive.denyDeletes to refs/heads/ only: a
+  # volume's refs under refs/agentfs/ stay deletable (serve-homes refuses
+  # those in agentfs's pre-receive hook).
+  git --git-dir "$repo" config receive.denyDeletes "${GIT_SERVER_DENY_DELETES:-false}"
   if $root; then chown -R www-data:www-data /srv/git; fi
   echo "git-server: $repo is ready"
 }
@@ -58,6 +90,53 @@ users() {
   echo "git-server: user $user from $credentials"
 }
 
+tls() {
+  dir=${GIT_SERVER_TLS_DIR:?set GIT_SERVER_TLS_DIR}
+  ca=${GIT_SERVER_CA_DIR:-$dir}
+  names=${GIT_SERVER_TLS_NAMES:-git-server}
+  if [ -s "$dir/tls.crt" ] && [ -s "$dir/tls.key" ] && [ -s "$ca/ca.crt" ]; then
+    echo "git-server: $dir/tls.crt and $ca/ca.crt exist"
+    return
+  fi
+  mkdir -p "$dir" "$ca"
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2086 # one DNS name per word
+  san=$(printf 'DNS:%s,' $names)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=git-server example CA" \
+    -keyout "$tmp/ca.key" -out "$tmp/ca.crt" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=${names%% *}" \
+    -keyout "$tmp/tls.key" -out "$tmp/tls.csr" 2>/dev/null
+  printf 'subjectAltName=%s\n' "${san%,}" >"$tmp/san.ext"
+  openssl x509 -req -in "$tmp/tls.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" \
+    -CAcreateserial -days 825 -extfile "$tmp/san.ext" -out "$tmp/tls.crt" 2>/dev/null
+  install -m 600 "$tmp/tls.key" "$dir/tls.key"
+  install -m 644 "$tmp/tls.crt" "$dir/tls.crt"
+  install -m 644 "$tmp/ca.crt" "$ca/ca.crt"
+  rm -rf "$tmp"
+  echo "git-server: a certificate for $names in $dir, its CA in $ca/ca.crt"
+}
+
+# Where `serve` listens (nginx.conf includes it): HTTPS with
+# $GIT_SERVER_TLS_DIR's certificate, else HTTP.
+listen() {
+  if [ -n "${GIT_SERVER_TLS_DIR:-}" ]; then
+    tls=$GIT_SERVER_TLS_DIR
+    [ -s "$tls/tls.crt" ] && [ -s "$tls/tls.key" ] ||
+      die "$tls (GIT_SERVER_TLS_DIR) holds no tls.crt and tls.key (git-server tls makes them)"
+    ln -sfn "$tls" "$run/tls"
+    cat >"$run/listen.conf" <<'CONF'
+listen 8443 ssl;
+ssl_certificate /run/git-server/tls/tls.crt;
+ssl_certificate_key /run/git-server/tls/tls.key;
+ssl_protocols TLSv1.2 TLSv1.3;
+CONF
+    echo "git-server: HTTPS on 8443 with $tls/tls.crt"
+  else
+    echo 'listen 8080;' >"$run/listen.conf"
+    echo "git-server: HTTP on 8080"
+  fi
+}
+
 serve() {
   if $root; then
     install -d -o www-data -g www-data "$run"
@@ -65,27 +144,117 @@ serve() {
     mkdir -p "$run" || die "$run must be writable"
   fi
   users
+  listen
+  workers=''
+  if $root; then workers='user www-data;'; fi
+  start_fcgiwrap
+  echo "git-server: serving /srv/git as uid $(id -u)"
+  supervise /etc/git-server/nginx.conf "daemon off; $workers"
+}
+
+# Starts fcgiwrap with $GIT_SERVER_CGI_WORKERS processes (as www-data when
+# root) and waits for its socket; its pid in $fcgiwrap.
+start_fcgiwrap() {
+  # As PID 1 a TERM with no handler is ignored: one during the start (the
+  # socket wait) stops what has started; supervise replaces the trap.
+  fcgiwrap=
+  trap '[ -z "$fcgiwrap" ] || stop_fcgiwrap; echo "git-server: stopped"; exit 0' TERM INT
+  cgi=${GIT_SERVER_CGI_WORKERS:-16}
+  case "$cgi" in
+  '' | *[!0-9]* | 0) die "GIT_SERVER_CGI_WORKERS must be a number of processes above 0, not $cgi" ;;
+  esac
+  rm -f "$run/fcgiwrap.sock"
+  # A process group of its own (setsid execs in place: a background job
+  # leads no group), so its preforked processes are stopped with it.
   if $root; then
-    setpriv --reuid=www-data --regid=www-data --init-groups \
-      fcgiwrap -s "unix:$run/fcgiwrap.sock" &
-    workers='user www-data;'
+    setsid setpriv --reuid=www-data --regid=www-data --init-groups \
+      fcgiwrap -c "$cgi" -s "unix:$run/fcgiwrap.sock" &
   else
-    fcgiwrap -s "unix:$run/fcgiwrap.sock" &
-    workers=''
+    setsid fcgiwrap -c "$cgi" -s "unix:$run/fcgiwrap.sock" &
   fi
+  fcgiwrap=$!
   i=0
   until [ -S "$run/fcgiwrap.sock" ]; do
     i=$((i + 1))
-    [ $i -le 100 ] || die "fcgiwrap did not start"
+    if ! kill -0 "$fcgiwrap" 2>/dev/null || [ $i -gt 100 ]; then die "fcgiwrap did not start"; fi
     sleep 0.1
   done
-  echo "git-server: serving /srv/git as uid $(id -u)"
-  exec nginx -e stderr -c /etc/git-server/nginx.conf -g "daemon off; $workers"
+  echo "git-server: fcgiwrap runs $cgi git processes at most at once"
+}
+
+# Runs nginx with <config> and <directives> in the foreground beside
+# fcgiwrap, and exits when either does: the other is stopped first, and
+# the exit code is the first's. A TERM or INT lets nginx finish its
+# requests, then stops fcgiwrap, and exits 0.
+supervise() { # config directives
+  nginx -e stderr -c "$1" -g "$2" &
+  nginx=$!
+  stopping=false
+  trap 'stopping=true; kill -QUIT "$nginx" 2>/dev/null || true' TERM INT
+  code=0
+  first=
+  wait -n -p first "$nginx" "$fcgiwrap" || code=$?
+  if $stopping; then
+    wait "$nginx" 2>/dev/null || true
+    stop_fcgiwrap
+    echo "git-server: stopped"
+    exit 0
+  fi
+  if [ "$first" = "$fcgiwrap" ]; then
+    echo "git-server: fcgiwrap exited ($code); stopping nginx so the container restarts" >&2
+    kill -QUIT "$nginx" 2>/dev/null || true
+    wait "$nginx" 2>/dev/null || true
+  else
+    echo "git-server: nginx exited ($code); stopping fcgiwrap so the container restarts" >&2
+  fi
+  stop_fcgiwrap
+  [ "$code" != 0 ] || code=1
+  exit "$code"
+}
+
+# Stops fcgiwrap's process group: it, its preforked processes and their
+# git processes. KILL: a preforked process waiting for a request ignores
+# TERM until the next one (libfcgi), and nginx, stopped first, sends none.
+stop_fcgiwrap() {
+  kill -KILL -- "-$fcgiwrap" 2>/dev/null || true
+  wait "$fcgiwrap" 2>/dev/null || true
+}
+
+serve_homes() {
+  ! $root || die "serve-homes runs as the server's own user, never root (the chart runs it as uid 33)"
+  mkdir -p "$run" || die "$run must be writable"
+  tls=${GIT_SERVER_TLS_DIR:-/srv/git/tls}
+  [ -s "$tls/tls.crt" ] && [ -s "$tls/tls.key" ] ||
+    die "$tls holds no tls.crt and tls.key (the setup makes them, or mount a Secret there)"
+  ln -sfn "$tls" "$run/tls"
+  # A producer's push is bounded, a writer's is not (nginx-homes.conf).
+  max=${GIT_SERVER_PRODUCER_MAX_BYTES:-67108864}
+  case "$max" in
+  '' | *[!0-9]*) die "GIT_SERVER_PRODUCER_MAX_BYTES must be a number of bytes, not $max" ;;
+  esac
+  cat >"$run/producer.conf" <<CONF
+client_max_body_size $max;
+fastcgi_param GIT_CONFIG_COUNT 1;
+fastcgi_param GIT_CONFIG_KEY_0 receive.maxInputSize;
+fastcgi_param GIT_CONFIG_VALUE_0 $max;
+CONF
+  start_fcgiwrap
+  if [ "${GIT_SERVER_TLS_WATCH:-false}" = true ]; then
+    # A mounted Secret changes by swapping its ..data link: one event.
+    inotifywait -q -m -e moved_to -e create "$tls" | while read -r _; do
+      echo "git-server: $tls changed: reloading the certificate"
+      nginx -e stderr -c /etc/git-server/nginx-homes.conf -s reload || true
+    done &
+  fi
+  echo "git-server: serving /srv/git/repos over HTTPS as uid $(id -u)"
+  supervise /etc/git-server/nginx-homes.conf "daemon off;"
 }
 
 case "${1:-}" in
 init) init ;;
 serve) serve ;;
+serve-homes) serve_homes ;;
+tls) tls ;;
 "") init && serve ;;
-*) die "usage: git-server [init|serve]" ;;
+*) die "usage: git-server [init|serve|serve-homes|tls]" ;;
 esac

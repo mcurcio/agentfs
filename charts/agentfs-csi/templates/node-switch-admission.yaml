@@ -1,0 +1,51 @@
+# What RBAC cannot scope (docs/csi.md "Security"): the node plugin's
+# account deletes pods only for the switch at an idle node (rbac.yaml), and
+# only its own node's two agentfs pods: in the driver's namespace, labelled
+# agentfs-csi-node or agentfs-csi-hosts, on the node its pod-bound token
+# names. Without it one compromised node plugin could delete any pod of
+# the namespace, another node's hosts pod among them, which cuts every open
+# file on that node.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentfs-node-switch
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: the-node-plugins-account
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agentfs-csi-node'
+  variables:
+    - name: node
+      expression: >-
+        has(request.userInfo.extra) && 'authentication.kubernetes.io/node-name' in request.userInfo.extra
+        ? request.userInfo.extra['authentication.kubernetes.io/node-name'][0] : ''
+  validations:
+    - expression: >-
+        request.namespace == '{{ .Release.Namespace }}' && variables.node != '' &&
+        has(oldObject.metadata.labels) &&
+        'app.kubernetes.io/name' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['app.kubernetes.io/name'] in ['agentfs-csi-node', 'agentfs-csi-hosts'] &&
+        has(oldObject.spec.nodeName) && oldObject.spec.nodeName == variables.node
+      reason: Forbidden
+      message: >-
+        the node plugin's account may only delete its own node's agentfs-csi-node
+        and agentfs-csi-hosts pods in namespace {{ .Release.Namespace }}, with a token bound to a pod
+        on that node
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentfs-node-switch
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  policyName: agentfs-node-switch
+  validationActions: [Deny]

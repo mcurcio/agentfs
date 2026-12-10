@@ -9,9 +9,27 @@ retries = 0
 # Name a test that runs past a minute, every minute; stop one at 15.
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+# The node plugin's supervisor tests run in paused time and end in well
+# under a second: one that waits on an answer that never comes is stopped
+# after a minute, a failure, not a job's whole timeout. (A time bound inside
+# the test cannot do this: paused time jumps ahead while the fake hosts'
+# sockets are idle.)
+[[profile.default.overrides]]
+filter = 'package(agentfs-csi) & binary(supervisor)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 # What GitHub Actions runs: every failure of the run, not only the first.
 [profile.ci]
 retries = 0
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 15 }
 failure-output = "immediate-final"
+
+# The node plugin's supervisor tests run in paused time and end in well
+# under a second: one that waits on an answer that never comes is stopped
+# after a minute, a failure, not a job's whole timeout. (A time bound inside
+# the test cannot do this: paused time jumps ahead while the fake hosts'
+# sockets are idle.)
+[[profile.ci.overrides]]
+filter = 'package(agentfs-csi) & binary(supervisor)'
+slow-timeout = { period = "30s", terminate-after = 2 }

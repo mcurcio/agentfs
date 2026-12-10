@@ -11,13 +11,21 @@
 //! capabilities. It wires domains to adapters; the domains decide. From M6,
 //! integrators' changes: a restore at the root's head, a revert or a patch
 //! as a keyed fork made at its base ([`Integrated`]), and the patch queue's
-//! run ([`QueueRun`]).
+//! run ([`QueueRun`]). A remote-backed volume is made on its home
+//! ([`init_on_home`], on the home's lease), and its cache on a node is
+//! served by the one [`HomeHost`] holding the cache's lock: laid out on a
+//! publish (or reopened, when it was kept at the line its home still
+//! holds), its line held, and kept on the node on an unpublish once its
+//! home holds every recorded change, until [`evict`] removes it.
 //!
 //! See docs/library/service.md.
 
 mod domains;
 mod error;
 mod events;
+mod home;
+mod home_host;
+mod hooks;
 mod integrate;
 mod launch;
 mod mirrors;
@@ -28,6 +36,12 @@ mod takes;
 
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
+pub use self::home::{home_spec, init_on_home};
+pub use self::home_host::{
+    Evicted, HomeEvent, HomeHost, HomeNotify, HomeTurn, HomeVolume, HomeWatch, HomeWoke, HostWork,
+    PhaseAnswer, StopsRefused, evict,
+};
+pub use self::hooks::{HookRefusal, inbox_pre_receive, server_pre_receive};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
 pub use self::launch::{Launcher, end_fork, init};
 pub use self::mirrors::{CredentialUnderView, MirrorStatus, credentials_under};

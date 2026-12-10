@@ -26,7 +26,7 @@ module; [trees](../trees.md) says what a tree view does and promises.
 | The domains' rows over a tree volume | `store`, `tree_actor` | `TreeStore` (the `VolumeStore`, `ForkStore`, `ClientStore` and `QueueFacts` ports), `Chain`, `RowDomain`, `RowWrite`, `RowEvent` |
 | Line identity across saves | `agentfs_lines`, a leaf the library crate does not re-export: depend on `agentfs-lines` by name | `LineMap` (runs of lines, never bytes), `LineMap::align` (git's histogram diff over two `Image`s, read a line at a time), `LineMap::align_bytes_with`, `histogram_with` and `histogram_files_with` (the diff's `git` child started by the spawner passed: the tree engine passes `TreeGit::start`, a holder of the lease counted by `agentfs_git::git_cli`), `LineMap::append`, `LineMap::expand` (line by line, for the landing rules), `pieces` (where a merged file's lines are in its sources): the line-map library, generic over the caller's numbered version (`Id`). The tree engine reaches it through its lines store (`agentfs_forms::keep::Lines`, [forms](forms.md#the-stores)) and the store's ports, never directly |
 | The landing rules the engine's takes carry out | `agentfs_referee`, which the library crate does not re-export: the engine is its one user ([page](referee.md)) | `land`, `sync`, `undecided` through the `Landed` port, `touches`, the queue's `eligible` and `cut`, and the values they read (`EventNumber`, `LineVersion`, `MergeFileIdentity`, `NameHistory`) |
-| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, `observe_takes`, `observe_collisions`, `observe_patches`, on a `Meter` the caller makes ([telemetry](#telemetry)) |
+| OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, `observe_takes`, `observe_collisions`, `observe_patches`, `observe_home`, on a `Meter` the caller makes ([telemetry](#telemetry)) |
 
 ## Git-backed tree views
 
@@ -324,8 +324,7 @@ let mut g = session.lock()?;
 let moved = g.rename("bin", "tools", RenameMode::Replace)?; // everything under it moves
 assert!(matches!(moved, PathStep::Done(())));
 g.symlink("run", "tools/run.sh", me)?;
-let timed = g.set_times("run", None, Some(SetTime::At(0)))?; // no commit
-assert!(matches!(timed, PathStep::Done(())));
+g.set_times("run", None, Some(SetTime::At(0)))?; // no commit, never waits
 for entry in g.children("", 0, 100)? { /* name, number, kind */ }
 ```
 
@@ -365,9 +364,14 @@ since the session holds both. `RenameMode` has no default: `Replace` is
   (an anonymous open's, or one unlinked while open). `children(tree, dir,
   skip, count)` lists one batch of a directory (`DirEntry`: name, number,
   kind).
-- Times are each tree's own: a step's record time gives the mtime and ctime of
-  what it changes (a save the file's, an entry added, removed or renamed its
-  directories'), and history never holds them.
+- Times are each tree's own, and history never holds them. A call that
+  changes a file's bytes (`write`, `truncate`, `page_writeback`, the truncate
+  of `write_open_truncating` and `truncate_path`) moves its mtime and ctime to
+  its record's time before it returns; a save's landing moves neither, so
+  `set_times` never waits for one. A step's record time gives the times of
+  what else it changes (an entry added, removed or renamed its directories').
+  A replay and the builder move them at the same records, so a restart and a
+  checkpoint's locals hold the same times.
 
 ### Landing directories, metadata and links
 
@@ -599,7 +603,7 @@ failed save), and is its answer; `Error::NotFound` when the client ended
 meanwhile; `Error::Stopped` when
 the actor stopped. `TreeActor::write_open`, the library's one-hold call for the
 CLI and tests, folds under the lock. `unlink`, `rename` (onto `to`),
-`replace_file`, `truncate_path` and `set_times` answer `tree_actor::PathStep`: `Done(value)`,
+`replace_file` and `truncate_path` answer `tree_actor::PathStep`: `Done(value)`,
 or `WaitFor(SavePending)` with nothing done while the file they would delete or
 replace has a pending save. `SavePending` is made only by the core and must be
 used: hand it and a retry of the whole call to `when_saved_then(pending, then)`,
@@ -756,6 +760,19 @@ answers `Stopped`, never an empty queue.
 two delegate; before `open` the row, a write and the queues answer `Stopped`:
 never a default nobody read.
 
+`TreeStateArea` is also Volume's `Cache` for a remote-backed volume:
+`facts()` reads what an open cache holds (its id, state, and its hold:
+the pod uid of its last `VolumeStaged`, read from the built volume row,
+which later events do not change), and `lay_out(identity, line, objects,
+at)` makes a new state area at a home's `line` (a `LineSnapshot`): every
+object of `objects` copied into the history repository, which holds the
+line's whole history (no `shallow` file), each carried tip its built
+pointer, the root's files read whole, a journal whose first record is
+`line.floors.next_record()`, every directory it writes synced, then
+opened; it answers a `LaidOut`, the identity and the forks whose rows on
+the line were not dropped and were left out (`forks_left`). `with_rules(exclude, attributes)` names the operator's rule files a
+lay-out installs before it reads each file's form.
+
 `StoreError` from a tree actor failure: `Stopped` and an unknown fsync
 outcome are `Stopped` (the reopen decides whether the step survived); a failed
 append is `NotDurable` (nothing recorded); damaged state is `Damaged`; a step
@@ -779,6 +796,7 @@ the binary's `mount` and `host` included. The signal names are in
 | `observe_takes(&meter, counts)` | Once per served volume | `agentfs.takes.failing`, `agentfs.takes.failed` |
 | `observe_patches(&meter, counts)` | Once per served volume | `agentfs.patch.queue_depth`, `agentfs.patch.held`, `agentfs.patch.blocked` (0 or 1), from a `QueueCounts` (`QueueRun::counts`) |
 | `observe_collisions(&meter, volume, counts)` | Once per served volume | `agentfs.takes.collided`, by `volume` (the name passed) and `tree` |
+| `observe_home(&meter, home, read)` | Once per served remote-backed volume | From one `HomeReadings` read at each collection, by `remote` (the home's name): `agentfs.home.unsettled_age` in seconds, the counters `agentfs.home.fenced_saves` and `agentfs.home.stops_refused` (by `reason`, `forks_live` or `unsettled`), and the gauge `agentfs.home.forks_left`; the binary fills them from the service's `HomeWatch` |
 
 Each `counts` is a `Weak` of a function the caller keeps alive as long as
 the instruments should read it; each collection calls it and reads nothing
@@ -860,7 +878,7 @@ consumer's `main` is its composition root and mints.
   patch queue's settings (`OperatorSettings::patches`) and what they carry
   (`built_refs::BuiltRefs`); the service's mirrors push
   ([service](service.md#mirrors)), and the transport fetches the inbox
-  (`GitRemote::fetch_inbox`, [transport](transport.md#the-inbox-fetch)).
+  (`GitProgram::fetch_inbox`, [transport](transport.md#the-inbox-fetch)).
 - It does not share the recording engine's state format, and neither engine
   depends on the other.
 - Its public types may change between versions; the Rust API is not

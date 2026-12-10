@@ -85,6 +85,7 @@ thread. Its calls:
 | `mirrors()` | Each mirror's last built point offered, last result and, until a read succeeds, why its last read of the built values failed (`MirrorStatus`), in remote name order; empty for zero remotes. A failed read is a `tree PushFailed: <remote>: local: ...` line, retried on the mirror's schedule; only the stop ends a mirror |
 | `settle_mirrors(at_most)` | Waits until every record appended before the call is built, with zero remotes too, then until each mirror has been offered that point, or failed to read it, and is not mid-attempt, or `at_most` passes; answers `mirrors()`. `at_most` bounds the mirrors' wait, not the build's. A save still pending at the call is not waited for: `Recording::settle` waits for those too ([reading history](#reading-history-and-landing-forks)) |
 | `stop_mirrors(grace)` | The stop's last push (below); answers `mirrors()` |
+| `home_watch()` | A remote-backed volume's `HomeWatch`, none for any other: `remote()` and `unsettled_for()`, how long the home's line has not held every recorded change (from the read of the values whose attempt first left it unsettled, a fenced writer included, until an attempt settles it, or from the read of the values an attempt still in flight carries; zero while it holds them and no attempt runs; a new host starts at zero), readable from any thread through the stop's push too; `fenced_saves()`, the home's attempts that saved values only under `fenced/`; `stops_refused()`, a `StopsRefused` of the settling stops refused (`forks_live`, `unsettled`); `forks_left()`, the forks whose rows this host's lay-out left on the home (`LaidOut::forks_left`). The binary's `agentfs.home.*` figures read it |
 | `credentials_under(at)` | A mirrored remote's credential file at or under the mount point `at`, both resolved (`CredentialUnderView`: the remote, the key and the path), if any |
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
 | `take_until_quiet()` | The root's and the forks' takes, on this thread, until none can land now ([below](#restores-and-reverts)) |
@@ -215,16 +216,13 @@ first have to make the fork's create and its Apply one journal step.
 
 `stage` starts one mirror per remote the operator settings mirror
 (`OperatorSettings::remotes()`, [the engine](engine.md#operator-settings)),
-each on its own thread, `tree-mirror-<remote>`, with a `GitRemote`
-([transport](transport.md)) bound to the volume's `history.git` and the
-scratch directory `<state>/replication/`. Zero remotes start none. Each
+each on its own thread, `tree-mirror-<remote>`, with a `GitProgram`
+([transport](transport.md)) bound to the volume's `history.git` and its kept
+repository `<state>/replication/<remote>.git`. Zero remotes start none. Each
 thread only waits as its Replication `Mirror` asks and offers it what is
 built, read from History's built pointers
 (`agentfs_engine::built_refs::BuiltRefs`), never the store's refs; every
-decision is the domain's ([domains](domains.md#replication)). Before its
-first offer the thread removes the ref locks a killed push left under the
-volume's prefix on a local remote (`GitRemote::clear_stale_locks`), a
-`tree RefLockRemoved` line each. Mirrors read
+decision is the domain's ([domains](domains.md#replication)). Mirrors read
 only built values, so a remote never delays a save. When an attempt's
 result changes what an operator sees, the thread prints a `tree Push...`
 line ([remotes](../remotes.md#the-log-lines)).
@@ -258,8 +256,36 @@ same names; without them an `https://` or SSH remote is left out at boot.
 `AGENTFS_TAKE_GATE` ([configuration](../configuration.md)), and turns on the
 service's failpoints `service.integrate_attached` (after an integration's
 writer is attached or rebound), `service.integrate_applied` (after its
-Apply is recorded) and `service.patch_integrated` (after a patch's
+Apply is recorded), `service.patch_integrated` (after a patch's
 integration returns, before its verdict is recorded).
+
+**A remote-backed volume** ([remotes](../remotes.md#homes)).
+`init_on_home(state, spec, launcher, includes, home)` makes the volume as
+`init` does, in the scratch state area `state`, then creates it on its home
+by Rule L (`HomeLease::create` over the transport's `GitProgram`): its tips
+and a `line` naming them, in one atomic push, each ref expected absent. A
+prefix whose line names the same volume id is adopted, so a retried create
+answers the same id; one of another id is `HomeCreate`. The caller removes
+`state`. `home_spec(settings, home)` finds the home among the mirrored
+remotes.
+
+`HomeHost` is the one host of a node's cache of the volume. `open(cache,
+lock, volume, settings, launcher, publish, notify)` takes the cache whose
+lock its caller holds, binds the home, and resumes from the cache's phase
+record when there is one. `publish(pod)` mints the pod's take grant from
+the `PublishCap` and steps the phase: the line taken, the cache laid out
+from the landed take, the domains staged, the patch queue run and the views
+opened, each in turn. `unpublish()` steps the stop: the views closed, the
+release written once every record is built and no fork is live, then the
+cache kept, settled (removed only once fenced and saved, or by `evict`). Each answers at once with the cache's phase and its CSI
+answer (`PhaseAnswer`), and returns the caller's work (`HostWork`:
+`RunPatches`, `OpenViews`, `CloseViews`). The home's reads and writes run
+on the host's worker thread; their results, and the host's own wakes (a new
+built point, a retry due), reach the caller through `notify` as
+`HomeEvent`s, which it hands to `on`. `watch()` gives the figures the
+`agentfs.home.*` metrics read (`HomeWatch`). `abandon()` stops the worker
+and drops the domains with nothing stepped or written: the record and the
+line stay for the next host.
 
 ## Errors
 
@@ -274,6 +300,16 @@ integration returns, before its verdict is recorded).
 - `Fork`: `end_fork`'s refusal, such as `TreeError::KeyUnknown`.
 - `MirrorThread`: a mirror's thread could not be started.
 - `TakeThread`: the take worker's thread could not be started.
+- `NoHome`, `HomeProgram` and `HomeCreate`: a remote-backed volume's home
+  is no mirrored remote, cannot be bound to the `git` program
+  (`BindError`), or refused the create (`CreateRefused`).
+- `CacheDir`: the node's cache not read, laid out or removed.
+- `PhaseRefused`: the cache's phase machine refused an event.
+- `NoPod`: a `publish` named no pod uid.
+- `HomeLocal`: the cache's own objects failed a write to the home; the host
+  ends, and the next one resumes from the record. A commit the cache lacks
+  is never this: the lease fetches it, and a fetch that fails is retried on
+  the schedule like any unreachable home.
 
 `bind`, `fork` and `end_keyed` answer their domain's error. `integrate`
 and `finish_integrations` answer `IntegrateError` (`NotOnLine`,

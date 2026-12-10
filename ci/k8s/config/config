@@ -1,7 +1,9 @@
 # CI: a remote on the runner's git server. ci/e2e-kind.sh checks that the
 # sidecar logs it at every boot (`not built: remote.origin.url (alarms)`)
-# and pushes the volume's prefix and its root as `main` there.
+# and pushes the volume's prefix and its root as `main` there, over https
+# with the runner's CA: a login is never sent over http:// (docs/remotes.md).
 [remote "origin"]
-	url = http://git-server.agentfs-e2e.svc.cluster.local:8080/git/history.git
+	url = https://git-server.agentfs-e2e.svc.cluster.local:8443/git/history.git
 	agentfsCredentials = /run/secrets/agentfs/origin
+	agentfsCAInfo = /run/secrets/agentfs/origin-ca
 	agentfsRootBranch = main

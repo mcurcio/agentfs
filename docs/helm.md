@@ -17,7 +17,7 @@ checks that they do (§5).
 
 | Chart | Type | What |
 |---|---|---|
-| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner admission policy that narrows it, the node plugin DaemonSet with its per-node csi-provisioner, profiles, credentials, the class admission policy and StorageClasses; optionally a minimal git server (§2) |
+| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, profiles, credentials, the class admission policy and StorageClasses; optionally a minimal git server (§2) |
 | [`charts/agentfs-sidecar`](../charts/agentfs-sidecar) | library | Helpers that add the sidecar ([deployment.md](deployment.md)) to a workload's own chart |
 | [`deploy/examples/helm-sidecar`](../deploy/examples/helm-sidecar) | application, not published | A workload using the helpers: `deploy/sidecar` as Helm renders it |
 
@@ -73,81 +73,156 @@ The release notes (`helm status`) warn when the namespace enforces a Pod
 Security level other than `privileged`, and when no profile or
 StorageClass is set.
 
-There is no controller Deployment: the DaemonSet runs on every node, and
-each node's csi-provisioner (`--node-deployment`) provisions the claims
-whose pods are scheduled there, on that node's disk under
-`basePath.path` (csi.md §2, §11). Give that path a disk of its own on
+Two DaemonSets run on every node: the node plugin (`agentfs-csi-node`) and
+the hosts pod (`agentfs-csi-hosts`), whose host keeper parents every
+volume's `agentfs host`, so the plugin restarts without cutting a pod's open
+files (csi.md §2). The hosts pod takes the plugin's paths, image and
+`OTEL_*` settings and mounts no API token. It sets no resources unless
+`hosts.resources` does: one bound for every host of the node together, so
+a memory limit keeps a runaway host from starving its node, and its
+out-of-memory kill stops every host of the node at once. Each node's csi-provisioner
+(`--node-deployment`) provisions the claims whose pods are scheduled there,
+on that node's disk under `basePath.path` (csi.md §2, §11). The controller
+Deployment (`controller.*`, unprivileged) runs csi-attacher and livenessprobe beside
+`agentfs-csi --controller-only`: the attach step, which attaches a volume to
+one node at a time (csi.md §2, §7). By default it runs two replicas
+(`controller.replicas`) that prefer different nodes (`controller.affinity`),
+at priority `system-cluster-critical` (`controller.priorityClassName`), with
+one attacher acting at a time and a PodDisruptionBudget of
+`maxUnavailable: 1`, so a drain of the leader's node leaves the other
+replica to take the lease. Give that path a disk of its own on
 each node: sizes are not enforced, and a full disk makes the kubelet
 evict every pod on the node.
 
-**Upgrades.** The node plugin's update strategy is `OnDelete`, as in
-`deploy/csi`: `helm upgrade` changes the DaemonSet, and each node takes
-the new plugin when you delete its pod, one drained node at a time
-([runbooks/csi-recovery.md](runbooks/csi-recovery.md)). Profiles reach
-the running pods without a restart (csi.md §4).
+**Upgrades.** A release before the attach step had `attachRequired: false`
+on its CSIDriver, which is immutable: run
+`kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
+to such a release's successor. Deleting the CSIDriver unmounts nothing;
+rolling a node of a release before the hosts pod stops its hosts, and a pod
+left running on one of its volumes reads `ENOTCONN` until it is deleted, so
+drain each node first
+([runbook](runbooks/upgrading-the-csi-driver.md#from-a-release-without-the-hosts-pod)).
+A volume such a
+release made has no identity record in its context: the driver reads it as
+a volume on its node and attaches it there, and NodePublish serves it
+(csi.md §3; CI upgrades a volume in use from main's driver,
+`ci/e2e-csi-upgrade-from-main.sh`). The node plugin and the hosts pod must
+run one build: name the image by version (the chart's default, its
+appVersion) or digest, never a moving tag, which a container restart pulls
+again (csi.md §8, "different builds"). Both
+DaemonSets' update strategy is `OnDelete`, as in `deploy/csi`: `helm upgrade`
+changes them, and each node switches to the new release by itself once none
+of its volumes is in use; a change to the plugin's pod alone rolls it at
+once, cutting nothing (csi.md §9). Never delete a node's plugin pod by hand
+during an upgrade
+([runbooks/upgrading-the-csi-driver.md](runbooks/upgrading-the-csi-driver.md)).
+Profiles reach the running pods without a restart (csi.md §4).
 
 ### The git server
 
-`server.enabled=true` runs the chart's minimal git server, a remote for
-the profiles inside the cluster. It is a minimal git remote, an optional
-part of the one chart, and off by default.
+`server.enabled=true` runs the chart's minimal git server, a full remote:
+the home of the remote-backed volumes whose class says `homeRemote:
+agentfs-server`, a mirror of each claim of a class with `serverMirror:
+"true"`, and the patch inbox of the volumes it homes
+([csi](csi.md#15-remote-backed-volumes)). It is an optional part of the one
+chart, and off by default.
 
-- **What runs.** One pod of the StatefulSet `agentfs-git-server`, the
-  image `ghcr.io/mcurcio/agentfs-git-server`
-  ([`examples/docker/git-server`](../examples/docker/git-server): nginx,
-  basic auth and `git http-backend`), as uid 33 with a read-only root
-  filesystem. An init container creates the bare repository
-  `history.git` once, and at every start sets `core.fsync committed`:
-  git's default leaves loose objects (how a small push arrives) unsynced
-  while it syncs the ref, so an unclean shutdown of the server's node
-  could leave a branch naming objects that are gone. The Service serves it at
-  `http://agentfs-git-server.<namespace>.svc:<server.service.port>/git/history.git`
-  (port 8080 by default).
+- **What runs.** One pod of the StatefulSet `agentfs-git-server` with three
+  containers, all with a read-only root filesystem:
+  - `setup`, an init container of the agentfs image (`agentfs-csi
+    server-setup`), the only one holding the pod's Kubernetes token. It makes
+    the install's random login once (the server keeps only its hash), the
+    default certificate when no other is given, removes every ref lock a
+    push the last pod's stop cut short left in a repository, and publishes
+    the server's CA in the ConfigMap `agentfs-git-server-ca` and the install
+    login in the Secret `agentfs-git-server-install`.
+  - `git-server`, the image `ghcr.io/mcurcio/agentfs-git-server`
+    ([`examples/docker/git-server`](../examples/docker/git-server), mode
+    `serve-homes`): nginx on HTTPS port 8443 and `git http-backend`, as uid 33.
+    Each repository has two locations: `/git/<install>/<id>.git` takes only
+    the volume's writer logins, with no bound on a push, and
+    `/inbox/<install>/<id>.git` only its producer logins, each push bounded
+    by `server.producerMaxBytes` (64 MiB by default). It runs
+    `server.cgiWorkers` git requests at once (16 by default, fcgiwrap's
+    processes), of every volume together; more wait for a free one. Each
+    running request is one git process, whose memory counts against
+    `server.resources`. nginx waits up to an hour for a git process to
+    answer (a pre-receive judges a whole push; a fetch of a long history
+    packs for minutes). nginx answers
+    `/healthz` itself, the readiness and liveness probes' path, so a busy
+    pool does not unready the one replica; when fcgiwrap or nginx exits, the
+    container exits with it (`git-server: fcgiwrap exited (<code>); stopping
+    nginx so the container restarts`) and the kubelet restarts it. Its system git config
+    sets `core.fsync committed`, `core.sharedRepository group` and
+    `core.logAllRefUpdates always` (the reflog names the login of each
+    update), checks every pushed object with fsck (every message id ignored
+    but `hasDotgit`), and runs one `pre-receive` hook, `agentfs server-hook
+    pre-receive`, which judges each push whole by its login and the
+    repository's role and refuses every deletion ([csi](csi.md#10-security)).
+    The image takes the `agentfs` binary from the agentfs image named by
+    its build argument `AGENTFS_IMAGE`.
+  - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
+    65532: it creates repositories and holds their logins' hashes, on a unix
+    socket that nginx serves at `/admin/v1/ensure`, `/admin/v1/commit` and
+    `/admin/v1/revoke` to the install login.
+  The Service serves it at
+  `https://agentfs-git-server.<namespace>.svc:<server.service.port>` (port
+  8443 by default). It does not answer plain HTTP.
 - **Where the history lives.** On the claim `repos-agentfs-git-server-0`,
   of `server.storage.storageClassName` (empty: the cluster default) with
-  `server.storage.size` and `server.storage.accessModes`. Any
-  StorageClass works, NFS 4.0 and iSCSI included. The claim template is
-  fixed at install, since a StatefulSet's cannot change, and
-  `helm uninstall` keeps the claim.
-- **Credentials, wired once.** One Secret holds `htpasswd`, which the
-  server reads, and `token`, an agentfs credentials file (`username=`
-  and `password=` lines) that the node plugin mounts as
-  `/etc/agentfs-csi/credentials/agentfs-server`. With
-  `server.credentials.existingSecret` empty, the chart makes the Secret
-  `agentfs-git-server` with user `agentfs` and a random password, and
-  keeps it on upgrade (`lookup`; `helm template` and `--dry-run` show a
-  fresh one each time). To bring your own, put the same password in both
-  keys:
+  `server.storage.size` and `server.storage.accessModes`. It needs network
+  storage (NFS 4.0, iSCSI), never node-local and never an agentfs class: a
+  drain of its node must reschedule it, and every volume's drain waits until
+  it serves again ([csi](csi.md#15-remote-backed-volumes)). The claim template
+  is fixed at install, since a StatefulSet's cannot change, and `helm
+  uninstall` keeps the claim, its repositories and logins.
+  `AgentfsGitServerDiskLow` warns when its free space stays under a tenth
+  ([runbook](runbooks/home-server.md#the-servers-disk)).
+- **TLS**, from one of three sources:
+  - the default: `setup` makes a CA, signs the server's certificate for the
+    Service's names and `server.tls.extraNames`, and drops the CA's key. It
+    makes a new one only when the names change.
+  - `server.tls.existingSecret`: a Secret with `tls.crt` and `tls.key`,
+    reloaded by nginx when it changes. The nodes then trust the ConfigMap
+    `homeServer.caConfigMap`, which you create with the issuing CA as `ca.crt`.
+  - `server.tls.certManager.issuerRef`: the chart adds a cert-manager
+    `Certificate` into the Secret `agentfs-git-server-tls`. cert-manager is
+    never required. Use a CA `Issuer`: a self-signed one changes the trust
+    anchor at every renewal. As with `existingSecret`, the CA ConfigMap is
+    yours.
+- **Logins, made at run time.** Nothing is made by Helm's `lookup`, so `helm
+  template` and GitOps render the same objects every time. The install's
+  name, `server.install` (default `local`), is in every name on the server.
+  The install login may only ensure repositories of its install with the
+  hashes of new logins, and revoke their logins; it never reads a login.
+  Each volume's logins, a writer and a producer, random, reach its one
+  repository and live in the Secret `agentfs-home-<pv>`, written by the
+  node plugin at CreateVolume ([csi](csi.md#15-remote-backed-volumes)); the
+  server holds only their hashes. Logins are rotated by generation
+  ([runbook](runbooks/home-server.md#rotating-a-volumes-login)). An
+  admission policy lets the node plugin create only Secrets of that name,
+  and the server only its two objects.
+- **Network.** `server.networkPolicy.enabled` (on by default) adds a
+  NetworkPolicy that admits connections to the server's pod only from the
+  chart's node plugin and hosts pods, on its HTTPS port. It holds only on a CNI that
+  enforces NetworkPolicy ([csi](csi.md#10-security)).
+- **Another cluster** names this server with `homeServer.url` (its
+  `extraNames` must cover the name) and copies the CA ConfigMap. Its install
+  login comes from `agentfs-csi server-admin install add <name>` on this
+  server ([runbook](runbooks/home-server.md#adding-an-install)), stored as the
+  Secret `agentfs-git-server-install` in its namespace. Its nodes reach the
+  server only once they are in `server.networkPolicy.extraPeers` here, as an
+  `ipBlock` of the addresses they arrive from or a `namespaceSelector` and
+  `podSelector`.
 
-  ```sh
-  kubectl -n agentfs-csi create secret generic my-git-server \
-    --from-literal=htpasswd="$(htpasswd -nbB agentfs "$PASSWORD")" \
-    --from-literal=token=$'username=agentfs\npassword='"$PASSWORD"
-  ```
+Nodes already running when `homeServer` is first set reach the server once
+they switch to the changed DaemonSets (`OnDelete`, above).
 
-  The credentials Secret
-  (`credentials.*`) must not have its own `agentfs-server` key.
-- **A profile naming it**, as the release notes print it (csi.md §4).
-  Each volume's host pushes its history to the server under
-  `refs/agentfs/<volume>/v0/` and logs `not built: remote.server.url
-  (alarms): ...` at every start:
-
-  ```ini
-  [remote "server"]
-      url = http://agentfs-git-server.agentfs-csi.svc:8080/git/history.git
-      agentfsCredentials = /etc/agentfs-csi/credentials/agentfs-server
-  ```
-
-  Node plugins already running when the server is first enabled see the
-  `agentfs-server` key only after their pod is deleted (`OnDelete`,
-  above).
-
-What it does not do: there is one replica and no fencing, no per-volume
-keys and no hooks, so any profile with the token
-can write any ref. It speaks plain HTTP inside the cluster, with no TLS.
-If its node is lost and its claim is on that node's disk, the remote is
-down until the node returns. Pull requests and the like come from adding
-another remote, such as GitHub, to the profile.
+What it does not do: there is one replica. If its node is lost and its claim
+is on that node's disk, every volume homed on it stops until the node
+returns. It bounds no writer's push, so a workload can fill its disk. Pull
+requests and the like come from adding another remote, such as GitHub, to
+the profile.
 
 ## 3. Values
 
@@ -160,7 +235,7 @@ The defaults are those of `deploy/`, with these differences:
 
 | Value | Default | Why |
 |---|---|---|
-| `image.tag` (CSI) | the chart's appVersion | a published chart pins the image of its own commit (§7); in the repository it is `latest` |
+| `image.tag` (CSI) | the chart's appVersion | a release's chart pins the images of its own version, a main preview's those of its commit (§7); in the repository it is the version, `0.1.0`, never a moving tag (a repository test checks it) |
 | `image.tag` (sidecar) | none, required | the library cannot know its consumer's release, so it refuses to render without a tag or digest |
 | `profiles` | none | `deploy/csi`'s `example` profile names a placeholder remote, which each host pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
 | `credentials.existingSecret` | empty: the chart renders an empty `agentfs-csi-credentials` Secret | set it to keep secrets out of the release record |
@@ -266,11 +341,14 @@ charts render the same objects:
   `deploy/alerts/prometheusrule.yaml` (in the release namespace).
 
 The git server (`server.enabled`, §2) is the chart's alone: `deploy/csi`
-has no kustomize equivalent, and the comparison renders it off, which
-leaves the node plugin's credentials volume the plain Secret of
-`deploy/csi`. A kustomize user runs the image from
+has no kustomize equivalent, and the comparison renders it off. Its
+admission policies (`home-admission.yaml`) are always on, in both. A
+kustomize user runs the image from
 [`examples/docker/git-server`](../examples/docker/git-server) with
-their own manifests.
+their own manifests: the published `ghcr.io/mcurcio/agentfs-git-server`
+of the release their agentfs image is, or one built with
+`--build-arg AGENTFS_IMAGE=` naming that agentfs image
+([docker.md](docker.md#4-docker-compose)).
 
 The comparison ([`ci/helm-equivalence.py`](../ci/helm-equivalence.py))
 is object by object and field by field. It ignores only what Helm adds on its own: the release's Namespace object, Helm's standard labels, `checksum/`
@@ -315,42 +393,68 @@ on every push and pull request:
   [`charts/agentfs-csi/ci/server.yaml`](../charts/agentfs-csi/ci/server.yaml)
   (not named `*-values.yaml`, so `ct install` above does not take it),
   then `helm install` on one kind node and
-  [`ci/e2e-chart-server.sh`](../ci/e2e-chart-server.sh): a pod's write
-  is recorded and its host logs the server remote `(alarms)`, `git
-  ls-remote` through `kubectl port-forward` shows the volume's prefix
-  root at the volume's root commit, a push from the runner with the
-  chart's password succeeds, the repository
-  has `core.fsync committed`, a wrong password
-  is refused, the repository survives deleting the server pod, and
-  `helm upgrade` keeps the password.
+  [`ci/e2e-chart-server.sh`](../ci/e2e-chart-server.sh): no node plugin
+  container mounts a login and the server's token reaches its setup alone;
+  plain HTTP and the system's CAs are refused and the published CA works;
+  each claim gets a repository and a Secret whose login reaches only its
+  repository; the install login reads no repository, gets no login of a
+  born one and creates under no other install; the hook refuses a
+  non-fast-forward root, a deletion, an inbox ref and other prefixes; a pod
+  moves; a deleted claim's volume is attached again by
+  [home-server.md](runbooks/home-server.md)'s blocks as written; a rotated
+  login and a new certificate are taken; admission refuses a class without
+  its secret parameters and any other Secret from the node plugin; a
+  second install (`install add`) reaches nothing of the first's; and, under
+  the NetworkPolicy kindnet enforces, a pod outside the chart cannot
+  connect to the server until its namespace is in
+  `server.networkPolicy.extraPeers`.
 - **git server image**, in the image workflow: the image is built, then
-  takes a push and refuses a wrong password, run as the chart runs it.
+  takes a push and refuses a wrong password in its `serve` mode, run as
+  uid 33 with a read-only root filesystem.
 
 Not tested: the forks e2e (`ci/e2e-csi-forks.sh`) against the chart,
 `helm upgrade` between chart versions, the `PrometheusRule` against a
 cluster with its CRD (kind has none; only its equivalence and the alerts
 workflow's checks of the rules), the sidecar chart on a cluster
 (only its equivalence with `deploy/sidecar`, which image.yml's e2e-kind
-runs), and installing from the published OCI artifacts.
+runs), installing from the published OCI artifacts, the git server's
+cert-manager and `existingSecret` certificates on a cluster (rendered only),
+and an install in another cluster reaching the server.
 
 ## 7. Publishing
 
-After lint and e2e pass on a push to `main` or a `v*` tag, the `publish`
-job packages both charts and pushes them with the workflow's
-`GITHUB_TOKEN` (`packages: write`) to `oci://ghcr.io/mcurcio/charts`:
+The `charts-publish` workflow
+([`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml))
+packages both charts and pushes them with the workflow's `GITHUB_TOKEN`
+(`packages: write`) to `oci://ghcr.io/mcurcio/charts`, for a push to `main`
+or a `v*` tag:
 
-| Push | Chart version | `agentfs-csi` appVersion |
-|---|---|---|
-| `main` | `<Chart.yaml version>-main.<run number>` | the commit |
-| tag `vX.Y.Z` | `X.Y.Z` | the commit |
+| Push | Chart version | `agentfs-csi` appVersion | Images image.yml publishes |
+|---|---|---|---|
+| `main` | `<Chart.yaml version>-main.<image.yml's run number>` | the commit | `:<commit>` and `:latest` |
+| tag `vX.Y.Z` | `X.Y.Z` | `X.Y.Z` | `:<commit>` and `:X.Y.Z` |
 
-The appVersion is the default image tag, `ghcr.io/mcurcio/agentfs:<commit>`,
-which image.yml publishes from `main` once its own tests pass; the two
-workflows run side by side, so the image can appear a few minutes after
-the chart, or not at all if image.yml fails. The git server's default
-tag is the same appVersion: image.yml publishes
-`ghcr.io/mcurcio/agentfs-git-server:<commit>` and `:latest` from `main`
-once its own test passes. Nothing here creates tags.
+The appVersion is the default tag of both images the CSI chart runs,
+`ghcr.io/mcurcio/agentfs` and `ghcr.io/mcurcio/agentfs-git-server`, which
+image.yml publishes from the same push once its own tests pass. A release
+chart pins its images by its version. A main preview keeps the commit,
+which both workflows know; its run number is image.yml's run for that
+commit.
+
+GitHub starts `charts-publish` when the helm or the image workflow of a
+push completes (its `workflow_run` event). The run started by the first to
+end finds the other still running and publishes nothing. The run started
+by the second publishes if the helm workflow (lint and e2e, §6) passed and
+both images exist under the appVersion; otherwise it publishes nothing. It
+does not wait on image.yml's conclusion, which can be a failure of a job
+the images do not depend on; a cancelled run, superseded by a newer push,
+publishes nothing. A version already in the registry is kept, not pushed
+again. A tag push is told from a branch named like a tag by the tag
+existing at the commit. GitHub runs a `workflow_run` workflow from the
+default branch's copy of its file, so a change to it takes effect once it
+is on `main`, and no pull request runs it. A digest (`image.digest`,
+`server.image.digest`) stays optional: it pins an image's content as well
+as its tag. Nothing here creates tags.
 
 ```sh
 helm show values oci://ghcr.io/mcurcio/charts/agentfs-csi --version <version>

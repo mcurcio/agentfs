@@ -23,18 +23,25 @@ one with --set-file profiles.<name>.config=<file> (docs/csi.md).
 Remote credentials come from Secret {{ .Values.credentials.existingSecret }}; the node plugin
 does not start until it exists.
 {{- end }}
+{{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
 {{- if .Values.server.enabled }}
-{{- $url := printf "http://agentfs-git-server.%s.svc:%v/git/history.git" .Release.Namespace .Values.server.service.port }}
 
-The git server serves {{ $url }}
-(user and password: key `token` of Secret {{ include "agentfs-csi.serverSecret" . }}). A profile names it with
-the lines below. Each volume's host pushes its history there, under
-refs/agentfs/<volume>/v<major>/, and logs a failed push (`tree PushFailed: server: ...`).
-  [remote "server"]
-      url = {{ $url }}
-      agentfsCredentials = /etc/agentfs-csi/credentials/agentfs-server
-Node plugins started before the server was enabled see agentfs-server only once their pod
-is deleted (updateStrategy OnDelete, docs/helm.md).
+The git server serves each remote-backed volume's repository over HTTPS at
+{{ $homeServer }}/git/{{ .Values.server.install }}/<volume>.git,
+each with a login of its own in Secret agentfs-home-<pv> (this install: {{ .Values.server.install }}).
+A class makes its volumes there with homeRemote: agentfs-server; the chart adds
+its secret parameters. Its setup publishes the install login in Secret
+agentfs-git-server-install{{ if not (include "agentfs-csi.serverTlsSecret" .) }} and the server's CA in ConfigMap agentfs-git-server-ca{{ end }}.
+Operator commands (list, login, install add): docs/runbooks/home-server.md.
+{{- else if $homeServer }}
+
+Remote-backed volumes with homeRemote: agentfs-server live on {{ $homeServer }}:
+the node plugins need Secret agentfs-git-server-install (the install login) and
+ConfigMap {{ .Values.homeServer.caConfigMap }} (key ca.crt) in {{ .Release.Namespace }}.
+{{- end }}
+{{- if $homeServer }}
+Node plugins started before the server was configured reach it only once their
+pod is deleted (updateStrategy OnDelete, docs/helm.md).
 {{- end }}
 {{- if .Values.storageClasses }}
 

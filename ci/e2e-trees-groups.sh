@@ -16,19 +16,25 @@
 #    processes taking turns, WAL at FULL with `wal_autocheckpoint=10`, and
 #    a new database in WAL at OFF, whose group has no point yet. The agentfs
 #    container is killed (`docker kill`) once the turns have logged a seeded
-#    number of rows (AGENTFS_GROUPS_SEED).
+#    number of rows (AGENTFS_GROUPS_SEED). The bare remote is a path, so its
+#    receive-pack runs in the container: a kill inside a push's ref update
+#    leaves the ref's lock there, which agentfs never removes.
 # 3. Mounted again over the stale mount: once history is at rest, its root
 #    is the recovery's (`Point by agentfs`), before any writer resumes. The
 #    loads resume for a number of rows each, and the figures run: a `delete`
 #    load of 4 MiB transactions while tracked files are written, created,
 #    renamed and unlinked in its directory and in another (p50 and p99, no
 #    bar).
-# 4. A clean stop, then a mount of the job's failpoints build
+# 4. A clean stop. A lock the kill left is still there, and that run's log
+#    names it in a `tree PushRefused` line; the runbook's step removes it
+#    (docs/runbooks/stuck-pushes.md, "A stale ref lock"). Then a mount of the job's failpoints build
 #    ($AGENTFS_FAILPOINTS_BIN over the image's binary) with
 #    `tree.point_copy=kill@<n>`: a 4 MiB transaction's point is killed inside
 #    its copy.
 # 5. Mounted again from the image, the recovery's root read at rest, the
-#    loads resumed, then a clean stop with its last push.
+#    loads resumed, then a clean stop with its last push. A lock step 4's
+#    kill left is removed as after step 2, and one more clean mount and stop
+#    pushes the ref it refused.
 # 6. Both remotes hold the volume's root (refs/agentfs/t/v0/root), and
 #    ci/trees-groups.py checks the history the git server received: every
 #    point restores, passes integrity_check and holds rows 1..k; every
@@ -81,7 +87,7 @@ case "$#:$MODE" in
   *) echo "usage: $0 [bars|diagnose]" >&2; exit 2 ;;
 esac
 if [ "$MODE" = tracer ]; then
-  : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTP_BASE:?}"
+  : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_HTTPS_BASE:?}" "${GIT_SERVER_DIR:?}"
   "$FAILPOINTS_BIN" --version | grep failpoints >/dev/null || fail "$FAILPOINTS_BIN is not a failpoints build"
   REMOTE=$GIT_SERVER_REPOS/groups.git
 fi
@@ -163,6 +169,35 @@ kill_moment() {
   done
   [ "$(cat "$RECEIPTS/turns.1.log" | wc -l)" -ge "$KILL_ROWS" ]
 }
+# The ref locks in the bare remote, relative to it. The bare remote is a
+# path, so its receive-pack runs in the container: a kill inside a push's ref
+# update leaves the ref's lock, which refuses that ref's every later push,
+# and agentfs removes none (docs/runbooks/stuck-pushes.md, "A stale ref
+# lock"). Read with the container gone, when nothing writes the remote.
+bare_locks() {
+  { sudo find "$DATA/remote.git/refs" -name '*.lock' -printf 'refs/%P\n'
+    sudo find "$DATA/remote.git" -maxdepth 1 -name packed-refs.lock -printf '%P\n'; } | LC_ALL=C sort
+}
+# After the run that followed a kill has stopped: the locks the kill left
+# ($1) are the remote's only ones, that run's log refuses each one's ref,
+# and the runbook's step, as written, removes each; the next run's push
+# then lands (step 6).
+remove_killed_locks() { # the locks the kill left
+  local log lock code
+  [ -n "$1" ] || return 0
+  assert_eq "$1" "$(bare_locks)" 'the bare remote holds the locks the kill left, and no other'
+  log=$(docker logs "$NAME" 2>&1)
+  code=$(runbook_block stuck-pushes.md stale-ref-lock)
+  [ -n "$code" ] || fail 'no block stale-ref-lock in stuck-pushes.md'
+  for lock in $1; do
+    grep -F 'tree PushRefused: bare: ' <<<"$log" | grep -F "/$lock': File exists" >/dev/null ||
+      fail "no tree PushRefused line of the bare remote names $lock: $(grep -F 'tree Push' <<<"$log")"
+    pass "a tree PushRefused line names the stale $lock"
+    printf '\033[2m# stuck-pushes.md: stale-ref-lock (REMOTE=%s LOCK=%s)\n%s\033[0m\n' "$DATA/remote.git" "$lock" "$code"
+    sudo env "REMOTE=$DATA/remote.git" "LOCK=$lock" bash -euo pipefail -c "$code"
+  done
+  assert_eq '' "$(bare_locks)" "the runbook's step removed the stale locks"
+}
 
 if [ "$MODE" = bars ]; then
   BARS=$TMP/trees-groups-bars
@@ -204,10 +239,13 @@ in_state sh -c 'mkdir -p /data/state/history.git/info &&
 git init -q --bare "$REMOTE"
 echo "agentfs:$(openssl passwd -apr1 ci-groups-password)" >"$GIT_SERVER_HTPASSWD"
 in_state git init -q --bare /data/remote.git
+# A login goes over https:// only (docs/remotes.md): the server's throwaway
+# CA is handed to the remote as agentfsCAInfo.
+sudo cp "$GIT_SERVER_DIR/tls/ca.crt" "$DATA/http-ca.crt"
 in_state sh -c 'printf "username=agentfs\npassword=ci-groups-password\n" > /data/http-credentials &&
   chmod 0600 /data/http-credentials &&
-  printf "[remote \"bare\"]\n\turl = /data/remote.git\n[remote \"http\"]\n\turl = %s/groups.git\n\tagentfsCredentials = /data/http-credentials\n" \
-    "$1" > /data/operator.conf' _ "$GIT_HTTP_BASE"
+  printf "[remote \"bare\"]\n\turl = /data/remote.git\n[remote \"http\"]\n\turl = %s/groups.git\n\tagentfsCredentials = /data/http-credentials\n\tagentfsCAInfo = /data/http-ca.crt\n" \
+    "$1" > /data/operator.conf' _ "$GIT_HTTPS_BASE"
 in_state agentfs --state /data/state init --volume t --include /data/operator.conf >/dev/null
 mount_view --
 sudo mkdir -p "$VIEW/turns" "$VIEW/wal" "$VIEW/off" "$VIEW/big" "$VIEW/other"
@@ -219,9 +257,16 @@ wal 1 2>"$RECEIPTS/wal.1.err" &
 w2=$!
 off 1 2>"$RECEIPTS/off.1.err" &
 w3=$!
-wait_for 300 kill_moment || fail "the loads stalled at $(logged 1) rows"
+# A load ends only through a failed call, so one that ends before the kill
+# never reaches the moment: said at once, with what each load said.
+loads_running() { kill -0 "$w1" && kill -0 "$w2" && kill -0 "$w3"; }
+moment_or_end() { kill_moment || ! loads_running; }
+wait_for 300 moment_or_end || fail "the loads stalled at $(logged 1) rows: $(cat "$RECEIPTS"/*.1.err)"
+loads_running 2>/dev/null || fail "a load ended before the kill, at $(logged 1) rows: $(cat "$RECEIPTS"/*.1.err)"
 docker kill -s KILL "$NAME" >/dev/null
 docker wait "$NAME" >/dev/null || true
+locks1=$(bare_locks)
+[ -z "$locks1" ] || echo "the kill left in the bare remote: $locks1"
 for w in "$w1" "$w2" "$w3"; do
   tree_wait_exit "$w" 120 || fail "a writer did not end after the kill: $(cat "$RECEIPTS"/*.1.err)"
 done
@@ -239,11 +284,14 @@ sudo python3 "$PY" figures --db "$VIEW/big/big.db" --other "$VIEW/other" --log "
 
 step "4. a kill inside a 4 MiB transaction's copy (tree.point_copy=kill@$COPY_HIT)"
 docker stop -t 120 "$NAME" >/dev/null
+remove_killed_locks "$locks1"
 mount_view -v "$FAILPOINTS_BIN:/usr/local/bin/agentfs:ro" -e "AGENTFS_FAILPOINTS=tree.point_copy=kill@$COPY_HIT" --
 big 3 --blob 4194304 2>"$RECEIPTS/big.3.err" &
 w4=$!
 timeout 300 docker wait "$NAME" >/dev/null || fail "the view was not killed in the copy: $(docker logs "$NAME" 2>&1 | tail -n 20)"
 assert_contains "$(docker logs "$NAME" 2>&1)" 'agentfs failpoint tree.point_copy triggered (kill)' 'the view was killed inside the copy'
+locks3=$(bare_locks)
+[ -z "$locks3" ] || echo "the kill left in the bare remote: $locks3"
 tree_wait_exit "$w4" 120 || fail "the writer did not end after the kill: $(cat "$RECEIPTS/big.3.err")"
 assert_eq 0 "$(logged 3)" 'the killed transaction was never logged'
 
@@ -255,6 +303,12 @@ wal 4 --rows 10
 off 4 --rows 10
 big 4 --rows 3
 docker stop -t 300 "$NAME" >/dev/null
+remove_killed_locks "$locks3"
+if [ -n "$locks3" ]; then
+  # The refused ref goes out at the next start.
+  mount_view --
+  docker stop -t 300 "$NAME" >/dev/null
+fi
 keep_log
 pass 'a clean stop after the resumed loads'
 
@@ -263,10 +317,11 @@ root=$(sudo git --git-dir "$STATE_GIT" rev-parse root)
 served=$(git --git-dir "$REMOTE" rev-parse refs/agentfs/t/v0/root || true)
 bare_root=$(sudo git --git-dir "$DATA/remote.git" rev-parse refs/agentfs/t/v0/root || true)
 if [ "$served" != "$root" ] || [ "$bare_root" != "$root" ]; then
-  # What each run's mirrors said: a refused ref (a stale ref lock), a
-  # failure, or a final push that never ran.
+  # What each run's mirrors said: a refused ref, a failure, or a final push
+  # that never ran; and the locks the remote holds.
   echo 'the push lines of each agentfs log:' >&2
-  grep -H -e 'final push:' -e 'tree Push' -e 'tree RefLock' "$RECEIPTS"/agentfs-*.out >&2 || true
+  grep -H -e 'final push:' -e 'tree Push' "$RECEIPTS"/agentfs-*.out >&2 || true
+  echo "the bare remote's locks: $(bare_locks)" >&2
 fi
 assert_eq "$root" "$served" 'the git server holds the root'
 assert_eq "$root" "$bare_root" 'the bare remote holds the root'

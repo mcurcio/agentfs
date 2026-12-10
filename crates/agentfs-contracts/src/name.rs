@@ -220,8 +220,10 @@ impl ForkKey {
 
 /// A remote's name: the `<name>` of an operator's `[remote "<name>"]` section
 /// (docs/remotes.md). [`is_safe_name`], at most 253 bytes, as the recording
-/// engine's remote names (`agentfs_core::config::validate_name`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// engine's remote names (`agentfs_core::config::validate_name`). Its JSON is
+/// its text (a CSI claim record's home).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct RemoteName(String);
 
 impl RemoteName {

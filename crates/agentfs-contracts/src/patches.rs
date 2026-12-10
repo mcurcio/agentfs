@@ -233,6 +233,16 @@ pub struct QueueStop {
     pub reason: StopReason,
 }
 
+/// What one producer may do to a volume's inbox: `offer` a patch, place or
+/// replace a `barrier`. `agentfs serve-git` reads them from its pusher's
+/// rights; the chart's git server gives a producer login `offer` only. What
+/// the inbox's one judge (`agentfs_patches::admit::inbox`) checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProducerRights {
+    pub offer: bool,
+    pub barrier: bool,
+}
+
 /// The Patches domain's row, `refs/agentfs/patches`: every patch judged and
 /// where the last run stopped. Never shrinks: a patch's record is replaced
 /// only by a later judgement of the same number.
@@ -240,6 +250,26 @@ pub struct QueueStop {
 pub struct PatchesRow {
     pub patches: BTreeMap<PatchNumber, PatchRecord>,
     pub stopped: Option<QueueStop>,
+}
+
+/// A `row.json` that is not the Patches row: why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not the patches row: {0}")]
+pub struct NotARow(pub String);
+
+impl PatchesRow {
+    /// The row a commit of the chain `rows/patches` holds in its
+    /// `row.json`, stamped as every row is (`Audited`): what a remote's
+    /// hook reads the verdicts from, where no state area is.
+    ///
+    /// # Errors
+    ///
+    /// [`NotARow`]: the text is not that row's JSON.
+    pub fn from_row_json(text: &str) -> Result<Self, NotARow> {
+        serde_json::from_str::<crate::audit::Audited<Self>>(text)
+            .map(|row| row.value)
+            .map_err(|e| NotARow(e.to_string()))
+    }
 }
 
 /// How the queue stands after a run, what the gauges

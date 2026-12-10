@@ -1,0 +1,136 @@
+//! The patch queue's fetch of a home's inbox through the git program.
+
+use agentfs_contracts::name::VolumeName;
+
+use super::*;
+
+fn prefix() -> Prefix {
+    Prefix::of(&VolumeName::parse("vol").unwrap())
+}
+
+/// A commit made in `repo` (bare) with `message`, on `parent`.
+fn commit(repo: &Path, parent: Option<&str>, message: &str) -> String {
+    let tree =
+        agentfs_test_home::git(repo, &["hash-object", "-t", "tree", "-w", "/dev/null"]).unwrap();
+    let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
+    if let Some(parent) = parent {
+        args.extend(["-p", parent]);
+    }
+    agentfs_test_home::git(repo, &args).unwrap()
+}
+
+fn refs(repo: &Path) -> BTreeMap<String, String> {
+    agentfs_test_home::git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(n, h)| (n.to_owned(), h.to_owned()))
+        .collect()
+}
+
+/// Over a `file://` home: the inbox gets each numbered `inbox/` ref and
+/// nothing else, `updated` names the refs that moved, a second fetch moves
+/// none, a replaced patch moves its ref, and the state area is never
+/// written. Mutation: fetch every listed name, numbered or not → red.
+#[test]
+fn fetches_inbox_refs_into_the_inbox_only() {
+    let home = TestHome::new().unwrap();
+    let node = Node::new();
+    let inbox = node.dir.path().join("inbox.git");
+    agentfs_test_home::git(node.dir.path(), &["init", "--quiet", "--bare", "inbox.git"]).unwrap();
+    let one = commit(home.path(), None, "one");
+    let two = commit(home.path(), Some(&one), "two");
+    let n1 = PatchNumber::new(1).unwrap();
+    let n2 = PatchNumber::new(2).unwrap();
+    for (name, tip) in [
+        (prefix().inbox(n1).as_str().to_owned(), &one),
+        (prefix().inbox(n2).as_str().to_owned(), &two),
+        (format!("{}notanumber", prefix().inbox_refs()), &two),
+        (format!("{}0000000003/x", prefix().inbox_refs()), &two),
+        ("refs/heads/main".to_owned(), &two),
+    ] {
+        home.operator_write(&name, tip).unwrap();
+    }
+    let mut program = node.open(&home.url());
+    let fetched = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .unwrap();
+    let id = |hex: &str| hex.parse::<CommitId>().unwrap();
+    assert_eq!(fetched.updated, [(n1, id(&one)), (n2, id(&two))]);
+    assert_eq!(
+        refs(&inbox),
+        [
+            (prefix().inbox(n1).as_str().to_owned(), one.clone()),
+            (prefix().inbox(n2).as_str().to_owned(), two.clone()),
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert!(refs(&node.dir.path().join("state")).is_empty());
+    let again = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(again, FetchedInbox::default());
+    let three = commit(home.path(), Some(&one), "replaced");
+    home.operator_write(prefix().inbox(n2).as_str(), &three)
+        .unwrap();
+    let moved = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(moved.updated, [(n2, id(&three))]);
+}
+
+/// An unreachable home is a failure, and the inbox's refs stay as they
+/// were.
+#[test]
+fn a_failed_fetch_leaves_the_inbox_as_it_was() {
+    let node = Node::new();
+    let inbox = node.dir.path().join("inbox.git");
+    agentfs_test_home::git(node.dir.path(), &["init", "--quiet", "--bare", "inbox.git"]).unwrap();
+    let tip = commit(&inbox, None, "kept");
+    let name = prefix().inbox(PatchNumber::FIRST);
+    agentfs_test_home::git(&inbox, &["update-ref", name.as_str(), &tip]).unwrap();
+    let missing = format!("file://{}", node.dir.path().join("missing.git").display());
+    let mut program = node.open(&missing);
+    let failed = program.fetch_inbox(&inbox, &prefix(), Duration::from_secs(30));
+    assert!(
+        matches!(failed, Err(RemoteFailure::NotSent { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(refs(&inbox).get(name.as_str()), Some(&tip));
+}
+
+/// A home that does not answer within the timeout fails the fetch as
+/// `Unreachable`, naming the timeout. Mutation: no limit on the child →
+/// the fetch waits on the silent front, red.
+#[test]
+fn a_fetch_past_its_timeout_fails() {
+    let node = Node::new();
+    let inbox = node.dir.path().join("inbox.git");
+    agentfs_test_home::git(node.dir.path(), &["init", "--quiet", "--bare", "inbox.git"]).unwrap();
+    // A front that accepts and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/home.git",
+        silent.local_addr().unwrap().port()
+    );
+    let mut program = GitProgram::open(
+        &spec(&url, None),
+        &node.dir.path().join("remotes/home.git"),
+        &node.dir.path().join("state"),
+        Arc::new(PushStop::default()),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let failed = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_millis(500))
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(
+        matches!(
+            &failed,
+            RemoteFailure::NotSent { label: AlarmLabel::Unreachable, message } if message.contains("patchFetchTimeout")
+        ),
+        "{failed:?}"
+    );
+}

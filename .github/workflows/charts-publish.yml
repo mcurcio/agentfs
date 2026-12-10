@@ -1,0 +1,164 @@
+name: charts-publish
+
+# Publishes both Helm charts (charts/, docs/helm.md) to
+# oci://ghcr.io/mcurcio/charts for a push of main or of a v* tag, once
+# both workflows of that push have ended: helm.yml, which tests the charts,
+# and image.yml, which publishes the images the CSI chart names. Each
+# one's completion is an event that starts this workflow; the run started
+# by the first to end finds the other still running and does nothing, the
+# run started by the second publishes.
+#
+# A workflow_run workflow always runs from the default branch's copy of
+# this file, whatever commit it publishes: a change here takes effect once
+# it is on main, and no pull request can run it.
+
+on:
+  workflow_run:
+    workflows: [helm, image]
+    types: [completed]
+    # Matched against the run's head_branch, which is the tag's name for
+    # a tag push: the gate below tells a tag from a branch named like one.
+    branches: [main, 'v*']
+
+permissions:
+  contents: read
+
+# The two runs one push starts take turns, so the second sees what the
+# first published.
+concurrency:
+  group: charts-publish-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+# bash -eo pipefail: a failure inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  HELM_VERSION: v3.22.1
+
+jobs:
+  # From main: <version>-main.<image.yml's run number>, its CSI chart's
+  # appVersion the commit; from a tag vX.Y.Z: X.Y.Z, its appVersion X.Y.Z.
+  # The appVersion is the default tag of both images the CSI chart runs:
+  # nothing is published unless both exist under it.
+  publish:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: both workflows of the push have ended
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          skip() {
+            echo "::notice::$1: nothing published"
+            echo "publish=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          }
+          case "$BRANCH" in
+          main) ;;
+          v*)
+            # head_branch names a tag or a branch alike: a tag push only if
+            # the tag exists and points (peeled) at this commit.
+            tagged=$(git ls-remote --tags origin "refs/tags/$BRANCH" "refs/tags/$BRANCH^{}" |
+              awk -v r="refs/tags/$BRANCH" '$2 == r { t = $1 } $2 == r "^{}" { p = $1 } END { print (p ? p : t) }')
+            [ "$tagged" = "$SHA" ] || skip "$BRANCH is not a tag at $SHA"
+            ;;
+          *) skip "$BRANCH is neither main nor a v* tag" ;;
+          esac
+          # The latest push run of each workflow for this commit:
+          # status, conclusion, run number.
+          run() {
+            gh api "repos/$REPO/actions/workflows/$1/runs?head_sha=$SHA&event=push&branch=$BRANCH" \
+              --jq '.workflow_runs[0] // empty | [.status, .conclusion // "none", .run_number] | @tsv'
+          }
+          image=$(run image.yml)
+          helm=$(run helm.yml)
+          read -r image_status image_conclusion image_number <<<"$image"
+          read -r helm_status helm_conclusion _ <<<"$helm"
+          [ "$image_status" = completed ] || skip "image.yml has not ended for $SHA (${image_status:-no run})"
+          [ "$helm_status" = completed ] || skip "helm.yml has not ended for $SHA (${helm_status:-no run})"
+          # helm.yml is the charts' own tests: they must pass. image.yml's
+          # conclusion may be a failure of a job the images do not wait for
+          # (its tracer figures, say), so the next step's check that both
+          # images exist is its guarantee; a cancelled run was superseded.
+          [ "$helm_conclusion" = success ] || skip "helm.yml ended $helm_conclusion for $SHA"
+          [ "$image_conclusion" != cancelled ] || skip "image.yml was cancelled for $SHA"
+          base=$(sed -n 's/^version: //p' charts/agentfs-csi/Chart.yaml)
+          case "$BRANCH" in
+          main) version=$base-main.$image_number app=$SHA ;;
+          *)
+            version=${BRANCH#v} app=${BRANCH#v}
+            # deploy/csi and the chart's appVersion name the Chart.yaml
+            # version (crates/agentfs-repo images.rs): a tag of another
+            # version would publish manifests naming an image it never built.
+            [ "$version" = "$base" ] || {
+              echo "::error::tag $BRANCH is not charts/agentfs-csi/Chart.yaml's version $base: bump the version, then tag"
+              exit 1
+            }
+            ;;
+          esac
+          {
+            echo "publish=true"
+            echo "version=$version"
+            echo "app=$app"
+          } >>"$GITHUB_OUTPUT"
+      - name: the chart's images exist
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          APP: ${{ steps.gate.outputs.app }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for image in ghcr.io/mcurcio/agentfs ghcr.io/mcurcio/agentfs-git-server; do
+            docker manifest inspect "$image:$APP" >/dev/null || {
+              echo "::error::$image:$APP is not published: the chart would point at a missing image"
+              exit 1
+            }
+          done
+      - name: package and push
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ steps.gate.outputs.version }}
+          APP: ${{ steps.gate.outputs.app }}
+        run: |
+          echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+          # Both workflows ending together start two runs that both pass
+          # the gate; the second finds the version published and keeps it.
+          if helm show chart oci://ghcr.io/mcurcio/charts/agentfs-csi --version "$VERSION" >/dev/null 2>&1; then
+            echo "::notice::agentfs-csi $VERSION is already published"
+            exit 0
+          fi
+          mkdir dist
+          helm package charts/agentfs-csi --version "$VERSION" --app-version "$APP" -d dist
+          helm package charts/agentfs-sidecar --version "$VERSION" -d dist
+          {
+            echo "### Published"
+            echo
+          } >>"$GITHUB_STEP_SUMMARY"
+          for chart in dist/*.tgz; do
+            out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1)
+            echo "$out"
+            digest=$(sed -n 's/^Digest: //p' <<<"$out")
+            echo "- \`$(basename "$chart" .tgz)\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
+          done

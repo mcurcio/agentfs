@@ -1,0 +1,146 @@
+# The controller: external-attacher beside `agentfs-csi --controller-only`
+# (docs/csi.md "Architecture"). The CSIDriver says attachRequired: true, so
+# Kubernetes attaches each volume to its pod's node before the kubelet
+# publishes it, one node at a time, and detaches it only once the old
+# node's kubelet has unpublished it: a remote-backed volume's new pod
+# starts after its old pod's leaving has pushed everything to the home.
+# ControllerPublish does no work; this pod holds no volume and runs
+# unprivileged.
+#
+# Two replicas on different nodes by default, with one attacher acting at
+# a time (leader election), and a disruption budget that lets a drain
+# evict one of them at a time: draining the leader's node hands the lease
+# to the other replica instead of leaving no attacher until a new pod
+# starts. The budget holds a drain while the other replica is not Ready:
+# where only one node can run the controller, its replacement never gets
+# Ready, so evict it by hand or set controller.replicas: 1.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentfs-csi-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agentfs-csi-controller
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.controller.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentfs-csi-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentfs-csi-controller
+      {{- with .Values.controller.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: agentfs-csi-attacher
+      # Only csi-attacher talks to the API server: the token is mounted
+      # into it alone (the `api-token` volume), never into agentfs-csi.
+      automountServiceAccountToken: false
+      {{- with .Values.controller.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: agentfs-csi
+          {{- include "agentfs-csi.agentfsImage" . | nindent 10 }}
+          command: [agentfs-csi]
+          args:
+            - --controller-only
+            - --endpoint=unix:///csi/csi.sock
+          ports:
+            - { name: healthz, containerPort: 9808 }
+          # livenessprobe (below) answers it from the CSI Probe call.
+          livenessProbe:
+            httpGet: { path: /healthz, port: healthz }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            readOnlyRootFilesystem: true
+          {{- with .Values.controller.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: socket-dir, mountPath: /csi }
+        - name: csi-attacher
+          {{- include "agentfs-csi.sidecarImage" .Values.sidecars.attacher | nindent 10 }}
+          args:
+            - --csi-address=/csi/csi.sock
+            # One attacher acts at a time; a second replica, or a rollout,
+            # waits for the lease.
+            - --leader-election
+            {{- with .Values.sidecars.attacher.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            readOnlyRootFilesystem: true
+          {{- with .Values.sidecars.attacher.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: socket-dir, mountPath: /csi }
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+        - name: liveness-probe
+          {{- include "agentfs-csi.sidecarImage" .Values.sidecars.livenessProbe | nindent 10 }}
+          args: [--csi-address=/csi/csi.sock, --http-endpoint=:9808]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            readOnlyRootFilesystem: true
+          {{- with .Values.sidecars.livenessProbe.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: socket-dir, mountPath: /csi }
+      volumes:
+        - name: socket-dir
+          emptyDir: {}
+        # The token of csi-attacher (never mounted into agentfs-csi).
+        {{- include "agentfs-csi.apiTokenVolume" . | nindent 8 }}
+---
+# A drain evicts one controller pod at a time (the Deployment comment above).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentfs-csi-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agentfs-csi-controller
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentfs-csi-controller

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The nested-repository tracer (docs/trees.md, "Nested repositories"), on
 # Linux CI only (FUSE). A tree volume mirrors its history to a bare file://
-# remote; in its view, `git init r` and a loop of `git commit` (a file
+# remote; in its view, first a loop of one-length rewrites of a file in
+# `git init s`, each needing a new mtime at once and `git diff` to see it
+# (docs/trees.md, "Times"); then `git init r` and a loop of `git commit` (a file
 # changed each time, one `git gc` mid-loop) run while the volume pushes.
 # Once the remote holds the loop past its gc, after several pushes, the
 # mount process is killed (-9) and never reopened. From the remote's
@@ -16,6 +18,7 @@ set -euo pipefail
 bin=${AGENTFS_BIN:-$PWD/target/debug/agentfs}
 COMMITS=${NESTED_COMMITS:-40}
 GC_AT=${NESTED_GC_AT:-20}
+STAT_WRITES=${NESTED_STAT_WRITES:-200}
 VOLUME=nested
 work=$(realpath "$(mktemp -d)")
 remote=$work/remote.git
@@ -43,6 +46,31 @@ pid=$!
 wait_for 20 mountpoint -q "$view" || fail "the view did not mount"
 pass "mounted"
 
+step "$STAT_WRITES rewrites of one file at one length, each seen by stat and git"
+# Each `echo` (an O_TRUNC open, a write, a close) moves the file's mtime at
+# its own calls, before it returns, never later at its save: a stat right
+# after shows a new mtime, and git's stat check sees the change.
+(
+  export GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@example.com
+  export GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@example.com
+  git init -q "$view/s"
+  printf '%04d\n' 0 >"$view/s/f"
+  git -C "$view/s" add f
+  git -C "$view/s" commit -q -m c0
+  was=$(stat -c '%y' "$view/s/f")
+  for n in $(seq 1 "$STAT_WRITES"); do
+    printf '%04d\n' "$n" >"$view/s/f"
+    now=$(stat -c '%y' "$view/s/f")
+    [ "$now" != "$was" ] || fail "write $n: the mtime stayed $now"
+    status=0
+    git -C "$view/s" diff --quiet || status=$?
+    [ "$status" = 1 ] || fail "write $n: git diff --quiet exited $status (mtime $now, file $(cat "$view/s/f"))"
+    git -C "$view/s" add f
+    was=$now
+  done
+)
+pass "$STAT_WRITES writes, each with a new mtime and a change git saw"
+
 step "git init and $COMMITS commits in the view, git gc after commit $GC_AT"
 # `progress` (a tracked file beside the repository) holds n once commit n
 # has returned: a history commit holding it was recorded after all of
@@ -54,8 +82,20 @@ step "git init and $COMMITS commits in the view, git gc after commit $GC_AT"
   for n in $(seq 1 "$COMMITS"); do
     echo "$n" >"$view/r/file"
     git -C "$view/r" add file
-    git -C "$view/r" commit -q -m "c$n"
-    git -C "$view/r" rev-parse HEAD >>"$work/loop"
+    if ! git -C "$view/r" commit -q -m "c$n"; then
+      # Why the loop ended (the kill ends it too): the file as read, its
+      # index entry and stat, and HEAD's blob, against what was written.
+      echo "loop: commit $n failed; file $(cat "$view/r/file" 2>&1)," \
+        "want $(echo "$n" | git hash-object --stdin)," \
+        "index $(git -C "$view/r" ls-files -s --debug file 2>&1 | tr '\n' ' ')," \
+        "HEAD $(git -C "$view/r" rev-parse HEAD:file 2>&1)," \
+        "stat $(stat -c '%s %y %z %i' "$view/r/file" 2>&1)"
+      exit 0
+    fi
+    # Only a resolved id is written down: on the killed mount `rev-parse`
+    # fails, and without --verify it prints its argument, `HEAD`, first.
+    id=$(git -C "$view/r" rev-parse --verify -q HEAD) || exit 0
+    echo "$id" >>"$work/loop"
     [ "$n" != "$GC_AT" ] || git -C "$view/r" gc -q
     echo "$n" >"$view/progress"
   done
@@ -84,6 +124,8 @@ while :; do
   fi
   [ $SECONDS -lt $deadline ] || fail "the remote reached no commit past $want in 300 s ($pushes pushes seen; progress $(progress_at "${tip:-HEAD}"))"
   kill -0 "$pid" 2>/dev/null || fail "the mount exited"
+  kill -0 "$loop" 2>/dev/null || [ "$(wc -l <"$work/loop")" -ge "$want" ] ||
+    fail "the commit loop ended at commit $(wc -l <"$work/loop") before commit $want ($(grep '^loop:' "$work/loop.log" || echo 'no failed commit logged'))"
   sleep 0.2
 done
 pass "$pushes pushes seen; the remote holds commit $(progress_at "$last")"

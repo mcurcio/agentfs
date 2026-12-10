@@ -4,7 +4,9 @@
 //! `open` recovers the tree actor and keeps it, served, for the other adapters.
 //! Once open, it is the Volume domain's row store and queue facts too, through
 //! the [`TreeStore`] it makes over that actor (docs/trees.md, "Volume
-//! lifecycle").
+//! lifecycle"). For a remote-backed volume it is the node's cache: the
+//! [`Cache`] port, a state area laid out from its home's line
+//! (docs/remotes.md, "Homes").
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,12 +16,14 @@ use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Found, QueueFacts, StateArea, StoreError, VolumeStore};
+use agentfs_contracts::replication::LineSnapshot;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{
-    EnsureOutcome, VolumeError, VolumeEvent, VolumeId, VolumeIdentity, VolumeState,
+    Cache, EnsureOutcome, LaidOut, VolumeError, VolumeEvent, VolumeId, VolumeIdentity, VolumeState,
 };
 use agentfs_os::file_lock::{FileLock, Mode};
 
+use crate::operator_settings::RuleFiles;
 use crate::store::{TreeStore, io_kind};
 use crate::tree_actor::{self, Recording, Upkeep};
 
@@ -30,6 +34,9 @@ pub struct TreeStateArea {
     upkeep: Upkeep,
     /// The volume `open` recovered, and the store over it.
     served: Option<(Arc<Recording>, TreeStore)>,
+    /// The rule files a lay-out installs: `info/exclude` and
+    /// `info/attributes`, as `OperatorSettings::install_rules` takes them.
+    rules: (Option<PathBuf>, Option<PathBuf>),
 }
 
 impl TreeStateArea {
@@ -39,7 +46,16 @@ impl TreeStateArea {
             root: root.to_owned(),
             upkeep: Upkeep::default(),
             served: None,
+            rules: (None, None),
         }
+    }
+
+    /// The rule files [`Cache::lay_out`] installs before it reads each
+    /// file's form: the operator's `info/exclude` and `info/attributes`.
+    #[must_use]
+    pub fn with_rules(mut self, exclude: Option<PathBuf>, attributes: Option<PathBuf>) -> Self {
+        self.rules = (exclude, attributes);
+        self
     }
 
     /// The upkeep `create` and `open` pass on.
@@ -109,12 +125,13 @@ impl StateArea for TreeStateArea {
     fn create(
         &mut self,
         name: &VolumeName,
+        id: Option<VolumeId>,
         root_owner: Option<FileOwner>,
         at: &PodContext,
     ) -> Result<(VolumeIdentity, EnsureOutcome), VolumeError> {
         let identity = VolumeIdentity {
             name: name.clone(),
-            id: VolumeId(uuid::Uuid::new_v4()),
+            id: id.unwrap_or_else(|| VolumeId(uuid::Uuid::new_v4())),
         };
         match Recording::create_with(&self.root, &identity, root_owner, at, self.upkeep.clone()) {
             Ok(recording) => {
@@ -132,7 +149,17 @@ impl StateArea for TreeStateArea {
         }
     }
 
+    /// Once served, answers the served volume's identity again: a
+    /// remote-backed volume's start opens its cache to read its facts
+    /// before the Volume domain stages it.
     fn open(&mut self, at: &PodContext) -> Result<VolumeIdentity, VolumeError> {
+        if let Some((recording, _)) = &self.served {
+            return Ok(recording
+                .actor()
+                .map_err(|e| volume_error(&self.root, &e))?
+                .identity()
+                .clone());
+        }
         let recording = Recording::open_with(&self.root, at, self.upkeep.clone())
             .map_err(|e| volume_error(&self.root, &e))?;
 
@@ -184,5 +211,49 @@ impl QueueFacts for TreeStateArea {
 
     fn failing(&self) -> Result<Vec<TreeId>, StoreError> {
         self.store().ok_or(StoreError::Stopped)?.failing()
+    }
+}
+
+impl TreeStateArea {
+    /// The volume row's state, once [`StateArea::open`] served it: what a
+    /// restarted host of a remote-backed cache resumes the volume as.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped` before the state area is open; `Unreadable`.
+    pub fn volume_state(&self) -> Result<VolumeState, VolumeError> {
+        let (_, store) = self.served.as_ref().ok_or(VolumeError::Stopped)?;
+        let row = store
+            .load()
+            .map_err(|e| VolumeError::Unreadable(format!("{e:?}")))?
+            .ok_or_else(|| VolumeError::Unreadable("the volume has no row".to_owned()))?;
+        Ok(row.value)
+    }
+}
+
+/// The lay-out builds the volume a `create` would, from the home's line
+/// instead of an empty root (`TreeActor::lay_out`), then opens it.
+impl Cache for TreeStateArea {
+    fn lay_out(
+        &mut self,
+        identity: &VolumeIdentity,
+        line: &LineSnapshot,
+        objects: &Path,
+        at: &PodContext,
+    ) -> Result<LaidOut, VolumeError> {
+        let rules = RuleFiles {
+            exclude: self.rules.0.as_deref(),
+            attributes: self.rules.1.as_deref(),
+        };
+        let forks_left = match Recording::lay_out(&self.root, identity, line, objects, rules) {
+            Ok(left) => left,
+            Err(tree_actor::Error::Exists) => return Err(VolumeError::OtherFormat),
+            Err(tree_actor::Error::HomeUnfit(why)) => return Err(VolumeError::HomeUnfit(why)),
+            Err(e) => return Err(volume_error(&self.root, &e)),
+        };
+        Ok(LaidOut {
+            identity: self.open(at)?,
+            forks_left,
+        })
     }
 }

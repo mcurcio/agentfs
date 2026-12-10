@@ -20,8 +20,9 @@
 #     root) with their writers' uids as owners;
 #   - `agentfs status` in the agentfs container refuses the tree volume,
 #     naming what is not built;
-#   - for compose-remote, the remote of config/remote (HTTP with
-#     credentials) is mirrored, logged `(alarms)`: the example git server
+#   - for compose-remote, the remote of config/remote (HTTPS with
+#     credentials, its certificate checked against the example's own CA,
+#     agentfsCAInfo) is mirrored, logged `(alarms)`: the example git server
 #     gets the volume's prefix root and the branch `main`
 #     (agentfsRootBranch), and after the stop's final push the prefix's
 #     root is the volume's last root commit;

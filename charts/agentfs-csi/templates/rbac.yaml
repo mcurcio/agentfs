@@ -1,13 +1,28 @@
 # The driver's whole RBAC inventory (docs/csi.md
-# "Security"). No rule grants secrets, pods or snapshots. The node
-# plugin's account is used by csi-provisioner (`--node-deployment`) alone:
-# its token is projected into that sidecar only. RBAC cannot scope PVs by
+# "Security"). No rule grants snapshots, pods only for the switch at an
+# idle node (below), and secrets only for the chart's git server (below,
+# and server.yaml). The node plugin's account is
+# used by csi-provisioner (`--node-deployment`), and by agentfs-csi only
+# when it reaches the chart's git server; the attacher's account
+# (below) is used by csi-attacher alone. RBAC cannot scope PVs by
 # driver or node: provisioner-admission.yaml narrows these rights to this
-# driver's PVs on the token's own node.
+# driver's PVs on the token's own node and remote-backed volumes' PVs,
+# which every node's provisioner may create and delete.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: agentfs-csi-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# The hosts pod (hosts.yaml): its own account, bound to no role and with no
+# token mounted. The host keeper and the hosts it starts never call the API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentfs-csi-hosts
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "agentfs-csi.labels" . | nindent 4 }}
@@ -20,6 +35,9 @@ metadata:
   labels:
     {{- include "agentfs-csi.labels" . | nindent 4 }}
 rules:
+  # csi-provisioner creates and deletes PVs; agentfs-csi's eviction watch
+  # lists and watches them, and evicts a node's settled cache of a
+  # remote-backed volume once no PV names it.
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]
@@ -38,6 +56,11 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch]
+  # The driver attaches (PUBLISH_UNPUBLISH_VOLUME), so csi-provisioner waits
+  # for a volume's VolumeAttachments to go before it deletes the volume.
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -53,3 +76,161 @@ roleRef:
   kind: ClusterRole
   name: agentfs-csi-provisioner
   apiGroup: rbac.authorization.k8s.io
+---
+# csi-attacher, in the controller Deployment: the attach step. Its own
+# account, used by that sidecar alone: it marks this driver's
+# VolumeAttachments attached or detached, and keeps a finalizer on each
+# attached volume's PV. external-attacher's standard rules.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentfs-csi-attacher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentfs-csi-attacher
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [csinodes]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments/status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentfs-csi-attacher
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-attacher
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: agentfs-csi-attacher
+  apiGroup: rbac.authorization.k8s.io
+---
+# The attacher's leader election.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-attacher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, watch, list, delete, update, create]
+  # The leader election's events.
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-attacher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-attacher
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: agentfs-csi-attacher
+  apiGroup: rbac.authorization.k8s.io
+---
+# The switch at an idle node (docs/csi.md): agentfs-csi watches its node's
+# two agentfs pods and their DaemonSets' revisions, and deletes the hosts
+# pod, then its own pod, once a new release is applied and nothing on the
+# node is in use. RBAC cannot scope a delete to a node:
+# node-switch-admission.yaml admits only a delete of this driver's two pods
+# on the token's own node.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-node-switch
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [daemonsets, controllerrevisions]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-node-switch
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: agentfs-csi-node-switch
+  apiGroup: rbac.authorization.k8s.io
+{{- if include "agentfs-csi.homeServerUrl" . }}
+---
+# The chart's git server as a home (homeServer): csi-provisioner reads the
+# install login (the class's provisioner secret) for CreateVolume and
+# DeleteVolume, and agentfs-csi creates each volume's login Secret
+# `agentfs-home-<pv>`. Create only: no Secret is read, changed or deleted
+# by name pattern, and agentfs-home-secrets (home-admission.yaml) admits
+# only an Opaque `agentfs-home-*` with its repository annotation.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-home
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [agentfs-git-server-install]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-home
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: agentfs-csi-home
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

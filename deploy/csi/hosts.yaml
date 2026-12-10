@@ -1,0 +1,97 @@
+# The hosts pod: `agentfs-csi hosts`, the host keeper, under tini on every
+# node (docs/csi.md "Architecture"). It starts and parents each volume's
+# `agentfs host`, the process that serves the volume's views, so a
+# restart of the node plugin leaves every host, and every open file in its
+# views, in place: the new plugin reconnects to them. The plugin asks the
+# keeper for each start over `<node-state>/run/keeper.sock`; the keeper
+# holds no API token and no RBAC.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agentfs-csi-hosts
+  namespace: agentfs-csi
+  labels:
+    app.kubernetes.io/name: agentfs-csi-hosts
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentfs-csi-hosts
+  # Restarting the keeper stops every host on its node: the views answer
+  # ENOTCONN until the plugin opens them again on new hosts. So no
+  # controller replaces it: the node plugin deletes it once nothing on the
+  # node is in use (docs/runbooks/upgrading-the-csi-driver.md).
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentfs-csi-hosts
+    spec:
+      serviceAccountName: agentfs-csi-hosts
+      automountServiceAccountToken: false
+      priorityClassName: system-node-critical
+      # A stopping keeper sends SIGTERM to each host: the hosts drain (their
+      # last commits made) and exit within this grace, or leave their views
+      # stale.
+      terminationGracePeriodSeconds: 60
+      # FUSE reports a caller by its pid in the host's pid namespace: the
+      # workloads' processes must be visible (docs/csi.md "Pod Security").
+      hostPID: true
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: agentfs-csi-hosts
+          image: ghcr.io/mcurcio/agentfs
+          # tini reaps whatever the hosts leave behind; with hostPID it is
+          # not PID 1, so it registers as a subreaper (-s).
+          command: [tini, -s, --, agentfs-csi]
+          args:
+            - --base-path=/var/lib/agentfs-csi/volumes
+            - --node-state=/var/lib/agentfs-csi/node
+            - --profiles-dir=/etc/agentfs-csi/profiles
+            - hosts
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: AGENTFS_CSI_POD
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: AGENTFS_CSI_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            # OpenTelemetry (docs/telemetry.md), inherited by every
+            # host, which exports the agentfs.not_built gauge: point it at
+            # your collector.
+            - { name: OTEL_SDK_DISABLED, value: "true" }
+          # No liveness probe: restarting the keeper would cut every host.
+          # No resources by default: a limit keeps a runaway host from
+          # starving the node, but its out-of-memory kill stops every host
+          # of the node at once (the chart's hosts.resources sets one).
+          # FUSE mounts and Bidirectional propagation into the kubelet's
+          # directory need privileged.
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          volumeMounts:
+            # The kubelet's targets: the views mounted here must reach the
+            # node, and the workloads' containers.
+            - { name: kubelet-dir, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional }
+            # This node's volumes, on its own disk.
+            - { name: base, mountPath: /var/lib/agentfs-csi/volumes, mountPropagation: HostToContainer }
+            # The node's state: the keeper's lock and socket (run/), the
+            # hosts' control sockets and the caches of remote-backed volumes.
+            - { name: node-state, mountPath: /var/lib/agentfs-csi/node }
+            - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
+            - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
+            - { name: dev-fuse, mountPath: /dev/fuse }
+      volumes:
+        - name: kubelet-dir
+          hostPath: { path: /var/lib/kubelet, type: Directory }
+        - name: base
+          hostPath: { path: /var/lib/agentfs-csi/volumes, type: DirectoryOrCreate }
+        - name: node-state
+          hostPath: { path: /var/lib/agentfs-csi/node, type: DirectoryOrCreate }
+        - name: dev-fuse
+          hostPath: { path: /dev/fuse, type: CharDevice }
+        - name: profiles
+          configMap: { name: agentfs-csi-profiles }
+        - name: credentials
+          secret: { secretName: agentfs-csi-credentials, defaultMode: 0400 }

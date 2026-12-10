@@ -153,6 +153,59 @@ fn failed_takes_are_observed_zero_included() {
     assert_eq!(metrics.sum(names::TAKES_FAILED, &[]), Some(3));
 }
 
+/// The home's figures (unsettled age, fenced saves, refused stops by
+/// reason, forks left) are observed at every collection with its remote,
+/// zeros included, read as they are then; none once the volume's reader is
+/// gone.
+#[test]
+fn the_homes_figures_are_observed_zero_included() {
+    let metrics = MetricReader::new();
+    let home = Arc::new(std::sync::Mutex::new(HomeReadings::default()));
+    let read = Arc::clone(&home);
+    let gauge: Arc<dyn Fn() -> HomeReadings + Send + Sync> =
+        Arc::new(move || *read.lock().unwrap());
+    observe_home(&metrics.meter(scope()), "origin", Arc::downgrade(&gauge));
+    let at = [("remote", "origin")];
+    let forks = [("remote", "origin"), ("reason", "forks_live")];
+    let unreachable = [("remote", "origin"), ("reason", "home_unreachable")];
+    let refused = [("remote", "origin"), ("reason", "refused")];
+    assert_eq!(metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at), Some(0.0));
+    assert_eq!(metrics.sum(names::HOME_FENCED_SAVES, &at), Some(0));
+    assert_eq!(metrics.sum(names::HOME_STOPS_REFUSED, &forks), Some(0));
+    assert_eq!(
+        metrics.sum(names::HOME_STOPS_REFUSED, &unreachable),
+        Some(0)
+    );
+    assert_eq!(metrics.sum(names::HOME_STOPS_REFUSED, &refused), Some(0));
+    assert_eq!(metrics.gauge_u64(names::HOME_FORKS_LEFT, &at), Some(0));
+    assert_eq!(metrics.sum(names::HOME_REF_LOCKED, &at), Some(0));
+    *home.lock().unwrap() = HomeReadings {
+        unsettled_age: 42.5,
+        fenced_saves: 2,
+        stops_refused_forks_live: 3,
+        stops_refused_home_unreachable: 1,
+        stops_refused_refused: 5,
+        forks_left: 4,
+        ref_locked: 6,
+    };
+    assert_eq!(
+        metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at),
+        Some(42.5)
+    );
+    assert_eq!(metrics.sum(names::HOME_FENCED_SAVES, &at), Some(2));
+    assert_eq!(metrics.sum(names::HOME_STOPS_REFUSED, &forks), Some(3));
+    assert_eq!(
+        metrics.sum(names::HOME_STOPS_REFUSED, &unreachable),
+        Some(1)
+    );
+    assert_eq!(metrics.sum(names::HOME_STOPS_REFUSED, &refused), Some(5));
+    assert_eq!(metrics.gauge_u64(names::HOME_FORKS_LEFT, &at), Some(4));
+    assert_eq!(metrics.sum(names::HOME_REF_LOCKED, &at), Some(6));
+    drop(gauge);
+    assert_eq!(metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at), None);
+    assert_eq!(metrics.sum(names::HOME_FENCED_SAVES, &at), None);
+}
+
 /// The three patch gauges are observed at every collection, zeros
 /// included, read from the counts as they are then.
 #[test]

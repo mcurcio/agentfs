@@ -14,6 +14,18 @@ every save is a commit, and the rules decide what each tree shows. It is tests o
 agentfs crate. A design rule counts as designed when the model encodes it, its scenario tests show it, and
 every invariant holds after every step of every run. A rule that exists only in prose is not yet designed.
 
+The model has a second world beside the landing rules: the home protocol of remote-backed volumes
+(`src/home.rs`, `src/home/check.rs`, `src/home/kube.rs`; the ledger's section 14). A bare home, three nodes with
+caches and phase records, two mirrors, a producer and Kubernetes' attach-detach play on the real `git`; every push is
+split into Attempt (up to its send) and Apply (the receive), so any step runs between them, and Lose drops a reply.
+After every step its checks read the home's refs and each node's record and judge invariants I1 to I6, each failure
+printed `home_i<N>: ...`; each test ends with a fair schedule (`HomeWorld::finish`) that must settle every planned
+stop and serve a new start, `home_liveness` when it does not. Its tests are `tests/home.rs`: a scenario for each way a
+volume moves, and the seeded random runs `random_home_runs` (`home::run`), whose regression seeds are
+`home::REGRESSION` in `src/home.rs` (the seed variables below apply to it too). It shares no code with the landing
+model, so the digest and the phase 1 replay do not cover it; its own replay on the real service does (below, "The home
+traces replayed on the service").
+
 ## When to run what
 
 | You changed | Run |
@@ -48,6 +60,7 @@ runs only when asked for.
 | The digest, `ci/model-digest.sh check` | 96 s (the scenarios, then thirteen seeds) | `check --all`: about 3227 s |
 | The library's replay of the recorded traces, in CI | 140 s (77 scenario and 25 seed traces; 94 and 25 since rules 13 to 15) | 834 s (74 and 94) |
 | The planted corpus, `run.py` | 650 s, 52 of 52 caught | 590 s (`--sweep`, before rule 16) |
+| The home replay, `cargo nextest run --locked -p agentfs-conformance --test home` | 111 s (thirteen seeds in one process, then the six scenarios and two hand traces) | none: `AGENTFS_MODEL_SEED=<n>` replays one seed |
 | CI's `phase-1` conformance job | 448 s, on every pull request and push | 1400 s, and about 80 minutes with the shards, on a manual run |
 
 Times are one 4-core container on 2026-11-13, except the CI rows and the model's, the digest's and the corpus's
@@ -87,6 +100,14 @@ cargo test --locked -p agentfs-model
 
 # The full sweep: the random runs and the groups at seeds 1..64, rounds at 1..16.
 AGENTFS_MODEL_SWEEP=1 cargo test --locked -p agentfs-model --test interleavings
+
+# The home protocol alone: its scenarios and random runs.
+cargo test --locked -p agentfs-model --test home
+
+# The home traces replayed on the real service: every regression seed, the scenarios, the hand traces.
+cargo nextest run --locked -p agentfs-conformance --test home
+# One seed alone, as a failure's replay line names it.
+AGENTFS_MODEL_SEED=22 cargo nextest run --locked -p agentfs-conformance --test home home_regression_seeds_replay
 
 # One rule's scenarios (they are named r<N>_... after the rule they show).
 cargo test --locked -p agentfs-model --test scenarios r9_
@@ -288,6 +309,9 @@ What counts: a bug is caught when an invariant or a scenario assertion fails bec
 a harness panic unrelated to the rule does not count. A check that no planted bug trips is not counted as
 protection: either plant a bug it should catch, or say in the pull request that it is unproven. A bug that
 nothing catches is a finding: add the missing check, then confirm it now catches the bug.
+
+The corpus's bugs in the home protocol (ids `home_*`, rules H1 to H4) run `tests/home.rs` first, then the
+landing model's targets (`planted/run.py`, `targets`).
 
 Planted bugs stay local. CI does not run them; record the results in the pull request body.
 
@@ -533,6 +557,60 @@ its small reproduction is an ignored test in `crates/agentfs-conformance/tests/r
 
 The model and the library share the alignment's call (`agentfs_align`): one environment and one program lookup, so a replay runs one
 release of `git` on both sides. Identities depend on the release, so `ci/git-release` pins one for the image and for CI, and `ci/check-tree-git.sh` fails on another (R10.10).
+
+## The home traces replayed on the service
+
+The home protocol's world has its own replay (`crates/agentfs-conformance`, `src/home.rs` and `tests/home.rs`). The
+model runs a seed (`home::run`, which hands each step and each step of its fair finish to a recorder with the world
+after it); `HomeReplay` makes the same actions on real hosts of a cache (`agentfs_service::HomeHost`, one cache root
+per node) against one `agentfs_test_home::TestHome`, and after every step the real side must show what the model
+shows: the home's ref names, the line's kind and hold, and each node's phase. A real `Settled` and no record both
+stand for the model's settled or absent cache, so a kept cache agrees with a removed one.
+
+**The held front.** The model splits a push into its Send (at an Attempt) and its Apply (later), and Lose drops the
+host's wait at once whether or not the push has applied. On a `file://` home the host would hear nothing until a
+`pre-receive` hook let the push go, so each node reaches the home through its own `HeldFront`, an HTTP front over
+`git http-backend`, and the front is the network. A receive-pack request waits there unsent until `HeldPush::apply`;
+its answer waits until `deliver`; `lose` closes the client's connection, which ends the host's `git push` at once,
+and the request still applies at `apply`. Fetches, the advertisement and a lone-flush probe are served at once.
+
+**How the real side keeps step**, never on a timer:
+
+- Each node's host runs a loop that does its `HostWork` as the binary's host does (the patch queue, the views, each
+  take settled and told to the host). Its wakes are held until the model's host acts for that node (an Attempt), then
+  handed over in order until the node's record shows the model's and the replay holds the model's flights.
+- A push that moves the line is the node's flight once the model has sent it; one the host sends first waits unsent.
+  Any other push (a fenced save) is applied and answered in the first step whose world shows each ref it writes. A
+  push still held at a trace's end that the model never showed is a disagreement (`HomeReplay::finish`).
+- A send the client refused before it reached the front (its lease against a moved line, which `git` checks on the
+  advertisement) stands for the model's flight when the model has one more in flight than the replay holds.
+- An Apply applies the node's oldest flight, its answer kept until the node's next Attempt; a Lose loses the newest
+  flight not yet lost. PluginRestart, Crash and a power cut that lost nothing lose every flight of the node, then open
+  its host again on the same root; Die drops it until Return. A lay-out not yet begun agrees with no record, so the
+  real Publish is made at the model's first Attempt of it.
+- HomeDown and HomeUp move the home's directory away and back; MirrorAttempt feeds the host's followers (two more
+  `TestHome`s); ProducerPush pushes an `inbox/<n>` with `git`; OperatorWrite moves a tip with
+  `TestHome::operator_write`.
+
+**What it cannot make.** A power cut that dropped records not built needs the page cache dropped, which one process
+cannot do: `scope` puts it `Outside("power-loss job")`, and the trace's replay ends there, counted, never skipped
+silently. A power cut that lost nothing (`HomeWorld::lost()` is 0) is replayed as a crash. Records are made only
+while a node serves, so `home_regression_seeds_replay` checks that every seed reaches its first serving step before
+its replay ends.
+
+| Test | Mutation that turns it red |
+|---|---|
+| `home_regression_seeds_replay`: every seed of `home::REGRESSION` replays with no disagreement to its end or a power cut that lost records, past its first serving step | in `agentfs-service`, treat a send's `JudgeNext` as landed; or answer `Unpublish` OK at `Serving`; or send a stage without `line` |
+| `the_scenarios_replay`: `tests/home.rs`'s six scenarios as traces, the lost reply among them | as above |
+| `a_send_refused_before_the_front_is_the_models_flight` | hand a refused send's answer to the host at once |
+| `a_fenced_save_waits_for_the_model_to_save` | deliver a save at once |
+| `a_save_is_shown_once_the_world_has_each_ref_it_writes` (unit) | a save shown whatever the world has |
+| `a_power_cut_is_replayed_only_when_it_lost_nothing` (unit) | `Replayed` for a power cut that lost records, or `Outside` for one that lost none |
+| `held_front_*` (`agentfs-test-home` units) | `apply` a no-op; `lose` that keeps the connection; a receive-pack request served at once; `updates` that reads no command |
+
+Each regression seed must pass alone (`AGENTFS_MODEL_SEED=<n>`) as well as in the list: a seed's timing differs
+alone, and seed 22 alone found a host that ended for good on a release over tips its cache had never fetched. A seed
+that passes only in the list is a bug, never a tolerated case.
 
 ## A regression found on the engine
 
