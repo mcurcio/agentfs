@@ -198,32 +198,31 @@ design was reviewed on 2026-10-12.
   drain moves it. CreateVolume makes the volume on the home (`agentfs init
   --home`, a retry adopting the prefix of the same name) and keeps nothing on
   the node; the handle is `<pv>.home-<remote>`, and only ReadWriteOncePod is
-  accepted. Two refs on the home coordinate the nodes: `holder` names the
-  pod that holds the volume's line, written only when a start takes it and
-  when a planned stop releases it, and `line` is the line, a commit whose
-  parents are every carried tip. A start takes the line for its pod, fetches
-  `line` with its full history, lays the cache out from it, and serves only
-  once its `VolumeStaged` lands on the line (`agentfs host --home`); it waits
-  (exit 69, `Unavailable`) while the home cannot serve it. Every push to the
-  home is one atomic `git push --atomic` of the changed refs and a new
-  `line`, each leased with `--force-with-lease` at the line the holder last
-  landed, and `holder` leased at the value read, after agentfs's own
-  fast-forward check; a line moved past what the cache knows, by any ref,
-  lands nothing of it (`tree LineMoved`); a home must advertise
-  `atomic` and accept leased non-fast-forward updates of `holder` and
-  `line`, and SSH homes are refused. A planned move's NodeUnpublish answers
-  `Aborted` until the home's line holds every recorded change and the line
-  is released, with no deadline. After a node's death the new pod takes the
-  line, and the dead pod's later pushes save only what the line lacks, under
-  `fenced/<its pod uid>/` (`tree PushFenced`); a stage another take
-  overtook saves nothing. The volume's other mirrors trail its home: they
-  are sent only values the home's line held, and nothing more once the host
-  is fenced (`tree MirrorHeldBack`). A start whose home redirects waits as
+  accepted. One ref on the home coordinates the nodes, `line`
+  (`refs/agentfs/<volume>/v<major>/line`): a commit whose
+  `Agentfs-Line-*` trailers name its kind (create, take, stage or release),
+  the pod uid that holds it (its hold) and every carried tip. A start takes
+  the line for its pod, leased at the value it read, lays the cache out from
+  the take's tips with full history, and serves only once its `VolumeStaged`
+  lands on the line (`agentfs host --home`); it waits (exit 69,
+  `Unavailable`) while the home cannot serve it. Every write to the home is
+  one `git push --atomic` of the changed tips and a new `line`, `line`
+  leased with `--force-with-lease` at the value the writer last landed and
+  each tip a fast-forward; a home must advertise `atomic`. A write whose
+  result is unknown is judged by reading `line` back, never sent again
+  blindly. A planned move's NodeUnpublish answers `Aborted` until the
+  home's line holds every recorded change and the line is released, with
+  no deadline. After a node's death the new pod takes the line, saving the
+  value it overtook under `fenced/<hold>/line`; the dead pod's later writes
+  land nothing (`tree HomeOvertaken`) and save only what the line lacks,
+  under `fenced/<its hold>/` (`tree PushFenced`). The volume's other
+  mirrors trail its home: they are sent only values at or before the last
+  stage or release that landed on the line, and nothing once the cache is
+  fenced (`tree MirrorHeldBack`). A start whose home redirects waits as
   `Redirected`, and the CO is told to fix the URL. DeleteVolume keeps the
-  volume on its home. The chart's git
-  server sets `receive.denyDeletes`. Homes made before this change are not
-  read: replace every node plugin pod (the chart uses `OnDelete`) before
-  moving a remote-backed volume.
+  volume on its home. Homes made before this change are not read: replace
+  every node plugin pod (the chart uses `OnDelete`) before moving a
+  remote-backed volume.
   `agentfs.home.unsettled_age` and the example alert `AgentfsHomeUnsettled`
   report a home left behind; `agentfs.home.fenced_saves`
   (`AgentfsHomeFencedSaves`) a forced move's tail saved under `fenced/`,
