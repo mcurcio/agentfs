@@ -10,8 +10,12 @@
 #       account is csi-provisioner's and the node plugin's eviction
 #       watch's, which holds its token and lists and watches PVs;
 #       csi-attacher's is the controller's, and its token never reaches
-#       the controller's agentfs-csi), the class admission policy refuses a class with reclaim
-#       policy Retain, and the provisioner policy refuses that account
+#       the controller's agentfs-csi; the node plugin's account reads its
+#       namespace's pods, DaemonSets and ControllerRevisions and deletes
+#       pods there, for the switch at an idle node, and reads or writes no
+#       pod elsewhere), the class admission policy refuses a class with reclaim
+#       policy Retain, the switch policy refuses that account's delete of
+#       a pod not the driver's own, and the provisioner policy refuses that account
 #       another driver's PV, this driver's without a token naming the
 #       PV's node, and, with a token bound to the node plugin's pod, a PV
 #       that claims to be remote-backed without an identity whose home is
@@ -343,11 +347,36 @@ assert_eq true "$(kubectl get node "$NODE_NAME" -o go-template="{{index .metadat
   "the node is labelled $PLUGIN_TOPOLOGY=true, which a remote-backed PV selects"
 
 step "(c) the RBAC inventory"
-for check in "get secrets" "list secrets" "create pods" "get pods" "patch volumeattachments.storage.k8s.io" "update leases.coordination.k8s.io"; do
+for check in "get secrets" "list secrets" "create pods" "patch volumeattachments.storage.k8s.io" "update leases.coordination.k8s.io"; do
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-node $check)" "the node plugin's account cannot $check"
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-node $check $APPS)" "the node plugin's account cannot $check in $APPS"
+done
+# The switch at an idle node (Role agentfs-csi-node-switch): the plugin
+# reads its namespace's pods and DaemonSets and deletes pods there, which
+# the switch policy, checked below, narrows to its own node's two pods.
+for check in "get pods" "list pods" "watch pods" "delete pods" \
+  "get daemonsets.apps" "list daemonsets.apps" "watch daemonsets.apps" \
+  "get controllerrevisions.apps" "list controllerrevisions.apps" "watch controllerrevisions.apps"; do
+  # shellcheck disable=SC2086
+  assert_eq yes "$(can_i agentfs-csi-node $check)" "the node plugin's account can $check in $DNS, for the switch"
+done
+for check in "update pods" "patch pods" "update daemonsets.apps" "patch daemonsets.apps" \
+  "create daemonsets.apps" "delete daemonsets.apps"; do
+  # shellcheck disable=SC2086
+  assert_eq no "$(can_i agentfs-csi-node $check)" "the node plugin's account cannot $check"
+done
+for ns in "$APPS" default kube-system; do
+  for check in "get pods" "list pods" "delete pods"; do
+    # shellcheck disable=SC2086
+    assert_eq no "$(can_i agentfs-csi-node $check "$ns")" "the node plugin's account cannot $check in $ns"
+  done
+done
+for check in "get pods" "list pods" "delete pods"; do
+  # shellcheck disable=SC2086
+  assert_eq no "$(kubectl auth can-i $check --all-namespaces --as "system:serviceaccount:$DNS:agentfs-csi-node" 2>/dev/null || true)" \
+    "the node plugin's account cannot $check cluster-wide"
 done
 assert_eq yes "$(can_i agentfs-csi-node create persistentvolumes)" "csi-provisioner (the node plugin's account) creates PVs"
 assert_eq yes "$(can_i agentfs-csi-node list nodes)" "and reads the nodes' topology"
@@ -506,6 +535,26 @@ done
 out=$(remote_pv_as_node "$ID" "$(identity "$ID" "$ORIGIN")" "" agentfs-home-pv-victim) &&
   fail "a remote-backed PV naming another volume's login Secret was admitted: $out"
 assert_contains "$out" "no Secret on a PV but the PV's own" "a PV naming another volume's login is denied"
+# RBAC lets that account delete any pod of the driver's namespace; the
+# switch policy narrows it to its own node's agentfs-csi-node and
+# agentfs-csi-hosts pods. With the plugin pod's bound token (one that names
+# its node), a delete of the controller's pod, on any node, is refused (a
+# server-side dry run; ci/e2e-csi-upgrade.sh checks another node's hosts pod
+# and the admitted delete of its own).
+CONTROLLER_POD=$(kd get pod -l app.kubernetes.io/name=agentfs-csi-controller -o jsonpath='{.items[0].metadata.name}')
+[ -n "$CONTROLLER_POD" ] || fail "no controller pod"
+denied=
+deadline=$((SECONDS + 90))
+while [ $SECONDS -lt $deadline ]; do
+  if ! out=$(kubectl --kubeconfig "$NODE_KUBECONFIG" --token "$NODE_TOKEN" -n "$DNS" \
+    delete pod "$CONTROLLER_POD" --dry-run=server 2>&1); then
+    denied=$out
+    break
+  fi
+  sleep 3
+done
+[ -n "$denied" ] || fail "the node plugin's token may delete the controller's pod"
+assert_contains "$denied" "agentfs-node-switch" "a delete of a pod not the driver's own two is refused by agentfs-node-switch"
 rm -f "$NODE_KUBECONFIG"
 
 step "(d) one restricted writer on a claim"
