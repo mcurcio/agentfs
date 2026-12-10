@@ -541,7 +541,8 @@ file open and appends a numbered line with fsync every 100 ms, logging each line
 script then (1) deletes the plugin pod, (2) kills `agentfs-csi` with `kill -9` from the kind node,
 (3) tags the CI image `agentfs:ci-b`, loads it, sets it on the plugin DaemonSet and deletes the plugin pod,
 (4) patches the plugin DaemonSet's node selector to no node, starts a second pod on a second claim, waits
-for its `FailedMount` event, and removes the selector. It passes when the writer never saw an error, every
+for its event naming the driver (`FailedAttachVolume`, as the CSIDriver says `attachRequired: true`, or
+`FailedMount` if the volume attached before the node's registration went), and removes the selector. It passes when the writer never saw an error, every
 confirmed line is in the volume's history, the second pod runs, the host's pid never changed, the plugin
 logged one reconnect line per restart, and no `opened the view at` line.
 

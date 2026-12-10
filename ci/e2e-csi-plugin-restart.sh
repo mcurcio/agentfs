@@ -11,8 +11,12 @@
 #   (3) tags the CI image agentfs:ci-b, loads it, sets it on the plugin's
 #       DaemonSet and deletes the plugin pod: a new tag, the same release;
 #   (4) takes the plugin off the node (a node selector no node has), starts
-#       a second pod on a second claim, waits for its FailedMount event (no
-#       driver on the node), and puts the plugin back.
+#       a second pod on a second claim, waits for its event naming the
+#       driver (no driver on the node), and puts the plugin back. The
+#       CSIDriver says attachRequired: true, so the event is the
+#       attach-detach controller's FailedAttachVolume (the CSINode lacks
+#       the driver); a FailedMount naming the driver is the kubelet's, if
+#       the volume attached before the node's registration went.
 #
 # It passes when the writer never saw an error, every line it confirmed is
 # in the volume's history, the second pod runs, the volume's host (in the
@@ -358,19 +362,42 @@ spec:
     - name: second
       persistentVolumeClaim: { claimName: second }
 EOF
-failed_mount() {
-  ka get events --field-selector involvedObject.name=second,reason=FailedMount \
-    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' | grep . >/dev/null
+# The second pod's event naming the driver, from whichever step met no
+# plugin. Attach: the attach-detach controller creates the pod's
+# VolumeAttachment; csi-attacher finds no driver in the node's CSINode and
+# writes the error into its status; the controller's Attach returns on
+# that status, or after csiTimeout (2 min) with no verdict, and records
+# FailedAttachVolume on the pod. Mount: only if the volume attached first;
+# the kubelet records FailedMount (driver not registered). The kubelet
+# records no FailedMount for a volume that never attaches: its wait for
+# attach and mount times out, and it skips the event for a timeout
+# (kubelet.go, `!wait.Interrupted(err)`). So 150 s: csiTimeout and slack.
+DRIVER=$(kubectl get pv "$(ka get pvc second -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.csi.driver}')
+[ -n "$DRIVER" ] || fail "the claim second has no CSI volume"
+no_plugin_events() {
+  ka get events --field-selector involvedObject.name=second \
+    -o jsonpath='{range .items[*]}{.reason}{": "}{.message}{"\n"}{end}' |
+    grep -E '^(FailedAttachVolume|FailedMount): ' | grep -F "$DRIVER"
 }
-wait_for 300 failed_mount || fail "the second pod got no FailedMount event while no plugin ran"
-pass "the second pod's mount failed while no plugin ran"
+wait_for 150 no_plugin_events ||
+  fail "the second pod got no FailedAttachVolume or FailedMount event naming $DRIVER while no plugin ran"
+pass "the second pod could not start while no plugin ran: $(no_plugin_events | sed -n 1p)"
+assert_eq "" "$(ka get pod second -o jsonpath='{.status.containerStatuses[0].state.running}')" \
+  "(4) the second pod did not run without a plugin"
 assert_eq "$HOST" "$(host_pids)" "(4) the volume's host ran on without a plugin"
 writer_ok "(4) no plugin"
 kd patch daemonset agentfs-csi-node --type json \
   -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]'
 new_plugin "$OLD"
 check_reconnect "(4) the plugin back on the node"
-ka wait --for=condition=Ready pod/second --timeout=300s >/dev/null ||
+# Nothing tells the three retrying steps that the driver is back: each
+# retries on its own exponential backoff, which grew while no plugin ran.
+# csi-attacher retries the VolumeAttachment (it does not watch CSINodes)
+# after at most --retry-interval-max (5 min); the attach-detach controller
+# retries Attach, and the kubelet its check of the node's attached
+# volumes, after at most maxDurationBeforeRetry (2 min 2 s) each. So 600 s:
+# those three, one after another, and a minute to mount and start.
+ka wait --for=condition=Ready pod/second --timeout=600s >/dev/null ||
   fail "the second pod never ran once the plugin was back"
 pass "the second pod runs"
 
