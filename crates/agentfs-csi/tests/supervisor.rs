@@ -86,6 +86,13 @@ struct World {
     publish: VecDeque<Answer>,
     /// What the next `unpublish` requests are answered, in order; then `ok`.
     unpublish: VecDeque<Answer>,
+    /// `agentfs init` runs until the test ends it ([`Fake::end_inits`]).
+    held_inits: bool,
+    /// The exits of the inits that run.
+    inits: Vec<watch::Sender<Option<Exit>>>,
+    /// What the next opens at a target are refused with, in order, on any
+    /// host; then they open.
+    open_refusals: HashMap<PathBuf, VecDeque<RefusalKind>>,
 }
 
 #[derive(Clone)]
@@ -160,6 +167,13 @@ impl Fake {
         kill.unwrap().send(()).unwrap();
     }
 
+    /// Every running `agentfs init` exits 0.
+    fn end_inits(&self) {
+        for init in self.world.lock().unwrap().inits.drain(..) {
+            init.send(Some(Exit::Code(0))).unwrap();
+        }
+    }
+
     fn exit(&self, host: usize, exit: Exit) {
         let tx = self.world.lock().unwrap().hosts[host].exit.clone();
         tx.send(Some(exit)).unwrap();
@@ -196,7 +210,12 @@ impl Launcher for Fake {
         if arg_after(&spec, "--home").is_some() {
             push_line(&recent_log, format!("home created {HOME_ID}"));
         }
-        exit_tx.send(Some(Exit::Code(0))).unwrap();
+        let mut world = self.world.lock().unwrap();
+        if world.held_inits {
+            world.inits.push(exit_tx);
+        } else {
+            exit_tx.send(Some(Exit::Code(0))).unwrap();
+        }
         Ok(Spawned {
             pid: 1,
             exited,
@@ -413,7 +432,20 @@ impl Fake {
                                 continue;
                             }
                             Fake::event(&log, describe(&request));
+                            let queued = match &request {
+                                Request::Open(view) => world
+                                    .lock()
+                                    .unwrap()
+                                    .open_refusals
+                                    .get_mut(&view.at)
+                                    .and_then(VecDeque::pop_front),
+                                _ => None,
+                            };
                             let reply = match &request {
+                                Request::Open(_) if queued.is_some() => Reply::Refused(Refusal {
+                                    kind: queued.unwrap(),
+                                    message: format!("refused: {queued:?}"),
+                                }),
                                 Request::Open(view) if refuse.as_ref() == Some(&view.at) => {
                                     Reply::Refused(Refusal {
                                         kind: RefusalKind::ForkTaken,
@@ -2130,4 +2162,238 @@ async fn a_reconnected_host_holds_the_node() {
         steps.try_recv(),
         Ok(SwitchStep::DeleteBoth { .. })
     ));
+}
+
+/// The holders of the node while it waits, or `None` in another state.
+fn holders(n: &Node) -> Option<BTreeSet<Holder>> {
+    match n.sup.switch_state() {
+        SwitchState::Waiting { holders } => Some(holders),
+        _ => None,
+    }
+}
+
+/// A CreateVolume on a home whose call is cancelled (the provisioner's
+/// timeout) while its `agentfs init` runs: the init holds the node until
+/// it exits, then the node switches; the scratch area is removed by the
+/// work the call left running.
+///
+/// Mutation: the init's hold released only after the call's own await (the
+/// old `release_holder`) → the node stays held by `init v` forever.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_create_releases_the_node() {
+    let n = Node::new();
+    n.fake.world.lock().unwrap().held_inits = true;
+    let mut steps = n.sup.switch_steps();
+    let params = node_params("n-v");
+    let home = RemoteName::parse("server").unwrap();
+    {
+        let start = n.sup.hold_start("v").await;
+        let create = n.sup.create_on_home(&start, &params, &home, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), create)
+                .await
+                .is_err(),
+            "the init still runs"
+        );
+    }
+    n.sup.on_switch(hosts_outdated(true));
+    assert_eq!(
+        holders(&n),
+        Some(BTreeSet::from([Holder::Child("init v".into())])),
+        "the running init holds the node"
+    );
+    let scratch = PathBuf::from(arg_after(&n.spec(0), "--state").unwrap());
+    n.fake.end_inits();
+    settle().await;
+    assert!(
+        matches!(steps.try_recv(), Ok(SwitchStep::DeleteBoth { .. })),
+        "{:?}",
+        n.sup.switch_state()
+    );
+    assert!(!scratch.exists(), "{}", scratch.display());
+    // The start lock was free once the init's work ended.
+    drop(n.sup.hold_start("v").await);
+}
+
+/// An ensure (NodePublish of a static PV, CreateVolume) cancelled while
+/// its `agentfs init` runs finishes anyway: its rules are installed, and
+/// the node is released at the init's exit.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_ensure_releases_the_node() {
+    let n = Node::new();
+    n.fake.world.lock().unwrap().held_inits = true;
+    let mut steps = n.sup.switch_steps();
+    let params = node_params("apps.data.pvc-1");
+    let ensure = n.sup.ensure("pvc-1", &params);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), ensure)
+            .await
+            .is_err()
+    );
+    n.sup.on_switch(hosts_outdated(true));
+    assert_eq!(
+        holders(&n),
+        Some(BTreeSet::from([Holder::Child("init pvc-1".into())]))
+    );
+    n.fake.end_inits();
+    settle().await;
+    assert!(
+        matches!(steps.try_recv(), Ok(SwitchStep::DeleteBoth { .. })),
+        "{:?}",
+        n.sup.switch_state()
+    );
+    assert!(
+        n.layout
+            .state("pvc-1")
+            .join("history.git/info/exclude")
+            .exists(),
+        "the work the call left ran to its end"
+    );
+}
+
+/// How many times `<request> <path>` was asked of host `host`.
+fn asked(n: &Node, host: usize, what: &str) -> usize {
+    n.fake
+        .requests(host)
+        .iter()
+        .filter(|r| describe(r) == what)
+        .count()
+}
+
+/// A restarted host refuses a replayed open for a reason that can pass (a
+/// mount that failed): the record is kept, the host is not stopped, and
+/// the open is tried again after the backoff and served.
+///
+/// Mutation: the replay removes the record of a refused view → the host is
+/// stopped as idle and the view is never opened again.
+#[tokio::test(start_paused = true)]
+async fn a_transiently_refused_replay_keeps_the_record_and_retries() {
+    let n = Node::new();
+    n.volume("v");
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let open_a = format!("open {}", a.display());
+    n.fake
+        .world
+        .lock()
+        .unwrap()
+        .open_refusals
+        .insert(a.clone(), VecDeque::from([RefusalKind::MountFailed]));
+    n.fake.kill(0);
+    n.fake.until(&open_a, 2).await;
+    // Each step waits for the start lock, which a retry holds while it
+    // opens: the host's replies travel a socket, which the paused clock
+    // does not wait for.
+    for _ in 0..30 {
+        n.sup.in_use("v").await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    n.sup.in_use("v").await;
+    assert_eq!(asked(&n, 1, &open_a), 2, "refused, then served");
+    assert!(
+        !n.fake.events().contains(&"stop host v".to_owned()),
+        "{:?}",
+        n.fake.events()
+    );
+    let records = records::load_published(&n.layout).0;
+    assert_eq!(records.len(), 1, "{records:?}");
+    // Served: the unpublish closes it on the host, which then stops.
+    n.sup.unpublish("v", &a).await.unwrap();
+    assert_eq!(
+        n.fake.requests(1).last().map(describe),
+        Some(format!("close {}", a.display()))
+    );
+    n.fake.until("stop host v", 1).await;
+}
+
+/// A replayed open refused for a reason asking again does not change (the
+/// fork's key ended) is not retried; its record, its host and the node's
+/// hold stay until the kubelet's NodeUnpublish, which detaches the stale
+/// layer left at the target and stops the host.
+///
+/// Mutation: the replay removes the record of a refused view → the host is
+/// stopped and the node released while the pod still runs.
+#[tokio::test(start_paused = true)]
+async fn a_finally_refused_replay_keeps_the_record_until_unpublish() {
+    let n = Node::new();
+    n.volume("v");
+    let mut steps = n.sup.switch_steps();
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let open_a = format!("open {}", a.display());
+    n.fake
+        .world
+        .lock()
+        .unwrap()
+        .open_refusals
+        .insert(a.clone(), VecDeque::from([RefusalKind::KeyEnded]));
+    n.fake.kill(0);
+    n.fake.until(&open_a, 2).await;
+    for _ in 0..60 {
+        assert!(n.sup.in_use("v").await.is_some());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert!(n.sup.in_use("v").await.is_some());
+    assert_eq!(asked(&n, 1, &open_a), 1, "not retried");
+    assert!(!n.fake.events().contains(&"stop host v".to_owned()));
+    assert_eq!(records::load_published(&n.layout).0.len(), 1);
+    n.sup.on_switch(hosts_outdated(true));
+    assert_eq!(
+        holders(&n),
+        Some(BTreeSet::from([Holder::Host("v".into())])),
+        "the host of the pod's view holds the node"
+    );
+    // The crashed host's mount is left at the target.
+    n.table.mounts.lock().unwrap().insert(
+        a.clone(),
+        vec![MountState::Stale {
+            source: "agentfs:n-v".into(),
+        }],
+    );
+    n.sup.unpublish("v", &a).await.unwrap();
+    assert_eq!(*n.table.detaches.lock().unwrap(), vec![a.clone()]);
+    assert!(!a.exists());
+    assert!(records::load_published(&n.layout).0.is_empty());
+    n.fake.until("stop host v", 1).await;
+    settle().await;
+    assert!(matches!(
+        steps.try_recv(),
+        Ok(SwitchStep::DeleteBoth { .. })
+    ));
+}
+
+/// A retry of a refused replayed open ends when its host is replaced: the
+/// new host replays the record itself, and the old retry opens nothing on
+/// it.
+///
+/// Mutation: the retry does not compare the host's generation → the view
+/// is opened twice on the new host.
+#[tokio::test(start_paused = true)]
+async fn a_replay_retry_stops_when_the_host_is_replaced() {
+    let n = Node::new();
+    n.volume("v");
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let open_a = format!("open {}", a.display());
+    n.fake
+        .world
+        .lock()
+        .unwrap()
+        .open_refusals
+        .insert(a.clone(), VecDeque::from([RefusalKind::MountFailed; 3]));
+    n.fake.kill(0);
+    // The replay's open and two retries (after 1 s and 2 s) are refused;
+    // the next retry is due 4 s later.
+    n.fake.until(&open_a, 4).await;
+    settle().await;
+    n.fake.kill(1);
+    n.fake.until(&open_a, 5).await;
+    for _ in 0..30 {
+        assert!(n.sup.in_use("v").await.is_some());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert!(n.sup.in_use("v").await.is_some());
+    assert_eq!(asked(&n, 1, &open_a), 3);
+    assert_eq!(asked(&n, 2, &open_a), 1, "{:?}", n.fake.events());
+    assert_eq!(records::load_published(&n.layout).0.len(), 1);
 }

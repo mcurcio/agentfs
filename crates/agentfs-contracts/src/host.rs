@@ -196,6 +196,31 @@ pub enum RefusalKind {
     NotServing,
 }
 
+impl RefusalKind {
+    /// Whether the same open asked again later may succeed: a mount, a
+    /// stale layer, a drain, a stop or a cache that does not serve yet, or
+    /// a place another view holds. The others answer the request itself (a
+    /// fork's state, a setting not built, a request of the wrong kind of
+    /// host) and answer it again. Matched without a wildcard, so a new kind
+    /// is classified where it is added.
+    pub fn is_transient(self) -> bool {
+        match self {
+            Self::MountFailed
+            | Self::Stale
+            | Self::Draining
+            | Self::Stopped
+            | Self::NotServing
+            | Self::Occupied => true,
+            Self::ForkTaken
+            | Self::KeyUnknown
+            | Self::KeyEnded
+            | Self::NestedNotBuilt
+            | Self::ApprovalNotBuilt
+            | Self::NotHome => false,
+        }
+    }
+}
+
 /// One line of the control channel after [`Hello`]: a request, or the reply
 /// that answers it, with the id that pairs them. The parent picks each
 /// request's id, unique among its requests in flight; the host's reply
@@ -282,6 +307,24 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replayed view is retried after a transient refusal and held after
+    /// a final one (docs/csi.md).
+    #[test]
+    fn every_refusal_kind_is_classified() {
+        use RefusalKind::*;
+        let transient = [MountFailed, Stale, Draining, Stopped, NotServing, Occupied];
+        let last = [
+            ForkTaken,
+            KeyUnknown,
+            KeyEnded,
+            NestedNotBuilt,
+            ApprovalNotBuilt,
+            NotHome,
+        ];
+        assert!(transient.into_iter().all(RefusalKind::is_transient));
+        assert!(!last.into_iter().any(RefusalKind::is_transient));
+    }
     use crate::name::Label;
     use crate::trees::Landing;
 
