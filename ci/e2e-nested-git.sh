@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The nested-repository tracer (docs/trees.md, "Nested repositories"), on
 # Linux CI only (FUSE). A tree volume mirrors its history to a bare file://
-# remote; in its view, `git init r` and a loop of `git commit` (a file
+# remote; in its view, first a loop of one-length rewrites of a file in
+# `git init s`, each needing a new mtime at once and `git diff` to see it
+# (docs/trees.md, "Times"); then `git init r` and a loop of `git commit` (a file
 # changed each time, one `git gc` mid-loop) run while the volume pushes.
 # Once the remote holds the loop past its gc, after several pushes, the
 # mount process is killed (-9) and never reopened. From the remote's
@@ -16,6 +18,7 @@ set -euo pipefail
 bin=${AGENTFS_BIN:-$PWD/target/debug/agentfs}
 COMMITS=${NESTED_COMMITS:-40}
 GC_AT=${NESTED_GC_AT:-20}
+STAT_WRITES=${NESTED_STAT_WRITES:-200}
 VOLUME=nested
 work=$(realpath "$(mktemp -d)")
 remote=$work/remote.git
@@ -42,6 +45,31 @@ mkdir "$view"
 pid=$!
 wait_for 20 mountpoint -q "$view" || fail "the view did not mount"
 pass "mounted"
+
+step "$STAT_WRITES rewrites of one file at one length, each seen by stat and git"
+# Each `echo` (an O_TRUNC open, a write, a close) moves the file's mtime at
+# its own calls, before it returns, never later at its save: a stat right
+# after shows a new mtime, and git's stat check sees the change.
+(
+  export GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@example.com
+  export GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@example.com
+  git init -q "$view/s"
+  printf '%04d\n' 0 >"$view/s/f"
+  git -C "$view/s" add f
+  git -C "$view/s" commit -q -m c0
+  was=$(stat -c '%y' "$view/s/f")
+  for n in $(seq 1 "$STAT_WRITES"); do
+    printf '%04d\n' "$n" >"$view/s/f"
+    now=$(stat -c '%y' "$view/s/f")
+    [ "$now" != "$was" ] || fail "write $n: the mtime stayed $now"
+    status=0
+    git -C "$view/s" diff --quiet || status=$?
+    [ "$status" = 1 ] || fail "write $n: git diff --quiet exited $status (mtime $now, file $(cat "$view/s/f"))"
+    git -C "$view/s" add f
+    was=$now
+  done
+)
+pass "$STAT_WRITES writes, each with a new mtime and a change git saw"
 
 step "git init and $COMMITS commits in the view, git gc after commit $GC_AT"
 # `progress` (a tracked file beside the repository) holds n once commit n

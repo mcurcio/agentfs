@@ -324,8 +324,7 @@ let mut g = session.lock()?;
 let moved = g.rename("bin", "tools", RenameMode::Replace)?; // everything under it moves
 assert!(matches!(moved, PathStep::Done(())));
 g.symlink("run", "tools/run.sh", me)?;
-let timed = g.set_times("run", None, Some(SetTime::At(0)))?; // no commit
-assert!(matches!(timed, PathStep::Done(())));
+g.set_times("run", None, Some(SetTime::At(0)))?; // no commit, never waits
 for entry in g.children("", 0, 100)? { /* name, number, kind */ }
 ```
 
@@ -365,9 +364,14 @@ since the session holds both. `RenameMode` has no default: `Replace` is
   (an anonymous open's, or one unlinked while open). `children(tree, dir,
   skip, count)` lists one batch of a directory (`DirEntry`: name, number,
   kind).
-- Times are each tree's own: a step's record time gives the mtime and ctime of
-  what it changes (a save the file's, an entry added, removed or renamed its
-  directories'), and history never holds them.
+- Times are each tree's own, and history never holds them. A call that
+  changes a file's bytes (`write`, `truncate`, `page_writeback`, the truncate
+  of `write_open_truncating` and `truncate_path`) moves its mtime and ctime to
+  its record's time before it returns; a save's landing moves neither, so
+  `set_times` never waits for one. A step's record time gives the times of
+  what else it changes (an entry added, removed or renamed its directories').
+  A replay and the builder move them at the same records, so a restart and a
+  checkpoint's locals hold the same times.
 
 ### Landing directories, metadata and links
 
@@ -599,7 +603,7 @@ failed save), and is its answer; `Error::NotFound` when the client ended
 meanwhile; `Error::Stopped` when
 the actor stopped. `TreeActor::write_open`, the library's one-hold call for the
 CLI and tests, folds under the lock. `unlink`, `rename` (onto `to`),
-`replace_file`, `truncate_path` and `set_times` answer `tree_actor::PathStep`: `Done(value)`,
+`replace_file` and `truncate_path` answer `tree_actor::PathStep`: `Done(value)`,
 or `WaitFor(SavePending)` with nothing done while the file they would delete or
 replace has a pending save. `SavePending` is made only by the core and must be
 used: hand it and a retry of the whole call to `when_saved_then(pending, then)`,

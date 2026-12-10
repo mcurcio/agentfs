@@ -1676,27 +1676,29 @@ impl Shape {
         }
     }
 
-    /// A close's part: an anonymous object's close drops it; a save moves
-    /// its file's mtime and ctime; any other changes nothing. The keys a
-    /// saved file's change touches.
-    pub(super) fn save(
-        &mut self,
-        object: u64,
-        outcome: SaveOutcome,
-        at_ns: u64,
-    ) -> BTreeSet<queue::Key> {
+    /// A close's part: an anonymous object's close drops it; any other
+    /// changes nothing. A save moves no time: its file's mtime and ctime
+    /// moved at each call that changed its bytes ([`Shape::written`]), so a
+    /// time set on the open after its last write is kept. The keys a saved
+    /// file's change touches.
+    pub(super) fn save(&mut self, object: u64, outcome: SaveOutcome) -> BTreeSet<queue::Key> {
         let mut keys = BTreeSet::new();
         match outcome {
             SaveOutcome::AnonymousDropped => self.drop_object(object),
-            SaveOutcome::Saved { .. } => {
-                if let Some(state) = self.objects.get_mut(object, UNSEALED) {
-                    state.times.modified(at_ns);
-                }
-                self.keys_of(object, &mut keys);
-            }
+            SaveOutcome::Saved { .. } => self.keys_of(object, &mut keys),
             SaveOutcome::Unchanged | SaveOutcome::OrphanDropped => {}
         }
         keys
+    }
+
+    /// A call that changed `object`'s bytes (a write, a truncate, a page
+    /// write), recorded at `at_ns`: its mtime and ctime move, at the call
+    /// and not at its save (docs/trees.md, "Recording and durability"). Its
+    /// step is not known yet, as a save's is not.
+    pub(super) fn written(&mut self, object: u64, at_ns: u64) {
+        if let Some(state) = self.objects.get_mut(object, UNSEALED) {
+            state.times.modified(at_ns);
+        }
     }
 
     pub(super) fn drop_object(&mut self, object: u64) {
@@ -2336,7 +2338,7 @@ mod tests {
             }
             Op::Save(object) => {
                 let outcome = SaveOutcome::Saved { len: 0, chunks: 0 };
-                shape.save(*object, outcome, at_ns);
+                shape.save(*object, outcome);
                 bytes(*object, Some(map_at(seq)));
             }
             Op::Anonymous => {
@@ -2344,7 +2346,7 @@ mod tests {
                 bytes(seq, Some(FileMap::empty()));
             }
             Op::Drop(object) => {
-                shape.save(*object, SaveOutcome::AnonymousDropped, at_ns);
+                shape.save(*object, SaveOutcome::AnonymousDropped);
                 shape.drop_object(*object);
                 bytes(*object, None);
             }
