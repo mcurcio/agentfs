@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # The git server's entrypoint (Dockerfile):
 #
 #   git-server init    create the bare repository /srv/git/$GIT_REPO.git
@@ -33,11 +33,17 @@
 # (`username=` and `password=` lines, the file agentfs pushes with) is
 # hashed into one at start (the Docker examples).
 #
+# Both servers run $GIT_SERVER_CGI_WORKERS (default 16) git processes at
+# most at once, one per request (fcgiwrap -c): one long push or fetch does
+# not hold up the others. nginx and fcgiwrap are this script's children:
+# when either exits, the other is stopped and the script exits with the
+# code of the first, so a container restarts rather than answer 502.
+#
 # Started as root, it gives /srv/git to www-data and runs fcgiwrap and
 # nginx's workers as www-data. Started as any other user (the chart: uid
 # 33, www-data, with a read-only root filesystem), it runs everything as
 # that user and needs /srv/git and /run/git-server writable.
-set -eu
+set -euo pipefail
 
 repo=/srv/git/${GIT_REPO:-history}.git
 run=/run/git-server
@@ -139,22 +145,75 @@ serve() {
   fi
   users
   listen
+  workers=''
+  if $root; then workers='user www-data;'; fi
+  start_fcgiwrap
+  echo "git-server: serving /srv/git as uid $(id -u)"
+  supervise /etc/git-server/nginx.conf "daemon off; $workers"
+}
+
+# Starts fcgiwrap with $GIT_SERVER_CGI_WORKERS processes (as www-data when
+# root) and waits for its socket; its pid in $fcgiwrap.
+start_fcgiwrap() {
+  cgi=${GIT_SERVER_CGI_WORKERS:-16}
+  case "$cgi" in
+  '' | *[!0-9]* | 0) die "GIT_SERVER_CGI_WORKERS must be a number of processes above 0, not $cgi" ;;
+  esac
+  rm -f "$run/fcgiwrap.sock"
+  # A process group of its own (setsid execs in place: a background job
+  # leads no group), so its preforked processes are stopped with it.
   if $root; then
-    setpriv --reuid=www-data --regid=www-data --init-groups \
-      fcgiwrap -s "unix:$run/fcgiwrap.sock" &
-    workers='user www-data;'
+    setsid setpriv --reuid=www-data --regid=www-data --init-groups \
+      fcgiwrap -c "$cgi" -s "unix:$run/fcgiwrap.sock" &
   else
-    fcgiwrap -s "unix:$run/fcgiwrap.sock" &
-    workers=''
+    setsid fcgiwrap -c "$cgi" -s "unix:$run/fcgiwrap.sock" &
   fi
+  fcgiwrap=$!
   i=0
   until [ -S "$run/fcgiwrap.sock" ]; do
     i=$((i + 1))
-    [ $i -le 100 ] || die "fcgiwrap did not start"
+    if ! kill -0 "$fcgiwrap" 2>/dev/null || [ $i -gt 100 ]; then die "fcgiwrap did not start"; fi
     sleep 0.1
   done
-  echo "git-server: serving /srv/git as uid $(id -u)"
-  exec nginx -e stderr -c /etc/git-server/nginx.conf -g "daemon off; $workers"
+  echo "git-server: fcgiwrap runs $cgi git processes at most at once"
+}
+
+# Runs nginx with <config> and <directives> in the foreground beside
+# fcgiwrap, and exits when either does: the other is stopped first, and
+# the exit code is the first's. A TERM or INT lets nginx finish its
+# requests, then stops fcgiwrap, and exits 0.
+supervise() { # config directives
+  nginx -e stderr -c "$1" -g "$2" &
+  nginx=$!
+  stopping=false
+  trap 'stopping=true; kill -QUIT "$nginx" 2>/dev/null || true' TERM INT
+  code=0
+  first=
+  wait -n -p first "$nginx" "$fcgiwrap" || code=$?
+  if $stopping; then
+    wait "$nginx" 2>/dev/null || true
+    stop_fcgiwrap
+    echo "git-server: stopped"
+    exit 0
+  fi
+  if [ "$first" = "$fcgiwrap" ]; then
+    echo "git-server: fcgiwrap exited ($code); stopping nginx so the container restarts" >&2
+    kill -QUIT "$nginx" 2>/dev/null || true
+    wait "$nginx" 2>/dev/null || true
+  else
+    echo "git-server: nginx exited ($code); stopping fcgiwrap so the container restarts" >&2
+  fi
+  stop_fcgiwrap
+  [ "$code" != 0 ] || code=1
+  exit "$code"
+}
+
+# Stops fcgiwrap's process group: it, its preforked processes and their
+# git processes. KILL: a preforked process waiting for a request ignores
+# TERM until the next one (libfcgi), and nginx, stopped first, sends none.
+stop_fcgiwrap() {
+  kill -KILL -- "-$fcgiwrap" 2>/dev/null || true
+  wait "$fcgiwrap" 2>/dev/null || true
 }
 
 serve_homes() {
@@ -175,13 +234,7 @@ fastcgi_param GIT_CONFIG_COUNT 1;
 fastcgi_param GIT_CONFIG_KEY_0 receive.maxInputSize;
 fastcgi_param GIT_CONFIG_VALUE_0 $max;
 CONF
-  fcgiwrap -s "unix:$run/fcgiwrap.sock" &
-  i=0
-  until [ -S "$run/fcgiwrap.sock" ]; do
-    i=$((i + 1))
-    [ $i -le 100 ] || die "fcgiwrap did not start"
-    sleep 0.1
-  done
+  start_fcgiwrap
   if [ "${GIT_SERVER_TLS_WATCH:-false}" = true ]; then
     # A mounted Secret changes by swapping its ..data link: one event.
     inotifywait -q -m -e moved_to -e create "$tls" | while read -r _; do
@@ -190,7 +243,7 @@ CONF
     done &
   fi
   echo "git-server: serving /srv/git/repos over HTTPS as uid $(id -u)"
-  exec nginx -e stderr -c /etc/git-server/nginx-homes.conf -g "daemon off;"
+  supervise /etc/git-server/nginx-homes.conf "daemon off;"
 }
 
 case "${1:-}" in

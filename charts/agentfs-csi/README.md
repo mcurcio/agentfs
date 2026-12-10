@@ -62,6 +62,7 @@ Kubernetes: `>=1.30.0-0`
 | node.tolerations | list | `[{"operator":"Exists"}]` | The node plugin and the hosts pod run on every node by default. |
 | profiles | object | `{}` | Profiles: every setting of a volume, by name (docs/csi.md "Profiles and credentials"). Each is `{config, exclude, attributes}`: the git-config fragment and the optional rule files. A StorageClass picks one with the parameter `profile: <name>`. Load files with `--set-file profiles.<name>.config=<path>`. |
 | server.affinity | object | `{}` | The server's affinity. |
+| server.cgiWorkers | int | `16` | How many git requests the server runs at once, of every volume together (fcgiwrap's processes); more wait for a free one. Each running request is one git process: its memory counts against `server.resources`. |
 | server.enabled | bool | `false` | Run the chart's git server. Off by default. |
 | server.image.digest | string | `""` | A digest (`sha256:...`), optional; when set, it pins the image's content too. |
 | server.image.pullPolicy | string | `""` | The pull policy; empty leaves the Kubernetes default. |

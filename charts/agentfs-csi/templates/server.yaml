@@ -235,14 +235,21 @@ spec:
               value: {{ if $tlsSecret }}"true"{{ else }}"false"{{ end }}
             - name: GIT_SERVER_PRODUCER_MAX_BYTES
               value: {{ .Values.server.producerMaxBytes | int64 | quote }}
+            - name: GIT_SERVER_CGI_WORKERS
+              value: {{ .Values.server.cgiWorkers | int64 | quote }}
           ports:
             - { name: https, containerPort: {{ $port }} }
+          # nginx answers /healthz itself: a busy pool of git processes
+          # does not unready the one replica, and a dead fcgiwrap restarts
+          # the container (the image's entrypoint exits with it).
           readinessProbe:
-            tcpSocket: { port: https }
+            httpGet: { path: /healthz, port: https, scheme: HTTPS }
             periodSeconds: 5
+            failureThreshold: 3
           livenessProbe:
-            tcpSocket: { port: https }
+            httpGet: { path: /healthz, port: https, scheme: HTTPS }
             periodSeconds: 20
+            failureThreshold: 3
           {{- include "agentfs-csi.serverSecurityContext" . | nindent 10 }}
             runAsUser: 33
           {{- with .Values.server.resources }}

@@ -247,6 +247,53 @@ jobs:
           kind delete cluster --name agentfs-upgrade || true
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
 
+  # The upgrade from main's driver (ci/e2e-csi-upgrade-from-main.sh): main's
+  # deploy/csi and image of the merge base, a claim written to, then the
+  # runbook's upgrade (docs/runbooks/upgrading-the-csi-driver.md, "From a
+  # release without the hosts pod"): main's PV attaches, a new pod reads
+  # the old write, and the history holds it.
+  e2e-csi-upgrade-from-main:
+    name: e2e (CSI upgrade from main's driver)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge base with main, whose manifests and image it starts from.
+          fetch-depth: 0
+      - uses: ./.github/actions/docker-hub-mirror
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentfs-image
+          path: ${{ runner.temp }}
+      - name: FUSE, nginx and fcgiwrap
+        run: |
+          sudo modprobe fuse
+          ls -l /dev/fuse
+          ci/apt-install.sh nginx fcgiwrap
+      - name: install kind and kubectl
+        uses: ./.github/actions/kind
+      - name: create the cluster
+        run: |
+          ci/kind-cluster.sh agentfs-from-main ci/kind/cluster.yaml 120s
+          kind load image-archive "$RUNNER_TEMP/agentfs-image.tar" --name agentfs-from-main
+          docker load -i "$RUNNER_TEMP/agentfs-image.tar"
+          kubectl get nodes -o wide
+      - name: start git server
+        run: |
+          GIT_SERVER_EXTRA_LISTEN=$(ci/e2e-csi-upgrade-from-main.sh gateway) \
+            ci/git-http-server.sh start "$RUNNER_TEMP/git-server" >>"$GITHUB_ENV"
+      - run: ci/e2e-csi-upgrade-from-main.sh
+      - name: diagnose
+        if: failure()
+        run: ci/e2e-csi-upgrade-from-main.sh diagnose
+      - name: clean up
+        if: always()
+        run: |
+          kind delete cluster --name agentfs-from-main || true
+          ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
+
   # The tree views' tracer (ci/e2e-trees-tracer.sh): `init` and `mount` in
   # the built image, a uid 10000 workload in another container, and the
   # release figures of its step 4, with the state area on a fresh loop

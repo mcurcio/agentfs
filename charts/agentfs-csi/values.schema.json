@@ -533,6 +533,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "cgiWorkers": {
+          "type": "integer",
+          "minimum": 1
+        },
         "networkPolicy": {
           "type": "object",
           "additionalProperties": false,

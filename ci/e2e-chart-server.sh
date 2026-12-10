@@ -11,6 +11,8 @@
 #   a. rendering: no node plugin container mounts a key-bearing object (no
 #      Secret volume for the server's logins); the server's token reaches
 #      its setup alone; nothing is made by lookup (two renders are equal);
+#      the server's probes are GET /healthz and server.cgiWorkers reaches
+#      it;
 #      the TLS sources (existingSecret, cert-manager) render; the class
 #      carries its four secret parameters;
 #   b. TLS: plain HTTP is refused, the system's CAs refuse the certificate,
@@ -56,6 +58,13 @@
 #      (every step above runs through it); a pod outside the
 #      chart cannot connect to the server until it is one of
 #      server.networkPolicy.extraPeers. kindnet, kind's CNI, enforces it.
+#   n. a claim made while the server is down binds once it is back;
+#   o. concurrency: while one push is held in its pre-receive hook past
+#      60 s, another volume's ls-remote is answered, and the held push
+#      gets its hook's answer, not nginx's timeout;
+#   p. supervision: fcgiwrap killed, the container restarts (its log names
+#      fcgiwrap), the pod is Ready again and a writer's login reads its
+#      repository.
 #
 # Needs docker, kind, kubectl, helm, curl, git and jq, a kind cluster
 # $KIND_CLUSTER (default agentfs-server) made from ci/kind/cluster.yaml
@@ -331,6 +340,14 @@ grep -q "automountServiceAccountToken: false" <<<"$server" || fail "the server p
 assert_eq 1 "$(grep -c "name: api-token, mountPath:" <<<"$server")" "the server's token is mounted into one container"
 token_in=$(awk '/^        - name: /{c=$3} /name: api-token, mountPath:/{print c}' <<<"$server")
 assert_eq setup "$token_in" "that container is the setup"
+assert_eq 2 "$(grep -c 'httpGet: { path: /healthz, port: https, scheme: HTTPS }' <<<"$server")" \
+  "the server's readiness and liveness probes are GET /healthz over HTTPS"
+grep -q "tcpSocket" <<<"$server" && fail "the server keeps a TCP probe, which sees nginx alone"
+pass "and no TCP probe"
+workers=$(render --show-only templates/server.yaml --set server.cgiWorkers=5)
+grep -A1 "name: GIT_SERVER_CGI_WORKERS" <<<"$workers" | grep 'value: "5"' >/dev/null ||
+  fail "server.cgiWorkers does not reach the server's GIT_SERVER_CGI_WORKERS"
+pass "server.cgiWorkers reaches the server's GIT_SERVER_CGI_WORKERS"
 grep -q -- "--tls=generated" <<<"$server" || fail "the default certificate is not the setup's"
 pass "by default the setup makes the certificate"
 ext=$(render --show-only templates/server.yaml --set server.tls.existingSecret=mine)
@@ -720,6 +737,51 @@ LOGIN4=$(secret_login "agentfs-home-$PV4")
 assert_eq "$(handle_of "$PV4")-writer.1" "${LOGIN4%%:*}" "its Secret holds the volume's writer login"
 pod_ready down
 pass "the pod on the claim made while the server was down is Ready"
+
+step "(o) one held push does not hold up another volume"
+port_forward
+# east/$PROBE (k) is a throwaway: its own pre-receive, which holds a push
+# 70 s, past nginx's 60 s default, and refuses it, replaces agentfs's (a
+# repository's core.hooksPath overrides the server's).
+PROBE_GIT=/srv/git/repos/east/$PROBE.git
+HELD=/run/git-server/held-push
+kd exec "$SERVER-0" -c admin -- sh -c "mkdir -p $PROBE_GIT/held-hooks &&
+  printf '#!/bin/sh\ntouch $HELD\nsleep 70\necho held by the test hook >&2\nexit 1\n' >$PROBE_GIT/held-hooks/pre-receive &&
+  chmod 755 $PROBE_GIT/held-hooks/pre-receive &&
+  git --git-dir $PROBE_GIT config core.hooksPath $PROBE_GIT/held-hooks"
+g "$EAST_VOL" -C "$WORK/stray" push "$(repo_url "east/$PROBE")" "HEAD:refs/agentfs/probe/v0/root" \
+  >"$WORK/held.log" 2>&1 &
+held=$!
+held_started() { kd exec "$SERVER-0" -c git-server -- test -e "$HELD"; }
+until_ok 60 "the push to east/$PROBE is held in its hook" held_started
+g "$LOGIN2" ls-remote "$(repo_url "$REPO2")" >/dev/null || fail "volume 2's ls-remote failed while a push was held"
+kill -0 "$held" 2>/dev/null ||
+  fail "volume 2's ls-remote was answered only once the held push ended: the server runs one git request at a time"
+pass "volume 2's ls-remote is answered while east/$PROBE's push is held"
+status=0
+wait "$held" || status=$?
+[ "$status" != 0 ] || fail "the held push was accepted"
+grep -q "held by the test hook" "$WORK/held.log" ||
+  fail "the held push did not get its hook's answer: $(cat "$WORK/held.log")"
+pass "the held push gets its hook's answer"
+kd exec "$SERVER-0" -c admin -- sh -c "git --git-dir $PROBE_GIT config --unset core.hooksPath && rm -r $PROBE_GIT/held-hooks"
+kd exec "$SERVER-0" -c git-server -- rm -f "$HELD"
+
+step "(p) a dead fcgiwrap restarts the server"
+restarts() { kd get pod "$SERVER-0" -o jsonpath='{.status.containerStatuses[?(@.name=="git-server")].restartCount}'; }
+before=$(restarts)
+# Every fcgiwrap process (the image has no pkill).
+kd exec "$SERVER-0" -c git-server -- sh -c \
+  'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = fcgiwrap ] && kill -KILL ${p#/proc/}; done; true'
+restarted() { [ "$(restarts)" -gt "$before" ]; }
+until_ok 60 "the git-server container restarts once fcgiwrap is gone" restarted
+assert_contains "$(kd logs "$SERVER-0" -c git-server --previous)" \
+  "git-server: fcgiwrap exited" "its previous log names fcgiwrap"
+kd wait --for=condition=Ready "pod/$SERVER-0" --timeout=120s >/dev/null || fail "the server never became Ready again"
+pass "the server is Ready again"
+port_forward
+[ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "volume 2's login does not read its root after the restart"
+pass "volume 2's login reads its repository after the restart"
 
 step "clean up"
 ka delete pod probe two-writer down-writer --wait=true
