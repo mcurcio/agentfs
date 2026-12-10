@@ -92,6 +92,16 @@ pod_of() { # label
     sed -n 1p
 }
 hosts_pod() { pod_of "$HOSTS_LABEL"; }
+# Waits until a pod with <label> exists and is Ready; prints its name.
+ready_pod() { # label
+  local pod deadline=$((SECONDS + 300))
+  until pod=$(pod_of "$1") && [ -n "$pod" ]; do
+    [ $SECONDS -lt $deadline ] || fail "no pod with $1"
+    sleep 2
+  done
+  kd wait --for=condition=Ready "pod/$pod" --timeout=300s >/dev/null || fail "$pod ($1) never became Ready"
+  echo "$pod"
+}
 hgit() { kd exec "$(hosts_pod)" -c agentfs-csi-hosts -- git --git-dir "$BASE/$HANDLE/state/history.git" "$@"; }
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
 summary() { # line
@@ -164,8 +174,8 @@ endpoints:
 EOF
 runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
 kubectl apply -k "$WORK/main-driver"
-kd rollout status daemonset/agentfs-csi-node --timeout=300s >/dev/null || fail "main's node plugin never became Ready"
-OLD_PLUGIN=$(pod_of "$PLUGIN_LABEL")
+# Both DaemonSets are OnDelete, which `kubectl rollout status` refuses.
+OLD_PLUGIN=$(ready_pod "$PLUGIN_LABEL")
 assert_eq agentfs:main "$(kd get pod "$OLD_PLUGIN" -o jsonpath='{.spec.containers[?(@.name=="agentfs-csi")].image}')" \
   "main's node plugin $OLD_PLUGIN runs main's image"
 assert_eq false "$(kubectl get csidriver "$DRIVER" -o jsonpath='{.spec.attachRequired}')" \
@@ -262,7 +272,7 @@ until new=$(kd get pod -l "$PLUGIN_LABEL" --field-selector spec.nodeName="$NODE"
 kd wait "$new" --for=condition=Ready --timeout=5m >/dev/null || fail "the new plugin pod $new never became Ready"
 assert_eq agentfs:ci "$(kd get "$new" -o jsonpath='{.spec.containers[?(@.name=="agentfs-csi")].image}')" \
   "the new plugin pod $new runs this tree's image"
-kd wait pod -l "$HOSTS_LABEL" --for=condition=Ready --timeout=5m >/dev/null || fail "the hosts pod never became Ready"
+ready_pod "$HOSTS_LABEL" >/dev/null
 
 step "(1) main's PV is attached"
 va_attached() {
