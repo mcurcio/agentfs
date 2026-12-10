@@ -771,13 +771,11 @@ step "(p) a dead fcgiwrap restarts the server"
 restarts() { kd get pod "$SERVER-0" -o jsonpath='{.status.containerStatuses[?(@.name=="git-server")].restartCount}'; }
 before=$(restarts)
 # Every fcgiwrap process (the image has no pkill). The container exits with
-# fcgiwrap, which can take this exec down with it: kubectl then returns 137.
-status=0
+# fcgiwrap and may take this exec down with it, so its status is not read:
+# the restart below proves the kill.
 kd exec "$SERVER-0" -c git-server -- sh -c \
   'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = fcgiwrap ] && kill -KILL ${p#/proc/}; done; true' ||
-  status=$?
-[ "$status" = 0 ] || [ "$status" = 137 ] ||
-  fail "killing fcgiwrap failed with status $status (expected 0, or 137 as the container died under the exec)"
+  true
 restarted() { [ "$(restarts)" -gt "$before" ]; }
 until_ok 60 "the git-server container restarts once fcgiwrap is gone" restarted
 assert_contains "$(kd logs "$SERVER-0" -c git-server --previous)" \
